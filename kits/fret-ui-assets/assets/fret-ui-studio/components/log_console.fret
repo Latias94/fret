@@ -1,270 +1,426 @@
+@fret(1)
+
 import "inspector_section.fret"
-
-layer "studio-components" {
-    style ".studio-console" {
-        width "100%"
-        min-height 0
-        flex-direction column
-        bg $surface.panel
+layer components {
+    style (.studio-console) {
+        width: 100%
+        min-height: 0px
+        flex-direction: "column"
+        bg: $(surface.panel)
     }
-    style ".studio-console-well" {
-        width "100%"
-        min-height 0
-        flex-direction column
-        bg $surface.input
-        overscroll-behavior contain
+    style (.studio-console-well) {
+        width: 100%
+        min-height: 0px
+        flex-direction: "column"
+        bg: $(surface.input)
+        overscroll-behavior: "contain"
     }
-    style ".studio-console-header" { height auto; min-height $density.section; flex-wrap wrap; row-gap 0; }
-    style ".studio-console-title" { min-width 56; }
-    style ".studio-console-meta" {
-        font-family $font.mono
-        font-size $font.size-sm
-        font-variant-numeric tabular
-        text-box-trim "cap-alphabetic"
-        text-direction ltr
-        color $text.muted
-        wrap #false
+    style (.studio-console-header) {
+        height: "auto"
+        min-height: $(density.section)
+        flex-wrap: "wrap"
+        row-gap: 0px
     }
-    style ".studio-console-summary" { flex-shrink 0; }
-    style ".studio-console-control" {
-        height $density.input
-        flex-shrink 0
-        align-items center
-        justify-content center
-        gap $space.sm
-        padding-x $space.sm
-        radius $radius.sm
-        font-family $font.ui
-        font-size $font.size-sm
-        text-box-trim "cap-alphabetic"
-        color $text.secondary
-        wrap #false
-        cursor pointer
-        transition bg "80ms" ease-out
+    style (.studio-console-title) {
+        min-width: 56px
     }
-    style ".studio-console-control:hover" { bg $surface.hover; color $text.primary; }
-    style ".studio-console-control:active" { bg $surface.pressed; transition bg "0ms" linear; }
-    style ".studio-console-control:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    style ".studio-console-latest" { bg $accent.subtle; color $text.primary; font-variant-numeric tabular; }
-    style ".studio-console-filters" {
-        min-height $density.row
-        flex-shrink 0
-        align-items center
-        flex-wrap wrap
-        gap $space.sm
-        padding-x $space.lg
-        padding-y $space.xs
-        border-bottom-width 1
-        border-color $border.subtle
-        bg $surface.section
+    style (.studio-console-meta) {
+        font-family: $(font.mono)
+        font-size: $(font.size-sm)
+        font-variant-numeric: "tabular"
+        text-box-trim: "cap-alphabetic"
+        text-direction: "ltr"
+        color: $(text.muted)
+        wrap: false
     }
-    style ".studio-console-search" {
-        width 0
-        min-width 90
-        height $density.input
-        flex-grow 1
-        padding-x $space.sm
-        radius $radius.sm
-        border-width 1
-        border-color $border.control
-        bg $surface.input
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-sm
-        line-height 16
-        text-box-trim "cap-alphabetic"
+    style (.studio-console-summary) {
+        flex-shrink: 0
     }
-    style ".studio-console-search:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    style ".studio-console-filter" { border-width 1; border-color $border.control; }
-    style ".studio-console-filter:checked" { bg $accent.subtle; }
-    style ".studio-console-filter:checked:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
-    style ".studio-console-filter:checked:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; }
-    style ".studio-console-control-text" {
-        font-family $font.ui
-        font-size $font.size-sm
-        text-box-trim "cap-alphabetic"
-        wrap #false
-        color $text.secondary
+    style (.studio-console-control) {
+        height: $(density.input)
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
+        gap: $(space.sm)
+        padding-x: $(space.sm)
+        radius: $(radius.sm)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        color: $(text.secondary)
+        wrap: false
+        cursor: "pointer"
+        @transition(bg, 80.0ms, "ease-out")
     }
-    style ".studio-console-entry" {
-        width "100%"
-        min-width 0
-        flex-direction column
-        flex-shrink 0
-        padding-x $space.lg
+    style (.studio-console-control:hover) {
+        bg: $(surface.hover)
+        color: $(text.primary)
     }
-    style ".studio-console-entry:hover" { bg $surface.hover; }
-    style ".studio-console-empty" {
-        width "100%"
-        padding $space.lg
-        color $text.secondary
-        font-family $font.ui
-        font-size $font.size-sm
+    style (.studio-console-control:active) {
+        bg: $(surface.pressed)
+        @transition(bg, 0.0ms, "linear")
     }
-    style ".studio-console-line" {
-        display grid
-        grid-template-columns "64px 58px minmax(0, 1fr) 58px"
-        min-height $density.row
-        column-gap $space.md
-        align-items start
+    style (.studio-console-control:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
     }
-    style ".studio-console-column" {
-        height $density.row
-        vertical-align center
-        text-overflow ellipsis
+    style (.studio-console-latest) {
+        bg: $(accent.subtle)
+        color: $(text.primary)
+        font-variant-numeric: "tabular"
     }
-    style ".studio-console-level[data-level='info']" { color $status.info; }
-    style ".studio-console-level[data-level='warning']" { color $status.warning; }
-    style ".studio-console-level[data-level='error']" { color $status.danger; }
-    style ".studio-console-level[data-level='success']" { color $status.success; }
-    style ".studio-console-repeat" { text-align end; }
-    style ".studio-console-message" {
-        height $density.row
-        min-width 0
-        vertical-align center
-        font-family $font.ui
-        font-size $font.size-md
-        text-box-trim "cap-alphabetic"
-        color $text.primary
-        wrap #false
-        text-overflow ellipsis
+    style (.studio-console-filters) {
+        min-height: $(density.row)
+        flex-shrink: 0
+        align-items: "center"
+        flex-wrap: "wrap"
+        gap: $(space.sm)
+        padding-x: $(space.lg)
+        padding-y: $(space.xs)
+        border-bottom-width: 1
+        border-color: $(border.subtle)
+        bg: $(surface.section)
     }
-    style ".studio-console-detail" {
-        grid-row 2
-        grid-column "3 / 5"
-        height 16
-        min-width 0
-        font-family $font.ui
-        font-size $font.size-sm
-        text-box-trim "cap-alphabetic"
-        color $text.secondary
-        wrap #false
-        text-overflow ellipsis
+    style (.studio-console-search) {
+        width: 0px
+        min-width: 90px
+        height: $(density.input)
+        flex-grow: 1
+        padding-x: $(space.sm)
+        radius: $(radius.sm)
+        border-width: 1
+        border-color: $(border.control)
+        bg: $(surface.input)
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        line-height: 16px
+        text-box-trim: "cap-alphabetic"
+    }
+    style (.studio-console-search:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
+    }
+    style (.studio-console-filter) {
+        border-width: 1
+        border-color: $(border.control)
+    }
+    style (.studio-console-filter:checked) {
+        bg: $(accent.subtle)
+    }
+    style (.studio-console-filter:checked:hover) {
+        bg: mix($(accent.subtle), $(surface.hover), 0.35)
+    }
+    style (.studio-console-filter:checked:active) {
+        bg: mix($(accent.subtle), $(surface.pressed), 0.6)
+    }
+    style (.studio-console-control-text) {
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+        color: $(text.secondary)
+    }
+    style (.studio-console-entry) {
+        width: 100%
+        min-width: 0px
+        flex-direction: "column"
+        flex-shrink: 0
+        padding-x: $(space.lg)
+    }
+    style (.studio-console-entry:hover) {
+        bg: $(surface.hover)
+    }
+    style (.studio-console-empty) {
+        width: 100%
+        padding: $(space.lg)
+        color: $(text.secondary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+    }
+    style (.studio-console-line) {
+        display: "grid"
+        grid-template-columns: "64px 58px minmax(0, 1fr) 58px"
+        min-height: $(density.row)
+        column-gap: $(space.md)
+        align-items: "start"
+    }
+    style (.studio-console-column) {
+        height: $(density.row)
+        vertical-align: "center"
+        text-overflow: "ellipsis"
+    }
+    style (.studio-console-level[data-level="info"]) {
+        color: $(status.info)
+    }
+    style (.studio-console-level[data-level="warning"]) {
+        color: $(status.warning)
+    }
+    style (.studio-console-level[data-level="error"]) {
+        color: $(status.danger)
+    }
+    style (.studio-console-level[data-level="success"]) {
+        color: $(status.success)
+    }
+    style (.studio-console-repeat) {
+        text-align: "end"
+    }
+    style (.studio-console-message) {
+        height: $(density.row)
+        min-width: 0px
+        vertical-align: "center"
+        font-family: $(font.ui)
+        font-size: $(font.size-md)
+        text-box-trim: "cap-alphabetic"
+        color: $(text.primary)
+        wrap: false
+        text-overflow: "ellipsis"
+    }
+    style (.studio-console-detail) {
+        grid-row: 2
+        grid-column: "3 / 5"
+        height: 16px
+        min-width: 0px
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        color: $(text.secondary)
+        wrap: false
+        text-overflow: "ellipsis"
     }
 }
-
-template "LogSeverityFilter" {
-    param label
-    param checked
-    param counts #null
-
-    toggle id=severity-control part=filter bind:value="{checked}" ...rest {
-        box id=severity-toggle part=trigger class="studio-console-control studio-console-filter" \
-            aria-label="Show {label}" described-by="#totals" {
-            text value="{label}" class=studio-console-control-text \
-                color="{checked ? $text.primary : $text.secondary}" pointer-filter=ignore-tree
-            text id=totals part=severity-count class=studio-console-meta display="{counts != null ? 'flex' : 'none'}" \
-                value="{counts.raw}/{counts.groups}" aria-label="{counts.raw} entries in {counts.groups} groups" pointer-filter=ignore-tree
+template LogSeverityFilter {
+    param label: Value
+    param checked: Value @inout()
+    param counts: Value = null
+    param ...rest: Props
+    toggle &severity_control @part(filter) ...rest {
+        value <=> checked
+        box &severity_toggle @part(trigger) {
+            class: "studio-console-control studio-console-filter"
+            aria-label: f"Show {label}"
+            described-by: "#totals"
+            text {
+                value: label
+                class: "studio-console-control-text"
+                color: checked ? $(text.primary) : $(text.secondary)
+                pointer-filter: "ignore-tree"
+            }
+            text &totals @part(severity-count) {
+                class: "studio-console-meta"
+                display: counts != null ? "flex" : "none"
+                value: f"{counts.raw}/{counts.groups}"
+                aria-label: f"{counts.raw} entries in {counts.groups} groups"
+                pointer-filter: "ignore-tree"
+            }
         }
     }
 }
-
-export template "LogRow" {
-    param entry #null
-
-    state time: string = ""
-    state level: string = "info"
-    state message: string = ""
-    state repeats: int = 1
-    state detail: string = ""
-
-    box id=entry part=entry class=studio-console-entry ...rest {
-        box id=line class=studio-console-line {
-            text id=time part=time class="studio-console-meta studio-console-column" value="{entry.time ?? time}"
-            text id=level part=severity class="studio-console-meta studio-console-column studio-console-level" data-level="{entry.level ?? level}" \
-                value="{entry.level_label ?? ((entry.level ?? level) == 'error' ? 'Error' : (entry.level ?? level) == 'warning' ? 'Warn' : (entry.level ?? level) == 'success' ? 'Success' : 'Info')}"
-            text id=message part=message class=studio-console-message value="{entry.message ?? message}" selectable=#true
-            text id=repeats part=repeat class="studio-console-meta studio-console-column studio-console-repeat" \
-                value="{(entry.repeats ?? repeats) > 1 ? '×' : ''}{(entry.repeats ?? repeats) > 1 ? (entry.repeats ?? repeats) : ''}"
-            text id=detail part=detail class=studio-console-detail value="{entry.detail ?? detail}" \
-                display="{(entry.detail ?? detail) != '' ? 'flex' : 'none'}"
+export template LogRow {
+    param entry: Value = null
+    param ...rest: Props
+    state time: String = ""
+    state level: String = "info"
+    state message: String = ""
+    state repeats: Int = 1
+    state detail: String = ""
+    box &entry @part(entry) ...rest {
+        class: "studio-console-entry"
+        box &line {
+            class: "studio-console-line"
+            text &time @part(time) {
+                class: "studio-console-meta studio-console-column"
+                value: entry.time ?? time
+            }
+            text &level @part(severity) {
+                class: "studio-console-meta studio-console-column studio-console-level"
+                data-level: entry.level ?? level
+                value: entry.level_label ??((entry.level ?? level) == "error" ? "Error" :(entry.level ?? level) == "warning" ? "Warn" :(entry.level ?? level) == "success" ? "Success" : "Info")
+            }
+            text &message @part(message) {
+                class: "studio-console-message"
+                value: entry.message ?? message
+                selectable: true
+            }
+            text &repeats @part(repeat) {
+                class: "studio-console-meta studio-console-column studio-console-repeat"
+                value: f"{(entry.repeats ?? repeats) > 1 ? "×" : ""}{(entry.repeats ?? repeats) > 1 ? (entry.repeats ?? repeats) : ""}"
+            }
+            text &detail @part(detail) {
+                class: "studio-console-detail"
+                value: entry.detail ?? detail
+                display:(entry.detail ?? detail) != "" ? "flex" : "none"
+            }
         }
     }
 }
-
-export template "LogConsole" {
-    param label "Output"
-    param count #null
-    param rows #null
-    param clear_label "Clear"
-    param on_clear "fret-ui-studio.console.clear"
-    param view_height 120
-    param filters: bool = #true
-    param collapsible: bool = #false
-    param severity_counts #null
-    param new_count 0
-    param on_latest #null
-    param empty #false
-    param empty_label "No entries"
-
-    state search: string = ""
-    state info: bool = #true
-    state warning: bool = #true
-    state error: bool = #true
-    state success: bool = #true
-    state collapse: bool = #false
-    computed row_height $density.row
-
-    box id=console part=console class=studio-console ...rest {
-        box id=header part=header class="studio-panel-header studio-console-header" {
-            text id=title part=title class="studio-panel-title studio-console-title" value="{label}"
-            if "{count != null}" id=has-count {
-                text id=count part=count class="studio-console-meta studio-console-summary" value="{count}"
+export template LogConsole {
+    param label: String = "Output"
+    param count: Value = null
+    param rows: Value = null
+    param clear_label: String = "Clear"
+    param on_clear: Value = "fret-ui-studio.console.clear"
+    param view_height: Int = 120
+    param key_context: String = ""
+    param filters: Bool = true
+    param collapsible: Bool = false
+    param severity_counts: Value = null
+    param new_count: Int = 0
+    param on_latest: Value = null
+    param empty: Bool = false
+    param empty_label: String = "No entries"
+    param ...rest: Props
+    state search: String = ""
+    state info: Bool = true
+    state warning: Bool = true
+    state error: Bool = true
+    state success: Bool = true
+    state collapse: Bool = false
+    computed row_height: Value = $(density.row)
+    box &console @part(console) ...rest {
+        class: "studio-console"
+        key-context: key_context
+        box &header @part(header) {
+            class: "studio-panel-header studio-console-header"
+            text &title @part(title) {
+                class: "studio-panel-title studio-console-title"
+                value: label
             }
-            if "{new_count > 0 && on_latest != null}" id=has-new {
-                button id=new-entries part=new-entries class="studio-console-control studio-console-latest" \
-                    label="{new_count} new" aria-label="Show {new_count} new entries" aria-live=polite on-click="{on_latest}"
-            }
-            if "{on_clear != null}" id=clear-control {
-                button id=clear part=clear class=studio-console-control aria-label="{clear_label} {label}" on-click="{on_clear}" {
-                    icon "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7" stroke-width=2 \
-                        width=14 height=14 color=$text.secondary pointer-filter=ignore-tree
-                    text value="{clear_label}" class=studio-console-control-text pointer-filter=ignore-tree
+            if (count != null) @branch("has-count") {
+                text &count @part(count) {
+                    class: "studio-console-meta studio-console-summary"
+                    value: count
                 }
             }
-            slot tools id=slot-tools
+            if (new_count > 0 && on_latest != null) @branch("has-new") {
+                button &new_entries @part(new-entries) {
+                    class: "studio-console-control studio-console-latest"
+                    label: f"{new_count} new"
+                    aria-label: f"Show {new_count} new entries"
+                    aria-live: "polite"
+                    on click => emit (on_latest)()
+                }
+            }
+            if (on_clear != null) @branch("clear-control") {
+                button &clear @part(clear) {
+                    class: "studio-console-control"
+                    aria-label: f"{clear_label} {label}"
+                    on click => emit (on_clear)()
+                    icon {
+                        path: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"
+                        stroke-width: 2
+                        width: 14px
+                        height: 14px
+                        color: $(text.secondary)
+                        pointer-filter: "ignore-tree"
+                    }
+                    text {
+                        value: clear_label
+                        class: "studio-console-control-text"
+                        pointer-filter: "ignore-tree"
+                    }
+                }
+            }
+            slot tools @branch("slot-tools")
         }
-        if "{filters}" id=show-filters {
-            box id=filters part=filters class=studio-console-filters {
-                text_input id=search part=search class=studio-console-search aria-label="Search log messages" \
-                    placeholder="Search logs" bind:value="{search}" commit=change
-                use "LogSeverityFilter" id=info label="Info" checked="{info}" counts="{severity_counts.info}"
-                use "LogSeverityFilter" id=warning label="Warnings" checked="{warning}" counts="{severity_counts.warning}"
-                use "LogSeverityFilter" id=error label="Errors" checked="{error}" counts="{severity_counts.error}"
-                use "LogSeverityFilter" id=success label="Success" checked="{success}" counts="{severity_counts.success}"
-                if "{collapsible}" id=collapse-control {
-                    toggle id=collapse-control part=collapse bind:value="{collapse}" {
-                        box id=collapse part=trigger class="studio-console-control studio-console-filter" aria-label="Collapse repeated messages" {
-                            text value="Collapse" class=studio-console-control-text \
-                                color="{collapse ? $text.primary : $text.secondary}" pointer-filter=ignore-tree
+        if (filters) @branch("show-filters") {
+            box &filters @part(filters) {
+                class: "studio-console-filters"
+                text_input &search @part(search) {
+                    class: "studio-console-search"
+                    aria-label: "Search log messages"
+                    placeholder: "Search logs"
+                    value <=> search using change
+                }
+                LogSeverityFilter &info(label: "Info", checked: info, counts: severity_counts.info)
+                LogSeverityFilter &warning(
+                    label: "Warnings",
+                    checked: warning,
+                    counts: severity_counts.warning,
+                )
+                LogSeverityFilter &error(
+                    label: "Errors",
+                    checked: error,
+                    counts: severity_counts.error,
+                )
+                LogSeverityFilter &success(
+                    label: "Success",
+                    checked: success,
+                    counts: severity_counts.success,
+                )
+                if (collapsible) @branch("collapse-control") {
+                    toggle &collapse_control @part(collapse) {
+                        value <=> collapse
+                        box &collapse @part(trigger) {
+                            class: "studio-console-control studio-console-filter"
+                            aria-label: "Collapse repeated messages"
+                            text {
+                                value: "Collapse"
+                                class: "studio-console-control-text"
+                                color: collapse ? $(text.primary) : $(text.secondary)
+                                pointer-filter: "ignore-tree"
+                            }
                         }
                     }
                 }
             }
         }
-        if "{has_slot('viewport')}" id=external-viewport {
-            slot viewport id=slot-viewport merge-props=#true part=viewport bg=$surface.input \
-                width="100%" height=0 min-height=0 flex-grow=1 flex-direction=column clip-children=#true \
-                scroll-axis=vertical overscroll-behavior=contain overflow-anchor=none aria-label="{label}"
-        }
-        else-if "{has_slot('body')}" id=external-body {
-            slot body id=slot-body \
-                search="{search}" info="{info}" warning="{warning}" error="{error}" success="{success}" collapse="{collapse}"
-        }
-        else {
-            scroll_view id=entries part=viewport class=studio-console-well height="{view_height}" labelled-by="#title" {
-                slot default id=slot-default search="{search}" info="{info}" warning="{warning}" error="{error}" success="{success}" {
-                    for id=log-items item=entry in="{rows}" key=id {
-                        if "{!filters || ((entry.level == 'error' ? error : entry.level == 'warning' ? warning : entry.level == 'success' ? success : info) && contains(lower(entry.message ?? ''), lower(trim(search))))}" id=matches-filters {
-                            use "LogRow" id=entry entry="{entry}"
+        if (has_slot("viewport")) @branch("external-viewport") {
+            slot viewport(merge: true, part: viewport) @branch("slot-viewport") {
+                bg: $(surface.input)
+                width: 100%
+                height: 0px
+                min-height: 0px
+                flex-grow: 1
+                flex-direction: "column"
+                clip-children: true
+                scroll-axis: "vertical"
+                overscroll-behavior: "contain"
+                overflow-anchor: "none"
+                aria-label: label
+            }
+        } else if (has_slot("body")) @branch("external-body") {
+            slot body(
+                search: search,
+                info: info,
+                warning: warning,
+                error: error,
+                success: success,
+                collapse: collapse,
+            ) @branch("slot-body")
+        } else {
+            scroll_view &entries @part(viewport) {
+                class: "studio-console-well"
+                height: view_height
+                labelled-by: "#title"
+                slot default(
+                    search: search,
+                    info: info,
+                    warning: warning,
+                    error: error,
+                    success: success,
+                ) @branch("slot-default") {
+                    for entry in (rows) key (entry.id) @branch("log-items") {
+                        if (!filters ||((entry.level == "error" ? error : entry.level == "warning" ? warning : entry.level == "success" ? success : info) && contains(
+                            lower(entry.message ?? ""),
+                            lower(trim(search)),
+                        ))) @branch("matches-filters") {
+                            LogRow &entry(entry: entry)
                         }
                     }
                 }
             }
         }
-        if "{empty || (rows != null && len(rows) == 0 && !has_slot('viewport') && !has_slot('body') && !has_slot('default'))}" id=console-is-empty {
-            slot empty id=slot-empty {
-                text id=console-empty part=empty class=studio-console-empty value="{empty_label}"
+        if (empty ||(rows != null && len(rows) == 0 && !has_slot("viewport") && !has_slot("body") && !has_slot(
+            "default",
+        ))) @branch("console-is-empty") {
+            slot empty @branch("slot-empty") {
+                text &console_empty @part(empty) {
+                    class: "studio-console-empty"
+                    value: empty_label
+                }
             }
         }
     }

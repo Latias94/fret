@@ -1,57 +1,105 @@
+@fret(1)
+
 import "inspector_section.fret"
 import "outliner_row.fret"
-
-style ".studio-outliner" { width "100%"; min-height 0; flex-direction column; bg $surface.raised; }
-style ".studio-outline-scroll" { width "100%"; min-height 0; flex-direction column; bg $surface.input; overscroll-behavior contain; }
-style ".studio-outline-branch" { width "100%"; flex-direction column; }
-style ".studio-outliner-empty" { padding $space.md; color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
-
-export template "TreeOutliner" {
-    param label "Outliner"
-    param selection
-    param selection_mode "multiple"
-    param row-template "TreeOutlinerRow"
-    param view_height 120
-    param fill: bool = "{view_height == pct(100) || view_height == '100%'}"
-    param drag_kind #null
-    param on_select #null
-    param on_expand #null
-    param on_activate #null
-    param on_rename #null
-    param on_delete #null
-    param on_drop #null
-    param empty #false
-    param empty_label "No items"
-
-    box id=outliner part=outliner class=studio-outliner \
-        height="{fill ? px(0) : null}" flex-grow="{fill ? 1 : 0}" ...rest {
-        box id=header part=header class=studio-panel-header {
-            text id=title part=title class=studio-panel-title value="{label}"
-            slot tools id=slot-tools
+style (.studio-outliner) {
+    width: 100%
+    min-height: 0px
+    flex-direction: "column"
+    bg: $(surface.raised)
+}
+style (.studio-outline-scroll) {
+    width: 100%
+    min-height: 0px
+    flex-direction: "column"
+    bg: $(surface.input)
+    overscroll-behavior: "contain"
+}
+style (.studio-outline-branch) {
+    width: 100%
+    flex-direction: "column"
+}
+style (.studio-outliner-empty) {
+    padding: $(space.md)
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+}
+export template TreeOutliner {
+    param label: String = "Outliner"
+    param key_context: String = ""
+    param selection: Value @inout()
+    param selection_mode: String = "multiple"
+    param row_template: String = "TreeOutlinerRow"
+    param view_height: Int = 120
+    param fill: Bool = view_height == 100% || view_height == "100%"
+    param drag_kind: Value = null
+    param on_select: Value = null
+    param on_expand: Value = null
+    param on_activate: Value = null
+    param on_rename: Value = null
+    param on_delete: Value = null
+    param on_drop: Value = null
+    param empty: Bool = false
+    param empty_label: String = "No items"
+    param ...rest: Props
+    box &outliner @part(outliner) ...rest {
+        class: "studio-outliner"
+        height: fill ? 0px : null
+        flex-grow: fill ? 1 : 0
+        box &header @part(header) {
+            class: "studio-panel-header"
+            text &title @part(title) {
+                class: "studio-panel-title"
+                value: label
+            }
+            slot tools @branch("slot-tools")
         }
-        tree_view id=outline part=outline class=studio-outline-branch labelled-by="#title" \
-            height="{fill ? px(0) : view_height}" flex-grow="{fill ? 1 : 0}" min-height=0 \
-            row-height=$density.row indentation="{$space.xl + $space.sm}" drag-kind="{drag_kind}" \
-            selection-mode="{selection_mode}" bind:value="{selection}" row-template="{row-template}" \
-            on-select="{on_select}" on-expand="{on_expand}" on-activate="{on_activate}" \
-            on-rename="{on_rename}" on-delete="{on_delete}" on-drop="{on_drop}" {
-            scroll_view id=rows part=viewport class=studio-outline-scroll height="100%" focusable=#false {
-                if "{empty}" id=outline-is-empty {
-                    slot empty id=slot-empty {
-                        text id=outline-empty part=empty class=studio-outliner-empty value="{empty_label}"
+        tree_view &outline @part(outline) {
+            class: "studio-outline-branch"
+            labelled-by: "#title"
+            height: fill ? 0px : view_height
+            flex-grow: fill ? 1 : 0
+            min-height: 0px
+            row-height: $(density.row)
+            indentation: $(space.xl) + $(space.sm)
+            drag-kind: drag_kind
+            selection-mode: selection_mode
+            value <=> selection
+            row-template: row_template
+            key-context: key_context
+            on-select: on_select
+            on-expand: on_expand
+            on-activate: on_activate
+            on-rename: on_rename
+            on-delete: on_delete
+            on-drop: on_drop
+            scroll_view &rows @part(viewport) {
+                class: "studio-outline-scroll"
+                height: 100%
+                focusable: false
+                if (empty) @branch("outline-is-empty") {
+                    slot empty @branch("slot-empty") {
+                        text &outline_empty @part(empty) {
+                            class: "studio-outliner-empty"
+                            value: empty_label
+                        }
                     }
                 }
-                host_slot id=outliner-content part=content width="100%" flex-direction=column
+                host_slot &outliner_content @part(content) {
+                    width: 100%
+                    flex-direction: "column"
+                }
             }
         }
     }
 }
-
 export template TreeOutlinerRow {
-    state row_key ""
-    state label ""
-
-    box width="100%" height=$density.row {
-        use OutlinerRow id=row label="{label}"
+    state row_key: String = ""
+    state label: String = ""
+    box {
+        width: 100%
+        height: $(density.row)
+        OutlinerRow &row(label: label)
     }
 }

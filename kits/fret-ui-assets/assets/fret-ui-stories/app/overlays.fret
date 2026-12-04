@@ -1,0 +1,35 @@
+// fret-story {"schema": 1, "id": "app.overlays", "title": "App overlays", "symbols": ["AlertDialog", "CommandPalette", "ContextMenu", "Button", "Submenu", "ToastViewport", "Toast"], "viewport": [720, 760]}
+@fret(1)
+
+import "@fret-ui/app/index.fret"
+import "@fret-ui/app/themes/light.fret"
+
+state alert_open: Bool = false
+state toast_open: Bool = true
+state commands: List<Value> = [
+    { id: "save", label: "Save draft" },
+    { id: "export", label: "Export" },
+]
+
+export template Story {
+    box {
+        width: 100%
+        padding: 24px
+        gap: 12px
+        flex-direction: "column"
+        bg: $(surface.base)
+        AlertDialog(open <=> alert_open, title: "Remove draft?")
+        CommandPalette(open: true, presentation: "embedded", items: commands)
+        ContextMenu(items: commands) {
+            slot default {
+                Button(label: "Project actions")
+            }
+            slot items {
+                Submenu(item: { id: "view", label: "View", items: commands })
+            }
+        }
+        ToastViewport {
+            Toast(open <=> toast_open, title: "Draft saved")
+        }
+    }
+}

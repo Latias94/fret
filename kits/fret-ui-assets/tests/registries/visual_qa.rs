@@ -34,11 +34,21 @@ fn mount(registry: &'static str, theme: &str, body: &str, store: DataStore) -> F
     let [width, height] = SIZE;
     let source = format!(
         r#"
+        @fret(1)
+
         import "@fret-ui/{registry}/index.fret"
         import "@fret-ui/{registry}/themes/{theme}.fret"
+        action open_overlay() @host-action("open.overlay")
+        action login_submit() @host-action("login.submit")
         template Fixture {{
-            box id=canvas width={width} height={height} padding=20 gap=12 flex-direction=column \
-                align-items=start bg=$surface.base {{
+            box &canvas {{
+                width: {width}px
+                height: {height}px
+                padding: 20px
+                gap: 12px
+                flex-direction: "column"
+                align-items: "start"
+                bg: $(surface.base)
                 {body}
             }}
         }}
@@ -294,19 +304,39 @@ fn contains_ink(cell: Rect, ink: Rect) -> bool {
 #[test]
 fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
     const BODY: &str = r#"
-        use DataTable width=264 viewport_height=30 columns="{columns}" rows="{rows}" {
-            slot header { text "Exports" id=table-title color=$text.primary font-size=$font.size-md; }
+    DataTable(width: 264, viewport_height: 30, columns: columns, rows: rows) {
+        slot header {
+            text &table_title {
+                value: "Exports"
+                color: $(text.primary)
+                font-size: $(font.size-md)
+            }
         }
-        use DataGrid width=264 viewport_height=56 tile_width=106 {
-            slot tile {
-                box id=tile-a class=app-data-grid-tile width=106 height=54 {
-                    text "Atlas" id=atlas color=$text.primary font-size=$font.size-md
+    }
+    DataGrid(width: 264, viewport_height: 56, tile_width: 106) {
+        slot tile {
+            box &tile_a {
+                class: "app-data-grid-tile"
+                width: 106px
+                height: 54px
+                text &atlas {
+                    value: "Atlas"
+                    color: $(text.primary)
+                    font-size: $(font.size-md)
                 }
-                box id=tile-b class=app-data-grid-tile width=106 height=54 {
-                    text "Meshes" id=meshes color=$text.primary font-size=$font.size-md
+            }
+            box &tile_b {
+                class: "app-data-grid-tile"
+                width: 106px
+                height: 54px
+                text &meshes {
+                    value: "Meshes"
+                    color: $(text.primary)
+                    font-size: $(font.size-md)
                 }
             }
         }
+    }
     "#;
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
@@ -324,8 +354,8 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
         );
         let mut ui = mount("app", theme, BODY, store);
         settle(&mut ui);
-        let table = bounds(&ui, "data-table");
-        let grid = bounds(&ui, "data-grid");
+        let table = bounds(&ui, "data_table");
+        let grid = bounds(&ui, "data_grid");
         let panels = [table, grid].map(|panel| {
             let radius = quad(&ui, panel).2.unwrap().corners.top_left;
             assert_eq!(radius, 10.0, "{theme}");
@@ -334,17 +364,17 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
         // Distinct ink identifies each complete run regardless of where it lands.
         let labels = [
             (
-                "table-title",
+                "table_title",
                 "Exports",
                 Color::from_srgb8(16, 114, 236, 255),
             ),
             (
-                "data-table-column",
+                "data_table_column",
                 "File",
                 Color::from_srgb8(216, 70, 32, 255),
             ),
             (
-                "data-table-cell",
+                "data_table_cell",
                 "AtlasPreview",
                 Color::from_srgb8(24, 142, 78, 255),
             ),
@@ -382,14 +412,14 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
                 );
             }
         }
-        for tile in ["tile-a", "tile-b"] {
+        for tile in ["tile_a", "tile_b"] {
             let tile = bounds(&ui, tile);
             assert!(tile.x >= grid.x + 9.0 && tile.y >= grid.y + 9.0);
             assert_eq!(grid.intersection(tile), Some(tile));
         }
         assert_eq!(
             ui.tree
-                .semantic_node(keyed(&ui, "data-table"))
+                .semantic_node(keyed(&ui, "data_table"))
                 .unwrap()
                 .role,
             SemanticsRole::Table
@@ -406,11 +436,11 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
             let clipped_blank = pixels::capture(&mut gpu, &ui);
             for key in [
                 "data-table",
-                "data-table-viewport",
+                "data_table_viewport",
                 "data-grid",
-                "data-grid-viewport",
-                "tile-a",
-                "tile-b",
+                "data_grid_viewport",
+                "tile_a",
+                "tile_b",
             ] {
                 let node = keyed(&ui, key);
                 ui.tree
@@ -469,14 +499,14 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         let number = store.path("number");
         assert!(store.set(number, 12.0.into()));
         let control = if registry == "app" {
-            r#"use Button label="Apply" variant=outline width=136"#
+            r#"Button(label: "Apply", variant: "outline", width: 136)"#
         } else {
-            r#"use ScrubNumber target="{number}" width=136"#
+            r#"ScrubNumber(target: number, width: 136)"#
         };
         let body = SURFACES
             .map(|surface| {
                 format!(
-                    "box id={surface} bg=$surface.{surface} padding=10 width=220 {{ {control}; }}"
+                    "box &{surface} {{ bg: $(surface.{surface}); padding: 10px; width: 220px; {control}; }}"
                 )
             })
             .join("\n");
@@ -699,7 +729,7 @@ fn visual_qa_disabled_button_contrast() {
     let body = VARIANTS
         .map(|variant| {
             format!(
-                r#"use Button label="MMMM {variant}" variant={variant} disabled=#true width=172"#,
+                r#"Button(label: "MMMM {variant}", variant: "{variant}", disabled: true, width: 172)"#,
             )
         })
         .join("\n");
@@ -778,11 +808,12 @@ fn visual_qa_keyboard_and_gamepad_focus_rings() {
         "app",
         "high-contrast",
         r#"
-        box gap=24 {
-            use Button label="First" variant=outline
-            use Button label="Second" variant=outline
+        box {
+            gap: 24px
+            Button(label: "First", variant: "outline")
+            Button(label: "Second", variant: "outline")
         }
-    "#,
+        "#,
         DataStore::new(),
     );
     settle(&mut ui);
@@ -874,16 +905,28 @@ fn visual_qa_deterministic_motion_clock_and_work_budget() {
         "app",
         "dark",
         r#"
-        use Switch checked="{checked}"
-        use Dialog open="{open}" title="Build settings"
-        text_input id=edited value="A" width=150 height=32 color=$text.primary bg=$surface.raised
-        text_input id=sibling value="Neighbor" width=150 height=32 color=$text.primary bg=$surface.raised
-    "#,
+        Switch(checked: checked)
+        Dialog(open: open, title: "Build settings")
+        text_input &edited {
+            value: "A"
+            width: 150px
+            height: 32px
+            color: $(text.primary)
+            bg: $(surface.raised)
+        }
+        text_input &sibling {
+            value: "Neighbor"
+            width: 150px
+            height: 32px
+            color: $(text.primary)
+            bg: $(surface.raised)
+        }
+        "#,
         store,
     );
     settle(&mut ui);
-    let panel = ui.tree.find_by_key(ui.root(), "dialog-panel").unwrap();
-    let thumb = |ui: &FretTester| bounds(ui, "switch-thumb");
+    let panel = ui.tree.find_by_key(ui.root(), "dialog_panel").unwrap();
+    let thumb = |ui: &FretTester| bounds(ui, "switch_thumb");
     let opacity = |ui: &FretTester| ui.tree.style(panel).unwrap().opacity;
     let start = thumb(&ui).x;
     let initial_nodes = ui.tree.len();
@@ -950,7 +993,7 @@ fn visual_qa_deterministic_motion_clock_and_work_budget() {
                 pixels::srgb(composite_over(fading_fill, backdrop)),
             );
         }
-        let track = bounds(&ui, "switch-track");
+        let track = bounds(&ui, "switch_track");
         assert!(!pixels::region(&mid_image, track).eq(pixels::region(&terminal_image, track)));
     }
 
@@ -1053,20 +1096,23 @@ fn visual_qa_rtl_presentation_and_mirroring() {
         "app",
         "light",
         r#"
-        use Switch checked="{checked}" width=148
-        box width=220 { use Select items="{options}" value="{chosen}"; }
-    "#,
+        Switch(checked: checked, width: 148)
+        box {
+            width: 220px
+            Select(items: options, value: chosen)
+        }
+        "#,
         store,
     );
     app.tree
         .set_root_language(Direction::Rtl, Some("ar".into()));
     settle(&mut app);
-    let track = bounds(&app, "switch-track");
-    let thumb = bounds(&app, "switch-thumb");
+    let track = bounds(&app, "switch_track");
+    let thumb = bounds(&app, "switch_thumb");
     assert!(thumb.x > track.x && thumb.x + thumb.width < center(track)[0] + 1.0);
     assert_eq!(track.intersection(thumb), Some(thumb));
     assert_eq!(center(thumb)[1], center(track)[1]);
-    let trigger = keyed(&app, "select-trigger");
+    let trigger = keyed(&app, "select_trigger");
     let icon = app
         .tree
         .children(trigger)
@@ -1075,7 +1121,7 @@ fn visual_qa_rtl_presentation_and_mirroring() {
         .find(|&node| matches!(app.tree.kind(node), Some(NodeKind::Icon(_))))
         .unwrap();
     let arrow = visual(&app, icon);
-    let label = bounds(&app, "select-value");
+    let label = bounds(&app, "select_value");
     let trigger_bounds = visual(&app, trigger);
     assert!(arrow.x + arrow.width <= label.x);
     assert_eq!(center(arrow)[1], center(trigger_bounds)[1]);
@@ -1091,9 +1137,9 @@ fn visual_qa_rtl_presentation_and_mirroring() {
         "studio",
         "light",
         r#"
-        use TreeOutliner width=240 selection="{gallery.outliner_selection}"
-        use Breadcrumb items="{breadcrumbs}"
-    "#,
+        TreeOutliner(width: 240, selection: gallery.outliner_selection)
+        Breadcrumb(items: breadcrumbs)
+        "#,
         store,
     );
     studio
@@ -1165,59 +1211,60 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
     let cases = [
         (
             "app",
-            "dialog-panel",
-            "dialog-title",
+            "dialog_panel",
+            "dialog_title",
             LayerKind::Modal,
-            r#"
-            use Dialog open="{open}" title="Export settings" on_open="open.overlay"
-        "#,
+            r#"Dialog(open: open, title: "Export settings", on_open: "open.overlay")"#,
         ),
         (
             "app",
-            "menu-panel",
-            "menu-option-label",
+            "menu_panel",
+            "menu_option_label",
             LayerKind::Menu,
-            r#"
-            use Menu items="{commands}"
-        "#,
+            r#"Menu(items: commands)"#,
         ),
         (
             "app",
-            "select-options",
-            "select-option-label",
+            "select_options",
+            "select_option_label",
             LayerKind::Popover,
             r#"
-            box width=220 { use Select label="Profiles" items="{options}" value="{chosen}" max_popup_height=112; }
-        "#,
+            box {
+                width: 220px
+                Select(label: "Profiles", items: options, value: chosen, max_popup_height: 112)
+            }
+            "#,
         ),
         (
             "studio",
-            "context-panel",
+            "context_panel",
             "label",
             LayerKind::Menu,
             r#"
-            use ContextMenu open="{open}" items="{commands}" on_open="open.overlay" {
-                slot target { button id=context-source label="Scene" width=80 height=28; }
+            ContextMenu(open: open, items: commands, on_open: open_overlay) {
+                slot target {
+                    button &context_source {
+                        label: "Scene"
+                        width: 80px
+                        height: 28px
+                    }
+                }
             }
-        "#,
+            "#,
         ),
         (
             "app",
             "",
             "",
             LayerKind::Tooltip,
-            r#"
-            use Tooltip message="Export this scene"
-        "#,
+            r#"Tooltip(message: "Export this scene")"#,
         ),
         (
             "studio",
-            "color-picker-panel",
-            "hex-label",
+            "color_picker_panel",
+            "hex_label",
             LayerKind::Popover,
-            r#"
-            use ColorPickerPopover open="{open}" sv_material="{sv_material}" on_open="open.overlay"
-        "#,
+            r#"ColorPickerPopover(open: open, sv_material: sv_material, on_open: "open.overlay")"#,
         ),
     ];
     #[cfg(feature = "registry-goldens")]
@@ -1258,11 +1305,11 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
         #[cfg(feature = "registry-goldens")]
         let before = pixels::capture(&mut gpu, &ui);
         match panel_key {
-            "dialog-panel" => click(&mut ui, "dialog-trigger"),
-            "menu-panel" => click(&mut ui, "menu-trigger"),
-            "select-options" => click(&mut ui, "select-trigger"),
-            "context-panel" => {
-                click(&mut ui, "context-source");
+            "dialog_panel" => click(&mut ui, "dialog_trigger"),
+            "menu_panel" => click(&mut ui, "menu_trigger"),
+            "select_options" => click(&mut ui, "select_trigger"),
+            "context_panel" => {
+                click(&mut ui, "context_source");
                 key(
                     &mut ui,
                     KeyCode::Function(10),
@@ -1272,14 +1319,14 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
                     },
                 );
             }
-            "color-picker-panel" => ui
+            "color_picker_panel" => ui
                 .click(
                     &Finder::Label("Color").and(Finder::Role(SemanticsRole::Button)),
                     true,
                 )
                 .unwrap(),
             _ => {
-                ui.hover(&Finder::Key("tooltip-trigger"), true).unwrap();
+                ui.hover(&Finder::Key("tooltip_trigger"), true).unwrap();
                 ui.pump(Duration::from_millis(200)).unwrap();
                 assert_eq!(ui.tree.surface_layers(ui.root()).count(), 0);
                 ui.pump(Duration::from_millis(300)).unwrap();
@@ -1287,7 +1334,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
         }
         let context_point = if matches!(
             panel_key,
-            "dialog-panel" | "context-panel" | "color-picker-panel"
+            "dialog_panel" | "context_panel" | "color_picker_panel"
         ) {
             let output = ui.take_output();
             let [UiAction::Trigger { action, point, .. }] = output.actions.as_slice() else {
@@ -1314,7 +1361,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             assert_eq!(layer.root, keyed(&ui, panel_key));
         }
         let label = match panel_key {
-            "select-options" => {
+            "select_options" => {
                 let option = only(
                     &ui,
                     Finder::Label("Profile 0").and(Finder::Role(SemanticsRole::Option)),
@@ -1347,7 +1394,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
         let overlay = command_index(panel, fill);
         assert!(backdrop < overlay);
         match panel_key {
-            "dialog-panel" => {
+            "dialog_panel" => {
                 assert_eq!(
                     layer.placement_target,
                     Some(PlacementTarget::ViewportCenter)
@@ -1357,19 +1404,19 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
                 assert!((x - cx).abs() <= 0.5 && (y - cy).abs() <= 0.5);
                 let scrim = command_index(canvas, layer.scrim_color);
                 assert!(backdrop < scrim && scrim < overlay);
-                assert_eq!(ui.tree.focused(), Some(keyed(&ui, "dialog-cancel")));
+                assert_eq!(ui.tree.focused(), Some(keyed(&ui, "dialog_cancel")));
             }
-            "select-options" => {
-                assert_eq!(panel.width, bounds(&ui, "select-trigger").width);
-                let scroll = keyed(&ui, "scroll-area-viewport");
+            "select_options" => {
+                assert_eq!(panel.width, bounds(&ui, "select_trigger").width);
+                let scroll = keyed(&ui, "scroll_area_viewport");
                 assert!(ui.tree.scroll_limit(scroll)[1] > 0.0);
             }
-            "context-panel" => assert_eq!(
+            "context_panel" => assert_eq!(
                 layer.placement_target,
                 context_point.map(PlacementTarget::Point)
             ),
-            "color-picker-panel" => {
-                let [sv, hue] = ["color-picker-sv-material", "color-picker-hue-material"]
+            "color_picker_panel" => {
+                let [sv, hue] = ["color_picker_sv_material", "color_picker_hue_material"]
                     .map(|name| bounds(&ui, name));
                 let payload = |region| {
                     commands()
@@ -1409,7 +1456,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
                     .any(|pixel| pixels::contrast_ratio(pixel, background) >= 2.0)
             );
             assert!(!pixels::region(&image, ink).eq(pixels::region(&before, ink)));
-            if panel_key == "color-picker-panel" {
+            if panel_key == "color_picker_panel" {
                 pixels::assert_color_picker(&ui, &image);
             }
         }
@@ -1419,15 +1466,15 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             assert!(ui.tree.surface_layers(ui.root()).next().is_none());
             key(&mut ui, KeyCode::Tab, Modifiers::default());
             ui.pump(Duration::ZERO).unwrap();
-            assert_eq!(ui.tree.focused(), Some(keyed(&ui, "tooltip-trigger")));
+            assert_eq!(ui.tree.focused(), Some(keyed(&ui, "tooltip_trigger")));
             assert!(
                 ui.tree
                     .surface_layers(ui.root())
                     .any(|shown| shown.root == layer.root && shown.kind == LayerKind::Tooltip)
             );
         }
-        if panel_key == "select-options" {
-            let scroll = keyed(&ui, "scroll-area-viewport");
+        if panel_key == "select_options" {
+            let scroll = keyed(&ui, "scroll_area_viewport");
             assert!(
                 ui.dispatch(InputEvent::Wheel {
                     id: PointerId::Mouse,
@@ -1455,10 +1502,14 @@ fn gpu_app_modal_scrim_composites_in_linear_light() {
         let mut ui = mount(
             "app",
             theme,
-            r##"
-            box width=128 height=128 bg="#A0A0A0"
-            use Dialog open="{open}" title="Export settings"
-            "##,
+            r#"
+            box {
+                width: 128px
+                height: 128px
+                bg: #A0A0A0
+            }
+            Dialog(open: open, title: "Export settings")
+            "#,
             store,
         );
         settle(&mut ui);
@@ -1494,13 +1545,13 @@ fn gpu_app_empty_input_placeholder_glyphs_meet_contrast_targets() {
             "app",
             theme,
             r#"
-            use Input width=260 value="{empty_value}" placeholder="{hint}"
-            use SearchInput width=260 query="{empty_value}" placeholder="{hint}"
+            Input(width: 260, value: empty_value, placeholder: hint)
+            SearchInput(width: 260, query: empty_value, placeholder: hint)
             "#,
             store,
         );
         settle(&mut ui);
-        let keys = ["input", "search-input"];
+        let keys = ["input", "search_input"];
         let areas = keys.map(|key| content(&ui, keyed(&ui, key)));
         let blank = pixels::capture(&mut gpu, &ui);
         assert!(ui.store.set(placeholder, text("Search previews")));
@@ -1526,19 +1577,40 @@ fn visual_qa_nested_scroll_area_isolated() {
         "app",
         "light",
         r#"
-        scroll_view id=outer width=240 height=192 flex-direction=column scroll-axis=vertical overscroll-behavior=auto {
-            box height=112 flex-shrink=0
-            use ScrollArea width=200 height=80 flex-shrink=0 {
-                box width="100%" height=240 flex-shrink=0 bg=$surface.elevated
+        scroll_view &outer {
+            width: 240px
+            height: 192px
+            flex-direction: "column"
+            scroll-axis: "vertical"
+            overscroll-behavior: "auto"
+            box {
+                height: 112px
+                flex-shrink: 0
             }
-            box height=208 flex-shrink=0
+            box {
+                width: 200px
+                height: 80px
+                flex-shrink: 0
+                ScrollArea() {
+                    box {
+                        width: 100%
+                        height: 240px
+                        flex-shrink: 0
+                        bg: $(surface.elevated)
+                    }
+                }
+            }
+            box {
+                height: 208px
+                flex-shrink: 0
+            }
         }
         "#,
         DataStore::new(),
     );
     settle(&mut ui);
     let outer = keyed(&ui, "outer");
-    let inner = keyed(&ui, "scroll-area-viewport");
+    let inner = keyed(&ui, "scroll_area_viewport");
     assert_eq!(
         ui.tree.style(inner).unwrap().overscroll_behavior,
         OverscrollBehavior::Contain
@@ -1570,7 +1642,14 @@ fn visual_qa_nested_scroll_area_isolated() {
         assert!(outside.contains(point[0], point[1]));
         for _ in 0..2 {
             wheel(&mut ui, point, delta);
-            assert_eq!(ui.tree.scroll_offset(inner), [0.0, edge]);
+            assert_eq!(
+                ui.tree.scroll_offset(inner),
+                [0.0, edge],
+                "hit {:?}; inner {:?}; outer {:?}; wheel at {point:?}; inner limit {inner_end}",
+                ui.tree.hit_test(ui.root(), point),
+                visual(&ui, inner),
+                visual(&ui, outer)
+            );
             assert_eq!(ui.tree.scroll_offset(outer), baseline);
         }
         wheel(&mut ui, [outside.x + outside.width - 8.0, point[1]], delta);
@@ -1587,16 +1666,16 @@ fn visual_qa_password_input_symmetric_inset() {
         let mut ui = mount(
             "app",
             theme,
-            r#"use PasswordInput width=260 on_submit="login.submit""#,
+            r#"PasswordInput(width: 260, on_submit: login_submit)"#,
             DataStore::new(),
         );
         settle(&mut ui);
         let frame = ui
             .tree
-            .box_model(keyed(&ui, "password-frame"))
+            .box_model(keyed(&ui, "password_frame"))
             .unwrap()
             .padding;
-        let submit = keyed(&ui, "password-submit");
+        let submit = keyed(&ui, "password_submit");
         let button = visual(&ui, submit);
         let insets = [
             button.y - frame.y,
@@ -1706,12 +1785,22 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
             "fixture.fret",
             format!(
                 r#"
+                @fret(1)
+
                 import "@fret-ui/studio/components/workbench_inspector.fret"
                 import "@fret-ui/studio/themes/{theme}.fret"
                 template Fixture {{
-                    box width="100%" height="100%" padding=20 align-items=start bg=$surface.base {{
-                        box width=368 height=344 flex-direction=column {{
-                            use PropertyInspector
+                    box {{
+                        width: 100%
+                        height: 100%
+                        padding: 20px
+                        align-items: "start"
+                        bg: $(surface.base)
+                        box {{
+                            width: 368px
+                            height: 344px
+                            flex-direction: "column"
+                            PropertyInspector()
                         }}
                     }}
                 }}
@@ -1727,7 +1816,7 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
             )
             .unwrap(),
         );
-        let inspector = keyed(&ui, "property-inspector");
+        let inspector = keyed(&ui, "property_inspector");
         let mut controller = InspectorController::default();
         controller.set_selection(DocumentId(1), [TargetId(1)]);
         controller.refresh(&InspectorScene);
@@ -1742,7 +1831,7 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
         let panel = visual(&ui, inspector);
         assert_eq!(panel.width, 368.0, "{theme}");
 
-        let editor = keyed(&ui, "property-text");
+        let editor = keyed(&ui, "property_text");
         assert_eq!(
             ui.tree.kind(editor),
             Some(&NodeKind::Text("Sector 0001".into()))
@@ -1919,8 +2008,8 @@ fn visual_qa_password_input_zero_plaintext_audit() {
     assert_eq!(ui.tree.copy_selection(root), None);
     assert_eq!(ui.tree.cut_selection(root, ChangeSource::Keyboard), None);
     assert_eq!(ui.tree.text_edit(input).unwrap().draft(), SENTINEL);
-    let label = keyed(&ui, "field-label");
-    let description = keyed(&ui, "field-hint");
+    let label = keyed(&ui, "field_label");
+    let description = keyed(&ui, "field_hint");
     let public = ui.snapshot();
     let editor = public.nodes.iter().find(|node| node.id == input).unwrap();
     assert!(editor.semantics.flags.contains(SemanticsFlags::SECRET));
@@ -1963,7 +2052,7 @@ fn typed_password(password: &str) -> (FretTester, NodeId) {
     let mut ui = mount(
         "app",
         "light",
-        r#"use PasswordInput label="Account password" description="Required to unlock" on_submit="login.submit""#,
+        r#"PasswordInput(label: "Account password", description: "Required to unlock", on_submit: login_submit)"#,
         DataStore::new(),
     );
     settle(&mut ui);
@@ -2022,13 +2111,32 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
 
     const URI: &str = "visual-qa-reload.fret";
     const GOOD: &str = r#"
-        import "@fret-ui/app/themes/light.fret"
-        template Fixture {
-            box id=canvas width=512 height=384 bg=$surface.base padding=20 padding-top=210 gap=16 flex-direction=column {
-                text_input id=editor value="Draft" width=200 height=32 bg=$surface.elevated color=$text.primary commit=enter
-                text "Before" id=status color=$text.primary
+    @fret(1)
+
+    import "@fret-ui/app/themes/light.fret"
+    template Fixture {
+        box &canvas {
+            width: 512px
+            height: 384px
+            bg: $(surface.base)
+            padding: 20px
+            padding-top: 210px
+            gap: 16px
+            flex-direction: "column"
+            text_input &editor {
+                value: "Draft"
+                width: 200px
+                height: 32px
+                bg: $(surface.elevated)
+                color: $(text.primary)
+                commit: "enter"
+            }
+            text &status {
+                value: "Before"
+                color: $(text.primary)
             }
         }
+    }
     "#;
     const BAD_LINE: &str = r#"state "broken" 180ms"#;
     let mut assets = super::Pack::read("app");
@@ -2068,7 +2176,7 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
     };
     let diagnostic = live.banner_diagnostic().unwrap();
     assert_eq!(diagnostic.message, error.diagnostics[0].message);
-    assert_eq!(diagnostic.location().to_string(), format!("{URI}:2:16"));
+    assert_eq!(diagnostic.location().to_string(), format!("{URI}:2:1"));
     assert_eq!(diagnostic.snippet, BAD_LINE);
     assert_eq!(diagnostic.source().revision(), Some(2));
     ui.pump(Duration::ZERO).unwrap();
@@ -2293,8 +2401,8 @@ mod pixels {
         let mut picker = ColorPicker::new(Color::from_linear(1.0, 0.0, 0.0, 1.0)).unwrap();
         picker.set_plane(ColorPlane::Sv);
 
-        let plane = super::bounds(ui, "color-picker-sv-material");
-        let hue = super::bounds(ui, "color-picker-hue-material");
+        let plane = super::bounds(ui, "color_picker_sv_material");
+        let hue = super::bounds(ui, "color_picker_hue_material");
         let physical_center = |point: [f32; 2]| point.map(|v| ((v * SCALE).floor() + 0.5) / SCALE);
         let point = physical_center(super::center(plane));
         let saturation = (point[0] - plane.x) / plane.width;

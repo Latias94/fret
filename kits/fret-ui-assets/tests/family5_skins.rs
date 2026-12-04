@@ -22,6 +22,8 @@ use fret_test::{FretTester, ddmin};
 use fret_ui_assets::BuiltinAssetProvider;
 
 const OFFICIAL: &str = r##"
+@fret(1)
+
 import "@fret-ui/app/themes/light.fret"
 import "@fret-ui/app/components/accordion.fret"
 import "@fret-ui/app/components/button.fret"
@@ -31,197 +33,433 @@ import "@fret-ui/app/components/radio_group.fret"
 import "@fret-ui/app/components/switch.fret"
 import "@fret-ui/app/components/tabs.fret"
 import "@fret-ui/app/components/toggle.fret"
-import "@fret-ui/studio/themes/dark.fret" as=studio
-import "@fret-ui/studio/components/dock_tab_bar.fret" as=studio
-import "@fret-ui/studio/components/icon_button.fret" as=studio
-import "@fret-ui/studio/components/inspector_section.fret" as=studio
-
+import "@fret-ui/studio/themes/dark.fret" as studio
+import "@fret-ui/studio/components/dock_tab_bar.fret" as dock
+import "@fret-ui/studio/components/icon_button.fret" as icon
+import "@fret-ui/studio/components/inspector_section.fret" as inspector
 template StudioTest {
-    box width=320 flex-direction=column gap=8 theme=inspector_audit {
-        button "Before" id=before height=24
-        use studio::DockTabBar tabs="{dock_rows}" active="{tab_selection}" on_close=close
-        button "After" id=after height=24
-        toolbar { use studio::IconButton part=item label="Save" icon="m0 0 8 8" on_click=press action_arg=studio; }
-        use studio::InspectorSection label="Inspector" default_expanded=#true { text "Content"; }
+    box @theme(apply: "inspector_audit") {
+        width: 320px
+        flex-direction: "column"
+        gap: 8px
+        button &before {
+            value: "Before"
+            height: 24px
+        }
+        dock::DockTabBar(tabs: dock_rows, active: tab_selection, on_close: close)
+        button &after {
+            value: "After"
+            height: 24px
+        }
+        toolbar {
+            icon::IconButton(part: "item", label: "Save", icon: "m0 0 8 8", on_click: press_payload, action_arg: "studio")
+        }
+        inspector::InspectorSection(label: "Inspector", default_expanded: true) {
+            text {
+                value: "Content"
+            }
+        }
     }
 }
-
 theme inspector_audit {
-    export style "::part(toggle)" { padding-start 9; }
-    export style "::part(body)" { padding-top 13; }
+    export style (.studio-panel-header) {
+        padding-start: 9px
+    }
+    export style (.studio-inspector-body) {
+        padding-top: 13px
+    }
 }
-
 template ControlledTest {
-    box flex-direction=column width=320 {
-        use Accordion items="{rows}" expanded="{accordion_value}" on_toggle=select reveal_duration=0
-        use Button part=item label="Save" action="{button_action}" payload=save disabled="{blocked}"
+    box {
+        flex-direction: "column"
+        width: 320px
+        Accordion(items: rows, expanded: accordion_value, on_toggle: "select", reveal_duration: 0)
+        Button(part: "item", label: "Save", action: button_action, payload: "save", disabled: blocked)
     }
 }
-
 template AutomaticTest {
-    tabs id=automatic value="{tab_selection}" on-change=select {
-        box part=strip {
-            box id=tab-a part=tab item-key=a width=80 height=24 on-click=close
-            box id=tab-b part=tab item-key=b width=80 height=24
-            box id=tab-c part=tab item-key=c width=80 height=24 forward-focus="#destination" on-click=close {
-                button "Destination" id=destination width=80 height=24
+    tabs &automatic {
+        value: tab_selection
+        on-change: select
+        box @part(strip) {
+            box &tab_a @part(tab) {
+                item-key: "a"
+                width: 80px
+                height: 24px
+                on-click: close
+            }
+            box &tab_b @part(tab) {
+                item-key: "b"
+                width: 80px
+                height: 24px
+            }
+            box &tab_c @part(tab) {
+                item-key: "c"
+                width: 80px
+                height: 24px
+                forward-focus: "#destination"
+                on-click: close
+                button &destination {
+                    value: "Destination"
+                    width: 80px
+                    height: 24px
+                }
             }
         }
     }
 }
-
 template TabsTest {
-    box width=320 flex-direction=column {
-        button "Before" id=before height=24
-        use Tabs items="{rows}" selected="{tab_selection}" activation=manual orientation=vertical on-close=close {
-            slot tabs {
-                box id=tab-a part=tab item-key="{first_key}" aria-label="Alpha" height=28 width=130 closable=#true
-                box id=tab-b part=tab item-key=b aria-label="Beta" height=28 width=130 closable=#true when="{middle}" disabled="{blocked}"
-                box id=tab-c part=tab item-key=c aria-label="Gamma" height=28 width=130 closable=#true
-            }
-            slot panel { text "Content"; }
+    box {
+        width: 320px
+        flex-direction: "column"
+        button &before {
+            value: "Before"
+            height: 24px
         }
-        button "After" id=after height=24
+        Tabs(items: rows, selected: tab_selection, activation: "manual", orientation: "vertical", on_close: close) {
+            slot tabs {
+                box &tab_a @part(tab) {
+                    item-key: first_key
+                    aria-label: "Alpha"
+                    height: 28px
+                    width: 130px
+                    closable: true
+                }
+                if (middle) {
+                    box &tab_b @part(tab) {
+                        item-key: "b"
+                        aria-label: "Beta"
+                        height: 28px
+                        width: 130px
+                        closable: true
+                        disabled: blocked
+                    }
+                }
+                box &tab_c @part(tab) {
+                    item-key: "c"
+                    aria-label: "Gamma"
+                    height: 28px
+                    width: 130px
+                    closable: true
+                }
+            }
+            slot panel {
+                text {
+                    value: "Content"
+                }
+            }
+        }
+        button &after {
+            value: "After"
+            height: 24px
+        }
     }
 }
-
 template DisclosureTest {
-    box width=320 flex-direction=column {
-        use Accordion items="{rows}" expanded="{expanded}" multiple="{multiple}" collapsible=#false reveal_duration=0 heading_level=4
-        use Collapsible open="{disclosure_open}" reveal_duration=0 { text "More details"; }
+    box {
+        width: 320px
+        flex-direction: "column"
+        Accordion(items: rows, expanded: expanded, multiple: multiple, collapsible: false, reveal_duration: 0, heading_level: 4)
+        Collapsible(open: disclosure_open, reveal_duration: 0) {
+            text {
+                value: "More details"
+            }
+        }
     }
 }
-
 template ButtonsTest {
-    box width=320 flex-direction=column gap=12 {
-        use Button label="Save" action=press payload=save
-        use Button label="Commit" action=press payload=commit hold_ms=100
+    box {
+        width: 320px
+        flex-direction: "column"
+        gap: 12px
+        Button(label: "Save", action: press_payload, payload: "save")
+        Button(label: "Commit", action: press_payload, payload: "commit", hold_ms: 100)
     }
 }
-
 template ChoicesTest {
-    box width=320 flex-direction=column gap=8 {
-        use Toggle checked="{pressed}"
-        use ToggleGroup items="{rows}" selected="{toggles}" allow_empty=#false
-        use Checkbox checked="{checked}"
-        use CheckboxGroup items="{rows}" selected="{checks}" select_all_label="Select all"
-        use Switch checked="{enabled}"
-        button "Before" id=before height=24
-        use RadioGroup items="{rows}" selected="{radio_selection}" activation=manual
+    box {
+        width: 320px
+        flex-direction: "column"
+        gap: 8px
+        Toggle(checked: pressed)
+        ToggleGroup(items: rows, selected: toggles, allow_empty: false)
+        Checkbox(checked: checked)
+        CheckboxGroup(items: rows, selected: checks, select_all_label: "Select all")
+        Switch(checked: enabled)
+        button &before {
+            value: "Before"
+            height: 24px
+        }
+        RadioGroup(items: rows, selected: radio_selection, activation: "manual")
     }
 }
 "##;
 
-const INDEPENDENT: &str = r##"
+const INDEPENDENT: &str = r#"
+@fret(1)
+
 template TabsTest {
-    box width=320 flex-direction=column {
-    button "Before" id=before height=24
-    tabs id=tabs flex-direction=column bind:value="{tab_selection}" activation=manual orientation=vertical on-close=close {
-        box id=tabs-list part=strip flex-direction=column {
-            text "Alpha" id=tab-a part=tab item-key="{first_key}" height=28 width=130 closable=#true
-            text "Beta" id=tab-b part=tab item-key=b height=28 width=130 closable=#true when="{middle}" disabled="{blocked}"
-            text "Gamma" id=tab-c part=tab item-key=c height=28 width=130 closable=#true
+    box {
+        width: 320px
+        flex-direction: "column"
+        button &before {
+            value: "Before"
+            height: 24px
         }
-        text "Alpha content" id=panel-a part=panel item-key=a height=24
-        text "Beta content" id=panel-b part=panel item-key=b height=24
-        text "Gamma content" id=panel-c part=panel item-key=c height=24
-    }
-    button "After" id=after height=24
+        tabs &tabs {
+            flex-direction: "column"
+            value <=> tab_selection
+            activation: "manual"
+            orientation: "vertical"
+            on-close: close
+            box &tabs_list @part(strip) {
+                flex-direction: "column"
+                text &tab_a @part(tab) {
+                    value: "Alpha"
+                    item-key: first_key
+                    height: 28px
+                    width: 130px
+                    closable: true
+                }
+                if (middle) {
+                    text &tab_b @part(tab) {
+                        value: "Beta"
+                        item-key: "b"
+                        height: 28px
+                        width: 130px
+                        closable: true
+                        disabled: blocked
+                    }
+                }
+                text &tab_c @part(tab) {
+                    value: "Gamma"
+                    item-key: "c"
+                    height: 28px
+                    width: 130px
+                    closable: true
+                }
+            }
+            text &panel_a @part(panel) {
+                value: "Alpha content"
+                item-key: "a"
+                height: 24px
+            }
+            text &panel_b @part(panel) {
+                value: "Beta content"
+                item-key: "b"
+                height: 24px
+            }
+            text &panel_c @part(panel) {
+                value: "Gamma content"
+                item-key: "c"
+                height: 24px
+            }
+        }
+        button &after {
+            value: "After"
+            height: 24px
+        }
     }
 }
-
 template DisclosureTest {
-    box width=320 flex-direction=column {
-        accordion id=accordion-sections value="{expanded}" multiple="{multiple}" collapsible=#false reveal-duration=0 heading-level=4 {
-            box flex-direction=column {
-                for item=row in="{rows}" key=id {
-                    box flex-direction=column {
-                        box part=heading {
-                            text id=accordion-toggle part=trigger item-key="{row.id}" value="{row.label}" height=32
+    box {
+        width: 320px
+        flex-direction: "column"
+        accordion &accordion_sections {
+            value: expanded
+            multiple: multiple
+            collapsible: false
+            reveal-duration: 0
+            heading-level: 4
+            box {
+                flex-direction: "column"
+                for row in (rows) key (row.id) {
+                    box {
+                        flex-direction: "column"
+                        box @part(heading) {
+                            text &accordion_toggle @part(trigger) {
+                                item-key: row.id
+                                value: row.label
+                                height: 32px
+                            }
                         }
-                        box id=accordion-mark width=14 height=14 visual-from="#accordion-toggle open" pointer-filter=ignore-tree
-                        text id=accordion-body part=content item-key="{row.id}" value="{row.content}" height=22
+                        box &accordion_mark @visual-from(&accordion_toggle, open) {
+                            width: 14px
+                            height: 14px
+                            pointer-filter: "ignore-tree"
+                        }
+                        text &accordion_body @part(content) {
+                            item-key: row.id
+                            value: row.content
+                            height: 22px
+                        }
                     }
                 }
             }
         }
-        collapsible bind:open="{disclosure_open}" reveal-duration=0 flex-direction=column {
-            text "Details" id=collapsible-toggle part=trigger width=180 height=28
-            text "More details" id=collapsible-body part=content width=180 height=24
+        collapsible {
+            open <=> disclosure_open
+            reveal-duration: 0
+            flex-direction: "column"
+            text &collapsible_toggle @part(trigger) {
+                value: "Details"
+                width: 180px
+                height: 28px
+            }
+            text &collapsible_body @part(content) {
+                value: "More details"
+                width: 180px
+                height: 24px
+            }
         }
     }
 }
-
 template ButtonsTest {
-    box width=320 gap=12 {
+    box {
+        width: 320px
+        gap: 12px
         base_button {
-            text "Save" id=button part=trigger width=96 height=36 on-press=press arg=save
-        }
-        hold_button hold-ms=100 {
-            box id=hold-button part=trigger height=42 width=110 aria-label="Commit" on-press=press arg=commit {
-                box align-items=center { text "Commit" id=caption width=60 height=28; }
+            text &button @part(trigger) {
+                value: "Save"
+                width: 96px
+                height: 36px
+                on-press: press_payload
+                arg: "save"
             }
         }
-    }
-}
-
-template ChoicesTest {
-    box width=320 flex-direction=column gap=8 {
-        toggle bind:value="{pressed}" { text "Toggle" id=toggle-trigger part=trigger height=26; }
-        toggle_group id=toggle-group bind:value="{toggles}" allow-empty=#false {
-            for item=row in="{rows}" key=id {
-                text id=toggle-item part=item item-key="{row.id}" value="{row.label}" width=85 height=26
-            }
-        }
-        checkbox bind:value="{checked}" {
-            box id=checkbox part=trigger aria-label="Show grid" height=28 {
-                box id=checkbox-glyph part=glyph width=16 height=16 pointer-filter=ignore-tree
-            }
-        }
-        checkbox_group id=checkbox-group bind:value="{checks}" flex-direction=column {
-            text "Select all" id=checkbox-group-all part=trigger height=26
-            for item=row in="{rows}" key=id {
-                text id=checkbox-group-item part=item item-key="{row.id}" value="{row.label}" disabled="{row.disabled}" height=26
-            }
-        }
-        switch bind:value="{enabled}" {
-            box id=switch part=trigger aria-label="Auto-save" height=28 {
-                box id=switch-thumb part=thumb width=14 height=14 pointer-filter=ignore-tree
-            }
-        }
-        button "Before" id=before height=24
-        radio_group id=radio-options bind:value="{radio_selection}" orientation=vertical activation=manual flex-direction=column {
-            for item=row in="{rows}" key=id {
-                box id=radio-option part=item item-key="{row.id}" disabled="{row.disabled}" aria-label="{row.label}" height=26 {
-                    box id=radio-dot part=dot width=12 height=12 pointer-filter=ignore-tree
+        hold_button {
+            hold-ms: 100
+            box &hold_button @part(trigger) {
+                height: 42px
+                width: 110px
+                aria-label: "Commit"
+                on-press: press_payload
+                arg: "commit"
+                box {
+                    align-items: "center"
+                    text &caption {
+                        value: "Commit"
+                        width: 60px
+                        height: 28px
+                    }
                 }
             }
         }
     }
 }
-"##;
+template ChoicesTest {
+    box {
+        width: 320px
+        flex-direction: "column"
+        gap: 8px
+        toggle {
+            value <=> pressed
+            text &toggle_trigger @part(trigger) {
+                value: "Toggle"
+                height: 26px
+            }
+        }
+        toggle_group &toggle_group {
+            value <=> toggles
+            allow-empty: false
+            for row in (rows) key (row.id) {
+                text &toggle_item @part(item) {
+                    item-key: row.id
+                    value: row.label
+                    width: 85px
+                    height: 26px
+                }
+            }
+        }
+        checkbox {
+            value <=> checked
+            box &checkbox @part(trigger) {
+                aria-label: "Show grid"
+                height: 28px
+                box &checkbox_glyph @part(glyph) {
+                    width: 16px
+                    height: 16px
+                    pointer-filter: "ignore-tree"
+                }
+            }
+        }
+        checkbox_group &checkbox_group {
+            value <=> checks
+            flex-direction: "column"
+            text &checkbox_group_all @part(trigger) {
+                value: "Select all"
+                height: 26px
+            }
+            for row in (rows) key (row.id) {
+                text &checkbox_group_item @part(item) {
+                    item-key: row.id
+                    value: row.label
+                    disabled: row.disabled
+                    height: 26px
+                }
+            }
+        }
+        switch {
+            value <=> enabled
+            box &switch @part(trigger) {
+                aria-label: "Auto-save"
+                height: 28px
+                box &switch_thumb @part(thumb) {
+                    width: 14px
+                    height: 14px
+                    pointer-filter: "ignore-tree"
+                }
+            }
+        }
+        button &before {
+            value: "Before"
+            height: 24px
+        }
+        radio_group &radio_options {
+            value <=> radio_selection
+            orientation: "vertical"
+            activation: "manual"
+            flex-direction: "column"
+            for row in (rows) key (row.id) {
+                box &radio_option @part(item) {
+                    item-key: row.id
+                    disabled: row.disabled
+                    aria-label: row.label
+                    height: 26px
+                    box &radio_dot @part(dot) {
+                        width: 12px
+                        height: 12px
+                        pointer-filter: "ignore-tree"
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
 
 const CONTRACT: &str = r#"
-extern rows list
-extern dock_rows list
-state accordion_value "c" type=any
-state button_action "press" type=any
-extern expanded list
-extern multiple bool
-extern tab_selection string
-extern first_key string
-extern middle bool
-extern blocked bool
-extern radio_selection string
-extern initial_checks list
-state disclosure_open #false
-state pressed #false
-state toggles "a"
-state checked #null type=any
-state checks "{initial_checks}" type=any
-action press
-action close
-action select
+
+extern rows: List<Value> @host-path("rows")
+extern dock_rows: List<Value> @host-path("dock_rows")
+state accordion_value: Value = "c"
+state button_action: Value = "press"
+extern expanded: List<Value> @host-path("expanded")
+extern multiple: Bool @host-path("multiple")
+extern tab_selection: String @host-path("tab_selection")
+extern first_key: String @host-path("first_key")
+extern middle: Bool @host-path("middle")
+extern blocked: Bool @host-path("blocked")
+extern radio_selection: String @host-path("radio_selection")
+extern initial_checks: List<Value> @host-path("initial_checks")
+state disclosure_open: Bool = false
+state pressed: Bool = false
+state toggles: String = "a"
+state checked: Value = null
+state checks: Value = initial_checks
+action press_payload(Value) @host-action("press")
+action close(Value) @host-action("close")
+action select(Value) @host-action("select")
 "#;
 
 fn mount(source: &str, template: &str) -> FretTester {
@@ -498,17 +736,17 @@ enum UiOp {
 fn tabs_replay(source: &str, ops: &[UiOp]) -> Result<(), &'static str> {
     let mut ui = mount(source, "TabsTest");
     let mut native = Replay::new(&ui);
-    let first = node(&ui, "tab-a");
-    let last = node(&ui, "tab-c");
+    let first = node(&ui, "tab_a");
+    let last = node(&ui, "tab_c");
     let tabs = native.node(&ui, node(&ui, "tabs"));
-    let list = native.node(&ui, node(&ui, "tabs-list"));
+    let list = native.node(&ui, node(&ui, "tabs_list"));
     if tabs.role() == Role::TabList || list.role() != Role::TabList {
         return Err("only the strip is a TabList");
     }
     if ui.tree.bounds(first).unwrap().y >= ui.tree.bounds(last).unwrap().y {
         return Err("the vertical strip arranges headers along its navigation axis");
     }
-    let middle = node(&ui, "tab-b");
+    let middle = node(&ui, "tab_b");
     let middle_id = access_id(&ui, middle);
     let panel = part(&ui, "tabs", "panel", "b");
     let panel_id = access_id(&ui, panel);
@@ -539,7 +777,7 @@ fn tabs_replay(source: &str, ops: &[UiOp]) -> Result<(), &'static str> {
             UiOp::Rebind => {
                 first_key = "renamed";
                 set(&mut ui, "first_key", first_key);
-                if node(&ui, "tab-a") != first {
+                if node(&ui, "tab_a") != first {
                     return Err("rebind must retain the pressed node");
                 }
             }
@@ -662,12 +900,12 @@ fn tabs_replay_shrinkable_close_credentials_and_focus_recovery() {
 fn controlled_null_accordion_and_disabled_button_retain_their_nodes() {
     let mut ui = mount(OFFICIAL, "ControlledTest");
     let mut native = Replay::new(&ui);
-    let accordion = node(&ui, "accordion-sections");
-    let alpha = part(&ui, "accordion-sections", "trigger", "a");
+    let accordion = node(&ui, "accordion_sections");
+    let alpha = part(&ui, "accordion_sections", "trigger", "a");
     set(&mut ui, "accordion_value", UiValue::Null);
     native.update(&ui);
-    assert_eq!(node(&ui, "accordion-sections"), accordion);
-    assert_eq!(part(&ui, "accordion-sections", "trigger", "a"), alpha);
+    assert_eq!(node(&ui, "accordion_sections"), accordion);
+    assert_eq!(part(&ui, "accordion_sections", "trigger", "a"), alpha);
     assert_eq!(native.node(&ui, alpha).data().is_expanded(), Some(false));
     let id = ui.base.control(accordion).unwrap();
     assert!(matches!(
@@ -702,12 +940,13 @@ fn controlled_null_accordion_and_disabled_button_retain_their_nodes() {
 #[test]
 fn studio_parts_keep_activation_projection_styling_and_tab_order() {
     let custom = OFFICIAL
-        .replace(" as=studio", "")
-        .replace("use studio::", "use ");
+        .replace(" as studio", "")
+        .replace(" as inspector", "")
+        .replace("inspector::InspectorSection", "InspectorSection");
     let mut ui = mount(&custom, "StudioTest");
     let native = Replay::new(&ui);
-    let button = node(&ui, "icon-button");
-    let wrapper = node(&ui, "icon-button-control");
+    let button = node(&ui, "icon_button");
+    let wrapper = node(&ui, "icon_button_control");
     assert_eq!(ui.base.part_owner(button).unwrap().part.0, "trigger");
     assert_eq!(ui.base.part_owner(wrapper).unwrap().part.0, "item");
     focus(&mut ui, button);
@@ -768,9 +1007,9 @@ fn studio_parts_keep_activation_projection_styling_and_tab_order() {
 fn accesskit_and_keyboard_tab_focus_do_not_activate_or_select_forwarded_headers() {
     let mut ui = mount(OFFICIAL, "AutomaticTest");
     let mut native = Replay::new(&ui);
-    let first = node(&ui, "tab-a");
-    let middle = node(&ui, "tab-b");
-    let last = node(&ui, "tab-c");
+    let first = node(&ui, "tab_a");
+    let middle = node(&ui, "tab_b");
+    let last = node(&ui, "tab_c");
     let destination = node(&ui, "destination");
     assert!(native.deliver(&mut ui, last, Action::Focus));
     assert_eq!(ui.tree.focused(), Some(destination));
@@ -794,8 +1033,8 @@ fn accesskit_and_keyboard_tab_focus_do_not_activate_or_select_forwarded_headers(
 fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
     for source in [OFFICIAL, INDEPENDENT] {
         let mut ui = mount(source, "DisclosureTest");
-        let toggle = node(&ui, "collapsible-toggle");
-        let body_id = access_id(&ui, node(&ui, "collapsible-body"));
+        let toggle = node(&ui, "collapsible_toggle");
+        let body_id = access_id(&ui, node(&ui, "collapsible_body"));
         let mut native = Replay::new(&ui);
         assert_eq!(native.node(&ui, toggle).data().is_expanded(), Some(false));
         assert!(native.get(body_id).is_none());
@@ -804,7 +1043,7 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
         native.update(&ui);
         assert_eq!(native.node(&ui, toggle).data().is_expanded(), Some(true));
         assert_eq!(native.node(&ui, toggle).data().controls(), [body_id]);
-        let root = "accordion-sections";
+        let root = "accordion_sections";
         let alpha = part(&ui, root, "trigger", "a");
         let gamma = part(&ui, root, "trigger", "c");
         for multiple in [true, false] {
@@ -812,7 +1051,12 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
             native.update(&ui);
             for (trigger, key, open) in [(alpha, "a", true), (gamma, "c", multiple)] {
                 let section = ui.tree.parent(ui.tree.parent(trigger).unwrap()).unwrap();
-                let mark = ui.tree.find_by_key(section, "accordion-mark").unwrap();
+                let mark = ui
+                    .tree
+                    .find_by_key(trigger, "accordion_mark")
+                    .and_then(|mark| ui.tree.find_by_key(mark, "accordion_glyph"))
+                    .or_else(|| ui.tree.find_by_key(section, "accordion_mark"))
+                    .unwrap();
                 let entry = native.node(&ui, trigger);
                 assert_eq!(entry.role(), Role::Button);
                 assert_eq!(entry.data().is_expanded(), Some(open));
@@ -844,7 +1088,7 @@ fn button_and_hold_skins_deliver_one_payload_after_a_valid_press() {
     for source in [OFFICIAL, INDEPENDENT] {
         let mut ui = mount(source, "ButtonsTest");
         let button = node(&ui, "button");
-        let hold = node(&ui, "hold-button");
+        let hold = node(&ui, "hold_button");
         let child = ui.tree.find_by_key(hold, "caption").unwrap();
         let mut native = Replay::new(&ui);
         for target in [button, hold] {
@@ -892,15 +1136,15 @@ fn choices_replay_accepted_state_and_controlled_roving() {
     for source in [OFFICIAL, INDEPENDENT] {
         let mut ui = mount(source, "ChoicesTest");
         let mut native = Replay::new(&ui);
-        let toggle = node(&ui, "toggle-trigger");
-        let toggle_a = part(&ui, "toggle-group", "item", "a");
-        let toggle_c = part(&ui, "toggle-group", "item", "c");
+        let toggle = node(&ui, "toggle_trigger");
+        let toggle_a = part(&ui, "toggle_group", "item", "a");
+        let toggle_c = part(&ui, "toggle_group", "item", "c");
         let checkbox = node(&ui, "checkbox");
-        let glyph = node(&ui, "checkbox-glyph");
-        let all = node(&ui, "checkbox-group-all");
-        let group = node(&ui, "checkbox-group");
+        let glyph = node(&ui, "checkbox_glyph");
+        let all = node(&ui, "checkbox_group_all");
+        let group = node(&ui, "checkbox_group");
         let switch = node(&ui, "switch");
-        let thumb = node(&ui, "switch-thumb");
+        let thumb = node(&ui, "switch_thumb");
         for (node, role, state) in [
             (toggle, Role::Button, Toggled::False),
             (toggle_a, Role::Button, Toggled::True),
@@ -944,7 +1188,7 @@ fn choices_replay_accepted_state_and_controlled_roving() {
         );
         assert_eq!(
             native
-                .node(&ui, part(&ui, "checkbox-group", "item", "b"))
+                .node(&ui, part(&ui, "checkbox_group", "item", "b"))
                 .data()
                 .toggled(),
             Some(Toggled::False)
@@ -973,11 +1217,11 @@ fn choices_replay_accepted_state_and_controlled_roving() {
         }
 
         let before = node(&ui, "before");
-        let alpha = part(&ui, "radio-options", "item", "a");
-        let gamma = part(&ui, "radio-options", "item", "c");
-        let gamma_dot = ui.tree.find_by_key(gamma, "radio-dot").unwrap();
+        let alpha = part(&ui, "radio_options", "item", "a");
+        let gamma = part(&ui, "radio_options", "item", "c");
+        let gamma_dot = ui.tree.find_by_key(gamma, "radio_dot").unwrap();
         assert_eq!(
-            native.node(&ui, node(&ui, "radio-options")).role(),
+            native.node(&ui, node(&ui, "radio_options")).role(),
             Role::RadioGroup
         );
         focus(&mut ui, before);
@@ -1042,18 +1286,18 @@ fn replay_controls(source: &str, ops: &[ControlOp]) -> Result<(), &'static str> 
     let (mut toggled, mut gamma, mut checked, mut all, mut switch, mut radio) =
         (false, false, Toggled::Mixed, Toggled::Mixed, false, false);
     let button = node(&buttons, "button");
-    let hold_target = node(&buttons, "hold-button");
+    let hold_target = node(&buttons, "hold_button");
     let caption = buttons.tree.find_by_key(hold_target, "caption").unwrap();
-    let disclosure_toggle = node(&disclosure, "collapsible-toggle");
-    let alpha_fold = part(&disclosure, "accordion-sections", "trigger", "a");
-    let gamma_fold = part(&disclosure, "accordion-sections", "trigger", "c");
-    let toggle = node(&choices, "toggle-trigger");
+    let disclosure_toggle = node(&disclosure, "collapsible_toggle");
+    let alpha_fold = part(&disclosure, "accordion_sections", "trigger", "a");
+    let gamma_fold = part(&disclosure, "accordion_sections", "trigger", "c");
+    let toggle = node(&choices, "toggle_trigger");
     let checkbox = node(&choices, "checkbox");
-    let parent = node(&choices, "checkbox-group-all");
+    let parent = node(&choices, "checkbox_group_all");
     let switch_node = node(&choices, "switch");
-    let gamma_toggle = part(&choices, "toggle-group", "item", "c");
-    let alpha_radio = part(&choices, "radio-options", "item", "a");
-    let gamma_radio = part(&choices, "radio-options", "item", "c");
+    let gamma_toggle = part(&choices, "toggle_group", "item", "c");
+    let alpha_radio = part(&choices, "radio_options", "item", "a");
+    let gamma_radio = part(&choices, "radio_options", "item", "c");
     let before = node(&choices, "before");
     let state = |value| if value { Toggled::True } else { Toggled::False };
     for &op in ops {
@@ -1127,7 +1371,7 @@ fn replay_controls(source: &str, ops: &[ControlOp]) -> Result<(), &'static str> 
                         gamma = value;
                         part(
                             &choices,
-                            "toggle-group",
+                            "toggle_group",
                             "item",
                             if value { "c" } else { "a" },
                         )

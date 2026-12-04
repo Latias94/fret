@@ -1,0 +1,297 @@
+@fret(1)
+
+import "@fret-ui/app/index.fret"
+import "_page_styles.fret"
+action gallery_menu_select(Value) @host-action("gallery.menu.select")
+action gallery_toast_preview() @host-action("gallery.toast.preview")
+action gallery_motion_play() @host-action("gallery.motion.play")
+action gallery_motion_reverse() @host-action("gallery.motion.reverse")
+action gallery_motion_step() @host-action("gallery.motion.step")
+action gallery_motion_sample(String) @host-action("gallery.motion.sample")
+state draft_open: Bool = false
+state sheet_open: Bool = false
+state drawer_open: Bool = false
+state details_open: Bool = false
+state menu_selection: String = "export"
+state workspace_tab: String = "overview"
+state accordion_expanded: String = "preview"
+state transfer_active: Bool = false
+state include_metadata: Bool = true
+layer base {
+    style (.app-gallery-density) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        flex-direction: "column"
+        gap: $(space.sm)
+    }
+    style (.app-gallery-density-buttons) {
+        width: 100%
+        align-items: "start"
+        flex-direction: "column"
+        gap: $(space.sm)
+    }
+    style (.app-gallery-motion-stage) {
+        width: 100%
+        min-height: 102px
+        padding: $(space.md)
+        justify-content: "center"
+        align-items: "center"
+        bg: $(surface.elevated)
+        border-width: 1
+        border-color: $(border.subtle)
+        radius: $(radius.md)
+    }
+    style (.app-gallery-motion-sample) {
+        align-items: "center"
+        justify-content: "center"
+        flex-direction: "column"
+        gap: $(space.sm)
+        padding: $(space.md)
+        min-width: 154px
+        bg: $(surface.overlay)
+        border-width: 1
+        border-color: $(border.default)
+        box-shadow: $(shadow.overlay-recipe)
+        radius: $(radius.lg)
+    }
+}
+export template CraftPage {
+    box &craft_page {
+        class: "app-gallery-page"
+        box {
+            class: "app-gallery-heading"
+            text {
+                class: "app-gallery-title"
+                role: "heading"
+                value: t("Control craft and overlays", fallback: "Control craft and overlays")
+            }
+            text {
+                class: "app-gallery-copy"
+                value: t(
+                    "Compare control sizes and inspect overlay transitions at a fixed time.",
+                    fallback: "Compare control sizes and inspect overlay transitions at a fixed time.",
+                )
+            }
+        }
+        box @class(stacked, $(env.vw) < 1000) {
+            class: "app-gallery-columns"
+            box @class(stacked, $(env.vw) < 1000) {
+                class: "app-gallery-column wide"
+                CardFrame &state_board(title: t("Control states", fallback: "Control states")) {
+                    box {
+                        class: "app-gallery-columns"
+                        DensitySample &density_28(height_value: $(control.height-sm))
+                        DensitySample &density_32(height_value: $(control.height-md))
+                        DensitySample &density_36(height_value: $(control.height-lg))
+                    }
+                }
+                Card &disclosure_card(
+                    title: t("Disclosure and feedback", fallback: "Disclosure and feedback"),
+                ) {
+                    Tabs &workspace_tabs(items: gallery.tabs, selected <=> workspace_tab)
+                    Accordion &export_options(
+                        items: gallery.accordion,
+                        value <=> accordion_expanded,
+                    )
+                    Collapsible &more_details(open <=> details_open, label: "Color management") {
+                        text {
+                            class: "app-gallery-note"
+                            value: "Exports use the current display profile."
+                        }
+                    }
+                    ProgressBar(label: "Preview export", value: 64)
+                    Meter(label: "Preview cache", value: 72)
+                    Switch &transfer_activity(
+                        label: "Show transfer activity",
+                        checked <=> transfer_active,
+                    )
+                    if (transfer_active) @branch("show-transfer-spinner") {
+                        Spinner(label: "Preparing preview", show_label: true)
+                    }
+                }
+            }
+            box @class(stacked, $(env.vw) < 1000) {
+                class: "app-gallery-column"
+                CardFrame &overlay_lab(title: t("Overlay lab", fallback: "Overlay lab")) {
+                    box {
+                        class: "app-gallery-tools"
+                        Popover &draft_popover(
+                            open <=> draft_open,
+                            title: "Live draft",
+                            trigger_label: "Draft details",
+                            description: "Edits stay in this workspace until you export.",
+                        )
+                        Tooltip &preview_help(
+                            trigger_label: "Preview help",
+                            message: "Changes appear in the next preview.",
+                        )
+                    }
+                    Menu &workspace_menu(
+                        title: "Workspace actions",
+                        trigger_label: "Actions",
+                        items: gallery.menu_items,
+                        selected: menu_selection,
+                        on_select: gallery_menu_select,
+                    )
+                    box {
+                        class: "app-gallery-tools"
+                        Sheet &side_sheet(
+                            open <=> sheet_open,
+                            title: "Export details",
+                            trigger_label: "Sheet",
+                        ) {
+                            text {
+                                class: "app-gallery-copy"
+                                value: "PNG · sRGB · 1920 × 1080"
+                            }
+                        }
+                        Drawer &bottom_drawer(
+                            open <=> drawer_open,
+                            title: "Output options",
+                            trigger_label: "Drawer",
+                        ) {
+                            Switch(label: "Embed metadata", checked: include_metadata)
+                        }
+                        HoverCard &profile_preview(
+                            trigger_label: "Profile",
+                            title: "Atlas workspace",
+                            description: "The current preview profile is sRGB.",
+                        )
+                    }
+                    Alert(
+                        title: "Local preview",
+                        description: "Exports use the current display profile.",
+                        tone: "info",
+                    )
+                    Button(
+                        label: "Send sample notification",
+                        size: "sm",
+                        variant: "outline",
+                        action: "gallery.toast.preview",
+                    )
+                }
+                CardFrame &motion_lab(title: t("Motion preview", fallback: "Motion preview")) {
+                    box {
+                        class: "app-gallery-row"
+                        text {
+                            class: "app-gallery-grow app-gallery-note"
+                            value: t("Entrance and exit", fallback: "Entrance and exit")
+                        }
+                        text &motion_time {
+                            class: "app-gallery-mono"
+                            value: f"{showcase.motion_ms ?? 200} / 200 ms"
+                            role: "status"
+                        }
+                    }
+                    box {
+                        class: "app-gallery-motion-stage"
+                        box &motion_sample {
+                            class: "app-gallery-motion-sample"
+                            pointer-filter: "ignore-tree"
+                            opacity: $(env.reduced-motion) ?(showcase.motion_target ?? 1) :(showcase.motion_progress ?? 1)
+                            scale-x: $(env.reduced-motion) ? 1 : 0.97 + 0.03 *(showcase.motion_progress ?? 1)
+                            scale-y: $(env.reduced-motion) ? 1 : 0.97 + 0.03 *(showcase.motion_progress ?? 1)
+                            Badge(label: "Preview ready", tone: "success")
+                        }
+                    }
+                    box {
+                        class: "app-gallery-tools"
+                        Button(
+                            label: showcase.motion_playing == true ? "Pause" : "Play",
+                            size: "sm",
+                            action: "gallery.motion.play",
+                            variant: "outline",
+                        )
+                        Button(
+                            label: "Reverse",
+                            size: "sm",
+                            action: "gallery.motion.reverse",
+                            variant: "outline",
+                        )
+                        Button(
+                            label: "Next frame",
+                            size: "sm",
+                            action: "gallery.motion.step",
+                            variant: "ghost",
+                        )
+                    }
+                    box {
+                        class: "app-gallery-tools"
+                        Button(
+                            label: "0 ms",
+                            size: "xs",
+                            action: "gallery.motion.sample",
+                            payload: "0",
+                            variant: "ghost",
+                        )
+                        Button(
+                            label: "16 ms",
+                            size: "xs",
+                            action: "gallery.motion.sample",
+                            payload: "16",
+                            variant: "ghost",
+                        )
+                        Button(
+                            label: "75 ms",
+                            size: "xs",
+                            action: "gallery.motion.sample",
+                            payload: "75",
+                            variant: "ghost",
+                        )
+                        Button(
+                            label: "150 ms",
+                            size: "xs",
+                            action: "gallery.motion.sample",
+                            payload: "150",
+                            variant: "ghost",
+                        )
+                        Button(
+                            label: "200 ms",
+                            size: "xs",
+                            action: "gallery.motion.sample",
+                            payload: "200",
+                            variant: "ghost",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+template DensitySample {
+    param height_value: Value
+    box {
+        class: "app-gallery-density"
+        @tokens {
+            control.height: height_value
+        }
+        text {
+            class: "app-gallery-mono"
+            value: f"{height_value} px"
+        }
+        box {
+            class: "app-gallery-density-buttons"
+            Button(size: "md", label: t("Solid", fallback: "Solid"), width: "100%")
+            Button(
+                size: "md",
+                label: t("Outline", fallback: "Outline"),
+                variant: "outline",
+                width: "100%",
+            )
+            Button(
+                size: "md",
+                label: t("Unavailable", fallback: "Unavailable"),
+                disabled: true,
+                width: "100%",
+            )
+            Button(
+                size: "md",
+                label: t("Ghost", fallback: "Ghost"),
+                variant: "ghost",
+                disabled: true,
+                width: "100%",
+            )
+        }
+    }
+}

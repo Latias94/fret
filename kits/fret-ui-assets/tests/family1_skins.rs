@@ -23,85 +23,170 @@ use fret_test::FretTester;
 use fret_ui_assets::BuiltinAssetProvider;
 
 const OFFICIAL: &str = r#"
+@fret(1)
+
 import "@fret-ui/app/themes/light.fret"
 import "@fret-ui/app/components/field.fret"
 import "@fret-ui/app/components/form.fret"
 import "@fret-ui/app/components/scroll_area.fret"
-import "@fret-ui/studio/themes/dark.fret" as=studio
-import "@fret-ui/studio/components/split_panel.fret" as=studio
-extern issue string
-state title "Origin"
-action save
+import "@fret-ui/studio/themes/dark.fret" as studio
+import "@fret-ui/studio/components/split_panel.fret" as studio
+extern issue: String @host-path("issue")
+state title: String = "Origin"
+action save() @host-action("save")
 template Main {
-    box width=350 height=380 flex-direction=column gap=10 {
-        use Form on_submit=save {
-            slot label { text "Project settings" id=heading; }
-            use Input label="Title" description="Public title" error="{issue}" value="{title}" required=#true {
+    box {
+        width: 350px
+        height: 380px
+        flex-direction: "column"
+        gap: 10px
+        Form(on_submit: "save") {
+            slot label {
+                text &heading {
+                    value: "Project settings"
+                }
+            }
+            Input(label: "Title", description: "Public title", error: issue, value <=> title, required: true) {
                 slot prefix {
-                    toggle id=prefix-toggle default-value=#true disabled=#true {
-                        box part=trigger width=18 height=18
+                    toggle &prefix_toggle {
+                        default-value: true
+                        disabled: true
+                        box @part(trigger) {
+                            width: 18px
+                            height: 18px
+                        }
                     }
                 }
             }
         }
-        use ScrollArea orientation=both visibility=always width=220 height=95 {
-            box width=460 height=280 flex-shrink=0
+        ScrollArea(orientation: "both", visibility: "always", width: 220, height: 95) {
+            box {
+                width: 460px
+                height: 280px
+                flex-shrink: 0
+            }
         }
-        use studio::SplitPanel width=220 height=50 ratio=0.65 {
-            slot first { text "Primary"; }
-            slot second { text "Secondary"; }
+        studio::SplitPanel(width: 220, height: 50, ratio: 0.65) {
+            slot first {
+                text {
+                    value: "Primary"
+                }
+            }
+            slot second {
+                text {
+                    value: "Secondary"
+                }
+            }
         }
     }
 }
 "#;
 
 const INDEPENDENT: &str = r##"
-extern issue string
-state title "Origin"
-action save
+@fret(1)
+
+extern issue: String @host-path("issue")
+state title: String = "Origin"
+action save() @host-action("save")
 template Main {
-    box width=350 height=380 flex-direction=column gap=10 {
-        form id=form on-submit=save flex-direction=column {
-            text "Project settings" id=heading part=label height=20
-            field id=field error="{issue}" required=#true flex-direction=column {
-                text "Title" part=label height=20
-                box part=input height=30 {
-                    text_input id=input bind:value="{title}" described-by="#help" width=180 height=30
+    box {
+        width: 350px
+        height: 380px
+        flex-direction: "column"
+        gap: 10px
+        form &form {
+            on-submit: save
+            flex-direction: "column"
+            text &heading @part(label) {
+                value: "Project settings"
+                height: 20px
+            }
+            field &field {
+                error: issue
+                required: true
+                flex-direction: "column"
+                text @part(label) {
+                    value: "Title"
+                    height: 20px
                 }
-                text "Public title" id=help height=20
-                text "" id=field-error part=error height=20
+                box @part(input) {
+                    height: 30px
+                    text_input &input {
+                        value <=> title
+                        described-by: "#help"
+                        width: 180px
+                        height: 30px
+                    }
+                }
+                text &help {
+                    value: "Public title"
+                    height: 20px
+                }
+                text &field_error @part(error) {
+                    value: ""
+                    height: 20px
+                }
             }
-            button "Submit" id=form-submit part=trigger width=130 height=28
+            button &form_submit @part(trigger) {
+                value: "Submit"
+                width: 130px
+                height: 28px
+            }
         }
-        scroll_area id=scroll-area width=220 height=95 {
-            scroll_view part=viewport width=220 height=95 scroll-axis=both {
-                box width=460 height=280 flex-shrink=0
+        scroll_area &scroll_area {
+            width: 220px
+            height: 95px
+            scroll_view @part(viewport) {
+                width: 220px
+                height: 95px
+                scroll-axis: "both"
+                box {
+                    width: 460px
+                    height: 280px
+                    flex-shrink: 0
+                }
             }
-            box id=scroll-area-track part=vertical-track width=10 {
-                box part=vertical-thumb width=10
+            box &scroll_area_track @part(vertical-track) {
+                width: 10px
+                box @part(vertical-thumb) {
+                    width: 10px
+                }
             }
-            box id=scroll-area-horizontal-track part=horizontal-track height=10 {
-                box part=horizontal-thumb height=10
+            box &scroll_area_horizontal_track @part(horizontal-track) {
+                height: 10px
+                box @part(horizontal-thumb) {
+                    height: 10px
+                }
             }
         }
-        split_pane id=split-panel width=220 height=50 default-value=0.65 {
-            box part=first
-            box part=handle id=divider width=4 aria-label="Primary pane"
-            box part=second
+        split_pane &split_panel {
+            width: 220px
+            height: 50px
+            default-value: 0.65
+            box @part(first)
+            box &divider @part(handle) {
+                width: 4px
+                aria-label: "Primary pane"
+            }
+            box @part(second)
         }
     }
 }
 "##;
 
 const INSPECTOR: &str = r#"
+@fret(1)
+
 import "@fret-ui/studio/themes/dark.fret"
 import "@fret-ui/studio/components/workbench_inspector.fret"
 template Main {
-    use PropertyInspector
+    PropertyInspector()
 }
 "#;
 
 const APP_EDITORS: &str = r#"
+@fret(1)
+
 import "@fret-ui/app/themes/light.fret"
 import "@fret-ui/app/components/field.fret"
 import "@fret-ui/app/components/fieldset.fret"
@@ -109,17 +194,17 @@ import "@fret-ui/app/components/form.fret"
 import "@fret-ui/app/components/password_input.fret"
 import "@fret-ui/app/components/slider.fret"
 import "@fret-ui/app/components/text_area.fret"
-state quantity 2
-state ratio 5
-state notes "Notes"
+state quantity: Int = 2
+state ratio: Int = 5
+state notes: String = "Notes"
 template Main {
-    use Form label="Settings" {
-        use Fieldset {
-            use NumberField value="{quantity}" step=1
-            use Slider value="{ratio}" max=10
-            use PasswordInput label="Password"
-            use Field label="" required=#true {
-                use TextArea value="{notes}" label="Notes" height=48
+    Form(label: "Settings") {
+        Fieldset() {
+            NumberField(value: quantity, step: 1)
+            Slider(value: ratio, max: 10)
+            PasswordInput(label: "Password")
+            Field(label: "", required: true) {
+                TextArea(value: notes, label: "Notes", height: 48)
             }
         }
     }
@@ -262,7 +347,7 @@ fn form_feedback_keeps_an_active_submit_stable_during_consumer_replay() {
             );
             assert_eq!(editor.data().error_message().is_none(), submitted);
             if source == OFFICIAL && !submitted {
-                assert_eq!(replay.node(&ui, "field-error").data().role(), Role::Alert);
+                assert_eq!(replay.node(&ui, "field_error").data().role(), Role::Alert);
             }
             ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point));
             let actions = ui.take_output().actions;
@@ -323,18 +408,26 @@ fn app_input_submits_against_the_editor_even_with_a_prefix_control() {
 fn app_custom_field_error_replaces_default_text_in_the_alert() {
     let ui = mount(
         r#"
-import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/components/field.fret"
-template Main {
-    use Field error="Default error" {
-        text_input id=editor height=24
-        slot error { text "Custom error" id=custom-error; }
-    }
-}
-"#,
+        @fret(1)
+
+        import "@fret-ui/app/themes/light.fret"
+        import "@fret-ui/app/components/field.fret"
+        template Main {
+            Field(error: "Default error") {
+                text_input &editor {
+                    height: 24px
+                }
+                slot error {
+                    text &custom_error {
+                        value: "Custom error"
+                    }
+                }
+            }
+        }
+        "#,
     );
-    let alert = node(&ui, "field-error");
-    let custom = node(&ui, "custom-error");
+    let alert = node(&ui, "field_error");
+    let custom = node(&ui, "custom_error");
     let bounds = ui.tree.bounds(alert).unwrap();
     let text = ui.tree.bounds(custom).unwrap();
     assert_eq!(bounds.height, 18.0);
@@ -342,7 +435,7 @@ template Main {
     assert_eq!(ui.tree.children(alert), [custom]);
     let mut replay = Replay::default();
     replay.update(&ui);
-    assert_eq!(replay.node(&ui, "field-error").data().role(), Role::Alert);
+    assert_eq!(replay.node(&ui, "field_error").data().role(), Role::Alert);
 }
 
 #[test]
@@ -351,14 +444,14 @@ fn dual_axis_and_split_publish_stable_independent_targets() {
         let mut ui = mount(source);
         let horizontal = ui
             .tree
-            .bounds(node(&ui, "scroll-area-horizontal-track"))
+            .bounds(node(&ui, "scroll_area_horizontal_track"))
             .unwrap();
-        let vertical = ui.tree.bounds(node(&ui, "scroll-area-track")).unwrap();
+        let vertical = ui.tree.bounds(node(&ui, "scroll_area_track")).unwrap();
         assert!(horizontal.x + horizontal.width <= vertical.x);
         assert!(vertical.y + vertical.height <= horizontal.y);
 
         if source == OFFICIAL {
-            let viewport = node(&ui, "scroll-area-viewport");
+            let viewport = node(&ui, "scroll_area_viewport");
             let root = ui.root();
             assert!(ui.tree.set_focus_in(root, viewport));
             key(&mut ui, KeyCode::PageDown);
@@ -380,7 +473,7 @@ fn dual_axis_and_split_publish_stable_independent_targets() {
             assert_eq!(after_y, y);
         }
 
-        let split = ui.base.control(node(&ui, "split-panel")).unwrap();
+        let split = ui.base.control(node(&ui, "split_panel")).unwrap();
         assert_eq!(ui.base.state(split).unwrap().port().mode(), PortMode::Local);
         let divider = node(&ui, "divider");
         let root = ui.root();
@@ -412,18 +505,18 @@ fn app_composite_editors_register_and_text_area_keeps_its_label() {
     replay.update(&ui);
     assert_eq!(replay.node(&ui, "form").data().label(), Some("Settings"));
     assert_eq!(
-        replay.node(&ui, "number-input").data().role(),
+        replay.node(&ui, "number_input").data().role(),
         Role::SpinButton
     );
-    assert_eq!(replay.node(&ui, "slider-thumb").data().role(), Role::Slider);
+    assert_eq!(replay.node(&ui, "slider_thumb").data().role(), Role::Slider);
     assert!(
         !replay
-            .node(&ui, "password-input")
+            .node(&ui, "password_input")
             .data()
             .labelled_by()
             .is_empty()
     );
-    let notes = replay.node(&ui, "text-area");
+    let notes = replay.node(&ui, "text_area");
     assert_eq!(notes.data().role(), Role::MultilineTextInput);
     assert!(notes.data().is_required());
     assert!(!notes.data().labelled_by().is_empty());
@@ -434,7 +527,7 @@ fn app_composite_editors_register_and_text_area_keeps_its_label() {
 #[test]
 fn studio_numeric_row_is_focusable_and_distinguishes_driven_from_read_only() {
     let mut ui = mount(INSPECTOR);
-    let root = node(&ui, "property-inspector");
+    let root = node(&ui, "property_inspector");
     let rows =
         fret_inspector::InspectorParts::attach(&ui.tree, &ui.store, ui.mounted().unwrap(), root)
             .unwrap()

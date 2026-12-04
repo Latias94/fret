@@ -1,12 +1,22 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "components" {
-    style ".app-skeleton" { min-width 0; bg $surface.elevated; radius $radius.sm; pointer-filter ignore-tree; }
-    style ".app-skeleton.round" { radius $radius.pill; }
+layer components {
+    style (.app-skeleton) {
+        min-width: 0px
+        bg: $(surface.elevated)
+        radius: $(radius.sm)
+        pointer-filter: "ignore-tree"
+    }
+    style (.app-skeleton.round) {
+        radius: $(radius.pill)
+    }
 }
-
 export template Skeleton {
-    param round #false
-
-    box id=skeleton part=root class=app-skeleton class:round="{round}" width="100%" height=$control.height ...rest
+    param round: Bool = false
+    param ...rest: Props
+    box &skeleton @part(root) @class(round, round) ...rest {
+        class: "app-skeleton"
+        width: 100%
+        height: $(control.height)
+    }
 }

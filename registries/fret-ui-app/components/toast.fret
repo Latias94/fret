@@ -1,141 +1,247 @@
-import "@fret-ui/icons/index.fret" as=icons
+@fret(1)
+
+import "@fret-ui/icons/index.fret" as icons
 import "badge.fret"
 import "button.fret"
 import "overlay_motion.fret"
-
-layer "components" {
-    style ".app-toast" { width "100%"; min-width 0; flex-direction column; }
-    style ".app-toast-panel.app-overlay-surface" { flex-direction row; align-items start; gap $space.sm; padding $space.md; }
-    style ".app-toast-panel[presentation='embedded']" { box-shadow $shadow.control; }
-    style ".app-toast-indicator" { width $control.height-xs; height $control.height-xs; flex-shrink 0; align-items center; justify-content center; }
-    style ".app-toast-content" { min-width 0; flex-grow 1; flex-direction column; gap $space.xs; }
-    style ".app-toast-title" { font-family $font.ui; font-size $font.size-md; font-weight 600; overflow-wrap anywhere; }
-    style ".app-toast-message" { color $text.primary; font-family $font.ui; font-size $font.size-sm; overflow-wrap anywhere; }
-
-    style ".app-toast-viewport" {
-        position absolute
-        inset-end $space.xl
-        inset-bottom $space.md
-        width "min(24rem, calc(100% - 48px))"
-        display grid
-        grid-template-columns "1fr"
-        row-gap $space.xs
-        padding-bottom $space.md
-        z-index 20
-        pointer-filter ignore-self
+layer components {
+    export style (.app-toast-panel.app-overlay-surface) {
+        flex-direction: "row"
+        align-items: "start"
+        gap: $(space.sm)
+        padding: $(space.md)
     }
-    style ".app-toast-card.app-overlay-surface" {
-        grid-column 1
-        min-height 48
-        flex-direction row
-        align-items center
-        gap $space.sm
-        padding $space.sm
-        padding-start $space.md
-        z-index 3
-        transition opacity "120ms" ease-out
+    export style (.app-toast-panel[presentation="embedded"]) {
+        box-shadow: $(shadow.control)
     }
-    style ".app-toast-card:ending" { opacity 0; }
-    style ".app-toast-card.app-overlay-surface[data-stack-depth='0']" { grid-row 4; }
-    style ".app-toast-card.app-overlay-surface[data-stack-depth='1']" { grid-row 3; }
-    style ".app-toast-card.app-overlay-surface[data-stack-depth='2']" { grid-row 2; }
-    style ".app-toast-card.app-overlay-surface[data-state='peek']" {
-        position absolute
-        grid-row auto
-        height 48
-        clip-children #true
-        pointer-filter ignore-tree
+    export style (.app-toast-indicator) {
+        width: $(control.height-xs)
+        height: $(control.height-xs)
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
     }
-    style ".app-toast-card.app-overlay-surface[data-state='peek'][data-stack-depth='1']" {
-        inset-bottom "{$space.md / 2}"
-        inset-start $space.xs
-        inset-end $space.xs
-        z-index 2
+    export style (.app-toast-content) {
+        min-width: 0px
+        flex-grow: 1
+        flex-direction: "column"
+        gap: $(space.xs)
     }
-    style ".app-toast-card.app-overlay-surface[data-state='peek'][data-stack-depth='2']" {
-        inset-bottom 0
-        inset-start $space.sm
-        inset-end $space.sm
-        z-index 1
+    export style (.app-toast-title) {
+        font-family: $(font.ui)
+        font-size: $(font.size-md)
+        font-weight: 600
+        overflow-wrap: "anywhere"
     }
-    style ".app-toast-card.app-status-tint[data-urgent='true']" { bg $status.danger-tint; border-color $status.danger-ink; }
-    style ".app-toast-card-message" {
-        min-width 0
-        flex-grow 1
-        font-family $font.ui
-        font-size $font.size-sm
-        overflow-wrap anywhere
-        max-lines 4
-        text-overflow ellipsis
+    export style (.app-toast-message) {
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        overflow-wrap: "anywhere"
     }
-    style ".app-toast-dismiss.app-button[size='xs']" { width $control.height-xs; flex-shrink 0; padding-start 0; padding-end 0; }
-    style ".app-toast-expand.app-button" { grid-row 1; justify-self end; }
+    style (.app-toast-viewport) {
+        position: "absolute"
+        inset-end: $(space.xl)
+        inset-bottom: $(space.md)
+        width: "min(24rem, calc(100% - 48px))"
+        display: "grid"
+        grid-template-columns: "1fr"
+        row-gap: $(space.xs)
+        padding-bottom: $(space.md)
+        z-index: 20
+        pointer-filter: "ignore-self"
+    }
+    style (.app-toast-card.app-overlay-surface) {
+        grid-column: 1
+        min-height: 48px
+        flex-direction: "row"
+        align-items: "center"
+        gap: $(space.sm)
+        padding: $(space.sm)
+        padding-start: $(space.md)
+        z-index: 3
+        @transition(opacity, 120.0ms, "ease-out")
+    }
+    style (.app-toast-card:ending) {
+        opacity: 0
+    }
+    style (.app-toast-card.app-overlay-surface[data-stack-depth="0"]) {
+        grid-row: 4
+    }
+    style (.app-toast-card.app-overlay-surface[data-stack-depth="1"]) {
+        grid-row: 3
+    }
+    style (.app-toast-card.app-overlay-surface[data-stack-depth="2"]) {
+        grid-row: 2
+    }
+    style (.app-toast-card.app-overlay-surface[data-state="peek"]) {
+        position: "absolute"
+        grid-row: "auto"
+        height: 48px
+        clip-children: true
+        pointer-filter: "ignore-tree"
+    }
+    style (.app-toast-card.app-overlay-surface[data-state="peek"][data-stack-depth="1"]) {
+        inset-bottom: $(space.md) / 2
+        inset-start: $(space.xs)
+        inset-end: $(space.xs)
+        z-index: 2
+    }
+    style (.app-toast-card.app-overlay-surface[data-state="peek"][data-stack-depth="2"]) {
+        inset-bottom: 0px
+        inset-start: $(space.sm)
+        inset-end: $(space.sm)
+        z-index: 1
+    }
+    style (.app-toast-card.app-status-tint[data-urgent="true"]) {
+        bg: $(status.danger-tint)
+        border-color: $(status.danger-ink)
+    }
+    style (.app-toast-card-message) {
+        min-width: 0px
+        flex-grow: 1
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        overflow-wrap: "anywhere"
+        max-lines: 4
+        text-overflow: "ellipsis"
+    }
+    style (.app-toast-dismiss.app-button[size="xs"]) {
+        width: $(control.height-xs)
+        flex-shrink: 0
+        padding-start: 0px
+        padding-end: 0px
+    }
+    style (.app-toast-expand.app-button) {
+        grid-row: 1
+        justify-self: "end"
+    }
 }
-
 template ToastCard {
-    param tone
-    param dismiss_label
-    param action_label
-
-    box id=toast-card part=item class="app-overlay-surface app-toast-card app-status-tint" tone="{tone}" {
-        use StatusIcon part=indicator tone="{tone}"
-        text id=toast-card-message part=message class="app-toast-card-message app-status-ink" tone="{tone}" value=""
-        button id=toast-action part=toast-action class="app-button app-button-text" variant=outline size=xs label="{action_label}"
-        button id=toast-dismiss part=toast-dismiss class="app-button app-button-text app-toast-dismiss" variant=ghost size=xs aria-label="{dismiss_label}" {
-            use icons::Icon path=$icons::icon.close size=14 color=$text.secondary pointer-filter=ignore-tree
+    param tone: Value
+    param dismiss_label: Value
+    param action_label: Value
+    box &toast_card @part(item) {
+        class: "app-overlay-surface app-toast-card app-status-tint"
+        tone: tone
+        StatusIcon(part: "indicator", tone: tone)
+        text &toast_card_message @part(message) {
+            class: "app-toast-card-message app-status-ink"
+            tone: tone
+            value: ""
+        }
+        button &toast_action @part(toast-action) {
+            class: "app-button app-button-text"
+            variant: "outline"
+            size: "xs"
+            label: action_label
+        }
+        button &toast_dismiss @part(toast-dismiss) {
+            class: "app-button app-button-text app-toast-dismiss"
+            variant: "ghost"
+            size: "xs"
+            aria-label: dismiss_label
+            icons::Icon(path: $(icons::icon.close), size: 14, color: $(text.secondary)) ...{
+                pointer-filter: "ignore-tree";
+            }
         }
     }
 }
-
 export template ToastViewport {
-    param tone "info"
-    param dismiss_label "Dismiss notification"
-    param action_label "Open"
-    param expand_label "Toggle notifications"
-
-    toast_viewport id=toast-viewport class=app-toast-viewport queue-capacity=8 visible-count=3 peek-size=6 swipe-motion=#true ...rest {
-        button id=toast-expand part=trigger class="app-button app-button-text app-toast-expand" variant=outline size=xs label="{expand_label}"
-        use ToastCard id=toast-front tone="{tone}" dismiss_label="{dismiss_label}" action_label="{action_label}"
-        use ToastCard id=toast-middle tone="{tone}" dismiss_label="{dismiss_label}" action_label="{action_label}"
-        use ToastCard id=toast-back tone="{tone}" dismiss_label="{dismiss_label}" action_label="{action_label}"
+    param tone: String = "info"
+    param dismiss_label: String = "Dismiss notification"
+    param action_label: String = "Open"
+    param expand_label: String = "Toggle notifications"
+    param ...rest: Props
+    toast_viewport &toast_viewport ...rest {
+        class: "app-toast-viewport"
+        queue-capacity: 8
+        visible-count: 3
+        peek-size: 6
+        swipe-motion: true
+        button &toast_expand @part(trigger) {
+            class: "app-button app-button-text app-toast-expand"
+            variant: "outline"
+            size: "xs"
+            label: expand_label
+        }
+        ToastCard &toast_front(tone: tone, dismiss_label: dismiss_label, action_label: action_label)
+        ToastCard &toast_middle(
+            tone: tone,
+            dismiss_label: dismiss_label,
+            action_label: action_label,
+        )
+        ToastCard &toast_back(tone: tone, dismiss_label: dismiss_label, action_label: action_label)
     }
 }
-
 // Pass a queue entry's host key as `payload` to identify it in `on_dismiss`.
 export template Toast {
-    param open #false
-    param presentation "embedded"
-    param placement "above-end"
-    param title "Notification"
-    param message ""
-    param tone "info"
-    param dismiss_label "Dismiss notification"
-    param on_dismiss #null
-    param payload #null
-    box id=toast part=root class=app-toast ...rest {
-        if "{presentation == 'floating' || open}" id=toast-present {
-            box id=toast-panel part=panel class="app-overlay-surface app-toast-panel app-status-tint" class:app-overlay-motion="{presentation == 'floating'}" \
-                presentation="{presentation}" tone="{tone}" width="{presentation == 'floating' ? min(320, $env.vw - 2 * $space.lg) : '100%'}" \
-                role="{tone == 'danger' ? 'alert' : 'status'}" aria-live="{tone == 'danger' ? 'assertive' : 'polite'}" \
-                layer="{presentation == 'floating' ? 'persistent' : null}" open="{open}" \
-                anchor="{presentation == 'floating' ? '#toast' : null}" placement="{placement}" \
-                labelled-by="#toast-title" described-by="#toast-message" {
-                box id=toast-indicator part=indicator class=app-toast-indicator pointer-filter=ignore-tree {
-                    use StatusIcon tone="{tone}"
+    param open: Bool = false
+    param presentation: String = "embedded"
+    param placement: String = "above-end"
+    param title: String = "Notification"
+    param message: String = ""
+    param tone: String = "info"
+    param dismiss_label: String = "Dismiss notification"
+    param on_dismiss: Value = null
+    param payload: Value = null
+    param ...rest: Props
+    box &toast @part(root) ...rest {
+        width: 100%
+        min-width: 0px
+        flex-direction: "column"
+        if (presentation == "floating" || open) @branch("toast-present") {
+            box &toast_panel @part(panel) @anchor-to(presentation == "floating" ? "#toast" : null) @class(
+                app-overlay-motion,
+                presentation == "floating"
+            ) {
+                class: "app-overlay-surface app-toast-panel app-status-tint"
+                presentation: presentation
+                tone: tone
+                width: presentation == "floating" ? min(320, $(env.vw) - 2 * $(space.lg)) : "100%"
+                role: tone == "danger" ? "alert" : "status"
+                aria-live: tone == "danger" ? "assertive" : "polite"
+                layer: presentation == "floating" ? "persistent" : null
+                open: open
+                placement: placement
+                labelled-by: "#toast_title"
+                described-by: "#toast_message"
+                box &toast_indicator @part(indicator) {
+                    class: "app-toast-indicator"
+                    pointer-filter: "ignore-tree"
+                    StatusIcon(tone: tone)
                 }
-                box id=toast-content part=content class=app-toast-content {
-                    text id=toast-title part=title class="app-toast-title app-status-ink" tone="{tone}" value="{title}"
-                    slot body id=slot-body {
-                        if "{message != ''}" id=toast-has-message {
-                            text id=toast-message part=message class=app-toast-message value="{message}"
+                box &toast_content @part(content) {
+                    class: "app-toast-content"
+                    text &toast_title @part(title) {
+                        class: "app-toast-title app-status-ink"
+                        tone: tone
+                        value: title
+                    }
+                    slot body @branch("slot-body") {
+                        if (message != "") @branch("toast-has-message") {
+                            text &toast_message @part(message) {
+                                class: "app-toast-message"
+                                value: message
+                            }
                         }
                     }
                 }
-                slot actions id=slot-actions {
-                    if "{on_dismiss != null}" id=toast-can-dismiss {
-                        button id=toast-dismiss part=close class="app-button app-button-text app-toast-dismiss" variant=ghost size=xs \
-                            aria-label="{dismiss_label}" on-click="{on_dismiss}" arg="{payload}" {
-                            use icons::Icon id=toast-close-icon path=$icons::icon.close size=14 color=$text.secondary pointer-filter=ignore-tree
+                slot actions @branch("slot-actions") {
+                    if (on_dismiss != null) @branch("toast-can-dismiss") {
+                        button &toast_dismiss @part(close) {
+                            class: "app-button app-button-text app-toast-dismiss"
+                            variant: "ghost"
+                            size: "xs"
+                            aria-label: dismiss_label
+                            on click => emit (on_dismiss)(payload)
+                            icons::Icon &toast_close_icon(
+                                path: $(icons::icon.close),
+                                size: 14,
+                                color: $(text.secondary),
+                            ) ...{
+                                pointer-filter: "ignore-tree";
+                            }
                         }
                     }
                 }

@@ -261,8 +261,15 @@ fn story_sources_are_executable_embedded_documents() {
             .collect::<Vec<_>>(),
         [
             "@fret-ui/stories/app/collections.fret",
+            "@fret-ui/stories/app/controls.fret",
             "@fret-ui/stories/app/craft.fret",
+            "@fret-ui/stories/app/overlays.fret",
+            "@fret-ui/stories/app/surfaces.fret",
             "@fret-ui/stories/app/workspace.fret",
+            "@fret-ui/stories/coexistence.fret",
+            "@fret-ui/stories/hud/mission.fret",
+            "@fret-ui/stories/studio/editors.fret",
+            "@fret-ui/stories/studio/tools.fret",
             "@fret-ui/stories/studio/workspace.fret",
         ]
     );
@@ -297,20 +304,29 @@ fn story_palettes_follow_the_host_environment_without_remounting() {
 
     let mut assets = overlay();
     let tags = tags();
-    let stories = assets.fallback_mut().story_sources();
-    for ((uri, _), page) in stories.zip([
-        "collections-page",
-        "craft-page",
-        "workspace-page",
-        "studio-gallery",
-    ]) {
+    for (uri, page) in [
+        ("@fret-ui/stories/app/collections.fret", "collections_page"),
+        ("@fret-ui/stories/app/craft.fret", "craft_page"),
+        ("@fret-ui/stories/app/workspace.fret", "workspace_page"),
+        ("@fret-ui/stories/studio/workspace.fret", "studio_gallery"),
+    ] {
         let shell = format!(
-            r#"import "{uri}"
-theme light color-scheme=light {{}}
-theme dark color-scheme=dark {{}}
-theme high-contrast high-contrast=#true {{}}
-template Shell {{ box id=shell {{ use Story; }} }}
-"#,
+            r#"
+            @fret(1)
+
+            import "{uri}"
+            theme light @theme(palette: "light") {{
+            }}
+            theme dark @theme(palette: "dark") {{
+            }}
+            theme high_contrast @theme(contrast: true) {{
+            }}
+            template Shell {{
+                box &shell {{
+                    Story()
+                }}
+            }}
+            "#,
         );
         assets
             .primary_mut()
@@ -344,8 +360,8 @@ template Shell {{ box id=shell {{ use Story; }} }}
             ui.pump(Duration::ZERO)
                 .unwrap_or_else(|error| panic!("{uri}: {error}"));
             let layout = ui.tree.find_by_key(surface, page).unwrap();
-            let title = if page == "studio-gallery" {
-                ui.tree.find_by_key(layout, "gallery-title").unwrap()
+            let title = if page == "studio_gallery" {
+                ui.tree.find_by_key(layout, "gallery_title").unwrap()
             } else {
                 let heading = ui.tree.children(layout)[0];
                 ui.tree.children(heading)[0]
@@ -371,9 +387,10 @@ fn app_gallery_keeps_its_palette_and_flat_workspace_state() {
         .insert(
             "legacy.fret",
             AssetBytes::Static(
-                br#"import "@fret-ui/app/themes/dark.fret" as=app
-import "@fret-ui/app/gallery.fret" as=app
-template Shell { box id=shell { use app::Gallery show_palette=#false; } }
+                br#"@fret(1)
+import "@fret-ui/app/themes/dark.fret" as app
+import "@fret-ui/app/gallery.fret" as app
+template Shell { box &shell { app::Gallery(show_palette: false); } }
 "#,
             ),
         )
@@ -404,19 +421,26 @@ template Shell { box id=shell { use app::Gallery show_palette=#false; } }
     )
     .unwrap();
     let namespace = ui.mounted().unwrap().namespace();
-    let export_open = ui.store.find_path(&namespace.qualify("app::export_open"));
+    let manifest = ui.mounted().unwrap().module().manifest("Shell").unwrap();
+    let local_path = |name: &str| {
+        let suffix = format!("::{name}");
+        manifest
+            .read_paths
+            .iter()
+            .chain(&manifest.write_paths)
+            .filter(|entry| entry.name.starts_with("@local:") && entry.name.ends_with(&suffix))
+            .find_map(|entry| ui.store.find_path(&namespace.qualify(&entry.name)))
+    };
+    let export_open = local_path("export_open");
     assert_eq!(
         export_open.and_then(|key| ui.store.get(key)),
         Some(&UiValue::Bool(false))
     );
-    let tab = ui
-        .store
-        .find_path(&namespace.qualify("app::gallery_tab"))
-        .unwrap();
+    let tab = local_path("gallery_tab").unwrap();
     for (section, page) in [
-        ("workspace", "workspace-page"),
-        ("craft", "craft-page"),
-        ("data", "collections-page"),
+        ("workspace", "workspace_page"),
+        ("craft", "craft_page"),
+        ("data", "collections_page"),
     ] {
         if section != "workspace" {
             assert!(ui.store.set(tab, section.into()));
@@ -455,9 +479,10 @@ fn atlas_and_cue_assets_are_classified_by_name_and_reference() {
     let mut cues = BTreeSet::new();
     classification::record_document_cues(
         br#"
-        style "button" { cue-click "../sounds/click.bin"; }
-        template Main { button cue-click="../sounds/press.bin"; }
-        keyframes motion { at 0 { cue "@fret-ui/studio/media/bump.bin"; }; }
+        @fret(1)
+        style (button) { @cue(click, "../sounds/click.bin"); }
+        template Main { button { @cue(click, "../sounds/press.bin"); } }
+        style (.motion) { @cue(focus, "@fret-ui/studio/media/bump.bin"); }
         "#,
         &uri,
         roots,
@@ -497,6 +522,14 @@ fn every_embedded_blueprint_compiles() {
         tags: &[CustomTagSpec],
     ) -> Result<(), BlueprintError> {
         let program = load(provider, uri)?.compile(tags)?;
+        if let Some(warning) = program
+            .analyze()
+            .warnings
+            .into_iter()
+            .find(|warning| warning.message.starts_with("unused file-private style"))
+        {
+            return Err(warning);
+        }
         if uri.ends_with("/gallery.fret") {
             program.manifest("Gallery")?;
         } else if uri == ICONS {
@@ -555,23 +588,24 @@ fn registries_coexist_in_one_blueprint() {
         .insert(
             MAIN,
             AssetBytes::Static(
-                br#"import "@fret-ui/app/gallery.fret" as=app
-import "@fret-ui/studio/gallery.fret" as=studio
-import "@fret-ui/icons/index.fret" as=icons
+                br#"@fret(1)
+import "@fret-ui/app/gallery.fret" as app
+import "@fret-ui/studio/gallery.fret" as studio
+import "@fret-ui/icons/index.fret" as icons
 
-theme dark color-scheme=dark {
-    import "@fret-ui/app/themes/dark.fret" as=app
-    import "@fret-ui/studio/themes/dark.fret" as=studio
+theme dark @theme(palette: "dark") {
+    import "@fret-ui/app/themes/dark.fret" as app
+    import "@fret-ui/studio/themes/dark.fret" as studio
 }
-theme light color-scheme=light {
-    import "@fret-ui/app/themes/light.fret" as=app
-    import "@fret-ui/studio/themes/light.fret" as=studio
+theme light @theme(palette: "light") {
+    import "@fret-ui/app/themes/light.fret" as app
+    import "@fret-ui/studio/themes/light.fret" as studio
 }
 
 template Fixture {
-    use "app::Gallery"
-    use "studio::Gallery"
-    use "icons::Icon" path=$icons::icon.settings color=$app::text.primary
+    app::Gallery
+    studio::Gallery
+    icons::Icon(path: $(icons::icon.settings), color: $(app::text.primary))
 }
 "#,
             ),
@@ -599,14 +633,18 @@ fn memory_overlay_replaces_a_transitive_component() {
         .insert(
             MAIN,
             AssetBytes::Static(
-                br#"import "@fret-ui/app/themes/light.fret"
+                br#"@fret(1)
+import "@fret-ui/app/themes/light.fret"
 import "@fret-ui/app/index.fret"
-template Main { use Button; }
+template Main { Button; }
 "#,
             ),
         )
         .unwrap();
-    let replacement = br#"export template Button { button "Override" on-click="overlay.click"; }"#;
+    let replacement = br#"@fret(1)
+action overlay_click() @host-action("overlay.click")
+export template Button { button("Override") { on click => emit overlay_click(); } }
+"#;
     memory
         .insert(BUTTON, AssetBytes::Static(replacement))
         .unwrap();
@@ -650,29 +688,31 @@ fn named_icons_share_geometry_and_use_scoped_color() {
     let mut paths = Vec::new();
     let mut distinct = BTreeSet::new();
     let mut source =
-        String::from("import \"@fret-ui/icons/index.fret\" as=icons\ntemplate Main {\n");
+        String::from("@fret(1)\nimport \"@fret-ui/icons/index.fret\" as icons\ntemplate Main {\n");
     for token in catalog
         .declarations("tokens")
         .flat_map(|block| &block.children)
     {
-        let name = token.tag.strip_prefix("icon.").unwrap();
+        let Some(name) = token.tag.strip_prefix("$icon.") else {
+            continue;
+        };
         if name == "default-color" {
             continue;
         }
         let data = token.arg(0).and_then(|entry| entry.as_str()).unwrap();
         assert!(distinct.insert(data), "duplicate path for {name}");
         paths.push(data);
-        writeln!(source, "    use \"icons::Icon\" path=$icons::icon.{name}").unwrap();
+        writeln!(source, "    icons::Icon(path: $(icons::icon.{name}))").unwrap();
     }
     assert!(paths.len() >= 58);
     source.push_str(
-        r##"    box {
-        tokens { icons::icon.default-color "#2563eb"; }
-        use "icons::Icon" path=$icons::icon.plus size=24.0 stroke_width=2.0
+        r#"    box {
+        @tokens { icon.default-color: #2563eb; }
+        icons::Icon(path: $(icons::icon.plus), size: 24.0, stroke_width: 2.0, color: $(icon.default-color))
     }
-    use "icons::Icon" path=$icons::icon.minus color=(color)"#df491f"
+    icons::Icon(path: $(icons::icon.minus), color: #df491f)
 }
-"##,
+"#,
     );
     assets
         .primary_mut()
@@ -732,10 +772,11 @@ fn integer_icon_sizes_keep_a_one_and_a_half_pixel_painted_stroke() {
             "stroke.fret",
             AssetBytes::Static(
                 br#"
-        import "@fret-ui/icons/index.fret" as=icons
+        @fret(1)
+        import "@fret-ui/icons/index.fret" as icons
         template Main {
-            use "icons::Icon" path=$icons::icon.minus size=16
-            use "icons::Icon" path=$icons::icon.plus size=24
+            icons::Icon(path: $(icons::icon.minus), size: 16)
+            icons::Icon(path: $(icons::icon.plus), size: 24)
         }
     "#,
             ),
@@ -852,8 +893,8 @@ fn embedded_app_controls_mount_and_update_live() {
             .unwrap()
     };
 
-    let lower = node(&ui, "slider-thumb");
-    let upper = node(&ui, "slider-upper-thumb");
+    let lower = node(&ui, "slider_thumb");
+    let upper = node(&ui, "slider_upper_thumb");
     assert_eq!(
         ui.tree.semantic_node(upper).unwrap().role,
         SemanticsRole::Slider
@@ -877,7 +918,7 @@ fn embedded_app_controls_mount_and_update_live() {
         [Some(25.0), Some(80.0)]
     );
 
-    let [label] = Finder::Key("toggle-item-label")
+    let [label] = Finder::Key("toggle_item_label")
         .and(Finder::Label("Final"))
         .find(&ui.snapshot())
         .try_into()
@@ -905,7 +946,7 @@ fn embedded_app_controls_mount_and_update_live() {
             .and_then(UiValue::as_str),
         Some("final")
     );
-    ui.click(&Finder::Key("checkbox-group-all"), true).unwrap();
+    ui.click(&Finder::Key("checkbox_group_all"), true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     let exports = ui
         .store
@@ -914,7 +955,7 @@ fn embedded_app_controls_mount_and_update_live() {
         .unwrap();
     assert_eq!(exports, [UiValue::from("draft"), UiValue::from("final")]);
     ui.click(
-        &Finder::Key("toggle-trigger").and(Finder::Label("Pin")),
+        &Finder::Key("toggle_trigger").and(Finder::Label("Pin")),
         true,
     )
     .unwrap();
@@ -928,7 +969,7 @@ fn embedded_app_controls_mount_and_update_live() {
     assert_eq!(avatar.role, SemanticsRole::Image);
     assert_eq!(avatar.label.as_deref(), Some("Ada Lovelace"));
     assert!(
-        matches!(ui.tree.kind(node(&ui, "avatar-initials")), Some(NodeKind::Text(value)) if value.as_str() == "AL")
+        matches!(ui.tree.kind(node(&ui, "avatar_initials")), Some(NodeKind::Text(value)) if value.as_str() == "AL")
     );
     let skeleton = node(&ui, "skeleton");
     assert_eq!(ui.tree.bounds(skeleton).unwrap().width, 120.0);

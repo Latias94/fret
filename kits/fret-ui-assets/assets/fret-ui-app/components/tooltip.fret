@@ -1,60 +1,109 @@
+@fret(1)
+
 import "button.fret"
 import "overlay_motion.fret"
-import "@fret-ui/icons/index.fret" as=icons
-
-layer "components" {
-    style ".app-tooltip" { align-items start; pointer-filter ignore-self; }
-    style ".app-tooltip.custom-trigger" { align-self start; }
-    style ".app-tooltip-panel" { padding $space.sm; gap 0; pointer-filter ignore-tree; }
-    style ".app-hover-card" { min-width 0; align-items start; }
-    style ".app-hover-card-panel" { gap $space.sm; padding $space.md; }
+import "@fret-ui/icons/index.fret" as icons
+layer components {
+    style (.app-tooltip) {
+        align-items: "start"
+        pointer-filter: "ignore-self"
+    }
+    style (.app-tooltip.custom-trigger) {
+        align-self: "start"
+    }
+    style (.app-tooltip-panel) {
+        padding: $(space.sm)
+        gap: 0px
+        pointer-filter: "ignore-tree"
+    }
+    style (.app-hover-card) {
+        min-width: 0px
+        align-items: "start"
+    }
+    style (.app-hover-card-panel) {
+        gap: $(space.sm)
+        padding: $(space.md)
+    }
 }
-
 // A trigger slot accepts the caller's focusable control without creating another tab stop.
 export template Tooltip {
-    param trigger_label "Help"
-    param message ""
-    if "{message != ''}" id=tooltip-with-message {
-        tooltip id=tooltip part=root class=app-tooltip class:custom-trigger="{has_slot('trigger')}" \
-            trigger-wrapper="{has_slot('trigger')}" ...rest {
-            if "{has_slot('trigger')}" id=tooltip-custom-trigger {
-                box id=tooltip-anchor part=trigger { slot trigger id=slot-trigger tooltip_text="{message}"; }
+    param trigger_label: String = "Help"
+    param message: String = ""
+    param ...rest: Props
+    if (message != "") @branch("tooltip-with-message") {
+        tooltip &tooltip @part(root) @class(custom-trigger, has_slot("trigger")) ...rest {
+            class: "app-tooltip"
+            trigger-wrapper: has_slot("trigger")
+            if (has_slot("trigger")) @branch("tooltip-custom-trigger") {
+                box &tooltip_anchor @part(trigger) {
+                    slot trigger(tooltip_text: message) @branch("slot-trigger")
+                }
+            } else {
+                TooltipTrigger(label: trigger_label)
             }
-            else { use TooltipTrigger label="{trigger_label}"; }
-            text id=tooltip-panel part=content class="app-overlay-surface app-overlay-description app-tooltip-panel" \
-                max-width="{min(272, $env.vw - 2 * $space.lg)}" value="{message}"
+            text &tooltip_panel @part(content) {
+                class: "app-overlay-surface app-overlay-description app-tooltip-panel"
+                max-width: min(272, $(env.vw) - 2 * $(space.lg))
+                value: message
+            }
         }
-    }
-    else {
-        box id=tooltip part=root class=app-tooltip class:custom-trigger="{has_slot('trigger')}" ...rest {
-            slot trigger id=slot-trigger tooltip_text="{message}" { use TooltipTrigger label="{trigger_label}"; }
+    } else {
+        box &tooltip @part(root) @class(custom-trigger, has_slot("trigger")) ...rest {
+            class: "app-tooltip"
+            slot trigger(tooltip_text: message) @branch("slot-trigger") {
+                TooltipTrigger(label: trigger_label)
+            }
         }
     }
 }
-
 template TooltipTrigger {
-    param label
-    box id=tooltip-trigger part=trigger class="app-button app-button-text" variant=outline size=sm focusable=#true labelled-by="#tooltip-label" {
-        use icons::Icon path=$icons::icon.info size=14 color=$text.muted pointer-filter=ignore-tree
-        text id=tooltip-label part=label class=app-button-text variant=outline size=sm value="{label}" pointer-filter=ignore-tree
+    param label: Value
+    box &tooltip_trigger @part(trigger) {
+        class: "app-button app-button-text"
+        variant: "outline"
+        size: "sm"
+        focusable: true
+        labelled-by: "#tooltip_label"
+        icons::Icon(path: $(icons::icon.info), size: 14, color: $(text.muted)) ...{
+            pointer-filter: "ignore-tree";
+        }
+        text &tooltip_label @part(label) {
+            class: "app-button-text"
+            variant: "outline"
+            size: "sm"
+            value: label
+            pointer-filter: "ignore-tree"
+        }
     }
 }
-
 export template HoverCard {
-    param trigger_label "Preview"
-    param title "Details"
-    param description ""
-    param delay_ms 400
-
-    hover_card id=hover-card class=app-hover-card delay-ms="{delay_ms}" ...rest {
-        slot trigger id=hover-card-trigger merge-props=#true part=trigger {
-            use Button part=trigger variant=outline size=sm label="{trigger_label}"
+    param trigger_label: String = "Preview"
+    param title: String = "Details"
+    param description: String = ""
+    param delay_ms: Int = 400
+    param ...rest: Props
+    hover_card &hover_card ...rest {
+        class: "app-hover-card"
+        delay-ms: delay_ms
+        slot trigger(merge: true, part: trigger) @branch("hover-card-trigger") {
+            Button(part: "trigger", variant: "outline", size: "sm", label: trigger_label)
         }
-        box id=hover-card-panel part=content class="app-overlay-surface app-overlay-motion app-overlay-motion-anchored app-hover-card-panel" \
-            width="{min(272, $env.vw - 2 * $space.lg)}" labelled-by="#hover-card-title" described-by="#hover-card-description" {
-            text id=hover-card-title part=title class=app-overlay-title value="{title}"
-            text id=hover-card-description part=description class=app-overlay-description value="{description}" when="{description != ''}"
-            slot default id=hover-card-body
+        box &hover_card_panel @part(content) {
+            class: "app-overlay-surface app-overlay-motion app-overlay-motion-anchored app-hover-card-panel"
+            width: min(272, $(env.vw) - 2 * $(space.lg))
+            labelled-by: "#hover_card_title"
+            described-by: "#hover_card_description"
+            text &hover_card_title @part(title) {
+                class: "app-overlay-title"
+                value: title
+            }
+            if (description != "") {
+                text &hover_card_description @part(description) {
+                    class: "app-overlay-description"
+                    value: description
+                }
+            }
+            slot default @branch("hover-card-body")
         }
     }
 }

@@ -1,19 +1,30 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "components" {
-    style ".app-toolbar" { min-width 0; align-items center; flex-wrap wrap; gap $space.xs; }
-    style ".app-toolbar.vertical" { flex-direction column; flex-wrap nowrap; align-items start; }
+layer components {
+    style (.app-toolbar) {
+        min-width: 0px
+        align-items: "center"
+        flex-wrap: "wrap"
+        gap: $(space.xs)
+    }
+    style (.app-toolbar.vertical) {
+        flex-direction: "column"
+        flex-wrap: "nowrap"
+        align-items: "start"
+    }
 }
-
 // Mark each navigable control with part=item. Base keeps one Tab stop and
 // resolves nested controls to their trigger or input.
 export template Toolbar {
-    param label "Toolbar"
-    param orientation "horizontal"
-    param disabled #false
-
-    toolbar id=toolbar part=root class=app-toolbar class:vertical="{orientation == 'vertical'}" \
-        aria-label="{label}" orientation="{orientation}" disabled="{disabled}" ...rest {
-        slot default id=slot-items
+    param label: String = "Toolbar"
+    param orientation: String = "horizontal"
+    param disabled: Bool = false
+    param ...rest: Props
+    toolbar &toolbar @part(root) @class(vertical, orientation == "vertical") ...rest {
+        class: "app-toolbar"
+        aria-label: label
+        orientation: orientation
+        disabled: disabled
+        slot default @branch("slot-items")
     }
 }

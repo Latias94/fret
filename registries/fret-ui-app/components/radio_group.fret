@@ -1,77 +1,138 @@
-style ".app-radio-group" { width "100%"; flex-direction column; gap $space.xs; }
-style ".app-radio-title" {
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
-}
-style ".app-radio-options" { gap $space.xs; align-items start; }
-style ".app-radio-options[data-orientation='vertical']" { flex-direction column; }
-style ".app-radio-option" {
-    min-height $control.row-height
-    min-width 0
-    gap $space.sm
-    padding-start $space.xs
-    padding-end $space.sm
-    align-items center
-    bg "{alpha($surface.raised, 0)}"
-    radius $radius.sm
-    cursor pointer
-    transition bg "80ms" ease-out
-}
-style ".app-radio-option:hover" { bg $surface.elevated; }
-style ".app-radio-option:active" { bg $accent.subtle; transition bg "0ms" linear; }
-style ".app-radio-option:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".app-radio-option:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
-style ".app-radio-marker" {
-    width 16
-    height 16
-    flex-shrink 0
-    align-items center
-    justify-content center
-    bg $surface.input
-    border-width 1
-    border-color $border.strong
-    radius $radius.pill
-    transition border-color "80ms" ease-out
-}
-style ".app-radio-marker[data-state='checked']" { border-color $accent.primary; }
-style ".app-radio-marker:disabled" { border-color $border.default; }
-style ".app-radio-dot" { width 8; height 8; bg $accent.primary; radius $radius.pill; opacity 0; }
-style ".app-radio-dot[data-state='checked']" { opacity 1; }
-style ".app-radio-dot:disabled" { bg $text.disabled; }
-style ".app-radio-caption" {
-    min-width 0
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-    text-box-trim "cap-alphabetic"
-    text-overflow ellipsis
-    wrap #false
-    pointer-filter ignore-tree
-}
-style ".app-radio-caption:disabled" { color $text.disabled; }
+@fret(1)
 
+style (.app-radio-group) {
+    width: 100%
+    flex-direction: "column"
+    gap: $(space.xs)
+}
+style (.app-radio-title) {
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 500
+}
+style (.app-radio-options) {
+    gap: $(space.xs)
+    align-items: "start"
+}
+style (.app-radio-options[data-orientation="vertical"]) {
+    flex-direction: "column"
+}
+style (.app-radio-option) {
+    min-height: $(control.row-height)
+    min-width: 0px
+    gap: $(space.sm)
+    padding-start: $(space.xs)
+    padding-end: $(space.sm)
+    align-items: "center"
+    bg: alpha($(surface.raised), 0)
+    radius: $(radius.sm)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease-out")
+}
+style (.app-radio-option:hover) {
+    bg: $(surface.elevated)
+}
+style (.app-radio-option:active) {
+    bg: $(accent.subtle)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-radio-option:focus-visible) {
+    ring-width: 2
+    ring-offset: 1
+    ring-color: $(border.focus)
+}
+style (.app-radio-option:disabled) {
+    bg: alpha($(surface.raised), 0)
+    cursor: "auto"
+}
+style (.app-radio-marker) {
+    width: 16px
+    height: 16px
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+    bg: $(surface.input)
+    border-width: 1
+    border-color: $(border.strong)
+    radius: $(radius.pill)
+    @transition(border-color, 80.0ms, "ease-out")
+}
+style (.app-radio-marker[data-state="checked"]) {
+    border-color: $(accent.primary)
+}
+style (.app-radio-marker:disabled) {
+    border-color: $(border.default)
+}
+style (.app-radio-dot) {
+    width: 8px
+    height: 8px
+    bg: $(accent.primary)
+    radius: $(radius.pill)
+    opacity: 0
+}
+style (.app-radio-dot[data-state="checked"]) {
+    opacity: 1
+}
+style (.app-radio-dot:disabled) {
+    bg: $(text.disabled)
+}
+style (.app-radio-caption) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    text-box-trim: "cap-alphabetic"
+    text-overflow: "ellipsis"
+    wrap: false
+    pointer-filter: "ignore-tree"
+}
+style (.app-radio-caption:disabled) {
+    color: $(text.disabled)
+}
 export template RadioGroup {
-    param items: list
-    param selected
-    param label: string = "Options"
-    param orientation: string = "vertical"
-    param activation: string = "automatic"
-    param enter_activates: bool = #false
-    param disabled: bool = #false
-
-    box id=radio-group part=root class=app-radio-group disabled="{disabled}" ...rest {
-        text id=radio-group-label part=label class=app-radio-title value="{label}"
-        radio_group id=radio-options part=options class=app-radio-options labelled-by="#radio-group-label" \
-            orientation="{orientation}" activation="{activation}" enter-activates="{enter_activates}" bind:value="{selected}" when="{(len(items) ?? 0) > 0}" {
-            for id=radio-items item=item in="{items}" key=id {
-                box id=radio-option part=item class=app-radio-option item-key="{item.id}" labelled-by="#radio-caption" \
-                    disabled="{item.disabled == true}" {
-                    box id=radio-marker part=indicator class=app-radio-marker pointer-filter=ignore-tree {
-                        box id=radio-dot part=dot class=app-radio-dot pointer-filter=ignore-tree
+    param items: List<Value>
+    param selected: Value @inout()
+    param label: String = "Options"
+    param orientation: String = "vertical"
+    param activation: String = "automatic"
+    param enter_activates: Bool = false
+    param disabled: Bool = false
+    param ...rest: Props
+    box &radio_group @part(root) ...rest {
+        class: "app-radio-group"
+        disabled: disabled
+        text &radio_group_label @part(label) {
+            class: "app-radio-title"
+            value: label
+        }
+        if ((len(items) ?? 0) > 0) {
+            radio_group &radio_options @part(options) {
+                class: "app-radio-options"
+                labelled-by: "#radio_group_label"
+                orientation: orientation
+                activation: activation
+                enter-activates: enter_activates
+                value <=> selected
+                for item in (items) key (item.id) @branch("radio-items") {
+                    box &radio_option @part(item) {
+                        class: "app-radio-option"
+                        item-key: item.id
+                        labelled-by: "#radio_caption"
+                        disabled: item.disabled == true
+                        box &radio_marker @part(indicator) {
+                            class: "app-radio-marker"
+                            pointer-filter: "ignore-tree"
+                            box &radio_dot @part(dot) {
+                                class: "app-radio-dot"
+                                pointer-filter: "ignore-tree"
+                            }
+                        }
+                        text &radio_caption {
+                            class: "app-radio-caption"
+                            value: item.label
+                        }
                     }
-                    text id=radio-caption class=app-radio-caption value="{item.label}"
                 }
             }
         }

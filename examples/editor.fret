@@ -1,151 +1,365 @@
-import "@fret-ui/studio/index.fret" as=studio
-import "@fret-ui/studio/themes/dark.fret" as=studio
-import "@fret-ui/studio/themes/density.fret" as=studio
+@fret(1)
 
-theme dark color-scheme=dark {
-    import "@fret-ui/studio/themes/dark.fret" as=studio
+action editor_append() @host-action("editor.append")
+action editor_asset_zoom_in() @host-action("editor.asset_zoom_in")
+action editor_asset_zoom_out() @host-action("editor.asset_zoom_out")
+action editor_context(Value) @host-action("editor.context")
+action editor_context_command(Value) @host-action("editor.context_command")
+action editor_menu_command(Value) @host-action("editor.menu_command")
+action editor_latest() @host-action("editor.latest")
+action editor_palette_open() @host-action("editor.palette_open")
+action editor_preview_window() @host-action("editor.preview_window")
+action editor_redo() @host-action("editor.redo")
+action editor_row_mode() @host-action("editor.row_mode")
+action editor_undo() @host-action("editor.undo")
+action editor_window() @host-action("editor.window")
+import "@fret-ui/studio/index.fret" as studio
+import "@fret-ui/studio/themes/dark.fret" as studio
+import "@fret-ui/studio/themes/density.fret" as studio
+theme dark @theme(palette: "dark") {
+    import "@fret-ui/studio/themes/dark.fret" as studio
 }
-theme light color-scheme=light {
-    import "@fret-ui/studio/themes/light.fret" as=studio
+theme light @theme(palette: "light") {
+    import "@fret-ui/studio/themes/light.fret" as studio
 }
-theme high-contrast high-contrast=#true {
-    import "@fret-ui/studio/themes/high-contrast.fret" as=studio
+theme high_contrast @theme(contrast: true) {
+    import "@fret-ui/studio/themes/high-contrast.fret" as studio
 }
-
 keymap {
-    bind "Primary+Z" "editor.undo"
-    bind "Primary+Shift+Z" "editor.redo"
-    bind "Primary+Shift+P" "editor.palette_open" allow-in-text-input=#true
+    @shortcut("Primary+Z", editor_undo)
+    @shortcut("Primary+Shift+Z", editor_redo)
+    @shortcut("Primary+Shift+P", editor_palette_open, allow_in_text_input: true)
 }
-
-state editor_left_ratio 0.20
-state editor_center_ratio 0.64
-state editor_snap #false
-
-layer editor-chrome {
-    style ".screen" {
-        width "100vw"; height "100vh"; flex-direction column; min-width 0; min-height 0;
-        color $studio::text.primary; font-family $studio::font.ui; bg $studio::surface.frame;
+state editor_left_ratio: Number = 0.2
+state editor_center_ratio: Number = 0.64
+state editor_snap: Bool = false
+layer components {
+    style (.screen) {
+        width: 100vw
+        height: 100vh
+        flex-direction: "column"
+        min-width: 0px
+        min-height: 0px
+        color: $(studio::text.primary)
+        font-family: $(studio::font.ui)
+        bg: $(studio::surface.frame)
     }
-    style ".toolbar" {
-        height $studio::density.chrome; min-width 0; flex-shrink 0; align-items center;
-        gap $studio::space.sm; padding-x $studio::space.sm; bg $studio::surface.section;
-        border-bottom-width 1; border-color $studio::border.subtle;
+    style (.toolbar) {
+        height: $(studio::density.chrome)
+        min-width: 0px
+        flex-shrink: 0
+        align-items: "center"
+        gap: $(studio::space.sm)
+        padding-x: $(studio::space.sm)
+        bg: $(studio::surface.section)
+        border-bottom-width: 1
+        border-color: $(studio::border.subtle)
     }
-    style ".button" {
-        height $studio::density.input; min-width 0; align-items center; justify-content center;
-        bg $studio::surface.control; color $studio::text.primary; border-width 1; border-color $studio::border.control;
-        radius $studio::radius.xs; padding-x $studio::space.md; font-size $studio::font.size-sm;
-        text-box-trim "cap-alphabetic"; wrap #false; text-overflow ellipsis; cursor pointer;
-        transition bg "80ms" ease-out;
+    style (.button) {
+        height: $(studio::density.input)
+        min-width: 0px
+        align-items: "center"
+        justify-content: "center"
+        bg: $(studio::surface.control)
+        color: $(studio::text.primary)
+        border-width: 1
+        border-color: $(studio::border.control)
+        radius: $(studio::radius.xs)
+        padding-x: $(studio::space.md)
+        font-size: $(studio::font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+        text-overflow: "ellipsis"
+        cursor: "pointer"
+        @transition(bg, 80.0ms, "ease-out")
     }
-    style ".button:hover" { bg $studio::surface.hover; }
-    style ".button:active" { bg $studio::surface.pressed; transition bg "0ms" linear; }
-    style ".button:focus-visible" { ring-color $studio::border.focus; ring-width 2; }
-    style ".button:disabled" { color $studio::text.disabled; border-color $studio::border.subtle; }
-    style ".label" {
-        min-width 0; color $studio::text.secondary; font-size $studio::font.size-sm;
-        text-box-trim "cap-alphabetic"; wrap #false; text-overflow ellipsis;
+    style (.button:hover) {
+        bg: $(studio::surface.hover)
     }
-    style ".number" { font-variant-numeric tabular; }
-    style ".spacer" { flex-grow 1; width 0; align-self stretch; }
-    style ".fill" { height 0; min-height 0; flex-grow 1; }
-    style ".panel" {
-        width "100%"; height "100%"; min-width 0; min-height 0; flex-direction column; bg $studio::surface.panel;
+    style (.button:active) {
+        bg: $(studio::surface.pressed)
+        @transition(bg, 0.0ms, "linear")
     }
-    style ".scene-view" { min-width 0; bg $studio::surface.track; }
-    style ".asset-tile" { position absolute; flex-shrink 0; }
+    style (.button:focus-visible) {
+        ring-color: $(studio::border.focus)
+        ring-width: 2
+    }
+    style (.button:disabled) {
+        color: $(studio::text.disabled)
+        border-color: $(studio::border.subtle)
+    }
+    style (.label) {
+        min-width: 0px
+        color: $(studio::text.secondary)
+        font-size: $(studio::font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+        text-overflow: "ellipsis"
+    }
+    style (.number) {
+        font-variant-numeric: "tabular"
+    }
+    style (.spacer) {
+        flex-grow: 1
+        width: 0px
+        align-self: "stretch"
+    }
+    style (.fill) {
+        height: 0px
+        min-height: 0px
+        flex-grow: 1
+    }
+    style (.panel) {
+        width: 100%
+        height: 100%
+        min-width: 0px
+        min-height: 0px
+        flex-direction: "column"
+        bg: $(studio::surface.panel)
+    }
+    style (.scene-view) {
+        min-width: 0px
+        bg: $(studio::surface.track)
+    }
+    style (.asset-tile) {
+        position: "absolute"
+        flex-shrink: 0
+    }
 }
-
-template "EditorWorkspace" {
-    box class=screen id=workspace {
-        box class=toolbar {
-            use "studio::MenuBar" id=editor-menu width=auto menus="{editor.menus}" on_select="editor.menu_command"
-            box class=spacer
-            use "studio::CommandPalette" open="{editor.palette_open}" query="{editor.palette_query}" commands="{editor.palette_rows}" \
-                on_open="editor.palette_open" on_close="editor.palette_close" on_select="editor.palette_select" on_submit="editor.palette_submit" {
+template EditorWorkspace {
+    box &workspace {
+        class: "screen"
+        box {
+            class: "toolbar"
+            studio::MenuBar &editor_menu(
+                width: "auto",
+                menus: editor.menus,
+                on_select: editor_menu_command,
+            )
+            box {
+                class: "spacer"
+            }
+            studio::CommandPalette(
+                open: editor.palette_open,
+                query: editor.palette_query,
+                commands: editor.palette_rows,
+                on_open: "editor.palette_open",
+                on_close: "editor.palette_close",
+                on_select: "editor.palette_select",
+                on_submit: "editor.palette_submit",
+            ) {
                 slot trigger {
-                    button id=palette-open class=button label="{t('editor-commands', fallback='Commands')}" \
-                        aria-label="{t('editor-command-palette', fallback='Command palette')}"
+                    button &palette_open {
+                        class: "button"
+                        label: t("editor-commands", fallback: "Commands")
+                        aria-label: t("editor-command-palette", fallback: "Command palette")
+                    }
                 }
             }
         }
-        use "studio::SplitPanel" id=workspace-split height=0 min-height=0 flex-grow=1 bind:value="{editor_left_ratio}" reset_ratio=0.20 \
-            min_first=152 min_second=522 label="Resize Outliner" {
+        studio::SplitPanel &workspace_split(
+            height: 0,
+            min_height: 0,
+            flex_grow: 1,
+            value <=> editor_left_ratio,
+            reset_ratio: 0.2,
+            min_first: 152,
+            min_second: 522,
+            label: "Resize Outliner",
+        ) {
             slot first {
-                host_slot id=outliner_mount width="100%" height="100%" min-height=0 flex-direction=column \
-                    on-context-menu="editor.context" arg=outliner
+                host_slot &outliner_mount {
+                    width: 100%
+                    height: 100%
+                    min-height: 0px
+                    flex-direction: "column"
+                    on context-menu => emit editor_context("outliner")
+                }
             }
             slot second {
-                use "studio::SplitPanel" id=detail-split height="100%" bind:value="{editor_center_ratio}" reset_ratio=0.64 \
-                    min_first=240 min_second=280 label="Resize Inspector" {
+                studio::SplitPanel &detail_split(
+                    height: "100%",
+                    value <=> editor_center_ratio,
+                    reset_ratio: 0.64,
+                    min_first: 240,
+                    min_second: 280,
+                    label: "Resize Inspector",
+                ) {
                     slot first {
-                        box class=panel {
-                            use "studio::ToolStrip" tools="{editor.workbench_tools}" active_key="{editor_snap ? 'editor.toggle_snap' : null}" \
-                                on_activate="editor.toolbar_command"
-                            viewport id=viewport class="fill scene-view" texture="{editor.scene_texture}" interactive=#true \
-                                aria-label="{t('editor-scene-viewport', fallback='Scene viewport')}"
-                            use "studio::CanvasEditors"
-                            use "studio::AssetGrid" id=asset-browser virtual=#true content_height="{editor.grid_height}" view_height=122 \
-                                label="{t('editor-assets', fallback='Assets')}" on-context-menu="editor.context" arg=assets {
+                        box {
+                            class: "panel"
+                            studio::ToolStrip(
+                                tools: editor.workbench_tools,
+                                active_key: editor_snap ? "editor.toggle_snap" : null,
+                                on_activate: "editor.toolbar_command",
+                            )
+                            viewport &viewport {
+                                class: "fill scene-view"
+                                texture: editor.scene_texture
+                                interactive: true
+                                aria-label: t("editor-scene-viewport", fallback: "Scene viewport")
+                            }
+                            studio::CanvasEditors()
+                            studio::AssetGrid &asset_browser(
+                                virtual: true,
+                                content_height: editor.grid_height,
+                                view_height: 122,
+                                label: t("editor-assets", fallback: "Assets"),
+                                on_context_menu: "editor.context",
+                                arg: "assets",
+                            ) {
                                 slot tools {
-                                    use "studio::Breadcrumb" id=asset-path items="{editor.asset_path}" on_select="editor.asset_folder"
-                                    box class=spacer
-                                    button id=asset-zoom-out class=button label="−" \
-                                        aria-label="{t('editor-asset-zoom-out', fallback='Smaller asset tiles')}" on-click="editor.asset_zoom_out"
-                                    text id=asset-zoom class="label number" value="{editor.grid_zoom}px"
-                                    button id=asset-zoom-in class=button label="+" \
-                                        aria-label="{t('editor-asset-zoom-in', fallback='Larger asset tiles')}" on-click="editor.asset_zoom_in"
+                                    studio::Breadcrumb &asset_path(
+                                        items: editor.asset_path,
+                                        on_select: "editor.asset_folder",
+                                    )
+                                    box {
+                                        class: "spacer"
+                                    }
+                                    button &asset_zoom_out {
+                                        class: "button"
+                                        label: "−"
+                                        aria-label: t(
+                                            "editor-asset-zoom-out",
+                                            fallback: "Smaller asset tiles",
+                                        )
+                                        on click => emit editor_asset_zoom_out()
+                                    }
+                                    text &asset_zoom {
+                                        class: "label number"
+                                        value: f"{editor.grid_zoom}px"
+                                    }
+                                    button &asset_zoom_in {
+                                        class: "button"
+                                        label: "+"
+                                        aria-label: t(
+                                            "editor-asset-zoom-in",
+                                            fallback: "Larger asset tiles",
+                                        )
+                                        on click => emit editor_asset_zoom_in()
+                                    }
                                 }
-                                for item=asset in="{editor.grid_tiles}" key=id id=asset-tiles {
-                                    box class=asset-tile inset-start="{asset.x}" inset-top="{asset.y}" width="{asset.width}" height="{asset.height}" id=drag-tile {
-                                        use "studio::AssetTile" id=asset-tile asset_key="{asset.id}" label="{asset.label}" kind_label="{asset.kind}" \
-                                            selected="{asset.selected}" on_select="editor.select_asset" \
-                                            draggable=#true drag-kind="{editor.asset_kind}" drag-handle="{asset.id}" drag-effect=link drag-preview=self
+                                for asset in (editor.grid_tiles) key (asset.id) @branch(
+                                    "asset-tiles"
+                                ) {
+                                    box &drag_tile {
+                                        class: "asset-tile"
+                                        inset-start: asset.x
+                                        inset-top: asset.y
+                                        width: asset.width
+                                        height: asset.height
+                                        studio::AssetTile &asset_tile(
+                                            asset_key: asset.id,
+                                            label: asset.label,
+                                            kind_label: asset.kind,
+                                            selected: asset.selected,
+                                            on_select: "editor.select_asset",
+                                            draggable: true,
+                                            drag_kind: editor.asset_kind,
+                                            drag_handle: asset.id,
+                                            drag_effect: "link",
+                                            drag_preview: "self",
+                                        )
                                     }
                                 }
                             }
                         }
                     }
                     slot second {
-                        host_slot id=inspector_fields class=panel on-context-menu="editor.context" arg=properties
+                        host_slot &inspector_fields {
+                            class: "panel"
+                            on context-menu => emit editor_context("properties")
+                        }
                     }
                 }
             }
         }
-        host_slot id=devtools_mount width="100%" min-width=0 flex-direction=column flex-shrink=0 \
-            display="{editor.devtools_open == true ? 'flex' : 'none'}"
-        use "studio::StatusBar" id=editor-status label="{editor.status}" metric="{editor.selection_label}" tone=info
-        use "studio::ContextMenu" id=editor-context position=absolute width=0 height=0 \
-            open="{editor.context_open}" point="{editor.context_point}" \
-            items="{editor.context_items}" on_select="editor.context_command" on_dismiss="editor.context_close"
+        host_slot &devtools_mount {
+            width: 100%
+            min-width: 0px
+            flex-direction: "column"
+            flex-shrink: 0
+            display: editor.devtools_open == true ? "flex" : "none"
+        }
+        studio::StatusBar &editor_status(
+            label: editor.status,
+            metric: editor.selection_label,
+            tone: "info",
+        )
+        studio::ContextMenu &editor_context(
+            position: "absolute",
+            width: 0,
+            height: 0,
+            open: editor.context_open,
+            point: editor.context_point,
+            items: editor.context_items,
+            on_select: editor_context_command,
+            on_dismiss: "editor.context_close",
+        )
     }
 }
-
-template "EditorConsole" {
-    box class=screen id=console {
-        box class=toolbar {
-            button id=console_window class=button label="{editor.window_action}" on-click="editor.window"
-        }
-        use "studio::LogConsole" id=editor-log height=0 min-height=0 flex-grow=1 label="Log Console" count="{editor.log_count}" \
-            collapsible=#true severity_counts="{editor.log_severity_counts}" new_count="{editor.log_new_count}" \
-            on_latest="editor.latest" on_clear="editor.clear_log" {
-            slot tools {
-                button id=row_mode class=button label="{editor.row_mode}" on-click="editor.row_mode"
-                button id=latest class=button label="Latest" on-click="editor.latest"
-                button id=append class=button label="Append entry" on-click="editor.append"
+template EditorConsole {
+    box &console {
+        class: "screen"
+        box {
+            class: "toolbar"
+            button &console_window {
+                class: "button"
+                label: editor.window_action
+                on click => emit editor_window()
             }
-            slot viewport { host_slot id=console_list }
+        }
+        studio::LogConsole &editor_log(
+            height: 0,
+            min_height: 0,
+            flex_grow: 1,
+            label: "Log Console",
+            count: editor.log_count,
+            collapsible: true,
+            severity_counts: editor.log_severity_counts,
+            new_count: editor.log_new_count,
+            on_latest: "editor.latest",
+            on_clear: "editor.clear_log",
+        ) {
+            slot tools {
+                button &row_mode {
+                    class: "button"
+                    label: editor.row_mode
+                    on click => emit editor_row_mode()
+                }
+                button &latest {
+                    class: "button"
+                    label: "Latest"
+                    on click => emit editor_latest()
+                }
+                button &append {
+                    class: "button"
+                    label: "Append entry"
+                    on click => emit editor_append()
+                }
+            }
+            slot viewport {
+                host_slot &console_list
+            }
         }
     }
 }
-
-template "EditorPreview" {
-    box class=screen id=preview {
-        box class=toolbar {
-            button id=preview_window class=button label="{editor.preview_window_action}" on-click="editor.preview_window"
+template EditorPreview {
+    box &preview {
+        class: "screen"
+        box {
+            class: "toolbar"
+            button &preview_window {
+                class: "button"
+                label: editor.preview_window_action
+                on click => emit editor_preview_window()
+            }
         }
-        host_slot id=preview_fields class=panel height=0 flex-grow=1
-        use "studio::StatusBar" id=preview-status label="{editor.preview_status}" tone=info
+        host_slot &preview_fields {
+            class: "panel"
+            height: 0px
+            flex-grow: 1
+        }
+        studio::StatusBar &preview_status(label: editor.preview_status, tone: "info")
     }
 }

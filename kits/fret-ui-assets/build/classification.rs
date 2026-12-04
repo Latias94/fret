@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, error::Error};
 
 use fret_data::asset::{AssetRef, AssetUri, PackageRoots};
-use fret_data::{BlueprintNode, parse_blueprint};
+use fret_data::{BlueprintNode, parse_native_blueprint};
 
 pub fn asset_kind(relative: &str, cue: bool) -> &'static str {
     let extension = relative.rsplit_once('.').map(|(_, extension)| extension);
@@ -53,6 +53,6 @@ pub fn record_document_cues(
     roots: &PackageRoots,
     cues: &mut BTreeSet<AssetUri>,
 ) -> Result<(), Box<dyn Error>> {
-    let blueprint = parse_blueprint(std::str::from_utf8(bytes)?)?;
+    let blueprint = parse_native_blueprint(std::str::from_utf8(bytes)?)?;
     record_cues(&blueprint.declarations, document, roots, cues)
 }

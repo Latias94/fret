@@ -1,135 +1,210 @@
+@fret(1)
+
+action hud_pulse() @host-action("hud.pulse")
+action hud_repair() @host-action("hud.repair")
+action hud_scan() @host-action("hud.scan")
+action hud_shield() @host-action("hud.shield")
 import "hud_theme.fret"
-
-tokens {
-    text "#eff6fc"
-    muted "#9ab0c4"
-    accent "#77f5df"
-    focus "#19594f"
+@tokens {
+    text: #eff6fc
+    muted: #9ab0c4
+    accent: #77f5df
+    focus: #19594f
 }
-state "crew_note" "Crew note"
-
-style "text" {
-    color $text
+state crew_note: String = "Crew note"
+style (text) {
+    color: $(text)
 }
-style ".screen" {
-    width "100vw"
-    height "100vh"
-    align-items "center"
-    justify-content "center"
+style (.screen) {
+    width: 100vw
+    height: 100vh
+    align-items: "center"
+    justify-content: "center"
 }
-style ".panel" {
-    width 552
-    padding 20
-    gap 8
-    flex-direction "column"
+style (.panel) {
+    width: 552px
+    padding: 20px
+    gap: 8px
+    flex-direction: "column"
 }
-style ".eyebrow" {
-    height 20
-    font-size 13
-    color $accent
+style (.eyebrow) {
+    height: 20px
+    font-size: 13px
+    color: $(accent)
 }
-style ".title" {
-    height 44
-    font-size 34
-    font-weight 700
+style (.title) {
+    height: 44px
+    font-size: 34px
+    font-weight: 700
 }
-style ".summary" {
-    height 128
-    gap 20
-    align-items "center"
+style (.summary) {
+    height: 128px
+    gap: 20px
+    align-items: "center"
 }
-style ".details" {
-    width 320
-    flex-direction "column"
-    gap 6
+style (.details) {
+    width: 320px
+    flex-direction: "column"
+    gap: 6px
 }
-style ".subtle" {
-    height 24
-    font-size 14
-    color $muted
+style (.subtle) {
+    height: 24px
+    font-size: 14px
+    color: $(muted)
 }
-style ".status" {
-    height 30
-    color $accent
-    font-size 21
+style (.status) {
+    height: 30px
+    color: $(accent)
+    font-size: 21px
 }
-style ".row" {
-    gap 12
+style (.row) {
+    gap: 12px
 }
-style ".log" {
-    width 220
-    height 48
-    padding 6
-    flex-direction "column"
-    bg "#132332"
-    radius 6
+style (.log) {
+    width: 220px
+    height: 48px
+    padding: 6px
+    flex-direction: "column"
+    bg: #132332
+    radius: 6
 }
-style ".log-line" {
-    height 18
-    flex-shrink 0
-    font-size 12
-    color $muted
+style (.log-line) {
+    height: 18px
+    flex-shrink: 0
+    font-size: 12px
+    color: $(muted)
 }
-style ".note" {
-    flex-grow 1
-    height 48
-    padding 10
-    font-size 14
-    color $text
-    bg "#132332"
-    border-width 1
-    border-color "#354f66"
-    radius 6
+style (.note) {
+    flex-grow: 1
+    height: 48px
+    padding: 10px
+    font-size: 14px
+    color: $(text)
+    bg: #132332
+    border-width: 1
+    border-color: #354f66
+    radius: 6
 }
-style ".note:focus" { border-color $accent; }
-style ".skill" {
-    flex-grow 1
-    width 0
-    height 52
-    padding-top 14
-    border-width 2
-    border-color "#354f66"
-    radius 9
-    bg "#172c3c"
-    color $text
-    font-size 16
-    text-align "center"
+style (.note:focus) {
+    border-color: $(accent)
 }
-style ".skill:hover" { bg "#244154"; }
-style ".skill:active" { bg "#0e594f"; }
-style ".skill:focus" { border-color $accent; }
-style ".skill:focus-visible" { bg $focus; }
-
-template "PlayerHud" {
-    box id="screen" class="screen" {
-        nine_slice id="panel" class="panel" texture="{hud.atlas}" uv="{hud.panel_uv}" nine-slice="{hud.panel_insets}" {
-            text class="eyebrow" value="ORBITAL STATION / 07"
-            text id="title" class="title" value="Field operations"
-            box class="summary" {
-                custom id="cooldown" material="hud_glow.wgsl" width=128 height=128
-                box class="details" {
-                    text class="subtle" value="SYSTEM COOLDOWN"
-                    text class="status" value="{hud.status}"
+style (.skill) {
+    flex-grow: 1
+    width: 0px
+    height: 52px
+    padding-top: 14px
+    border-width: 2
+    border-color: #354f66
+    radius: 9
+    bg: #172c3c
+    color: $(text)
+    font-size: 16px
+    text-align: "center"
+}
+style (.skill:hover) {
+    bg: #244154
+}
+style (.skill:active) {
+    bg: #0e594f
+}
+style (.skill:focus) {
+    border-color: $(accent)
+}
+style (.skill:focus-visible) {
+    bg: $(focus)
+}
+template PlayerHud {
+    box &screen {
+        class: "screen"
+        nine_slice &panel {
+            class: "panel"
+            texture: hud.atlas
+            uv: hud.panel_uv
+            nine-slice: hud.panel_insets
+            text {
+                class: "eyebrow"
+                value: "ORBITAL STATION / 07"
+            }
+            text &title {
+                class: "title"
+                value: "Field operations"
+            }
+            box {
+                class: "summary"
+                custom &cooldown {
+                    @material("hud_glow.wgsl")
+                    width: 128px
+                    height: 128px
+                }
+                box {
+                    class: "details"
+                    text {
+                        class: "subtle"
+                        value: "SYSTEM COOLDOWN"
+                    }
+                    text {
+                        class: "status"
+                        value: hud.status
+                    }
                 }
             }
-            box id="upper" class="row" {
-                button id="shield" class="skill" label="Shield" on-click="hud.shield"
-                button id="pulse" class="skill" label="Pulse" on-click="hud.pulse"
-            }
-            box id="lower" class="row" {
-                button id="repair" class="skill" label="Repair" on-click="hud.repair"
-                button id="scan" class="skill" label="Scan" on-click="hud.scan"
-            }
-            box id="log-and-note" class="row" {
-                scroll_view id="log" class="log" focusable=#false {
-                    text class="log-line" value="08:41  Dock link established"
-                    text class="log-line" value="08:43  Shield array online"
-                    text class="log-line" value="08:46  Pulse reactor charged"
-                    text class="log-line" value="08:49  Sweep complete"
+            box &upper {
+                class: "row"
+                button &shield {
+                    class: "skill"
+                    label: "Shield"
+                    on click => emit hud_shield()
                 }
-                text_input id="note" class="note" bind:value="{crew_note}" commit="enter"
+                button &pulse {
+                    class: "skill"
+                    label: "Pulse"
+                    on click => emit hud_pulse()
+                }
             }
-            text class="log-line" value="Arrows / D-pad     Enter / A     F2 Theme     F12 Inspector"
+            box &lower {
+                class: "row"
+                button &repair {
+                    class: "skill"
+                    label: "Repair"
+                    on click => emit hud_repair()
+                }
+                button &scan {
+                    class: "skill"
+                    label: "Scan"
+                    on click => emit hud_scan()
+                }
+            }
+            box &log_and_note {
+                class: "row"
+                scroll_view &log {
+                    class: "log"
+                    focusable: false
+                    text {
+                        class: "log-line"
+                        value: "08:41  Dock link established"
+                    }
+                    text {
+                        class: "log-line"
+                        value: "08:43  Shield array online"
+                    }
+                    text {
+                        class: "log-line"
+                        value: "08:46  Pulse reactor charged"
+                    }
+                    text {
+                        class: "log-line"
+                        value: "08:49  Sweep complete"
+                    }
+                }
+                text_input &note {
+                    class: "note"
+                    value <=> crew_note using enter
+                }
+            }
+            text {
+                class: "log-line"
+                value: "Arrows / D-pad     Enter / A     F2 Theme     F12 Inspector"
+            }
         }
     }
 }

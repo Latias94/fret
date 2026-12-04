@@ -1,426 +1,669 @@
-layer studio-property {
-    style ".studio-property-row" {
-        width "100%"
-        min-width 0
-        height $density.row
-        flex-shrink 0
-        align-items center
-        gap $space.sm
-        padding-end $space.md
-        bg $surface.panel
-    }
-    style ".studio-property-row.reflow" { height auto; min-height $density.row; padding-y "{$space.xs / 2}"; }
-    style ".studio-property-label-column" { align-self stretch; flex-shrink 0; align-items center; }
-    style ".studio-property-label" {
-        width 0
-        flex-grow 1
-        font-family $font.ui
-        font-size $font.size-md
-        text-box-trim "cap-alphabetic"
-        vertical-align center
-        color $text.secondary
-        wrap #false
-        text-overflow ellipsis
-    }
-    style ".studio-property-label:disabled" { color $text.disabled; }
-    style ".studio-property-control" { width 0; min-width 0; flex-grow 1; align-items center; }
-    style ".studio-property-reason" {
-        min-width 0
-        max-width "24%"
-        font-family $font.ui
-        font-size $font.size-sm
-        color $text.muted
-        wrap #false
-        text-overflow ellipsis
-    }
-    export style ".studio-property-action" {
-        width 18
-        height $density.input
-        flex-shrink 0
-        align-items center
-        justify-content center
-        radius $radius.sm
-        transition bg "80ms" ease-out
-    }
-    style ".studio-property-actions" { width 36; flex-shrink 0; align-items center; }
-    style ".studio-property-action.row-action" { opacity 0; pointer-filter ignore-tree; }
-    style ".studio-property-action.row-action[data-visual-hover]" { opacity 1; pointer-filter pass; }
-    style ".studio-property-action.row-action[data-visual-focus-visible-within]" { opacity 1; pointer-filter pass; }
-    style ".studio-property-action.row-action[data-visual-selected]" { opacity 1; pointer-filter pass; }
-    style ".studio-property-action.row-action:focus-visible" { opacity 1; pointer-filter pass; }
-    export style ".studio-property-action:hover" { bg $surface.hover; }
-    export style ".studio-property-action:active" { bg $surface.pressed; transition bg "0ms" linear; }
-    export style ".studio-property-action:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    style ".studio-property-group" { width "100%"; flex-direction column; }
-    style ".studio-property-group-band" {
-        width "100%"
-        height $density.section
-        flex-shrink 0
-        align-items center
-        padding-x $space.lg
-        bg $surface.section
-        border-bottom-width 1
-        border-color $border.subtle
-    }
-    style ".studio-property-group-label" {
-        font-family $font.ui
-        font-size $font.size-sm
-        font-weight 600
-        color $text.secondary
-        wrap #false
-        text-overflow ellipsis
-    }
+@fret(1)
 
-    export style ".studio-inspector-columns" {
-        width "100%"
-        height 22
-        flex-shrink 0
-        align-items center
-        padding-end $space.md
-        bg $surface.frame
-        border-bottom-width 1
-        border-color $border.subtle
+layer components {
+    style (.studio-property-row) {
+        width: 100%
+        min-width: 0px
+        height: $(density.row)
+        flex-shrink: 0
+        align-items: "center"
+        gap: $(space.sm)
+        padding-end: $(space.md)
+        bg: $(surface.panel)
     }
-    export style ".studio-inspector-heading" {
-        min-width 0
-        padding-start $space.lg
-        color $text.secondary
-        font-family $font.ui
-        font-size $font.size-sm
-        font-weight 600
-        letter-spacing 0.6
-        wrap #false
-        text-overflow ellipsis
+    style (.studio-property-row.reflow) {
+        height: "auto"
+        min-height: $(density.row)
+        padding-y: $(space.xs) / 2
     }
-    export style ".studio-inspector-divider" {
-        width 1
-        align-self stretch
-        flex-shrink 0
-        bg $border.default
+    style (.studio-property-label-column) {
+        align-self: "stretch"
+        flex-shrink: 0
+        align-items: "center"
     }
-    export style ".studio-inspector-divider:hover" { bg $accent.primary; }
-    export style ".studio-inspector-editors.reflow" { flex-wrap wrap; }
-
-    export style ".studio-property-readonly" {
-        width 0
-        min-width 0
-        flex-grow 1
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-sm
-        wrap #false
-        text-overflow ellipsis
-        clip-children #true
+    style (.studio-property-label) {
+        width: 0px
+        flex-grow: 1
+        font-family: $(font.ui)
+        font-size: $(font.size-md)
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+        color: $(text.secondary)
+        wrap: false
+        text-overflow: "ellipsis"
     }
-    export style ".studio-inspector-checkbox" {
-        width 18
-        height 18
-        flex-shrink 0
-        align-items center
-        justify-content center
-        bg $surface.input
-        border-width 1
-        border-color $border.strong
-        radius $radius.sm
-        cursor pointer
+    style (.studio-property-label:disabled) {
+        color: $(text.disabled)
     }
-    export style ".studio-inspector-checkbox:hover" { bg $surface.hover; }
-    export style ".studio-inspector-checkbox:active" { bg $surface.pressed; }
-    export style ".studio-inspector-checkbox:checked" { bg $accent.primary; border-color $accent.primary; }
-    export style ".studio-inspector-checkbox:checked:hover" { bg "{mix($accent.primary, $accent.hover, 0.25)}"; border-color $accent.primary; }
-    export style ".studio-inspector-checkbox:checked:active" { bg $accent.active; border-color $accent.primary; }
-    export style ".studio-inspector-checkbox:indeterminate" { bg $accent.primary; border-color $accent.primary; }
-    export style ".studio-inspector-checkbox:indeterminate:hover" { bg "{mix($accent.primary, $accent.hover, 0.25)}"; border-color $accent.primary; }
-    export style ".studio-inspector-checkbox:indeterminate:active" { bg $accent.active; border-color $accent.primary; }
-    export style ".studio-inspector-checkbox:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    export style ".studio-inspector-check" { width 12; height 12; color $text.on-accent; pointer-filter ignore-tree; }
-
-    export style ".studio-inspector-input" {
-        height $density.input
-        padding-x $space.sm
-        bg $surface.input
-        border-width 1
-        border-color $border.control
-        radius $radius.sm
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-sm
-        text-box-trim "cap-alphabetic"
-        vertical-align center
-        wrap #false
-        clip-children #true
+    style (.studio-property-control) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        align-items: "center"
     }
-    export style ".studio-inspector-input:hover" { border-color $border.strong; }
-    export style ".studio-inspector-input:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    export style ".studio-inspector-select" { align-items center; gap $space.xs; }
-    export style ".studio-inspector-choice" {
-        width 0
-        min-width 0
-        flex-grow 1
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-sm
-        wrap #false
-        text-overflow ellipsis
+    style (.studio-property-reason) {
+        min-width: 0px
+        max-width: 24%
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        color: $(text.muted)
+        wrap: false
+        text-overflow: "ellipsis"
     }
-    export style ".studio-inspector-chevron" {
-        width 12
-        height 12
-        flex-shrink 0
-        color $text.secondary
-        pointer-filter ignore-tree
+    export style (.studio-property-action) {
+        width: 18px
+        height: $(density.input)
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
+        radius: $(radius.sm)
+        @transition(bg, 80.0ms, "ease-out")
     }
-    export style ".studio-inspector-options" {
-        width 144
-        flex-direction column
-        bg $surface.overlay
-        border-width 1
-        border-color $border.control
-        radius $radius.sm
+    style (.studio-property-actions) {
+        width: 36px
+        flex-shrink: 0
+        align-items: "center"
     }
-    export style ".studio-inspector-option" {
-        height $density.input
-        padding-x $space.sm
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-sm
-        line-height 22
-        wrap #false
-        text-overflow ellipsis
+    style (.studio-property-action.row-action) {
+        opacity: 0
     }
-    export style ".studio-inspector-option:focus-visible" { bg $accent.subtle; }
-    export style ".studio-inspector-option:hover" { bg $surface.hover; }
-
-    export style ".studio-inspector-number" {
-        height $density.input
-        align-items stretch
-        bg $surface.input
-        border-width 1
-        border-color $border.control
-        radius $radius.sm
-        clip-children #true
-        transition border-color "80ms" ease-out
+    style (.studio-property-action.row-action[data-visual-hover]) {
+        opacity: 1
     }
-    export style ".studio-inspector-number:hover" { border-color $border.strong; }
-    export style ".studio-inspector-number:active" { border-color $border.strong; transition border-color "0ms" linear; }
-    export style ".studio-inspector-number:focus-within" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    export style ".studio-inspector-number-fill" {
-        position absolute
-        inset-start 0
-        inset-top 0
-        width 0
-        height "100%"
-        bg $scrub.fill
-        pointer-filter ignore-tree
+    style (.studio-property-action.row-action[data-visual-focus-visible-within]) {
+        opacity: 1
     }
-    export style ".studio-inspector-channel-indicator" {
-        position absolute
-        inset-start 0
-        inset-top 0
-        width 2
-        height "100%"
-        pointer-filter ignore-tree
+    style (.studio-property-action.row-action[data-visual-selected]) {
+        opacity: 1
     }
-    export style ".studio-inspector-number-cap" {
-        width 18
-        flex-shrink 0
-        border-end-width 1
-        border-color $border.subtle
-        bg $surface.section
-        font-family $font.ui
-        font-size $font.size-sm
-        font-weight 600
-        line-height 18
-        text-align center
-        vertical-align center
-        wrap #false
+    style (.studio-property-action.row-action:focus-visible) {
+        opacity: 1
+        pointer-filter: "pass"
     }
-    export style ".studio-inspector-number-input" {
-        width 0
-        min-width 0
-        flex-grow 1
-        padding-x $space.xs
-        border-width 1
-        radius $radius.sm
-        color $text.primary
-        font-family $font.mono
-        font-size $font.size-sm
-        font-variant-numeric tabular
-        line-height 18
-        text-direction ltr
-        text-align end
-        vertical-align center
-        wrap #false
-        clip-children #true
+    export style (.studio-property-action:hover) {
+        bg: $(surface.hover)
     }
-    export style ".studio-inspector-number-input:invalid" { border-color $status.danger; }
-    export style ".studio-inspector-number-input:indeterminate" { color $text.secondary; }
-    export style ".studio-inspector-number-input:disabled" { color $text.disabled; }
-    export style ".studio-inspector-swatch" {
-        width 18
-        height 18
-        flex-shrink 0
-        radius $radius.sm
-        border-width 1
-        border-color $border.control
+    export style (.studio-property-action:active) {
+        bg: $(surface.pressed)
+        @transition(bg, 0.0ms, "linear")
     }
-    export style ".studio-inspector-swatch:hover" { border-color $border.strong; }
-    export style ".studio-inspector-swatch:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+    export style (.studio-property-action:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    style (.studio-property-group) {
+        width: 100%
+        flex-direction: "column"
+    }
+    style (.studio-property-group-band) {
+        width: 100%
+        height: $(density.section)
+        flex-shrink: 0
+        align-items: "center"
+        padding-x: $(space.lg)
+        bg: $(surface.section)
+        border-bottom-width: 1
+        border-color: $(border.subtle)
+    }
+    style (.studio-property-group-label) {
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        font-weight: 600
+        color: $(text.secondary)
+        wrap: false
+        text-overflow: "ellipsis"
+    }
+    export style (.studio-inspector-columns) {
+        width: 100%
+        height: 22px
+        flex-shrink: 0
+        align-items: "center"
+        padding-end: $(space.md)
+        bg: $(surface.frame)
+        border-bottom-width: 1
+        border-color: $(border.subtle)
+    }
+    export style (.studio-inspector-heading) {
+        min-width: 0px
+        padding-start: $(space.lg)
+        color: $(text.secondary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        font-weight: 600
+        letter-spacing: 0.6px
+        wrap: false
+        text-overflow: "ellipsis"
+    }
+    export style (.studio-inspector-divider) {
+        width: 1px
+        align-self: "stretch"
+        flex-shrink: 0
+        bg: $(border.default)
+    }
+    export style (.studio-inspector-divider:hover) {
+        bg: $(accent.primary)
+    }
+    export style (.studio-inspector-editors.reflow) {
+        flex-wrap: "wrap"
+    }
+    export style (.studio-property-readonly) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        wrap: false
+        text-overflow: "ellipsis"
+        clip-children: true
+    }
+    export style (.studio-inspector-checkbox) {
+        width: 18px
+        height: 18px
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
+        bg: $(surface.input)
+        border-width: 1
+        border-color: $(border.strong)
+        radius: $(radius.sm)
+        cursor: "pointer"
+    }
+    export style (.studio-inspector-checkbox:hover) {
+        bg: $(surface.hover)
+    }
+    export style (.studio-inspector-checkbox:active) {
+        bg: $(surface.pressed)
+    }
+    export style (.studio-inspector-checkbox:checked) {
+        bg: $(accent.primary)
+        border-color: $(accent.primary)
+    }
+    export style (.studio-inspector-checkbox:checked:hover) {
+        bg: mix($(accent.primary), $(accent.hover), 0.25)
+        border-color: $(accent.primary)
+    }
+    export style (.studio-inspector-checkbox:checked:active) {
+        bg: $(accent.active)
+        border-color: $(accent.primary)
+    }
+    export style (.studio-inspector-checkbox:indeterminate) {
+        bg: $(accent.primary)
+        border-color: $(accent.primary)
+    }
+    export style (.studio-inspector-checkbox:indeterminate:hover) {
+        bg: mix($(accent.primary), $(accent.hover), 0.25)
+        border-color: $(accent.primary)
+    }
+    export style (.studio-inspector-checkbox:indeterminate:active) {
+        bg: $(accent.active)
+        border-color: $(accent.primary)
+    }
+    export style (.studio-inspector-checkbox:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    export style (.studio-inspector-check) {
+        width: 12px
+        height: 12px
+        color: $(text.on-accent)
+        pointer-filter: "ignore-tree"
+    }
+    export style (.studio-inspector-input) {
+        height: $(density.input)
+        padding-x: $(space.sm)
+        bg: $(surface.input)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+        wrap: false
+        clip-children: true
+    }
+    export style (.studio-inspector-input:hover) {
+        border-color: $(border.strong)
+    }
+    export style (.studio-inspector-input:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    export style (.studio-inspector-select) {
+        align-items: "center"
+        gap: $(space.xs)
+    }
+    export style (.studio-inspector-choice) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        wrap: false
+        text-overflow: "ellipsis"
+    }
+    export style (.studio-inspector-chevron) {
+        width: 12px
+        height: 12px
+        flex-shrink: 0
+        color: $(text.secondary)
+        pointer-filter: "ignore-tree"
+    }
+    export style (.studio-inspector-options) {
+        width: 144px
+        flex-direction: "column"
+        bg: $(surface.overlay)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
+    }
+    export style (.studio-inspector-option) {
+        height: $(density.input)
+        padding-x: $(space.sm)
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        line-height: 22px
+        wrap: false
+        text-overflow: "ellipsis"
+    }
+    export style (.studio-inspector-option:focus-visible) {
+        bg: $(accent.subtle)
+    }
+    export style (.studio-inspector-option:hover) {
+        bg: $(surface.hover)
+    }
+    export style (.studio-inspector-number) {
+        height: $(density.input)
+        align-items: "stretch"
+        bg: $(surface.input)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
+        clip-children: true
+        @transition(border-color, 80.0ms, "ease-out")
+    }
+    export style (.studio-inspector-number:hover) {
+        border-color: $(border.strong)
+    }
+    export style (.studio-inspector-number:active) {
+        border-color: $(border.strong)
+        @transition(border-color, 0.0ms, "linear")
+    }
+    export style (.studio-inspector-number:focus-within) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    export style (.studio-inspector-number-fill) {
+        position: "absolute"
+        inset-start: 0px
+        inset-top: 0px
+        width: 0px
+        height: 100%
+        bg: $(scrub.fill)
+        pointer-filter: "ignore-tree"
+    }
+    export style (.studio-inspector-channel-indicator) {
+        position: "absolute"
+        inset-start: 0px
+        inset-top: 0px
+        width: 2px
+        height: 100%
+        pointer-filter: "ignore-tree"
+    }
+    export style (.studio-inspector-number-cap) {
+        width: 18px
+        flex-shrink: 0
+        border-end-width: 1
+        border-color: $(border.subtle)
+        bg: $(surface.section)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        font-weight: 600
+        line-height: 18px
+        text-align: "center"
+        vertical-align: "center"
+        wrap: false
+    }
+    export style (.studio-inspector-number-input) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        padding-x: $(space.xs)
+        border-width: 1
+        radius: $(radius.sm)
+        color: $(text.primary)
+        font-family: $(font.mono)
+        font-size: $(font.size-sm)
+        font-variant-numeric: "tabular"
+        line-height: 18px
+        text-direction: "ltr"
+        text-align: "end"
+        vertical-align: "center"
+        wrap: false
+        clip-children: true
+    }
+    export style (.studio-inspector-number-input:invalid) {
+        border-color: $(status.danger)
+    }
+    export style (.studio-inspector-number-input:indeterminate) {
+        color: $(text.secondary)
+    }
+    export style (.studio-inspector-number-input:disabled) {
+        color: $(text.disabled)
+    }
+    export style (.studio-inspector-swatch) {
+        width: 18px
+        height: 18px
+        flex-shrink: 0
+        radius: $(radius.sm)
+        border-width: 1
+        border-color: $(border.control)
+    }
+    export style (.studio-inspector-swatch:hover) {
+        border-color: $(border.strong)
+    }
+    export style (.studio-inspector-swatch:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
 }
-
-export template "PropertyGroup" {
-    param label
-
-    box id=property-group part=group class=studio-property-group role=group aria-label="{label}" {
-        box class=studio-property-group-band {
-            text id=group-label part=group-label class=studio-property-group-label value="{label}"
+export template PropertyGroup {
+    param label: Value
+    box &property_group @part(group) {
+        class: "studio-property-group"
+        role: "group"
+        aria-label: label
+        box {
+            class: "studio-property-group-band"
+            text &group_label @part(group-label) {
+                class: "studio-property-group-label"
+                value: label
+            }
         }
         slot default
     }
 }
-
-export template "PropertyRow" {
-    param label "Property"
-    param label_width "34%"
-    param label_max_width #null
-    param reflow #false
-    param overridden #false
-    param keyframed #false
-    param keyframe_state "{keyframed ? 'keyed' : 'none'}"
-    param label_indent 0
-    param read_only #false
-    param disabled #false
-    param reason ""
-    param mixed: bool = #false
-    param on_reset #null
-    param on_keyframe #null
-    param on_copy #null
-    param action_arg #null
-
-    box id=property part=property class=studio-property-row class:reflow="{reflow}" disabled="{disabled}" ...rest {
-        box id=label-column part=label-column class=studio-property-label-column width="{label_width}" \
-            max-width="{label_max_width}" aria-label="{label}" {
-            box id=override part=override width=2 height=14 flex-shrink=0 margin-end=$space.sm \
-                bg="{overridden ? $override.bar : null}" pointer-filter=ignore-tree
-            slot label id=slot-label {
-                if "{label_indent > 0}" id=indent-label {
-                    box id=label-indent width="{label_indent}" height=0 flex-shrink=0 pointer-filter=ignore-tree
-                }
-                text id=property-label part=label class=studio-property-label value="{label}"
+export template PropertyRow {
+    param label: String = "Property"
+    param label_width: String = "34%"
+    param label_max_width: Value = null
+    param reflow: Bool = false
+    param overridden: Bool = false
+    param keyframed: Bool = false
+    param keyframe_state: Value = keyframed ? "keyed" : "none"
+    param label_indent: Int = 0
+    param read_only: Bool = false
+    param disabled: Bool = false
+    param reason: String = ""
+    param mixed: Bool = false
+    param on_reset: Value = null
+    param on_keyframe: Value = null
+    param on_copy: Value = null
+    param action_arg: Value = null
+    param ...rest: Props
+    box &property @part(property) @class(reflow, reflow) ...rest {
+        class: "studio-property-row"
+        disabled: disabled
+        box &label_column @part(label-column) {
+            class: "studio-property-label-column"
+            width: label_width
+            max-width: label_max_width
+            aria-label: label
+            box &override @part(override) {
+                width: 2px
+                height: 14px
+                flex-shrink: 0
+                margin-end: $(space.sm)
+                bg: overridden ? $(override.bar) : null
+                pointer-filter: "ignore-tree"
             }
-        }
-        box id=control part=control class=studio-property-control read-only="{read_only}" {
-            slot control id=slot-control label_ref="#label-column" \
-                reason_ref="{reason != '' ? '#property-reason' : null}"
-        }
-        box id=trailing-actions class=studio-property-actions {
-            box width=18 height=$density.input flex-shrink=0 align-items=center justify-content=center {
-                if "{overridden && on_reset != null}" id=reset-action {
-                    button id=reset part=reset class="studio-property-action row-action" disabled="{read_only}" \
-                        visual-from="#property hover focus-visible-within selected" \
-                        aria-label="Reset {label} to inherited value" tooltip="Revert override" on-click="{on_reset}" arg="{action_arg}" {
-                        icon "M3 12a9 9 0 1 1 3 6.7 M3 5v7h7" stroke-width=2 width=13 height=13 color=$override.bar pointer-filter=ignore-tree
+            slot label @branch("slot-label") {
+                if (label_indent > 0) @branch("indent-label") {
+                    box &label_indent {
+                        width: label_indent
+                        height: 0px
+                        flex-shrink: 0
+                        pointer-filter: "ignore-tree"
                     }
                 }
-                if "{read_only && on_copy != null}" id=copy-action {
-                    button id=copy part=copy class=studio-property-action aria-label="Copy {label}" on-click="{on_copy}" arg="{action_arg}" {
-                        icon "M8 8h12v12H8z M4 16V4h12" stroke-width=2 width=12 height=12 color=$text.secondary pointer-filter=ignore-tree
-                    }
-                }
-                if "{read_only && on_copy == null && keyframe_state != 'driven'}" id=locked {
-                    icon "M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5z M12 15v2" id=lock part=lock \
-                        stroke-width=2 width=12 height=12 color=$text.disabled aria-label="Read only" tooltip="{reason}" pointer-filter=ignore-tree
-                }
-                if "{mixed}" id=has-mixed {
-                    text "—" id=mixed part=mixed class=studio-property-reason aria-label="Mixed values"
-                }
-            }
-            box width=18 height=$density.input flex-shrink=0 align-items=center justify-content=center {
-                if "{on_keyframe != null || keyframe_state == 'driven'}" id=keyframe-action {
-                    button id=keyframe part=keyframe class="studio-property-action row-action" disabled="{read_only || on_keyframe == null}" \
-                        visual-from="#property hover focus-visible-within selected" \
-                        aria-label="{keyframe_state == 'driven' ? 'Driven' : keyframe_state == 'keyed' ? 'Remove keyframe for' : 'Add keyframe for'} {label}" \
-                        tooltip="{keyframe_state == 'driven' ? reason : keyframe_state == 'animated' ? 'Animated at another frame' : keyframe_state == 'keyed' ? 'Keyed at playhead' : 'Add keyframe'}" \
-                        on-click="{on_keyframe}" arg="{action_arg}" {
-                        icon "{keyframe_state == 'none' || keyframe_state == 'animated' ? 'M12 4 20 12 12 20 4 12Z M12 6.5 6.5 12 12 17.5 17.5 12Z' : keyframe_state == 'driven' ? 'M12 3 21 12 12 21 3 12Z M12 8 8 12 12 16 16 12Z' : 'M12 3 21 12 12 21 3 12Z'}" \
-                            width=13 height=13 color="{keyframe_state == 'driven' ? $keyframe.driven : keyframe_state == 'keyed' ? $keyframe.keyed : keyframe_state == 'animated' ? $keyframe.animated : $keyframe.none}" pointer-filter=ignore-tree
-                    }
+                text &property_label @part(label) {
+                    class: "studio-property-label"
+                    value: label
                 }
             }
         }
-        if "{reason != ''}" id=has-reason {
-            text id=property-reason part=reason class=studio-property-reason value="{reason}" position=absolute \
-                width=0 height=0 clip-children=#true pointer-filter=ignore-tree
+        box &control @part(control) {
+            class: "studio-property-control"
+            read-only: read_only
+            slot control(
+                label_ref: "#label_column",
+                reason_ref: reason != "" ? "#property_reason" : null,
+            ) @branch("slot-control")
+        }
+        box &trailing_actions {
+            class: "studio-property-actions"
+            box {
+                width: 18px
+                height: $(density.input)
+                flex-shrink: 0
+                align-items: "center"
+                justify-content: "center"
+                if (overridden == true && on_reset != null) @branch("reset-action") {
+                    button &reset @part(reset) @visual-from(
+                        &property,
+                        hover,
+                        focus-visible-within,
+                        selected
+                    ) {
+                        class: "studio-property-action row-action"
+                        disabled: read_only
+                        aria-label: f"Reset {label} to inherited value"
+                        tooltip: "Revert override"
+                        on click => emit (on_reset)(action_arg)
+                        icon {
+                            path: "M3 12a9 9 0 1 1 3 6.7 M3 5v7h7"
+                            stroke-width: 2
+                            width: 13px
+                            height: 13px
+                            color: $(override.bar)
+                            pointer-filter: "ignore-tree"
+                        }
+                    }
+                }
+                if (read_only == true && on_copy != null) @branch("copy-action") {
+                    button &copy @part(copy) {
+                        class: "studio-property-action"
+                        aria-label: f"Copy {label}"
+                        on click => emit (on_copy)(action_arg)
+                        icon {
+                            path: "M8 8h12v12H8z M4 16V4h12"
+                            stroke-width: 2
+                            width: 12px
+                            height: 12px
+                            color: $(text.secondary)
+                            pointer-filter: "ignore-tree"
+                        }
+                    }
+                }
+                if (read_only == true && on_copy == null && keyframe_state != "driven") @branch(
+                    "locked"
+                ) {
+                    icon &lock @part(lock) {
+                        path: "M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5z M12 15v2"
+                        stroke-width: 2
+                        width: 12px
+                        height: 12px
+                        color: $(text.disabled)
+                        aria-label: "Read only"
+                        tooltip: reason
+                        pointer-filter: "ignore-tree"
+                    }
+                }
+                if (mixed == true) @branch("has-mixed") {
+                    text &mixed @part(mixed) {
+                        value: "—"
+                        class: "studio-property-reason"
+                        aria-label: "Mixed values"
+                    }
+                }
+            }
+            box {
+                width: 18px
+                height: $(density.input)
+                flex-shrink: 0
+                align-items: "center"
+                justify-content: "center"
+                if (on_keyframe != null || keyframe_state == "driven") @branch("keyframe-action") {
+                    button &keyframe @part(keyframe) @visual-from(
+                        &property,
+                        hover,
+                        focus-visible-within,
+                        selected
+                    ) {
+                        class: "studio-property-action row-action"
+                        disabled: read_only || on_keyframe == null
+                        aria-label: f"{keyframe_state == "driven" ? "Driven" : keyframe_state == "keyed" ? "Remove keyframe for" : "Add keyframe for"} {label}"
+                        tooltip: keyframe_state == "driven" ? reason : keyframe_state == "animated" ? "Animated at another frame" : keyframe_state == "keyed" ? "Keyed at playhead" : "Add keyframe"
+                        on click => emit (on_keyframe)(action_arg)
+                        icon {
+                            path: keyframe_state == "none" || keyframe_state == "animated" ? "M12 4 20 12 12 20 4 12Z M12 6.5 6.5 12 12 17.5 17.5 12Z" : keyframe_state == "driven" ? "M12 3 21 12 12 21 3 12Z M12 8 8 12 12 16 16 12Z" : "M12 3 21 12 12 21 3 12Z"
+                            width: 13px
+                            height: 13px
+                            color: keyframe_state == "driven" ? $(keyframe.driven) : keyframe_state == "keyed" ? $(keyframe.keyed) : keyframe_state == "animated" ? $(keyframe.animated) : $(keyframe.none)
+                            pointer-filter: "ignore-tree"
+                        }
+                    }
+                }
+            }
+        }
+        if (reason != "") @branch("has-reason") {
+            text &property_reason @part(reason) {
+                class: "studio-property-reason"
+                value: reason
+                position: "absolute"
+                width: 0px
+                height: 0px
+                clip-children: true
+                pointer-filter: "ignore-tree"
+            }
         }
     }
 }
-
-layer studio-property-pickers {
-    export style ".studio-property-picker" {
-        width "100%"
-        min-width 0
-        height $density.input
-        align-items center
-        gap $space.sm
-        padding-start $space.sm
-        padding-end $space.sm
-        border-width 1
-        border-color $border.control
-        radius $radius.sm
-        bg $surface.input
-        transition bg "80ms" ease-out
-        transition border-color "80ms" ease-out
+layer components {
+    export style (.studio-property-picker) {
+        width: 100%
+        min-width: 0px
+        height: $(density.input)
+        align-items: "center"
+        gap: $(space.sm)
+        padding-start: $(space.sm)
+        padding-end: $(space.sm)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
+        bg: $(surface.input)
+        @transition(bg, 80.0ms, "ease-out")
+        @transition(border-color, 80.0ms, "ease-out")
     }
-    export style ".studio-property-picker.empty" { border-style dashed; border-color $border.strong; }
-    export style ".studio-property-picker:hover" { bg $surface.hover; border-color $border.strong; }
-    export style ".studio-property-picker:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
-    export style ".studio-property-picker:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    export style ".studio-property-picker:disabled" { bg $surface.panel; border-color $border.subtle; }
-    export style ".studio-property-choice" {
-        width 0
-        min-width 0
-        flex-grow 1
-        font-family $font.ui
-        font-size $font.size-sm
-        color $text.primary
-        wrap #false
-        text-overflow ellipsis
+    export style (.studio-property-picker.empty) {
+        border-style: "dashed"
+        border-color: $(border.strong)
     }
-    export style ".studio-property-choice:disabled" { color $text.disabled; }
+    export style (.studio-property-picker:hover) {
+        bg: $(surface.hover)
+        border-color: $(border.strong)
+    }
+    export style (.studio-property-picker:active) {
+        bg: $(surface.pressed)
+        @transition(bg, 0.0ms, "linear")
+        @transition(border-color, 0.0ms, "linear")
+    }
+    export style (.studio-property-picker:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    export style (.studio-property-picker:disabled) {
+        bg: $(surface.panel)
+        border-color: $(border.subtle)
+    }
+    export style (.studio-property-choice) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        color: $(text.primary)
+        wrap: false
+        text-overflow: "ellipsis"
+    }
+    export style (.studio-property-choice:disabled) {
+        color: $(text.disabled)
+    }
 }
-
-export template "ColorField" {
-    param label "Color"
-    param swatch $accent.primary
-    param caption "Edit color"
-    param label_ref #null
-    param reason_ref #null
-    param on_click "fret-ui-studio.color.edit"
-    param action_arg #null
-
-    button id=color-field part=picker class=studio-property-picker aria-label="{label}: {caption}" \
-        labelled-by="{label_ref}" described-by="{reason_ref}" on-click="{on_click}" arg="{action_arg}" ...rest {
-        box id=swatch part=swatch width=24 height=14 flex-shrink=0 bg="{swatch}" radius=$radius.sm \
-            border-width=1 border-color=$border.default pointer-filter=ignore-tree
-        text id=caption part=caption class=studio-property-choice value="{caption}" pointer-filter=ignore-tree
+export template ColorField {
+    param label: String = "Color"
+    param swatch: Value = $(accent.primary)
+    param caption: String = "Edit color"
+    param label_ref: Value = null
+    param reason_ref: Value = null
+    param on_click: String = "fret-ui-studio.color.edit"
+    param action_arg: Value = null
+    param ...rest: Props
+    button &color_field @part(picker) ...rest {
+        class: "studio-property-picker"
+        aria-label: f"{label}: {caption}"
+        labelled-by: label_ref
+        described-by: reason_ref
+        on click => emit (on_click)(action_arg)
+        box &swatch @part(swatch) {
+            width: 24px
+            height: 14px
+            flex-shrink: 0
+            bg: swatch
+            radius: $(radius.sm)
+            border-width: 1
+            border-color: $(border.default)
+            pointer-filter: "ignore-tree"
+        }
+        text &caption @part(caption) {
+            class: "studio-property-choice"
+            value: caption
+            pointer-filter: "ignore-tree"
+        }
     }
 }
-
-export template "AssetReferenceField" {
-    param label "Asset"
-    param reference ""
-    param placeholder "Choose asset..."
-    param label_ref #null
-    param reason_ref #null
-    param on_click "fret-ui-studio.asset.choose"
-    param action_arg #null
-
-    button id=asset-field part=picker class=studio-property-picker class:empty="{reference == ''}" \
-        aria-label="{label}: {reference == '' ? placeholder : reference}" \
-        labelled-by="{label_ref}" described-by="{reason_ref}" on-click="{on_click}" arg="{action_arg}" ...rest {
-        icon "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" \
-            id=folder part=icon stroke-width=2 width=14 height=14 flex-shrink=0 color=$text.secondary pointer-filter=ignore-tree
-        text id=reference part=caption class=studio-property-choice \
-            value="{reference == '' ? placeholder : reference}" pointer-filter=ignore-tree
+export template AssetReferenceField {
+    param label: String = "Asset"
+    param reference: String = ""
+    param placeholder: String = "Choose asset..."
+    param label_ref: Value = null
+    param reason_ref: Value = null
+    param on_click: String = "fret-ui-studio.asset.choose"
+    param action_arg: Value = null
+    param ...rest: Props
+    button &asset_field @part(picker) @class(empty, reference == "") ...rest {
+        class: "studio-property-picker"
+        aria-label: f"{label}: {reference == "" ? placeholder : reference}"
+        labelled-by: label_ref
+        described-by: reason_ref
+        on click => emit (on_click)(action_arg)
+        icon &folder @part(icon) {
+            path: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"
+            stroke-width: 2
+            width: 14px
+            height: 14px
+            flex-shrink: 0
+            color: $(text.secondary)
+            pointer-filter: "ignore-tree"
+        }
+        text &reference @part(caption) {
+            class: "studio-property-choice"
+            value: reference == "" ? placeholder : reference
+            pointer-filter: "ignore-tree"
+        }
     }
 }
