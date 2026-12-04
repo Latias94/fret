@@ -39,6 +39,8 @@ pub enum EditError {
     Stale,
     #[error("edit {start}..{end} is outside the source or splits a UTF-8 scalar")]
     InvalidSpan { start: usize, end: usize },
+    #[error("edited source exceeds the byte limit")]
+    ByteLimitExceeded,
     #[error("duplicate or overlapping edits at byte {0}")]
     Conflict(usize),
 }
