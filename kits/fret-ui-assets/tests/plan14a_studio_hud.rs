@@ -1414,9 +1414,13 @@ fn app_requests_remain_host_owned_and_carousel_is_bounded() {
             UiAction::ExternalFileDrop { target, paths: dropped, .. } if target == zone && dropped == paths
         )));
         click(&mut ui, browse);
+        // Official KDL `Button` unconditionally passes `arg="{payload}"` with default `#null`, so
+        // strict payload preservation emits `Some(Null)` until Wave 3 switches `Button` to Native
+        // `provided(payload)`. Minimal raw `button` omits `arg` and emits `None`.
+        let expected_browse_payload = (!imports.is_empty()).then_some(UiValue::Null);
         assert_eq!(
             triggers(&mut ui),
-            [("browse".into(), None, SeatId::PRIMARY)]
+            [("browse".into(), expected_browse_payload, SeatId::PRIMARY)]
         );
         click(&mut ui, blocked);
         assert!(triggers(&mut ui).is_empty());

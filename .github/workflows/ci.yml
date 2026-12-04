@@ -61,7 +61,7 @@ jobs:
 
       - name: Check WASM / WebGPU targets
         run: |
-          cargo check --target wasm32-unknown-unknown -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y
+          cargo check --target wasm32-unknown-unknown -p fret-syntax -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-wgpu -p fret-a11y
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --features vello
           cargo check --target wasm32-unknown-unknown -p fret-wgpu --example embedded_3d_sandbox
           cargo check --locked --manifest-path kits/Cargo.toml --target wasm32-unknown-unknown -p fret-dockspace -p fret-table -p fret-grid -p fret-fluent -p fret-tooling -p fret-ui-assets
@@ -109,7 +109,7 @@ jobs:
 
       - name: Run core CPU tests (default + complex-scripts)
         run: |
-          cargo test -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-host
+          cargo test -p fret-syntax -p fret-render -p fret-core -p fret-cpu -p fret-data -p fret-base -p fret-canvas -p fret-inspector -p fret-devtools -p fret-a11y -p fret-host
           cargo test -p fret-core --features complex-scripts
 
       - name: Run fret-wgpu lib tests & compile GPU integration tests
@@ -194,6 +194,7 @@ jobs:
             --config 'patch.crates-io.fret-core.path="crates/fret-core"' \
             --config 'patch.crates-io.fret-inspector.path="crates/fret-inspector"' \
             --config 'patch.crates-io.fret-render.path="crates/fret-render"' \
+            --config 'patch.crates-io.fret-syntax.path="crates/fret-syntax"' \
             --config 'patch.crates-io.fret-wgpu.path="crates/fret-wgpu"'
 
       - name: Verify workspace archive contents

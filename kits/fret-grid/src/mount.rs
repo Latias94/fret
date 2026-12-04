@@ -278,6 +278,9 @@ fn read_props(
         Some(UiValue::I64(value)) => {
             usize::try_from(value).map_err(|_| GridError::InvalidProp("overscan"))?
         }
+        Some(UiValue::U64(value)) => {
+            usize::try_from(value).map_err(|_| GridError::InvalidProp("overscan"))?
+        }
         None => options.overscan,
         _ => return Err(GridError::InvalidProp("overscan")),
     };
@@ -301,6 +304,7 @@ fn size_list(value: Option<UiValue>, name: &'static str) -> Result<Vec<f64>, Gri
 fn positive_size(value: &UiValue) -> Option<f64> {
     let size = match value {
         UiValue::I64(size) => *size as f64,
+        UiValue::U64(size) => *size as f64,
         UiValue::F64(size) => *size,
         UiValue::Length(Length::Px(size)) => f64::from(*size),
         _ => return None,

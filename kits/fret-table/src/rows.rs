@@ -349,23 +349,36 @@ fn compare_rows(a: &Row, b: &Row, sort: &[SortColumn]) -> Ordering {
 
 fn sortable(value: &UiValue) -> Option<&UiValue> {
     match value {
-        UiValue::Bool(_) | UiValue::I64(_) | UiValue::Str(_) => Some(value),
+        UiValue::Bool(_) | UiValue::I64(_) | UiValue::U64(_) | UiValue::Str(_) => Some(value),
         UiValue::F64(n) if n.is_finite() => Some(value),
         _ => None,
     }
 }
 
 fn compare_cells(a: &UiValue, b: &UiValue) -> Ordering {
-    use UiValue::{Bool, F64, I64, Str};
+    use UiValue::{Bool, F64, I64, Str, U64};
     match (a, b) {
         (Bool(a), Bool(b)) => a.cmp(b),
         (I64(a), I64(b)) => a.cmp(b),
+        (U64(a), U64(b)) => a.cmp(b),
+        (I64(a), U64(b)) => compare_i64_u64(*a, *b),
+        (U64(a), I64(b)) => compare_i64_u64(*b, *a).reverse(),
         (F64(a), F64(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
         (I64(a), F64(b)) => compare_int_float(*a, *b),
         (F64(a), I64(b)) => compare_int_float(*b, *a).reverse(),
+        (U64(a), F64(b)) => compare_uint_float(*a, *b),
+        (F64(a), U64(b)) => compare_uint_float(*b, *a).reverse(),
         (Str(a), Str(b)) => a.cmp(b),
         (Bool(_), _) | (_, Str(_)) => Ordering::Less,
         _ => Ordering::Greater,
+    }
+}
+
+fn compare_i64_u64(a: i64, b: u64) -> Ordering {
+    if a < 0 {
+        Ordering::Less
+    } else {
+        (a as u64).cmp(&b)
     }
 }
 
@@ -374,6 +387,19 @@ fn compare_int_float(a: i64, b: f64) -> Ordering {
     match (a as f64).partial_cmp(&b) {
         Some(Ordering::Equal) if b >= -(i64::MIN as f64) => Ordering::Less,
         Some(Ordering::Equal) => a.cmp(&(b as i64)),
+        order => order.unwrap_or(Ordering::Equal),
+    }
+}
+
+fn compare_uint_float(a: u64, b: f64) -> Ordering {
+    if b < 0.0 {
+        return Ordering::Greater;
+    }
+    if b >= u64::MAX as f64 {
+        return Ordering::Less;
+    }
+    match (a as f64).partial_cmp(&b) {
+        Some(Ordering::Equal) => a.cmp(&(b as u64)),
         order => order.unwrap_or(Ordering::Equal),
     }
 }

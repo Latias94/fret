@@ -31,6 +31,7 @@ impl<'a> Argument<'a> {
             UiValue::Bool(true) => Some(Self::Text("true")),
             UiValue::Bool(false) => Some(Self::Text("false")),
             UiValue::I64(number) => Some(Self::Number(Number::Integer(*number))),
+            UiValue::U64(number) => Some(Self::Number(Number::Unsigned(*number))),
             UiValue::F64(number) if number.is_finite() => {
                 Some(Self::Number(Number::Float(*number)))
             }

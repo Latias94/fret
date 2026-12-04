@@ -524,6 +524,7 @@ pub(crate) fn entry_value(blueprint: &UiBlueprint, entry: &BlueprintEntry) -> Va
                 UiValue::Bool(value) => json!(value),
                 UiValue::Str(value) => json!(value.as_ref()),
                 UiValue::I64(value) => json!(value),
+                UiValue::U64(value) => json!(value),
                 UiValue::F64(value) => json!(value),
                 _ => json!(value),
             };

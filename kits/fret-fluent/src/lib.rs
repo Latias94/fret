@@ -17,7 +17,7 @@ use intl_pluralrules::{PluralRuleType, PluralRules};
 use thiserror::Error;
 use unic_langid::{CharacterDirection, LanguageIdentifier, LanguageIdentifierError};
 
-pub use number::FluentInteger;
+pub use number::{FluentInteger, FluentUnsignedInteger};
 
 use number::{NumberRules, number_function};
 use pattern::{Argument, Pattern, RenderOptions};

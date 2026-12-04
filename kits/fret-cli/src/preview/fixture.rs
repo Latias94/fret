@@ -310,6 +310,8 @@ fn mock_value(value: &Value, kind: Option<&str>) -> CliResult<UiValue> {
         Value::Number(value) => {
             if let Some(value) = value.as_i64() {
                 UiValue::I64(value)
+            } else if let Some(value) = value.as_u64() {
+                UiValue::U64(value)
             } else {
                 UiValue::F64(
                     value

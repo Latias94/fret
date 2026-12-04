@@ -43,16 +43,60 @@ impl FluentInteger {
     }
 }
 
+/// An unsigned integer argument too wide for Fluent's `f64` number representation.
+///
+/// Custom formatters and host functions can downcast the payload of
+/// [`FluentValue::Custom`] to this type using `as_any().downcast_ref()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FluentUnsignedInteger {
+    pub value: u64,
+    pub options: FluentNumberOptions,
+}
+
+impl FluentType for FluentUnsignedInteger {
+    fn duplicate(&self) -> Box<dyn FluentType + Send> {
+        Box::new(self.clone())
+    }
+
+    fn as_string(&self, _: &IntlLangMemoizer) -> Cow<'static, str> {
+        self.format().into()
+    }
+
+    fn as_string_threadsafe(&self, _: &concurrent::IntlLangMemoizer) -> Cow<'static, str> {
+        self.format().into()
+    }
+}
+
+impl FluentUnsignedInteger {
+    fn format(&self) -> String {
+        let mut out = self.value.to_string();
+        if let Some(digits) = self.options.minimum_fraction_digits {
+            out.push('.');
+            out.extend(std::iter::repeat_n('0', digits));
+        }
+        out
+    }
+}
+
 pub(crate) fn number_function<'a>(
     positional: &[FluentValue<'a>],
     named: &FluentArgs,
 ) -> FluentValue<'a> {
-    if let Some(FluentValue::Custom(value)) = positional.first()
-        && let Some(integer) = value.as_ref().as_any().downcast_ref::<FluentInteger>()
-    {
-        let mut integer = integer.clone();
-        integer.options.merge(named);
-        return FluentValue::Custom(Box::new(integer));
+    if let Some(FluentValue::Custom(value)) = positional.first() {
+        if let Some(integer) = value.as_ref().as_any().downcast_ref::<FluentInteger>() {
+            let mut integer = integer.clone();
+            integer.options.merge(named);
+            return FluentValue::Custom(Box::new(integer));
+        }
+        if let Some(integer) = value
+            .as_ref()
+            .as_any()
+            .downcast_ref::<FluentUnsignedInteger>()
+        {
+            let mut integer = integer.clone();
+            integer.options.merge(named);
+            return FluentValue::Custom(Box::new(integer));
+        }
     }
     NUMBER(positional, named)
 }
@@ -60,6 +104,7 @@ pub(crate) fn number_function<'a>(
 #[derive(Clone, Copy)]
 pub(crate) enum Number {
     Integer(i64),
+    Unsigned(u64),
     Float(f64),
 }
 
@@ -70,6 +115,10 @@ impl Number {
                 FluentValue::Custom(Box::new(FluentInteger { value, options }))
             }
             Self::Integer(value) => FluentNumber::new(value as f64, options).into(),
+            Self::Unsigned(value) if value > 1_u64 << f64::MANTISSA_DIGITS => {
+                FluentValue::Custom(Box::new(FluentUnsignedInteger { value, options }))
+            }
+            Self::Unsigned(value) => FluentNumber::new(value as f64, options).into(),
             Self::Float(value) => FluentNumber::new(value, options).into(),
         }
     }
@@ -81,6 +130,7 @@ impl Number {
     ) -> fmt::Result {
         match self {
             Self::Integer(number) => write!(out, "{number}")?,
+            Self::Unsigned(number) => write!(out, "{number}")?,
             Self::Float(number) => write!(out, "{number}")?,
         }
         if let Some(digits) = options.minimum_fraction_digits {
@@ -92,7 +142,7 @@ impl Number {
                         |fraction| Ok(digits.saturating_sub(fraction.len())),
                     )?
                 }
-                Self::Integer(_) => {
+                Self::Integer(_) | Self::Unsigned(_) => {
                     out.write_char('.')?;
                     digits
                 }
@@ -107,12 +157,21 @@ impl Number {
     pub(crate) fn matches(self, key: Self) -> bool {
         match (self, key) {
             (Self::Integer(left), Self::Integer(right)) => left == right,
+            (Self::Unsigned(left), Self::Unsigned(right)) => left == right,
+            (Self::Integer(left), Self::Unsigned(right))
+            | (Self::Unsigned(right), Self::Integer(left)) => {
+                u64::try_from(left).is_ok_and(|left| left == right)
+            }
             (Self::Float(left), Self::Float(right)) => left == right,
             (Self::Integer(integer), Self::Float(float))
             | (Self::Float(float), Self::Integer(integer)) => {
                 (i64::MIN as f64..-(i64::MIN as f64)).contains(&float)
                     && float.fract() == 0.0
                     && float as i64 == integer
+            }
+            (Self::Unsigned(integer), Self::Float(float))
+            | (Self::Float(float), Self::Unsigned(integer)) => {
+                (0.0..U64_LIMIT).contains(&float) && float.fract() == 0.0 && float as u64 == integer
             }
         }
     }
@@ -124,6 +183,7 @@ impl Number {
     ) -> Option<PluralCategory> {
         let mut operands = match self {
             Self::Integer(number) => PluralOperands::from(number.unsigned_abs()),
+            Self::Unsigned(number) => PluralOperands::from(number),
             Self::Float(number) if number.fract() == 0.0 => {
                 let absolute = number.abs();
                 let integer = if absolute < U64_LIMIT {
@@ -167,6 +227,14 @@ impl NumericLiteral {
         {
             return Some(Self {
                 number: Number::Integer(integer),
+                options: FluentNumberOptions::default(),
+            });
+        }
+        if !value.starts_with('-')
+            && let Ok(unsigned) = value.parse::<u64>()
+        {
+            return Some(Self {
+                number: Number::Unsigned(unsigned),
                 options: FluentNumberOptions::default(),
             });
         }

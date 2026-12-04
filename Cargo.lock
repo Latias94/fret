@@ -1386,6 +1386,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fret-syntax"
+version = "0.2.0"
+
+[[package]]
 name = "fret-table"
 version = "0.2.0"
 dependencies = [

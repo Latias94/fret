@@ -173,6 +173,7 @@ fn literal(
         UiValue::Null => ("#null".to_owned(), None),
         UiValue::Bool(value) => (if *value { "#true" } else { "#false" }.to_owned(), None),
         UiValue::I64(value) => (value.to_string(), None),
+        UiValue::U64(value) => (value.to_string(), None),
         UiValue::F64(value) => (
             number(if annotation == Some("s") {
                 *value / 1000.0

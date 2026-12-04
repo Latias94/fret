@@ -376,7 +376,7 @@ template Skin {
         .parts()
         .iter()
         .any(|part| part.name == "trigger" && part.min_count == 0)
-        && spec.ports().iter().any(|port| port.name == "open")
+        && spec.presence_property().is_some()
     {
         skin_part(&mut output, spec, "trigger", 2);
     }
@@ -408,6 +408,7 @@ fn skin_part(output: &mut String, spec: &CustomTagSpec, name: &'static str, dept
     let (tag, props) = match (name, role) {
         (_, Some(SemanticsRole::ScrollView)) => ("scroll_view", " scroll-axis=vertical"),
         ("input", _) => ("text_input", " aria-label=\"Value\""),
+        (_, Some(SemanticsRole::ComboBox)) => ("button", " label=\"Open\" aria-label=\"Open\""),
         (_, Some(SemanticsRole::CheckBox | SemanticsRole::Switch)) => {
             ("button", " label=\"Toggle\" aria-label=\"Toggle\"")
         }

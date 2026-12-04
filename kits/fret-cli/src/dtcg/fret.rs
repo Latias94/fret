@@ -440,6 +440,9 @@ fn read_literal(
         PropExpr::Literal(UiValue::I64(number)) => {
             native_number((*number).into(), expected, original)
         }
+        PropExpr::Literal(UiValue::U64(number)) => {
+            native_number((*number).into(), expected, original)
+        }
         PropExpr::Literal(UiValue::F64(number)) => {
             if let Some(unit @ ("ms" | "s")) = annotation {
                 let number = if unit == "s" {

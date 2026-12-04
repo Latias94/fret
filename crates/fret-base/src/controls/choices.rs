@@ -253,8 +253,8 @@ pub(crate) struct Choices {
 
 #[derive(Debug, Default)]
 struct PressBinding {
-    root_arg: UiValue,
-    trigger_arg: UiValue,
+    root_arg: Option<UiValue>,
+    trigger_arg: Option<UiValue>,
     version: u64,
 }
 
@@ -485,10 +485,8 @@ impl Choices {
         root: NodeId,
         trigger: Option<NodeId>,
     ) {
-        let root_arg = mount.active_prop(store, root, "arg").unwrap_or_default();
-        let trigger_arg = trigger
-            .and_then(|node| mount.active_prop(store, node, "arg"))
-            .unwrap_or_default();
+        let root_arg = mount.active_prop(store, root, "arg");
+        let trigger_arg = trigger.and_then(|node| mount.active_prop(store, node, "arg"));
         if self.press_binding.root_arg != root_arg || self.press_binding.trigger_arg != trigger_arg
         {
             self.press_binding.root_arg = root_arg;
