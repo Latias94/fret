@@ -106,13 +106,14 @@ impl PublicParts {
                         } else {
                             node.text("part").unwrap_or("root")
                         };
-                        let permitted = descriptors
-                            .get(owner)
-                            .and_then(Option::as_ref)
-                            .map_or_else(BTreeSet::new, |descriptor| {
+                        let permitted = descriptors.get(owner).and_then(Option::as_ref).and_then(
+                            |descriptor| {
                                 style_grants(descriptor, name, attachment, callee.is_some())
-                            });
-                        grants.retain(|group| permitted.contains(group));
+                            },
+                        );
+                        if let Some(permitted) = permitted {
+                            grants.retain(|group| permitted.contains(group));
+                        }
                     }
                     let explicit_grants = entry
                         .annotation
@@ -279,23 +280,23 @@ fn style_grants(
     name: &str,
     target: &str,
     forwarding: bool,
-) -> BTreeSet<String> {
+) -> Option<BTreeSet<String>> {
     if let Some(exact) = descriptor
         .public_parts
         .iter()
         .find(|part| part.key == name && (forwarding || part.part == target))
     {
-        return exact.style_groups.clone();
+        return Some(exact.style_groups.clone());
     }
     let mut aliases = descriptor
         .public_parts
         .iter()
         .filter(|part| part.part == target);
-    let Some(first) = aliases.next() else {
-        return BTreeSet::new();
-    };
-    aliases.fold(first.style_groups.clone(), |mut grants, part| {
-        grants.retain(|group| part.style_groups.contains(group));
-        grants
-    })
+    let first = aliases.next()?;
+    Some(
+        aliases.fold(first.style_groups.clone(), |mut grants, part| {
+            grants.retain(|group| part.style_groups.contains(group));
+            grants
+        }),
+    )
 }

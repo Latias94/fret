@@ -42,11 +42,12 @@ use PropExpr::{Asset, Binding, Expression, Literal, Localize, Token};
 use UiValue::{Bool, List, Null};
 
 mod slot_output;
+pub(super) mod value_outputs;
 mod virtual_loop;
 
 type TagSpec = Option<CustomTagSpec>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct CompileScope<'a> {
     template_depth: Option<usize>,
     validate: bool,
@@ -300,6 +301,7 @@ impl CompiledModule {
                     }),
                 )?;
             }
+            program.attachments = super::attachments::Topology::compile(&program)?;
             program.native_parts = super::parts::PublicParts::compile(&program)?;
             program.attached_styles = super::style::AttachedStyles::compile(&program, &keyframes)?;
             for template in source.declarations("template") {
@@ -817,12 +819,17 @@ impl CompiledModule {
                                 .and_then(|expr| {
                                     expr.static_kind(|id| {
                                         let name = self.symbols.resolve(id)?;
-                                        scope.kinds.get(name).copied().or_else(|| {
-                                            if scope.locals.contains(&name) {
-                                                return None;
-                                            }
-                                            self.declared_path_kind(entry.span.file_id, name)
-                                        })
+                                        scope
+                                            .kinds
+                                            .get(name)
+                                            .copied()
+                                            .or_else(|| {
+                                                if scope.locals.contains(&name) {
+                                                    return None;
+                                                }
+                                                self.declared_path_kind(entry.span.file_id, name)
+                                            })
+                                            .filter(|kind| *kind != ValueKind::Null)
                                     })
                                 })
                                 .is_none_or(|kind| signature.accepts_kind(kind))
@@ -926,10 +933,23 @@ impl CompiledModule {
                     && !node.name()?.is_empty(),
                 "expected one event name",
             )?;
+            let mut handler = scope.clone();
+            if let Some(binder) = node.text("@event-binder") {
+                handler.locals.push(binder);
+                if let Some(ty) = self.native_types.get(node.span) {
+                    let (kind, nullable) = ty.storage();
+                    if let Some(kind) = kind {
+                        handler.kinds.insert(binder, kind);
+                    }
+                    if nullable {
+                        handler.nullable.insert(binder);
+                    }
+                }
+            }
             return self.compile_operations(
                 source,
                 body,
-                scope,
+                &mut handler,
                 &node.children,
                 &mut FxHashSet::default(),
             );
@@ -1153,7 +1173,9 @@ impl CompiledModule {
             spec.validate(self, node)?;
         }
         for entry in node.entries.iter() {
-            if self.source.native && native_node_metadata(entry.field()) {
+            if self.source.native
+                && (native_node_metadata(entry.field()) || entry.field() == "@focus-unavailable")
+            {
                 continue;
             }
             let span = entry.span;
@@ -1218,6 +1240,11 @@ pub(super) struct Scope<'a> {
     routes: &'a [ParameterRoute<'a>],
     component: Option<&'a str>,
     component_handle: Option<&'a str>,
+    attachment_sites: &'a [(
+        Span,
+        Option<super::attachments::Handle>,
+        Option<super::attachments::Attachment>,
+    )],
     part_forwards: &'a [super::parts::Forward<'a>],
     component_file: u32,
     component_invocation: usize,
@@ -1365,7 +1392,7 @@ impl<'a> Scope<'a> {
             slots: self.slots, positional: self.positional,
             link_scope: self.link_scope, instance: self.instance, local_instance: self.local_instance,
             rows: self.rows.clone(), context: self.context, slot_context: self.slot_context,
-            component: self.component, component_handle: self.component_handle, part_forwards: self.part_forwards, component_file: self.component_file,
+            component: self.component, component_handle: self.component_handle, attachment_sites: self.attachment_sites, part_forwards: self.part_forwards, component_file: self.component_file,
             component_invocation: self.component_invocation, instance_styles: self.instance_styles,
             pack_handlers: self.pack_handlers,
             component_event: self.component_event,
@@ -1631,7 +1658,18 @@ impl Expansion<'_> {
                     .ok_or_else(|| {
                         invalid(node.span, format!("no lexical provider for `{name}`"))
                     })?;
-                Ok((node.text("as").unwrap_or(name), Expr::Direct(path)))
+                if node.flag("inout-required") {
+                    self.check_write(path, node.span)?;
+                }
+                let value = Expr::Direct(path);
+                Ok((
+                    node.text("as").unwrap_or(name),
+                    if node.flag("inout") {
+                        value
+                    } else {
+                        value.read_only()
+                    },
+                ))
             })
             .collect()
     }
@@ -1649,7 +1687,7 @@ impl Expansion<'_> {
                 let target = writable_provider(node)?;
                 let access = target.need(
                     self.bind(scope, &target)?.path_access(),
-                    "writable provider requires a path",
+                    "writable provider requires a mutable path and rejects read-only inputs",
                 )?;
                 self.check_write(access.base, target.span)?;
                 match access.channel {
@@ -1722,6 +1760,7 @@ impl Expansion<'_> {
             outputs: frame.outputs,
             ..frame.child(frame.group.clone())
         });
+        let output_names = self.block_outputs(&arguments, nodes)?;
         let locals = self.instance_locals(&arguments, nodes)?;
         let mut body = Box::new(Scope {
             locals: &locals.values,
@@ -1730,6 +1769,16 @@ impl Expansion<'_> {
             ..arguments.child(frame.group.clone())
         });
         body.inherit_root_properties(frame);
+        let mut body_values = locals.values.clone();
+        body_values.extend(
+            output_names
+                .iter()
+                .map(|(name, path)| (name.as_str(), Expr::Direct(*path))),
+        );
+        let mut body = Box::new(Scope {
+            locals: &body_values,
+            ..*body
+        });
         body.theme = self.theme_scope(&body, None, nodes)?;
         if depth == 1 {
             self.root_theme = body.theme.clone();
@@ -1932,27 +1981,28 @@ impl Expansion<'_> {
         let parameter = primary
             .and_then(name)
             .filter(|name| scope.parameter_supply(name).is_some());
-        let selected = if parameter
-            .is_some_and(|name| scope.parameter_supply(name) == Some(ParameterSupply::Omitted))
-        {
-            if let Some((_, fallback)) = &coalesce {
-                Some(fallback)
-            } else if !materialize {
-                return Ok(ForwardedValue {
-                    value: Expr::literal(Null),
-                    writer: None,
-                    policy: explicit,
-                    present: false,
-                });
-            } else {
-                expression
-            }
+        let omitted = parameter
+            .is_some_and(|name| scope.parameter_supply(name) == Some(ParameterSupply::Omitted));
+        let alternate = if omitted {
+            coalesce.as_ref().map(|(_, fallback)| fallback)
         } else {
-            expression
+            None
         };
-        let alternate = selected.and_then(name);
-        let route = alternate
-            .or(parameter)
+        let alternate_name = alternate.and_then(name);
+        let selected = alternate.or(expression);
+        if (omitted && alternate.is_none()
+            || alternate_name
+                .is_some_and(|name| scope.parameter_supply(name) == Some(ParameterSupply::Omitted)))
+            && !materialize
+        {
+            return Ok(ForwardedValue {
+                value: Expr::literal(Null),
+                writer: None,
+                policy: explicit,
+                present: false,
+            });
+        }
+        let route = if omitted { alternate_name } else { parameter }
             .and_then(|name| scope.parameter_route(name));
         let known_supplied = parameter.is_some_and(|name| {
             matches!(scope.lookup(name), Some((Local::Expr(value), "")) if value.constant().is_some_and(|value| value != &Null))
@@ -1974,13 +2024,7 @@ impl Expansion<'_> {
         };
         let value = self.bind_compiled(scope, entry, selected)?;
         let writer = route.map(|route| route.path).or_else(|| {
-            // Only the alternate of an omitted parameter can opt into a local route.
-            let alternate = alternate.filter(|_| {
-                coalesce.as_ref().is_some_and(|(_, fallback)| {
-                    selected.is_some_and(|selected| std::ptr::eq(selected, fallback))
-                })
-            });
-            alternate.filter(|name| scope.parameter_supply(name).is_none())?;
+            alternate_name.filter(|name| scope.parameter_supply(name).is_none())?;
             value.path_access().filter(|path| {
                 self.store.origin(path.base) == Some(PathOrigin::Local)
                     && self.check_write(path.base, entry.span).is_ok()
@@ -2185,25 +2229,33 @@ impl Expansion<'_> {
         nodes: &[Node],
     ) -> Checked<Vec<(SmolStr, PathId)>> {
         let mut outputs = Vec::new();
-        let Some(instance) = scope.instance.filter(|_| self.program.source.native) else {
+        if scope.instance.is_none() || !self.program.source.native {
             return Ok(outputs);
-        };
-        for call in nodes.iter().filter(|node| node.tag == "use") {
-            let Some(handle) = call.text("@handle") else {
+        }
+        for (node, conditional) in crate::native::types::block_handles(nodes) {
+            let handle = node.text("@handle").expect("handle was collected");
+            if node.tag != "use" {
+                self.native_output_paths(scope, node, handle, conditional, &mut outputs)?;
                 continue;
-            };
-            let callee = self.program.template_name(call.span.file_id, call.name()?);
+            }
+            let callee = self.program.template_name(node.span.file_id, node.name()?);
             for output in self
                 .program
-                .template(&callee, call.span)?
+                .template(&callee, node.span)?
                 .iter()
                 .filter(|node| node.tag == "out")
             {
                 let field = output.name()?;
-                let name = format_smolstr!("&{handle}.{field}");
-                let site = format_smolstr!("{}:{name}", scope.group);
-                let path = self.scoped_local(instance, "out", &site, call.span)?;
-                outputs.push((name, path));
+                let nullable = output.text("type").is_some_and(|ty| ty.ends_with('?'));
+                if !conditional || nullable {
+                    self.block_output_path(
+                        scope,
+                        node,
+                        format_smolstr!("&{handle}.{field}"),
+                        conditional,
+                        &mut outputs,
+                    )?;
+                }
             }
         }
         Ok(outputs)
@@ -2915,6 +2967,18 @@ impl Expansion<'_> {
                 }
             }
         }
+        let mut sites = caller
+            .attachment_sites
+            .iter()
+            .cloned()
+            .collect::<SmallVec<[_; 2]>>();
+        if let Some(site) = self.program.attachments.primary_site(call.span) {
+            sites.push((
+                site,
+                attachment_handle(caller, call),
+                attachment_from(caller, call),
+            ));
+        }
         let next = Box::new(Scope {
             locals: &values,
             outputs: &outputs,
@@ -2934,6 +2998,7 @@ impl Expansion<'_> {
             routes: &routes,
             component: Some(&name),
             component_handle: call.text("@handle"),
+            attachment_sites: &sites,
             part_forwards: &part_forwards,
             component_file: call.span.file_id,
             component_invocation: invocation,
@@ -3391,7 +3456,7 @@ impl Expansion<'_> {
                 });
                 let path = entry.need(
                     direct.or_else(|| value.path()),
-                    "cannot bind to a computed loop variable or other non-writable scoped value",
+                    "cannot bind to a computed loop variable or other read-only scoped value",
                 )?;
                 self.check_write(path, entry.span)?;
                 let commit = if spec.and_then(|spec| spec.presence_property()) == Some(prop) {
@@ -3491,6 +3556,33 @@ impl Expansion<'_> {
             }
         }
         rules.finish();
+        let outputs = self.native_outputs(scope, node, spec);
+        let mut controller_outputs = Vec::new();
+        for (path, output, default) in outputs
+            .iter()
+            .filter(|(_, output, _)| output.source == "root")
+        {
+            let value = value_outputs::authored_value(
+                rules
+                    .props
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| rules.applies(*index))
+                    .map(|(_, prop)| prop)
+                    .chain(&props)
+                    .rev(),
+                &output.key,
+                default.as_deref(),
+            );
+            self.bind_native_output(
+                node.span,
+                &identity,
+                *path,
+                output,
+                value,
+                &mut controller_outputs,
+            )?;
+        }
         let event = EventConfig::read(self.program, self.store, &props, max_string_bytes, true)?;
         let handlers = self.element_handlers(scope, component, node, &props)?;
         let presence = spec
@@ -3598,16 +3690,61 @@ impl Expansion<'_> {
             scope
         };
         let public_key = if program.source.native {
-            node.text("key").map(SmolStr::new).or_else(|| {
-                (scope.row_key.is_some()
-                    && node.text("@handle").is_none()
-                    && identity.ordinal.is_none())
-                .then(|| identity.key.clone())
-            })
+            node.text("key")
+                .or_else(|| node.text("id"))
+                .map(SmolStr::new)
+                .or_else(|| {
+                    (scope.row_key.is_some()
+                        && node.text("@handle").is_none()
+                        && identity.ordinal.is_none())
+                    .then(|| identity.key.clone())
+                })
         } else {
             identity.ordinal.is_none().then(|| identity.key.clone())
         };
+        let mut endpoint = super::attachments::Endpoint::default();
+        if program.attachments.primary_site(node.span).is_some() {
+            endpoint.handles.extend(attachment_handle(scope, node));
+            endpoint.attachment = attachment_from(scope, node);
+        }
+        for (site, handle, attach) in scope.attachment_sites {
+            if *site == node.span {
+                endpoint.handles.extend(handle.clone());
+                if endpoint.attachment.is_none() {
+                    endpoint.attachment = attach.clone();
+                }
+            }
+        }
+        let children = if child_values.is_empty() {
+            self.children(scope, &node.children, depth + 1)?
+        } else {
+            self.children(
+                &Scope {
+                    locals: &child_values,
+                    theme_links: None,
+                    ..scope.child(scope.group.clone())
+                },
+                &node.children,
+                depth + 1,
+            )?
+        };
+        for (path, output, _) in outputs
+            .iter()
+            .filter(|(_, output, _)| output.source != "root")
+        {
+            let value = self.part_output_value(&children, output)?;
+            self.bind_native_output(
+                node.span,
+                &identity,
+                *path,
+                output,
+                value,
+                &mut controller_outputs,
+            )?;
+        }
         Ok(Desired {
+            attachment_endpoint: (!endpoint.handles.is_empty() || endpoint.attachment.is_some())
+                .then(|| Box::new(endpoint)),
             node: MountedNode {
                 identity,
                 tag: node.tag.clone(),
@@ -3624,6 +3761,7 @@ impl Expansion<'_> {
                 writes,
                 event,
                 presence,
+                controller_outputs: controller_outputs.into_boxed_slice(),
                 button_container: node.tag == "button"
                     && node.children.iter().any(projected_content),
                 host_container: virtual_viewport.as_ref().map_or_else(
@@ -3634,19 +3772,7 @@ impl Expansion<'_> {
             instance: scope.local_instance,
             seeds,
             handlers,
-            children: if child_values.is_empty() {
-                self.children(scope, &node.children, depth + 1)?
-            } else {
-                self.children(
-                    &Scope {
-                        locals: &child_values,
-                        theme_links: None,
-                        ..scope.child(scope.group.clone())
-                    },
-                    &node.children,
-                    depth + 1,
-                )?
-            },
+            children,
             positional: scope.positional && node.authored_id().is_none(),
             conditional_children: self.conditional_parts != conditional_before,
             link_scope: scope.link_scope,
@@ -3682,6 +3808,7 @@ impl Expansion<'_> {
                     let ops = vec![Operation::Emit {
                         action: self.bind(scope, entry)?,
                         arg,
+                        payload_type: None,
                         span: entry.span,
                     }];
                     if self.program.source.native {
@@ -3697,7 +3824,7 @@ impl Expansion<'_> {
                 .filter(|node| node.tag == "on" && !node.flag("@pack-event"))
             {
                 let kind = fret_core::EventKind::named(handler.name()?);
-                let ops = self.bind_operations(scope, &handler.children)?;
+                let ops = self.bind_handler(scope, handler)?;
                 if self.program.source.native {
                     Handler::append_native(
                         &mut handlers,
@@ -3719,6 +3846,36 @@ impl Expansion<'_> {
             }
         }
         self.finish_handlers(props, handlers, node.span)
+    }
+
+    fn bind_handler(&mut self, scope: &Scope<'_>, handler: &Node) -> Checked<Vec<Operation>> {
+        let Some(name) = handler.text("@event-binder") else {
+            return self.bind_operations(scope, &handler.children);
+        };
+        let ty = self
+            .program
+            .native_types
+            .get(handler.span)
+            .ok_or_else(|| invalid(handler.span, "unlinked event payload"))?;
+        let instance = scope
+            .instance
+            .ok_or_else(|| invalid(handler.span, "event payload requires a component instance"))?;
+        let key = format_smolstr!("{}:{}:{name}", handler.span.file_id, handler.span.start);
+        let path = self.scoped_local(instance, "event-payload", &key, handler.span)?;
+        let values = [(name, Expr::Direct(path))];
+        let lexical = Scope {
+            outer: Some(scope),
+            locals: &values,
+            ..scope.clone()
+        };
+        let mut ops = vec![Operation::Payload {
+            path,
+            ty,
+            codec: self.program.native_types.event_codec(handler.span),
+            span: handler.span,
+        }];
+        ops.extend(self.bind_operations(&lexical, &handler.children)?);
+        Ok(ops)
     }
 
     fn bind_operations(
@@ -3745,35 +3902,38 @@ impl Expansion<'_> {
                     .program
                     .template(component, op.span)?
                     .iter()
-                    .find(|node| node.tag == "event" && node.name().ok() == Some(event));
-                if declaration.is_none() {
-                    return Err(
-                        invalid(op.span, format!("unknown template event `{event}`")).into(),
-                    );
-                }
-                if let Some((call, caller)) = scope.component_event
-                    && let Some(handler) = call
-                        .children
+                    .find(|node| node.tag == "event" && node.name().ok() == Some(event))
+                    .ok_or_else(|| invalid(op.span, format!("unknown template event `{event}`")))?;
+                let handler = scope.component_event.and_then(|(call, caller)| {
+                    call.children
                         .iter()
                         .find(|node| node.tag == "on" && node.name().ok() == Some(event))
-                {
-                    if let Some(binder) = handler.text("@event-binder") {
-                        let value = self.bind(
-                            &lexical,
-                            op.prop("arg").ok_or_else(|| {
-                                invalid(op.span, "template event requires a payload")
-                            })?,
-                        )?;
-                        let instance = scope.instance.ok_or_else(|| {
-                            invalid(op.span, "event payload requires a component instance")
-                        })?;
-                        let key = format_smolstr!("{}:{}:{binder}", op.span.file_id, op.span.start);
-                        let path = self.scoped_local(instance, "event-payload", &key, op.span)?;
-                        bound.push(Operation::Let {
-                            path,
-                            value,
-                            span: op.span,
-                        });
+                        .map(|handler| (handler, caller))
+                });
+                let binder = handler.and_then(|(handler, _)| handler.text("@event-binder"));
+                let path = if let Some(binder) = binder {
+                    let instance = scope.instance.ok_or_else(|| {
+                        invalid(op.span, "event payload requires a component instance")
+                    })?;
+                    let key = format_smolstr!("{}:{}:{binder}", op.span.file_id, op.span.start);
+                    Some(self.scoped_local(instance, "event-payload", &key, op.span)?)
+                } else {
+                    None
+                };
+                if let Some(ty) = self.program.native_types.get(declaration.span) {
+                    let entry = op
+                        .prop("arg")
+                        .ok_or_else(|| invalid(op.span, "template event requires a payload"))?;
+                    let value = self.bind(&lexical, entry)?;
+                    bound.push(Operation::ForwardPayload {
+                        path,
+                        ty,
+                        value,
+                        span: op.span,
+                    });
+                }
+                if let Some((handler, caller)) = handler {
+                    if let Some((binder, path)) = binder.zip(path) {
                         let payload = [(binder, Expr::Direct(path))];
                         let handler_scope = Scope {
                             outer: Some(caller),
@@ -3839,6 +3999,7 @@ impl Expansion<'_> {
                         .prop("arg")
                         .map(|entry| self.bind(&lexical, entry).map(Box::new))
                         .transpose()?,
+                    payload_type: self.program.native_types.get(op.span),
                     span: op.span,
                 },
             };
@@ -3866,6 +4027,7 @@ impl Expansion<'_> {
                     handlers.push(Handler {
                         event,
                         blocks: SmallVec::new(),
+                        action_target: None,
                     });
                 }
             }
@@ -3888,6 +4050,7 @@ impl Expansion<'_> {
                     vec![Operation::Emit {
                         action: handler_value(value),
                         arg: arg.map(|Property(_, value, _)| Box::new(handler_value(value))),
+                        payload_type: None,
                         span: span.unwrap_or(node_span),
                     }],
                 );
@@ -3898,7 +4061,37 @@ impl Expansion<'_> {
                 node_span,
             )?;
         }
-        Ok(Some(handlers.into_boxed_slice()))
+        if self.program.source.native {
+            handlers.retain_mut(|handler| self.handler_available(handler));
+        }
+        Ok((!handlers.is_empty()).then(|| handlers.into_boxed_slice()))
+    }
+
+    fn handler_available(&mut self, handler: &mut Handler) -> bool {
+        let [block] = handler.blocks.as_slice() else {
+            return true;
+        };
+        let (binder, action, span) = match block.as_slice() {
+            [Operation::Emit { action, span, .. }] => (None, action, *span),
+            [
+                Operation::Payload { path, .. },
+                Operation::Emit { action, span, .. },
+            ] => (Some(*path), action, *span),
+            _ => return true,
+        };
+        if !self.store.reads_mount_input(action)
+            && !action.dependencies().any(|path| {
+                Some(path) == binder || self.store.privacy(path) == Some(crate::PathPrivacy::Secret)
+            })
+        {
+            self.watched.extend(action.dependencies());
+            handler.action_target = self
+                .evaluate(action, span)
+                .ok()
+                .filter(|action| *action != UiValue::Null && action.as_str() != Some(""));
+            return handler.action_target.is_some();
+        }
+        true
     }
     accessors! {
         fn check_edge_bindings<'a>(&mut self, props: impl IntoIterator<Item = &'a Property>) -> Checked<()> = {
@@ -3921,6 +4114,11 @@ impl Expansion<'_> {
             Ok(())
         };
         fn property(&mut self, scope: &Scope<'_>, name: &str, entry: &Entry, (tag, spec): (&str, TagSpec), fallback: Option<&str>, (binding, override_value): (bool, Option<Expr>)) -> Checked<PropertyValue> = {
+            if name == "@focus-unavailable" || super::configuration::focus_link(name)
+                && matches!(&entry.value, Literal(UiValue::Object(reference)) if reference.contains_key("@node-ref"))
+            {
+                return Ok(PropertyValue::Literal(entry.literal().expect("static focus topology")));
+            }
             validate_authored_property(name, entry.span, spec)?;
             if let Asset(reference) = &entry.value {
                 let uri = self.program.source.asset_uri(entry.span, reference)?;
@@ -4055,6 +4253,21 @@ pub(super) fn is_rest_marker(entry: &Entry) -> bool {
     entry.name.is_none() && entry.as_str() == Some("...rest")
 }
 
+fn attachment_handle(scope: &Scope<'_>, node: &Node) -> Option<super::attachments::Handle> {
+    Some(super::attachments::Handle(
+        scope.link_scope,
+        node.text("@handle")?.into(),
+    ))
+}
+
+fn attachment_from(scope: &Scope<'_>, node: &Node) -> Option<super::attachments::Attachment> {
+    Some(super::attachments::Attachment {
+        target: super::attachments::Handle(scope.link_scope, node.text("@attach-target")?.into()),
+        route: node.text("@attach-route").map(Into::into),
+        span: node.span,
+    })
+}
+
 pub(super) fn native_node_metadata(field: &str) -> bool {
     field.starts_with("@export-part:")
         || field.starts_with("@fact:")
@@ -4064,7 +4277,13 @@ pub(super) fn native_node_metadata(field: &str) -> bool {
         )
         || matches!(
             field,
-            "@container-axis" | "@virtual-adapter" | "@virtual-when"
+            "@container-axis"
+                | "@virtual-adapter"
+                | "@virtual-when"
+                | "@virtual-frozen-rows"
+                | "@virtual-frozen-cols"
+                | "@attach-target"
+                | "@attach-route"
         )
 }
 

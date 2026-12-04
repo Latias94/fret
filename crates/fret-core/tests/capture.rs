@@ -402,6 +402,45 @@ fn one_pixel_divider_has_a_six_pixel_hit_band_with_identical_layout_and_paint() 
 }
 
 #[test]
+fn overlapping_hit_slop_uses_nearest_bounds_and_breaks_ties_in_paint_order() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 60.0, 20.0))
+        .unwrap();
+    let left = child(&mut tree, root, Rect::new(10.0, 0.0, 10.0, 20.0));
+    let right = child(&mut tree, root, Rect::new(30.0, 0.0, 10.0, 20.0));
+    for node in [left, right] {
+        tree.node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.hit_slop = EdgeInsets::all(Length::Px(14.0)))
+            .unwrap();
+    }
+    for (x, winner) in [(18.0, left), (23.0, left), (25.0, right), (28.0, right)] {
+        assert_eq!(tree.hit_test(root, [x, 10.0]), Some(winner));
+    }
+    assert_eq!(
+        tree.hit_test_with(root, [23.0, 10.0], Some(&|id, _| id != left)),
+        Some(right)
+    );
+
+    tree.set_click_action(left, Some(ActionId(12)));
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        let response = tree.dispatch(
+            root,
+            phase.at(PointerId::Mouse, [23.0, 10.0]),
+            Default::default(),
+        );
+        assert_eq!(response.target, Some(left));
+    }
+    assert_eq!(actions(&mut tree), [(left, ActionId(12))]);
+}
+
+#[test]
 fn hit_slop_resolves_logical_units_and_stops_at_the_ancestor_clip() {
     let mut tree = UiTree::new();
     tree.set_root_language(Direction::Rtl, None);

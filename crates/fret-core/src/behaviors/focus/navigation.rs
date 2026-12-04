@@ -312,9 +312,13 @@ impl UiTree {
             if *link == NavTarget::Block {
                 return Some(true);
             }
-            let target = self
+            let block_unavailable = matches!(link, NavTarget::NodeOrBlock(_));
+            let Some(target) = self
                 .resolve_nav_target(scope, cursor, link, true)
-                .filter(|id| !visited.contains(id))?;
+                .filter(|id| !visited.contains(id))
+            else {
+                return block_unavailable.then_some(true);
+            };
             let eligible = |id| self.can_interact_for_seat(root, seat, id, Interaction::Focus);
             let focus = self.forwarded_focus(target, &eligible);
             if focus != from
@@ -323,6 +327,9 @@ impl UiTree {
                 && self.spatial_bounds(focus, from).is_some()
             {
                 return Some(self.navigate_focus_for_seat(root, seat, focus));
+            }
+            if block_unavailable {
+                return Some(true);
             }
             cursor = target;
             visited.push(target);
@@ -345,7 +352,7 @@ impl UiTree {
                     self.is_within(id, scope)
                 }
         };
-        if let NavTarget::Node(id) = *target {
+        if let NavTarget::Node(id) | NavTarget::NodeOrBlock(id) = *target {
             return (self.kind(id).is_some() && in_scope(id)).then_some(id);
         }
         let matches = |id| match target {

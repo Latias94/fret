@@ -139,10 +139,11 @@ impl UiTree {
         })
     }
 
-    pub(super) fn global_shortcuts_allowed(&self, root: NodeId) -> bool {
-        !self
-            .interactive_layers(root)
-            .any(|layer| layer.block_shortcuts || layer.kind == LayerKind::Modal)
+    pub(super) fn global_shortcuts_allowed(&self, root: NodeId, target: Option<NodeId>) -> bool {
+        !self.interactive_layers(root).any(|layer| {
+            self.layer_matches_mount(layer, target)
+                && (layer.block_shortcuts || layer.kind == LayerKind::Modal)
+        })
     }
 
     fn shortcut_editor(&self, root: NodeId, seat: SeatId) -> Option<NodeId> {
@@ -175,7 +176,7 @@ impl UiTree {
     accessors! {
         /// Reports whether the surface needs first refusal on keyboard input.
         pub fn wants_keyboard(&self, root: NodeId) -> bool = self.pending_key_chord().is_some_and(|pending| pending.surface == root)
-            || [self.layer_input_scope(root),
+            || [self.layer_input_scope_for(root, self.focused()),
             self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id)
                 || self.is_text_input(id) && self.selection_edit(id).is_some()
                 || self.routed_ancestors(root, id).any(|node| self.has_control_keys(node) || self.styles.flags[node].scrolls()))]
@@ -340,9 +341,23 @@ impl UiTree {
                 accepted
             }
             _ if cancel => {
-                let overlay = match self.top_dismissal_layer(root, DismissReason::Escape) {
-                    Some(layer) if layer.kind.is_popover() && !layer.dismiss_on_escape => {
-                        self.active_modal(root)
+                let overlay =
+                    self.top_dismissal_layer(root, DismissReason::Escape, target.or(scope));
+                let protected_child = overlay.is_some_and(|layer| {
+                    layer.kind.is_popover()
+                        && !layer.dismiss_on_escape
+                        && layer.parent_layer.is_some()
+                });
+                let overlay = match overlay {
+                    Some(layer)
+                        if layer.kind.is_popover()
+                            && !layer.dismiss_on_escape
+                            && !protected_child =>
+                    {
+                        target
+                            .or(scope)
+                            .and_then(|node| self.active_modal_for(root, node))
+                            .or_else(|| self.active_modal(root))
                     }
                     overlay => overlay,
                 };
@@ -357,12 +372,30 @@ impl UiTree {
                         && layer.needs_dismiss_receipt()
                         && (self.is_within(editor, layer.root) || layer.anchor == Some(editor))
                 });
+                let mount = target
+                    .or(scope)
+                    .and_then(|node| self.mount_scope(node))
+                    .filter(|_| self.active_modal(root).is_none());
                 let interrupted = primary
-                    && ((self.drag_surface() == Some(root) && self.cancel_drag())
-                        || available && self.cancel_key_chord(root)
-                        || self.clear_pointers(root, true)
+                    && ((self.drag_surface() == Some(root)
+                        && self.drag_session().is_some_and(|drag| {
+                            mount.is_none_or(|mount| self.mount_scope(drag.source()) == Some(mount))
+                        })
+                        && self.cancel_drag())
+                        || available && self.cancel_key_chord_for_mount(root, mount)
+                        || if let Some(mount) = mount {
+                            self.cancel_mount_pointers(root, mount)
+                        } else {
+                            self.clear_pointers(root, true)
+                        }
                         || !editor_overlay
                             && editing.is_some_and(|id| self.cancel_text_draft(id, source)));
+                if !interrupted
+                    && (primary && self.dismiss_visible_tooltip(root, target.or(scope))
+                        || protected_child)
+                {
+                    return InputResponse::routed(target, true);
+                }
                 let dismiss = dismiss.filter(|_| !interrupted);
                 if let Some(layer) = dismiss.filter(|layer| layer.needs_dismiss_receipt()) {
                     let consumed = self.dismiss_layer(layer, DismissReason::Escape, source, seat);
@@ -494,12 +527,15 @@ impl UiTree {
                     let plain = !stroke.modifiers.shortcut();
                     match (&stroke.key, plain, editing) {
                         (Tab, true, _) => {
-                            if let Some(menu) = self.top_interactive_overlay(root).filter(|menu| {
-                                menu.kind == crate::behaviors::LayerKind::Menu
-                                    && menu.managed_dismissal
-                                    && target
-                                        .is_none_or(|node| self.layer_contains_hit(*menu, node))
-                            }) {
+                            if let Some(menu) = self
+                                .top_interactive_overlay_for(root, target.or(scope))
+                                .filter(|menu| {
+                                    menu.kind == crate::behaviors::LayerKind::Menu
+                                        && menu.managed_dismissal
+                                        && target
+                                            .is_none_or(|node| self.layer_contains_hit(*menu, node))
+                                })
+                            {
                                 self.input.control_key = Some(menu.root);
                                 true
                             } else {

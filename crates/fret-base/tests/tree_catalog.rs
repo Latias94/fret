@@ -25,19 +25,19 @@ use fret_render::DrawList;
 const SCENE: &str = r#"
 @fret(1)
 
-action inscribe() @host-action("inscribe")
+action inscribe(Object) @host-action("inscribe")
 template SeedLedger {
-    tree_view &ledger {
+    tree_view &ledger { key: "ledger";
         class: "specimen"
         row-height: 20
-        on-rename: "inscribe"
+        on rename(request) => emit inscribe(request)
         width: 184px
         height: 80px
-        scroll_view &cabinet {
+        scroll_view &cabinet { key: "cabinet";
             width: 184px
             height: 80px
             scroll-axis: "vertical"
-            host_slot &drawers @part(content)
+            host_slot &drawers @part(content) { key: "drawers" }
         }
     }
 }
@@ -49,22 +49,22 @@ const ROW_TEMPLATE: &str = r#"
 template HerbariumSlip {
     state row_key: String = ""
     state label: String = ""
-    box &leaf_mat @part(item) {
+    box &leaf_mat @part(item) { key: "leaf_mat";
         class: "slip"
         width: 184px
         height: 20px
-        box &hinge @part(trigger) {
+        box &hinge @part(trigger) { key: "hinge";
             width: 16px
             height: 20px
         }
-        box &paper {
+        box &paper { key: "paper";
             width: 140px
             height: 20px
-            text &species {
+            text &species { key: "species";
                 text: label
                 width: 70px
             }
-            text_input &inscription @part(input) {
+            text_input &inscription @part(input) { key: "inscription";
                 width: 70px
                 height: 20px
             }
@@ -273,7 +273,7 @@ fn rejected_model_replacement_keeps_the_previous_rows_and_slot_tokens() {
 #[test]
 fn rename_blur_commits_once_without_returning_focus_to_the_tree() {
     let source = SCENE
-        .replace("template SeedLedger {", "template SeedLedger {\n    box {\n        flex-direction: \"column\"\n        button &other(\"Other\")")
+        .replace("template SeedLedger {", "template SeedLedger {\n    box {\n        flex-direction: \"column\"\n        button &other(\"Other\") { key: \"other\" }")
         .replacen("\n}\n", "\n    }\n}\n", 1);
     let mut scene = Scene::from_source(&source);
     scene.set_rows([TreeRow::new("target", "Original")]);
@@ -320,10 +320,10 @@ fn bind_selection(scene: &mut Scene, keys: &[&str]) {
 #[test]
 fn selected_tree_drag_carries_the_live_model_order_and_rejects_cycles_for_every_source() {
     let source = SCENE
-        .replace(r#"action inscribe() @host-action("inscribe")"#, r#"action inscribe() @host-action("inscribe"); action move_rows() @host-action("move_rows")"#)
+        .replace(r#"action inscribe(Object) @host-action("inscribe")"#, r#"action inscribe(Object) @host-action("inscribe"); action move_rows(Object) @host-action("move_rows")"#)
         .replace(
             "row-height: 20",
-            "row-height: 20 ; selection-mode: \"multiple\" ; value <=> selection ; on-drop: \"move_rows\"",
+            "row-height: 20 ; selection-mode: \"multiple\" ; value <=> selection ; on drop(request) => emit move_rows(request)",
         );
     let mut scene = Scene::from_source(&source);
     let mut branch = TreeRow::new("branch", "Branch");
@@ -406,8 +406,8 @@ fn selected_tree_drag_carries_the_live_model_order_and_rejects_cycles_for_every_
 
 #[test]
 fn delete_never_falls_back_from_an_explicit_ineligible_selection() {
-    let source = SCENE.replace(r#"action inscribe() @host-action("inscribe")"#, r#"action inscribe() @host-action("inscribe"); action remove_rows() @host-action("remove_rows")"#).replace(
-        "row-height: 20", "row-height: 20 ; selection-mode: \"multiple\" ; value <=> selection ; on-delete: \"remove_rows\"",
+    let source = SCENE.replace(r#"action inscribe(Object) @host-action("inscribe")"#, r#"action inscribe(Object) @host-action("inscribe"); action remove_rows(List<RowKey>) @host-action("remove_rows")"#).replace(
+        "row-height: 20", "row-height: 20 ; selection-mode: \"multiple\" ; value <=> selection ; on delete(keys) => emit remove_rows(keys)",
     );
     let mut scene = Scene::from_source(&source);
     scene.set_rows([
@@ -773,7 +773,10 @@ fn declarative_skin_reloads_with_the_module_but_an_explicit_skin_stays_installed
                 "row-height: 20",
                 "row-height: 20 ; row-template: \"HerbariumSlip\"",
             )
-            .replace("&drawers", &format!("&{content}"))
+            .replace(
+                r#"&drawers @part(content) { key: "drawers" }"#,
+                &format!(r#"&{content} @part(content) {{ key: "{content}" }}"#),
+            )
             + row_template_body()
     };
     let mut scene = Scene::from_source(&source(0.5, "drawers"));
@@ -964,7 +967,7 @@ fn logical_keyboard_navigation_and_ime_rename_keep_the_editors_slot() {
     );
     assert!(scene.key(KeyCode::Enter).consumed);
     assert!(scene.tree.marked_range_utf16(editor).is_some());
-    assert!(scene.tree.pending_actions().is_empty());
+    assert!(!scene.tree.has_input_output());
 
     scene.scroll_row(8);
     assert_eq!(scene.view().slot_token(&key), Some(token));
@@ -1050,8 +1053,8 @@ fn offscreen_tree_focus_reveals_the_key_before_projecting_it() {
 #[test]
 fn delete_during_offscreen_reveal_does_not_target_the_old_active_row() {
     let source = SCENE
-        .replace(r#"action inscribe() @host-action("inscribe")"#, r#"action inscribe() @host-action("inscribe"); action remove_rows() @host-action("remove_rows")"#)
-        .replace("row-height: 20", "row-height: 20 ; on-delete: \"remove_rows\"");
+        .replace(r#"action inscribe(Object) @host-action("inscribe")"#, r#"action inscribe(Object) @host-action("inscribe"); action remove_rows(List<RowKey>) @host-action("remove_rows")"#)
+        .replace("row-height: 20", "row-height: 20 ; on delete(keys) => emit remove_rows(keys)");
     let mut scene = Scene::from_source(&source);
     scene.set_rows((0..16).map(|index| TreeRow::new(row_key(index), format!("Species {index}"))));
     scene.install_skin(5, None);
@@ -1489,17 +1492,17 @@ fn wheel_refreshes_the_virtual_window_while_the_rename_editor_stays_pinned() {
     assert_eq!(scene.tree.focused(), Some(scene.root));
     assert!(scene.tree.marked_range_utf16(editor).is_none());
     assert!(!scene.tree.is_text_editing(editor));
-    assert!(scene.tree.pending_actions().is_empty());
+    assert!(!scene.tree.has_input_output());
 }
 
 #[test]
 fn drop_zones_reject_cycles_and_expand_after_a_caller_clocked_dwell() {
     let source = SCENE
         .replace(
-            r#"on-rename: "inscribe""#,
-            r#"on-rename: "inscribe"; on-drop: "move_rows""#,
+            r#"on rename(request) => emit inscribe(request)"#,
+            r#"on rename(request) => emit inscribe(request); on drop(request) => emit move_rows(request)"#,
         )
-        .replace("@fret(1)", "@fret(1)\naction move_rows()");
+        .replace("@fret(1)", "@fret(1)\naction move_rows(Object)");
     let mut scene = Scene::from_source(&source);
     let mut moving = TreeRow::new("moving", "Moving");
     moving.expanded = true;
@@ -1626,8 +1629,8 @@ fn drop_zones_reject_cycles_and_expand_after_a_caller_clocked_dwell() {
 fn authored_tree_actions_report_activation_expansion_and_delete() {
     let source = SCENE.replace(
         "row-height: 20",
-        r#"row-height: 20; activate-on-click: true; on-activate: "choose"; on-expand: "expand_branch"; on-delete: "remove_rows""#,
-    ).replace("@fret(1)", "@fret(1)\naction choose()\naction expand_branch()\naction remove_rows()");
+        r#"row-height: 20; activate-on-click: true; on activate(key) => emit choose(key); on expand(request) => emit expand_branch(request); on delete(keys) => emit remove_rows(keys)"#,
+    ).replace("@fret(1)", "@fret(1)\naction choose(RowKey)\naction expand_branch(Object)\naction remove_rows(List<RowKey>)");
     let mut scene = Scene::from_source(&source);
     scene.set_rows([
         TreeRow::new("forest", "Forest"),
@@ -1710,9 +1713,9 @@ fn segment_sums_recover_small_bands_and_virtual_plans_follow_the_end() {
 
 #[test]
 fn authored_outliner_indents_pooled_rows_and_reports_multiple_selection() {
-    let source = SCENE.replace(r#"action inscribe() @host-action("inscribe")"#, r#"action inscribe() @host-action("inscribe"); action choose_rows() @host-action("choose_rows")"#).replace(
+    let source = SCENE.replace(r#"action inscribe(Object) @host-action("inscribe")"#, r#"action inscribe(Object) @host-action("inscribe"); action choose_rows(Value) @host-action("choose_rows")"#).replace(
         "row-height: 20",
-        "row-height: 20 ; indentation: 12; drag-kind: 17 ; selection-mode: \"multiple\" ; on-select: \"choose_rows\"",
+        "row-height: 20 ; indentation: 12; drag-kind: 17 ; selection-mode: \"multiple\" ; on select(selection) => emit choose_rows(selection)",
     );
     let mut scene = Scene::from_source(&source);
     let mut parent = TreeRow::new("forest", "Forest");

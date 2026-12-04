@@ -650,8 +650,11 @@ impl BaseRuntime {
             }
         }
         if !disclosure.moving.is_empty() {
-            self.timed.insert(id);
-            tree.request_anim_frame(control.root);
+            if self.timed.insert(tree, id, control.root) {
+                tree.request_anim_frame(control.root);
+            } else {
+                self.advance_disclosure(tree, id, Duration::MAX);
+            }
         } else {
             self.timed.remove(&id);
         }

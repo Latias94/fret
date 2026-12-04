@@ -1,13 +1,15 @@
-use std::{iter::successors, ops::Range, sync::Arc};
+use std::{iter::successors, ops::Range, sync::Arc, time::Duration};
 
 use fret_core::{
     ActionId, ChangeSource, CommandAvailability, EditMode, FocusMode, InputEvent, NodeId, NodeKind,
-    PseudoState as P, SeatId, TransactionId, UiTree,
+    PointerId, PseudoState as P, SeatId, TransactionId, UiTree,
     behaviors::{
         Interaction, Layer, LayerKind, Placement, PlacementSize, PlacementTarget, SelectionMode,
         SelectionModel, SelectionOp,
     },
-    input::{ControlKeys, KeyCode, Modifiers, NavDirection, PointerButton},
+    input::{
+        ControlKeys, CueTrigger, KeyCode, Modifiers, NavDirection, PointerButton, PointerCapture,
+    },
     semantics::{HasPopup, SemanticsFlags as F, SemanticsRole as Role},
 };
 use fret_data::{
@@ -303,6 +305,13 @@ struct CollectionReveal {
 }
 
 #[derive(Debug)]
+struct SelectPress {
+    pointer: PointerId,
+    origin: [f32; 2],
+    opened_at: Duration,
+}
+
+#[derive(Debug)]
 struct RangeExtension {
     anchor: SmolStr,
     source: ChangeSource,
@@ -377,10 +386,12 @@ pub struct Collection {
     free_text: Option<SmolStr>,
     pending_text: Option<(EditKey, SmolStr, bool)>,
     active: Option<usize>,
+    keyboard_hover: Option<[f32; 2]>,
     reveals: FxHashMap<SeatId, CollectionReveal>,
     visible: Option<Vec<usize>>,
     typeahead: Typeahead,
     open: OverlayOpenState,
+    select_press: Option<SelectPress>,
     content: Option<NodeId>,
     opening_seat: SeatId,
     focus_seat: Option<SeatId>,
@@ -430,10 +441,12 @@ impl Collection {
             free_text: None,
             pending_text: None,
             active: None,
+            keyboard_hover: None,
             reveals: FxHashMap::default(),
             visible: None,
             typeahead: Typeahead::default(),
             open: OverlayOpenState::default(),
+            select_press: None,
             content: None,
             opening_seat: SeatId::PRIMARY,
             focus_seat: None,
@@ -1589,6 +1602,12 @@ impl BaseRuntime {
         collection.authored_open = Some(false);
         collection.observed_open = Some(false);
         collection.close(tree, &mut self.owners);
+        self.anchored_overlays.remove(&id);
+    }
+
+    pub(super) fn detached_collection(&self, tree: &UiTree, id: ControlId) -> bool {
+        self.collection(id)
+            .is_some_and(|collection| collection.open.presented && !collection.layer_live(tree))
     }
 
     pub(super) fn sync_collection(&mut self, tree: &mut UiTree, id: ControlId) {
@@ -1614,6 +1633,8 @@ impl BaseRuntime {
         };
         let content = collection.parts.content;
         if collection.content != content {
+            collection.clear_select_press(tree);
+            self.anchored_overlays.remove(&id);
             if collection.popup() {
                 if let Some(previous) = collection.content {
                     tree.unregister_layer(previous);
@@ -1639,6 +1660,7 @@ impl BaseRuntime {
             collection.observed_open = collection.authored_open;
             if collection.authored_open == Some(false) {
                 collection.close(tree, &mut self.owners);
+                self.anchored_overlays.remove(&id);
             }
         }
         if collection.embedded
@@ -1714,6 +1736,7 @@ impl BaseRuntime {
     }
 
     pub(super) fn retire_collection(&mut self, tree: &mut UiTree, id: ControlId) {
+        self.anchored_overlays.remove(&id);
         let Some(collection) = self.collection(id) else {
             return;
         };
@@ -1946,6 +1969,8 @@ impl BaseRuntime {
         } else if collection.open.present(tree, surface, layer).is_err() {
             collection.open.set_requested_open(false);
             return false;
+        } else if !palette {
+            self.anchored_overlays.insert(id);
         }
         collection.embedded_context = embedded_context;
         collection.opening_seat = if palette && !embedded && !capture_context {
@@ -2086,6 +2111,7 @@ impl BaseRuntime {
         collection.sync_selection(&control.value_state.accepted);
         if collection.popup() && !collection.multiple {
             collection.close(tree, &mut self.owners);
+            self.anchored_overlays.remove(&key.control);
         }
     }
 
@@ -2107,6 +2133,7 @@ impl BaseRuntime {
             return;
         };
         collection.close(tree, &mut self.owners);
+        self.anchored_overlays.remove(&id);
         self.write_collection_open(tree, id, false, source);
         self.cancel(tree, id, false);
     }
@@ -2457,6 +2484,187 @@ impl BaseRuntime {
         self.submit(tree, store, id)
     }
 
+    fn begin_select_press(
+        &mut self,
+        input: &mut RoutedInput<'_>,
+        pointer: PointerId,
+        origin: [f32; 2],
+    ) -> bool {
+        if !input.physical_pointer
+            || input.composing
+            || !origin.into_iter().all(f32::is_finite)
+            || !input.tree.pointer_hover_eligible(pointer)
+        {
+            return false;
+        }
+        let Some((id, trigger)) = input
+            .target
+            .and_then(|target| self.target(input.tree, target))
+        else {
+            return false;
+        };
+        let Some(content) = self
+            .collection(id)
+            .filter(|collection| {
+                collection.kind == ControlKind::Select
+                    && collection.parts.trigger == Some(trigger)
+                    && !collection.open.presented
+            })
+            .and_then(|collection| collection.content)
+        else {
+            return false;
+        };
+        let seat = input.event.seat();
+        let source = input.source();
+        if !input
+            .tree
+            .can_interact_for_seat(input.surface, seat, trigger, Interaction::Activate)
+            || !input.tree.capture_pointer(PointerCapture {
+                id: pointer,
+                target: trigger,
+                button: PointerButton::Primary,
+                pointer_lock: false,
+                cancel_on_escape: true,
+            })
+        {
+            return false;
+        }
+        self.resume_collection_hover(id);
+        let result = self.activate_collection(
+            input.tree,
+            input.store,
+            input.surface,
+            id,
+            trigger,
+            seat,
+            source,
+            false,
+        );
+        if result.handled && input.tree.transfer_pointer_capture(pointer, content) {
+            self.collection_mut(id).expect("select exists").select_press = Some(SelectPress {
+                pointer,
+                origin,
+                opened_at: Typeahead::input_time(input.tree),
+            });
+        } else {
+            let _ = input.tree.release_pointer_capture(pointer, trigger);
+        }
+        true
+    }
+
+    fn route_select_press(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        if let InputEvent::PointerDown {
+            id,
+            point,
+            button: PointerButton::Primary,
+        } = *input.event
+        {
+            return self.begin_select_press(input, id, point);
+        }
+        let Some(capture) = input.capture_before else {
+            return false;
+        };
+        let Some(owner) = self.part_owner(capture.target) else {
+            return false;
+        };
+        let id = owner.control;
+        let Some(collection) = self.collection_mut(id) else {
+            return false;
+        };
+        if collection.content != Some(capture.target)
+            || !collection
+                .select_press
+                .as_ref()
+                .is_some_and(|press| Some(press.pointer) == input.event.pointer_id())
+        {
+            return false;
+        }
+        let (point, release) = match *input.event {
+            InputEvent::PointerMove { point, .. }
+                if input.physical_pointer && input.target == Some(capture.target) =>
+            {
+                (point, false)
+            }
+            InputEvent::PointerUp {
+                point,
+                button: PointerButton::Primary,
+                ..
+            } => {
+                let press = collection.select_press.take().expect("active select press");
+                let travel = (point[0] - press.origin[0]).hypot(point[1] - press.origin[1]);
+                let elapsed = Typeahead::input_time(input.tree).saturating_sub(press.opened_at);
+                if input.target != Some(capture.target)
+                    || travel < 5.0 && elapsed < Duration::from_millis(180)
+                {
+                    return true;
+                }
+                (point, true)
+            }
+            InputEvent::PointerCancel { .. } => {
+                collection.clear_select_press(input.tree);
+                return true;
+            }
+            _ => return false,
+        };
+        let seat = input.event.seat();
+        let Some((option, index)) = self.select_drag_option(input, id, point) else {
+            return true;
+        };
+        if release {
+            let source = input.source();
+            let _ = input
+                .tree
+                .emit_cue(option, CueTrigger::Click, source, seat, point);
+            self.activate_collection(
+                input.tree,
+                input.store,
+                input.surface,
+                id,
+                option,
+                seat,
+                source,
+                true,
+            );
+        } else {
+            self.highlight(input.tree, input.surface, id, index, seat, false);
+        }
+        true
+    }
+
+    fn select_drag_option(
+        &self,
+        input: &RoutedInput<'_>,
+        id: ControlId,
+        point: [f32; 2],
+    ) -> Option<(NodeId, usize)> {
+        let hit = input
+            .tree
+            .hit_test_with(input.surface, point, input.hit_filter)?;
+        let (owner, option) = self.target(input.tree, hit)?;
+        let collection = self.collection(id)?;
+        let index = *collection.row_nodes.get(&option)?;
+        (owner == id
+            && collection.position(index).is_some()
+            && collection.bound_node(input.tree, index) == Some(option)
+            && collection.enabled_live(input.tree, index)
+            && input.tree.can_interact_for_seat(
+                input.surface,
+                input.event.seat(),
+                option,
+                Interaction::Activate,
+            )
+            && input.hit_filter.is_none_or(|filter| {
+                input
+                    .tree
+                    .layout_point(option, point)
+                    .zip(input.tree.bounds(option))
+                    .is_some_and(|(point, bounds)| {
+                        filter(option, [point[0] - bounds.x, point[1] - bounds.y])
+                    })
+            }))
+        .then_some((option, index))
+    }
+
     pub(super) fn route_collection(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let seat = input.event.seat();
         for focus in [input.before, input.tree.focused_for_seat(seat)]
@@ -2466,6 +2674,12 @@ impl BaseRuntime {
             let Some((id, _)) = self.target(input.tree, focus) else {
                 continue;
             };
+            if matches!(input.event, InputEvent::WindowFocus(false))
+                && input.tree.interaction_root(focus) == input.surface
+                && let Some(collection) = self.collection_mut(id)
+            {
+                collection.clear_select_press(input.tree);
+            }
             let Some(collection) = self.collection(id) else {
                 continue;
             };
@@ -2502,6 +2716,9 @@ impl BaseRuntime {
         for attempt in attempts {
             self.resolve_collection_dismissal(input.tree, input.store, attempt, true);
         }
+        if self.route_select_press(input) {
+            return true;
+        }
         if let Some((id, _)) = input
             .before
             .and_then(|target| self.target(input.tree, target))
@@ -2521,15 +2738,49 @@ impl BaseRuntime {
         let Some((id, target)) = target.and_then(|target| self.target(input.tree, target)) else {
             return false;
         };
-        let Some(collection) = self.collection(id) else {
-            return false;
-        };
-        if input.tree.kind(target).is_none() {
+        if self.collection(id).is_none() || input.tree.kind(target).is_none() {
             return false;
         }
-        if let InputEvent::PointerMove { id: pointer, .. } = *input.event {
-            if !input.composing
-                && input.tree.pointer_hovers(pointer, target)
+        if let InputEvent::PointerMove {
+            id: pointer,
+            point,
+            delta,
+        } = *input.event
+        {
+            if !input.physical_pointer
+                || input.composing
+                || matches!(pointer, fret_core::PointerId::Touch(_))
+            {
+                return false;
+            }
+            let resumed_hover = if let Some(motion) = self
+                .collection_mut(id)
+                .and_then(|collection| collection.keyboard_hover.as_mut())
+            {
+                if delta.iter().all(|component| component.is_finite()) {
+                    motion[0] += delta[0];
+                    motion[1] += delta[1];
+                }
+                if motion[0].hypot(motion[1]) <= 1.0 {
+                    return false;
+                }
+                if input.tree.pointer_hover_eligible(pointer) {
+                    self.resume_collection_hover(id);
+                }
+                true
+            } else {
+                false
+            };
+            let Some(collection) = self.collection(id) else {
+                return false;
+            };
+            if (input.tree.pointer_hovers(pointer, target)
+                || resumed_hover
+                    && input
+                        .tree
+                        .hit_test_with(input.surface, point, input.hit_filter)
+                        .and_then(|hit| self.target(input.tree, hit))
+                        == Some((id, target)))
                 && (!collection.popup() || collection.open.presented)
                 && let Some(index) =
                     successors(Some(target), |&node| input.tree.parent(node))
@@ -2547,6 +2798,12 @@ impl BaseRuntime {
             }
             return false;
         }
+        if matches!(input.event, InputEvent::PointerDown { .. }) {
+            self.resume_collection_hover(id);
+        }
+        let Some(collection) = self.collection(id) else {
+            return false;
+        };
         if collection.popup_search()
             && collection.open.presented
             && input.tree.input_control_key() == Some(target)
@@ -2565,6 +2822,7 @@ impl BaseRuntime {
                 };
                 if let Some(index) = next {
                     if let Some(row) = collection.bound_node(input.tree, index) {
+                        self.suspend_collection_hover(id);
                         self.highlight(input.tree, input.surface, id, index, seat, true);
                         let _ = input.tree.set_focus_for_seat(input.surface, seat, row);
                     }
@@ -2763,6 +3021,7 @@ impl BaseRuntime {
                             source,
                         })
                     });
+                    self.suspend_collection_hover(id);
                     self.highlight(input.tree, input.surface, id, index, seat, true);
                     if let Some(range) = range {
                         if let Some(reveal) = self
@@ -2838,9 +3097,22 @@ impl BaseRuntime {
             .collection(id)
             .and_then(|collection| collection.typeahead_match(input.tree, seat))
         {
+            self.suspend_collection_hover(id);
             self.highlight(input.tree, input.surface, id, index, seat, true);
         }
         true
+    }
+
+    fn suspend_collection_hover(&mut self, id: ControlId) {
+        if let Some(collection) = self.collection_mut(id) {
+            collection.keyboard_hover = Some([0.0; 2]);
+        }
+    }
+
+    fn resume_collection_hover(&mut self, id: ControlId) {
+        if let Some(collection) = self.collection_mut(id) {
+            collection.keyboard_hover = None;
+        }
     }
 
     fn read_collection_editor(
@@ -3000,6 +3272,7 @@ impl Collection {
 
     fn clear_focus(&mut self) {
         self.active = None;
+        self.keyboard_hover = None;
         self.reveals.clear();
         self.focus_seat = None;
         self.explicit_highlight = false;
@@ -3020,6 +3293,7 @@ impl Collection {
     }
 
     fn close(&mut self, tree: &mut UiTree, owners: &mut FxHashMap<NodeId, PartOwner>) {
+        self.clear_select_press(tree);
         if let Some(content) = self.content {
             if self.embedded {
                 tree.set_control_hidden(content, true);
@@ -3035,6 +3309,12 @@ impl Collection {
         self.embedded_context = None;
         if !self.exiting {
             self.end_exit(tree, owners);
+        }
+    }
+
+    fn clear_select_press(&mut self, tree: &mut UiTree) {
+        if let (Some(press), Some(content)) = (self.select_press.take(), self.content) {
+            let _ = tree.release_pointer_capture(press.pointer, content);
         }
     }
 }

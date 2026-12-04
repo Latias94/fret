@@ -1961,7 +1961,7 @@ impl UiTree {
     pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
         self.end_input_frame();
         let (dt, reduced) = (finite(delta_seconds).max(0.0), self.reduced_motion());
-        let mut busy = false;
+        let mut busy = self.reap_mount_interaction_scopes();
         while let Some(id) = self.motion.starting.pop_first() {
             self.set_pseudo_state(id, PseudoState::STARTING, false);
             busy = true;

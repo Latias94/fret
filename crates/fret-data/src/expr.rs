@@ -577,6 +577,16 @@ impl CompiledExpr {
         ])
     }
 
+    pub(crate) fn select(condition: Self, yes: Self, no: Self) -> Self {
+        Self::stack(smallvec![
+            condition.into_operand(),
+            JumpIfFalse(4),
+            yes.into_operand(),
+            Jump(5),
+            no.into_operand()
+        ])
+    }
+
     pub(crate) fn coalesce_parts(&self) -> Option<(Self, Self)> {
         let StackOps(code) = self else { return None };
         let [primary, JumpIfNotNull(3), fallback] = code.0.ops.as_slice() else {

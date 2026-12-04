@@ -669,7 +669,11 @@ where
             K::TernaryExpr => {
                 let mut children = node.children();
                 let [condition, yes, no] = self.operands(node, &mut children, depth)?;
-                return Ok(select(require_bool(node, condition)?, yes, no));
+                return Ok(CompiledExpr::select(
+                    require_bool(node, condition)?,
+                    yes,
+                    no,
+                ));
             }
             K::FmtString | K::Interpolation => return self.format(node, depth),
             K::CallExpr => return self.call(node, depth),
@@ -768,9 +772,9 @@ where
                 let left = require_bool(node, left)?;
                 let right = require_bool(node, right)?;
                 if operator.kind() == K::And {
-                    select(left, right, CompiledExpr::literal(Bool(false)))
+                    CompiledExpr::select(left, right, CompiledExpr::literal(Bool(false)))
                 } else {
-                    select(left, CompiledExpr::literal(Bool(true)), right)
+                    CompiledExpr::select(left, CompiledExpr::literal(Bool(true)), right)
                 }
             }
             _ => {
@@ -1250,16 +1254,6 @@ fn require_bool(node: &SyntaxNode, expr: CompiledExpr) -> Parsed<CompiledExpr> {
             RequireBool
         ])),
     }
-}
-
-fn select(condition: CompiledExpr, yes: CompiledExpr, no: CompiledExpr) -> CompiledExpr {
-    CompiledExpr::stack(smallvec![
-        condition.into_operand(),
-        JumpIfFalse(4),
-        yes.into_operand(),
-        Jump(5),
-        no.into_operand()
-    ])
 }
 
 fn pattern_matches(pattern: &UiValue, scrutinee: &UiValue) -> bool {

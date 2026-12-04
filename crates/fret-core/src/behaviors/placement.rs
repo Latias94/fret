@@ -333,20 +333,19 @@ impl UiTree {
     pub(crate) fn layer_fit(&self, root: NodeId) -> Option<LayerFit> {
         let entry = self.layers.open_layer(root)?;
         let natural = entry.measured?;
-        LayerFit::resolve(
-            entry.surface,
-            entry.layer,
-            self.placement_viewport(entry.surface)?,
-            natural,
-            |anchor| {
-                self.anchor_presents_on(entry.surface, anchor)
-                    .then_some(())?;
-                Some((
-                    self.visual_bounds(anchor)?,
-                    self.layout.direction(anchor).is_rtl(),
-                ))
-            },
-        )
+        let viewport = self.placement_viewport(entry.surface)?;
+        let viewport = match self.layer_mount(root) {
+            Some(owner) => viewport.intersection(self.mount_interaction_bounds(owner)?)?,
+            None => viewport,
+        };
+        LayerFit::resolve(entry.surface, entry.layer, viewport, natural, |anchor| {
+            self.anchor_presents_on(entry.surface, anchor)
+                .then_some(())?;
+            Some((
+                self.visual_bounds(anchor)?,
+                self.layout.direction(anchor).is_rtl(),
+            ))
+        })
     }
 
     pub(crate) fn layer_needs_fit(&self, root: NodeId, constraints: PlacementConstraints) -> bool {

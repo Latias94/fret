@@ -6,8 +6,8 @@ use fret_base::{
     ProjectionSpec, StepOutput, WriteOutcome,
 };
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, FocusMode, InputEvent, NodeId, PointerButton, PointerId,
-    PseudoState, SeatId, TransactionId, UiAction, UiTree,
+    ChangeSource, EditMode, EditPhase, FocusMode, FocusOnPointer, InputEvent, NodeId,
+    PointerButton, PointerId, PseudoState, SeatId, TransactionId, UiAction, UiTree,
     input::{ControlKeys, PointerCapture},
     layout::{LayoutPass, ViewportMetrics},
     semantics::{ControlSemantics, SemanticsActions, SemanticsNumeric, SemanticsRole},
@@ -61,6 +61,7 @@ const SOURCE: &str = r#"
 
 template Timeline {
     timeline_scrubber &timeline {
+        key: "timeline"
         value <=> playback
         width: 200px
         height: 24px
@@ -600,7 +601,7 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
 fn external_edit_requires_owned_parts_and_a_current_part_session() {
     let source = SOURCE.replace(
         "    timeline_scrubber",
-        "    box &foreign { focusable: true; width: 30px; height: 24px }\n    timeline_scrubber",
+        "    box &foreign { key: \"foreign\"; focusable: true; width: 30px; height: 24px }\n    timeline_scrubber",
     );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -758,7 +759,7 @@ fn external_edit_requires_owned_parts_and_a_current_part_session() {
 fn nested_boundary_retires_previously_owned_descendant_parts() {
     let source = SOURCE.replace(
         "box &handle @part(handle) {\n            width: 90px\n            height: 24px\n        }",
-        "box &wrapper { box &handle @part(handle) { width: 90px; height: 24px } }",
+        "box &wrapper { key: \"wrapper\"; box &handle @part(handle) { key: \"handle\"; width: 90px; height: 24px } }",
     );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -794,6 +795,13 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
         FocusMode::All,
         ControlKeys::HORIZONTAL
     ));
+    assert!(projector.configure_focus_on_pointer(
+        &mut tree,
+        &outer,
+        handle,
+        FocusOnPointer::KeepPrior
+    ));
+    assert_eq!(tree.focus_on_pointer(handle), FocusOnPointer::KeepPrior);
     let rebound = source.replace("box &wrapper", "nested &wrapper");
     patch_blueprint(
         &mut tree,
@@ -807,6 +815,13 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
     assert!(outer.sync(&mut tree, &mount, &mount.take_delta(&mut store), &projector));
     assert_eq!(outer.part(HANDLE), None);
     assert_eq!(tree.focus_mode(handle), FocusMode::None);
+    assert_eq!(tree.focus_on_pointer(handle), FocusOnPointer::Default);
+    assert!(!projector.configure_focus_on_pointer(
+        &mut tree,
+        &outer,
+        handle,
+        FocusOnPointer::KeepPrior
+    ));
     let inner = MountedParts::new(&tree, &mount, wrapper, &tags[1]);
     assert_eq!(inner.part(HANDLE), Some(handle));
 }

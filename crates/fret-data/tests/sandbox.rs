@@ -256,20 +256,23 @@ template Main { box }"#,
                 upsert("text_input { value <=> host.panel.title }"),
                 upsert("text { value: host.rows.visible.label }"),
                 upsert(r#"sprite { texture: "art/icon.png" }"#),
-                upsert(r#"button { on-click: "mod.editor.commands.save" }"#),
+                upsert(r#"button { on click => emit ("mod.editor.commands.save")() }"#),
             ],
         )
         .unwrap();
     let button = *tree.children(mounted.root()).last().unwrap();
-    assert!(
-        tree.semantic_flags(button)
-            .contains(SemanticsFlags::CONFIRM_REQUIRED)
-    );
     assert!(tree.trigger(
         button,
         &fret_core::EventKind::Click,
         ChangeSource::Programmatic
     ));
+    let mut confirmed = false;
+    store.resolve_authored_events(&mut tree, |_, _, prompt| {
+        assert_eq!(prompt, "Save changes?");
+        confirmed = true;
+        true
+    });
+    assert!(confirmed);
     let [UiAction::Trigger { action, .. }] = store.drain_actions(&mut tree)[..] else {
         panic!("expected one action");
     };
@@ -679,12 +682,13 @@ action mod_other_accept() = "mod.other.accept"; template Main { button { on clic
     let source = r#"
 @fret(1)
 
+action accept()
 template Main {
     text_input {
         value <=> host.title
     }
     button {
-        on-click: "accept"
+        on click => emit accept()
     }
 }
 "#;
@@ -709,15 +713,18 @@ template Main {
             .semantic_flags(ids[0])
             .contains(SemanticsFlags::CONFIRM_REQUIRED)
     );
-    assert!(
-        tree.semantic_flags(ids[1])
-            .contains(SemanticsFlags::CONFIRM_REQUIRED)
-    );
     assert!(tree.trigger(
         ids[1],
         &fret_core::EventKind::Click,
         ChangeSource::Programmatic
     ));
+    let mut confirmed = false;
+    store.resolve_authored_events(&mut tree, |_, _, prompt| {
+        assert_eq!(prompt, "Apply changes?");
+        confirmed = true;
+        true
+    });
+    assert!(confirmed);
     let [UiAction::Trigger { action, .. }] = store.drain_actions(&mut tree)[..] else {
         panic!("expected one trigger");
     };
@@ -773,6 +780,11 @@ template Main { text_input { value <=> host.title } button }"#,
     )
     .unwrap();
     assert_eq!(tree.children(mounted.root()), ids);
+    assert!(!tree.trigger(
+        ids[1],
+        &fret_core::EventKind::Click,
+        ChangeSource::Programmatic
+    ));
     assert!(
         !tree
             .semantic_flags(ids[1])
@@ -1812,12 +1824,27 @@ fn assets_on_action_entries_still_require_action_permission() {
     use fret_data::asset::AssetUri;
     let mut source = parse_blueprint(
         r#"@fret(1)
-template Main { button { on-click: "accept" } }"#,
+template Main { button }"#,
     )
     .unwrap();
+    // Keep exercising the legacy asset and action checks on the same entry.
+    source.native = false;
     let button = &mut source.declarations[0].children[0];
-    std::sync::Arc::make_mut(&mut button.entries)[0].value =
-        PropExpr::Asset(AssetUri::new("accept").unwrap().into());
+    button.entries = [
+        BlueprintEntry {
+            name: Some("on-click".into()),
+            value: PropExpr::Asset(AssetUri::new("accept").unwrap().into()),
+            annotation: None,
+            span: button.span,
+        },
+        BlueprintEntry {
+            name: Some("arg".into()),
+            value: PropExpr::Literal("ready".into()),
+            annotation: None,
+            span: button.span,
+        },
+    ]
+    .into();
     let mut policy = policy();
     policy.allow_asset("accept");
     let mut tree = UiTree::new();
@@ -1830,11 +1857,30 @@ template Main { button { on-click: "accept" } }"#,
             .kind,
         ValidationKind::Action
     );
-    policy.allow_action("mod.editor.accept", ActionPermission::default());
+    policy.allow_action(
+        "mod.editor.accept",
+        ActionPermission {
+            confirmation: Some("Apply changes?".into()),
+        },
+    );
+    let mounted = draft
+        .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
+        .unwrap();
+    let button = tree.children(mounted.root())[0];
     assert!(
-        draft
-            .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
-            .is_ok()
+        tree.semantic_flags(button)
+            .contains(SemanticsFlags::CONFIRM_REQUIRED)
+    );
+    assert!(tree.trigger(
+        button,
+        &fret_core::EventKind::Click,
+        ChangeSource::Programmatic
+    ));
+    let actions = store.drain_actions(&mut tree);
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { source, action, payload: Some(payload), .. }]
+            if *source == button && store.action_interner().resolve(*action) == Some("mod.editor.accept")
+            && payload.as_str() == Some("ready"))
     );
 }
 

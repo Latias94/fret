@@ -16,6 +16,10 @@ fn descriptor(tag: &str, adapter: &str, topology: AdapterTopology) -> TagDescrip
         viewport: "root".into(),
         topology,
         capacity: 3,
+        dimensions: 1,
+        row_type: Some("Any".into()),
+        cell_type: None,
+        writable_fields: Default::default(),
         reset: "audit.reset".into(),
         lease: "audit.lease".into(),
     });
@@ -34,6 +38,143 @@ const ROW_TAGS: &[CustomTagSpec] =
     &[CustomTagSpec::new("row_viewport", &[]).with_authoring_descriptor(rows_descriptor)];
 const TABLE_TAGS: &[CustomTagSpec] =
     &[CustomTagSpec::new("data_table", &[]).with_authoring_descriptor(table_descriptor)];
+
+fn cells_descriptor() -> TagDescriptor {
+    let mut result = descriptor("cell_viewport", "cells", AdapterTopology::Fixed);
+    let adapter = &mut result.adapters[0];
+    adapter.dimensions = 2;
+    adapter.capacity = 6;
+    adapter.row_type = None;
+    adapter.cell_type = Some("Int".into());
+    result
+}
+
+const CELL_TAGS: &[CustomTagSpec] = &[
+    CustomTagSpec::new("cell_viewport", &[]).with_authoring_descriptor(cells_descriptor),
+    CustomTagSpec::new("row_viewport", &[]).with_authoring_descriptor(rows_descriptor),
+];
+
+const GRID: &str = r#"@fret(1)
+template Main {
+    cell_viewport @virtual(adapter: "cells", frozen-rows: 1, frozen-cols: 2) {
+        for cell @virtual(adapter: "cells", rows: 2, cols: 3) {
+            text("cell");
+        }
+    }
+}
+"#;
+
+#[test]
+fn two_axis_virtual_link_checks_frozen_axes_and_descriptor_capacity() {
+    let program = parse_native_blueprint(GRID)
+        .unwrap()
+        .compile(CELL_TAGS)
+        .unwrap();
+    let mut adapters = VirtualAdapters::default();
+    adapters.insert("cells", snapshot(1, 1..2)).unwrap();
+    let error = program
+        .mount_with_virtual_adapters(
+            &mut UiTree::new(),
+            &mut DataStore::new(),
+            "Main",
+            MountOptions::default(),
+            adapters,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("two-dimensional virtual adapter snapshots"),
+        "{error}"
+    );
+
+    for (source, diagnostic) in [
+        (GRID.replace(", frozen-rows: 1, frozen-cols: 2", ""), None),
+        (
+            GRID.replace("frozen-rows: 1", "frozen-rows: 3"),
+            Some("frozen axes exceed"),
+        ),
+        (
+            GRID.replace("frozen-cols: 2", "frozen-cols: 4"),
+            Some("frozen axes exceed"),
+        ),
+        (
+            GRID.replace("frozen-cols: 2", "frozen-cols: 4294967296"),
+            Some("invalid virtual frozen-cols budget"),
+        ),
+        (
+            GRID.replace("frozen-rows: 1", "frozen-rows: 7"),
+            Some("frozen axes exceed the descriptor budget"),
+        ),
+        (
+            GRID.replace("cols: 3", "cols: 4"),
+            Some("descriptor budget"),
+        ),
+        (
+            GRID.replace("rows: 2, cols: 3", "rows: 65536, cols: 65536"),
+            Some("descriptor budget"),
+        ),
+        (
+            GRID.replace("rows: 2, cols: 3", "capacity: 6"),
+            Some("requires rows and cols"),
+        ),
+        (
+            GRID.replace(
+                "cell @virtual(adapter: \"cells\"",
+                "cell @virtual(adapter: \"rows\"",
+            ),
+            Some("must use the same adapter"),
+        ),
+        (
+            LOOP.replace("capacity: 3, overscan: 1", "rows: 1, cols: 3"),
+            Some("requires capacity"),
+        ),
+        (
+            LOOP.replace(
+                "box &viewport",
+                "row_viewport &viewport @virtual(adapter: \"rows\", frozen-rows: 0)",
+            ),
+            Some("frozen axes require a two-dimensional adapter"),
+        ),
+    ] {
+        let result = parse_native_blueprint(&source).unwrap().compile(CELL_TAGS);
+        if let Some(diagnostic) = diagnostic {
+            let error = result.unwrap_err();
+            assert!(error.message.contains(diagnostic), "{error}");
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn two_axis_virtual_link_requires_a_declared_cell_type() {
+    for descriptor in [
+        (|| {
+            let mut result = cells_descriptor();
+            result.adapters[0].cell_type = Some("UnknownCell".into());
+            result
+        }) as fn() -> TagDescriptor,
+        || {
+            let mut result = cells_descriptor();
+            result.adapters[0].cell_type = None;
+            result.adapters[0].row_type = Some("Int".into());
+            result
+        },
+        || {
+            let mut result = cells_descriptor();
+            result.adapters[0].row_type = Some("Int".into());
+            result
+        },
+    ] {
+        let tags = [CustomTagSpec::new("cell_viewport", &[]).with_authoring_descriptor(descriptor)];
+        let error = parse_native_blueprint(GRID)
+            .unwrap()
+            .compile(&tags)
+            .unwrap_err();
+        assert!(error.message.contains("invalid adapter"), "{error}");
+    }
+}
 
 fn snapshot(revision: u64, visible: Range<usize>) -> VirtualAdapterSnapshot {
     snapshot_for(1, revision, visible)

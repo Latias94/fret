@@ -216,15 +216,24 @@ impl BaseRuntime {
         source: ChangeSource,
     ) -> Option<EditKey> {
         let tab = self.closable_tab(tree, surface, id, target, seat)?;
+        let key = UiValue::from(tab.key.as_str());
+        let payload = match self.control_action_route(id, target, "close")?.1 {
+            fret_data::patch::EventRoute::Authored(_) => UiValue::Object(std::sync::Arc::new(
+                [("key".into(), key)].into_iter().collect(),
+            )),
+            fret_data::patch::EventRoute::Legacy(_) => key,
+        };
         self.emit_control_action(
             tree,
             id,
-            target,
-            surface,
-            seat,
-            source,
+            crate::EditOrigin {
+                target,
+                surface,
+                seat,
+                source,
+            },
             "close",
-            Some(UiValue::from(tab.key.as_str())),
+            Some(payload),
         )
     }
 
@@ -432,22 +441,8 @@ impl BaseRuntime {
         )?;
         let surface = tree.surface_origin(surface);
         let tx = TransactionId(key.tx);
-        let action = match port {
-            ValuePort::Controlled {
-                request: Some(action),
-                ..
-            } => UiAction::Trigger {
-                source: root,
-                action,
-                payload: Some(value.clone()),
-                source_kind,
-                seat,
-                surface,
-                tx,
-                point: None,
-                command_context: None,
-            },
-            ValuePort::TwoWay { write, .. } => UiAction::SetPath {
+        let submitted = match port {
+            ValuePort::TwoWay { write, .. } => tree.try_emit_action(UiAction::SetPath {
                 source: root,
                 path: write.path,
                 mode: EditMode::Absolute(value.clone()),
@@ -458,10 +453,22 @@ impl BaseRuntime {
                 surface,
                 tx,
                 channel: None,
-            },
-            _ => return None,
+            }),
+            _ => port.request_route()?.dispatch_request(
+                tree,
+                root,
+                fret_core::input::AuthoredEventInput {
+                    payload: Some(value.clone()),
+                    source_kind,
+                    seat,
+                    surface,
+                    tx,
+                    point: None,
+                    command_context: None,
+                },
+            ),
         };
-        if !tree.try_emit_action(action) {
+        if !submitted {
             self.cancel_edit(tree, id, false, reason);
             return None;
         }
@@ -618,8 +625,12 @@ impl BaseRuntime {
             tabs.indicator.clear();
         }
         if tabs.indicator.moving() {
-            self.timed.insert(id);
-            tree.request_anim_frame(node);
+            if self.timed.insert(tree, id, control.root) {
+                tree.request_anim_frame(node);
+            } else {
+                tabs.indicator.advance(Duration::MAX);
+                tabs.indicator.apply(tree, node);
+            }
         } else {
             self.timed.remove(&id);
         }

@@ -18,15 +18,15 @@ state locked: Bool = false
 state title: String = "Origin"
 action save() @host-action("save")
 template Main {
-    form &form {
+    form &form { key: "form";
         flex-direction: "column"
-        on-submit: "save"
-        fieldset &group {
+        on submit => emit save()
+        fieldset &group { key: "group";
             flex-direction: "column"
-            field &field {
+            field &field { key: "field";
                 required: true
                 box @part(input) {
-                    text_input &title {
+                    text_input &title { key: "title";
                         value <=> title using blur
                         width: 160px
                         height: 32px
@@ -38,19 +38,19 @@ template Main {
                 id: "number-field"
                 disabled: off
                 box @part(input) {
-                    drag_number &number {
+                    drag_number &number { key: "number";
                         default-value: 20
                         min: 0
                         max: 100
                         allow-empty: true
                         scrub-input: true
                         read-only: locked
-                        text_input &entry @part(input) {
+                        text_input &entry @part(input) { key: "entry";
                             width: 100px
                             height: 32px
                             select-all-on-focus: true
                         }
-                        box &grip @part(handle) {
+                        box &grip @part(handle) { key: "grip";
                             width: 30px
                             height: 32px
                         }
@@ -58,7 +58,7 @@ template Main {
                 }
             }
         }
-        button &save @part(trigger) {
+        button &save @part(trigger) { key: "save";
             value: "Save"
             width: 100px
             height: 32px
@@ -76,7 +76,7 @@ template Main {
     box {
         flex-direction: "column"
         gap: 12px
-        slider &slider {
+        slider &slider { key: "slider";
             default-value: values
             min: 0
             max: 100
@@ -84,31 +84,31 @@ template Main {
             large-step: 15
             width: 240px
             height: 28px
-            box &track @part(track) {
+            box &track @part(track) { key: "track";
                 width: 240px
                 height: 24px
-                box &low @part(thumb) {
+                box &low @part(thumb) { key: "low";
                     width: 10px
                     height: 12px
                     disabled: true
                 }
-                box &high @part(thumb) {
+                box &high @part(thumb) { key: "high";
                     width: 10px
                     height: 12px
                 }
             }
         }
-        split_pane &split {
+        split_pane &split { key: "split";
             default-value: 0.6
             width: 220px
             height: 28px
             box @part(first)
-            box &divider @part(handle) {
+            box &divider @part(handle) { key: "divider";
                 width: 8px
             }
             box @part(second)
         }
-        scroll_area &area {
+        scroll_area &area { key: "area";
             width: 220px
             height: 120px
             if (!alternate) @branch("old") {
@@ -137,15 +137,15 @@ template Main {
                     }
                 }
             }
-            box &horizontal @part(horizontal-track) {
+            box &horizontal @part(horizontal-track) { key: "horizontal";
                 height: 10px
-                box &hthumb @part(horizontal-thumb) {
+                box &hthumb @part(horizontal-thumb) { key: "hthumb";
                     height: 10px
                 }
             }
-            box &vertical @part(vertical-track) {
+            box &vertical @part(vertical-track) { key: "vertical";
                 width: 12px
-                box &vthumb @part(vertical-thumb) {
+                box &vthumb @part(vertical-thumb) { key: "vthumb";
                     width: 12px
                 }
             }
@@ -550,9 +550,12 @@ fn host_rejection_after_number_blur_blocks_submit_and_recovers_focus() {
     let source = FORM
         .replace(
             r#"action save() @host-action("save")"#,
-            r#"action save() @host-action("save"); action request() @host-action("request")"#,
+            r#"action save() @host-action("save"); action request(Value) @host-action("request")"#,
         )
-        .replace("default-value: 20", "value: 20; on-change: \"request\"");
+        .replace(
+            "default-value: 20",
+            "value: 20; on change(value) => emit request(value)",
+        );
     let mut ui = Ui::new(&source);
     ui.replace_text("entry", "24");
     ui.key(KeyCode::Tab, false);
@@ -587,20 +590,20 @@ fn wrapped_field_text_owns_its_port_and_rebaselines_a_pristine_read() {
 state title: String = ""
 action save() @host-action("save")
 template Main {
-    form &form {
+    form &form { key: "form";
         flex-direction: "column"
-        on-submit: "save"
-        field &field {
+        on submit => emit save()
+        field &field { key: "field";
             value <=> title using change
             required: true
             box @part(input) {
-                text_input &title {
+                text_input &title { key: "title";
                     width: 160px
                     height: 32px
                 }
             }
         }
-        button &save @part(trigger) {
+        button &save @part(trigger) { key: "save";
             value: "Save"
             width: 100px
             height: 32px
@@ -639,13 +642,13 @@ fn split_stays_collapsed_at_the_resized_minimum_and_restores_its_ratio() {
 
 state split_width: Int = 220
 template Main {
-    split_pane &split {
+    split_pane &split { key: "split";
         width: split_width
         height: 28px
         min-first: 44
         default-value: 0.6
-        box &first @part(first)
-        box &divider @part(handle) {
+        box &first @part(first) { key: "first" }
+        box &divider @part(handle) { key: "divider";
             width: 8px
         }
         box @part(second)
@@ -747,25 +750,25 @@ fn slider_swap_keeps_focus_on_rejection_and_restores_it_on_drag_cancel() {
 @fret(1)
 
 state values: Value = null
-action request() @host-action("request")
+action request(Value) @host-action("request")
 template Main {
-    slider &slider {
+    slider &slider { key: "slider";
         value: values
-        on-change: "request"
+        on change(value) => emit request(value)
         min: 0
         max: 100
         step: 1
         collision: "swap"
         width: 240px
         height: 28px
-        box &track @part(track) {
+        box &track @part(track) { key: "track";
             width: 240px
             height: 24px
-            box &low @part(thumb) {
+            box &low @part(thumb) { key: "low";
                 width: 10px
                 height: 12px
             }
-            box &high @part(thumb) {
+            box &high @part(thumb) { key: "high";
                 width: 10px
                 height: 12px
             }
@@ -811,7 +814,7 @@ template Main {
     assert_eq!(ui.tree.focused(), Some(ui.node("high")));
 
     let local = source.replace(
-        "value: values\n        on-change: \"request\"",
+        "value: values\n        on change(value) => emit request(value)",
         "default-value: values",
     );
     let mut ui = Ui::new(&local);

@@ -14,53 +14,75 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 const SOURCE: &str = r#"
 @fret(1)
 
-action select_leaf() @host-action("select_leaf")
-action open_changed() @host-action("open_changed")
-action radio_changed() @host-action("radio_changed")
+action select_leaf() = "select_leaf"
+extern one: Bool @host-path("one")
+extern two: Bool @host-path("two")
+extern show_two: Bool @host-path("show_two")
+extern first_open: Bool @host-path("first_open")
+extern second_open: Bool @host-path("second_open")
+extern third_open: Bool @host-path("third_open")
+extern dial_visible: Bool @host-path("dial_visible")
+extern replace_trigger: Bool? @host-path("replace_trigger")
+extern edit_open: Bool? @host-path("edit_open")
+action open_changed(Bool) = "open_changed"
+action radio_changed(Bool) = "radio_changed"
 template Main {
     box &surface {
+        key: "surface"
         width: 760px
         height: 510px
         flex-direction: "column"
         button &before {
+            key: "before"
             value: "Before"
             width: 80px
             height: 32px
         }
         menu_bar &bar {
+            key: "bar"
             height: 32px
             menu &first @part(entry) {
+                key: "first"
                 text &first_trigger @part(trigger) {
+                    key: "first_trigger"
                     value: "File"
                     aria-label: "File"
                     width: 88px
                     height: 32px
                 }
                 box &first_panel @part(content) {
+                    key: "first_panel"
                     width: 132px
                     height: 100px
                     flex-direction: "column"
                     menu &second @part(entry) {
+                        key: "second"
                         box &second_trigger @part(trigger) {
+                            key: "second_trigger"
                             aria-label: "Recent"
                             width: 132px
                             height: 32px
                         }
                         box &second_panel @part(content) {
+                            key: "second_panel"
                             width: 132px
                             height: 96px
                             flex-direction: "column"
                             menu &third @part(entry) {
+                                key: "third"
                                 box &third_trigger @part(trigger) {
+                                    key: "third_trigger"
                                     aria-label: "Projects"
                                     width: 132px
                                     height: 32px
                                 }
                                 box &third_panel @part(content) {
+                                    key: "third_panel"
                                     width: 138px
                                     height: 76px
                                     flex-direction: "column"
                                     scroll_view &scroll {
+                                        key: "scroll"
                                         width: 138px
                                         height: 76px
                                         scroll-axis: "vertical"
@@ -70,12 +92,14 @@ template Main {
                                             flex-direction: "column"
                                             flex-shrink: 0
                                             menu_item &leaf @part(entry) {
+                                                key: "leaf"
                                                 aria-label: "Open project"
-                                                on-select: "select_leaf"
+                                                on select => emit select_leaf()
                                                 height: 28px
                                                 flex-shrink: 0
                                             }
                                             box &plain @part(entry) {
+                                                key: "plain"
                                                 aria-label: "Open archive"
                                                 height: 28px
                                                 flex-shrink: 0
@@ -89,16 +113,19 @@ template Main {
                                 }
                             }
                             box &other @part(item) {
+                                key: "other"
                                 aria-label: "Old"
                                 height: 32px
                             }
                         }
                     }
                     menu_item_checkbox &check @part(entry) {
+                        key: "check"
                         aria-label: "Remember files"
                         height: 32px
                     }
                     box &disabled @part(item) {
+                        key: "disabled"
                         aria-label: "Recent duplicates"
                         disabled: true
                         height: 32px
@@ -106,17 +133,21 @@ template Main {
                 }
             }
             menu &edit @part(entry) {
+                key: "edit"
                 text &edit_trigger @part(trigger) {
+                    key: "edit_trigger"
                     value: "Edit"
                     aria-label: "Edit"
                     width: 88px
                     height: 32px
                 }
                 box &edit_panel @part(content) {
+                    key: "edit_panel"
                     width: 120px
                     height: 60px
                     flex-direction: "column"
                     menu_item_radio &one @part(entry) {
+                        key: "one"
                         group: "mode"
                         aria-label: "One"
                         value: one
@@ -124,6 +155,7 @@ template Main {
                     }
                     if (show_two) {
                         menu_item_radio &two @part(entry) {
+                            key: "two"
                             group: "mode"
                             aria-label: "Two"
                             value: two
@@ -134,19 +166,23 @@ template Main {
             }
         }
         button &after {
+            key: "after"
             value: "After"
             width: 80px
             height: 32px
         }
         context_menu &context {
+            key: "context"
             width: 240px
             height: 50px
             box &context_trigger @part(trigger) {
+                key: "context_trigger"
                 width: 240px
                 height: 50px
                 aria-label: "Scene"
             }
             box &context_panel @part(content) {
+                key: "context_panel"
                 width: 110px
                 height: 32px
                 box @part(entry) {
@@ -158,27 +194,32 @@ template Main {
         }
         if (dial_visible) {
             radial_menu &dial {
+                key: "dial"
                 width: 200px
                 height: 150px
                 box &east @part(item) {
+                    key: "east"
                     item-key: "east"
                     aria-label: "East"
                     width: 36px
                     height: 26px
                 }
                 box &south @part(item) {
+                    key: "south"
                     item-key: "south"
                     aria-label: "South"
                     width: 36px
                     height: 26px
                 }
                 box &west @part(item) {
+                    key: "west"
                     item-key: "west"
                     aria-label: "West"
                     width: 36px
                     height: 26px
                 }
                 box &north @part(item) {
+                    key: "north"
                     item-key: "north"
                     aria-label: "North"
                     width: 36px
@@ -187,15 +228,18 @@ template Main {
             }
         }
         toolbar &toolbar {
+            key: "toolbar"
             orientation: "vertical"
             width: 130px
             height: 80px
             flex-direction: "column"
             button &create @part(item) {
+                key: "create"
                 value: "Create"
                 height: 28px
             }
             button &delete @part(item) {
+                key: "delete"
                 value: "Delete"
                 height: 28px
             }
@@ -423,7 +467,7 @@ fn controlled_close_waits_for_all_three_receipts_and_rejects_a_stale_one() {
             source.replace(
                 &format!("menu &{name} @part(entry) {{"),
                 &format!(
-                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on-open-change: \"open_changed\""
+                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on open-change(open) => emit open_changed(open)"
                 ),
             )
         });
@@ -475,7 +519,7 @@ fn programmatic_parent_close_retires_children_and_invalidates_old_open_requests(
         if pending {
             source = source.replace(
                 "menu &third @part(entry) {",
-                "menu &third @part(entry) {\n                open: third_open\n                on-open-change: \"open_changed\"",
+                "menu &third @part(entry) {\n                open: third_open\n                on open-change(open) => emit open_changed(open)",
             );
         }
         let mut ui = Ui::new(&source);
@@ -508,11 +552,13 @@ fn programmatic_parent_close_retires_children_and_invalidates_old_open_requests(
 #[test]
 fn sibling_hover_switches_a_locked_third_level() {
     let mut ui = Ui::new(&SOURCE.replace(
-        "box &other @part(item) {\n                                aria-label: \"Old\"\n                                height: 32px\n                            }",
+        "box &other @part(item) {\n                                key: \"other\"\n                                aria-label: \"Old\"\n                                height: 32px\n                            }",
         r#"
         menu &sibling @part(entry) {
-            box &sibling_trigger @part(trigger) { aria-label: "Archive"; width: 132px; height: 32px }
+            key: "sibling"
+            box &sibling_trigger @part(trigger) { key: "sibling_trigger"; aria-label: "Archive"; width: 132px; height: 32px }
             box &sibling_panel @part(content) {
+                key: "sibling_panel"
                 width: 132px
                 height: 32px
                 menu_item @part(entry) { aria-label: "Browse"; width: 132px; height: 32px }
@@ -546,11 +592,11 @@ fn rejected_new_menubar_branch_does_not_restore_the_accepted_old_branch() {
     let source = SOURCE
         .replace(
             "menu &first @part(entry) {",
-            "menu &first @part(entry) {\n                open: first_open\n                on-open-change: \"open_changed\"",
+            "menu &first @part(entry) {\n                open: first_open\n                on open-change(open) => emit open_changed(open)",
         )
         .replace(
             "menu &edit @part(entry) {",
-            "menu &edit @part(entry) {\n                open: edit_open ?? false\n                on-open-change: \"open_changed\"",
+            "menu &edit @part(entry) {\n                open: edit_open ?? false\n                on open-change(open) => emit open_changed(open)",
         );
     let mut ui = Ui::new(&source);
     ui.set("edit_open", false);
@@ -576,12 +622,12 @@ fn rejected_new_menubar_branch_does_not_restore_the_accepted_old_branch() {
 fn menubar_typeahead_and_tab_repair_follow_nested_trigger_replacement() {
     let source = SOURCE
         .replace(
-            "text &first_trigger @part(trigger) {\n                    value: \"File\"\n                    aria-label: \"File\"\n                    width: 88px\n                    height: 32px\n                }",
+            "text &first_trigger @part(trigger) {\n                    key: \"first_trigger\"\n                    value: \"File\"\n                    aria-label: \"File\"\n                    width: 88px\n                    height: 32px\n                }",
             r#"
         if (replace_trigger ?? false) {
-            button &replacement("New File") @part(trigger) { width: 88px; height: 32px }
+            button &replacement("New File") @part(trigger) { key: "replacement"; width: 88px; height: 32px }
         } else {
-            text &first_trigger("File") @part(trigger) { aria-label: "File"; width: 88px; height: 32px }
+            text &first_trigger("File") @part(trigger) { key: "first_trigger"; aria-label: "File"; width: 88px; height: 32px }
         }
     "#,
         )
@@ -590,10 +636,10 @@ fn menubar_typeahead_and_tab_repair_follow_nested_trigger_replacement() {
             r#"
             box {
                 aria-hidden: true
-                box &hidden_item @part(entry) { aria-label: "Hidden"; width: 80px; height: 32px }
+                box &hidden_item @part(entry) { key: "hidden_item"; aria-label: "Hidden"; width: 80px; height: 32px }
             }
-            box &bare @part(item) { aria-label: "Search"; width: 80px; height: 32px }
-            box &bare_disabled @part(entry) { aria-label: "View"; disabled: true; width: 80px; height: 32px }
+            box &bare @part(item) { key: "bare"; aria-label: "Search"; width: 80px; height: 32px }
+            box &bare_disabled @part(entry) { key: "bare_disabled"; aria-label: "View"; disabled: true; width: 80px; height: 32px }
             menu &edit @part(entry) {
     "#,
         );
@@ -624,7 +670,7 @@ fn menubar_typeahead_and_tab_repair_follow_nested_trigger_replacement() {
 fn controlled_hover_receipt_after_pointer_exit_cannot_open_or_take_focus() {
     let mut ui = Ui::new(&SOURCE.replace(
         "menu &third @part(entry) {",
-        "menu &third @part(entry) {\n                open: third_open\n                on-open-change: \"open_changed\"",
+        "menu &third @part(entry) {\n                open: third_open\n                on open-change(open) => emit open_changed(open)",
     ));
     for name in ["first", "second"] {
         ui.activate(&format!("{name}_trigger"), SeatId::PRIMARY)
@@ -648,7 +694,7 @@ fn controlled_hover_receipt_after_pointer_exit_cannot_open_or_take_focus() {
 fn delayed_menubar_open_cannot_capture_a_finished_press() {
     let source = SOURCE.replace(
         "menu &first @part(entry) {",
-        "menu &first @part(entry) {\n                open: first_open\n                on-open-change: \"open_changed\"",
+        "menu &first @part(entry) {\n                open: first_open\n                on open-change(open) => emit open_changed(open)",
     );
     for finish in [0, 1, 2] {
         let mut ui = Ui::new(&source);
@@ -668,6 +714,28 @@ fn delayed_menubar_open_cannot_capture_a_finished_press() {
         assert!(ui.open("first_panel"));
         assert!(ui.tree.pointer_capture(id).is_none());
         assert_eq!(ui.value("check"), &UiValue::Bool(false));
+    }
+}
+
+#[test]
+fn radial_aim_holds_the_current_sector_near_the_boundary() {
+    let mut ui = Ui::new(SOURCE);
+    let surface = ui.root();
+    let dial = ui.base.control(ui.node("dial")).unwrap();
+    for (degrees, expected) in [
+        (40.0_f32, "east"),
+        (47.0, "east"),
+        (50.0, "south"),
+        (43.0, "south"),
+        (40.0, "east"),
+    ] {
+        let (y, x) = degrees.to_radians().sin_cos();
+        assert_eq!(
+            ui.base
+                .aim_radial_menu(&mut ui.tree, surface, SeatId::PRIMARY, dial, [x, y], 0.0),
+            Some(ui.node(expected)),
+            "direction {degrees} degrees"
+        );
     }
 }
 
@@ -752,7 +820,7 @@ fn radial_cancel_uses_explicit_seat_and_window_blur_clears_the_surface() {
 fn radio_publishes_loser_first_and_delayed_receipt_echo_cannot_reclaim_group() {
     let source = SOURCE.replace(
         "group: \"mode\"",
-        "group: \"mode\"; on-change: \"radio_changed\"",
+        "group: \"mode\"; on change(checked) => emit radio_changed(checked)",
     );
     for remove_winner in [false, true] {
         let mut ui = Ui::new(&source);
@@ -837,10 +905,10 @@ fn keyboard_uses_current_rtl_panel_and_tab_leaves_the_bar() {
 fn tab_waits_for_menu_close_receipt_and_does_not_override_new_focus() {
     let source = SOURCE.replace(
         "menu &first @part(entry) {",
-        "menu &first @part(entry) {\n                open: first_open\n                on-open-change: \"open_changed\"",
+        "menu &first @part(entry) {\n                open: first_open\n                on open-change(open) => emit open_changed(open)",
     ).replace(
-        "box &disabled @part(item) {\n                        aria-label: \"Recent duplicates\"\n                        disabled: true\n                        height: 32px\n                    }",
-        "button &inside_a(\"Internal A\") { height: 18px }\n                    button &inside_b(\"Internal B\") { height: 18px }",
+        "box &disabled @part(item) {\n                        key: \"disabled\"\n                        aria-label: \"Recent duplicates\"\n                        disabled: true\n                        height: 32px\n                    }",
+        "button &inside_a(\"Internal A\") { key: \"inside_a\"; height: 18px }\n                    button &inside_b(\"Internal B\") { key: \"inside_b\"; height: 18px }",
     );
     for (backwards, override_focus, expected) in [
         (false, false, "after"),
@@ -914,10 +982,158 @@ fn radial_release_does_not_reelect_a_filtered_sector_by_angle() {
 }
 
 #[test]
+fn a_menu_dismisses_when_its_anchor_leaves_the_viewport() {
+    let mut ui = Ui::new(
+        r#"
+        @fret(1)
+        template Main {
+            box {
+                width: 100%
+                height: 100%
+                flex-direction: "column"
+                box { height: 130px; flex-shrink: 0 }
+                menu {
+                    key: "menu"
+                    default-open: true
+                    height: 30px
+                    flex-shrink: 0
+                    box @part(trigger) { width: 100px; height: 30px }
+                    box @part(content) {
+                        key: "panel"
+                        width: 100px
+                        height: 30px
+                        box @part(item) { height: 30px; aria-label: "Item" }
+                    }
+                }
+            }
+        }
+    "#,
+    );
+    assert!(ui.open("panel"));
+    for height in [100.0, 510.0] {
+        ui.tree.layout(
+            LayoutPass::new(ViewportMetrics::new([760.0, height])).with_text(&mut ui.text, 1.0),
+        );
+        ui.base.sync_layout(&mut ui.tree);
+        assert!(!ui.open("panel"));
+        assert_eq!(ui.value("menu"), &UiValue::Bool(false));
+    }
+}
+
+#[test]
+fn point_positioned_context_menu_dismisses_when_its_anchor_is_clipped() {
+    let mut ui = Ui::new(
+        r#"
+        @fret(1)
+        template Main {
+            box {
+                width: 100%
+                height: 100%
+                flex-direction: "column"
+                box { height: 130px; flex-shrink: 0 }
+                context_menu {
+                    key: "context"
+                    height: 30px
+                    flex-shrink: 0
+                    box @part(trigger) { key: "trigger"; width: 100px; height: 30px }
+                    box @part(content) {
+                        key: "panel"
+                        width: 100px
+                        height: 30px
+                        box @part(item) { height: 30px; aria-label: "Item" }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let root = ui.root();
+    let trigger = ui.node("trigger");
+    let request =
+        SemanticActionRequest::new(&ui.tree, trigger, SemanticsActions::SHOW_CONTEXT_MENU, None);
+    assert!(
+        ui.base
+            .show_context_menu(&mut ui.tree, &mut ui.store, root, SeatId::PRIMARY, request)
+    );
+    ui.pump(0);
+    assert!(ui.open("panel"));
+    assert!(matches!(
+        ui.tree
+            .surface_layers(root)
+            .next()
+            .unwrap()
+            .placement_target,
+        Some(PlacementTarget::Point(_))
+    ));
+
+    for height in [100.0, 510.0] {
+        ui.tree
+            .layout(LayoutPass::new(ViewportMetrics::new([760.0, height])));
+        ui.base.sync_layout(&mut ui.tree);
+        assert!(!ui.open("panel"));
+        assert_eq!(ui.value("context"), &UiValue::Bool(false));
+    }
+}
+
+#[test]
+fn standalone_menu_drag_selects_but_an_immediate_release_keeps_it_open() {
+    let source = r#"
+        @fret(1)
+        template Main {
+            box {
+                width: 760px
+                height: 510px
+                menu {
+                    key: "menu"
+                    box @part(trigger) { key: "trigger"; width: 100px; height: 30px }
+                    box @part(content) {
+                        key: "panel"
+                        width: 100px
+                        height: 30px
+                        menu_item_checkbox @part(entry) {
+                            key: "item"
+                            width: 100px
+                            height: 30px
+                            aria-label: "Checked"
+                        }
+                    }
+                }
+            }
+        }
+    "#;
+    for (drag, elapsed, selected) in [(false, 50, false), (false, 200, true), (true, 50, true)] {
+        let mut ui = Ui::new(source);
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        let point = ui.center("trigger");
+        ui.dispatch(InputEvent::PointerDown { id, button, point });
+        ui.pump(0);
+        assert!(ui.open("panel"));
+        let point = if drag {
+            ui.hover("item");
+            ui.center("item")
+        } else {
+            // Reposition the opening under the pointer, as can happen on a placement flip.
+            let surface = ui.root();
+            let mut layer = ui.tree.surface_layers(surface).next().unwrap();
+            layer.placement_target = Some(PlacementTarget::Point([point[0] - 8.0, point[1] - 8.0]));
+            layer.placement.as_mut().unwrap().gap = 0.0;
+            assert!(ui.tree.update_open_layer(surface, layer).is_ok());
+            point
+        };
+        ui.pump(elapsed);
+        assert_eq!(ui.tree.hit_test(ui.root(), point), Some(ui.node("item")));
+        ui.dispatch(InputEvent::PointerUp { id, button, point });
+        assert_eq!(ui.value("item"), &UiValue::Bool(selected));
+        assert!(ui.open("panel"));
+    }
+}
+
+#[test]
 fn menubar_drag_release_does_not_pick_up_a_filtered_item() {
     let source = SOURCE.replace(
         "menu_item_checkbox &check @part(entry) {",
-        "menu_item_checkbox &check @part(entry) {\n                        box &check_child { width: 40px; height: 24px }",
+        "menu_item_checkbox &check @part(entry) {\n                        box &check_child { key: \"check_child\"; width: 40px; height: 24px }",
     );
     let mut ui = Ui::new(&source);
     let root = ui.root();
@@ -954,6 +1170,37 @@ fn menubar_drag_release_does_not_pick_up_a_filtered_item() {
     assert_eq!(ui.value("check"), &UiValue::Bool(false));
     assert!(ui.open("first_panel"));
     assert!(ui.tree.pointer_capture(id).is_none());
+}
+
+#[test]
+fn right_click_switches_context_menus_across_zones() {
+    let source = SOURCE.replace(
+        "if (dial_visible) {",
+        r#"context_menu {
+            width: 240px
+            height: 50px
+            box @part(trigger) { key: "other_trigger"; width: 240px; height: 50px }
+            box @part(content) {
+                key: "other_panel"
+                width: 110px
+                height: 32px
+                box @part(entry) { aria-label: "Inspect"; width: 110px; height: 32px }
+            }
+        }
+        if (dial_visible) {"#,
+    );
+    let mut ui = Ui::new(&source);
+    for zone in ["context_trigger", "other_trigger", "context_trigger"] {
+        let [x, y] = ui.center(zone);
+        let point = [x + 95.0, y];
+        let id = PointerId::Mouse;
+        let button = PointerButton::Secondary;
+        ui.dispatch(InputEvent::PointerDown { id, button, point });
+        ui.dispatch(InputEvent::PointerUp { id, button, point });
+        ui.pump(0);
+        assert_eq!(ui.open("context_panel"), zone == "context_trigger");
+        assert_eq!(ui.open("other_panel"), zone == "other_trigger");
+    }
 }
 
 #[test]
@@ -1297,7 +1544,7 @@ fn replay_panels(ops: &[PanelOp]) -> Result<(), &'static str> {
             source.replace(
                 &format!("menu &{name} @part(entry) {{"),
                 &format!(
-                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on-open-change: \"open_changed\""
+                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on open-change(open) => emit open_changed(open)"
                 ),
             )
         },

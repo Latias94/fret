@@ -40,6 +40,10 @@ impl Expansion<'_> {
             .transpose()?
             .unwrap_or(true)
         {
+            node.span.ensure(
+                descriptor.dimensions == 1,
+                "two-dimensional virtual adapter snapshots are not supported",
+            )?;
             let snapshot = self
                 .virtual_adapters
                 .and_then(|adapters| adapters.get(&descriptor.id))
@@ -79,6 +83,10 @@ impl Expansion<'_> {
             .loops
             .get(&node.span)
             .ok_or_else(|| invalid(node.span, "missing compiled virtual loop"))?;
+        node.span.ensure(
+            plan.adapter.dimensions == 1,
+            "two-dimensional virtual adapter snapshots are not supported",
+        )?;
         let item = node
             .text("item")
             .ok_or_else(|| invalid(node.span, "missing virtual row name"))?;

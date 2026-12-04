@@ -598,7 +598,7 @@ fn nested_compounds_export_only_their_declared_slot_context() {
             }
         }
         template DialogTrigger {
-            consume "dialog.open" as dialog_open: Value
+            consume inout "dialog.open" as dialog_open: Value
             button {
                 value: "Open"
                 on click => {

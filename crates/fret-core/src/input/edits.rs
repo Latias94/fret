@@ -15,7 +15,10 @@ use smallvec::SmallVec;
 #[derive(Debug, Clone)]
 pub struct AuthoredEvent {
     pub source: NodeId,
+    pub origin: NodeId,
+    origin_entity: u64,
     pub handler: u64,
+    pub payload: Option<crate::UiValue>,
     pub source_kind: ChangeSource,
     pub seat: SeatId,
     pub surface: SurfaceOrigin,
@@ -25,6 +28,18 @@ pub struct AuthoredEvent {
     pub entity: u64,
     pub transition_epoch: Option<u64>,
     input_stamp: Option<InputStamp>,
+}
+
+/// Immutable input captured when a controller delivers a mounted event route.
+#[derive(Debug)]
+pub struct AuthoredEventInput {
+    pub source_kind: ChangeSource,
+    pub seat: SeatId,
+    pub surface: SurfaceOrigin,
+    pub tx: TransactionId,
+    pub point: Option<[f32; 2]>,
+    pub command_context: Option<Arc<CommandContext>>,
+    pub payload: Option<crate::UiValue>,
 }
 
 #[derive(Debug)]
@@ -108,17 +123,20 @@ impl AuthoredInputRoute {
 
 impl AuthoredEvent {
     pub fn input_is_current(&self, tree: &UiTree) -> bool {
-        self.input_stamp.as_ref().is_none_or(|stamp| {
-            stamp.surface_generation.0.load(Ordering::Relaxed) == stamp.surface_generation.1
-                && tree.kind(self.surface.root).is_some()
-                && stamp
-                    .seat_generation
-                    .is_none_or(|generation| generation == tree.input_seat_generation(self.seat))
-                && stamp.roles.iter().all(|stamp| {
-                    stamp.role.snapshot() == (stamp.seat, stamp.role_generation)
-                        && tree.input_seat_generation(stamp.seat) == stamp.seat_generation
-                })
-        })
+        (self.origin == self.source
+            || tree.kind(self.origin).is_some()
+                && tree.semantics_id(self.origin) == self.origin_entity)
+            && self.input_stamp.as_ref().is_none_or(|stamp| {
+                stamp.surface_generation.0.load(Ordering::Relaxed) == stamp.surface_generation.1
+                    && tree.kind(self.surface.root).is_some()
+                    && stamp.seat_generation.is_none_or(|generation| {
+                        generation == tree.input_seat_generation(self.seat)
+                    })
+                    && stamp.roles.iter().all(|stamp| {
+                        stamp.role.snapshot() == (stamp.seat, stamp.role_generation)
+                            && tree.input_seat_generation(stamp.seat) == stamp.seat_generation
+                    })
+            })
     }
 }
 
@@ -521,7 +539,7 @@ impl UiTree {
             || *event == EventKind::Click && self.text_clear_target(node).is_some()
     }
 
-    fn authored_handler(&self, node: NodeId, event: &EventKind) -> Option<u64> {
+    pub fn authored_handler(&self, node: NodeId, event: &EventKind) -> Option<u64> {
         let handlers = self.input.handlers.nodes.get(node)?;
         if handlers.owner.strong_count() == 0 {
             return None;
@@ -545,9 +563,50 @@ impl UiTree {
         let Some(handler) = self.authored_handler(source, event) else {
             return false;
         };
+        let (surface, tx) = self.trigger_origin(source);
+        self.queue_scoped_authored_event(
+            source,
+            source,
+            event,
+            handler,
+            AuthoredEventInput {
+                source_kind,
+                seat,
+                surface,
+                tx,
+                point,
+                command_context,
+                payload: None,
+            },
+        )
+    }
+
+    /// Queues a mount-owned route only while the armed handler generation is current.
+    pub fn queue_scoped_authored_event(
+        &mut self,
+        source: NodeId,
+        origin: NodeId,
+        event: &EventKind,
+        handler: u64,
+        input: AuthoredEventInput,
+    ) -> bool {
+        if self.authored_handler(source, event) != Some(handler)
+            || input.surface.tree != self.id()
+            || !self.accepts_trigger_payload(origin, input.payload.as_ref())
+        {
+            return false;
+        }
+        let AuthoredEventInput {
+            source_kind,
+            seat,
+            surface,
+            tx,
+            point,
+            command_context,
+            payload,
+        } = input;
         let command_context =
             command_context.or_else(|| self.layer_selection_context(source, seat));
-        let (surface, tx) = self.trigger_origin(source);
         let entity = self.semantics_id(source);
         let input_stamp = self
             .input
@@ -560,7 +619,10 @@ impl UiTree {
             self.input.actions.len(),
             AuthoredEvent {
                 source,
+                origin,
+                origin_entity: self.semantics_id(origin),
                 handler,
+                payload,
                 source_kind,
                 seat,
                 surface,
@@ -578,6 +640,14 @@ impl UiTree {
     /// Drains deferred events with their positions in the ordinary action queue.
     pub fn take_authored_events(&mut self) -> Vec<(usize, AuthoredEvent)> {
         std::mem::take(&mut self.input.handlers.pending)
+    }
+
+    /// Cancels deferred requests made by a retired control edit.
+    pub fn cancel_authored_transaction(&mut self, source: NodeId, tx: TransactionId) {
+        self.input
+            .handlers
+            .pending
+            .retain(|(_, event)| event.source != source || event.tx != tx);
     }
 
     /// Replaces queued actions after their data owner has resolved the deferred event positions.

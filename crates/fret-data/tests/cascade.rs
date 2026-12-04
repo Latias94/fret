@@ -304,11 +304,11 @@ fn inline_binding_still_owns_the_value_subscription_and_edit_target() {
         @fret(1)
 
         layer components {
-            style (&editor:hover) {
+            style (&editor:focus) {
                 value: "layer"
             }
         }
-        style (&editor:hover) {
+        style (&editor:focus) {
             value: other
         }
         template Main {
@@ -325,7 +325,7 @@ fn inline_binding_still_owns_the_value_subscription_and_edit_target() {
     assert!(store.set(message, "original".into()));
     let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
     let id = tree.children(mount.root())[0];
-    tree.set_pseudo_state(id, PseudoState::HOVERED, true);
+    assert!(tree.set_focus_for_seat(mount.root(), fret_core::SeatId::PRIMARY, id));
     let other = store.path("other");
     assert!(store.set(other, "stylesheet".into()));
     assert!(store.set(message, "updated".into()));

@@ -11,14 +11,14 @@ const SOURCE: &str = r#"
 
 action clicked() @host-action("clicked")
 action picked() @host-action("picked")
-action renamed() @host-action("renamed")
+action renamed(Object) @host-action("renamed")
 template Row {
     state row_key: String = ""
     state label: String = ""
     box @part(item) {
         height: 20px
         width: 160px
-        text &row_label {
+        text &row_label { key: "row_label";
             text: label
             width: 80px
         }
@@ -33,7 +33,7 @@ template Controls {
         width: 410px
         height: 380px
         flex-direction: "column"
-        listbox &list {
+        listbox &list { key: "list";
             width: 160px
             box @part(content) {
                 flex-direction: "column"
@@ -65,9 +65,9 @@ template Controls {
                 }
             }
         }
-        select &select {
+        select &select { key: "select";
             multiple: true
-            text &select_trigger @part(trigger) {
+            text &select_trigger @part(trigger) { key: "select_trigger";
                 value: "Choose"
                 width: 100px
                 height: 20px
@@ -93,8 +93,8 @@ template Controls {
                 }
             }
         }
-        menu &menu {
-            text &trigger @part(trigger) {
+        menu &menu { key: "menu";
+            text &trigger @part(trigger) { key: "trigger";
                 value: "Open"
                 width: 100px
                 height: 20px
@@ -103,46 +103,46 @@ template Controls {
                 width: 160px
                 height: 100px
                 flex-direction: "column"
-                menu_item &other @part(entry) {
+                menu_item &other @part(entry) { key: "other";
                     aria-label: "Other"
                     height: 20px
                 }
-                menu_item &pine @part(entry) {
+                menu_item &pine @part(entry) { key: "pine";
                     aria-label: "Pine"
                     height: 20px
                 }
-                menu_item &blocked @part(entry) {
+                menu_item &blocked @part(entry) { key: "blocked";
                     aria-label: "Pine Blocked"
                     disabled: true
                     height: 20px
                 }
-                menu_item &grove @part(entry) {
+                menu_item &grove @part(entry) { key: "grove";
                     aria-label: "Pine Grove"
-                    on-select: "picked"
+                    on select => emit picked()
                     height: 20px
                     on click => {
                         emit clicked()
                     }
                 }
-                menu_item &plum @part(entry) {
+                menu_item &plum @part(entry) { key: "plum";
                     aria-label: "Plum"
                     height: 20px
                 }
             }
         }
-        tree_view &outline {
+        tree_view &outline { key: "outline";
             row-template: "Row"
             row-capacity: 4
             row-overscan: 0
             row-height: 20
-            on-rename: "renamed"
+            on rename(request) => emit renamed(request)
             width: 160px
             height: 60px
             scroll_view {
                 width: 160px
                 height: 60px
                 scroll-axis: "vertical"
-                host_slot &rows @part(content)
+                host_slot &rows @part(content) { key: "rows" }
             }
         }
     }
@@ -320,7 +320,8 @@ fn disabled_ancestor_blocks_typeahead_and_enter_for_mounted_options() {
 #[test]
 fn virtual_typeahead_cycles_from_the_pending_logical_match() {
     let mut scene = Scene::with_source(
-        r#"@fret(1); template Controls { listbox &list { width: 160px; box @part(content) } }"#,
+        r#"@fret(1)
+template Controls { listbox &list { key: "list"; width: 160px; box @part(content) } }"#,
     );
     let list = scene.node("list");
     let id = scene.runtime.control(list).unwrap();

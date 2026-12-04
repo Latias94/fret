@@ -1,6 +1,8 @@
-use fret_core::{ActionId, ChangeReason, ChangeSource, EventKind, WriteBinding};
+use fret_core::input::AuthoredEventInput;
+use fret_core::{ActionId, ChangeReason, ChangeSource, EventKind, NodeId, UiTree, WriteBinding};
 use fret_data::{
-    DataStore, PathId, PathOrigin, PathPrivacy, UiValue, patch::MountedBlueprint,
+    DataStore, PathId, PathOrigin, PathPrivacy, UiValue,
+    patch::{EventRoute, MountedBlueprint},
     store::BindingExpr,
 };
 
@@ -32,6 +34,11 @@ pub enum ValuePort {
         read: ReadPort,
         request: Option<ActionId>,
     },
+    AuthoredControlled {
+        read: ReadPort,
+        request: &'static str,
+        generation: u64,
+    },
     TwoWay {
         read: ReadPort,
         write: WriteBinding,
@@ -51,13 +58,17 @@ pub(crate) enum WriteRoute {
     LocalPath(PathId),
     HostPath(PathId),
     Request(ActionId),
+    AuthoredRequest {
+        event: &'static str,
+        generation: u64,
+    },
 }
 
 impl ValuePort {
     pub fn mode(&self) -> PortMode {
         match self {
             Self::Local(_) => PortMode::Local,
-            Self::Controlled { .. } => PortMode::Controlled,
+            Self::Controlled { .. } | Self::AuthoredControlled { .. } => PortMode::Controlled,
             Self::TwoWay { .. } => PortMode::TwoWay,
         }
     }
@@ -65,7 +76,9 @@ impl ValuePort {
     pub fn read_path(&self) -> Option<PathId> {
         match self {
             Self::Local(_) => None,
-            Self::Controlled { read, .. } | Self::TwoWay { read, .. } => read.path(),
+            Self::Controlled { read, .. }
+            | Self::AuthoredControlled { read, .. }
+            | Self::TwoWay { read, .. } => read.path(),
         }
     }
 
@@ -84,7 +97,7 @@ impl ValuePort {
     ) -> Option<WriteRoute> {
         match *self {
             Self::Local(_) => Some(WriteRoute::Local),
-            Self::Controlled { request, .. } => request.map(WriteRoute::Request),
+            Self::Controlled { .. } | Self::AuthoredControlled { .. } => self.request_route(),
             Self::TwoWay { write, .. } => {
                 let path = write.path;
                 let base = store.vector_projection(path).map_or(path, |(base, _)| base);
@@ -132,9 +145,68 @@ impl ValuePort {
         }
     }
 
+    pub(crate) fn resolve_live(
+        tree: &UiTree,
+        mount: &MountedBlueprint,
+        root: NodeId,
+        control: ControlId,
+        spec: ControlPortSpec,
+    ) -> Self {
+        let port = Self::resolve(mount, root, control, spec);
+        if let Self::Controlled { read, .. } = &port
+            && let Some(request) = spec.request_action
+            && let Some(EventRoute::Authored(generation)) =
+                mount.event_route(tree, root, &EventKind::named(request))
+        {
+            return Self::AuthoredControlled {
+                read: read.clone(),
+                request,
+                generation,
+            };
+        }
+        port
+    }
+
+    pub(crate) fn request_route(&self) -> Option<WriteRoute> {
+        match *self {
+            Self::Controlled { request, .. } => request.map(WriteRoute::Request),
+            Self::AuthoredControlled {
+                request,
+                generation,
+                ..
+            } => Some(WriteRoute::AuthoredRequest {
+                event: request,
+                generation,
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn revision(&self, store: &DataStore) -> Option<u64> {
         let path = self.read_path()?;
         store.revision(store.vector_projection(path).map_or(path, |(base, _)| base))
+    }
+}
+
+impl WriteRoute {
+    pub(crate) fn dispatch_request(
+        self,
+        tree: &mut UiTree,
+        root: NodeId,
+        input: AuthoredEventInput,
+    ) -> bool {
+        match self {
+            Self::Request(action) => EventRoute::Legacy(action).dispatch(
+                tree,
+                root,
+                root,
+                &EventKind::named("change"),
+                input,
+            ),
+            Self::AuthoredRequest { event, generation } => EventRoute::Authored(generation)
+                .dispatch(tree, root, root, &EventKind::named(event), input),
+            _ => false,
+        }
     }
 }
 

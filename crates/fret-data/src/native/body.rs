@@ -29,6 +29,10 @@ impl Lower {
 
     pub(super) fn property(&self, node: &SyntaxNode) -> Parsed<Vec<Entry>> {
         let name = compact(&self.get(node, K::SurfaceKey)?);
+        self.at(node).ensure(
+            name != "arg" && !name.starts_with("on-"),
+            "event properties are unavailable in native source; use an on handler",
+        )?;
         let binding = self.get(node, K::Binding)?;
         let entry = self.binding(&binding, &name)?;
         if name != "padding-inline" {
@@ -175,6 +179,7 @@ impl Lower {
         if child(node, K::RootSpread).is_some() {
             entries.push(self.literal(node, None, "...rest"));
         }
+        let mut has_root = false;
         for item in items(node) {
             match item.kind() {
                 K::Property if !call => {
@@ -226,11 +231,16 @@ impl Lower {
                     }
                 }
                 K::RootBlock => {
+                    self.at(&item).ensure(
+                        !has_root,
+                        "only one root override block is allowed on a template call",
+                    )?;
+                    has_root = true;
                     let mut values = Vec::new();
                     for prop in children(&item, K::Property) {
                         for mut entry in self.property(&prop)? {
                             entry.span.ensure(
-                                !entry.field().starts_with("bind:"),
+                                !entry.field().starts_with("bind:") && entry.annotation.is_none(),
                                 "root overrides require one-way properties",
                             )?;
                             entry.annotation = Some("@native-pack:".into());
@@ -240,15 +250,48 @@ impl Lower {
                     nested.push(self.node(&item, "@root", values, Vec::new()));
                 }
                 K::StandaloneBlock if directive_key(&item).as_deref() == Some("focus") => {
+                    self.at(&item)
+                        .ensure(!call, "focus topology requires a retained node")?;
+                    let mut unavailable = None;
                     for field in children(&item, K::FocusEntry) {
                         let name = compact(&self.get(&field, K::SurfaceKey)?);
-                        if let Some(reference) = child(&field, K::Ref) {
-                            entries.push(self.literal(
-                                &field,
-                                Some(&format!("focus-{name}")),
-                                format!("#{}", self.ident(&reference, 0)?),
-                            ));
+                        if name == "unavailable" {
+                            unavailable =
+                                tokens(&field).last().map(|token| token.text().to_owned());
+                            continue;
                         }
+                        if name == "scope" {
+                            let value = need(
+                                strings(&field).next(),
+                                self.at(&field),
+                                "focus scope requires a string",
+                            )?;
+                            let name = self.string(&value)?;
+                            self.at(&field)
+                                .ensure(name == "remember", "unknown focus scope policy")?;
+                            entries.push(self.literal(&field, Some("focus-scope"), true));
+                            continue;
+                        }
+                        let property = format!("nav-{name}");
+                        if let Some(reference) = child(&field, K::Ref) {
+                            let name = self.ident(&reference, 0)?;
+                            entries.push(
+                                self.literal(
+                                    &field,
+                                    Some(&property),
+                                    UiValue::Object(Arc::new(
+                                        [("@node-ref".into(), UiValue::from(name.as_str()))]
+                                            .into_iter()
+                                            .collect(),
+                                    )),
+                                ),
+                            );
+                        } else if tokens(&field).any(|token| token.text() == "block") {
+                            entries.push(self.literal(&field, Some(&property), "block"));
+                        }
+                    }
+                    if unavailable.as_deref() == Some("block") {
+                        entries.push(self.literal(&item, Some("@focus-unavailable"), true));
                     }
                 }
                 K::StandaloneLeaf
@@ -329,6 +372,19 @@ impl Lower {
                     entries.push(self.field_entry(&field, "part")?);
                 }
             }
+            "attach-to" => {
+                let reference = self.get(&payload, K::Ref)?;
+                let target = self.ident(&reference, 0)?;
+                entries.push(self.literal(&reference, Some("@attach-target"), target.as_str()));
+                if let Some(route) = child(&payload, K::DirectiveField) {
+                    let value = need(
+                        children(&route, K::SurfaceKey).nth(1),
+                        self.at(&route),
+                        "missing attachment route",
+                    )?;
+                    entries.push(self.literal(node, Some("@attach-route"), compact(&value)));
+                }
+            }
             "anchor-to" => {
                 let expr = need(
                     expressions(&payload).next(),
@@ -351,26 +407,7 @@ impl Lower {
             }
             "virtual" => {
                 for field in children(&payload, K::DirectiveField) {
-                    let name = self.field_name(&field)?;
-                    if name == "adapter" {
-                        let value = need(
-                            strings(&field).next(),
-                            self.at(&field),
-                            "missing adapter ID",
-                        )?;
-                        entries.push(self.literal(
-                            &field,
-                            Some("@virtual-adapter"),
-                            self.string(&value)?,
-                        ));
-                    } else if name == "when" {
-                        let value = need(
-                            expressions(&field).next(),
-                            self.at(&field),
-                            "missing adapter guard",
-                        )?;
-                        entries.push(self.value(&value, Some("@virtual-when"))?);
-                    }
+                    entries.push(self.virtual_field(&field)?);
                 }
             }
             "class" => {
@@ -402,6 +439,7 @@ impl Lower {
                 }
             }
             "material" => {
+                entries.push(self.literal(node, Some("@material-directive"), true));
                 let material = need(
                     expressions(&payload).next(),
                     self.at(node),
@@ -426,43 +464,12 @@ impl Lower {
                     let record = self.get(&field, K::RecordExpr)?;
                     for field in children(&record, K::RecordField) {
                         let alias = self.ident(&field, 0)?;
-                        let (ty, offset) = alias
-                            .split_once('_')
-                            .ok_or_else(|| self.error(&field, "invalid material field alias"))?;
                         let expr = need(
                             expressions(&field).next(),
                             self.at(&field),
                             "missing material field value",
                         )?;
-                        let name = format!("material-param.{ty}.{offset}");
-                        let entry = if ty == "vec4" && expr.kind() == K::ListExpr {
-                            let values = expressions(&expr)
-                                .map(|component| {
-                                    let value = crate::expr::native_leaf_literal(&component)
-                                        .map_err(|error| {
-                                            self.error(&component, error.to_string())
-                                        })?;
-                                    need(
-                                        value
-                                            .and_then(|value| match value {
-                                                UiValue::I64(number) => Some(number as f64),
-                                                value => value.as_f64(),
-                                            })
-                                            .map(|value| value as f32)
-                                            .filter(|value| value.is_finite()),
-                                        self.at(&component),
-                                        "expected a finite vector component",
-                                    )
-                                })
-                                .collect::<Parsed<Vec<_>>>()?;
-                            let vector = <[f32; 4]>::try_from(values).map_err(|_| {
-                                self.error(&expr, "expected four vector components")
-                            })?;
-                            self.literal(&expr, Some(&name), UiValue::Vec4(vector))
-                        } else {
-                            self.value(&expr, Some(&name))?
-                        };
-                        entries.push(entry);
+                        entries.push(self.value(&expr, Some(&format!("@uniform:{alias}")))?);
                     }
                 }
             }
@@ -613,22 +620,7 @@ impl Lower {
         let payload = self.get(&directive, K::DirectivePayload)?;
         let mut entries = vec![self.literal(node, Some("item"), item.as_str())];
         for field in children(&payload, K::DirectiveField) {
-            match self.field_name(&field)?.as_str() {
-                "adapter" => {
-                    let id = need(
-                        strings(&field).next(),
-                        self.at(&field),
-                        "missing adapter ID",
-                    )?;
-                    entries.push(self.literal(&field, Some("@virtual-adapter"), self.string(&id)?));
-                }
-                name @ ("capacity" | "overscan") => {
-                    let value = self.field_token(&field)?.text().parse::<u64>().ok();
-                    let value = need(value, self.at(&field), "invalid virtual loop budget")?;
-                    entries.push(self.literal(&field, Some(name), UiValue::U64(value)));
-                }
-                _ => return Err(self.error(&field, "unsupported virtual loop field")),
-            }
+            entries.push(self.virtual_field(&field)?);
         }
         if has_token(node, K::Comma) {
             entries.push(self.literal(node, Some("@index"), self.ident(node, 2)?.as_str()));
@@ -636,6 +628,34 @@ impl Lower {
         self.branch_key(node, &mut entries, |_| true)?;
         let nested = self.body(&items_of(node), false)?;
         Ok(self.node(node, "virtual-for", entries, nested))
+    }
+
+    fn virtual_field(&self, field: &SyntaxNode) -> Parsed<Entry> {
+        match self.field_name(field)?.as_str() {
+            "adapter" => {
+                let id = need(strings(field).next(), self.at(field), "missing adapter ID")?;
+                Ok(self.literal(field, Some("@virtual-adapter"), self.string(&id)?))
+            }
+            "when" => {
+                let value = need(
+                    expressions(field).next(),
+                    self.at(field),
+                    "missing adapter guard",
+                )?;
+                self.value(&value, Some("@virtual-when"))
+            }
+            name @ ("capacity" | "rows" | "cols" | "overscan" | "frozen-rows" | "frozen-cols") => {
+                let value = self.field_token(field)?.text().parse::<u64>().ok();
+                let value = need(value, self.at(field), "invalid virtual budget")?;
+                let name = match name {
+                    "frozen-rows" => "@virtual-frozen-rows",
+                    "frozen-cols" => "@virtual-frozen-cols",
+                    _ => name,
+                };
+                Ok(self.literal(field, Some(name), UiValue::U64(value)))
+            }
+            _ => Err(self.error(field, "unsupported virtual field")),
+        }
     }
 
     fn slot(&mut self, node: &SyntaxNode, call: bool) -> Parsed<Node> {
@@ -759,6 +779,13 @@ impl Lower {
             }
             if tokens(node).any(|token| token.text() == "inout") {
                 entries.push(self.literal(node, Some("inout"), true));
+                if has_token(node, K::Bang) {
+                    self.at(node).ensure(
+                        expressions(node).next().is_none(),
+                        "required write route cannot have a default",
+                    )?;
+                    entries.push(self.literal(node, Some("inout-required"), true));
+                }
             }
             "consume"
         };

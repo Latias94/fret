@@ -1085,6 +1085,46 @@ template Main { button { labelled-by: "#caption" } }"##,
 }
 
 #[test]
+fn relation_lists_resolve_in_order_and_promote_the_next_live_target() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let show = store.key::<bool>("show_hint");
+    assert!(store.set_typed(show, true));
+    let mut mounted = mount(
+        r##"
+        @fret(1)
+
+        template Main {
+            text_input &entry {
+                labelled-by: "#primary #heading #primary"
+                described-by: "#hint #missing #error #hint"
+            }
+            text &primary { value: "Name" }
+            text &heading { value: "Contact" }
+            if (show_hint == true) @key("hint-branch") {
+                text &hint { value: "Use your legal name" }
+            }
+            text &error { value: "Name is required" }
+        }
+        "##,
+        &mut tree,
+        &mut store,
+    );
+    let [entry, primary, heading, hint, error] = children(&tree, mounted.root());
+    let semantic = tree.semantic_node(entry).unwrap();
+    assert_eq!(semantic.labelled_by, Some(primary));
+    assert_eq!(semantic.described_by, Some(hint));
+    assert!(semantic.labelled_by_targets().eq([primary, heading]));
+    assert!(semantic.described_by_targets().eq([hint, error]));
+
+    assert!(store.set_typed(show, false));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let semantic = tree.semantic_node(entry).unwrap();
+    assert_eq!(semantic.described_by, Some(error));
+    assert!(semantic.described_by_targets().eq([error]));
+}
+
+#[test]
 fn links_follow_bindings_target_lifetimes_and_source_reload() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();

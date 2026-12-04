@@ -323,7 +323,11 @@ pub(super) fn focus_link(name: &str) -> bool {
 }
 
 pub(super) fn focus_property(name: &str) -> bool {
-    focus_link(name) || matches!(name, "focus-scope" | "nav-trap" | "trap-pointer")
+    focus_link(name)
+        || matches!(
+            name,
+            "focus-scope" | "nav-trap" | "trap-pointer" | "@focus-unavailable"
+        )
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -387,6 +391,7 @@ impl FocusConfig {
     ) -> Self {
         let prop = |name| find_prop(values, name);
         let scope = tree.navigation_scope(id);
+        let block_unavailable = prop("@focus-unavailable").and_then(UiValue::as_bool) == Some(true);
         let resolve = |name| {
             let value = prop(name);
             match value.and_then(UiValue::as_str) {
@@ -397,7 +402,23 @@ impl FocusConfig {
                             tree.is_in_navigation_scope(target, scope)
                         })
                     })
-                    .map_or(NavTarget::Auto, NavTarget::Node),
+                    .map_or_else(
+                        || {
+                            if value.is_some()
+                                && value.and_then(UiValue::as_str) != Some("auto")
+                                && block_unavailable
+                            {
+                                NavTarget::Block
+                            } else {
+                                NavTarget::Auto
+                            }
+                        },
+                        if block_unavailable {
+                            NavTarget::NodeOrBlock
+                        } else {
+                            NavTarget::Node
+                        },
+                    ),
             }
         };
         let trap = match prop("nav-trap") {

@@ -12,9 +12,9 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
     let source = r#"
         @fret(1)
 
-        extern model_position: Vec3 @host-path("model.position")
+        extern model_position: Vec3 = "model.position"
         template Main {
-            slider &y {
+            slider &y { key: "y";
                 value <=> model_position.y
                 min: 0
                 max: 100
@@ -182,10 +182,10 @@ fn removing_a_dragging_slider_delivers_one_cancel_for_the_original_channel() {
     let source = r#"
         @fret(1)
 
-        extern model_position: Vec3 @host-path("model.position")
+        extern model_position: Vec3 = "model.position"
         template Main {
             if (visible) {
-                slider &y {
+                slider &y { key: "y";
                     value <=> model_position.y
                     min: 0
                     max: 100

@@ -28,7 +28,12 @@ impl OverlayOpenState {
     ) -> Result<(), TreeError> {
         if self.requested_open {
             layer.managed_dismissal = true;
-            tree.open_layer(surface, layer)?;
+            if let Err(error) = tree.open_layer(surface, layer) {
+                if matches!(error, TreeError::MountOverlayLimit(_)) {
+                    let _ = tree.park_layer(layer.root);
+                }
+                return Err(error);
+            }
             self.presented = true;
         }
         Ok(())

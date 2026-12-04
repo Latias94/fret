@@ -24,7 +24,7 @@ use std::{fmt, ops::BitOr, sync::Arc};
 data_records! {
     [Clone, Copy, PartialEq, Eq] pub enum SandboxLimit {
         Nodes, Depth, ForItems, Bindings, Computed, ExprOps, StringBytes, PatchOpsPerBatch, EventOps,
-        StyleRules, Keyframes, AttributeOwners,
+        StyleRules, Keyframes, AttributeOwners, Overlays, Timers,
     }
     /// Bounds source nodes and entries, expanded visits, expression work, and individual strings.
     [Clone, Copy, PartialEq, Eq] pub struct SandboxLimits {
@@ -37,6 +37,10 @@ data_records! {
         pub max_keyframes: usize,
         /// Maximum number of nodes with private style fact contributions.
         pub max_attribute_owners: usize,
+        /// Simultaneous overlay presentations, including retained visual exits.
+        pub max_overlays: usize,
+        /// Simultaneous scheduled interaction timers.
+        pub max_timers: usize,
     }
     #[non_exhaustive]
     [Clone, PartialEq, Eq] pub enum ValidationKind {
@@ -118,6 +122,7 @@ impl Default for SandboxLimits {
             max_nodes: 4096, max_depth: 64, max_for_items: 512, max_bindings: 4096,
             max_computed: 128, max_expr_ops: 128, max_string_bytes: 16 * 1024, max_patch_ops_per_batch: 128, max_event_ops: 32,
             max_style_rules: 256, max_keyframes: 256, max_attribute_owners: 4096,
+            max_overlays: 16, max_timers: 32,
         };
     }
 }
@@ -132,6 +137,7 @@ impl SandboxLimits {
                 SandboxLimit::EventOps => self.max_event_ops,
                 SandboxLimit::StyleRules => self.max_style_rules, SandboxLimit::Keyframes => self.max_keyframes,
                 SandboxLimit::AttributeOwners => self.max_attribute_owners,
+                SandboxLimit::Overlays => self.max_overlays, SandboxLimit::Timers => self.max_timers,
             };
             (count <= limit).then_some(()).ok_or_else(|| kind.issue(limit, span))
         };
@@ -435,6 +441,8 @@ impl Sandbox {
         next.parse_limits = intersect_parse_limits(next.parse_limits, policy.parse_limits);
         let previous = &mut next.limits;
         let current = policy.limits;
+        previous.max_overlays = previous.max_overlays.min(current.max_overlays);
+        previous.max_timers = previous.max_timers.min(current.max_timers);
         previous.max_nodes = previous.max_nodes.min(current.max_nodes);
         previous.max_depth = previous.max_depth.min(current.max_depth);
         previous.max_for_items = previous.max_for_items.min(current.max_for_items);

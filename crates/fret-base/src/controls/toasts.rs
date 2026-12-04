@@ -5,7 +5,7 @@ use std::{
 use fret_core::{
     ActionId, ChangeSource, EditMode, FocusMode, InputEvent, NodeId, NodeKind, NodeStyle,
     PseudoState as P, SeatId, TransactionId, UiAction, UiTree,
-    behaviors::Interaction,
+    behaviors::{Interaction, MountTimer},
     input::ControlKeys,
     layout::Position,
     semantics::{
@@ -207,6 +207,7 @@ struct Entry {
     id: ToastId,
     toast: Toast,
     remaining: Option<Duration>,
+    _timer: Option<MountTimer>,
     node: Option<NodeId>,
     announcement: Option<NodeId>,
 }
@@ -779,7 +780,7 @@ impl BaseRuntime {
         Some(deck)
     }
 
-    /// Enqueues a notification in arrival order. Returns `None` when the queue has reached capacity.
+    /// Enqueues a notification in arrival order. Returns `None` when the queue or mount timer budget is full.
     pub fn push_toast(
         &mut self,
         tree: &mut UiTree,
@@ -790,7 +791,7 @@ impl BaseRuntime {
             return None;
         }
         let root = self.controls.get(viewport)?.root;
-        let deck = self.toast_deck_mut(viewport)?;
+        let deck = self.toast_deck(viewport)?;
         if deck.queue.len() >= deck.capacity {
             return None;
         }
@@ -799,6 +800,11 @@ impl BaseRuntime {
             None
         } else {
             toast.timeout
+        };
+        let timer = if remaining.is_some() {
+            tree.reserve_mount_timer(root).ok()?
+        } else {
+            None
         };
         let announcement = (toast.urgent && !toast.message.trim().is_empty())
             .then(|| {
@@ -822,10 +828,11 @@ impl BaseRuntime {
                 }
             })
             .flatten();
-        deck.queue.push_back(Entry {
+        self.toast_deck_mut(viewport)?.queue.push_back(Entry {
             id,
             toast,
             remaining,
+            _timer: timer,
             node: None,
             announcement,
         });
@@ -926,7 +933,7 @@ impl BaseRuntime {
         if deck.queue.is_empty() && deck.exiting.is_empty() {
             self.timed.remove(&id);
         } else {
-            self.timed.insert(id);
+            self.timed.schedule_toast_deck(id);
         }
         if !displaced.is_empty()
             && let Some(projector) = &self.projector

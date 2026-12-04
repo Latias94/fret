@@ -3,8 +3,8 @@ use fret_core::{
     SeatId, UiTree,
     behaviors::Interaction,
     input::{
-        DispatchOptions, HitFilter, InputResponse, KeyCode, PointerButton, PointerCapture,
-        PointerLockCursor,
+        DispatchOptions, HitFilter, InputOrigin, InputResponse, KeyCode, PointerButton,
+        PointerCapture, PointerLockCursor,
     },
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags},
 };
@@ -73,6 +73,7 @@ pub struct ControlInputSnapshot {
     capture: Option<PointerCapture>,
     scrub_release: Option<NodeId>,
     action_start: usize,
+    physical_pointer: bool,
 }
 
 pub(super) struct RoutedInput<'a> {
@@ -88,6 +89,7 @@ pub(super) struct RoutedInput<'a> {
     pub capture_before: Option<PointerCapture>,
     pub hit_filter: Option<&'a HitFilter<'a>>,
     pub defer_dismissals: bool,
+    pub physical_pointer: bool,
 }
 
 impl RoutedInput<'_> {
@@ -116,10 +118,21 @@ fn input_source(tree: &UiTree, event: &InputEvent) -> ChangeSource {
 
 impl BaseRuntime {
     pub fn capture_input(&self, tree: &UiTree, event: &InputEvent) -> ControlInputSnapshot {
+        self.capture_input_with_origin(tree, event, InputOrigin::Real)
+    }
+
+    /// Captures the input origin for callers dispatching a classified sample through the tree.
+    pub fn capture_input_with_origin(
+        &self,
+        tree: &UiTree,
+        event: &InputEvent,
+        origin: InputOrigin,
+    ) -> ControlInputSnapshot {
         let focus = tree.focused_for_seat(event.seat());
         ControlInputSnapshot {
             focus,
             action_start: tree.pending_actions().len(),
+            physical_pointer: origin == InputOrigin::Real,
             composing: focus.is_some_and(|node| tree.marked_range_utf16(node).is_some()),
             ime_commit: matches!(event, InputEvent::TextCommit(_))
                 && focus.is_some_and(|node| tree.text_commit_is_ime(node)),
@@ -333,7 +346,7 @@ impl BaseRuntime {
     ) -> InputResponse {
         let sample = event.into();
         let event = &sample.event;
-        let snapshot = self.capture_input(tree, event);
+        let snapshot = self.capture_input_with_origin(tree, event, sample.origin);
         if sample.origin != fret_core::input::InputOrigin::TouchEmulated
             && let Some(response) =
                 self.pre_dispatch(tree, store, surface, event, options, snapshot)
@@ -471,6 +484,7 @@ impl BaseRuntime {
             capture: capture_before,
             scrub_release,
             action_start,
+            physical_pointer,
         } = snapshot;
         if matches!(event, InputEvent::PointerUp { .. }) {
             self.emit_tree_drop(tree, surface, seat, action_start);
@@ -557,6 +571,7 @@ impl BaseRuntime {
             capture_before,
             hit_filter: filter,
             defer_dismissals,
+            physical_pointer,
         };
         let text_edit = self.route_text_field(&mut input);
         input.confirmed_field_edit |= text_edit;
@@ -859,7 +874,7 @@ impl BaseRuntime {
             return None;
         }
         if reason == ChangeReason::Blur
-            && control.issue().is_some()
+            && matches!(control.issue(), Some(WriteIssue::Rejected(_)))
             && control.draft_text() == Some(text.as_str())
         {
             return Some(NumberTextOutcome::Rejected);
@@ -1271,9 +1286,10 @@ impl BaseRuntime {
             return None;
         };
         let input = control.part(INPUT)?;
-        if (tree.focused() != Some(input) && !(modifiers.shortcut() || modifiers.shift))
+        if !(number.wheel_adjust || modifiers.shortcut() || modifiers.shift)
             || control.draft_phase().is_some()
             || number.pressed.is_some()
+            || tree.marked_range_utf16(input).is_some()
             || !tree.can_interact_in(surface, target, Interaction::Pointer)
             || tree.wheel_dismissal_pending(surface, pointer, point, options.hit_filter)
         {

@@ -23,9 +23,6 @@ fn scroll_axis_and_child_clipping_keep_independent_cascade_winners() {
             scroll-axis: axes
             clip-children: clips
         }
-        style (.panel:hover) {
-            scroll-axis: "horizontal"
-        }
         template Main {
             box {
                 scroll-axis: "vertical"
@@ -55,24 +52,16 @@ fn scroll_axis_and_child_clipping_keep_independent_cascade_winners() {
     assert_eq!(overflow(&tree, inline), [Scroll, Scroll]);
     assert!(!tree.style(themed).unwrap().clip_children);
 
-    for id in [themed, inline] {
-        tree.set_pseudo_state(id, PseudoState::HOVERED, true);
-    }
     assert!(store.set_typed(axes, "vertical".into()));
     assert!(store.set_typed(clips, true));
     mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(overflow(&tree, themed), [Scroll, Visible]);
+    assert_eq!(overflow(&tree, themed), [Visible, Scroll]);
     assert_eq!(overflow(&tree, inline), [Scroll, Scroll]);
     assert!(tree.style(inline).unwrap().clip_children);
     assert_eq!(
         mounted.active_prop(&store, inline, "scroll-axis"),
         Some(UiValue::Str("both".into()))
     );
-
-    tree.set_pseudo_state(themed, PseudoState::HOVERED, false);
-    mounted.flush(&mut tree, &mut store).unwrap();
-    assert_eq!(overflow(&tree, themed), [Visible, Scroll]);
-    assert_eq!(overflow(&tree, inline), [Scroll, Scroll]);
 
     assert!(store.set_typed(axes, "both".into()));
     assert!(store.set_typed(clips, false));

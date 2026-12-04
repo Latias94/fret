@@ -5,8 +5,11 @@
 //! styles or inline with `cue-click="audio/click.ogg" haptic=light`. `#null` clears a cue or animation.
 
 mod analysis;
+mod attachments;
 mod configuration;
+pub use attachments::DecoratorAttachment;
 pub(crate) mod events;
+pub use events::EventRoute;
 mod expand;
 mod instances;
 mod keymap;
@@ -67,7 +70,7 @@ use crate::schema::{
     ControlMetadata, ControlPortSpec, PartSpec, ProjectionSpec, PropSpec, PropType,
 };
 use crate::store::{BindingExpr, Extern};
-use crate::value::{PathInterner, UiValue, ValueKind};
+use crate::value::{PathId, PathInterner, UiValue, ValueKind};
 
 type ThemeStack = SmallVec<[SmolStr; 4]>;
 
@@ -86,6 +89,7 @@ data_records! {
         path_kinds: FxHashMap<SmolStr, ValueKind>,
         native_externs: FxHashMap<(u32, SmolStr), SmolStr>,
         native_parts: parts::PublicParts,
+        attachments: attachments::Topology,
         native_types: Arc<crate::native::types::TypeGraph>,
         virtual_sites: virtual_adapter::VirtualSites,
         native_action_signatures: FxHashMap<SmolStr, crate::action_wire::NativeActionSignature>,
@@ -113,6 +117,7 @@ data_records! {
         package: Option<&'static str>, contract: Option<u32>,
         commit_policies: &'static [(&'static str, &'static [crate::schema::CommitPolicy])],
         value_events: &'static [(&'static str, &'static str)],
+        record_types: Option<fn() -> Vec<crate::schema::TypeDescriptor>>,
     }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
     [Clone, Copy, PartialEq, Eq] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
@@ -133,6 +138,7 @@ data_records! {
         conditional_children: bool,
         link_scope: usize, public_key: Option<SmolStr>, has_links: bool,
         visual: Option<semantics::VisualLink>,
+        attachment_endpoint: Option<Box<attachments::Endpoint>>,
         handlers: Option<Box<[events::Handler]>>, instance: Option<InstanceId>,
         virtual_viewport: Option<virtual_adapter::ViewportOwner>,
         virtual_row: Option<Box<virtual_adapter::VirtualRow>>,
@@ -142,6 +148,7 @@ data_records! {
         style: NodeStyleState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
         event: EventConfig, button_container: bool, presence: Option<PresenceProperties>,
+        controller_outputs: Box<[(SmolStr, PathId)]>,
     }
     [Clone, Copy, PartialEq, Eq] struct PresenceProperties { primary: &'static str, default: Option<&'static str>, }
     [Clone, Default, PartialEq] struct NodeStyleState {
@@ -219,6 +226,7 @@ impl TagSpec {
             && self.contract == other.contract
             && self.commit_policies == other.commit_policies
             && self.value_events == other.value_events
+            && same_factory(self.record_types, other.record_types)
             && same_factory(self.authoring, other.authoring)
     }
     pub const fn new(tag: &'static str, props: &'static [CustomPropSpec]) -> Self {
@@ -241,6 +249,7 @@ impl TagSpec {
             contract: None,
             commit_policies: &[],
             value_events: &[],
+            record_types: None,
         }
     }
 
@@ -311,6 +320,23 @@ impl TagSpec {
         self.value_events
             .iter()
             .find_map(|(event, kind)| (*event == name).then_some(*kind))
+    }
+
+    pub(crate) fn value_events(&self) -> &'static [(&'static str, &'static str)] {
+        self.value_events
+    }
+
+    /// Supplies named record types used by this tag's authoring contract.
+    pub const fn with_record_types(
+        mut self,
+        types: fn() -> Vec<crate::schema::TypeDescriptor>,
+    ) -> Self {
+        self.record_types = Some(types);
+        self
+    }
+
+    pub(crate) fn record_types(&self) -> Vec<crate::schema::TypeDescriptor> {
+        self.record_types.map_or_else(Vec::new, |types| types())
     }
 
     /// Describes properties consumed by the tag in addition to general properties.

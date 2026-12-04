@@ -57,6 +57,18 @@ fn control_wheel(phase: PointerPhase) -> bool {
     matches!(phase, PointerPhase::Wheel(_, modifiers) | PointerPhase::TrackpadScroll(_, modifiers, _) if modifiers.ctrl)
 }
 
+/// Overrides the primary pointer press's focus behavior along a routed subtree.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FocusOnPointer {
+    /// Use ordinary pointer focus and blur behavior.
+    #[default]
+    Default,
+    /// Leave focus and any active text editing session in place.
+    KeepPrior,
+    /// Try to focus the given owner without placing its text caret.
+    Redirect(NodeId),
+}
+
 impl UiTree {
     /// Reports whether pointer dispatch should handle an outside wheel dismissal
     /// before a controller handles the wheel itself.
@@ -156,13 +168,68 @@ impl UiTree {
     /// Hit testing, capture, and activation retain their original targets. A delegated
     /// pointer press does not place a text caret in the owner. Pass `None` to clear it.
     pub fn set_control_pointer_focus(&mut self, node: NodeId, owner: Option<NodeId>) {
-        if let Some(owner) =
-            owner.filter(|&owner| self.kind(node).is_some() && self.kind(owner).is_some())
-        {
-            self.input.control_pointer_focus.insert(node, owner);
-        } else {
-            self.input.control_pointer_focus.remove(node);
+        self.set_focus_on_pointer(
+            node,
+            owner.map_or(FocusOnPointer::Default, FocusOnPointer::Redirect),
+        );
+    }
+
+    /// Sets a sparse pointer-only override. The closest override on the hit route wins.
+    pub fn set_focus_on_pointer(&mut self, node: NodeId, policy: FocusOnPointer) {
+        match policy {
+            FocusOnPointer::KeepPrior if self.kind(node).is_some() => {
+                self.input.control_pointer_focus.insert(node, policy);
+            }
+            FocusOnPointer::Redirect(owner)
+                if self.kind(node).is_some() && self.kind(owner).is_some() =>
+            {
+                self.input.control_pointer_focus.insert(node, policy);
+            }
+            _ => {
+                self.input.control_pointer_focus.remove(node);
+            }
         }
+    }
+
+    pub fn focus_on_pointer(&self, node: NodeId) -> FocusOnPointer {
+        self.input
+            .control_pointer_focus
+            .get(node)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn apply_pointer_focus(
+        &mut self,
+        root: NodeId,
+        path: &[NodeId],
+        viewport: Option<NodeId>,
+    ) -> Option<NodeId> {
+        match path
+            .iter()
+            .find_map(|&node| self.input.control_pointer_focus.get(node).copied())
+        {
+            Some(FocusOnPointer::KeepPrior) => return None,
+            Some(FocusOnPointer::Redirect(owner))
+                if self.focus_in(root, SeatId::PRIMARY, Some(owner), FocusCause::Pointer) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let focus = viewport
+            .filter(|&id| self.accepts_pointer_focus(id))
+            .or_else(|| {
+                path.iter()
+                    .copied()
+                    .find(|&id| self.accepts_pointer_focus(id))
+            });
+        if let Some(focus) = focus {
+            self.focus_in(root, SeatId::PRIMARY, Some(focus), FocusCause::Pointer);
+        } else {
+            self.blur_pointer_focus(root);
+        }
+        focus
     }
 
     accessors! {
@@ -472,6 +539,25 @@ impl UiTree {
         }
         released
     }
+    pub(super) fn cancel_mount_pointers(&mut self, surface: NodeId, mount: NodeId) -> bool {
+        let owned: smallvec::SmallVec<[_; 4]> = self
+            .input
+            .outside_presses
+            .iter()
+            .filter(|press| press.surface == surface && self.layer_mount(press.root) == Some(mount))
+            .map(|press| press.root)
+            .collect();
+        self.input
+            .outside_presses
+            .retain(|press| !owned.contains(&press.root));
+        self.cancel_captures(
+            |tree, capture| {
+                capture.surface == surface && tree.mount_scope(capture.spec.target) == Some(mount)
+            },
+            ChangeReason::Escape,
+        )
+    }
+
     pub(crate) fn clear_pointers(&mut self, root: NodeId, escape: bool) -> bool {
         self.input
             .outside_presses
@@ -1159,25 +1245,7 @@ impl UiTree {
         }
         if matches!(phase, Down(PointerButton::Primary)) {
             let old_focus = self.focused();
-            let direct_focus = viewport_owner
-                .filter(|&id| self.accepts_pointer_focus(id))
-                .or_else(|| {
-                    path.iter()
-                        .copied()
-                        .find(|&id| self.accepts_pointer_focus(id))
-                });
-            let delegated = path
-                .iter()
-                .find_map(|&node| self.input.control_pointer_focus.get(node).copied())
-                .is_some_and(|owner| {
-                    self.focus_in(root, SeatId::PRIMARY, Some(owner), FocusCause::Pointer)
-                });
-            let text_focus = direct_focus.filter(|_| !delegated);
-            if let Some(focus) = text_focus {
-                self.focus_in(root, SeatId::PRIMARY, Some(focus), FocusCause::Pointer);
-            } else if !delegated {
-                self.blur_pointer_focus(root);
-            }
+            let text_focus = self.apply_pointer_focus(root, path, viewport_owner);
             if capture.is_none() && (viewport_owner.is_none() || self.drag_source(target).is_some())
             {
                 if touch {

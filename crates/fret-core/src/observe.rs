@@ -148,8 +148,8 @@ impl UiTree {
         }
         if snapshot.nodes.iter().any(|node| {
             let sem = &node.semantics;
-            sem.labelled_by.is_some()
-                || sem.described_by.is_some()
+            sem.labelled_by_targets().next().is_some()
+                || sem.described_by_targets().next().is_some()
                 || sem
                     .properties
                     .as_ref()
@@ -167,8 +167,7 @@ impl UiTree {
             for node in &mut snapshot.nodes {
                 let valid = |target: &NodeId| *target != node.id && exposed.contains(target);
                 let sem = &mut node.semantics;
-                sem.labelled_by = sem.labelled_by.filter(valid);
-                sem.described_by = sem.described_by.filter(valid);
+                sem.retain_relation_targets(|target| valid(&target));
                 if sem
                     .properties
                     .as_ref()

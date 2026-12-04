@@ -655,6 +655,15 @@ impl Layers {
     pub fn project(&self, projector: &ControlProjector, tree: &mut UiTree, control: &ControlState) {
         let writable = control.writable();
         let presented = self.content.is_some_and(|node| layer_live(tree, node));
+        if self.kind == ControlKind::Tooltip
+            && let Some(content) = self.content
+        {
+            projector.project_description(
+                tree,
+                content,
+                control.part(TRIGGER).filter(|_| presented),
+            );
+        }
         let projection = || {
             let mut projection = Projection {
                 pseudo: control.projected_state() | if presented { P::OPEN } else { P::empty() },
@@ -697,15 +706,11 @@ impl Layers {
         for binding in &control.parts {
             let part = binding.owner.part;
             let mut next = projection();
-            if part == TRIGGER {
-                if self.kind == ControlKind::Tooltip {
-                    next.semantics.described_by = self.content.filter(|_| presented);
-                } else {
-                    next.semantics.has_popup = Some(HasPopup::Dialog);
-                    next.semantics.controls.extend(self.content);
-                    next.semantics.actions =
-                        activatable(!self.trigger_wrapper && (writable || self.delegate_open));
-                }
+            if part == TRIGGER && self.kind != ControlKind::Tooltip {
+                next.semantics.has_popup = Some(HasPopup::Dialog);
+                next.semantics.controls.extend(self.content);
+                next.semantics.actions =
+                    activatable(!self.trigger_wrapper && (writable || self.delegate_open));
             } else if matches!(part, CLOSE | SAFE_ACTION) {
                 next.semantics.actions = activatable(writable && presented);
             }
@@ -781,14 +786,10 @@ impl BaseRuntime {
         {
             let surface = tree.interaction_root(control.root);
             let content = control.part(CONTENT);
+            let trigger = control.part(TRIGGER);
             let anchor_changed = !layers.modal()
-                && (layers.trigger
-                    != control
-                        .part(TRIGGER)
-                        .map(|node| (node, tree.semantics_id(node)))
-                    || control
-                        .part(TRIGGER)
-                        .is_some_and(|node| !anchor_visible(tree, surface, node)));
+                && (layers.trigger != trigger.map(|node| (node, tree.semantics_id(node)))
+                    || trigger.is_some_and(|node| !anchor_visible(tree, surface, node)));
             if layers.content != content
                 || anchor_changed
                 || !content.is_some_and(|node| pending.matches_opening(tree, layers, surface, node))
@@ -834,11 +835,6 @@ impl BaseRuntime {
         };
         let surface = tree.interaction_root(root);
         let trigger_identity = trigger.map(|node| (node, tree.semantics_id(node)));
-        let anchor_attached = trigger.is_some_and(|node| {
-            tree.interaction_root(node) == surface
-                && std::iter::successors(tree.parent(node), |&node| tree.parent(node))
-                    .all(|node| !tree.layers().is_layer_root(node) || layer_live(tree, node))
-        });
         let live = tree.layer_surface(content) == Some(surface) && layer_live(tree, content);
         if let Some(pending) = &layers.pending_close
             && (key != Some(pending.key) || issue || !live)
@@ -849,7 +845,7 @@ impl BaseRuntime {
             let committed = if let Some(attempt) = pending.attempt {
                 tree.resolve_managed_dismiss_attempt(attempt, accept) && accept
             } else {
-                accept && (!layers.modal() || top_modal(tree, surface) == Some(content))
+                accept && (!layers.modal() || top_modal(tree, surface, content) == Some(content))
             };
             if accepted && !committed && live {
                 layers.guarded_revision = Some(revision);
@@ -874,8 +870,7 @@ impl BaseRuntime {
         }
         let live = tree.layer_surface(content) == Some(surface) && layer_live(tree, content);
         if layers.opening_generation.is_some() && !live {
-            layers.retired = requested
-                && (layers.modal() || !anchor_attached || layers.trigger != trigger_identity);
+            layers.retired = requested && (layers.modal() || layers.trigger != trigger_identity);
             layers.opening_generation = None;
         }
         if !requested {
@@ -905,7 +900,6 @@ impl BaseRuntime {
                 }));
         layers.anchor_hidden = requested
             && !layers.modal()
-            && anchor_attached
             && !layers.retired
             && trigger.is_some_and(|node| !anchor_visible(tree, surface, node));
         layers.requested_open = requested;
@@ -928,7 +922,7 @@ impl BaseRuntime {
             && available
             && !layers.retired
             && !layers.anchor_hidden
-            && (layers.modal() || anchor_attached)
+            && (layers.modal() || trigger.is_some())
         {
             let mut layer = layers.spec(tree, surface, content, trigger, safe);
             if layers.modal()
@@ -947,13 +941,16 @@ impl BaseRuntime {
                 {
                     let _ = tree.close_layer(content);
                 }
-                if tree.open_layer(surface, layer).is_ok() {
+                let opened = tree.open_layer(surface, layer);
+                if opened.is_ok() {
                     layers.opening_generation = Some(fret_core::TransactionId::allocate().0);
                     layers.trigger = trigger_identity;
                     if layers.hover_kind() {
                         layers.hover.shown_for = Duration::ZERO;
                         layers.hover.warm = Duration::ZERO;
                     }
+                } else if matches!(opened, Err(fret_core::TreeError::MountOverlayLimit(_))) {
+                    let _ = tree.park_layer(content);
                 }
             }
         } else {
@@ -990,12 +987,14 @@ impl BaseRuntime {
             || presented && layers.hover_kind() && layers.hover.shown_for < PATIENT_CLICK
             || !layers.hover.warm.is_zero();
         if moving {
-            self.timed.insert(id);
+            if self.timed.insert(tree, id, root) {
+                tree.request_anim_frame(root);
+            } else {
+                cancel_swipe(tree, &mut layers.swipe);
+                layers.recovery = None;
+            }
         } else {
             self.timed.remove(&id);
-        }
-        if moving {
-            tree.request_anim_frame(root);
         }
         if layers.modal() && presented && !live {
             self.validate_pending_layer_closes(tree, surface);
@@ -1032,7 +1031,6 @@ impl BaseRuntime {
         if self.in_flight_writes.is_empty() {
             return;
         }
-        let top = top_modal(tree, surface);
         let cancelled: SmallVec<[(ControlId, bool); 4]> = self
             .in_flight_writes
             .iter()
@@ -1049,7 +1047,9 @@ impl BaseRuntime {
                 let content = control.part(CONTENT);
                 let current = content
                     .is_some_and(|content| pending.matches_opening(tree, layers, surface, content));
-                let blocked = current && layers.modal() && content != top;
+                let blocked = current
+                    && layers.modal()
+                    && content.is_some_and(|node| top_modal(tree, surface, node) != Some(node));
                 (!current || blocked).then_some((id, blocked))
             })
             .collect();
@@ -1074,19 +1074,23 @@ impl BaseRuntime {
             .iter()
             .filter_map(|&id| {
                 let control = self.controls.get(id)?;
-                let Behavior::Layers(layers) = &control.behavior else {
-                    return None;
-                };
-                let trigger = control.part(TRIGGER)?;
                 let owner = tree.interaction_root(control.root);
                 if surface.is_some_and(|surface| owner != surface) {
                     return None;
                 }
+                let Behavior::Layers(layers) = &control.behavior else {
+                    return (self.detached_menu(tree, id) || self.detached_collection(tree, id))
+                        .then_some(id);
+                };
+                let trigger = control
+                    .part(TRIGGER)
+                    .filter(|&node| tree.kind(node).is_some());
                 (layers.presented(tree) != layers.opening_generation.is_some()
-                    || layers
-                        .trigger
-                        .is_some_and(|identity| identity != (trigger, tree.semantics_id(trigger)))
-                    || layers.anchor_hidden == anchor_visible(tree, owner, trigger))
+                    || layers.trigger.is_some_and(|identity| {
+                        Some(identity) != trigger.map(|node| (node, tree.semantics_id(node)))
+                    })
+                    || layers.anchor_hidden
+                        != trigger.is_some_and(|node| !anchor_visible(tree, owner, node)))
                 .then_some(id)
             })
             .collect();
@@ -1194,7 +1198,8 @@ impl BaseRuntime {
             return false;
         }
         let allowed = layers.presented(tree)
-            && (!layers.modal() || top_modal(tree, attempt.surface) == Some(attempt.root))
+            && (!layers.modal()
+                || top_modal(tree, attempt.surface, attempt.root) == Some(attempt.root))
             && (layers.dismiss_backdrop || attempt.reason != DismissReason::Backdrop);
         if allowed && layers.delegate_dismiss {
             if tree.resolve_dismiss_attempt(attempt, false) {
@@ -1310,15 +1315,16 @@ impl BaseRuntime {
         let attempts = if input.defer_dismissals {
             SmallVec::new()
         } else {
-            let authored = input
+            let authored: SmallVec<[_; 4]> = input
                 .tree
                 .surface_layers(input.surface)
-                .rfind(|layer| {
+                .filter(|layer| {
                     layer.kind == LayerKind::Modal && layer.dismiss_open_target.is_some()
                 })
-                .map(|layer| layer.root);
+                .map(|layer| layer.root)
+                .collect();
             input.tree.take_matching_dismiss_attempts(|attempt| {
-                Some(attempt.root) != authored
+                !authored.contains(&attempt.root)
                     && self.part_owner(attempt.root).is_some_and(|owner| {
                         matches!(self.controls[owner.control].behavior, Behavior::Layers(_))
                     })
@@ -1333,6 +1339,7 @@ impl BaseRuntime {
             }
         }
         let seat = input.event.seat();
+        consumed |= self.route_attached_context(input, seat);
         let mut ids: SmallVec<[ControlId; 8]> = self.timed.iter().copied().filter(|&id| {
             let control = &self.controls[id];
             matches!(&control.behavior, Behavior::Layers(layers) if layers.hover_kind() || layers.swipe.is_some())
@@ -1355,11 +1362,17 @@ impl BaseRuntime {
         .flatten()
         {
             for node in std::iter::successors(Some(target), |&node| input.tree.parent(node)) {
-                if let Some(id) = self.part_owner(node).map(|owner| owner.control)
-                    && matches!(self.controls[id].behavior, Behavior::Layers(_))
-                    && !ids.contains(&id)
+                for id in self
+                    .part_owner(node)
+                    .map(|owner| owner.control)
+                    .into_iter()
+                    .chain(self.part_decorators(node).iter().copied())
                 {
-                    ids.push(id);
+                    if matches!(self.controls[id].behavior, Behavior::Layers(_))
+                        && !ids.contains(&id)
+                    {
+                        ids.push(id);
+                    }
                 }
             }
         }
@@ -1377,7 +1390,7 @@ impl BaseRuntime {
             };
             if layers.swipe_enabled
                 && let Some(content) = content.filter(|&node| layer_live(input.tree, node))
-                && top_modal(input.tree, input.surface) == Some(content)
+                && top_modal(input.tree, input.surface, content) == Some(content)
                 && layers.release.is_none()
             {
                 let previous = layers.swipe;
@@ -1520,12 +1533,62 @@ impl BaseRuntime {
         consumed
     }
 
+    fn route_attached_context(&mut self, input: &mut RoutedInput<'_>, seat: SeatId) -> bool {
+        if !input.physical_pointer
+            || !matches!(
+                input.event,
+                InputEvent::PointerDown {
+                    button: PointerButton::Secondary,
+                    ..
+                }
+            )
+        {
+            return false;
+        }
+        let Some((target, id)) =
+            std::iter::successors(input.target, |&node| input.tree.parent(node)).find_map(|node| {
+                self.part_decorators(node).iter().copied().find_map(|id| {
+                    let control = &self.controls[id];
+                    (control.spec.kind == ControlKind::Popover
+                        && control.decorator_route.as_deref() == Some("context"))
+                    .then_some((node, id))
+                })
+            })
+        else {
+            return false;
+        };
+        if !input
+            .tree
+            .can_interact_for_seat(input.surface, seat, target, Interaction::Activate)
+        {
+            return false;
+        }
+        let source = input.source();
+        self.write_layer(
+            input.tree,
+            input.store,
+            LayerWrite {
+                id,
+                target,
+                surface: input.surface,
+                seat,
+                source,
+                open: true,
+                attempt: None,
+                reason: fret_core::ChangeReason::TriggerToggle,
+            },
+        )
+        .is_some()
+    }
+
     fn nearest_tooltip(&self, tree: &UiTree, target: NodeId) -> Option<ControlId> {
         std::iter::successors(Some(target), |&node| tree.parent(node)).find_map(|node| {
-            let owner = self.part_owner(node)?;
-            (owner.part == TRIGGER
-                && self.controls[owner.control].spec.kind == ControlKind::Tooltip)
-                .then_some(owner.control)
+            self.part_owner(node)
+                .filter(|owner| owner.part == TRIGGER)
+                .map(|owner| owner.control)
+                .into_iter()
+                .chain(self.part_decorators(node).iter().copied())
+                .find(|&id| self.controls[id].spec.kind == ControlKind::Tooltip)
         })
     }
 
@@ -1627,6 +1690,7 @@ impl BaseRuntime {
             matches!(&other.behavior, Behavior::Layers(peer) if peer.kind == layers.kind
                 && (peer.presented(tree) || !peer.hover.warm.is_zero()) && peer.warm_group == layers.warm_group)
                 && tree.interaction_root(other.root) == surface
+                && tree.same_interaction_mount(control.root, other.root)
         });
         let target = control.part(TRIGGER);
         let ready = focus.is_some()
@@ -1704,11 +1768,8 @@ fn layer_live(tree: &UiTree, node: NodeId) -> bool {
     tree.layers().contains(node) && !tree.pseudo_state(node).contains(P::EXITING)
 }
 
-fn top_modal(tree: &UiTree, surface: NodeId) -> Option<NodeId> {
-    tree.surface_layers(surface)
-        .rfind(|layer| {
-            layer.kind == LayerKind::Modal && tree.eligibility(layer.root).is_focus_eligible()
-        })
+fn top_modal(tree: &UiTree, surface: NodeId, target: NodeId) -> Option<NodeId> {
+    tree.active_modal_for(surface, target)
         .map(|layer| layer.root)
 }
 
@@ -1743,29 +1804,37 @@ fn in_layer_branch(
 }
 
 fn anchor_visible(tree: &UiTree, surface: NodeId, anchor: NodeId) -> bool {
+    if tree.interaction_root(anchor) != surface || !tree.is_available(anchor) {
+        return false;
+    }
     let Some(mut visible) = tree.visual_bounds(anchor) else {
-        return true;
+        return tree.local_bounds(anchor).is_none();
     };
-    if let Some([width, height]) = tree
+    if let Some(viewport) = tree
         .surface_mapping(surface)
-        .map(|mapping| mapping.logical_size())
-        .or_else(|| {
-            tree.placement_viewport(surface)
-                .map(|bounds| [bounds.width, bounds.height])
+        .map(|mapping| {
+            let [width, height] = mapping.logical_size();
+            fret_render::Rect::new(0.0, 0.0, width, height)
         })
+        .or_else(|| tree.placement_viewport(surface))
     {
-        let Some(clipped) = visible.intersection(fret_render::Rect::new(0.0, 0.0, width, height))
-        else {
+        let Some(clipped) = visible.intersection(viewport) else {
             return false;
         };
         visible = clipped;
     }
-    for parent in std::iter::successors(tree.parent(anchor), |&node| tree.parent(node))
-        .take_while(|&node| node != surface && !tree.layers().contains(node))
-    {
+    let parent = |node| {
+        (node != surface && !tree.layers().is_layer_root(node))
+            .then(|| tree.parent(node))
+            .flatten()
+    };
+    for parent in std::iter::successors(parent(anchor), |&node| parent(node)) {
         let axes = tree.clip_axes(parent);
         if axes.into_iter().any(|axis| axis)
-            && let Some(mut bounds) = tree.visual_bounds(parent)
+            && let Some(mut bounds) = tree
+                .scroll_viewport_rect(parent)
+                .and_then(|rect| tree.world_homography(parent)?.bounds(rect))
+                .or_else(|| tree.visual_bounds(parent))
         {
             if !axes[0] {
                 bounds.x = visible.x;

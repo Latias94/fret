@@ -2455,10 +2455,12 @@ impl BaseRuntime {
                         self.emit_control_action(
                             tree,
                             id,
-                            root,
-                            surface,
-                            seat,
-                            source,
+                            crate::EditOrigin {
+                                target: root,
+                                surface,
+                                seat,
+                                source,
+                            },
                             "activate",
                             Some(UiValue::from(key.as_str())),
                         )
@@ -2497,10 +2499,12 @@ impl BaseRuntime {
         self.emit_control_action(
             tree,
             id,
-            root,
-            surface,
-            seat,
-            source,
+            crate::EditOrigin {
+                target: root,
+                surface,
+                seat,
+                source,
+            },
             "expand",
             Some(payload),
         )
@@ -2736,10 +2740,12 @@ impl BaseRuntime {
                     .emit_control_action(
                         input.tree,
                         id,
-                        control.root,
-                        input.surface,
-                        seat,
-                        ChangeSource::Keyboard,
+                        crate::EditOrigin {
+                            target: control.root,
+                            surface: input.surface,
+                            seat,
+                            source: ChangeSource::Keyboard,
+                        },
                         "delete",
                         Some(UiValue::List(keys.into_iter().collect())),
                     )
@@ -2812,10 +2818,12 @@ impl BaseRuntime {
             self.emit_control_action(
                 input.tree,
                 id,
-                root,
-                input.surface,
-                seat,
-                source,
+                crate::EditOrigin {
+                    target: root,
+                    surface: input.surface,
+                    seat,
+                    source,
+                },
                 "expand",
                 Some(UiValue::Object(Arc::new(
                     [
@@ -3116,7 +3124,7 @@ impl BaseRuntime {
             && let Some(info) = view.row_info(&rename.key).filter(|info| !info.row.disabled)
             && let Some(edit) = tree.text_edit(rename.editor)
             && edit.draft() != info.row.label.as_str()
-            && let Some(&action) = control.actions.get(&("rename", control.root))
+            && let Some(&route) = control.actions.get(&("rename", control.root))
         {
             let payload = UiValue::Object(Arc::new(
                 [
@@ -3126,9 +3134,7 @@ impl BaseRuntime {
                 .into_iter()
                 .collect(),
             ));
-            let action = UiAction::Trigger {
-                source: rename.editor,
-                action,
+            let input = fret_core::input::AuthoredEventInput {
                 payload: Some(payload),
                 source_kind: ChangeSource::Keyboard,
                 seat: rename.seat,
@@ -3137,11 +3143,35 @@ impl BaseRuntime {
                 point: None,
                 command_context: None,
             };
-            if let Some(action) = view
-                .guard_action(tree, store, action)
-                .and_then(|action| view.validate_action(tree, action))
-            {
-                tree.emit_action(action);
+            match route {
+                fret_data::patch::EventRoute::Authored(_) => {
+                    route.dispatch(
+                        tree,
+                        control.root,
+                        rename.editor,
+                        &fret_core::EventKind::named("rename"),
+                        input,
+                    );
+                }
+                fret_data::patch::EventRoute::Legacy(action) => {
+                    let action = UiAction::Trigger {
+                        source: rename.editor,
+                        action,
+                        payload: input.payload,
+                        source_kind: input.source_kind,
+                        seat: input.seat,
+                        surface: input.surface,
+                        tx: input.tx,
+                        point: input.point,
+                        command_context: input.command_context,
+                    };
+                    if let Some(action) = view
+                        .guard_action(tree, store, action)
+                        .and_then(|action| view.validate_action(tree, action))
+                    {
+                        tree.emit_action(action);
+                    }
+                }
             }
         }
         self.cancel_tree_rename(tree, id, restore_focus);
@@ -3220,10 +3250,12 @@ impl BaseRuntime {
         self.emit_control_action(
             tree,
             id,
-            control.root,
-            surface,
-            seat,
-            source,
+            crate::EditOrigin {
+                target: control.root,
+                surface,
+                seat,
+                source,
+            },
             "drop",
             Some(tree_drop_value(&keys, target, zone)),
         )
@@ -3314,7 +3346,18 @@ impl BaseRuntime {
                 Some((id, control.root, *source_kind, value))
             });
         if let Some((id, root, source, value)) = drop {
-            self.emit_control_action(tree, id, root, surface, seat, source, "drop", Some(value));
+            self.emit_control_action(
+                tree,
+                id,
+                crate::EditOrigin {
+                    target: root,
+                    surface,
+                    seat,
+                    source,
+                },
+                "drop",
+                Some(value),
+            );
         }
     }
 
@@ -3370,6 +3413,9 @@ impl BaseRuntime {
             DragPayload::new(kind, tree.semantics_id(node))
         };
         payload.text = Some(key.clone());
+        if !self.timed.insert(tree, id, control.root) {
+            return;
+        }
         if payload.handles.len() > 1 {
             tree.set_drag_source(node, Some(payload.clone()));
         }
@@ -3382,7 +3428,6 @@ impl BaseRuntime {
             payload,
         });
         rows.register_drop_targets(tree, &view.model);
-        self.timed.insert(id);
     }
 
     fn update_tree_hover(&mut self, tree: &mut UiTree, id: ControlId) -> bool {
@@ -3438,7 +3483,7 @@ impl BaseRuntime {
             view.dwell = Duration::ZERO;
         }
         if armed || candidate.is_some() {
-            self.timed.insert(id);
+            let _ = self.timed.insert(tree, id, self.controls[id].root);
         } else {
             self.timed.remove(&id);
         }

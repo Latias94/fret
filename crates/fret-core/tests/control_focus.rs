@@ -76,6 +76,73 @@ fn pointer_focus_is_visible_on_text_editors_but_not_buttons() {
 }
 
 #[test]
+fn keep_prior_preserves_text_focus_and_preedit_while_pointer_activation_runs() {
+    use fret_core::{FocusMode, FocusOnPointer, input::PointerPhase};
+
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let editor = tree.spawn(
+        NodeKind::Text("draft".into()),
+        NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+    );
+    tree.append_child(root, editor).unwrap();
+    tree.set_text_input(editor, Some(Default::default()));
+    let tool = node(&mut tree, Some(root), true);
+    let icon = node(&mut tree, Some(tool), false);
+    for (id, bounds) in [
+        (root, Rect::new(0.0, 0.0, 140.0, 40.0)),
+        (editor, Rect::new(0.0, 0.0, 70.0, 40.0)),
+        (tool, Rect::new(80.0, 0.0, 60.0, 40.0)),
+        (icon, Rect::new(90.0, 0.0, 20.0, 20.0)),
+    ] {
+        tree.node_mut(id).unwrap().set_bounds(bounds).unwrap();
+    }
+    assert!(tree.set_focus_in(root, editor));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::ImePreedit {
+            text: "test".into(),
+            selection_utf16: None,
+        },
+        Default::default(),
+    );
+    let marked = tree.marked_range_utf16(editor);
+    assert!(marked.is_some());
+    tree.set_focus_on_pointer(tool, FocusOnPointer::KeepPrior);
+    tree.set_click_action(tool, Some(ActionId(45)));
+    let click = |tree: &mut UiTree| {
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            let response = tree.dispatch(
+                root,
+                phase.at(PointerId::Mouse, [100.0, 10.0]),
+                Default::default(),
+            );
+            assert_eq!(response.target, Some(icon));
+        }
+    };
+    click(&mut tree);
+    assert_eq!(tree.focused(), Some(editor));
+    assert_eq!(tree.marked_range_utf16(editor), marked);
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(45),
+            ..
+        }]
+    ));
+
+    assert!(tree.set_focus_in(root, tool));
+    assert_eq!(tree.focused(), Some(tool));
+    assert!(tree.set_focus_in(root, editor));
+    tree.set_focus_on_pointer(tool, FocusOnPointer::Default);
+    click(&mut tree);
+    assert_eq!(tree.focused(), Some(tool));
+}
+
+#[test]
 fn routing_trace_reports_pointer_filters_clips_modal_focus_and_ime_ownership() {
     use fret_core::{
         ClipPath, DispatchOptions, RoutingEvent, RoutingOutcome, RoutingReason, input::PointerPhase,

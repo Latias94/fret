@@ -18,37 +18,47 @@ template MenuChain {
         height: 160px
         flex-direction: "column"
         menu &first {
+            key: "first"
             height: 24px
             flex-shrink: 0
             box &first_trigger @part(trigger) {
+                key: "first_trigger"
                 width: 72px
                 height: 24px
                 aria-label: "File"
             }
             box &first_panel @part(content) {
+                key: "first_panel"
                 width: 72px
                 height: 48px
                 flex-direction: "column"
                 menu &second @part(entry) {
+                    key: "second"
                     box &second_trigger @part(trigger) {
+                        key: "second_trigger"
                         width: 72px
                         height: 24px
                         aria-label: "Recent"
                     }
                     box &second_panel @part(content) {
+                        key: "second_panel"
                         width: 72px
                         height: 48px
                         flex-direction: "column"
                         menu &third @part(entry) {
+                            key: "third"
                             box &third_trigger @part(trigger) {
+                                key: "third_trigger"
                                 width: 72px
                                 height: 24px
                                 aria-label: "Projects"
                             }
                             box &third_panel @part(content) {
+                                key: "third_panel"
                                 width: 72px
                                 height: 48px
                                 menu_item &leaf @part(entry) {
+                                    key: "leaf"
                                     width: 72px
                                     height: 24px
                                     aria-label: "Open"
@@ -60,11 +70,13 @@ template MenuChain {
             }
         }
         scroll_view &scroller {
+            key: "scroller"
             width: 400px
             height: 136px
             scroll-axis: "vertical"
             focusable: false
             box &scroll_content {
+                key: "scroll_content"
                 width: 400px
                 height: 360px
                 flex-shrink: 0

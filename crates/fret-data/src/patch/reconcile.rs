@@ -47,6 +47,19 @@ enum PatchError {
     Tree(#[from] fret_core::TreeError),
 }
 
+fn mount_limit_issue(error: fret_core::TreeError) -> ValidationIssue {
+    use crate::SandboxLimit;
+    match error {
+        fret_core::TreeError::MountOverlayLimit(max) => {
+            SandboxLimit::Overlays.issue(max, Span::default())
+        }
+        fret_core::TreeError::MountTimerLimit(max) => {
+            SandboxLimit::Timers.issue(max, Span::default())
+        }
+        error => PatchError::from(error).into(),
+    }
+}
+
 impl From<PatchError> for ValidationIssue {
     fn from(error: PatchError) -> Self {
         Self {
@@ -342,6 +355,9 @@ data_records! {
         virtual_viewports: FxHashMap<NodeId, (NodeId, ViewportOwner)>,
         virtual_rows: FxHashMap<NodeId, VirtualOccupancy>,
         virtual_dirty: bool,
+        attachment_handles: FxHashMap<super::attachments::Handle, NodeId>,
+        attachment_requests: Vec<(NodeId, super::attachments::Attachment)>,
+        decorators: Vec<super::DecoratorAttachment>,
     }
 }
 
@@ -478,6 +494,10 @@ impl MountedBlueprint {
         pub fn namespace(&self) -> &MountId = &self.namespace;
         pub(crate) fn sandbox(&self) -> Option<&Sandbox> = self.program.sandbox.as_ref();
         pub fn source_span(&self, id: NodeId) -> Option<Span> = Some(self.nodes.get(id)?.span);
+        pub fn decorator_attachments(&self) -> &[super::DecoratorAttachment] = &self.decorators;
+        /// Whether this node has a lexical subscriber path for the controller output.
+        pub fn has_controller_output(&self, id: NodeId, name: &str) -> bool =
+            self.controller_output_path(id, name).is_some();
         pub fn tag(&self, id: NodeId) -> Option<&str> = Some(self.nodes.get(id)?.tag.as_str());
         /// Resolves the write contract after template arguments and keyed row paths are projected.
         pub fn write_binding(&self, id: NodeId, property: &str) -> Option<fret_core::WriteBinding> = {
@@ -497,6 +517,14 @@ impl MountedBlueprint {
         /// Returns an event action after resolving its module and sandbox namespace.
         pub fn event_action(&self, id: NodeId, event: &EventKind) -> Option<ActionId> =
             self.nodes.get(id)?.event.actions.iter().find_map(|(name, action)| (name == event).then_some(*action));
+        /// Resolves the same live deferred route used by input dispatch, with legacy fallback.
+        pub fn event_route(&self, tree: &UiTree, id: NodeId, event: &EventKind) -> Option<super::EventRoute> = {
+            if self.tree_id() != tree.id() || !self.is_live_node(id) {
+                return None;
+            }
+            tree.authored_handler(id, event).map(super::EventRoute::Authored)
+                .or_else(|| self.event_action(id, event).map(super::EventRoute::Legacy))
+        };
         /// Returns this element's currently authored component part.
         pub fn part(&self, id: NodeId) -> Option<&str> = self.nodes.get(id)?.style.part.as_deref();
         /// Finds an explicitly declared host slot by ID. Repeated IDs resolve in slot order.
@@ -607,6 +635,43 @@ impl MountChanges {
 }
 
 impl MountedBlueprint {
+    fn controller_output_path(&self, id: NodeId, name: &str) -> Option<PathId> {
+        self.is_live_node(id).then_some(())?;
+        self.nodes
+            .get(id)?
+            .controller_outputs
+            .iter()
+            .find_map(|(key, path)| (key == name).then_some(*path))
+    }
+
+    /// Publishes an accepted, public value from the controller that owns this live node.
+    /// Consumers observe the new value when the store and mount next settle.
+    pub fn publish_controller_output(
+        &self,
+        store: &mut DataStore,
+        id: NodeId,
+        name: &str,
+        value: &UiValue,
+    ) -> bool {
+        if self.ensure_mounted(store).is_err() {
+            return false;
+        }
+        let Some(path) = self.controller_output_path(id, name) else {
+            return false;
+        };
+        if store
+            .public_value(path)
+            .and_then(UiValue::as_object)
+            .and_then(|fields| fields.get("value"))
+            == Some(value)
+        {
+            return false;
+        }
+        store.set(
+            path,
+            UiValue::Object(Arc::new([("value".into(), value.clone())].into())),
+        )
+    }
     pub(super) fn pool_defaults(&self, store: &mut DataStore) -> Option<Box<[(PathId, UiValue)]>> {
         store.pool_defaults(self.token)
     }
@@ -1257,6 +1322,10 @@ impl MountedBlueprint {
                     }
                 } else {
                     let _ = tree.park_layer(id);
+                    if matches!(opened, Err(fret_core::TreeError::MountOverlayLimit(_))) {
+                        self.layers.insert(id, Some(LayerRequest::Parked));
+                        return false;
+                    }
                 }
             }
             Some(LayerRequest::Parked) => {
@@ -1419,6 +1488,7 @@ impl MountedBlueprint {
         /// With tracking disabled, the mount is still removed but the delta is empty.
         /// A different owner or a retired mount also yields an empty delta.
         pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) -> MountDelta = {
+            self.decorators.clear();
             if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() { return MountDelta::default(); }
             let root = std::mem::take(&mut self.root);
             tree.uninstall_keymap(root);
@@ -1449,6 +1519,12 @@ impl MountedBlueprint {
             self.ensure_root(tree)?;
             let current_program = Arc::clone(&self.program);
             let program = replacement.as_ref().map_or(&current_program, |(program, _)| program);
+            let interaction_limits = replacement.is_some().then(|| program.sandbox.as_ref())
+                .flatten().map(|sandbox| sandbox.policy.limits);
+            if let Some(limits) = interaction_limits {
+                tree.check_mount_interaction_limits(self.root, limits.max_overlays, limits.max_timers)
+                    .map_err(mount_limit_issue)?;
+            }
             if replacement.is_some() {
                 program.validate_input_roles(&self.template, |role| store.has_input_role(self.token, role))?;
             }
@@ -1551,6 +1627,10 @@ impl MountedBlueprint {
             });
             *store.mount_sources_mut(self.token) = sources;
             let (desired, derived, keymap) = prepared?;
+            if let Some(limits) = interaction_limits {
+                tree.set_mount_interaction_limits(self.root, Arc::downgrade(&self.lifetime), limits.max_overlays, limits.max_timers)
+                    .map_err(mount_limit_issue)?;
+            }
             self.refresh_retired_layers(tree, store);
             let (mut presence_stats, reversing) = presence.as_deref_mut().map_or_else(Default::default, |settle| self.settle_presence(tree, store, settle));
             if let Some(themes) = themes { self.themes = themes; }
@@ -1591,7 +1671,29 @@ impl MountedBlueprint {
                 links.begin_rebuild();
             }
             let candidate = Arc::clone(program);
+            self.attachment_handles.clear();
+            self.attachment_requests.clear();
             self.reconcile(tree, store, self.root, (&candidate, desired), (false, false), &mut resets)?;
+            let previous_decorators = std::mem::take(&mut self.decorators);
+            self.decorators.extend(self.attachment_requests.drain(..).filter_map(|(decorator, attachment)| {
+                Some(super::DecoratorAttachment {
+                    decorator, primary: *self.attachment_handles.get(&attachment.target)?, route: attachment.route,
+                })
+            }));
+            if self.decorators != previous_decorators {
+                let changes = store.mount_changes_mut(self.token);
+                for edge in &self.decorators {
+                    changes.changed(edge.decorator);
+                }
+                for edge in previous_decorators {
+                    if self.is_live_node(edge.decorator) {
+                        changes.changed(edge.decorator);
+                    }
+                }
+            } else {
+                self.decorators = previous_decorators;
+            }
+            self.attachment_handles.clear();
             self.virtual_dirty = false;
             if let Some(keymap) = keymap {
                 tree.install_owned_keymap(self.root, keymap, Arc::downgrade(&self.lifetime));
@@ -1975,6 +2077,12 @@ impl MountedBlueprint {
                 self.node_instances.remove(id);
             }
             node.style.pseudo = tree.pseudo_state(id);
+            if let Some(endpoint) = item.attachment_endpoint.take() {
+                self.attachment_handles
+                    .extend(endpoint.handles.into_iter().map(|handle| (handle, id)));
+                self.attachment_requests
+                    .extend(endpoint.attachment.map(|attachment| (id, attachment)));
+            }
             let old = self.nodes.insert(id, node);
             let node = &mut self.nodes[id];
             if let Some(links) = &mut self.links {
@@ -2000,7 +2108,7 @@ impl MountedBlueprint {
                 store.mount_changes_mut(self.token),
             )?;
             sync_event(tree, id, &node.event, old.as_ref().map(|old| &old.event));
-            store.install_events(
+            let authored_route_changed = store.install_events(
                 tree,
                 id,
                 (self.token, &self.lifetime),
@@ -2008,6 +2116,9 @@ impl MountedBlueprint {
                 item.handlers.take(),
                 reset,
             );
+            if authored_route_changed || old.as_ref().is_some_and(|old| old.event != node.event) {
+                store.mount_changes_mut(self.token).changed(id);
+            }
             let changed = old.is_none_or(|old| {
                 node.effects = old.effects;
                 if !reset {
@@ -2018,6 +2129,9 @@ impl MountedBlueprint {
                 let retagged = old.tag != node.tag;
                 if retagged || old.style.part != node.style.part {
                     store.mount_changes_mut(self.token).part_changed(id);
+                }
+                if old.controller_outputs != node.controller_outputs {
+                    store.mount_changes_mut(self.token).changed(id);
                 }
                 reset
                     || retagged
@@ -2334,6 +2448,9 @@ accessors! {
             virtual_viewports: FxHashMap::default(),
             virtual_rows: FxHashMap::default(),
             virtual_dirty: false,
+            attachment_handles: FxHashMap::default(),
+            attachment_requests: Vec::new(),
+            decorators: Vec::new(),
             lifetime: Arc::new(()),
         };
         let themes = mounted.next_theme_stack(&program, store, &[]);
@@ -2476,6 +2593,25 @@ impl CompiledModule {
 
     pub fn custom_tags(&self) -> &[CustomTagSpec] {
         &self.custom_tags
+    }
+
+    /// Pins the descriptors available to this compiled module and its injected registries.
+    pub fn engine_schema_manifest(
+        &self,
+        engine_contract: u32,
+        pins: crate::schema::EngineRegistryPins,
+    ) -> std::result::Result<crate::schema::EngineSchemaManifest, crate::schema::DescriptorError>
+    {
+        use crate::schema::{BUILTIN_TAGS, DescriptorCatalog, EngineSchemaManifest};
+
+        let mut catalog = DescriptorCatalog::default();
+        for tag in BUILTIN_TAGS.iter().chain(&self.custom_tags) {
+            let descriptor = tag.authoring_descriptor().unwrap_or_else(|| {
+                tag.descriptor(tag.package.unwrap_or("fret"), engine_contract, tag.tag)
+            });
+            catalog.register(descriptor)?;
+        }
+        EngineSchemaManifest::from_catalog(engine_contract, &catalog, pins)
     }
 
     fn tag_semantics(&self, tag: &str) -> Option<fn() -> SemanticsNode> {

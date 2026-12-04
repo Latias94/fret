@@ -20,23 +20,27 @@ use fret_data::{
 const SKIN: &str = r#"
 @fret(1)
 
-action choose_reed() @host-action("choose_reed")
-action choose_folio() @host-action("choose_folio")
-action choose_etch() @host-action("choose_etch")
+action choose_reed(Bool) = "choose_reed"
+action choose_folio(Value) = "choose_folio"
+action choose_etch(Value) = "choose_etch"
 style (.reed:checked) {
     opacity: 0.8
 }
 template PaperMachine {
     box &paper {
+        key: "paper"
         width: 280px
         height: 220px
         flex-direction: "column"
         toggle &relay {
+            key: "relay"
             @TOGGLE@
             disabled: muted
             box &cradle {
+                key: "cradle"
                 height: 28px
                 text &reed @part(trigger) {
+                    key: "reed"
                     value: "Relay"
                     class: "reed"
                     aria-label: "Relay"
@@ -44,11 +48,13 @@ template PaperMachine {
             }
         }
         tabs &folios {
+            key: "folios"
             @TABS@
             box &spine @part(strip) {
                 flex-direction: "row"
                 height: 28px
                 box &amber @part(tab) {
+                    key: "amber"
                     item-key: "ink"
                     class: "leaf"
                     width: 80px
@@ -57,6 +63,7 @@ template PaperMachine {
                     }
                 }
                 box &alder @part(tab) {
+                    key: "alder"
                     item-key: "wax"
                     class: "leaf"
                     width: 80px
@@ -67,6 +74,7 @@ template PaperMachine {
             }
             box &reservoir {
                 box &inkwell @part(panel) {
+                    key: "inkwell"
                     item-key: "ink"
                     display: panel_style
                     height: 28px
@@ -76,6 +84,7 @@ template PaperMachine {
                     }
                 }
                 box &seal @part(panel) {
+                    key: "seal"
                     item-key: "wax"
                     height: 28px
                     text &stamp {
@@ -85,6 +94,7 @@ template PaperMachine {
             }
         }
         drag_number &caliper {
+            test-id: "caliper"
             @NUMBER@
             min: 0
             max: 100
@@ -92,11 +102,13 @@ template PaperMachine {
             box &pocket {
                 height: 32px
                 text_input &etch @part(input) {
+                    test-id: "etch"
                     class: "etched"
                     aria-label: "Gauge"
                     width: 100px
                 }
                 box &rail @part(handle) {
+                    key: "rail"
                     class: "grip"
                     width: 40px
                     height: 30px
@@ -104,6 +116,7 @@ template PaperMachine {
             }
         }
         box &ornament {
+            key: "ornament"
             opacity: ornament
             height: 10px
         }
@@ -117,9 +130,9 @@ const TWO_WAY: [&str; 3] = [
     r#"value <=> remote_caliper"#,
 ];
 const CONTROLLED: [&str; 3] = [
-    r#"value: remote_relay; on-change: "choose_reed""#,
-    r#"value: remote_folios; on-change: "choose_folio""#,
-    r#"value: remote_caliper + 0; on-change: "choose_etch""#,
+    r#"value: remote_relay; on change(v) => emit choose_reed(v)"#,
+    r#"value: remote_folios; on change(v) => emit choose_folio(v)"#,
+    r#"value: remote_caliper; on change(v) => emit choose_etch(v)"#,
 ];
 const LOCAL: [&str; 3] = [
     "default-value: false",
@@ -206,7 +219,13 @@ impl Harness {
     fn node(&self, key: &str) -> NodeId {
         self.mount
             .live_nodes()
-            .find(|&node| self.tree.key(node) == Some(key))
+            .find(|&node| {
+                self.tree.key(node) == Some(key)
+                    || self
+                        .tree
+                        .semantic_node(node)
+                        .is_some_and(|semantics| semantics.test_id.as_deref() == Some(key))
+            })
             .unwrap()
     }
 
@@ -865,8 +884,10 @@ fn pooled_local_port_reads_the_new_rows_default_after_recycle() {
         template Row {
             state checked: Bool = false
             toggle &row_toggle {
+                key: "row_toggle"
                 default-value: checked
                 box &row_trigger @part(trigger) {
+                    key: "row_trigger"
                     width: 20px
                     height: 20px
                 }
@@ -987,6 +1008,38 @@ fn number_text_settles_one_frame_and_restores_on_late_rejection() {
     assert_eq!(state.issue(), Some(&WriteIssue::Rejected(rejection)));
     assert_ne!(state.edit_key(), Some(edit));
     assert_eq!(ui.text(), "0070");
+}
+
+#[test]
+fn focused_numeric_drafts_survive_controlled_updates_and_commit_on_blur() {
+    let mut ui = Harness::new(&skin(CONTROLLED), defaults());
+    for (text, observed) in [("-", 19.0), ("0.", 20.0), ("0.0", 21.0)] {
+        ui.type_number(text);
+        ui.set("remote_caliper", UiValue::F64(observed));
+        ui.flush();
+        assert_eq!(
+            ui.state("caliper").accepted_value(),
+            &UiValue::F64(observed)
+        );
+        assert_eq!(ui.state("caliper").draft_text(), Some(text));
+        assert_eq!(ui.text(), text);
+        assert_eq!(ui.tree.text_edit(ui.node("etch")).unwrap().draft(), text);
+    }
+    let bounds = ui.tree.visual_bounds(ui.node("reed")).unwrap();
+    ui.dispatch(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        point: [bounds.x + 2.0, bounds.y + 2.0],
+        button: PointerButton::Primary,
+    });
+    assert_ne!(ui.tree.focused(), Some(ui.node("etch")));
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    assert!(matches!(
+        actions.as_slice(),
+        [UiAction::Trigger {
+            payload: Some(UiValue::F64(0.0)),
+            ..
+        }]
+    ));
 }
 
 #[test]
@@ -1789,7 +1842,7 @@ fn drag_number_formats_units_and_steps_through_pointer_keyboard_and_scrub() {
     let source = skin(LOCAL)
         .replace("default-value: 10", "default-value: 10.0")
         .replace("min: 0\n            max: 100\n            step: 2", "min: 0\n            max: 100\n            step: 2\n            precision: 2\n            unit: \"mm\"\n            hide-scrub-cursor: true")
-        .replace("box &rail @part(handle)", "button &less @part(decrease) { width: 24px; height: 30px }\n                button &more @part(increase) { width: 24px; height: 30px }\n                box &rail @part(handle)");
+        .replace("box &rail @part(handle)", "button &less @part(decrease) { key: \"less\"; width: 24px; height: 30px }\n                button &more @part(increase) { key: \"more\"; width: 24px; height: 30px }\n                box &rail @part(handle)");
     let mut ui = Harness::new(&source, defaults());
     assert_eq!(ui.text(), "10.00 mm");
     let center = |ui: &Harness, key| {

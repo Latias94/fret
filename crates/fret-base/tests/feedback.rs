@@ -17,7 +17,7 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 const QUARRY: &str = r#"
 @fret(1)
 
-action request_gate() @host-action("request_gate")
+action request_gate(Bool) @host-action("request_gate")
 action seal_record() @host-action("seal_record")
 style (.stone[data-state="open"]) {
     opacity: 0.9
@@ -27,15 +27,15 @@ template Quarry {
         width: 420px
         height: 340px
         flex-direction: "column"
-        dialog &gate {
+        dialog &gate { key: "gate";
             open: gate_open
-            on-open-change: "request_gate"
-            box &lever @part(trigger) {
+            on open-change(open) => emit request_gate(open)
+            box &lever @part(trigger) { key: "lever";
                 width: 40px
                 height: 24px
                 aria-label: "Open gate"
             }
-            box &alcove @part(content) {
+            box &alcove @part(content) { key: "alcove";
                 width: 120px
                 height: 74px
                 class: "stone"
@@ -46,7 +46,7 @@ template Quarry {
                 }
             }
         }
-        alert_dialog &warning {
+        alert_dialog &warning { key: "warning";
             dismiss-on-backdrop: true
             box @part(trigger) {
                 width: 40px
@@ -55,7 +55,7 @@ template Quarry {
             box @part(content) {
                 width: 120px
                 height: 72px
-                button &seal {
+                button &seal { key: "seal";
                     value: "Apply"
                     width: 42px
                     height: 24px
@@ -68,7 +68,7 @@ template Quarry {
                 }
             }
         }
-        sheet &docket {
+        sheet &docket { key: "docket";
             side: "left"
             box @part(trigger) {
                 width: 40px
@@ -83,7 +83,7 @@ template Quarry {
                 }
             }
         }
-        drawer &trough {
+        drawer &trough { key: "trough";
             side: "bottom"
             box @part(trigger) {
                 width: 40px
@@ -98,7 +98,7 @@ template Quarry {
                 }
             }
         }
-        popover &sample {
+        popover &sample { key: "sample";
             box @part(trigger) {
                 width: 40px
                 height: 24px
@@ -115,7 +115,7 @@ template Quarry {
         box {
             flex-direction: "row"
             height: 32px
-            tooltip &grain {
+            tooltip &grain { key: "grain";
                 width: 100px
                 follow-cursor: true
                 box @part(trigger) {
@@ -131,7 +131,7 @@ template Quarry {
                     }
                 }
             }
-            hover_card &vein {
+            hover_card &vein { key: "vein";
                 width: 110px
                 placement-gap: 24
                 box @part(trigger) {
@@ -148,7 +148,7 @@ template Quarry {
                 }
             }
         }
-        toast_viewport &ledger {
+        toast_viewport &ledger { key: "ledger";
             width: 160px
             queue-capacity: 4
             peek-size: 6
@@ -212,7 +212,7 @@ template Quarry {
                 }
             }
         }
-        meter &grade {
+        meter &grade { key: "grade";
             value: level
             width: 90px
             height: 12px
@@ -229,7 +229,7 @@ template Quarry {
 const TIDEPOOL: &str = r#"
 @fret(1)
 
-action steer_hatch() @host-action("steer_hatch")
+action steer_hatch(Bool) @host-action("steer_hatch")
 action confirm_marker() @host-action("confirm_marker")
 style (.ripple[data-state="open"]) {
     opacity: 0.85
@@ -242,18 +242,18 @@ template Tidepool {
         box {
             height: 124px
             flex-direction: "column"
-            dialog &hatch {
+            dialog &hatch { key: "hatch";
                 open: gate_open
-                on-open-change: "steer_hatch"
+                on open-change(open) => emit steer_hatch(open)
                 box {
-                    box &rope @part(trigger) {
+                    box &rope @part(trigger) { key: "rope";
                         width: 48px
                         height: 22px
                         aria-label: "Open hatch"
                     }
                 }
                 box {
-                    box &cabin @part(content) {
+                    box &cabin @part(content) { key: "cabin";
                         width: 132px
                         height: 72px
                         class: "ripple"
@@ -267,7 +267,7 @@ template Tidepool {
                     }
                 }
             }
-            alert_dialog &buoy {
+            alert_dialog &buoy { key: "buoy";
                 dismiss-on-backdrop: true
                 box {
                     box @part(trigger) {
@@ -279,7 +279,7 @@ template Tidepool {
                     width: 116px
                     height: 70px
                     flex-direction: "column"
-                    button &marker {
+                    button &marker { key: "marker";
                         value: "Mark"
                         width: 48px
                         height: 24px
@@ -294,7 +294,7 @@ template Tidepool {
                     }
                 }
             }
-            sheet &sail {
+            sheet &sail { key: "sail";
                 side: "left"
                 box {
                     box @part(trigger) {
@@ -313,7 +313,7 @@ template Tidepool {
                     }
                 }
             }
-            drawer &locker {
+            drawer &locker { key: "locker";
                 side: "bottom"
                 box {
                     box @part(trigger) {
@@ -332,7 +332,7 @@ template Tidepool {
                     }
                 }
             }
-            popover &kelp {
+            popover &kelp { key: "kelp";
                 box {
                     box @part(trigger) {
                         width: 48px
@@ -356,7 +356,7 @@ template Tidepool {
             height: 34px
             box {
                 width: 102px
-                tooltip &shell {
+                tooltip &shell { key: "shell";
                     width: 98px
                     follow-cursor: true
                     text @part(trigger) {
@@ -375,7 +375,7 @@ template Tidepool {
                     }
                 }
             }
-            hover_card &coral {
+            hover_card &coral { key: "coral";
                 width: 110px
                 placement-gap: 24
                 box {
@@ -396,7 +396,7 @@ template Tidepool {
                 }
             }
         }
-        toast_viewport &rack {
+        toast_viewport &rack { key: "rack";
             width: 166px
             queue-capacity: 4
             peek-size: 6
@@ -482,7 +482,7 @@ template Tidepool {
             }
         }
         box {
-            meter &depth {
+            meter &depth { key: "depth";
                 value: level
                 width: 94px
                 height: 14px
@@ -946,6 +946,42 @@ fn drawer_swipe_cancel_and_capture_loss_preserve_open_intent() {
 }
 
 #[test]
+fn tooltip_description_composes_with_authored_description() {
+    let mut ui = Harness::from_source(
+        r##"
+        @fret(1)
+        template Main {
+            text &hint { key: "hint"; value: "Persistent description" }
+            tooltip &tip { key: "tip";
+                box &trigger @part(trigger) { key: "trigger";
+                    width: 60px
+                    height: 24px
+                    described-by: "#hint"
+                }
+                text @part(content) { value: "More detail"; width: 80px; height: 24px }
+            }
+        }
+        "##,
+        "Main",
+    );
+    let tooltip = ui.control("tip");
+    let trigger = ui.part(tooltip, "trigger");
+    let content = ui.part(tooltip, "content");
+    let hint = ui.tree.find_by_key(ui.root(), "hint").unwrap();
+    let point = ui.point(trigger);
+    ui.move_pointer(point);
+    ui.advance(500);
+    assert!(ui.open(tooltip));
+    assert!(
+        ui.tree
+            .semantic_node(trigger)
+            .unwrap()
+            .described_by_targets()
+            .eq([hint, content])
+    );
+}
+
+#[test]
 fn rich_hover_layers_keep_kind_local_warmth_follow_cursor_and_preserve_a_safe_path() {
     for skin in &SKINS {
         let mut ui = Harness::new(skin);
@@ -1027,7 +1063,7 @@ fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
             box {
                 width: 420px
                 height: 340px
-                hover_card &outer {
+                hover_card &outer { key: "outer";
                     delay-ms: 0
                     side: "right"
                     placement-gap: 16
@@ -1038,7 +1074,7 @@ fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
                     box @part(content) {
                         width: 65px
                         height: 54px
-                        hover_card &middle {
+                        hover_card &middle { key: "middle";
                             delay-ms: 0
                             side: "right"
                             placement-gap: 16
@@ -1049,7 +1085,7 @@ fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
                             box @part(content) {
                                 width: 65px
                                 height: 54px
-                                hover_card &inner {
+                                hover_card &inner { key: "inner";
                                     delay-ms: 0
                                     side: "right"
                                     placement-gap: 16
@@ -1060,7 +1096,7 @@ fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
                                     box @part(content) {
                                         width: 85px
                                         height: 64px
-                                        scroll_view &scroller {
+                                        scroll_view &scroller { key: "scroller";
                                             scroll-axis: "vertical"
                                             width: 80px
                                             height: 60px
@@ -1131,7 +1167,7 @@ fn outside_wheel_dismisses_layer_before_editing_drag_number() {
                 width: 420px
                 height: 340px
                 flex-direction: "column"
-                popover &popover {
+                popover &popover { key: "popover";
                     dismiss-on-wheel: true
                     box @part(trigger) {
                         width: 40px
@@ -1142,7 +1178,7 @@ fn outside_wheel_dismisses_layer_before_editing_drag_number() {
                         height: 30px
                     }
                 }
-                drag_number &number {
+                drag_number &number { key: "number";
                     default-value: 4
                     step: 2
                     width: 160px
@@ -1321,7 +1357,7 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
             @animation(track: "fade", frames: "fade", duration: 100.0ms, curve: "linear", phase: "exit")
         }
         template Main {
-            toast_viewport &deck {
+            toast_viewport &deck { key: "deck";
                 width: 160px
                 box @part(item) {
                     width: 140px
@@ -1469,8 +1505,8 @@ fn alert_dialog_rejects_a_candidate_with_the_safe_action_outside_content() {
     let invalid = QUARRY
         .replace("@part(safe-action)", "@part(name: inside_part)")
         .replace(
-            "alert_dialog &warning {",
-            r#"alert_dialog &warning {
+            "alert_dialog &warning { key: \"warning\";",
+            r#"alert_dialog &warning { key: "warning";
             box @part(name: outside_part)"#,
         );
     let error = ui

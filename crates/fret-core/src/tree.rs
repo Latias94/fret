@@ -372,6 +372,9 @@ records! {
     /// Errors produced by tree mutations.
     pub enum TreeError {
         #[error("invalid layer anchor, parent, or surface")] InvalidLayer,
+        #[error("mount overlay limit of {0} exceeded")] MountOverlayLimit(usize),
+        #[error("mount timer limit of {0} exceeded")] MountTimerLimit(usize),
+        #[error("mount interaction scope has retired")] MountRetired,
         #[error("widget registry belongs to a different tree")] ForeignTree,
         #[error("node does not exist")] MissingNode,
         #[error("cannot reparent a node beneath itself or its descendant")] CycleDetected,
@@ -873,8 +876,10 @@ impl UiTree {
     fn remove_detached_subtrees(&mut self, mut stack: SmallVec<[NodeId; 16]>) {
         let record_removals = self.removals.begin();
         while let Some(curr) = stack.pop() {
+            self.forget_mount_interaction_scope(curr);
             self.remove_visual_links(curr);
             self.retire_active_descendant(curr);
+            self.retire_control_descriptions(curr);
             self.a11y_changes.remove_node(curr);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);

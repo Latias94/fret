@@ -376,7 +376,6 @@ fn narrow_props() -> TagDescriptor {
 fn root_grants_check_narrowed_terminal_properties_across_wrappers() {
     let source = r#"@fret(1)
 state opacity: Number = 0.75
-action finish()
 template Leaf { forward root: Props<Paint>; pack_sink &face ...root; }
 template Wrapper { forward root: Props<Paint>; Leaf ...root }
 template Main { Wrapper { root { opacity: 0.75; } } }
@@ -393,9 +392,13 @@ template Main { Wrapper { root { opacity: 0.75; } } }
         "{error}"
     );
 
-    let event = source.replace("opacity: 0.75;", "on-click: \"finish\";");
-    let error = compile(&event).unwrap_err();
+    let layout = source.replace("opacity: 0.75;", "width: 50px;");
+    let error = compile(&layout).unwrap_err();
     assert!(error.message.contains("Props grants"), "{error}");
+
+    let event = source.replace("opacity: 0.75;", "on-click: \"finish\";");
+    let error = parse_native_blueprint(&event).unwrap_err();
+    assert!(error.message.contains("use an on handler"), "{error}");
 }
 
 #[test]

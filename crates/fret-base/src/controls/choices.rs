@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use fret_core::{
-    ActionId, ChangeSource, EventKind, FocusMode, InputEvent, KeyCode, KeyStroke, NodeId,
-    PointerButton, PointerId, PseudoState as P, SeatId, UiAction, UiTree,
+    ChangeSource, EventKind, FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton,
+    PointerId, PseudoState as P, SeatId, UiAction, UiTree,
     behaviors::{FocusScope, Interaction},
     input::{ControlKeys, CueTrigger, NavDirection, PointerCapture},
     semantics::{Orientation, SemanticsRole as Role},
@@ -77,10 +77,18 @@ const HOLD_STATUS: &[&str] = &[
     "data-progress",
     "data-active",
     "data-disabled",
+    "data-loading",
 ];
 const ORIENTATION: PropSpec =
     PropSpec::new("orientation", PropType::Enum(&["horizontal", "vertical"]));
 const ENTER: PropSpec = PropSpec::new("enter-activates", PropType::Bool);
+const LOADING: PropSpec = PropSpec::new("loading", PropType::Bool);
+const BUTTON_STATUS: &[&str] = &[
+    "data-state",
+    "data-invalid",
+    "data-disabled",
+    "data-loading",
+];
 const CHECKED: P = P::CHECKED.union(P::INDETERMINATE).union(P::INVALID);
 const ON_OFF: P = P::CHECKED.union(P::INVALID);
 const BOOL: ControlPortSpec = ControlPortSpec::value(PortKind::Bool);
@@ -94,15 +102,15 @@ pub(crate) const BUTTON: ControlSpec = ControlSpec {
     parts: &BUTTON_PARTS,
     ports: &[action_port(PRESS)],
     schema_parts: &schema_parts(BUTTON_PARTS),
-    properties: &[],
+    properties: &[LOADING],
     projections: &[
-        project(None, Role::Button, P::empty(), STATUS),
-        project(Some(TRIGGER), Role::Button, P::empty(), STATUS),
+        project(None, Role::Button, P::empty(), BUTTON_STATUS),
+        project(Some(TRIGGER), Role::Button, P::empty(), BUTTON_STATUS),
     ],
     focus_owner: Some(TRIGGER),
     active_descendant_target: None,
     keyed_parts: &[],
-    visual_outputs: STATUS,
+    visual_outputs: BUTTON_STATUS,
     parked_input_keepalive: false,
 };
 
@@ -112,6 +120,7 @@ pub(crate) const HOLD_BUTTON: ControlSpec = ControlSpec {
     parts: &TRIGGER_PARTS,
     schema_parts: &schema_parts(TRIGGER_PARTS),
     properties: &[
+        LOADING,
         PropSpec::new("hold-ms", PropType::Scalar),
         PropSpec::new("cancel-threshold", PropType::Scalar),
     ],
@@ -244,6 +253,7 @@ pub(crate) struct Choices {
     duplicates: FxHashSet<NodeId>,
     item_keys: Vec<smol_str::SmolStr>,
     last_switch: bool,
+    loading: bool,
     space_press: Option<SpacePress>,
     press_binding: PressBinding,
     hold_duration: Duration,
@@ -266,7 +276,7 @@ struct Hold {
     source: ChangeSource,
     generation: u32,
     identity: u64,
-    action: (NodeId, ActionId),
+    action: (NodeId, fret_data::patch::EventRoute),
     binding_version: u64,
     focused: bool,
     input: HoldInput,
@@ -287,7 +297,7 @@ struct SpacePress {
     target: NodeId,
     identity: u64,
     generation: u32,
-    action: Option<(NodeId, ActionId)>,
+    action: Option<(NodeId, fret_data::patch::EventRoute)>,
     binding_version: u64,
     stroke: KeyStroke,
 }
@@ -297,7 +307,8 @@ impl SpacePress {
         let Behavior::Choices(choices) = &control.behavior else {
             return false;
         };
-        self.generation == control.generation
+        !choices.loading
+            && self.generation == control.generation
             && self.binding_version == choices.press_binding.version
             && self.identity == tree.semantics_id(self.target)
             && button_trigger(control) == self.target
@@ -333,7 +344,8 @@ impl Hold {
         let Behavior::Choices(choices) = &control.behavior else {
             return false;
         };
-        self.generation == control.generation
+        !choices.loading
+            && self.generation == control.generation
             && self.binding_version == choices.press_binding.version
             && self.duration == choices.hold_duration
             && self.identity == tree.semantics_id(self.target)
@@ -398,6 +410,7 @@ impl Choices {
             item_keys: Vec::new(),
             last_switch: false,
             space_press: None,
+            loading: false,
             press_binding: PressBinding::default(),
             hold_duration: Duration::from_millis(600),
             cancel_threshold: 12.0,
@@ -414,6 +427,8 @@ impl Choices {
         self.enter_activates = prop("enter-activates")
             .as_bool()
             .unwrap_or(self.kind == ControlKind::Switch);
+        self.loading = matches!(self.kind, ControlKind::Button | ControlKind::HoldButton)
+            && prop("loading").as_bool().unwrap_or(false);
         let scalar = |name| {
             match prop(name) {
                 UiValue::F64(value) => Some(value),
@@ -690,21 +705,26 @@ impl Choices {
                 ..Default::default()
             };
             self.project_state(&mut projection, check);
-            projection.semantics.actions = activatable(match self.kind {
-                ControlKind::Button if standalone => {
-                    tree.can_interact_in(tree.interaction_root(trigger), trigger, Interaction::Edit)
-                }
-                ControlKind::HoldButton | ControlKind::Button => {
-                    press_target(control, trigger).is_some()
-                        && tree.can_interact_in(
+            projection.semantics.actions = activatable(
+                !self.loading
+                    && match self.kind {
+                        ControlKind::Button if standalone => tree.can_interact_in(
                             tree.interaction_root(trigger),
                             trigger,
                             Interaction::Edit,
-                        )
-                }
-                ControlKind::CheckboxGroup => writable_members != 0,
-                _ => control.writable(),
-            });
+                        ),
+                        ControlKind::HoldButton | ControlKind::Button => {
+                            press_target(control, trigger).is_some()
+                                && tree.can_interact_in(
+                                    tree.interaction_root(trigger),
+                                    trigger,
+                                    Interaction::Edit,
+                                )
+                        }
+                        ControlKind::CheckboxGroup => writable_members != 0,
+                        _ => control.writable(),
+                    },
+            );
             if self.kind == ControlKind::CheckboxGroup {
                 projection
                     .semantics
@@ -812,6 +832,10 @@ impl Choices {
     }
 
     fn project_state(&self, projection: &mut Projection, check: Option<bool>) {
+        if self.loading {
+            projection.attr("data-loading", "true");
+            projection.semantics.properties_mut().busy = Some(true);
+        }
         match self.kind {
             ControlKind::Switch | ControlKind::Checkbox | ControlKind::CheckboxGroup => {
                 projection.pseudo.set(P::CHECKED, check == Some(true));
@@ -879,7 +903,10 @@ fn button_trigger(control: &ControlState) -> NodeId {
     control.part(TRIGGER).unwrap_or(control.root)
 }
 
-fn press_target(control: &ControlState, trigger: NodeId) -> Option<(NodeId, ActionId)> {
+fn press_target(
+    control: &ControlState,
+    trigger: NodeId,
+) -> Option<(NodeId, fret_data::patch::EventRoute)> {
     [trigger, control.root]
         .into_iter()
         .find_map(|node| Some((node, *control.actions.get(&(PRESS, node))?)))
@@ -894,13 +921,40 @@ fn emit_press(
     seat: SeatId,
     source: ChangeSource,
 ) -> Option<EditKey> {
-    let (owner, _) = press_target(control, target)?;
-    let start = tree.pending_actions().len();
-    tree.with_input_origin(surface, seat, |tree| {
-        tree.trigger_for_seat(owner, &EventKind::named(PRESS), source, seat)
-    });
-    let UiAction::Trigger { tx, .. } = tree.pending_actions().get(start)? else {
-        return None;
+    let (owner, route) = press_target(control, target)?;
+    let event = EventKind::named(PRESS);
+    let tx = match route {
+        fret_data::patch::EventRoute::Legacy(_) => {
+            let start = tree.pending_actions().len();
+            tree.with_input_origin(surface, seat, |tree| {
+                tree.trigger_for_seat(owner, &event, source, seat)
+            });
+            let UiAction::Trigger { tx, .. } = tree.pending_actions().get(start)? else {
+                return None;
+            };
+            *tx
+        }
+        fret_data::patch::EventRoute::Authored(_) => {
+            let tx = fret_core::TransactionId::allocate();
+            if !route.dispatch(
+                tree,
+                owner,
+                target,
+                &event,
+                fret_core::input::AuthoredEventInput {
+                    payload: None,
+                    source_kind: source,
+                    seat,
+                    surface: tree.surface_origin(surface),
+                    tx,
+                    point: None,
+                    command_context: None,
+                },
+            ) {
+                return None;
+            }
+            tx
+        }
     };
     Some(EditKey {
         control: id,
@@ -926,7 +980,9 @@ impl BaseRuntime {
         let Behavior::Choices(choices) = &control.behavior else {
             return None;
         };
-        if !tree.can_interact_for_seat(surface, seat, target, Interaction::Activate) {
+        if choices.loading
+            || !tree.can_interact_for_seat(surface, seat, target, Interaction::Activate)
+        {
             return None;
         }
         if choices.kind == ControlKind::Button && button_trigger(control) == target {
@@ -1018,6 +1074,20 @@ impl BaseRuntime {
         let Behavior::Choices(choices) = &control.behavior else {
             return;
         };
+        if choices.loading {
+            let trigger = button_trigger(control);
+            let presses: SmallVec<[_; 2]> = tree
+                .pointer_captures()
+                .filter_map(|(_, capture)| {
+                    (capture.button == PointerButton::Primary
+                        && within(tree, capture.target, trigger))
+                    .then_some(capture)
+                })
+                .collect();
+            for capture in presses {
+                let _ = tree.release_pointer_capture(capture.id, capture.target);
+            }
+        }
         if choices.hold.is_some_and(|hold| !hold.live(tree, control))
             || choices
                 .space_press
@@ -1125,6 +1195,23 @@ impl BaseRuntime {
         let tree = &mut *input.tree;
         let surface = input.surface;
         let source = tree.active_input_device_for_seat(seat).source();
+        if let InputEvent::PointerDown {
+            id: pointer,
+            button: PointerButton::Primary,
+            ..
+        } = *event
+            && let Some((id, target)) = input.target.and_then(|node| self.target(tree, node))
+            && let control = &self.controls[id]
+            && matches!(&control.behavior, Behavior::Choices(choices) if choices.loading)
+            && button_trigger(control) == target
+        {
+            if let Some(capture) = tree.pointer_capture(pointer)
+                && within(tree, capture.target, target)
+            {
+                let _ = tree.release_pointer_capture(pointer, capture.target);
+            }
+            return true;
+        }
         let mut consumed_cancel = false;
         let cancelled: SmallVec<[_; 2]> = self
             .timed
@@ -1142,21 +1229,25 @@ impl BaseRuntime {
                     .space_press
                     .as_ref()
                     .filter(|press| press.surface == surface);
-                let explicit = hold
-                    .is_some_and(|hold| hold.cancelled_by(tree, event, choices.cancel_threshold))
-                    || space.is_some()
-                        && seat == SeatId::PRIMARY
-                        && matches!(
-                            event,
-                            InputEvent::Cancel { .. }
-                                | InputEvent::KeyDown {
-                                    stroke: KeyStroke {
-                                        key: KeyCode::Escape,
-                                        ..
-                                    },
-                                    ..
-                                }
-                        );
+                let escape = matches!(
+                    event,
+                    InputEvent::Cancel { .. }
+                        | InputEvent::KeyDown {
+                            stroke: KeyStroke {
+                                key: KeyCode::Escape,
+                                ..
+                            },
+                            ..
+                        }
+                );
+                let outside_mount = escape
+                    && input
+                        .before
+                        .is_some_and(|focus| !tree.same_interaction_mount(focus, control.root));
+                let explicit = !outside_mount
+                    && (hold.is_some_and(|hold| {
+                        hold.cancelled_by(tree, event, choices.cancel_threshold)
+                    }) || space.is_some() && seat == SeatId::PRIMARY && escape);
                 consumed_cancel |= explicit;
                 explicit
                     || hold.is_some_and(|hold| !hold.live(tree, control))
@@ -1223,8 +1314,10 @@ impl BaseRuntime {
         }
         if down {
             if !repeat
+                && !choices.loading
                 && choices.space_press.is_none()
                 && tree.can_interact_in(surface, target, Interaction::Edit)
+                && self.timed.insert(tree, id, control.root)
             {
                 choices.space_press = Some(SpacePress {
                     surface,
@@ -1235,7 +1328,6 @@ impl BaseRuntime {
                     binding_version: choices.press_binding.version,
                     stroke: stroke.clone(),
                 });
-                self.timed.insert(id);
             }
             return true;
         }
@@ -1373,6 +1465,7 @@ impl BaseRuntime {
         };
         let seat = event.seat();
         if choices.kind != ControlKind::HoldButton
+            || choices.loading
             || choices.hold.is_some()
             || control.part(TRIGGER) != Some(target)
             || !tree.window_has_focus(surface)
@@ -1433,6 +1526,9 @@ impl BaseRuntime {
         if choices.kind != ControlKind::HoldButton || control.part(TRIGGER) != Some(target) {
             return (false, None);
         }
+        if choices.loading {
+            return (true, None);
+        }
         let Some(action) = press_target(control, target) else {
             return (true, None);
         };
@@ -1487,10 +1583,15 @@ impl BaseRuntime {
     }
 
     fn begin_hold(&mut self, tree: &mut UiTree, id: ControlId, hold: Hold) {
+        if !self.timed.insert(tree, id, self.controls[id].root) {
+            if let HoldInput::Pointer { id, .. } = hold.input {
+                let _ = tree.release_pointer_capture(id, hold.target);
+            }
+            return;
+        }
         if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
             choices.hold = Some(hold);
         }
-        self.timed.insert(id);
         tree.request_anim_frame(hold.target);
         self.project(tree, id);
     }
@@ -1536,7 +1637,10 @@ impl BaseRuntime {
         if !hold.live(tree, control) {
             self.end_hold(tree, id);
         } else if hold.elapsed < hold.duration {
-            hold.elapsed = hold.elapsed.saturating_add(elapsed).min(hold.duration);
+            hold.elapsed = hold
+                .elapsed
+                .saturating_add(elapsed.min(Duration::from_millis(50)))
+                .min(hold.duration);
             if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
                 choices.hold = Some(hold);
             }

@@ -1,6 +1,8 @@
 //! Strict lowering from the Native syntax tree into the shared blueprint compiler.
 
 mod body;
+mod material;
+mod output_cycles;
 mod styles;
 pub(crate) mod types;
 

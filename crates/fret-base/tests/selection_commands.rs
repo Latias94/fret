@@ -62,13 +62,13 @@ impl Skin {
     fn source(self, kind: &str, properties: &str) -> String {
         let opener = match kind {
             "select" | "command_palette" => format!(
-                r#"box &{} @part(trigger) {{ width: 100px; height: 30px; aria-label: "Open" }}"#,
+                r#"box &{0} @part(trigger) {{ key: "{0}"; width: 100px; height: 30px; aria-label: "Open" }}"#,
                 self.opener
             ),
             _ => String::new(),
         };
         let editor = format!(
-            r#"text_input &{} @part(input) {{ height: 36px; width: 130px; aria-label: "Find" }}"#,
+            r#"text_input &{0} @part(input) {{ key: "{0}"; height: 36px; width: 130px; aria-label: "Find" }}"#,
             self.editor
         );
         let outside = if matches!(kind, "combobox" | "autocomplete") {
@@ -91,6 +91,7 @@ impl Skin {
             let row = if kind == "command_palette" {
                 format!(
                     r#"box &{node} @part(option) {{
+                        key: "{node}"
                         height: 32px
                         text("") @part(option-label)
                         text("") @part(shortcut)
@@ -100,6 +101,7 @@ impl Skin {
             } else if self.nested {
                 format!(
                     r#"box &{node} @part(option) {{
+                        key: "{node}"
                         item-key: "{key}"
                         disabled: {disabled}
                         height: 32px
@@ -108,7 +110,7 @@ impl Skin {
                 )
             } else {
                 format!(
-                    r#"text &{node}("{label}") @part(option) {{ item-key: "{key}"; disabled: {disabled}; height: 32px }}"#
+                    r#"text &{node}("{label}") @part(option) {{ key: "{node}"; item-key: "{key}"; disabled: {disabled}; height: 32px }}"#
                 )
             };
             rows.push_str(&row);
@@ -117,17 +119,17 @@ impl Skin {
         if kind == "command_palette" {
             rows = format!(
                 r#"{editor}
-                box &{} @part(results) {{ flex-direction: "column"; {rows} }}"#,
+                box &{0} @part(results) {{ key: "{0}"; flex-direction: "column"; {rows} }}"#,
                 self.results
             );
         } else {
             rows = format!(
-                r#"box &{} @part(group) {{ aria-label: "Plants"; flex-direction: "column"; {rows} }}"#,
+                r#"box &{0} @part(group) {{ key: "{0}"; aria-label: "Plants"; flex-direction: "column"; {rows} }}"#,
                 self.group
             );
         }
         let content = format!(
-            r#"box &{} @part(content) {{ flex-direction: "column"; width: 150px; {rows} }}"#,
+            r#"box &{0} @part(content) {{ key: "{0}"; flex-direction: "column"; width: 150px; {rows} }}"#,
             self.content
         );
         let body = if self.nested {
@@ -152,10 +154,12 @@ template {template} {{
         height: 360px
         flex-direction: "column"
         box &{prior} {{
+            key: "{prior}"
             focusable: true
             height: 26px
         }}
         {kind} &{control} {{
+            key: "{control}"
             class: "{class}"
             {properties}
             width: 180px
@@ -719,7 +723,8 @@ fn virtual_listbox_reuses_mounts_and_retires_stale_actions_across_ten_thousand_r
     const ROWS: usize = 10_000;
     const SLOTS: usize = 32;
     let mut ui = Harness::new(
-        r#"@fret(1); template Spool { listbox &spool { box @part(content) } }"#,
+        r#"@fret(1)
+template Spool { listbox &spool { key: "spool"; box @part(content) } }"#,
         "Spool",
     );
     let module = parse_blueprint(

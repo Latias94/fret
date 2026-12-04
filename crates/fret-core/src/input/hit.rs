@@ -9,9 +9,14 @@ use smallvec::SmallVec;
 /// Refines a node's shape in coordinates relative to its untransformed top-left corner.
 pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
 
+enum Hit {
+    Body,
+    Slop,
+}
+
 impl UiTree {
     accessors! {
-        /// Hit-tests the tree and its layers in reverse paint order.
+        /// Hit-tests the tree in reverse paint order, resolving overlapping expanded targets by distance.
         pub fn hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.hit_test_with(root, point, None);
         pub fn hit_test_with(&self, root: NodeId, point: [f32; 2], filter: Option<&HitFilter<'_>>) -> Option<NodeId> =
             self.layer_hit::<false>(root, point, filter).0;
@@ -104,7 +109,16 @@ impl UiTree {
         let modal = if INSPECT {
             None
         } else {
-            self.active_modal(root).map(|layer| layer.root)
+            self.active_modal(root)
+        };
+        let scoped_shield = |target| {
+            self.interactive_layers(root).rfind(|layer| {
+                self.layer_mount(layer.root).is_some()
+                    && self.layer_matches_mount(*layer, Some(target))
+                    && layer.kind.traps_focus()
+                    && skipped_menu
+                        .is_none_or(|menu| self.layers().menu_group(layer.root) != Some(menu))
+            })
         };
         let mut shield = None;
         let mut menu_group = None;
@@ -127,12 +141,36 @@ impl UiTree {
             {
                 continue;
             }
-            if !INSPECT && layer.kind.traps_focus() {
+            let mount = self.layer_mount(layer.root);
+            if !INSPECT
+                && mount.is_some()
+                && (!self.interaction_mount_live(layer.root)
+                    || !self.layer_applies_at(layer.root, point)
+                    || modal.is_some_and(|modal| !self.layer_contains_hit(modal, layer.root)))
+            {
+                continue;
+            }
+            if !INSPECT && mount.is_none() && layer.kind.traps_focus() {
                 shield.get_or_insert(layer.root);
                 menu_group = self.layers().menu_group(layer.root);
             }
             if let Some(target) = hit(layer.root) {
-                return (Some(target), shield.or(modal).or(scope));
+                if !INSPECT && let Some(local) = scoped_shield(target) {
+                    if !self.layer_contains_hit(local, target) {
+                        continue;
+                    }
+                    return (
+                        Some(target),
+                        shield
+                            .or(modal.map(|layer| layer.root))
+                            .or(scope)
+                            .or(Some(local.root)),
+                    );
+                }
+                return (
+                    Some(target),
+                    shield.or(modal.map(|layer| layer.root)).or(scope),
+                );
             }
             if shield.is_some() && menu_group.is_none() {
                 break;
@@ -141,7 +179,15 @@ impl UiTree {
         if shield.is_some() {
             return (None, shield);
         }
-        (hit(root), scope)
+        let target = hit(root);
+        if !INSPECT
+            && let Some(local) = self
+                .mount_pointer_target(root, target, point)
+                .and_then(scoped_shield)
+        {
+            return (None, Some(local.root));
+        }
+        (target, scope)
     }
     pub(super) fn hit_branch<const INSPECT: bool>(
         &self,
@@ -163,7 +209,7 @@ impl UiTree {
         enum Visit {
             Branch(NodeId, Rect, TransformSpace),
             Sibling(NodeId, usize, [f32; 2], TransformSpace),
-            Target(NodeId, [f32; 2], Rect),
+            Target(NodeId, [f32; 2], Rect, TransformSpace),
         }
         let mut scope_path = SmallVec::<[NodeId; 16]>::new();
         if let Some(mut descendant) = scope {
@@ -174,6 +220,7 @@ impl UiTree {
         }
         let mut pending = SmallVec::<[Visit; 32]>::new();
         let mut siblings = SmallVec::<[(NodeId, usize); 16]>::new();
+        let mut nearest: Option<(NodeId, f64)> = None;
         let root_bounds = self.bounds(root)?;
         let has_clip_paths = !self.styles.clip_paths.is_empty();
         let world = self
@@ -203,9 +250,35 @@ impl UiTree {
                     }
                     continue;
                 }
-                Visit::Target(id, local, bounds) => {
-                    if self.hit_target::<INSPECT, TRACE>(id, local, bounds, filter, blocked) {
-                        return Some(id);
+                Visit::Target(id, local, bounds, world) => {
+                    let local_bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
+                    match self.hit_target::<INSPECT, TRACE>(
+                        id,
+                        local,
+                        local_bounds,
+                        filter,
+                        blocked,
+                    ) {
+                        Some(Hit::Body) => {
+                            // Ordinary hits preserve paint order. For overlapping expanded
+                            // targets, a hit on the original shape has zero distance.
+                            return Some(if self.styles.hit_slops.contains_key(id) {
+                                id
+                            } else {
+                                nearest.map_or(id, |(target, _)| target)
+                            });
+                        }
+                        Some(Hit::Slop) => {
+                            let distance = if local_bounds.contains(local[0], local[1]) {
+                                0.0
+                            } else {
+                                distance_to_bounds(point, bounds, world)
+                            };
+                            if nearest.is_none_or(|(_, best)| distance < best) {
+                                nearest = Some((id, distance));
+                            }
+                        }
+                        None => {}
                     }
                     continue;
                 }
@@ -214,7 +287,7 @@ impl UiTree {
             if if INSPECT {
                 !eligibility.is_inspectable()
             } else {
-                !eligibility.is_pointer_branch()
+                !eligibility.is_pointer_branch() || self.is_expired_mount_root(id)
             } {
                 if TRACE
                     && self.styles.flags[id].pointer_filter == PointerFilter::IgnoreTree
@@ -254,8 +327,7 @@ impl UiTree {
                 && let Some(layout_point) = layout_point
             {
                 let local = [layout_point[0] - origin[0], layout_point[1] - origin[1]];
-                let local_bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
-                pending.push(Visit::Target(id, local, local_bounds));
+                pending.push(Visit::Target(id, local, bounds, world));
             }
             if self.child_clip_shape(id, bounds).is_some_and(|shape| {
                 !layout_point.is_some_and(|point| {
@@ -288,7 +360,7 @@ impl UiTree {
                 pending.push(Visit::Sibling(id, self.children(id).len(), origin, space));
             }
         }
-        None
+        nearest.map(|(id, _)| id)
     }
 
     fn hit_target<const INSPECT: bool, const TRACE: bool>(
@@ -298,16 +370,17 @@ impl UiTree {
         bounds: Rect,
         filter: Option<&HitFilter<'_>>,
         blocked: &impl Fn(NodeId, RoutingReason),
-    ) -> bool {
+    ) -> Option<Hit> {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
-            return false;
+            return None;
         }
         let inside = bounds.contains(local[0], local[1]);
         if INSPECT {
-            return inside;
+            return inside.then_some(Hit::Body);
         }
         let size = [bounds.width, bounds.height];
         let corners = self.styles.visual[id].corners;
+        let body = inside && rounded_hit(corners, size, local);
         let hit = if let Some(&edges) = self.styles.hit_slops.get(id) {
             let slop = self.resolve_hit_slop(id, edges, bounds);
             let [x, y] = [
@@ -321,17 +394,46 @@ impl UiTree {
                         .bounds(id)
                         .is_some_and(|rect| self.visible_rect(id, rect).is_some()))
         } else {
-            inside && rounded_hit(corners, size, local)
+            body
         };
         if !hit {
-            return false;
+            return None;
         }
         let accepted = filter.is_none_or(|filter| filter(id, local));
         if TRACE && !accepted {
             blocked(id, RoutingReason::PointerFilter);
         }
-        accepted
+        accepted.then_some(if body { Hit::Body } else { Hit::Slop })
     }
+}
+
+fn distance_to_bounds([x, y]: [f32; 2], bounds: Rect, world: TransformSpace) -> f64 {
+    let left = bounds.x;
+    let top = bounds.y;
+    let right = left + bounds.width;
+    let bottom = top + bounds.height;
+    if world == TransformSpace::IDENTITY {
+        let dx = f64::from((left - x).max(x - right).max(0.0));
+        let dy = f64::from((top - y).max(y - bottom).max(0.0));
+        return dx * dx + dy * dy;
+    }
+    let vertices = [[left, top], [right, top], [right, bottom], [left, bottom]]
+        .map(|point| world.point(point));
+    (0..4)
+        .filter_map(|index| {
+            let [ax, ay] = vertices[index]?.map(f64::from);
+            let [bx, by] = vertices[(index + 1) % 4]?.map(f64::from);
+            let (dx, dy) = (bx - ax, by - ay);
+            let (px, py) = (f64::from(x) - ax, f64::from(y) - ay);
+            let length_squared = dx * dx + dy * dy;
+            let t = if length_squared > 0.0 {
+                ((px * dx + py * dy) / length_squared).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Some((px - t * dx).powi(2) + (py - t * dy).powi(2))
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 // Find the nearest point to the shape's center reachable within the slop on this axis.

@@ -246,10 +246,11 @@ fn authored_context_menu_inherits_the_hit_row_over_the_event_anchor() {
     let source = r#"
         @fret(1)
 
+        action show()
         template Main {
             box &pane {
                 command-context { document: "doc-a" }
-                on-context-menu: "show"
+                on context-menu => emit show()
                 box &row {
                     command-context { target: 42 }
                 }
@@ -294,9 +295,11 @@ fn authored_context_menu_inherits_the_hit_row_over_the_event_anchor() {
         )
         .consumed
     );
-    assert!(tree.pending_actions().iter().any(|action| matches!(action,
-        UiAction::Trigger { source, command_context: Some(context), .. }
+    let actions = store.drain_actions(&mut tree);
+    assert!(actions.iter().any(|action| matches!(action,
+        UiAction::Trigger { source, action, command_context: Some(context), .. }
         if *source == pane && context.target() == row
+            && store.action_interner().resolve(*action) == Some("show")
     )));
     assert!(store.set(open, UiValue::Bool(true)));
     mount.flush(&mut tree, &mut store).unwrap();

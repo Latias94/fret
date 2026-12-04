@@ -44,6 +44,13 @@ const OPEN_PORT: ControlPortSpec = ControlPortSpec {
 };
 const NUMBER_PORT: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
 const TAB_PORT: ControlPortSpec = ControlPortSpec::value(PortKind::String);
+const PRESS_EVENT: ControlPortSpec = ControlPortSpec {
+    name: "press",
+    kind: PortKind::Action,
+    phase: PortPhase::Value,
+    default_prop: None,
+    request_action: None,
+};
 const OVERLAY_PROPERTIES: &[PropSpec] = &[
     OPEN_PORT.value_properties()[0],
     OPEN_PORT.value_properties()[1],
@@ -70,6 +77,10 @@ fn data_table_descriptor() -> TagDescriptor {
         viewport: "root".into(),
         topology: AdapterTopology::Fixed,
         capacity: 4,
+        dimensions: 1,
+        row_type: Some("Any".into()),
+        cell_type: None,
+        writable_fields: Default::default(),
         reset: "row-reset".into(),
         lease: "row-lease".into(),
     });
@@ -77,8 +88,9 @@ fn data_table_descriptor() -> TagDescriptor {
 }
 
 const TAGS: &[CustomTagSpec] = &[
-    CustomTagSpec::new("base_button", &[]),
+    CustomTagSpec::new("base_button", &[]).with_control_metadata(&[PRESS_EVENT], &[]),
     CustomTagSpec::new("hold_button", &[])
+        .with_control_metadata(&[PRESS_EVENT], &[])
         .with_parts(&[PartSpec::required("trigger")])
         .with_properties(&[
             PropSpec::new("hold-ms", PropType::Scalar),
@@ -154,11 +166,26 @@ const TAGS: &[CustomTagSpec] = &[
             PropSpec::new("dirty", PropType::Bool),
         ])
         .with_control_metadata(&[TAB_PORT], &[])
-        .with_value_events(&[("close", "RowKey")]),
+        .with_value_events(&[("close", "TabCloseRequest")])
+        .with_record_types(tab_event_types),
     CustomTagSpec::new("radial_menu", &[])
         .with_parts(&[PartSpec::at_least("item", 0)])
         .with_properties(&[PropSpec::new("deadzone", PropType::Length)]),
 ];
+
+fn tab_event_types() -> Vec<fret_data::schema::TypeDescriptor> {
+    vec![fret_data::schema::TypeDescriptor {
+        id: "TabCloseRequest".into(),
+        codec: "record".into(),
+        fields: vec![fret_data::schema::FieldDescriptor {
+            key: "key".into(),
+            kind: "RowKey".into(),
+            required: true,
+            nullable: false,
+            writable: false,
+        }],
+    }]
+}
 
 const PALETTE_TOKENS: &str = r##"
     accent.active: #884444; accent.hover: #b66655; accent.primary: #9b483c; accent.subtle: #c28275;
@@ -1260,14 +1287,40 @@ fn dock_tabs_keep_keyed_close_and_dirty_parts() {
         Color::from_hex("#f4e2cf").unwrap()
     );
 
-    let request_key = scene.store.path("request.key");
     let close_key = scene.prop(close, "item-key").expect("keyed close part");
-    assert!(scene.store.set(request_key, close_key));
-    scene.emit(
-        tabs,
-        EventKind::named("close"),
-        "fret-ui-studio.dock.close",
-        Some("logs".into()),
+    let event = EventKind::named("close");
+    let route = scene
+        .mounted
+        .event_route(&scene.tree, tabs, &event)
+        .unwrap();
+    let surface = scene.tree.surface_origin(scene.mounted.root());
+    assert!(
+        route.dispatch(
+            &mut scene.tree,
+            tabs,
+            close,
+            &event,
+            fret_core::input::AuthoredEventInput {
+                source_kind: ChangeSource::Programmatic,
+                seat: fret_core::SeatId::PRIMARY,
+                surface,
+                tx: fret_core::TransactionId::allocate(),
+                point: None,
+                command_context: None,
+                payload: Some(UiValue::Object(
+                    [("key".into(), close_key)]
+                        .into_iter()
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                        .into()
+                )),
+            }
+        )
+    );
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { source, action, payload: Some(payload), .. }]
+        if *source == close && payload.as_str() == Some("logs")
+            && scene.store.action_interner().resolve(*action) == Some("fret-ui-studio.dock.close"))
     );
 }
 

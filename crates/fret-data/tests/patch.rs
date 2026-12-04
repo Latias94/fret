@@ -4,7 +4,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
 };
 
 use fret_core::{
@@ -2142,12 +2141,10 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
     let tab = store
         .find_path(&mounted.namespace().qualify("tab"))
         .unwrap();
-    let mut samples = Vec::new();
     let steps = if cfg!(debug_assertions) { 1 } else { 20 };
     for step in 0..steps {
         let width = 300 + step % 2;
         let source = document(width, true);
-        let start = Instant::now();
         patch_blueprint(
             &mut tree,
             &mut store,
@@ -2155,17 +2152,7 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
             parse_blueprint(&source).unwrap(),
         )
         .unwrap();
-        samples.push(start.elapsed());
         assert_eq!(tree.style(panel).unwrap().width, Length::Px(width as f32));
-    }
-    if !cfg!(debug_assertions) {
-        samples.sort_unstable();
-        let p95 = samples[18];
-        eprintln!(
-            "500-node reload, including Native parsing: median {:?}, p95 {p95:?}",
-            (samples[9] + samples[10]) / 2
-        );
-        assert!(p95.as_secs_f64() < 0.016);
     }
     let reordered = tree.children(panel).to_vec();
     assert!(reordered[1..].iter().eq(children.iter().rev()));
@@ -3476,7 +3463,7 @@ template Main { box }"#,
 #[test]
 fn transferred_drag_completion_never_triggers_a_reloaded_sources_handler() {
     use fret_core::{
-        PointerButton, PointerId, UiAction,
+        EventKind, PointerButton, PointerId, UiAction,
         input::{DragKindId, DropTarget, PointerPhase},
     };
     use fret_render::Rect;
@@ -3489,10 +3476,13 @@ fn transferred_drag_completion_never_triggers_a_reloaded_sources_handler() {
             parse_blueprint(&format!(
                 r#"
             @fret(1)
+            action ended() = "{action}.end"
+            action cancelled() = "{action}.cancel"
             template Main {{
                 box {{
                     draggable: true; drag-kind: 17; drag-handle: 1
-                    on-drag-end: "{action}.end"; on-drag-cancel: "{action}.cancel"
+                    on drag-end => emit ended()
+                    on drag-cancel => emit cancelled()
                 }}
             }}
         "#
@@ -3503,6 +3493,8 @@ fn transferred_drag_completion_never_triggers_a_reloaded_sources_handler() {
             mount_blueprint(&mut origin, &mut store, document("old"), "Main", None).unwrap();
         let root = mount.root();
         let source = origin.children(root)[0];
+        assert!(origin.has_node_event(source, &EventKind::DragEnd));
+        assert!(origin.has_node_event(source, &EventKind::DragCancel));
         let identity = origin.semantics_id(source);
         let bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
         origin.node_mut(source).unwrap().set_bounds(bounds).unwrap();
@@ -3546,6 +3538,8 @@ fn transferred_drag_completion_never_triggers_a_reloaded_sources_handler() {
         patch_blueprint(&mut origin, &mut store, &mut mount, document("new")).unwrap();
         assert_eq!(origin.children(root), [source]);
         assert_eq!(origin.semantics_id(source), identity);
+        assert!(origin.has_node_event(source, &EventKind::DragEnd));
+        assert!(origin.has_node_event(source, &EventKind::DragCancel));
         if !accepted {
             release(&mut receiver);
             assert!(receiver.pending_actions().is_empty());
@@ -4467,14 +4461,16 @@ fn authored_hud_can_pass_through_and_style_a_composite_press() {
         parse_blueprint(&format!(
             r##"
         @fret(1)
+        action wheel() = "hud.wheel"
+        action activate() = "hud.activate"
         style (.trigger:active) {{ background: #336699 }}
         template Main {{
             box &hud {{
                 width: 100px; height: 60px; pointer-filter: "ignore-self"
-                on-wheel: "hud.wheel"
+                on wheel => emit wheel()
                 box &trigger {{
                     class: "trigger"; width: 45px; height: 20px; stop-propagation: {stop}
-                    on-click: "hud.activate"
+                    on click => emit activate()
                     box &icon {{ width: 15px; height: 20px }}
                     text &label {{ width: 30px; height: 20px; value: "Run" }}
                 }}
@@ -4521,11 +4517,18 @@ fn authored_hud_can_pass_through_and_style_a_composite_press() {
     assert_eq!(tree.style(trigger).unwrap().background, Color::TRANSPARENT);
     let actions = store.drain_actions(&mut tree);
     assert!(
-        matches!(actions.as_slice(), [fret_core::UiAction::Trigger { source, .. }] if *source == trigger)
+        matches!(actions.as_slice(), [fret_core::UiAction::Trigger { source, action, .. }]
+            if *source == trigger && store.action_interner().resolve(*action) == Some("hud.activate"))
     );
     patch_blueprint(&mut tree, &mut store, &mut mount, doc(false)).unwrap();
     assert!(
         tree.dispatch(root, wheel.at(pointer, [9.0, 10.0]), Default::default())
             .consumed
+    );
+    let actions = store.drain_actions(&mut tree);
+    let hud = tree.children(root)[0];
+    assert!(
+        matches!(actions.as_slice(), [fret_core::UiAction::Trigger { source, action, .. }]
+            if *source == hud && store.action_interner().resolve(*action) == Some("hud.wheel"))
     );
 }

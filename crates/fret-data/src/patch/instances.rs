@@ -162,19 +162,31 @@ impl AuthoredSites {
     }
 
     pub(super) fn compile(program: &CompiledModule) -> Option<Self> {
-        fn needs_sites(nodes: &[BlueprintNode]) -> bool {
+        fn needs_sites(program: &CompiledModule, nodes: &[BlueprintNode]) -> bool {
             nodes.iter().any(|node| {
                 matches!(
                     node.tag.as_str(),
                     "state" | "computed" | "out" | "provide" | "tokens" | "on"
                 ) || node.prop("theme").is_some()
-                    || needs_sites(&node.children)
+                    || program.source.native
+                        && node.text("@handle").is_some()
+                        && program
+                            .custom_tag(&node.tag)
+                            .map(super::expand::value_outputs::descriptor)
+                            .is_some_and(|descriptor| {
+                                descriptor.outputs.iter().any(|output| {
+                                    output.usage == crate::schema::OutputUse::Value
+                                        && output.visibility
+                                            == crate::schema::OutputVisibility::Public
+                                })
+                            })
+                    || needs_sites(program, &node.children)
             })
         }
 
         let source = &program.source;
         let templates = || source.declarations("template");
-        if !templates().any(|template| needs_sites(&template.children)) {
+        if !templates().any(|template| needs_sites(program, &template.children)) {
             return None;
         }
         let mut sites = Self::default();

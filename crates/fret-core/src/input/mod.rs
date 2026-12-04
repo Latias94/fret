@@ -33,6 +33,7 @@ pub use hit::HitFilter;
 pub use hover::CursorResolver;
 pub use keymap::{KeyBinding, KeyChord, KeyRoutePolicy, Keymap, PendingKeyChord, ShortcutStroke};
 pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
+pub use pointer::FocusOnPointer;
 pub use submenu::SafeCorridor;
 pub use trace::{
     RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry, ScrollCandidate,
@@ -60,7 +61,7 @@ use crate::{
 
 mod edits;
 pub use edits::{AuthoredEvent, CompletionStamps};
-pub use edits::{AuthoredInputRoute, InputRoleBinding};
+pub use edits::{AuthoredEventInput, AuthoredInputRoute, InputRoleBinding};
 
 records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
@@ -652,7 +653,7 @@ records! {
         buttons: SmallVec<[ButtonPress; 4]>, ancestor_path: InputPath,
         outside_presses: SmallVec<[pointer::OutsidePress; 2]>,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
-        control_pointer_focus: SparseSecondaryMap<NodeId, NodeId>,
+        control_pointer_focus: SparseSecondaryMap<NodeId, FocusOnPointer>,
         pub(crate) control_focus_modes: SparseSecondaryMap<NodeId, crate::FocusMode>,
         drag_sources: FxHashMap<NodeId, drag::DragSource>,
         drop_targets: FxHashMap<NodeId, drag::DropRegistration>,
@@ -1251,6 +1252,7 @@ impl UiTree {
         options: DispatchOptions<'_>,
         hover: HoverTracking,
     ) -> InputResponse {
+        self.reap_mount_interaction_scopes();
         self.with_input_origin(root, event.seat(), |tree| {
             if tree.input.routing_trace.is_some()
                 && let Some(kind) = RoutingEvent::of(&event)
@@ -1371,7 +1373,7 @@ impl UiTree {
             let new_focus = self
                 .focused_for_seat(seat)
                 .filter(|&id| keyboard && Some(id) != previous_focus);
-            self.cancel_tooltip_except_focus(root, new_focus);
+            self.cancel_tooltip_for_target(root, response.target.or(previous_focus), new_focus);
             if new_focus.is_some() {
                 let _ = self.tick_tooltips(root, 0.0);
             }

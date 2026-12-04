@@ -1,0 +1,277 @@
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use crate::{NodeId, TreeError, UiTree};
+
+use super::{Layer, LayerKind};
+
+/// An admitted timer for a restricted mount. Dropping it returns the slot.
+#[derive(Debug)]
+pub struct MountTimer(Arc<AtomicUsize>);
+
+impl Drop for MountTimer {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct MountScope {
+    max_overlays: usize,
+    max_timers: usize,
+    pub(super) overlays: usize,
+    timers: Arc<AtomicUsize>,
+    lifetime: Weak<()>,
+    retired: bool,
+}
+
+impl UiTree {
+    /// Installs limits on a restricted mount root. The root identity is scoped to this tree.
+    /// A reduced limit must accommodate existing reservations.
+    #[doc(hidden)]
+    pub fn set_mount_interaction_limits(
+        &mut self,
+        root: NodeId,
+        lifetime: Weak<()>,
+        max_overlays: usize,
+        max_timers: usize,
+    ) -> Result<(), TreeError> {
+        self.kind(root).ok_or(TreeError::MissingNode)?;
+        self.check_mount_interaction_limits(root, max_overlays, max_timers)?;
+        if !self.layers.mounts.contains_key(&root) {
+            let active: smallvec::SmallVec<[_; 4]> = self.unscoped_layers_in(root).collect();
+            for layer in &active {
+                self.layers.mount_owners.insert(*layer, root);
+            }
+            self.layers.mounts.insert(
+                root,
+                MountScope {
+                    overlays: active.len(),
+                    ..MountScope::default()
+                },
+            );
+        }
+        let scope = self
+            .layers
+            .mounts
+            .get_mut(&root)
+            .expect("registered mount scope");
+        scope.lifetime = lifetime;
+        scope.max_overlays = max_overlays;
+        scope.max_timers = max_timers;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn check_mount_interaction_limits(
+        &self,
+        root: NodeId,
+        max_overlays: usize,
+        max_timers: usize,
+    ) -> Result<(), TreeError> {
+        if let Some(scope) = self.layers.mounts.get(&root) {
+            if scope.overlays > max_overlays {
+                return Err(TreeError::MountOverlayLimit(max_overlays));
+            }
+            if scope.timers.load(Ordering::Relaxed) > max_timers {
+                return Err(TreeError::MountTimerLimit(max_timers));
+            }
+        } else if self.unscoped_layers_in(root).nth(max_overlays).is_some() {
+            return Err(TreeError::MountOverlayLimit(max_overlays));
+        }
+        Ok(())
+    }
+
+    fn unscoped_layers_in(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.layers.paint_order().filter_map(move |layer| {
+            let owner = if layer.kind == LayerKind::Tooltip {
+                layer.anchor.unwrap_or(layer.root)
+            } else {
+                layer.root
+            };
+            (self.layer_mount(layer.root).is_none() && super::authored_within(self, owner, root))
+                .then_some(layer.root)
+        })
+    }
+
+    /// Reserves a timer for the nearest restricted mount owning this node.
+    /// Trusted nodes have no mount timer limit and require no reservation.
+    pub fn reserve_mount_timer(&self, owner: NodeId) -> Result<Option<MountTimer>, TreeError> {
+        self.kind(owner).ok_or(TreeError::MissingNode)?;
+        let Some(scope) = self
+            .mount_scope(owner)
+            .and_then(|root| self.layers.mounts.get(&root))
+        else {
+            return Ok(None);
+        };
+        if scope.lifetime.strong_count() == 0 {
+            return Err(TreeError::MountRetired);
+        }
+        let mut count = scope.timers.load(Ordering::Relaxed);
+        loop {
+            if count >= scope.max_timers {
+                return Err(TreeError::MountTimerLimit(scope.max_timers));
+            }
+            match scope.timers.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(Some(MountTimer(Arc::clone(&scope.timers)))),
+                Err(current) => count = current,
+            }
+        }
+    }
+
+    pub(crate) fn mount_scope(&self, node: NodeId) -> Option<NodeId> {
+        if self.layers.mounts.is_empty() {
+            return None;
+        }
+        std::iter::successors(Some(node), |&node| self.parent(node))
+            .find(|node| self.layers.mounts.contains_key(node))
+            .or_else(|| self.layer_mount(self.routed_root(node)))
+    }
+
+    /// Reports whether the restricted mount owning `node` still exists.
+    pub fn interaction_mount_live(&self, node: NodeId) -> bool {
+        self.mount_scope(node).is_none_or(|root| {
+            self.layers
+                .mounts
+                .get(&root)
+                .is_some_and(|scope| scope.lifetime.strong_count() != 0)
+        })
+    }
+
+    pub(crate) fn is_expired_mount_root(&self, node: NodeId) -> bool {
+        !self.layers.mounts.is_empty()
+            && self
+                .layers
+                .mounts
+                .get(&node)
+                .is_some_and(|scope| scope.lifetime.strong_count() == 0)
+    }
+
+    pub(crate) fn reap_mount_interaction_scopes(&mut self) -> bool {
+        let expired: smallvec::SmallVec<[_; 4]> = self
+            .layers
+            .mounts
+            .iter_mut()
+            .filter_map(|(&root, scope)| {
+                if scope.retired || scope.lifetime.strong_count() != 0 {
+                    return None;
+                }
+                scope.retired = true;
+                Some(root)
+            })
+            .collect();
+        for &root in &expired {
+            self.suspend_input(root);
+        }
+        !expired.is_empty()
+    }
+
+    pub(crate) fn forget_mount_interaction_scope(&mut self, root: NodeId) {
+        self.layers.mounts.remove(&root);
+    }
+
+    pub(super) fn layer_mount_owner(&self, layer: Layer) -> Option<NodeId> {
+        self.mount_scope(layer.root).or_else(|| {
+            (layer.kind == LayerKind::Tooltip)
+                .then_some(layer.anchor)
+                .flatten()
+                .and_then(|anchor| self.mount_scope(anchor))
+        })
+    }
+
+    pub(super) fn check_mount_overlay(&self, root: Option<NodeId>) -> Result<(), TreeError> {
+        if let Some(scope) = root.and_then(|root| self.layers.mounts.get(&root)) {
+            if scope.lifetime.strong_count() == 0 {
+                return Err(TreeError::MountRetired);
+            }
+            if scope.overlays >= scope.max_overlays {
+                return Err(TreeError::MountOverlayLimit(scope.max_overlays));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn layer_mount(&self, root: NodeId) -> Option<NodeId> {
+        if self.layers.mount_owners.is_empty() {
+            return None;
+        }
+        self.layers.mount_owners.get(&root).copied()
+    }
+
+    pub(crate) fn layer_matches_mount(&self, layer: Layer, target: Option<NodeId>) -> bool {
+        self.layer_mount(layer.root)
+            .is_none_or(|owner| target.and_then(|node| self.mount_scope(node)) == Some(owner))
+    }
+
+    /// Reports whether two nodes share the same restricted mount or are both trusted.
+    pub fn same_interaction_mount(&self, a: NodeId, b: NodeId) -> bool {
+        self.mount_scope(a) == self.mount_scope(b)
+    }
+
+    pub(crate) fn mount_interaction_bounds(&self, owner: NodeId) -> Option<fret_render::Rect> {
+        self.visible_rect(owner, self.bounds(owner)?)
+    }
+
+    /// Reports whether a layer can participate in interaction at this surface-local point.
+    pub fn layer_applies_at(&self, root: NodeId, point: [f32; 2]) -> bool {
+        self.layer_mount(root).is_none_or(|owner| {
+            self.mount_interaction_bounds(owner)
+                .is_some_and(|bounds| bounds.contains(point[0], point[1]))
+        })
+    }
+
+    pub(crate) fn layer_applies_with_global_scope(&self, surface: NodeId, layer: Layer) -> bool {
+        self.layer_mount(layer.root).is_none()
+            || self
+                .active_modal(surface)
+                .is_none_or(|global| self.layer_contains_hit(global, layer.root))
+    }
+
+    pub(crate) fn mount_pointer_target(
+        &self,
+        surface: NodeId,
+        hit: Option<NodeId>,
+        point: [f32; 2],
+    ) -> Option<NodeId> {
+        if self.layers.mount_owners.is_empty() {
+            return hit;
+        }
+        let backdrop = self.dismissal_layers(surface).rev().find_map(|layer| {
+            let owner = self.layer_mount(layer.root)?;
+            if layer.kind == LayerKind::Persistent
+                || !(layer.kind.traps_focus()
+                    || layer.dismiss_on_backdrop
+                    || layer.dismiss_on_wheel)
+                || !self.layer_applies_with_global_scope(surface, layer)
+            {
+                return None;
+            }
+            // A mount root ignores its own hit. Empty backdrop space can hit its parent.
+            (hit.is_none_or(|hit| super::authored_within(self, owner, hit))
+                && self.is_available(owner)
+                && self.layer_applies_at(layer.root, point))
+            .then_some(owner)
+        });
+        backdrop.or(hit)
+    }
+
+    /// Returns the modal governing this target, including an enclosing surface-wide modal.
+    pub fn active_modal_for(&self, surface: NodeId, target: NodeId) -> Option<Layer> {
+        let global = self.active_modal(surface);
+        self.interactive_layers(surface)
+            .rfind(|layer| {
+                layer.kind == LayerKind::Modal
+                    && self.layer_mount(layer.root).is_some()
+                    && self.layer_matches_mount(*layer, Some(target))
+                    && global.is_none_or(|global| self.layer_contains_hit(global, layer.root))
+            })
+            .or(global)
+    }
+}

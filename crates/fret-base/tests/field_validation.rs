@@ -13,24 +13,24 @@ const FORM: &str = r#"
 
 action save() @host-action("save")
 template Editor {
-    form &form {
-        on-submit: "save"
+    form &form { key: "form";
+        on submit => emit save()
         width: 320px
         flex-direction: "column"
-        field &title {
+        field &title { key: "title";
             value <=> title using enter
             valid: true
             flex-direction: "column"
-            text_input &editor @part(input) {
+            text_input &editor @part(input) { key: "editor";
                 height: 32px
             }
-            text &feedback @part(error) {
+            text &feedback @part(error) { key: "feedback";
                 value: ""
                 role: "alert"
                 height: 24px
             }
         }
-        box &save @part(trigger) {
+        box &save @part(trigger) { key: "save";
             height: 32px
             aria-label: "Save"
         }
@@ -109,8 +109,9 @@ impl Harness {
     }
 
     fn submit_actions(&mut self) -> usize {
-        self.tree
-            .drain_actions()
+        self.store
+            .drain_actions(&mut self.tree)
+            .iter()
             .filter(|action| matches!(action, UiAction::Trigger { .. }))
             .count()
     }
@@ -189,8 +190,8 @@ fn same_value_commit_preserves_pending_validation_and_blocks_form_submit() {
 #[test]
 fn nested_editor_rebind_rejects_pending_validation_for_identical_values() {
     let source = FORM.replace("value <=> title using enter", "").replace(
-        "text_input &editor @part(input) {\n                height: 32px\n            }",
-        "box @part(input) { drag_number &amount { value <=> amount; text_input &editor @part(input) { height: 32px } } }",
+        "text_input &editor @part(input) { key: \"editor\";\n                height: 32px\n            }",
+        "box @part(input) { drag_number &amount { key: \"amount\"; value <=> amount; text_input &editor @part(input) { key: \"editor\"; height: 32px } } }",
     );
     let mut ui = Harness::with_source(&source);
     let field = ui.field();
@@ -368,6 +369,71 @@ fn cancelling_a_text_draft_invalidates_its_pending_validation() {
     assert!(
         !ui.runtime
             .resolve_field_validation(&mut ui.tree, pending, Err(duplicate()))
+    );
+}
+
+#[test]
+fn field_error_appends_to_authored_description_and_preserves_tooltip_edge() {
+    let mut ui = Harness::with_source(
+        r##"
+        @fret(1)
+        template Editor {
+            field &title { key: "title";
+                value <=> title
+                valid: true
+                text &hint { key: "hint"; value: "Use an existing name" }
+                text_input &editor @part(input) { key: "editor"; described-by: "#hint" }
+                text &feedback @part(error) { key: "feedback"; value: "" }
+                text &tooltip { key: "tooltip"; value: "Extra context" }
+            }
+        }
+        "##,
+    );
+    let field = ui.field();
+    let editor = ui.node("editor");
+    let hint = ui.node("hint");
+    let error = ui.node("feedback");
+    let tooltip = ui.node("tooltip");
+    ui.tree
+        .set_control_description_anchor(tooltip, Some(editor));
+    let pending = ui
+        .runtime
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    assert!(
+        ui.runtime
+            .resolve_field_validation(&mut ui.tree, pending, Err(duplicate()))
+    );
+    assert!(
+        ui.tree
+            .semantic_node(editor)
+            .unwrap()
+            .described_by_targets()
+            .eq([hint, error, tooltip])
+    );
+
+    let pending = ui
+        .runtime
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    assert!(
+        ui.runtime
+            .resolve_field_validation(&mut ui.tree, pending, Ok(()))
+    );
+    assert!(
+        ui.tree
+            .semantic_node(editor)
+            .unwrap()
+            .described_by_targets()
+            .eq([hint, tooltip])
+    );
+    ui.tree.set_control_description_anchor(tooltip, None);
+    assert!(
+        ui.tree
+            .semantic_node(editor)
+            .unwrap()
+            .described_by_targets()
+            .eq([hint])
     );
 }
 

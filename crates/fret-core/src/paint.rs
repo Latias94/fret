@@ -394,8 +394,25 @@ fn extract(
             index = end;
             continue;
         }
-        if let Some(layer) = scrim.filter(|layer| layer.root == id)
-            && let Some(bounds) = tree.placement_viewport(root)
+        let local_scrim = preview_root
+            .is_none()
+            .then(|| {
+                let mount = tree.layer_mount(id)?;
+                let modal = tree.active_modal_for(root, id)?;
+                (modal.root == id && (modal.scrim_color.a > 0.0 || modal.backdrop_blur > 0.0))
+                    .then_some((modal, mount))
+            })
+            .flatten();
+        if let Some((layer, bounds)) = scrim
+            .filter(|layer| layer.root == id)
+            .and_then(|layer| Some((layer, tree.placement_viewport(root)?)))
+            .or_else(|| {
+                let (layer, mount) = local_scrim?;
+                let bounds = tree
+                    .mount_interaction_bounds(mount)?
+                    .intersection(tree.placement_viewport(root)?)?;
+                Some((layer, bounds))
+            })
         {
             if layer.backdrop_blur.is_finite() && layer.backdrop_blur > 0.0 {
                 out.push(DrawCmd::BackdropBlur {

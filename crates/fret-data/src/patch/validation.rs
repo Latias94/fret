@@ -1092,16 +1092,24 @@ impl<'a> SourceValidation<'a> {
         if entries.is_empty() && pack_events.is_empty() && !forwards_rest(call) {
             return Ok(());
         }
-        let mut pending = vec![(index, pack_events)];
+        let mut pending = vec![(index, pack_events, crate::schema::StyleGroup::ALL.to_vec())];
         let mut seen = FxHashSet::default();
-        while let Some((index, events)) = pending.pop() {
+        while let Some((index, events, allowed_groups)) = pending.pop() {
             if !seen.insert((
                 index,
                 events.iter().map(|node| node.span).collect::<Vec<_>>(),
+                allowed_groups.clone(),
             )) {
                 continue;
             }
             let template = &self.source.declarations[index];
+            let groups = template
+                .text("@props-pack")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(crate::schema::StyleGroup::named)
+                .filter(|group| allowed_groups.contains(group))
+                .collect::<Vec<_>>();
             call.span.ensure(
                 template.prop("@props-pack").is_some(),
                 "template does not admit a Props pack",
@@ -1119,49 +1127,37 @@ impl<'a> SourceValidation<'a> {
                     }
                 }
                 if node.tag == "use" {
-                    pending.push((self.callee(node)?, inherited));
+                    pending.push((self.callee(node)?, inherited, groups.clone()));
                     continue;
                 }
-                let descriptor = self
-                    .module
-                    .custom_tag(&node.tag)
-                    .and_then(|tag| tag.authoring_descriptor());
                 let mut provided = FxHashSet::default();
                 for entry in &entries {
                     let field = parameter_name(entry.field());
                     let canonical = canonical_property(&node.tag, field);
-                    let declared = descriptor.as_ref().and_then(|descriptor| {
-                        descriptor.properties.iter().find(|property| {
-                            property.key == canonical || property.aliases.contains(field)
-                        })
-                    });
-                    let canonical = declared.map_or(canonical, |property| property.key.as_str());
                     entry.span.ensure(
                         provided.insert(canonical),
                         "duplicate canonical Props declaration",
                     )?;
-                    let binding = entry.field().starts_with("bind:");
-                    if descriptor.is_some() {
-                        use crate::schema::BindingMode;
-                        let mode = if binding {
-                            BindingMode::Write
-                        } else if entry.literal().is_some() {
-                            BindingMode::Fixed
-                        } else {
-                            BindingMode::Read
-                        };
-                        entry.span.ensure(
-                            declared.is_some_and(|property| {
-                                property.forward && property.modes.contains(&mode)
-                            }),
-                            "property is outside the receiver's Props grants",
-                        )?;
-                    } else if binding {
-                        entry.span.ensure(
-                            !matches!(canonical, "id" | "key" | "item-key" | "part"),
-                            "Props cannot bind identity or ownership",
-                        )?;
-                    }
+                    entry.span.ensure(
+                        canonical != "display" || entry.as_str() != Some("contents"),
+                        "display: contents must be authored on the grouping node",
+                    )?;
+                    let mode = match entry.value {
+                        PropExpr::Literal(_) => crate::schema::BindingMode::Fixed,
+                        _ => crate::schema::BindingMode::Read,
+                    };
+                    entry.span.ensure(
+                        groups.iter().any(|group| {
+                            crate::schema::native_forward_property_mode(
+                                &node.tag,
+                                field,
+                                group.id(),
+                                mode,
+                                self.module.custom_tags(),
+                            )
+                        }),
+                        "property is outside the receiver's Props grants",
+                    )?;
                     if let Some(kind) =
                         property_kind(&node.tag, canonical, self.module.custom_tags())
                     {
@@ -1192,7 +1188,47 @@ impl<'a> SourceValidation<'a> {
         {
             return fail(node.span, format!("unknown element `{tag}`"));
         }
+        let contents =
+            self.source.native && node.prop("display").and_then(Entry::as_str) == Some("contents");
+        if contents {
+            node.span.ensure(
+                tag == "box" && !node.children.iter().any(|child| child.tag == "on"),
+                "display: contents requires a non-interactive grouping box",
+            )?;
+        }
         for entry in &*node.entries {
+            if contents
+                && !matches!(
+                    entry.field(),
+                    "display" | "id" | "key" | "class" | "flex-direction"
+                )
+                && !super::expand::native_node_metadata(entry.field())
+            {
+                entry.span.ensure(
+                    crate::schema::native_property_effects(
+                        tag,
+                        entry.field(),
+                        self.module.custom_tags(),
+                    )
+                    .is_none_or(|effects| {
+                        effects.iter().all(|effect| {
+                            matches!(
+                                effect,
+                                crate::schema::PropertyEffect::Identity
+                                    | crate::schema::PropertyEffect::Match
+                            )
+                        })
+                    }),
+                    "property requires a layout or interaction box",
+                )?;
+            }
+            if self.source.native
+                && (entry.field() == "@focus-unavailable"
+                    || super::configuration::focus_link(entry.field())
+                        && matches!(&entry.value, PropExpr::Literal(UiValue::Object(reference)) if reference.contains_key("@node-ref")))
+            {
+                continue;
+            }
             if is_rest_marker(entry)
                 || self.source.native && super::expand::native_node_metadata(entry.field())
             {
@@ -1743,6 +1779,15 @@ impl<'a> SourceValidation<'a> {
             let count =
                 self.possible_parts(&node.children, &scope, PartParent::Controller, query)?;
             if count < part.min_count {
+                if self.source.native
+                    && spec
+                        .authoring_descriptor()
+                        .as_ref()
+                        .and_then(|descriptor| descriptor.part(part.name))
+                        .is_some_and(|part| part.role == crate::schema::PartRole::Decorator)
+                {
+                    continue;
+                }
                 if let Some(name) = part.required_when
                     && self.possible_parts(
                         &node.children,
@@ -2300,6 +2345,9 @@ fn missing_part(tag: &'static str, span: Span, part: &PartSpec, actual: usize) -
 }
 
 pub(super) fn validate_candidate_parts(module: &CompiledModule, roots: &[Desired]) -> Parsed<()> {
+    if !module.attachments.is_empty() {
+        super::attachments::validate_candidate(roots)?;
+    }
     if module.custom_tags.iter().any(needs_part_validation) {
         validate_parts(module, roots, PartParent::Outside, None)?;
     }
@@ -2603,6 +2651,7 @@ fn validate_parts(
         node,
         children,
         conditional_children,
+        attachment_endpoint,
         ..
     } in children
     {
@@ -2615,6 +2664,12 @@ fn validate_parts(
         }
         if let Some(spec) = nested {
             let mut parts = PartRequirements::new(spec, node.span);
+            if attachment_endpoint
+                .as_ref()
+                .is_some_and(|endpoint| endpoint.attachment.is_some())
+            {
+                parts.observe("trigger", PartParent::Controller, node.span, None)?;
+            }
             parts.keys.complete = !conditional_children;
             validate_parts(module, children, PartParent::Controller, Some(&mut parts))?;
             parts.finish()?;

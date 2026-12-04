@@ -3,28 +3,73 @@ use std::{collections::BTreeMap, fmt::Write};
 use serde::{Deserialize, Serialize, de, ser};
 
 mod parse;
+pub(super) use parse::parse_descriptor_json;
 pub(crate) use parse::{JsonValue, parse_json};
 
-pub(super) fn from_str<T: de::DeserializeOwned>(source: &str) -> Result<T, Error> {
-    T::deserialize(parse_json(source)?)
-}
+/// A wire number retaining exact signed integers through schema validation.
+#[derive(Clone, Copy, Debug)]
+pub struct DescriptorNumber(Number);
 
-/// A finite binary64 JSON number, with both zero signs treated alike.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct DescriptorNumber(f64);
+#[derive(Clone, Copy, Debug)]
+enum Number {
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+}
 
 impl DescriptorNumber {
     pub fn new(value: f64) -> Option<Self> {
-        value.is_finite().then_some(Self(value))
+        value.is_finite().then_some(Self(Number::Float(value)))
     }
 
     pub fn get(self) -> f64 {
-        self.0
+        match self.0 {
+            Number::Signed(value) => value as f64,
+            Number::Unsigned(value) => value as f64,
+            Number::Float(value) => value,
+        }
+    }
+
+    pub(super) fn signed(self) -> Option<i64> {
+        match self.0 {
+            Number::Signed(value) => Some(value),
+            Number::Unsigned(value) => i64::try_from(value).ok(),
+            Number::Float(_) => None,
+        }
+    }
+
+    pub(super) fn is_jcs_exact(self) -> bool {
+        match self.0 {
+            Number::Signed(value) => number(value as f64).parse() == Ok(value),
+            Number::Unsigned(value) => number(value as f64).parse() == Ok(value),
+            Number::Float(_) => true,
+        }
+    }
+}
+
+impl PartialEq for DescriptorNumber {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.0, other.0) {
+            (Number::Signed(a), Number::Signed(b)) => a == b,
+            (Number::Unsigned(a), Number::Unsigned(b)) => a == b,
+            (Number::Float(a), Number::Float(b)) => a == b,
+            _ if self.is_jcs_exact() && other.is_jcs_exact() => self.get() == other.get(),
+            _ => false,
+        }
     }
 }
 
 impl Eq for DescriptorNumber {}
+
+impl Serialize for DescriptorNumber {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Number::Signed(value) => serializer.serialize_i64(value),
+            Number::Unsigned(value) => serializer.serialize_u64(value),
+            Number::Float(value) => serializer.serialize_f64(value),
+        }
+    }
+}
 
 /// A data-only JSON wire value for a descriptor default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -49,6 +94,15 @@ pub(crate) fn canonical_u64(value: &str) -> Option<u64> {
 }
 
 impl WireValue {
+    pub(super) fn is_jcs_exact(&self) -> bool {
+        match self {
+            Self::Number(number) => number.is_jcs_exact(),
+            Self::Array(values) => values.iter().all(Self::is_jcs_exact),
+            Self::Object(fields) => fields.values().all(Self::is_jcs_exact),
+            _ => true,
+        }
+    }
+
     pub(super) fn valid_tags(&self) -> bool {
         match self {
             Self::Array(values) => values.iter().all(Self::valid_tags),
@@ -81,11 +135,11 @@ impl<'de> Deserialize<'de> for WireValue {
             }
 
             fn visit_i64<E: de::Error>(self, value: i64) -> Result<WireValue, E> {
-                self.visit_f64(value as f64)
+                Ok(WireValue::Number(DescriptorNumber(Number::Signed(value))))
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<WireValue, E> {
-                self.visit_f64(value as f64)
+                Ok(WireValue::Number(DescriptorNumber(Number::Unsigned(value))))
             }
 
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<WireValue, E> {
@@ -125,9 +179,15 @@ impl<'de> Deserialize<'de> for WireValue {
 }
 
 pub(super) fn to_string(value: &impl Serialize) -> String {
-    value
-        .serialize(Json::VALUE)
-        .expect("descriptor JSON schema")
+    try_to_string(value).expect("validated descriptor JSON schema")
+}
+
+pub(super) fn try_to_string(value: &impl Serialize) -> Result<String, Error> {
+    value.serialize(Json::VALUE)
+}
+
+pub(super) fn set_key(value: &impl Serialize) -> Result<String, Error> {
+    value.serialize(Json::KEY)
 }
 
 struct Json {
@@ -142,7 +202,11 @@ impl Json {
 macro_rules! integer_methods {
     ($($method:ident: $kind:ty),+ $(,)?) => {
         $(fn $method(self, value: $kind) -> Result<Self::Ok, Self::Error> {
-            self.serialize_f64(value as f64)
+            let canonical = number(value as f64);
+            if canonical.parse() != Ok(value) {
+                return Err(Error("integer changes under JCS canonicalization".into()));
+            }
+            Ok(canonical)
         })+
     };
 }

@@ -560,8 +560,8 @@ fn compiled_manifest_uses_parameter_defaults_only_at_calls_that_need_them() {
 
 #[test]
 fn manifest_keeps_both_roles_of_asset_action_entries() {
+    use fret_data::BlueprintEntry;
     use fret_data::asset::AssetRef;
-    use std::sync::Arc;
 
     let mut source = parse_blueprint(
         r#"
@@ -572,15 +572,21 @@ template Main {
     Button()
 }
 template Button {
-    button {
-        on-click: "accept"
-    }
+    button
 }
 "#,
     )
     .unwrap();
+    // Integration tests reach legacy action entries through the blueprint AST.
+    source.native = false;
     let button = &mut source.declarations[2].children[0];
-    Arc::make_mut(&mut button.entries)[0].value = PropExpr::Asset(AssetRef::new("accept").unwrap());
+    button.entries = [BlueprintEntry {
+        name: Some("on-click".into()),
+        value: PropExpr::Asset(AssetRef::new("accept").unwrap()),
+        annotation: None,
+        span: button.span,
+    }]
+    .into();
     let document = source.extract_manifest().unwrap();
     let entry = source.compile(&[]).unwrap().manifest("Main").unwrap();
     assert_eq!(entry.actions, document.actions);
@@ -591,6 +597,16 @@ template Button {
         panic!("expected one action asset");
     };
     assert!(entry.actions.contains(asset));
+}
+
+#[test]
+fn rejects_native_event_properties() {
+    for property in [r#"on-click: "accept""#, r#"arg: "ready""#] {
+        let source = format!("@fret(1)\ntemplate Main {{ button {{ {property} }} }}");
+        let error = parse_blueprint(&source).unwrap_err();
+        assert!(error.message.contains("use an on handler"), "{error}");
+        assert_eq!(error.span.start, source.find(property).unwrap());
+    }
 }
 
 #[test]

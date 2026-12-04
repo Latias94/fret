@@ -76,7 +76,7 @@ fn surface_clock_advances_once_and_removed_mounts_deliver_final_deltas() {
         @fret(1)
 
         template Root {
-            toggle &toggle {
+            toggle &toggle { key: "toggle";
                 box @part(trigger) {
                     width: 32px
                     height: 20px
@@ -151,7 +151,8 @@ fn surface_clock_advances_once_and_removed_mounts_deliver_final_deltas() {
 #[test]
 fn attaching_an_undrained_mount_retires_controls_when_its_root_is_removed() {
     let blueprint = parse_blueprint(
-        r#"@fret(1); template Root { toggle &toggle { box &trigger @part(trigger) } }"#,
+        r#"@fret(1)
+template Root { toggle &toggle { key: "toggle"; box &trigger @part(trigger) { key: "trigger" } } }"#,
     )
     .unwrap()
     .compile(CONTROL_TAGS)

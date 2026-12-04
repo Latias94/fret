@@ -23,7 +23,7 @@ style (viewport) {
 }
 template Pass {
     param number: Int
-    forward root: Props<Paint>
+    forward root: Props<Layout, Paint>
     render_slot ...root {
         key: "pass"
         class: "pass"

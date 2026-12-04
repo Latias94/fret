@@ -251,7 +251,8 @@ fn pooled_list_focus_resolves_only_the_requested_key_and_pins_its_editor() {
             &mut tree,
             &mut store,
             parse_blueprint(
-                r#"@fret(1); template Spool { listbox &list { host_slot &rows @part(content) } }"#,
+                r#"@fret(1)
+template Spool { listbox &list { key: "list"; host_slot &rows @part(content) { key: "rows" } } }"#,
             )
             .unwrap(),
             "Spool",
@@ -268,7 +269,7 @@ fn pooled_list_focus_resolves_only_the_requested_key_and_pins_its_editor() {
         template Row {
             state title: String = ""
             box {
-                text_input &editor {
+                text_input &editor { key: "editor";
                     value <=> title
                 }
             }
@@ -424,7 +425,8 @@ fn pooled_list_pins_active_controller_edits_and_captured_descendants() {
             &mut tree,
             &mut store,
             parse_blueprint(
-                r#"@fret(1); template Main { listbox &list { host_slot &rows @part(content) } }"#,
+                r#"@fret(1)
+template Main { listbox &list { key: "list"; host_slot &rows @part(content) { key: "rows" } } }"#,
             )
             .unwrap(),
             "Main",
@@ -440,12 +442,12 @@ fn pooled_list_pins_active_controller_edits_and_captured_descendants() {
         @fret(1)
 
         template Row {
-            slider &slider {
+            slider &slider { key: "slider";
                 default-value: 10
                 box @part(track)
-                box &thumb @part(thumb)
+                box &thumb @part(thumb) { key: "thumb" }
             }
-            box &gesture
+            box &gesture { key: "gesture" }
         }
         "#,
     )
@@ -535,13 +537,14 @@ fn pooled_select_retires_pending_focus_when_the_popup_closes() {
                     @fret(1)
 
                     template Picker {
-                        select &picker {
+                        select &picker { key: "picker";
                             width: 180px
-                            box &opener @part(trigger) {
+                            box &opener @part(trigger) { key: "opener";
                                 width: 100px
                                 height: 30px
                             }
                             host_slot &rows @part(content) {
+                                key: "rows"
                                 width: 100px
                             }
                         }
@@ -558,10 +561,13 @@ fn pooled_select_retires_pending_focus_when_the_popup_closes() {
     let id = runtime
         .control(tree.find_by_key(surface, "picker").unwrap())
         .unwrap();
-    let template = parse_blueprint(r#"@fret(1); template Row { box { height: 24px } }"#)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let template = parse_blueprint(
+        r#"@fret(1)
+template Row { box { height: 24px } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut pool = VirtualRowPool::new(template, "Row", 1, std::iter::empty::<&str>());
     assert!(
         runtime.set_collection_items(

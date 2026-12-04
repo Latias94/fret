@@ -814,7 +814,7 @@ impl UiTree {
             opener,
             opening: None,
             focus: focus.map(|focus| (focus, self.semantics_id(focus))),
-            global_shortcuts: self.global_shortcuts_allowed(surface),
+            global_shortcuts: self.global_shortcuts_allowed(surface, Some(target)),
         }
     }
 }

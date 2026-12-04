@@ -18,19 +18,19 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 const RACK: &str = r#"
 @fret(1)
 
-action strike(Value) @host-action("strike")
-action seal() @host-action("seal")
-action wrench() @host-action("wrench")
-action route_change() @host-action("route_change")
+action strike(Value) = "strike"
+action seal() = "seal"
+action wrench() = "wrench"
+action route_change() = "route_change"
 template SignalRack {
     box {
         flex-direction: "column"
         base_button {
-            on-press: "strike"
-            arg: "signal"
+            on press => emit strike("signal")
             box {
                 height: 32px
                 box &lever @part(trigger) {
+                    key: "lever"
                     class: "handle"
                     width: 88px
                     height: 32px
@@ -38,11 +38,12 @@ template SignalRack {
             }
         }
         hold_button {
-            on-press: "seal"
+            on press => emit seal()
             hold-ms: 400
             cancel-threshold: 6
             box @part(trigger) {
                 id: "seal-pad"
+                test-id: "seal-pad"
                 height: 34px
                 width: 100px
                 aria-label: "Seal"
@@ -51,6 +52,7 @@ template SignalRack {
         switch &circuit {
             value <=> powered
             box &wire @part(trigger) {
+                key: "wire"
                 height: 30px
                 aria-label: "Power"
             }
@@ -58,11 +60,13 @@ template SignalRack {
         checkbox &latch {
             default-value: null
             text &lock @part(trigger) {
+                key: "lock"
                 value: "Latch"
                 height: 30px
             }
         }
         checkbox_group &filters {
+            key: "filters"
             default-value: initial_filters
             text @part(trigger) {
                 id: "all-filters"
@@ -94,10 +98,11 @@ template SignalRack {
             }
         }
         radio_group &routes {
+            key: "routes"
             orientation: "horizontal"
             direction: "rtl"
             value: route
-            on-change: "route_change"
+            on change => emit route_change()
             box {
                 flex-direction: "row"
                 height: 34px
@@ -129,6 +134,7 @@ template SignalRack {
             }
         }
         toggle_group &marks {
+            key: "marks"
             multiple: true
             allow-empty: false
             box {
@@ -149,6 +155,7 @@ template SignalRack {
             }
         }
         toggle_group &marker {
+            key: "marker"
             text @part(item) {
                 id: "dot-pad"
                 value: "Dot"
@@ -157,6 +164,7 @@ template SignalRack {
             }
         }
         toolbar &bench {
+            key: "bench"
             orientation: "vertical"
             box {
                 flex-direction: "column"
@@ -164,7 +172,7 @@ template SignalRack {
                     id: "wrench-pad"
                     value: "Wrench"
                     height: 30px
-                    on-click: "wrench"
+                    on click => emit wrench()
                 }
                 button @part(item) {
                     id: "clamp-pad"
@@ -172,6 +180,7 @@ template SignalRack {
                     height: 30px
                 }
                 toggle &lathe @part(item) {
+                    key: "lathe"
                     text @part(trigger) {
                         id: "lathe-pad"
                         value: "Lathe"
@@ -192,12 +201,13 @@ template SignalRack {
 const LEDGER: &str = r#"
 @fret(1)
 
-action archive() @host-action("archive")
+action archive() = "archive"
 template LedgerPage {
     box {
         flex-direction: "column"
         form &ledger {
-            on-submit: "archive"
+            key: "ledger"
+            on submit => emit archive()
             box {
                 flex-direction: "column"
                 fieldset &details {
@@ -207,6 +217,7 @@ template LedgerPage {
                         value: "Record"
                     }
                     field &origin {
+                        key: "origin"
                         required: true
                         required-message: "Name the origin"
                         box {
@@ -241,9 +252,11 @@ template LedgerPage {
                         }
                     }
                     field &amount {
+                        key: "amount"
                         error: host_error
                         box @part(input) {
                             drag_number &weight {
+                                key: "weight"
                                 value <=> weight
                                 min: 0
                                 max: 100
@@ -268,6 +281,7 @@ template LedgerPage {
                     aria-label: "Archive"
                 }
                 box &divider {
+                    key: "divider"
                     height: 16px
                 }
             }
@@ -329,7 +343,13 @@ impl Harness {
     fn node(&self, key: &str) -> NodeId {
         self.mount
             .live_nodes()
-            .find(|&node| self.tree.key(node) == Some(key))
+            .find(|&node| {
+                self.tree.key(node) == Some(key)
+                    || self
+                        .tree
+                        .semantic_node(node)
+                        .is_some_and(|semantics| semantics.test_id.as_deref() == Some(key))
+            })
             .unwrap()
     }
 
@@ -387,8 +407,9 @@ impl Harness {
     }
 
     fn action_count(&mut self, name: &str) -> usize {
-        self.tree
-            .drain_actions()
+        self.store
+            .drain_actions(&mut self.tree)
+            .into_iter()
             .filter(|action| match action {
                 UiAction::Trigger { action, .. } => self
                     .store
@@ -468,7 +489,7 @@ fn trigger_uses_core_press_and_keyboard_activation_once() {
     let _ = ui.dispatch(InputEvent::KeyUp {
         stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
     });
-    let mut actions = ui.tree.drain_actions();
+    let mut actions = ui.store.drain_actions(&mut ui.tree).into_iter();
     assert!(matches!(actions.next(), Some(UiAction::Trigger {
         payload: Some(UiValue::Str(payload)), ..
     }) if payload.as_ref() == "signal"));
@@ -479,8 +500,8 @@ fn trigger_uses_core_press_and_keyboard_activation_once() {
     assert_eq!(ui.semantics("lever").role, SemanticsRole::Button);
     let mut disabled = Harness::new(
         &RACK.replace(
-            "on-press: \"strike\"",
-            "on-press: \"strike\"; disabled: true",
+            "on press => emit strike(\"signal\")",
+            "on press => emit strike(\"signal\"); disabled: true",
         ),
         "SignalRack",
     );
@@ -497,6 +518,73 @@ fn trigger_uses_core_press_and_keyboard_activation_once() {
 }
 
 #[test]
+fn loading_button_keeps_focus_and_blocks_pointer_keyboard_and_semantic_activation() {
+    let mut ui = Harness::new(
+        r#"@fret(1)
+action save() = "save"
+template SaveButton {
+    base_button {
+        test-id: "save"
+        loading: pending
+        width: 100px
+        height: 32px
+        on press => emit save()
+    }
+}"#,
+        "SaveButton",
+    );
+    ui.set("pending", UiValue::Bool(false));
+    ui.focus("save");
+    ui.key(KeyCode::Space);
+    ui.set("pending", UiValue::Bool(true));
+    let button = ui.node("save");
+    assert_eq!(ui.tree.focused(), Some(button));
+    assert_eq!(ui.attr("save", "data-loading"), Some("true"));
+    assert_eq!(ui.semantics("save").properties.unwrap().busy, Some(true));
+    assert!(
+        !ui.semantics("save")
+            .actions
+            .contains(SemanticsActions::ACTIVATE)
+    );
+    ui.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
+    });
+    ui.key(KeyCode::Enter);
+    ui.pointer("save", true);
+    ui.pointer("save", false);
+    let request = SemanticActionRequest::new(&ui.tree, button, SemanticsActions::ACTIVATE, None);
+    assert!(
+        !ui.runtime
+            .dispatch_semantic_detailed(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.mount.root(),
+                SeatId::PRIMARY,
+                request,
+            )
+            .handled
+    );
+    assert!(ui.activate("save").is_none());
+    assert_eq!(ui.action_count("save"), 0);
+    assert_eq!(ui.tree.focused(), Some(button));
+
+    ui.set("pending", UiValue::Bool(false));
+    assert_eq!(ui.attr("save", "data-loading"), None);
+    assert_eq!(
+        ui.semantics("save").properties.and_then(|props| props.busy),
+        None
+    );
+    ui.pointer("save", true);
+    ui.set("pending", UiValue::Bool(true));
+    ui.set("pending", UiValue::Bool(false));
+    ui.pointer("save", false);
+    assert_eq!(ui.action_count("save"), 0);
+    ui.pointer("save", true);
+    ui.pointer("save", false);
+    assert_eq!(ui.action_count("save"), 1);
+}
+
+#[test]
 fn hold_tracks_caller_time_and_cancels_early_release_escape_and_pointer_travel() {
     let mut ui = Harness::new(RACK, "SignalRack");
     ui.pointer("seal-pad", true);
@@ -506,7 +594,7 @@ fn hold_tracks_caller_time_and_cancels_early_release_escape_and_pointer_travel()
         .unwrap()
         .parse()
         .unwrap();
-    assert!((progress - 0.25).abs() < f32::EPSILON);
+    assert!((progress - 0.125).abs() < f32::EPSILON);
     ui.pointer("seal-pad", false);
     ui.advance(2, 400);
     assert_eq!(ui.attr("seal-pad", "data-state"), Some("idle"));
@@ -539,9 +627,12 @@ fn hold_tracks_caller_time_and_cancels_early_release_escape_and_pointer_travel()
     ui.key(KeyCode::Space);
     ui.advance(6, 399);
     assert_eq!(ui.action_count("seal"), 0);
-    ui.advance(7, 1);
+    assert_eq!(ui.attr("seal-pad", "data-state"), Some("holding"));
+    for frame in 7..=13 {
+        ui.advance(frame, 50);
+    }
     assert_eq!(ui.attr("seal-pad", "data-state"), Some("complete"));
-    ui.advance(8, 400);
+    ui.advance(14, 400);
     let _ = ui.dispatch(InputEvent::KeyUp {
         stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
     });
@@ -549,7 +640,9 @@ fn hold_tracks_caller_time_and_cancels_early_release_escape_and_pointer_travel()
     assert_eq!(ui.attr("seal-pad", "data-state"), Some("idle"));
 
     ui.pointer("seal-pad", true);
-    ui.advance(9, 400);
+    for frame in 15..=22 {
+        ui.advance(frame, 50);
+    }
     ui.pointer("seal-pad", false);
     assert_eq!(ui.action_count("seal"), 1);
     assert_eq!(ui.attr("seal-pad", "data-state"), Some("idle"));
@@ -759,6 +852,7 @@ fn standalone_field_shows_required_error_after_user_clears_text() {
 
 template Ticket {
     field &subject {
+        key: "subject"
         required: true
         text_input @part(input) {
             id: "subject-input"
@@ -792,9 +886,10 @@ template Ticket {
 const TEXT_FIELD: &str = r#"
 @fret(1)
 
-action rename() @host-action("rename")
+action rename(String) = "rename"
 template Ticket {
     field &subject {
+        key: "subject"
         @PORT@
         required: true
         text_input @part(input) {
@@ -870,7 +965,10 @@ fn local_and_host_text_fields_use_the_same_draft_and_commit_path() {
 
 #[test]
 fn controlled_text_rejection_restores_the_submitted_draft_and_reason() {
-    let source = TEXT_FIELD.replace("@PORT@", r#"value: subject; on-change: "rename""#);
+    let source = TEXT_FIELD.replace(
+        "@PORT@",
+        r#"value: subject; on change(v) => emit rename(v)"#,
+    );
     let mut ui = Harness::new(&source, "Ticket");
     ui.set("subject", "Initial".into());
     ui.focus("subject-input");

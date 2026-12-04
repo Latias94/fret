@@ -6,7 +6,9 @@ use smol_str::SmolStr;
 use thiserror::Error;
 
 use super::{CompiledModule, Template, is_flow};
-use crate::blueprint::{BlueprintNode as Node, Parsed, SourceSpan as Span, SpanCheck, invalid};
+use crate::blueprint::{
+    BlueprintNode as Node, Parsed, PropExpr, SourceSpan as Span, SpanCheck, invalid,
+};
 use crate::sandbox::{Checked, SandboxLimit, SandboxLimits};
 use crate::schema::{AdapterDescriptor, AdapterTopology};
 use crate::{UiValue, ValueKey, ValueKind};
@@ -258,18 +260,41 @@ pub(super) struct VirtualSites {
     pub(super) viewports: FxHashMap<Span, AdapterDescriptor>,
 }
 
+fn virtual_budget(node: &Node, field: &str) -> Parsed<Option<u32>> {
+    node.prop(field)
+        .map(|entry| {
+            match entry.value {
+                PropExpr::Literal(UiValue::U64(value)) => u32::try_from(value).ok(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                let name = field.strip_prefix("@virtual-").unwrap_or(field);
+                invalid(entry.span, format!("invalid virtual {name} budget"))
+            })
+        })
+        .transpose()
+}
+
 impl CompiledModule {
     pub(super) fn compile_virtual_sites(&mut self) -> Checked<()> {
         if !self.source.native {
             return Ok(());
         }
-        let mut pending: Vec<_> = self.source.declarations("template").collect();
+        let mut pending: Vec<_> = self
+            .source
+            .declarations("template")
+            .map(|node| (node, None))
+            .collect();
         let mut authored = Vec::new();
-        while let Some(node) = pending.pop() {
-            pending.extend(&node.children);
+        while let Some((node, viewport)) = pending.pop() {
+            let mut child_viewport = viewport;
             if let Some(entry) = node.prop("@virtual-adapter") {
-                authored.push((node, entry));
+                authored.push((node, entry, viewport));
+                if node.tag != "virtual-for" {
+                    child_viewport = Some(node);
+                }
             }
+            pending.extend(node.children.iter().map(|child| (child, child_viewport)));
         }
         if authored.is_empty() {
             return Ok(());
@@ -279,6 +304,7 @@ impl CompiledModule {
             .as_ref()
             .map_or_else(SandboxLimits::default, |sandbox| sandbox.policy.limits);
         let mut sites = VirtualSites::default();
+        let mut frozen_axes = FxHashMap::default();
         let mut descriptors = FxHashMap::default();
         for tag in &self.custom_tags {
             if let Some(descriptor) = tag.authoring_descriptor()
@@ -296,7 +322,7 @@ impl CompiledModule {
                 }
             }
         }
-        for (node, entry) in authored {
+        for (node, entry, viewport) in authored {
             let id = entry.need(
                 entry.as_str(),
                 "virtual adapter requires a literal descriptor ID",
@@ -304,22 +330,49 @@ impl CompiledModule {
             let (tag, adapter) =
                 entry.need(descriptors.get(id), "unknown virtual adapter descriptor")?;
             if node.tag == "virtual-for" {
-                let budget = |name| {
-                    node.prop(name)
-                        .and_then(|entry| match entry.value {
-                            crate::blueprint::PropExpr::Literal(UiValue::U64(value)) => {
-                                usize::try_from(value).ok()
-                            }
-                            _ => None,
-                        })
-                        .ok_or_else(|| invalid(node.span, format!("invalid virtual loop {name}")))
+                let (frozen_rows, frozen_cols) = if let Some(viewport) = viewport {
+                    entry.span.ensure(
+                        viewport.text("@virtual-adapter") == Some(id),
+                        "virtual viewport and loop must use the same adapter descriptor",
+                    )?;
+                    frozen_axes[&viewport.span]
+                } else {
+                    (0, 0)
                 };
-                let capacity = budget("capacity")?;
-                let overscan = budget("overscan")?;
-                node.span.ensure(
-                    overscan < capacity && capacity <= adapter.capacity as usize,
-                    "virtual loop capacity or overscan exceeds the descriptor budget",
-                )?;
+                let overscan = virtual_budget(node, "overscan")?.unwrap_or(0);
+                let capacity = if adapter.dimensions == 2 {
+                    let (rows, cols) =
+                        (virtual_budget(node, "rows")?, virtual_budget(node, "cols")?);
+                    let (Some(rows), Some(cols)) = (rows, cols) else {
+                        return Err(invalid(
+                            node.span,
+                            "two-dimensional virtual loop requires rows and cols",
+                        )
+                        .into());
+                    };
+                    node.span.ensure(
+                        overscan < rows.min(cols),
+                        "virtual loop overscan must be smaller than each axis capacity",
+                    )?;
+                    node.span.ensure(
+                        frozen_rows <= rows && frozen_cols <= cols,
+                        "virtual viewport frozen axes exceed the loop axis capacities",
+                    )?;
+                    rows.checked_mul(cols)
+                        .filter(|_| adapter.admit_axes(rows, cols, frozen_rows, frozen_cols))
+                        .ok_or_else(|| {
+                            invalid(node.span, "virtual loop axes exceed the descriptor budget")
+                        })?
+                } else {
+                    let capacity = virtual_budget(node, "capacity")?.ok_or_else(|| {
+                        invalid(node.span, "one-dimensional virtual loop requires capacity")
+                    })?;
+                    node.span.ensure(
+                        overscan < capacity && capacity <= adapter.capacity,
+                        "virtual loop capacity or overscan exceeds the descriptor budget",
+                    )?;
+                    capacity
+                } as usize;
                 limits.check(SandboxLimit::ForItems, capacity, node.span)?;
                 let fixed = adapter.topology == AdapterTopology::Fixed;
                 let topology_limit = self.virtual_topology(&node.children, node.span, fixed)?;
@@ -337,7 +390,7 @@ impl CompiledModule {
                     VirtualLoop {
                         adapter: adapter.clone(),
                         capacity,
-                        overscan,
+                        overscan: overscan as usize,
                         topology_limit,
                     },
                 );
@@ -348,6 +401,20 @@ impl CompiledModule {
                         && (expected == "root" || node.text("part") == Some(expected)),
                     "virtual adapter is not registered for this viewport",
                 )?;
+                let rows = virtual_budget(node, "@virtual-frozen-rows")?;
+                let cols = virtual_budget(node, "@virtual-frozen-cols")?;
+                entry.span.ensure(
+                    adapter.dimensions == 2 || rows.is_none() && cols.is_none(),
+                    "virtual viewport frozen axes require a two-dimensional adapter descriptor",
+                )?;
+                let (rows, cols) = (rows.unwrap_or(0), cols.unwrap_or(0));
+                if adapter.dimensions == 2 {
+                    entry.span.ensure(
+                        adapter.admit_axes(rows.max(1), cols.max(1), rows, cols),
+                        "virtual viewport frozen axes exceed the descriptor budget",
+                    )?;
+                }
+                frozen_axes.insert(node.span, (rows, cols));
                 if let Some(guard) = node.prop("@virtual-when") {
                     let kind = guard
                         .literal()

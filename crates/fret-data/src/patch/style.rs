@@ -870,7 +870,19 @@ fn rule_properties(
             }
             let effect = Effect::style(node, source, keyframes)?;
             if source.native {
-                validate_native_style_property(selector, node, name, effect.as_ref())?;
+                if name == "display" && node.arg(0).and_then(Entry::as_str) == Some("contents") {
+                    return fail(
+                        node.span,
+                        "display: contents must be authored on the grouping node",
+                    );
+                }
+                validate_native_style_property(
+                    selector,
+                    node,
+                    name,
+                    effect.as_ref(),
+                    (tag, custom_tags),
+                )?;
             }
             if effect.is_none() {
                 if property_kind(tag, name, custom_tags).is_none() {
@@ -982,6 +994,7 @@ fn validate_native_style_property(
     node: &Node,
     name: &str,
     effect: Option<&Effect>,
+    (tag, custom_tags): (&str, &[CustomTagSpec]),
 ) -> Result<()> {
     let property = match effect {
         Some(Effect::Transition(..)) => canonical_property("", node.name()?),
@@ -1015,25 +1028,22 @@ fn validate_native_style_property(
             !matches!(
                 effect,
                 Some(Effect::Layout(..) | Effect::Exit(..) | Effect::Animation(..))
-            ) && !is_layout_length(property)
-                && edge_targets(property).is_none()
-                && !matches!(
-                    property,
-                    "display"
-                        | "visibility"
-                        | "pointer-filter"
-                        | "hit-slop"
-                        | "overflow"
-                        | "overflow-x"
-                        | "overflow-y"
-                        | "transform"
-                        | "scale"
-                        | "translate-x"
-                        | "translate-y"
-                        | "rotation"
-                        | "z-index"
-                        | "focus-mode"
-                ),
+            ) && (matches!(effect, Some(Effect::Cue(..)))
+                || crate::schema::native_property_effects(tag, property, custom_tags).is_none_or(
+                    |effects| {
+                        effects.iter().all(|effect| {
+                            !matches!(
+                                effect,
+                                crate::schema::PropertyEffect::Layout
+                                    | crate::schema::PropertyEffect::Hit
+                                    | crate::schema::PropertyEffect::Match
+                                    | crate::schema::PropertyEffect::Identity
+                                    | crate::schema::PropertyEffect::Control
+                                    | crate::schema::PropertyEffect::Privacy
+                            )
+                        })
+                    },
+                )),
             "pointer-dependent style cannot drive hit geometry or layout",
         )?;
     }
@@ -1329,6 +1339,9 @@ fn render_slot_id(value: &UiValue) -> Option<u32> {
 }
 
 pub(crate) fn valid_compositing_binding(name: &str, value: &UiValue, render_slot: bool) -> bool {
+    if name == "display" && value.as_str() == Some("contents") {
+        return false;
+    }
     if let Some(valid) = gpu::valid(name, value)
         .or_else(|| valid_w2b_typography(name, value))
         .or_else(|| layout_value(name, value))

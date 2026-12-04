@@ -11,7 +11,7 @@ fn accordion_rejects_unmatched_and_duplicate_static_keys() {
         @fret(1)
 
         template Main {
-            accordion &fold {
+            accordion &fold { key: "fold";
                 box @part(trigger) {
                     item-key: "one"
                 }
@@ -106,52 +106,52 @@ template Solarium {
         width: 480px
         height: 640px
         flex-direction: "column"
-        collapsible &ledger {
+        collapsible &ledger { key: "ledger";
             default-open: true
             reveal-duration: 100
             box {
-                text &ledger_handle @part(trigger) {
+                text &ledger_handle @part(trigger) { key: "ledger_handle";
                     value: "Inventory"
                     class: "paper"
                     width: 140px
                     height: 24px
                 }
             }
-            box &ledger_content @part(content) {
+            box &ledger_content @part(content) { key: "ledger_content";
                 height: 36px
-                button &ledger_action {
+                button &ledger_action { key: "ledger_action";
                     value: "Inventory action"
                     width: 140px
                     height: 26px
                 }
             }
         }
-        accordion &books {
+        accordion &books { key: "books";
             multiple: true
             reveal-duration: 0
             box {
                 flex-direction: "column"
-                text &seed_button @part(trigger) {
+                text &seed_button @part(trigger) { key: "seed_button";
                     value: "Seed"
                     item-key: "seed"
                     height: 22px
                 }
-                box &seed_details @part(content) {
+                box &seed_details @part(content) { key: "seed_details";
                     item-key: "seed"
                     height: 20px
                 }
-                text &soil_button @part(trigger) {
+                text &soil_button @part(trigger) { key: "soil_button";
                     value: "Soil"
                     item-key: "soil"
                     height: 22px
                 }
-                box &soil_details @part(content) {
+                box &soil_details @part(content) { key: "soil_details";
                     item-key: "soil"
                     height: 20px
                 }
             }
         }
-        tabs &seasons {
+        tabs &seasons { key: "seasons";
             default-value: "spring"
             keep-lifecycle: "destroy"
             indicator-duration: 100
@@ -159,23 +159,23 @@ template Solarium {
                 flex-direction: "row"
                 width: 320px
                 height: 36px
-                text &spring_tab @part(tab) {
+                text &spring_tab @part(tab) { key: "spring_tab";
                     value: "Spring"
                     item-key: "spring"
                     width: 70px
                 }
-                text &summer_tab @part(tab) {
+                text &summer_tab @part(tab) { key: "summer_tab";
                     value: "Summer"
                     item-key: "summer"
                     width: 90px
                     disabled: hide_summer
                 }
-                text &autumn_tab @part(tab) {
+                text &autumn_tab @part(tab) { key: "autumn_tab";
                     value: "Autumn"
                     item-key: "autumn"
                     width: 80px
                 }
-                box &marker @part(indicator) {
+                box &marker @part(indicator) { key: "marker";
                     height: 2px
                 }
             }
@@ -184,84 +184,84 @@ template Solarium {
                 box @part(panel) {
                     item-key: "spring"
                     height: 24px
-                    text &buds {
+                    text &buds { key: "buds";
                         value: "Buds"
                     }
                 }
                 box @part(panel) {
                     item-key: "summer"
                     height: 24px
-                    text &fruit {
+                    text &fruit { key: "fruit";
                         value: "Fruit"
                     }
                 }
                 box @part(panel) {
                     item-key: "autumn"
                     height: 24px
-                    text &leaves {
+                    text &leaves { key: "leaves";
                         value: "Leaves"
                     }
                 }
             }
         }
-        menu_bar &bench {
+        menu_bar &bench { key: "bench";
             flex-direction: "row"
-            menu &tools @part(entry) {
+            menu &tools @part(entry) { key: "tools";
                 width: 90px
-                text &tools_tab @part(trigger) {
+                text &tools_tab @part(trigger) { key: "tools_tab";
                     value: "Tools"
                     width: 90px
                     height: 26px
                 }
-                box &tools_items @part(content) {
+                box &tools_items @part(content) { key: "tools_items";
                     width: 102px
                     height: 75px
                     flex-direction: "column"
-                    menu_item &restricted @part(entry) {
+                    menu_item &restricted @part(entry) { key: "restricted";
                         disabled: true
                         aria-label: "Restricted"
                         height: 25px
                     }
-                    menu_item_checkbox &wash @part(entry) {
+                    menu_item_checkbox &wash @part(entry) { key: "wash";
                         aria-label: "Wash"
                         height: 25px
                     }
-                    menu_item &file @part(entry) {
-                        on-select: "file_sample"
+                    menu_item &file @part(entry) { key: "file";
+                        on select => emit file_sample()
                         aria-label: "File sample"
                         height: 25px
                     }
                 }
             }
-            menu &plants @part(entry) {
+            menu &plants @part(entry) { key: "plants";
                 width: 100px
-                text &plants_tab @part(trigger) {
+                text &plants_tab @part(trigger) { key: "plants_tab";
                     value: "Plants"
                     width: 100px
                     height: 26px
                 }
-                box &plants_items @part(content) {
+                box &plants_items @part(content) { key: "plants_items";
                     width: 108px
                     height: 55px
                     flex-direction: "column"
-                    menu_item_radio &tree_choice @part(entry) {
+                    menu_item_radio &tree_choice @part(entry) { key: "tree_choice";
                         group: "species"
                         default-value: true
                         height: 25px
                     }
-                    menu_item_radio &fern_choice @part(entry) {
+                    menu_item_radio &fern_choice @part(entry) { key: "fern_choice";
                         group: "species"
                         height: 25px
                     }
                 }
             }
         }
-        context_menu &context {
-            box &worktop @part(trigger) {
+        context_menu &context { key: "context";
+            box &worktop @part(trigger) { key: "worktop";
                 width: 140px
                 height: 28px
             }
-            box &context_items @part(content) {
+            box &context_items @part(content) { key: "context_items";
                 width: 102px
                 height: 44px
                 text @part(item) {
@@ -271,26 +271,26 @@ template Solarium {
                 }
             }
         }
-        radial_menu &dial {
+        radial_menu &dial { key: "dial";
             width: 160px
             height: 160px
             deadzone: 20
-            box &east @part(item) {
+            box &east @part(item) { key: "east";
                 item-key: "east"
                 width: 32px
                 height: 26px
             }
-            box &south @part(item) {
+            box &south @part(item) { key: "south";
                 item-key: "south"
                 width: 32px
                 height: 26px
             }
-            box &west @part(item) {
+            box &west @part(item) { key: "west";
                 item-key: "west"
                 width: 32px
                 height: 26px
             }
-            box &north @part(item) {
+            box &north @part(item) { key: "north";
                 item-key: "north"
                 width: 32px
                 height: 26px
@@ -462,16 +462,16 @@ fn controlled_menus() -> Harness {
     let source = SOURCE
         .replacen(
             r#"action file_sample() @host-action("file_sample")"#,
-            r#"action file_sample() @host-action("file_sample"); action menu_open() @host-action("menu_open")"#,
+            r#"action file_sample() @host-action("file_sample"); action menu_open(Bool) @host-action("menu_open")"#,
             1,
         )
         .replace(
-            "menu &tools @part(entry) {",
-            "menu &tools @part(entry) {\n                open: tools_open\n                on-open-change: \"menu_open\"",
+            "menu &tools @part(entry) { key: \"tools\";",
+            "menu &tools @part(entry) { key: \"tools\";\n                open: tools_open\n                on open-change(open) => emit menu_open(open)",
         )
         .replace(
-            "menu &plants @part(entry) {",
-            "menu &plants @part(entry) {\n                open: plants_open\n                on-open-change: \"menu_open\"",
+            "menu &plants @part(entry) { key: \"plants\";",
+            "menu &plants @part(entry) { key: \"plants\";\n                open: plants_open\n                on open-change(open) => emit menu_open(open)",
         );
     Harness::from_source(&source)
 }
@@ -480,12 +480,12 @@ fn controlled_menus() -> Harness {
 fn menu_store_close_freezes_payload_before_exit_motion() {
     let source = SOURCE
         .replace(
-            "menu &tools @part(entry) {",
-            "menu &tools @part(entry) {\n                open: tools_open",
+            "menu &tools @part(entry) { key: \"tools\";",
+            "menu &tools @part(entry) { key: \"tools\";\n                open: tools_open",
         )
         .replace(
-            "box &tools_items @part(content) {",
-            "box &tools_items @part(content) {\n                    text &title(caption)",
+            "box &tools_items @part(content) { key: \"tools_items\";",
+            "box &tools_items @part(content) { key: \"tools_items\";\n                    text &title(caption) { key: \"title\" }",
         );
     let mut ui = Harness::from_source(&source);
     for (path, value) in [("tools_open", true.into()), ("caption", "Tools".into())] {
@@ -519,8 +519,8 @@ fn bound_menu_radios_project_one_selection_per_group() {
             "group: \"species\"\n                        value <=> tree_checked",
         )
         .replace(
-            "menu_item_radio &fern_choice @part(entry) {",
-            "menu_item_radio &fern_choice @part(entry) {\n                        value <=> fern_checked",
+            "menu_item_radio &fern_choice @part(entry) { key: \"fern_choice\";",
+            "menu_item_radio &fern_choice @part(entry) { key: \"fern_choice\";\n                        value <=> fern_checked",
         );
     let mut ui = Harness::from_source(&source);
     assert!(ui.activate("plants_tab"));
@@ -665,13 +665,13 @@ fn menu_bar_arrows_skip_exiting_popups() {
 #[test]
 fn nested_drag_number_opens_its_context_menu_only_when_idle() {
     let source = SOURCE.replace(
-        "box &worktop @part(trigger) {",
-        r#"box &worktop @part(trigger) {
-                drag_number &quantity {
+        "box &worktop @part(trigger) { key: \"worktop\";",
+        r#"box &worktop @part(trigger) { key: "worktop";
+                drag_number &quantity { key: "quantity";
                     default-value: 4
                     flex-direction: "row"
-                    box &scrub @part(handle) { width: 56px; height: 26px }
-                    text_input &number @part(input) { width: 70px; height: 26px }
+                    box &scrub @part(handle) { key: "scrub"; width: 56px; height: 26px }
+                    text_input &number @part(input) { key: "number"; width: 70px; height: 26px }
                 }"#,
     );
     let mut ui = Harness::from_source(&source);
@@ -778,10 +778,10 @@ fn tabs_keep_bindings_active_release_retained_state_and_destroy_inactive_childre
                 &format!("keep-lifecycle: \"{lifecycle}\""),
             )
             .replace(
-                "text &buds {\n                        value: \"Buds\"\n                    }",
+                "text &buds { key: \"buds\";\n                        value: \"Buds\"\n                    }",
                 r#"
-                text &buds(caption)
-                toggle &tagged { box &tag_switch @part(trigger) { height: 20px } }
+                text &buds(caption) { key: "buds" }
+                toggle &tagged { key: "tagged"; box &tag_switch @part(trigger) { key: "tag_switch"; height: 20px } }
             "#,
             );
         let mut ui = Harness::from_source(&source);
@@ -1131,16 +1131,16 @@ fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
 #[test]
 fn dock_tabs_request_close_from_middle_click_and_close_button() {
     let source = SOURCE
-        .replace(r#"action file_sample() @host-action("file_sample")"#, r#"action file_sample() @host-action("file_sample"); action close_page() @host-action("close_page")"#)
-        .replace("tabs &seasons {", "tabs &seasons {\n            on-close: \"close_page\"")
+        .replace(r#"action file_sample() @host-action("file_sample")"#, r#"action file_sample() @host-action("file_sample"); action close_page(RowKey) @host-action("close_page")"#)
+        .replace("tabs &seasons { key: \"seasons\";", "tabs &seasons { key: \"seasons\";\n            on close(request) => emit close_page(request.key)")
         .replace(
-            "text &spring_tab @part(tab) {\n                    value: \"Spring\"",
-            r#"box &spring_tab @part(tab) {
+            "text &spring_tab @part(tab) { key: \"spring_tab\";\n                    value: \"Spring\"",
+            r#"box &spring_tab @part(tab) { key: "spring_tab";
                     closable: true
                     text("Spring") { width: 44px; pointer-filter: "ignore-tree" }
-                    button &close_spring @part(close) { width: 24px; height: 24px }"#,
+                    button &close_spring @part(close) { key: "close_spring"; width: 24px; height: 24px }"#,
         )
-        .replace("text &autumn_tab @part(tab) {", "text &autumn_tab @part(tab) { closable: false;");
+        .replace("text &autumn_tab @part(tab) { key: \"autumn_tab\";", "text &autumn_tab @part(tab) { key: \"autumn_tab\"; closable: false;");
     let mut ui = Harness::from_source(&source);
     let mouse = PointerId::Mouse;
     for (node, button) in [
@@ -1179,11 +1179,11 @@ fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
     let source = SOURCE
         .replace(
             r#"action file_sample() @host-action("file_sample")"#,
-            r#"action file_sample() @host-action("file_sample"); action close_page() @host-action("close_page")"#,
+            r#"action file_sample() @host-action("file_sample"); action close_page(RowKey) @host-action("close_page")"#,
         )
         .replace(
-            "tabs &seasons {",
-            "tabs &seasons {\n            on-close: \"close_page\"",
+            "tabs &seasons { key: \"seasons\";",
+            "tabs &seasons { key: \"seasons\";\n            on close(request) => emit close_page(request.key)",
         )
         .replace("@part(tab) {", "@part(tab) { closable: true;");
     let mut ui = Harness::from_source(&source);
@@ -1247,12 +1247,12 @@ fn sibling_menu_groups_switch_through_the_popup_shield() {
     let source = SOURCE
         .replace("menu_bar &bench", "box &bench")
         .replace(
-            "menu &tools @part(entry) {",
-            "menu &tools {\n                menu-group: \"workbench\"",
+            "menu &tools @part(entry) { key: \"tools\";",
+            "menu &tools { key: \"tools\";\n                menu-group: \"workbench\"",
         )
         .replace(
-            "menu &plants @part(entry) {",
-            "menu &plants {\n                menu-group: \"workbench\"",
+            "menu &plants @part(entry) { key: \"plants\";",
+            "menu &plants { key: \"plants\";\n                menu-group: \"workbench\"",
         );
     let mut ui = Harness::from_source(&source);
     assert!(ui.activate("tools_tab"));
@@ -1305,16 +1305,16 @@ fn menu_hover_switch_ignores_touch_slides_and_keyboard_jitter() {
 #[test]
 fn controlled_menu_group_uses_the_latest_hover_at_the_close_receipt() {
     let source = SOURCE
-        .replace(r#"action file_sample() @host-action("file_sample")"#, r#"action file_sample() @host-action("file_sample"); action menu_open() @host-action("menu_open")"#)
+        .replace(r#"action file_sample() @host-action("file_sample")"#, r#"action file_sample() @host-action("file_sample"); action menu_open(Bool) @host-action("menu_open")"#)
         .replace("menu_bar &bench", "box &bench")
-        .replace("menu &tools @part(entry) {", "menu &tools {\n                menu-group: \"workbench\"\n                open: tools_open\n                on-open-change: \"menu_open\"")
-        .replace("menu &plants @part(entry) {", "menu &plants {\n                menu-group: \"workbench\"")
+        .replace("menu &tools @part(entry) { key: \"tools\";", "menu &tools { key: \"tools\";\n                menu-group: \"workbench\"\n                open: tools_open\n                on open-change(open) => emit menu_open(open)")
+        .replace("menu &plants @part(entry) { key: \"plants\";", "menu &plants { key: \"plants\";\n                menu-group: \"workbench\"")
         .replace("        }\n        context_menu &context", r#"
-            menu &seeds {
+            menu &seeds { key: "seeds";
                 menu-group: "workbench"
                 width: 90px
-                text &seeds_tab("Seeds") @part(trigger) { width: 90px; height: 26px }
-                box &seeds_items @part(content) {
+                text &seeds_tab("Seeds") @part(trigger) { key: "seeds_tab"; width: 90px; height: 26px }
+                box &seeds_items @part(content) { key: "seeds_items";
                     width: 90px
                     height: 26px
                     text("Sow") @part(item) { height: 26px }
