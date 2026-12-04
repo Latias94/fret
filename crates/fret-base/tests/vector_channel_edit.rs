@@ -10,11 +10,24 @@ use fret_data::{DataStore, expr::VectorChannel, parse_blueprint, patch::MountOpt
 #[test]
 fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
     let source = r#"
-        extern model.position vec3
+        @fret(1)
+
+        extern model_position: Vec3 @host-path("model.position")
         template Main {
-            slider id=y bind:value="{model.position.y}" min=0 max=100 step=1 width=116 height=24 {
-                box part=track width=116 height=24 {
-                    box part=thumb width=16 height=20
+            slider &y {
+                value <=> model_position.y
+                min: 0
+                max: 100
+                step: 1
+                width: 116px
+                height: 24px
+                box @part(track) {
+                    width: 116px
+                    height: 24px
+                    box @part(thumb) {
+                        width: 16px
+                        height: 20px
+                    }
                 }
             }
         }
@@ -167,12 +180,25 @@ fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
 #[test]
 fn removing_a_dragging_slider_delivers_one_cancel_for_the_original_channel() {
     let source = r#"
-        extern model.position vec3
+        @fret(1)
+
+        extern model_position: Vec3 @host-path("model.position")
         template Main {
-            if "{visible}" {
-                slider id=y bind:value="{model.position.y}" min=0 max=100 step=1 width=116 height=24 {
-                    box part=track width=116 height=24 {
-                        box part=thumb width=16 height=20
+            if (visible) {
+                slider &y {
+                    value <=> model_position.y
+                    min: 0
+                    max: 100
+                    step: 1
+                    width: 116px
+                    height: 24px
+                    box @part(track) {
+                        width: 116px
+                        height: 24px
+                        box @part(thumb) {
+                            width: 16px
+                            height: 20px
+                        }
                     }
                 }
             }

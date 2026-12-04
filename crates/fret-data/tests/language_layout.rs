@@ -20,19 +20,28 @@ fn layout(tree: &mut UiTree) {
 #[test]
 fn border_sides_and_corners_override_bound_shorthands() {
     let source = parse_blueprint(
-        r##"
-        style ".card" {
-            border-width "{frame}"
-            border-left-width "4px"
-            border-bottom-width 6
-            radius "{rounding}"
-            radius-top-left 8
-            radius-bottom-right 10
+        r#"
+        @fret(1)
+
+        style (.card) {
+            border-width: frame
+            border-left-width: 4px
+            border-bottom-width: 6
+            radius: rounding
+            radius-top-left: 8
+            radius-bottom-right: 10
         }
         template Main {
-            box class=card width=80 height=40 border-right-width=9 radius-bottom-left=12 border-color="#ffffff"
+            box {
+                class: "card"
+                width: 80px
+                height: 40px
+                border-right-width: 9
+                radius-bottom-left: 12
+                border-color: #ffffff
+            }
         }
-        "##,
+        "#,
     )
     .unwrap();
     let mut store = DataStore::new();
@@ -87,15 +96,29 @@ fn border_sides_and_corners_override_bound_shorthands() {
 fn axis_spacing_shorthands_cascade_across_live_rtl_layout() {
     let source = parse_blueprint(
         r#"
-        style ".panel" {
-            padding 1
-            padding-left 30
-            padding-x "{space}"
-            padding-y "6px"
+        @fret(1)
+
+        style (.panel) {
+            padding: 1px
+            padding-left: 30px
+            padding-x: space
+            padding-y: 6px
         }
         template Main {
-            box class=panel width=100 height=64 padding-start=13 padding-right=19 {
-                box width=10 height=10 margin-left=31 margin-x="{margins}" margin-y=4 margin-top=9
+            box {
+                class: "panel"
+                width: 100px
+                height: 64px
+                padding-start: 13px
+                padding-right: 19px
+                box {
+                    width: 10px
+                    height: 10px
+                    margin-left: 31px
+                    margin-x: margins
+                    margin-y: 4px
+                    margin-top: 9px
+                }
             }
         }
         "#,
@@ -147,12 +170,29 @@ fn axis_spacing_shorthands_cascade_across_live_rtl_layout() {
 fn grid_tracks_and_align_self_reach_taffy_and_update_live() {
     let source = parse_blueprint(
         r#"
-        style ".grid" { grid-template-rows "repeat(2, 20px)"; }
+        @fret(1)
+
+        style (.grid) {
+            grid-template-rows: "repeat(2, 20px)"
+        }
         template Main {
-            box class=grid display=grid width=100 height=40 grid-template-columns="{tracks}" align-items=start {
-                box height=5
-                box height=6 align-self="{alignment}"
-                box align-self=stretch
+            box {
+                class: "grid"
+                display: "grid"
+                width: 100px
+                height: 40px
+                grid-template-columns: tracks
+                align-items: "start"
+                box {
+                    height: 5px
+                }
+                box {
+                    height: 6px
+                    align-self: alignment
+                }
+                box {
+                    align-self: "stretch"
+                }
             }
         }
         "#,
@@ -198,10 +238,21 @@ fn grid_tracks_and_align_self_reach_taffy_and_update_live() {
 fn sprite_fit_and_inset_scale_cascade_and_update_independently() {
     let source = |style| {
         parse_blueprint(&format!(
-            r#"
-            style "sprite" {{ {style} }}
-            template Main {{ sprite id=panel width=24 height=24 texture="{{sheet}}" nine-slice="{{caps}}"; }}
-            "#,
+            r"
+@fret(1)
+
+style (sprite) {{
+    {style}
+}}
+template Main {{
+    sprite &panel {{
+        width: 24px
+        height: 24px
+        texture: sheet
+        nine-slice: caps
+    }}
+}}
+            ",
         ))
         .unwrap()
     };
@@ -218,7 +269,7 @@ fn sprite_fit_and_inset_scale_cascade_and_update_independently() {
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
-        source(r#"fit "{fit_mode}"; inset-scale "{scale}";"#),
+        source("fit: fit_mode; inset-scale: scale;"),
         "Main",
         None,
     )
@@ -254,7 +305,7 @@ fn sprite_fit_and_inset_scale_cascade_and_update_independently() {
             ..NineSliceInsets::from_array([2.0, 5.0, 3.0, 4.0])
         }),
     );
-    for invalid in ["inset-scale 0;", "fit 3;", "isolate-layer \"yes\";"] {
+    for invalid in ["inset-scale: 0;", "fit: 3;", "isolate-layer: \"yes\";"] {
         let result = patch_blueprint(&mut tree, &mut store, &mut mount, source(invalid));
         assert!(result.is_err(), "accepted {invalid}");
         assert_eq!(mount.root(), root);
@@ -296,12 +347,42 @@ fn sprite_fit_and_inset_scale_cascade_and_update_independently() {
 fn rtl_mirrors_only_opted_in_sprite_and_icon_content() {
     let source = parse_blueprint(
         r#"
+        @fret(1)
+
         template Main {
-            box flex-direction=row width=160 height=32 {
-                sprite width=24 height=24 texture="{sheet}" uv="{region}" nine-slice="{caps}" mirror-rtl=#true radius-top-left=4
-                sprite width=24 height=24 texture="{sheet}" uv="{region}"
-                icon width=24 height=24 path="M2 3 H18 L5 20 Z" mirror-rtl=#true padding-left=3
-                icon width=24 height=24 path="M2 3 H18 L5 20 Z" mirror-rtl=#true direction=ltr
+            box {
+                flex-direction: "row"
+                width: 160px
+                height: 32px
+                sprite {
+                    width: 24px
+                    height: 24px
+                    texture: sheet
+                    uv: region
+                    nine-slice: caps
+                    mirror-rtl: true
+                    radius-top-left: 4
+                }
+                sprite {
+                    width: 24px
+                    height: 24px
+                    texture: sheet
+                    uv: region
+                }
+                icon {
+                    width: 24px
+                    height: 24px
+                    path: "M2 3 H18 L5 20 Z"
+                    mirror-rtl: true
+                    padding-left: 3px
+                }
+                icon {
+                    width: 24px
+                    height: 24px
+                    path: "M2 3 H18 L5 20 Z"
+                    mirror-rtl: true
+                    direction: "ltr"
+                }
             }
         }
         "#,

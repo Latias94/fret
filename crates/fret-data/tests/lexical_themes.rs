@@ -10,17 +10,32 @@ fn background(tree: &UiTree, node: NodeId) -> Color {
 
 #[test]
 fn contrast_alias_follows_a_live_lexical_override_on_mount_and_toggle() {
-    let source = r##"
-        tokens { accent "#000000"; paint "#ffffff"; }
-        theme contrast high-contrast=#true { paint $accent; }
-        style ".swatch" { background $paint; }
-        template Main {
-            box {
-                tokens { accent "{ink}"; }
-                box class=swatch
+    let source = r#"
+        @fret(1)
+
+        @tokens {
+            accent: #000000
+            paint: #ffffff
+        }
+        theme contrast @theme(contrast: true) {
+            @tokens {
+                paint: $(accent)
             }
         }
-    "##;
+        style (.swatch) {
+            background: $(paint)
+        }
+        template Main {
+            box {
+                @tokens {
+                    accent: ink
+                }
+                box {
+                    class: "swatch"
+                }
+            }
+        }
+    "#;
     let program = parse_blueprint(source).unwrap().compile(&[]).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -66,21 +81,33 @@ fn contrast_alias_follows_a_live_lexical_override_on_mount_and_toggle() {
 
 #[test]
 fn state_initializers_read_tokens_in_their_own_template() {
-    let source = r##"
-        tokens { ink "#000000"; }
+    let source = r#"
+        @fret(1)
+
+        @tokens {
+            ink: #000000
+        }
         template Chip {
-            param fallback: color = "#0000ff"
-            tokens { ink "{fallback}"; }
-            state paint: color = $ink
-            box bg="{paint}"
+            param fallback: Color = #0000ff
+            @tokens {
+                ink: fallback
+            }
+            state paint: Color = $(ink)
+            box {
+                bg: paint
+            }
         }
         template Main {
-            tokens { ink "#ff0000"; }
-            state paint: color = $ink
-            box bg="{paint}"
-            use Chip
+            @tokens {
+                ink: #ff0000
+            }
+            state paint: Color = $(ink)
+            box {
+                bg: paint
+            }
+            Chip()
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = mount_blueprint(
@@ -98,17 +125,38 @@ fn state_initializers_read_tokens_in_their_own_template() {
 
 #[test]
 fn popup_rebinds_its_theme_when_a_forwarded_anchor_changes() {
-    let source = r##"
-        tokens { ink "#ffffff"; }
+    let source = r#"
+        @fret(1)
+
+        @tokens {
+            ink: #ffffff
+        }
         template Popup {
-            box layer=popover open=#true ...rest { box bg=$ink; }
-            box { tokens { ink "#ff0000"; }; button id=first; }
-            box { tokens { ink "#0000ff"; }; button id=second; }
+            param ...rest: Props
+            box ...rest {
+                layer: "popover"
+                open: true
+                box {
+                    bg: $(ink)
+                }
+            }
+            box {
+                @tokens {
+                    ink: #ff0000
+                }
+                button &first
+            }
+            box {
+                @tokens {
+                    ink: #0000ff
+                }
+                button &second
+            }
         }
         template Main {
-            use Popup id=popup anchor="{target}"
+            Popup &popup @anchor-to(target)
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let target = store.path("target");
@@ -148,22 +196,42 @@ fn popup_rebinds_its_theme_when_a_forwarded_anchor_changes() {
 
 #[test]
 fn sibling_overrides_update_only_the_readers_of_their_own_token() {
-    let source = r##"
-        tokens { accent "#000000"; }
-        theme controls { accent "#ffffff"; }
-        style ".swatch" { background $accent; }
-        template Main {
-            box id=left theme=controls {
-                tokens { accent "{left_color}"; }
-                box id=left-swatch class=swatch
-            }
-            box id=right theme=controls {
-                tokens { accent "{right_color}"; }
-                box id=right-swatch class="{right_class}"
-            }
-            box id=base class=swatch
+    let source = r#"
+        @fret(1)
+
+        @tokens {
+            accent: #000000
         }
-    "##;
+        theme controls {
+            @tokens {
+                accent: #ffffff
+            }
+        }
+        style (.swatch) {
+            background: $(accent)
+        }
+        template Main {
+            box &left @theme(apply: "controls") {
+                @tokens {
+                    accent: left_color
+                }
+                box &left_swatch {
+                    class: "swatch"
+                }
+            }
+            box &right @theme(apply: "controls") {
+                @tokens {
+                    accent: right_color
+                }
+                box &right_swatch {
+                    class: right_class
+                }
+            }
+            box &base {
+                class: "swatch"
+            }
+        }
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let left_input = store.path("left_color");
@@ -220,34 +288,69 @@ fn sibling_overrides_update_only_the_readers_of_their_own_token() {
 
 #[test]
 fn popup_anchor_and_projected_slots_use_their_logical_theme_scopes() {
-    let source = r##"
-        tokens { accent "#000000"; control.width 36; }
-        theme outer { control.width 28; }
-        theme inner { style ".chip" { width $control.width; } }
-        style ".chip" { background $accent; }
+    let source = r#"
+        @fret(1)
+
+        @tokens {
+            accent: #000000
+            control.width: 36
+        }
+        theme outer {
+            @tokens {
+                control.width: 28
+            }
+        }
+        theme inner {
+            style (.chip) {
+                width: $(control.width)
+            }
+        }
+        style (.chip) {
+            background: $(accent)
+        }
         template Frame {
-            box id=frame theme=inner {
-                tokens { accent "#00ff00"; }
-                box id=skin class=chip
+            box &frame @theme(apply: "inner") {
+                @tokens {
+                    accent: #00ff00
+                }
+                box &skin {
+                    class: "chip"
+                }
                 slot default
-                slot details { box id=fallback class=chip; }
+                slot details {
+                    box &fallback {
+                        class: "chip"
+                    }
+                }
             }
         }
         template Main {
-            box id=caller theme=outer {
-                tokens { accent "{caller_color}"; }
-                box id=popup layer=popover anchor="#opener" open=#true {
-                    box id=popup-content class=chip
+            box &caller @theme(apply: "outer") {
+                @tokens {
+                    accent: caller_color
                 }
-                box id=opener width=20 height=20 {
-                    tokens { accent "{opener_color}"; }
+                box &popup @anchor-to(&opener) {
+                    layer: "popover"
+                    open: true
+                    box &popup_content {
+                        class: "chip"
+                    }
                 }
-                use Frame id=instance {
-                    box id=projected class=chip
+                box &opener {
+                    width: 20px
+                    height: 20px
+                    @tokens {
+                        accent: opener_color
+                    }
+                }
+                Frame &instance() {
+                    box &projected {
+                        class: "chip"
+                    }
                 }
             }
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let caller_input = store.path("caller_color");
@@ -293,26 +396,52 @@ fn popup_anchor_and_projected_slots_use_their_logical_theme_scopes() {
 
 #[test]
 fn popup_inherits_a_later_opener_across_authored_parents() {
-    let source = r##"
-        theme roomy { control.height 40; }
-        theme compact { control.height 28; }
-        style ".swatch" { background $accent; height $control.height; }
-        template Main {
-            box id=popup-parent theme=roomy {
-                tokens { accent "#ff0000"; }
-                box id=popup layer=popover anchor="#opener" open=#true {
-                    box id=content class=swatch
-                }
-                box id=other class=swatch
+    let source = r#"
+        @fret(1)
+
+        theme roomy {
+            @tokens {
+                control.height: 40
             }
-            box id=toolbar theme=compact {
-                tokens { accent "{toolbar_accent}"; }
-                box id=controls {
-                    box id=opener width=20 height=20
+        }
+        theme compact {
+            @tokens {
+                control.height: 28
+            }
+        }
+        style (.swatch) {
+            background: $(accent)
+            height: $(control.height)
+        }
+        template Main {
+            box &popup_parent @theme(apply: "roomy") {
+                @tokens {
+                    accent: #ff0000
+                }
+                box &popup @anchor-to(&opener) {
+                    layer: "popover"
+                    open: true
+                    box &content {
+                        class: "swatch"
+                    }
+                }
+                box &other {
+                    class: "swatch"
+                }
+            }
+            box &toolbar @theme(apply: "compact") {
+                @tokens {
+                    accent: toolbar_accent
+                }
+                box &controls {
+                    box &opener {
+                        width: 20px
+                        height: 20px
+                    }
                 }
             }
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let accent = store.path("toolbar_accent");
@@ -352,32 +481,56 @@ fn popup_inherits_a_later_opener_across_authored_parents() {
 
 #[test]
 fn popup_uses_the_unique_active_opener_in_its_authored_scope() {
-    let source = r##"
-        tokens { accent "#000000"; }
+    let source = r#"
+        @fret(1)
+
+        @tokens {
+            accent: #000000
+        }
         template Main {
-            box id=popup layer=popover anchor="#opener" open=#true {
-                box id=content bg=$accent
+            box &popup @anchor-to(&opener) {
+                layer: "popover"
+                open: true
+                box &content {
+                    bg: $(accent)
+                }
             }
-            box id=toolbar {
-                if "{primary}" {
-                    tokens { accent "#ff0000"; }
-                    box id=opener width=20 height=20
+            box &toolbar {
+                if (primary) {
+                    @tokens {
+                        accent: #ff0000
+                    }
+                    box &opener {
+                        width: 20px
+                        height: 20px
+                    }
                 }
                 else {
-                    tokens { accent "#0000ff"; }
-                    box id=opener width=20 height=20
+                    @tokens {
+                        accent: #0000ff
+                    }
+                    box &opener {
+                        width: 20px
+                        height: 20px
+                    }
                 }
             }
-            box id=duplicate when="{duplicate}" {
-                box id=opener width=20 height=20
+            if (duplicate) {
+                box &duplicate {
+                    box &opener {
+                        width: 20px
+                        height: 20px
+                    }
+                }
             }
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let primary = store.path("primary");
     let duplicate = store.path("duplicate");
     assert!(store.set(primary, UiValue::Bool(true)));
+    assert!(store.set(duplicate, UiValue::Bool(false)));
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
@@ -417,19 +570,56 @@ fn popup_uses_the_unique_active_opener_in_its_authored_scope() {
 #[test]
 fn palette_and_contrast_follow_the_surface_with_explicit_density() {
     let module = parse_blueprint(
-        r##"
-        tokens { accent "#000000"; panel "#101010"; control.height 36; }
-        theme day color-scheme=light { accent "#262626"; panel "#eeeeee"; }
-        theme night color-scheme=dark { accent "#404040"; panel "#222222"; }
-        theme contrast high-contrast=#true { accent "#ffffff"; }
-        theme compact { control.height 28; }
-        theme comfortable { control.height 40; }
-        template Main {
-            box id=panel bg=$panel
-            box id=control bg=$accent width=$env.dpi height=$control.height
-            box id=compact theme=compact bg=$accent height=$control.height
+        r#"
+        @fret(1)
+
+        @tokens {
+            accent: #000000
+            panel: #101010
+            control.height: 36
         }
-        "##,
+        theme day @theme(palette: "light") {
+            @tokens {
+                accent: #262626
+                panel: #eeeeee
+            }
+        }
+        theme night @theme(palette: "dark") {
+            @tokens {
+                accent: #404040
+                panel: #222222
+            }
+        }
+        theme contrast @theme(contrast: true) {
+            @tokens {
+                accent: #ffffff
+            }
+        }
+        theme compact {
+            @tokens {
+                control.height: 28
+            }
+        }
+        theme comfortable {
+            @tokens {
+                control.height: 40
+            }
+        }
+        template Main {
+            box &panel {
+                bg: $(panel)
+            }
+            box &control {
+                bg: $(accent)
+                width: $(env.dpi)
+                height: $(control.height)
+            }
+            box &compact @theme(apply: "compact") {
+                bg: $(accent)
+                height: $(control.height)
+            }
+        }
+        "#,
     )
     .unwrap()
     .compile(&[])
@@ -529,13 +719,22 @@ fn palette_and_contrast_follow_the_surface_with_explicit_density() {
 #[test]
 fn keyed_token_scopes_survive_reorder_and_release_removed_rows() {
     let source = r#"
+        @fret(1)
+
         template Chip {
-            param tint
-            tokens { tone $accent; accent "{tint}"; }
-            box id=chip bg=$tone
+            param tint: Value
+            @tokens {
+                tone: $(accent)
+                accent: tint
+            }
+            box &chip {
+                bg: $(tone)
+            }
         }
         template Main {
-            for id=chips item=chip in="{rows}" key=id { use Chip id=chip tint="{chip.tint}"; }
+            for chip in (rows) key (chip.id) @branch("chips") {
+                Chip &chip(tint: chip.tint)
+            }
         }
     "#;
     let row = |id, tint| {
@@ -607,14 +806,23 @@ fn keyed_token_scopes_survive_reorder_and_release_removed_rows() {
 
 #[test]
 fn removing_an_inline_override_rebinds_the_named_token_and_retires_the_path() {
-    let source = r##"
-        theme named { accent "#ffffff"; }
-        template Main {
-            box id=swatch theme=named bg=$accent {
-                tokens { accent "#000000"; }
+    let source = r#"
+        @fret(1)
+
+        theme named {
+            @tokens {
+                accent: #ffffff
             }
         }
-    "##;
+        template Main {
+            box &swatch @theme(apply: "named") {
+                bg: $(accent)
+                @tokens {
+                    accent: #000000
+                }
+            }
+        }
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = mount_blueprint(
@@ -631,7 +839,7 @@ fn removing_an_inline_override_rebinds_the_named_token_and_retires_the_path() {
         .find(|(_, name, _)| name.ends_with("::$accent"))
         .unwrap();
     assert_eq!(background(&tree, swatch), Color::BLACK);
-    let cycle = source.replace(r##"accent "#000000""##, "accent $accent");
+    let cycle = source.replace("accent: #000000", "accent: $(accent)");
     assert!(
         patch_blueprint(
             &mut tree,
@@ -644,7 +852,10 @@ fn removing_an_inline_override_rebinds_the_named_token_and_retires_the_path() {
     assert_eq!(background(&tree, swatch), Color::BLACK);
     assert_eq!(store.get(token), Some(&UiValue::Color(Color::BLACK)));
 
-    let next = source.replace(r##"tokens { accent "#000000"; }"##, "");
+    let next = source.replace(
+        "@tokens {\n                    accent: #000000\n                }",
+        "",
+    );
     patch_blueprint(
         &mut tree,
         &mut store,

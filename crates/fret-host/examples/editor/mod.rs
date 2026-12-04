@@ -1340,23 +1340,26 @@ fn route_editor_binding(ui: &mut HostedSurface, action: UiAction) -> Option<fret
 }
 
 const OUTLINER: &[u8] = br#"
-    import "@fret-ui/studio/components/workbench_outliner.fret" as=studio
-    import "@fret-ui/studio/themes/dark.fret" as=studio
-    theme dark color-scheme=dark { import "@fret-ui/studio/themes/dark.fret" as=studio; }
-    theme light color-scheme=light { import "@fret-ui/studio/themes/light.fret" as=studio; }
-    theme high-contrast high-contrast=#true { import "@fret-ui/studio/themes/high-contrast.fret" as=studio; }
+    @fret(1)
+    import "@fret-ui/studio/components/workbench_outliner.fret" as studio
+    import "@fret-ui/studio/themes/dark.fret" as studio
+    theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" as studio }
+    theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" as studio }
+    theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high-contrast.fret" as studio }
+    extern outliner_query: String @host-path("editor.outliner_query")
     template EditorOutliner {
-        use "studio::WorkbenchOutliner" query="{editor.outliner_query}" on_rename="editor.outliner_commit"
+        studio::WorkbenchOutliner(query <=> outliner_query, on_rename: "editor.outliner_commit")
     }
 "#;
 
 const INSPECTOR: &[u8] = br#"
-    import "@fret-ui/studio/components/workbench_inspector.fret" as=studio
-    import "@fret-ui/studio/components/workbench_preview.fret" as=studio
-    import "@fret-ui/studio/themes/dark.fret" as=studio
-    theme dark color-scheme=dark { import "@fret-ui/studio/themes/dark.fret" as=studio; }
-    theme light color-scheme=light { import "@fret-ui/studio/themes/light.fret" as=studio; }
-    theme high-contrast high-contrast=#true { import "@fret-ui/studio/themes/high-contrast.fret" as=studio; }
+    @fret(1)
+    import "@fret-ui/studio/components/workbench_inspector.fret" as studio
+    import "@fret-ui/studio/components/workbench_preview.fret" as studio
+    import "@fret-ui/studio/themes/dark.fret" as studio
+    theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" as studio }
+    theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" as studio }
+    theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high-contrast.fret" as studio }
 "#;
 
 fn load_editor_sources() -> Result<(UiBlueprint, Arc<CompiledModule>, UiBlueprint)> {

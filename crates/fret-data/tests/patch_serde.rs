@@ -6,18 +6,33 @@ use fret_data::{
 #[test]
 fn every_patch_op_round_trips_in_json_and_bincode() {
     let source = parse_blueprint_with_file_id(
-        r##"
-        style ".card" { bg "#123456"; width (pct)50; }
+        r#"
+        @fret(1)
+
+        style (.card) {
+            bg: #123456
+            width: 50%
+        }
         template Main {
-            box id=card {
-                sprite texture="../art/card.png"
-                text value="Card {host.title}"
-                text value="{host.title}"
-                text color=$accent
-                text (t)"card.title"
+            box &card {
+                sprite {
+                    texture: "../art/card.png"
+                }
+                text {
+                    value: f"Card {host.title}"
+                }
+                text {
+                    value: host.title
+                }
+                text {
+                    color: $(accent)
+                }
+                text {
+                    value: t("card.title")
+                }
             }
         }
-        "##,
+        "#,
         17,
     )
     .unwrap();

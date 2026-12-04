@@ -695,15 +695,28 @@ mod tests {
     use super::*;
 
     const SOURCE: &[u8] = br#"
-        import "@fret-ui/studio/components/log_console.fret" as=studio
-        import "@fret-ui/studio/themes/dark.fret" as=studio
+        @fret(1)
+        import "@fret-ui/studio/components/log_console.fret" as studio
+        import "@fret-ui/studio/themes/dark.fret" as studio
+        extern log_title: String @host-path("editor.log_title") @read-only()
+        extern log_count: Value @host-path("editor.log_count") @read-only()
+        extern log_severity_counts: Value @host-path("editor.log_severity_counts") @read-only()
+        extern log_new_count: Int @host-path("editor.log_new_count") @read-only()
 
         template Fixture {
-            box width="100vw" height="100vh" flex-direction=column {
-                use "studio::LogConsole" height=0 flex-grow=1 collapsible=#true label="{editor.log_title}" count="{editor.log_count}" \
-                    severity_counts="{editor.log_severity_counts}" new_count="{editor.log_new_count}" \
-                    on_latest="editor.latest" {
-                    slot viewport { host_slot id=console_list; }
+            box {
+                width: 100vw
+                height: 100vh
+                flex-direction: "column"
+                studio::LogConsole(
+                    collapsible: true,
+                    label: log_title,
+                    count: log_count,
+                    severity_counts: log_severity_counts,
+                    new_count: log_new_count,
+                    on_latest: "editor.latest",
+                ) ... { height: 0px; flex-grow: 1 } {
+                    slot viewport { host_slot &console_list }
                 }
             }
         }

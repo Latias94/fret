@@ -9,14 +9,31 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const FORM: &str = r#"
-action save
+@fret(1)
+
+action save() @host-action("save")
 template Editor {
-    form id=form on-submit=save width=320 flex-direction=column {
-        field id=title bind:value="{title}" commit=enter valid=#true flex-direction=column {
-            text_input id=editor part=input height=32
-            text "" id=feedback part=error role=alert height=24
+    form &form {
+        on-submit: "save"
+        width: 320px
+        flex-direction: "column"
+        field &title {
+            value <=> title using enter
+            valid: true
+            flex-direction: "column"
+            text_input &editor @part(input) {
+                height: 32px
+            }
+            text &feedback @part(error) {
+                value: ""
+                role: "alert"
+                height: 24px
+            }
         }
-        box id=save part=trigger height=32 aria-label="Save"
+        box &save @part(trigger) {
+            height: 32px
+            aria-label: "Save"
+        }
     }
 }
 "#;
@@ -171,9 +188,9 @@ fn same_value_commit_preserves_pending_validation_and_blocks_form_submit() {
 
 #[test]
 fn nested_editor_rebind_rejects_pending_validation_for_identical_values() {
-    let source = FORM.replace(" bind:value=\"{title}\" commit=enter", "").replace(
-        "text_input id=editor part=input height=32",
-        "box part=input { drag_number id=amount bind:value=\"{amount}\" { text_input id=editor part=input height=32; } }",
+    let source = FORM.replace("value <=> title using enter", "").replace(
+        "text_input &editor @part(input) {\n                height: 32px\n            }",
+        "box @part(input) { drag_number &amount { value <=> amount; text_input &editor @part(input) { height: 32px } } }",
     );
     let mut ui = Harness::with_source(&source);
     let field = ui.field();
@@ -187,7 +204,7 @@ fn nested_editor_rebind_rejects_pending_validation_for_identical_values() {
             &mut ui.tree,
             &mut ui.store,
             &mut ui.mount,
-            parse_blueprint(&source.replace("{amount}", "{other_amount}")).unwrap(),
+            parse_blueprint(&source.replace("<=> amount", "<=> other_amount")).unwrap(),
         )
         .unwrap();
     assert_eq!(ui.node("editor"), editor);
@@ -286,7 +303,7 @@ fn validation_drops_out_of_order_results_after_value_change_rebind_and_unmount()
         .unwrap();
     let path = ui.store.path("alternate");
     assert!(ui.store.set(path, UiValue::from("Another title")));
-    let rebound = FORM.replace("{title}", "{alternate}");
+    let rebound = FORM.replace("<=> title", "<=> alternate");
     ui.runtime
         .reload(
             &mut ui.tree,

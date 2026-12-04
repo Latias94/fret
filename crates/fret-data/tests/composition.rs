@@ -15,27 +15,51 @@ use fret_render::{Color, IconStyle, Rect, StrokeLineCap, StrokeLineJoin};
 #[test]
 fn a_component_retains_its_root_while_class_attributes_and_action_change() {
     let source = parse_blueprint(
-        r##"
-        style "button.base.caller[variant='outline']" { bg "#ff0000"; }
-        style "button.is-open::part(control)" { width 52; }
+        r#"
+        @fret(1)
+
+        extern variant: String
+        extern open: Bool
+        extern command: String
+        extern item: Int
+        style (button.base.caller[variant="outline"]) {
+            bg: #ff0000
+        }
+        style (button.base) {
+            width: 52px
+        }
         template Control {
-            param title "Proceed"
-            param variant "outline"
-            param open #false
-            param on_click #null
-            param payload #null
-            button id=button part=control class="base {variant}" class:is-open="{open}" \
-                variant="{variant}" on-click="{on_click}" arg="{payload}" ...rest {
-                icon "M0 0 L12 3 L2 14 Z" width=12 height=12
-                text "{title}"
+            param title: String = "Proceed"
+            param variant: String = "outline"
+            param open: Bool = false
+            param on_click: Value = null
+            param payload: Value = null
+            param ...rest: Props
+            button &button @class(is-open, open) {
+                class: f"base {variant}"
+                variant: variant
+                on click => emit (on_click)(payload)
+                icon {
+                    path: "M0 0 L12 3 L2 14 Z"
+                    width: 12px
+                    height: 12px
+                }
+                text {
+                    value: title
+                }
+                ...rest
             }
         }
         template Main {
-            use Control class=caller variant="{variant}" open="{open}" \
-                on_click="{command}" payload="{item}" height=32
-            button "Peer" id=peer
+            Control(variant: variant, open: open, on_click: command, payload: item) ...{
+                class: "caller"
+                height: 32px
+            }
+            button &peer {
+                value: "Peer"
+            }
         }
-    "##,
+    "#,
     )
     .unwrap();
     let mut tree = UiTree::new();
@@ -90,10 +114,21 @@ fn icon_paths_and_paint_follow_bindings_and_stylesheet_reload() {
     const LINE: &str = "M4 12H20";
     let source = |style| {
         parse_blueprint(&format!(
-            r#"
-            style "icon" {{ {style} }}
-            template Main {{ icon id=glyph path="{{glyph_path}}"; }}
-            "#,
+            r"
+@fret(1)
+
+extern glyph_path: String
+extern glyph_rule: String
+extern glyph_width: Number?
+style (icon) {{
+    {style}
+}}
+template Main {{
+    icon &glyph {{
+        path: glyph_path
+    }}
+}}
+            ",
         ))
         .unwrap()
     };
@@ -103,12 +138,12 @@ fn icon_paths_and_paint_follow_bindings_and_stylesheet_reload() {
     let width = store.path("glyph_width");
     let rule = store.path("glyph_rule");
     assert!(store.set(path, PATH.into()));
-    assert!(store.set(width, 2.into()));
+    assert!(store.set(width, 2.0.into()));
     assert!(store.set(rule, "evenodd".into()));
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
-        source(r#"fill-rule "{glyph_rule}"; stroke-width "{glyph_width}";"#),
+        source("fill-rule: glyph_rule; stroke-width: glyph_width;"),
         "Main",
         None,
     )
@@ -137,7 +172,7 @@ fn icon_paths_and_paint_follow_bindings_and_stylesheet_reload() {
     inspect(&tree, PATH, IconStyle::Fill);
 
     assert!(store.set(width, 1.75.into()));
-    let stroke = || source("stroke-width 1.75; fill-rule evenodd;");
+    let stroke = || source(r#"stroke-width: 1.75px; fill-rule: "evenodd";"#);
     patch_blueprint(&mut tree, &mut store, &mut mount, stroke()).unwrap();
     let stroke_id = inspect(&tree, PATH, IconStyle::Stroke { width: 1.75 });
     patch_blueprint(&mut tree, &mut store, &mut mount, stroke()).unwrap();
@@ -149,7 +184,7 @@ fn icon_paths_and_paint_follow_bindings_and_stylesheet_reload() {
         &mut tree,
         &mut store,
         &mut mount,
-        source(r#"stroke-width "{glyph_width}"; fill-rule nonzero;"#),
+        source(r#"stroke-width: glyph_width; fill-rule: "nonzero";"#),
     )
     .unwrap();
     assert_eq!(
@@ -163,7 +198,7 @@ fn icon_paths_and_paint_follow_bindings_and_stylesheet_reload() {
         &mut tree,
         &mut store,
         &mut mount,
-        source("fill-rule evenodd;"),
+        source(r#"fill-rule: "evenodd";"#),
     )
     .unwrap();
     inspect(&tree, PATH, IconStyle::EvenOddFill);
@@ -175,10 +210,23 @@ fn icon_paths_and_paint_follow_bindings_and_stylesheet_reload() {
 fn authored_icons_share_stroke_properties_across_literal_and_bound_paths() {
     let blueprint = parse_blueprint(
         r#"
-        style "icon" { stroke-width 2; stroke-linecap "{cap}"; stroke-linejoin bevel; }
+        @fret(1)
+
+        style (icon) {
+            stroke-width: 2
+            stroke-linecap: cap
+            stroke-linejoin: "bevel"
+        }
         template Main {
-            icon "M5 8H25" "M5 18H25" view-box="5 8 20 10"
-            icon path="{paths}" view-box="{glyph_box}" stroke-linejoin="{join}"
+            icon {
+                path: ["M5 8H25", "M5 18H25"]
+                view-box: "5 8 20 10"
+            }
+            icon {
+                path: paths
+                view-box: glyph_box
+                stroke-linejoin: join
+            }
         }
         "#,
     )
@@ -267,8 +315,8 @@ fn authored_icons_share_stroke_properties_across_literal_and_bound_paths() {
 #[test]
 fn icon_fill_rule_rejects_unknown_literals() {
     for source in [
-        "template Main { icon fill-rule=invalid; }",
-        "style \"icon\" { fill-rule invalid; }; template Main { icon; }",
+        r#"@fret(1); template Main { icon { fill-rule: "invalid" } }"#,
+        r#"@fret(1); style (icon) { fill-rule: "invalid" } template Main { icon }"#,
     ] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -293,22 +341,34 @@ fn icon_fill_rule_rejects_unknown_literals() {
 fn mixed_named_and_default_slots_keep_caller_scope_and_bind_scoped_arguments() {
     let source = parse_blueprint(
         r#"
+        @fret(1)
+
         template Panel {
-            param value "component"
-            box id=panel {
+            param value: String = "component"
+            box &panel {
                 slot default
-                if "{has_slot('footer')}" {
-                    slot footer item="{value}"
+                if (has_slot("footer")) {
+                    slot footer(item: value)
                 }
-                else { text "No footer"; }
+                else {
+                    text {
+                        value: "No footer"
+                    }
+                }
             }
         }
         template Main {
-            use Panel {
-                text "{caller}"
-                slot footer { text "{item}: {caller}"; }
+            Panel() {
+                text {
+                    value: caller
+                }
+                slot footer {
+                    text {
+                        value: f"{item}: {caller}"
+                    }
+                }
             }
-            use Panel value=another
+            Panel(value: "another")
         }
     "#,
     )
@@ -345,8 +405,17 @@ fn mixed_named_and_default_slots_keep_caller_scope_and_bind_scoped_arguments() {
 fn explicit_parameter_contract_rejects_unknown_arguments() {
     let source = parse_blueprint(
         r#"
-        template Panel { param title "Summary"; text "{title}"; }
-        template Main { use Panel titel="Typo"; }
+        @fret(1)
+
+        template Panel {
+            param title: String = "Summary"
+            text {
+                value: title
+            }
+        }
+        template Main {
+            Panel(titel: "Typo")
+        }
     "#,
     )
     .unwrap();
@@ -359,67 +428,83 @@ fn explicit_parameter_contract_rejects_unknown_arguments() {
 
 #[test]
 fn forwarded_arguments_check_the_final_receivers_parameter_type() {
-    let source = |argument| {
+    let source = |kind, argument| {
         parse_blueprint(&format!(
             r#"
-            extern document.name string
+            @fret(1)
+            extern name: String @host-path("document.name")
             template Inner {{
-                param value: float
-                text value="{{value}}" ...rest
+                param value: Number @inout()
+                text(value)
             }}
-            template Wrapper {{ use Inner value=1.0 ...rest; }}
-            template Main {{ if "false" {{ use Wrapper {argument}; }}; }}
+            template Wrapper {{
+                param value: {kind} @inout()
+                Inner(value: value)
+            }}
+            template Main {{ Wrapper({argument}) }}
             "#
         ))
         .unwrap()
     };
-    for argument in [r#"value="wrong""#, r#"bind:value="{document.name}""#] {
-        let error = source(argument).compile(&[]).unwrap_err();
+    for argument in [r#"value: "wrong""#, "value <=> name"] {
+        let error = mount_blueprint(
+            &mut UiTree::new(),
+            &mut DataStore::new(),
+            source("String", argument),
+            "Main",
+            None,
+        )
+        .unwrap_err();
         assert!(
             error.message.contains("requires `float`, got `string`"),
             "{error:?}"
         );
     }
-    let module = source(r#"bind:value="{document.name}" value=2.0"#)
-        .compile(&[])
-        .unwrap();
+    let module = source("Number", "value: 2.0").compile(&[]).unwrap();
     let analysis = module.analyze();
     assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
 }
 
 #[test]
-fn same_name_rest_passthrough_checks_the_receiving_parameter_type() {
+fn same_name_parameter_forwarding_checks_the_receiving_type() {
     let source = |wrapper, argument| {
         format!(
             r#"
-            extern document.name string
-            extern document.number float
-            template Inner {{ param value: float; text value="{{value}}"; }}
+            @fret(1)
+            extern name: String @host-path("document.name")
+            extern number: Number @host-path("document.number")
+            template Inner {{ param value: Number @inout(); text(value) }}
             template Wrapper {{ {wrapper} }}
-            template Main {{ if "false" {{ use Wrapper {argument}; }}; }}
+            template Main {{ Wrapper({argument}) }}
             "#
         )
     };
-    let passthrough = r#"param value; use Inner value="{value}" ...rest;"#;
+    let passthrough = "param value: Number @inout(); Inner(value: value)";
     for (wrapper, argument, expected) in [
         (
             passthrough,
-            r#"value="wrong""#,
+            r#"value: "wrong""#,
             "requires `float`, got `string`",
         ),
         (
             passthrough,
-            r#"value=2 bind:value="{document.name}""#,
+            "value <=> name",
             "requires `float`, got `string`",
         ),
         (
-            r#"param value: int; use Inner value="{value}" ...rest;"#,
-            "value=2.5",
+            "param value: Int; Inner(value: value)",
+            "value: 2.5",
             "requires `int`, got `float`",
         ),
     ] {
         let source = source(wrapper, argument);
-        let result = parse_blueprint(&source).unwrap().compile(&[]);
+        let result = mount_blueprint(
+            &mut UiTree::new(),
+            &mut DataStore::new(),
+            parse_blueprint(&source).unwrap(),
+            "Main",
+            None,
+        );
         let Err(error) = result else {
             panic!("expected a type error for {wrapper} with {argument}");
         };
@@ -429,18 +514,15 @@ fn same_name_rest_passthrough_checks_the_receiving_parameter_type() {
     }
 
     for (wrapper, argument) in [
-        (passthrough, r#"bind:value="{document.name}" value=2"#),
+        (passthrough, "value <=> number"),
+        ("param value: Int; Inner(value: value)", "value: 2"),
         (
-            r#"param value: int; use Inner value="{value}" ...rest;"#,
-            "value=2",
+            "param value: String @inout(); Inner(value: 1.0)",
+            "value <=> name",
         ),
         (
-            r#"param value; use Inner value="{value}" value=1.0 ...rest;"#,
-            r#"bind:value="{document.name}""#,
-        ),
-        (
-            r#"param value; use Inner value="{value}" value="{document.number}" ...rest;"#,
-            r#"bind:value="{document.name}""#,
+            "param value: String @inout(); Inner(value: number)",
+            "value <=> name",
         ),
     ] {
         let module = parse_blueprint(&source(wrapper, argument))
@@ -454,17 +536,37 @@ fn same_name_rest_passthrough_checks_the_receiving_parameter_type() {
 
 #[test]
 fn an_authored_modal_traps_focus_and_dismisses_through_its_binding() {
-    let source = parse_blueprint(r##"
-        state open #false
-        computed caption "message ?? 'default'"
+    let source = parse_blueprint(
+        r#"
+        @fret(1)
+
+        state open: Bool = false
+        computed caption: Value = message ?? "default"
         template Main {
-            button "Open" id=trigger width=80 height=20
-            box id=popup layer=modal anchor="#trigger" placement=below-start bind:open="{open}" width=100 height=60 {
-                button "OK" id=accept width=30 height=20
-                text "{caption}"
+            button &trigger {
+                value: "Open"
+                width: 80px
+                height: 20px
+            }
+            box &popup @anchor-to(&trigger) {
+                layer: "modal"
+                placement: "below-start"
+                open <=> open
+                width: 100px
+                height: 60px
+                button &accept {
+                    value: "OK"
+                    width: 30px
+                    height: 20px
+                }
+                text {
+                    value: caption
+                }
             }
         }
-    "##).unwrap();
+    "#,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let message = store.path("message");
@@ -521,11 +623,16 @@ fn parked_caption_catches_up_when_its_own_display_binding_reveals_it() {
     for shared_reader in [false, true] {
         let source = parse_blueprint(
             r#"
-            computed caption "message ?? 'empty'"
-            computed display_mode "visible ? 'flex' : 'none'"
+            @fret(1)
+
+            computed caption: Value = message ?? "empty"
+            computed display_mode: Value = visible ? "flex" : "none"
             template Main {
-                box id=branch display="{display_mode}" {
-                    text "{caption}" id=parked
+                box &branch {
+                    display: display_mode
+                    text &parked {
+                        value: caption
+                    }
                 }
             }
         "#,
@@ -592,10 +699,19 @@ fn parked_caption_catches_up_when_its_own_display_binding_reveals_it() {
 fn selector_reveal_flushes_parked_derived_values_and_bindings_immediately() {
     let source = parse_blueprint(
         r#"
-        style ".branch:not([data-revealed])" { display none; }
-        computed caption "message ?? 'empty'"
+        @fret(1)
+
+        style (.branch:not([data-revealed])) {
+            display: "none"
+        }
+        computed caption: Value = message ?? "empty"
         template Main {
-            box id=branch class=branch { text "{caption}" id=caption; }
+            box &branch {
+                class: "branch"
+                text &caption {
+                    value: caption
+                }
+            }
         }
     "#,
     )
@@ -628,11 +744,17 @@ fn selector_reveal_flushes_parked_derived_values_and_bindings_immediately() {
 fn an_edit_projects_back_to_one_dotted_key_row_without_reexpanding_siblings() {
     let source = parse_blueprint(
         r#"
+        @fret(1)
+
         template Main {
-            for item=row in="{rows}" key=meta.id {
+            for row in (rows) key (row.meta.id) {
                 box {
-                    text "Row {index}"
-                    text_input bind:value="{row.name}"
+                    text {
+                        value: f"Row {index}"
+                    }
+                    text_input {
+                        value <=> row.name
+                    }
                 }
             }
         }

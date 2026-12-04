@@ -153,13 +153,14 @@ fn canonical_scope_survives_transitive_loading_and_asset_manifest_resolution() {
     let entry = "@org/pkg/pages/main.fret";
     probe.insert(
         entry,
-        br#"import "../shared/./lib.fret"
-import "@org/pkg/shared/lib.fret" as=lib
+        br#"@fret(1)
+import "../shared/./lib.fret"
+import "@org/pkg/shared/lib.fret" as lib
 template Main { box; }"#,
     );
     probe.insert(
         "@org/pkg/shared/lib.fret",
-        br#"style text { cue-hover "../sounds/hover.ogg"; }"#,
+        br#"@fret(1); export style (text) { @cue(hover, "../sounds/hover.ogg"); }"#,
     );
     let blueprint = ready(load_blueprint(&mut probe, &AssetUri::new(entry).unwrap()).unwrap());
     assert_eq!(probe.fetches, [entry, "@org/pkg/shared/lib.fret"]);
@@ -184,12 +185,12 @@ fn policy_checks_transitive_theme_import_before_provider_fetch() {
     let page = "@org/public/pages/main.fret";
     let shared = "@org/public/lib.fret";
     let private = "@org/private/colors.fret";
-    probe.insert(page, br#"import ".././lib.fret""#);
+    probe.insert(page, br#"@fret(1); import ".././lib.fret""#);
     probe.insert(
         shared,
-        br#"theme dark { import "@org/private/colors.fret"; }"#,
+        br#"@fret(1); theme dark { import "@org/private/colors.fret"; }"#,
     );
-    probe.insert(private, b"tokens { width 50; }");
+    probe.insert(private, b"@fret(1); @tokens { width: 50px; }");
     let mut policy = SandboxPolicy::default();
     let uri = AssetUri::new(page).unwrap();
 
@@ -208,7 +209,7 @@ fn policy_checks_transitive_theme_import_before_provider_fetch() {
     ready(load_blueprint_with_policy(&mut probe, &uri, &policy).unwrap());
     assert_eq!(probe.fetches, [page, shared, private]);
 
-    probe.insert(page, br#"import "../../private/colors.fret""#);
+    probe.insert(page, br#"@fret(1); import "../../private/colors.fret""#);
     probe.fetches.clear();
     let error = load_blueprint_with_policy(&mut probe, &uri, &policy).unwrap_err();
     assert!(error.message.contains("within its root"));
@@ -253,7 +254,7 @@ fn composite_keeps_the_pinned_owner_and_source_on_pending_or_error() {
     let name = "main.fret";
     let uri = AssetUri::new(name).unwrap();
     let mut fallback = Probe::default();
-    let child_rev = fallback.insert(name, b"template Main { box id=original; }");
+    let child_rev = fallback.insert(name, b"@fret(1); template Main { box &original; }");
     let mut assets = CompositeAssetProvider::new(Probe::default(), fallback).unwrap();
     let mut sources = SourceStore::default();
     let original = ready(load_blueprint_with_sources(&mut assets, &uri, &mut sources).unwrap());
@@ -266,7 +267,7 @@ fn composite_keeps_the_pinned_owner_and_source_on_pending_or_error() {
     assert_eq!(
         assets
             .primary_mut()
-            .insert(name, b"template Main { box id=new; }"),
+            .insert(name, b"@fret(1); template Main { box &new; }"),
         child_rev
     );
 
@@ -299,7 +300,7 @@ fn composite_keeps_the_pinned_owner_and_source_on_pending_or_error() {
     assert_ne!(replacement.dependencies[0].rev, rev);
     assert_eq!(
         replacement.source_snapshots[0].bytes(),
-        b"template Main { box id=new; }"
+        b"@fret(1); template Main { box &new; }"
     );
 }
 

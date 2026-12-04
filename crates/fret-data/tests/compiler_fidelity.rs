@@ -42,7 +42,8 @@ fn control_descriptor_references_must_name_declared_parts() {
         visual_outputs: &["data-count"],
         parked_input_keepalive: true,
     };
-    let blueprint = parse_blueprint("template Main { picker { box part=input; }; }").unwrap();
+    let blueprint =
+        parse_blueprint(r#"@fret(1); template Main { picker { box @part(input) } }"#).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::default();
     for (metadata, field) in [
@@ -91,7 +92,18 @@ fn control_descriptor_references_must_name_declared_parts() {
     let mut mount =
         mount_blueprint_with_tags(&mut tree, &mut store, blueprint, "Main", None, &tags).unwrap();
     let replacement = parse_blueprint(
-        "template Main { picker { box part=input; box part=row item-key=first; }; }",
+        r#"
+@fret(1)
+
+template Main {
+    picker {
+        box @part(input)
+        box @part(row) {
+            item-key: "first"
+        }
+    }
+}
+"#,
     )
     .unwrap();
     patch_blueprint(&mut tree, &mut store, &mut mount, replacement).unwrap();
@@ -112,18 +124,32 @@ fn compile_error(source: &str, message: &str, at: &str) -> BlueprintError {
 #[test]
 fn validates_arguments_in_hidden_branches_and_named_slots() {
     let source = r#"
-        template Label { param label "Save"; text "{label}" ...rest; }
-        template Panel { if "{has_slot('footer')}" { slot footer; }; }
+        @fret(1)
+
+        template Label {
+            param label: String = "Save"
+            param ...rest: Props
+            text ...rest {
+                value: label
+            }
+        }
+        template Panel {
+            if (has_slot("footer")) {
+                slot footer
+            }
+        }
         template Main {
-            if "{false}" {
-                use Panel {
-                    slot footer { use Label lable="Typo"; }
+            if (false) {
+                Panel() {
+                    slot footer {
+                        Label(lable: "Typo")
+                    }
                 }
             }
         }
     "#;
-    compile_error(source, "unknown argument `lable`", "lable=");
-    parse_blueprint(&source.replace("lable=\"Typo\"", "label=\"Save\" width=42"))
+    compile_error(source, "unknown argument `lable`", "Typo");
+    parse_blueprint(&source.replace("lable: \"Typo\"", "label: \"Save\", width: 42"))
         .unwrap()
         .compile(TEST_TAGS)
         .unwrap();
@@ -133,77 +159,122 @@ fn validates_arguments_in_hidden_branches_and_named_slots() {
 fn validates_static_declaration_defaults_arguments_and_set_writes() {
     for (source, message, at) in [
         (
-            r#"template Main { param active: bool = 1; }"#,
+            r#"@fret(1); template Main { param active: Bool = 1 }"#,
             "default of `active` requires `bool`",
             "1",
         ),
         (
-            r#"state count: int = "{1 / 2}"; template Main {}"#,
+            r#"@fret(1); state count: Int = 1 / 2; template Main { }"#,
             "default of `count` requires `int`",
-            "{1 / 2}",
+            "1 / 2",
         ),
         (
-            r#"template Main { state count: int = #false; }"#,
+            r#"@fret(1); template Main { state count: Int = false }"#,
             "default of `count` requires `int`",
-            "#false",
+            "false",
         ),
         (
             r#"
-            extern "host.caption" string
-            template Target { param active: bool = #false; }
-            template Main { if "{false}" { use Target active="{host.caption}"; }; }
+            @fret(1)
+
+            extern host_caption: String @host-path("host.caption")
+            template Target {
+                param active: Bool = false
+            }
+            template Main {
+                if (false) {
+                    Target(active: host_caption)
+                }
+            }
             "#,
             "argument `active` requires `bool`",
-            "active=",
+            "host_caption",
         ),
         (
             r#"
-            extern "host.count" int
-            template Target { param count: int = 0; }
-            template Main { use Target count="{host.count / 2}"; }
+            @fret(1)
+
+            extern host_count: Int @host-path("host.count")
+            template Target {
+                param count: Int = 0
+            }
+            template Main {
+                Target(count: host_count / 2)
+            }
             "#,
             "argument `count` requires `int`, got `float`",
-            "count=",
+            "host_count / 2",
         ),
         (
             r#"
-            extern "host.active" bool
-            template Target { param active: bool = #false; }
-            template Main { use Target active="{host.active ? 'on' : 'off'}"; }
+            @fret(1)
+
+            extern host_active: Bool @host-path("host.active")
+            template Target {
+                param active: Bool = false
+            }
+            template Main {
+                Target(active: host_active ? "on" : "off")
+            }
             "#,
             "argument `active` requires `bool`, got `string`",
-            "active=",
+            "host_active ?",
         ),
         (
             r#"
+            @fret(1)
+
             template Main {
-                state count: int = 0
-                button "Increment" { on click { set "count" "{count == 0}"; }; }
+                state count: Int = 0
+                button {
+                    value: "Increment"
+                    on click => {
+                        set count = count == 0
+                    }
+                }
             }
             "#,
             "write to `count` requires `int`",
-            "{count == 0}",
+            "count == 0",
         ),
         (
             r#"
-            state active: bool = #true
-            template Main { button "Clear" { on click { set "active" "{'off'}"; }; }; }
+            @fret(1)
+
+            state active: Bool = true
+            template Main {
+                button {
+                    value: "Clear"
+                    on click => {
+                        set active = "off"
+                    }
+                }
+            }
             "#,
             "write to `active` requires `bool`",
-            "{'off'}",
+            "off",
         ),
         (
             r#"
-            extern "position" vec3
-            template Main { button "Move" { on click { set "position.y" "{true}"; }; }; }
+            @fret(1)
+
+            extern position: Vec3 @host-path("position")
+            template Main {
+                button {
+                    value: "Move"
+                    on click => {
+                        set position.y = true
+                    }
+                }
+            }
             "#,
-            "write to `position.y` requires a number",
-            "{true}",
+            "set requires a UI-local route",
+            "set position.y",
         ),
         (
-            r#"template Main { param enabled: boolean = #true; }"#,
-            "unknown type `boolean`",
-            "boolean",
+            r#"@fret(1); template Main { param enabled: Bool = "yes" }"#,
+            "default of `enabled` requires `bool`",
+            "yes",
         ),
     ] {
         compile_error(source, message, at);
@@ -216,13 +287,19 @@ fn checks_the_signature_of_an_imported_template() {
     provider
         .insert(
             "controls.fret",
-            AssetBytes::Static(b"export template Toggle { param checked: bool = #false; }"),
+            AssetBytes::Static(b"@fret(1); export template Toggle { param checked: Bool = false }"),
         )
         .unwrap();
     let main = r#"
-        import "controls.fret" as=ui
-        template Toggle { param checked: string = "text"; }
-        template Main { use "ui::Toggle" checked="yes"; }
+@fret(1)
+
+import "controls.fret" as ui
+template Toggle {
+    param checked: String = "text"
+}
+template Main {
+    ui::Toggle(checked: "yes")
+}
     "#;
     provider
         .insert("main.fret", AssetBytes::Static(main.as_bytes()))
@@ -233,16 +310,24 @@ fn checks_the_signature_of_an_imported_template() {
     };
     let error = source.compile(TEST_TAGS).unwrap_err();
     assert!(error.message.contains("argument `checked` requires `bool`"));
-    assert!(main[error.span.start..error.span.start + error.span.len].contains("checked=\"yes\""));
+    assert!(main[error.span.start..error.span.start + error.span.len].contains("yes"));
 }
 
 #[test]
 fn selector_arguments_follow_the_receiving_nodes_file_and_tag() {
     for (private_or_exported, local, accepts) in [
-        (r#"style "box[lable]" { width 80; }"#, "", false),
-        (r#"export style "text[lable]" { width 80; }"#, "", false),
-        (r#"export style "box[lable]" { width 80; }"#, "", true),
-        ("", r#"style "box[lable]" { width 80; }"#, true),
+        ("@fret(1); style (box[lable]) { width: 80px }", "", false),
+        (
+            "@fret(1); export style (text[lable]) { width: 80px }",
+            "",
+            false,
+        ),
+        (
+            "@fret(1); export style (box[lable]) { width: 80px }",
+            "",
+            true,
+        ),
+        ("@fret(1)", "style (box[lable]) { width: 80px }", true),
     ] {
         let mut provider = MemoryAssetProvider::default();
         provider
@@ -253,9 +338,10 @@ fn selector_arguments_follow_the_receiving_nodes_file_and_tag() {
             .unwrap();
         let controls = format!(
             r#"
+            @fret(1)
             import "styles.fret"
             {local}
-            export template Card {{ param label ""; box ...rest; }}
+            export template Card {{ param label: String = ""; param ...rest: Props; box ...rest; }}
             "#,
         );
         provider
@@ -265,9 +351,15 @@ fn selector_arguments_follow_the_receiving_nodes_file_and_tag() {
             )
             .unwrap();
         let main = r#"
-            import "controls.fret" as=ui
-            style "box[lable]" { height 20; }
-            template Main { use "ui::Card" lable="Title"; }
+@fret(1)
+
+import "controls.fret" as ui
+style (box[lable]) {
+    height: 20px
+}
+template Main {
+    ui::Card(lable: "Title")
+}
         "#;
         provider
             .insert("main.fret", AssetBytes::Static(main.as_bytes()))
@@ -300,7 +392,7 @@ fn selector_arguments_follow_the_receiving_nodes_file_and_tag() {
                 error.message.contains("unknown argument `lable`"),
                 "{error}"
             );
-            assert!(main[error.span.start..error.span.start + error.span.len].contains("lable="));
+            assert!(main[error.span.start..error.span.start + error.span.len].contains("Title"));
         }
     }
 }
@@ -308,11 +400,20 @@ fn selector_arguments_follow_the_receiving_nodes_file_and_tag() {
 #[test]
 fn forwards_key_context_to_a_component_root() {
     let source = r#"
+        @fret(1)
+
         template Outliner {
-            param label "Scene"
-            box ...rest { button "Object" id=row; }
+            param label: String = "Scene"
+            param ...rest: Props
+            box ...rest {
+                button &row {
+                    value: "Object"
+                }
+            }
         }
-        template Main { use Outliner key-context=Outliner; }
+        template Main {
+            Outliner() ...{ key-context: "Outliner" }
+        }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -331,21 +432,38 @@ fn forwards_key_context_to_a_component_root() {
 
 #[test]
 fn keeps_implicit_arguments_and_resolves_typed_slot_arguments_in_caller_scope() {
-    let source = r##"
-        action "save"
-        template Label { text "{caption}"; }
+    let source = r#"
+        @fret(1)
+
+        action save() @host-action("save")
+        template Label {
+            text {
+                value: caption
+            }
+        }
         template UseAction {
-            param name: action = #null
-            param ink: color = "#123456"
-            button "Save" on-click="{name}" color="{ink}"
+            param name: Action<Value> = null
+            param ink: Color = #123456
+            button {
+                value: "Save"
+                on click => emit (name)()
+                color: ink
+            }
         }
-        template Frame { param name: bool = #false; box { slot default name="{'save'}"; }; }
+        template Frame {
+            param name: Bool = false
+            box {
+                slot default(name: save)
+            }
+        }
         template Main {
-            param name: bool = #false
-            use Label caption="Still here"
-            use Frame { use UseAction name="{name}"; }
+            param name: Bool = false
+            Label(caption: "Still here")
+            Frame() {
+                UseAction(name: name)
+            }
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mounted = parse_blueprint(source)
@@ -360,8 +478,16 @@ fn keeps_implicit_arguments_and_resolves_typed_slot_arguments_in_caller_scope() 
         Some(&fret_core::NodeKind::Text("Still here".into()))
     );
     let button = tree.children(frame)[0];
-    let action = mounted.event_action(button, &EventKind::Click).unwrap();
-    assert_eq!(store.action_interner().resolve(action), Some("save"));
+    assert!(tree.trigger(
+        button,
+        &EventKind::Click,
+        fret_core::ChangeSource::Programmatic
+    ));
+    let actions = store.drain_actions(&mut tree);
+    let [fret_core::UiAction::Trigger { action, .. }] = actions.as_slice() else {
+        panic!("expected one Save action, got {actions:?}");
+    };
+    assert_eq!(store.action_interner().resolve(*action), Some("save"));
 
     assert_eq!(
         tree.style(button).unwrap().text_color,
@@ -372,12 +498,23 @@ fn keeps_implicit_arguments_and_resolves_typed_slot_arguments_in_caller_scope() 
 #[test]
 fn checks_default_slot_content_in_the_projected_scope() {
     let source = r#"
-        template Caption { param label: string = ""; text "{label}"; }
-        template Frame {
-            param label: bool = #false
-            slot default label="Ready" { use Caption label="{label}"; }
+        @fret(1)
+
+        template Caption {
+            param label: String = ""
+            text {
+                value: label
+            }
         }
-        template Main { use Frame; }
+        template Frame {
+            param label: Bool = false
+            slot default(label: "Ready") {
+                Caption(label: label)
+            }
+        }
+        template Main {
+            Frame()
+        }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -393,62 +530,84 @@ fn checks_default_slot_content_in_the_projected_scope() {
         Some(&fret_core::NodeKind::Text("Ready".into()))
     );
     compile_error(
-        &source.replace("label=\"Ready\"", "label=#true"),
+        &source.replace("label: \"Ready\"", "label: true"),
         "argument `label` requires `string`, got `bool`",
-        "label=\"{label}\"",
+        "label",
     );
 }
 
 #[test]
 fn checks_types_of_slot_exports_in_the_callers_content() {
     let source = r#"
-        template Target { param amount: int = 0; }
+        @fret(1)
+
+        template Target {
+            param amount: Int = 0
+        }
         template Frame {
-            param offset 2
-            param count: int = 1
-            box { slot footer amount="{count + offset}"; }
+            param offset: Int = 2
+            param count: Int = 1
+            box {
+                slot footer(amount: count + offset)
+            }
         }
         template Main {
-            param amount: bool = #false
-            use Frame {
-                slot footer { use Target amount="{amount}"; }
+            param amount: Bool = false
+            Frame() {
+                slot footer {
+                    Target(amount: amount)
+                }
             }
         }
     "#;
     parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
     compile_error(
-        &source.replace("param offset 2", "param offset 2.5"),
+        &source.replace("param offset: Int = 2", "param offset: Number = 2.5"),
         "argument `amount` requires `int`, got `float`",
-        "amount=\"{amount}\"",
+        "amount",
     );
     compile_error(
-        &source.replace("use Frame {", "use Frame offset=2.5 {"),
-        "argument `amount` requires `int`, got `float`",
-        "amount=\"{amount}\"",
+        &source.replace("Frame() {", "Frame(offset: 2.5) {"),
+        "argument `offset` requires `int`, got `float`",
+        "2.5",
     );
 }
 
 #[test]
 fn checks_types_of_reprojected_slot_exports() {
     let source = r#"
-        extern "host.offset" float
-        template Target { param amount: int = 0; }
+        @fret(1)
+
+        extern host_offset: Number @host-path("host.offset")
+        template Target {
+            param amount: Int = 0
+        }
         template Inner {
-            box { slot content offset="{host.offset}"; }
+            box {
+                slot content(offset: host_offset)
+            }
         }
         template Outer {
-            use Inner { slot content { slot footer amount="{offset + 1}"; }; }
+            Inner() {
+                slot content {
+                    slot footer(amount: offset + 1)
+                }
+            }
         }
         template Main {
-            use Outer { slot footer { use Target amount="{amount}"; }; }
+            Outer() {
+                slot footer {
+                    Target(amount: amount)
+                }
+            }
         }
     "#;
     compile_error(
         source,
         "argument `amount` requires `int`, got `float`",
-        "amount=\"{amount}\"",
+        "amount",
     );
-    parse_blueprint(&source.replace("\"host.offset\" float", "\"host.offset\" int"))
+    parse_blueprint(&source.replace("host_offset: Number", "host_offset: Int"))
         .unwrap()
         .compile(TEST_TAGS)
         .unwrap();
@@ -457,9 +616,19 @@ fn checks_types_of_reprojected_slot_exports() {
 #[test]
 fn reports_unknown_properties_during_style_compilation() {
     compile_error(
-        "theme Dark { style .assets { bogus-property start; }; }; template Main {}",
+        r#"
+@fret(1)
+
+theme dark {
+    style (.assets) {
+        bogus-property: "start"
+    }
+}
+template Main {
+}
+"#,
         "unknown style property `bogus-property`",
-        "bogus-property start",
+        "bogus-property:",
     );
 }
 
@@ -492,7 +661,7 @@ fn descriptors_cover_builtin_and_registered_properties() {
             .iter()
             .any(|part| part.name == "thumb" && part.min_count == 1)
     );
-    let missing = parse_blueprint("template Main { meter; }")
+    let missing = parse_blueprint(r#"@fret(1); template Main { meter }"#)
         .unwrap()
         .compile(&tags)
         .unwrap_err();
@@ -501,7 +670,19 @@ fn descriptors_cover_builtin_and_registered_properties() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mounted = parse_blueprint(
-        r##"style .level { level 4; }; template Main { meter class=level needle-color="#123456"; }"##,
+        r##"
+@fret(1)
+
+style (.level) {
+    level: 4
+}
+template Main {
+    meter {
+        class: "level"
+        needle-color: "#123456"
+    }
+}
+"##,
     )
     .unwrap()
     .compile(&tags)
@@ -521,24 +702,35 @@ fn descriptors_cover_builtin_and_registered_properties() {
 #[test]
 fn static_widget_parts_respect_nested_controllers() {
     let source = r#"
+        @fret(1)
+
         template Inner {
-            slider { box part=track; box part=thumb; }
+            slider {
+                box @part(track)
+                box @part(thumb)
+            }
         }
         template Main {
-            slider id=outer {
-                box part=track
-                use Inner
+            slider &outer {
+                box @part(track)
+                Inner()
             }
         }
     "#;
-    compile_error(source, "requires part `thumb`", "slider id=outer");
+    compile_error(source, "requires part `thumb`", "slider &outer");
     compile_error(
         r#"
+        @fret(1)
+
         template Main {
             split_pane {
-                box part=divider
-                if "{host.alternate}" { box id=first part=pane; }
-                else { box id=second part=pane; }
+                box @part(divider)
+                if (host.alternate) {
+                    box &first @part(pane)
+                }
+                else {
+                    box &second @part(pane)
+                }
             }
         }
         "#,
@@ -550,18 +742,24 @@ fn static_widget_parts_respect_nested_controllers() {
 #[test]
 fn static_widget_parts_substitute_slot_content_and_fallback() {
     let source = r#"
+        @fret(1)
+
         template SliderFrame {
             slider {
-                box part=track {
-                    slot default { box part=thumb; }
+                box @part(track) {
+                    slot default {
+                        box @part(thumb)
+                    }
                 }
             }
         }
-        template Main { use SliderFrame; }
+        template Main {
+            SliderFrame()
+        }
     "#;
     for source in [
         source.to_owned(),
-        source.replace("use SliderFrame;", "use SliderFrame { box part=thumb; }"),
+        source.replace("SliderFrame()", "SliderFrame() { box @part(thumb) }"),
     ] {
         parse_blueprint(&source)
             .unwrap()
@@ -569,9 +767,12 @@ fn static_widget_parts_substitute_slot_content_and_fallback() {
             .unwrap();
     }
     for source in [
-        source.replace("use SliderFrame;", "use SliderFrame { box part=handle; }"),
-        source.replace("use SliderFrame;", "use SliderFrame { slot default {}; }"),
-        source.replace("slot default { box part=thumb; }", "slot default;"),
+        source.replace("SliderFrame()", "SliderFrame() { box @part(handle) }"),
+        source.replace("SliderFrame()", "SliderFrame() { slot default {} }"),
+        source.replace(
+            "slot default {\n                        box @part(thumb)\n                    }",
+            "slot default",
+        ),
     ] {
         compile_error(&source, "requires part `thumb`", "slider");
     }
@@ -580,41 +781,71 @@ fn static_widget_parts_substitute_slot_content_and_fallback() {
 #[test]
 fn static_widget_parts_follow_merge_props_through_a_wrapper() {
     let source = r#"
-        template Thumb { box; }
+        @fret(1)
+
+        template Thumb {
+            box
+        }
         template SliderFrame {
             slider {
-                box part=track { slot default merge-props=#true part=thumb { box part=thumb; }; }
+                box @part(track) {
+                    slot default(merge: true, part: thumb) {
+                        box @part(thumb)
+                    }
+                }
             }
         }
-        template Main { use SliderFrame { use Thumb; }; }
+        template Main {
+            SliderFrame() {
+                Thumb()
+            }
+        }
     "#;
     parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
     let invalid = source.replace(
-        "template Thumb { box; }",
-        "template Thumb { box part=fill; }",
+        "template Thumb {\n            box\n",
+        "template Thumb {\n            box @part(fill)\n",
     );
-    compile_error(&invalid, "requires part `thumb`", "slider");
+    compile_error(&invalid, "conflicting structural part", "@part(fill)");
 }
 
 #[test]
 fn static_widget_parts_follow_reprojected_slots_and_resolved_slot_guards() {
     let source = r#"
+        @fret(1)
+
         template Track {
-            box part=track {
-                if "{has_slot('handle')}" { slot handle; }
-                else { box part=thumb; }
+            box @part(track) {
+                if (has_slot("handle")) {
+                    slot handle
+                }
+                else {
+                    box @part(thumb)
+                }
             }
         }
         template SliderFrame {
             slider {
-                use Track { slot handle { slot thumb { box part=thumb; }; }; }
+                Track() {
+                    slot handle {
+                        slot thumb {
+                            box @part(thumb)
+                        }
+                    }
+                }
             }
         }
-        template Main { use SliderFrame { slot thumb { box id=grip part=thumb; }; } }
+        template Main {
+            SliderFrame() {
+                slot thumb {
+                    box &grip @part(thumb)
+                }
+            }
+        }
     "#;
     parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
     compile_error(
-        &source.replace("id=grip part=thumb", "id=grip part=handle"),
+        &source.replace("&grip @part(thumb)", "&grip @part(handle)"),
         "requires part `thumb`",
         "slider",
     );
@@ -623,15 +854,33 @@ fn static_widget_parts_follow_reprojected_slots_and_resolved_slot_guards() {
 #[test]
 fn a_failed_dynamic_part_reload_preserves_the_active_capture() {
     let source = r#"
+        @fret(1)
+
         template Track {
-            box part=track width=100 height=24 { slot thumb; }
+            box @part(track) {
+                width: 100px
+                height: 24px
+                slot thumb
+            }
         }
         template Main {
-            slider id=volume width=100 height=24 bind:value="{volume}" {
-                use Track {
-                    slot thumb { box id=grip part="{thumb_part}" width=12 height=24; }
+            slider &volume {
+                width: 100px
+                height: 24px
+                value <=> volume
+                Track() {
+                    slot thumb {
+                        box &grip @part(name: thumb_part) {
+                            width: 12px
+                            height: 24px
+                        }
+                    }
                 }
-                slider id=nested display=none { box part=track; box part=thumb; }
+                slider &nested {
+                    display: "none"
+                    box @part(track)
+                    box @part(thumb)
+                }
             }
         }
     "#;
@@ -672,24 +921,33 @@ fn a_failed_dynamic_part_reload_preserves_the_active_capture() {
     }));
     for (candidate, message) in [
         (
-            source.replace("{thumb_part}", "{replacement_part}"),
+            source.replace("name: thumb_part", "name: replacement_part"),
             "requires part `thumb`",
         ),
         (
             source.replace(
-                "box part=track width=100 height=24 { slot thumb; }",
-                "box part=track width=100 height=24; box part=\"{replacement_parent}\" { slot thumb; }",
+                "                slot thumb\n            }",
+                "            }\n            box @part(name: replacement_parent) { slot thumb }",
             ),
             "part `thumb` must be a direct child of `slider` or its `track` part",
         ),
     ] {
-        let source = parse_blueprint(&format!("state discarded: int = 1\n{candidate}")).unwrap();
+        let source = parse_blueprint(&candidate.replacen(
+            "@fret(1)",
+            "@fret(1)\nstate discarded: Int = 1",
+            1,
+        ))
+        .unwrap();
         let error = patch_blueprint(&mut tree, &mut store, &mut mounted, source).unwrap_err();
         assert!(error.message.contains(message), "{error}");
         assert_eq!(tree.find_by_key(slider, "grip"), Some(grip));
         assert_eq!(mounted.part(grip), Some("thumb"));
         assert_eq!(tree.pointer_capture(PointerId::Mouse).unwrap().target, grip);
-        assert!(store.find_path(&mounted.namespace().qualify("discarded")).is_none());
+        assert!(
+            store
+                .find_path(&mounted.namespace().qualify("discarded"))
+                .is_none()
+        );
         assert!(mounted.take_delta(&mut store).sessions_reset.is_empty());
     }
 }

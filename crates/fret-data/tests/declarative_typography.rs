@@ -8,27 +8,49 @@ use fret_render::Color;
 #[test]
 fn authored_typography_reaches_text_style_and_resolves_theme_colors() {
     let module = parse_blueprint(
-        r##"
-        tokens { ink "#000000"; }
-        theme contrast { ink "#ffffff"; }
-        style ".label" {
-            text-box-trim cap-baseline
-            text-shadow-offset-x "-1.5px"
-            text-shadow-offset-y 2
-            text-stroke-width 1.25
-            text-decoration "underline line-through overline"
-            text-decoration-thickness 1.5
-            text-underline-offset -2
-        }
-        style ".themed" {
-            text-shadow-color $ink
-            text-decoration-color $ink
-        }
-        template Main {
-            text "Literal" class=label font-style="oblique 12deg" font-features="liga, kern, liga=0" font-variations="wght 400, wdth 95, wght 520.5" font-variant-numeric=tabular text-shadow-color="#ff0000" text-stroke-color="#00ff00" text-decoration-color="#0000ff"
-            text "Themed" class="label themed" text-stroke-color=$ink
-        }
-        "##,
+        r#"
+@fret(1)
+
+@tokens {
+    ink: #000000
+}
+theme contrast {
+    @tokens {
+        ink: #ffffff
+    }
+}
+style (.label) {
+    text-box-trim: "cap-baseline"
+    text-shadow-offset-x: -1.5px
+    text-shadow-offset-y: 2
+    text-stroke-width: 1.25
+    text-decoration: "underline line-through overline"
+    text-decoration-thickness: 1.5
+    text-underline-offset: -2
+}
+style (.themed) {
+    text-shadow-color: $(ink)
+    text-decoration-color: $(ink)
+}
+template Main {
+    text {
+        value: "Literal"
+        class: "label"
+        font-style: "oblique 12deg"
+        font-features: "liga, kern, liga=0"
+        font-variations: "wght 400, wdth 95, wght 520.5"
+        font-variant-numeric: "tabular"
+        text-shadow-color: #ff0000
+        text-stroke-color: #00ff00
+        text-decoration-color: #0000ff
+    }
+    text {
+        value: "Themed"
+        class: "label themed"
+        text-stroke-color: $(ink)
+    }
+}
+        "#,
     )
     .unwrap()
     .compile(&[])
@@ -85,15 +107,15 @@ fn authored_typography_reaches_text_style_and_resolves_theme_colors() {
 #[test]
 fn malformed_typography_literals_fail_analysis_and_mount() {
     for (name, value) in [
-        ("text-box-trim", "middle"),
-        ("text-shadow-offset-x", "#true"),
+        ("text-box-trim", r#""middle""#),
+        ("text-shadow-offset-x", "true"),
         ("text-shadow-offset-y", "1e100"),
-        ("text-shadow-color", "bogus"),
+        ("text-shadow-color", r#""bogus""#),
         ("text-stroke-width", "-1"),
-        ("text-stroke-color", "#false"),
+        ("text-stroke-color", "false"),
         ("text-decoration", "\"underline blink\""),
         ("text-decoration", "\"none overline\""),
-        ("text-decoration-color", "bogus"),
+        ("text-decoration-color", r#""bogus""#),
         ("text-decoration-thickness", "-1"),
         ("text-underline-offset", "\"50%\""),
         ("font-style", "\"oblique 12\""),
@@ -104,12 +126,24 @@ fn malformed_typography_literals_fail_analysis_and_mount() {
         ("font-variations", "\"wgh 500\""),
         ("font-variations", "\"wght\""),
         ("font-variations", "\"wght 1e100\""),
-        ("font-variant-numeric", "proportional"),
+        ("font-variant-numeric", r#""proportional""#),
     ] {
         for source in [
-            format!("template Main {{ text \"Label\" {name}={value}; }}"),
+            format!(r#"@fret(1); template Main {{ text {{ value: "Label"; {name}: {value} }} }}"#),
             format!(
-                "style \".label\" {{ {name} {value}; }}\ntemplate Main {{ text \"Label\" class=label; }}"
+                r#"
+@fret(1)
+
+style (.label) {{
+    {name}: {value}
+}}
+template Main {{
+    text {{
+        value: "Label"
+        class: "label"
+    }}
+}}
+"#
             ),
         ] {
             let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();

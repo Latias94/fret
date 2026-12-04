@@ -140,7 +140,17 @@ fn keyed_rows_reuse_exact_unsigned_identities_after_reorder() {
     let rows = store.path("rows");
     let values = [u64::MAX, u64::MAX - 1, i64::MAX as u64 + 1].map(UiValue::U64);
     assert!(store.set(rows, values.to_vec().into()));
-    let source = r#"template Main { for item=row item-type=u64 in="{rows}" key=self { text "ID: {row}"; }; }"#;
+    let source = r#"
+@fret(1)
+
+template Main {
+    for row in (rows) key (row.self) {
+        text {
+            value: f"ID: {row}"
+        }
+    }
+}
+"#;
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
@@ -176,7 +186,7 @@ fn direct_text_retains_all_unsigned_digits() {
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
-        parse_blueprint(r#"template Main { text value="{count}"; }"#).unwrap(),
+        parse_blueprint(r#"@fret(1); template Main { text { value: count } }"#).unwrap(),
         "Main",
         None,
     )

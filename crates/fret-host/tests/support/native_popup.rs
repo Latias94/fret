@@ -168,14 +168,25 @@ fn popup_measurement_flushes_conditional_content_before_sizing() {
     let expanded = store.key::<bool>("expanded");
     assert!(store.set_typed(expanded, false));
     let source = parse_blueprint(
-        r#"template Popup {
-            box flex-direction="column" {
-                box width=32 height=20
-                if "{expanded && $env.dpi == 1.25}" {
-                    box width=96 height=40
+        r#"
+            @fret(1)
+
+            template Popup {
+                box {
+                    flex-direction: "column"
+                    box {
+                        width: 32px
+                        height: 20px
+                    }
+                    if (expanded && $(env.dpi) == 1.25) {
+                        box {
+                            width: 96px
+                            height: 40px
+                        }
+                    }
                 }
             }
-        }"#,
+            "#,
     )
     .unwrap();
     let mount = mount_blueprint(&mut tree, &mut store, source, "Popup", None).unwrap();

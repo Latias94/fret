@@ -55,7 +55,7 @@ fn layout_and_quad(coverage: &mut Coverage) {
         "max-width": "7" => max_width = length;
         "max-height": "7" => max_height = length;
         "aspect-ratio": "2" => aspect_ratio = Some(2.0);
-        "display": "grid" => display = Display::Grid;
+        "display": r#""grid""# => display = Display::Grid;
         "grid-template-columns": r#""7px""# => grid_template_columns = [GridTrack::Single(track)];
         "grid-template-rows": r#""7px""# => grid_template_rows = [GridTrack::Single(track)];
         "grid-auto-columns": r#""7px""# => grid_auto_columns = [track];
@@ -63,25 +63,25 @@ fn layout_and_quad(coverage: &mut Coverage) {
         "grid-auto-flow": r#""column dense""# => grid_auto_flow = GridAutoFlow::ColumnDense;
         "grid-column": r#""span 2""# => grid_column = placement;
         "grid-row": r#""span 2""# => grid_row = placement;
-        "direction": "rtl" => direction = LayoutDirection::Rtl;
-        "flex-direction": "column" => flex_direction = FlexDirection::Column;
-        "flex-wrap": "wrap-reverse" => flex_wrap = FlexWrap::WrapReverse;
+        "direction": r#""rtl""# => direction = LayoutDirection::Rtl;
+        "flex-direction": r#""column""# => flex_direction = FlexDirection::Column;
+        "flex-wrap": r#""wrap-reverse""# => flex_wrap = FlexWrap::WrapReverse;
         "flex-basis": "7" => flex_basis = length;
         "flex-grow": "2" => flex_grow = 2.0;
         "flex-shrink": "0" => flex_shrink = 0.0;
-        "align-items": "baseline" => align_items = AlignItems::BASELINE;
-        "align-self": "end" => align_self = Some(AlignSelf::END);
-        "align-content": "space-around" => align_content = Some(AlignContent::SPACE_AROUND);
-        "justify-content": "stretch" => justify_content = JustifyContent::STRETCH;
-        "justify-items": "start" => justify_items = Some(JustifyItems::START);
-        "justify-self": "end" => justify_self = Some(JustifySelf::END);
+        "align-items": r#""baseline""# => align_items = AlignItems::BASELINE;
+        "align-self": r#""end""# => align_self = Some(AlignSelf::END);
+        "align-content": r#""space-around""# => align_content = Some(AlignContent::SPACE_AROUND);
+        "justify-content": r#""stretch""# => justify_content = JustifyContent::STRETCH;
+        "justify-items": r#""start""# => justify_items = Some(JustifyItems::START);
+        "justify-self": r#""end""# => justify_self = Some(JustifySelf::END);
         "gap": "7" => gap = length;
         "row-gap": "7" => row_gap = Some(length);
         "column-gap": "7" => column_gap = Some(length);
-        "position": "absolute" => position = Position::Absolute;
-        "clip-children": "#true" => clip_children = true;
-        "isolate-layer": "#true" => isolation = Isolation::Isolate;
-        "blend-mode": "multiply" => blend_mode = BlendMode::Multiply;
+        "position": r#""absolute""# => position = Position::Absolute;
+        "clip-children": "true" => clip_children = true;
+        "isolate-layer": "true" => isolation = Isolation::Isolate;
+        "blend-mode": r#""multiply""# => blend_mode = BlendMode::Multiply;
         "opacity": "0.25" => opacity = 0.25;
         "backdrop-blur": "7" => backdrop_blur = 7.0;
         "background": "\"#ff0000\"" => background = RED;
@@ -100,22 +100,22 @@ fn layout_and_quad(coverage: &mut Coverage) {
         "hit-slop": "7" => hit_slop = EdgeInsets::all(length);
         "z-index": "7" => z_index = 7;
         "tab-index": "7" => tab_index = Some(7);
-        "autofocus": "#true" => autofocus = true;
-        "stop-propagation": "#true" => stop_propagation = true;
-        "stop-scroll": "#true" => stop_scroll = true;
-        "focus-mode": "accessibility" => focus_mode = FocusMode::Accessibility;
-        "focusable": "#true" => focus_mode = FocusMode::All;
-        "pointer-filter": "ignore-self" => pointer_filter = PointerFilter::IgnoreSelf;
-        "cursor": "ew-resize" => cursor = Some(CursorIcon::EwResize);
-        "scroll-mode": "reserve" => scroll_mode = ScrollMode::Reserve;
-        "overflow-anchor": "none" => overflow_anchor = OverflowAnchor::None;
-        "overscroll-behavior": "contain" => overscroll_behavior = OverscrollBehavior::Contain;
+        "autofocus": "true" => autofocus = true;
+        "stop-propagation": "true" => stop_propagation = true;
+        "stop-scroll": "true" => stop_scroll = true;
+        "focus-mode": r#""accessibility""# => focus_mode = FocusMode::Accessibility;
+        "focusable": "true" => focus_mode = FocusMode::All;
+        "pointer-filter": r#""ignore-self""# => pointer_filter = PointerFilter::IgnoreSelf;
+        "cursor": r#""ew-resize""# => cursor = Some(CursorIcon::EwResize);
+        "scroll-mode": r#""reserve""# => scroll_mode = ScrollMode::Reserve;
+        "overflow-anchor": r#""none""# => overflow_anchor = OverflowAnchor::None;
+        "overscroll-behavior": r#""contain""# => overscroll_behavior = OverscrollBehavior::Contain;
     );
 
     coverage.general(&["mirror-rtl", "scroll-axis", "clip-path"]);
-    let sample = Fixture::styled("sprite", "direction=rtl", "mirror-rtl", "#true");
+    let sample = Fixture::styled("sprite", r#"direction: "rtl""#, "mirror-rtl", "true");
     assert!(sample.tree.style(sample.node()).unwrap().mirror_rtl);
-    let sample = Fixture::styled("box", "", "scroll-axis", "horizontal");
+    let sample = Fixture::styled("box", "", "scroll-axis", r#""horizontal""#);
     let style = sample.tree.style(sample.node()).unwrap();
     assert_eq!(
         (style.overflow_x, style.overflow_y),
@@ -123,7 +123,7 @@ fn layout_and_quad(coverage: &mut Coverage) {
     );
     let mut sample = Fixture::styled(
         "box",
-        "width=40 height=40",
+        "width: 40px; height: 40px",
         "clip-path",
         r#""polygon(0px 0px, 40px 0px, 0px 40px)""#,
     );
@@ -270,10 +270,10 @@ fn decorations(coverage: &mut Coverage) {
         "ring-color": "\"#ff0000\"" => ring_color = RED;
         "ring-width": "7" => ring_width = 7.0;
         "ring-offset": "7" => ring_offset = 7.0;
-        "border-style": "dashed" => border_style = BorderStyle::Dashed;
-        "background-clip": "padding-box" => background_clip = BackgroundClip::PaddingBox;
+        "border-style": r#""dashed""# => border_style = BorderStyle::Dashed;
+        "background-clip": r#""padding-box""# => background_clip = BackgroundClip::PaddingBox;
     );
-    let mut sample = styled(coverage, "box", "")("shadow-offset", r#""{offset}""#);
+    let mut sample = styled(coverage, "box", "")("shadow-offset", "offset");
     sample.set("offset", fret_data::UiValue::Vec2([2.0, 3.0]));
     let decoration = sample
         .tree
@@ -401,31 +401,31 @@ fn decorations(coverage: &mut Coverage) {
 
 fn typography(coverage: &mut Coverage) {
     let text_style = |sample: &Fixture| sample.tree.text_style(sample.node()).unwrap().clone();
-    observe_fields!(styled(coverage, "text", "\"Sample\""), text_style;
+    observe_fields!(styled(coverage, "text", r#"value: "Sample""#), text_style;
         "font-size": "22" => font_size = Length::Px(22.0);
-        "font-family": "serif" => font_family = "serif";
+        "font-family": r#""serif""# => font_family = "serif";
         "font-weight": "650" => font_weight = FontWeight::new(650.0);
-        "font-style": "italic" => font_style = FontStyle::Italic;
+        "font-style": r#""italic""# => font_style = FontStyle::Italic;
         "font-width": "0.75" => font_width = 0.75;
         "font-features": r#""liga=0""# => font_features = FontFeatureSettings::from_slice(&[(*b"liga", 0)]);
         "font-variations": r#""wght 550""# => font_variations = FontVariationSettings::from_slice(&[(*b"wght", 550.0)]);
-        "font-variant-numeric": "tabular" => tabular_nums = true;
+        "font-variant-numeric": r#""tabular""# => tabular_nums = true;
         "line-height": "22" => line_height = LineHeight::Absolute(22.0);
         "letter-spacing": "2" => letter_spacing = 2.0;
         "word-spacing": "3" => word_spacing = 3.0;
         "max-lines": "2" => max_lines = 2.try_into().ok();
-        "wrap": "#false" => wrap = false;
-        "overflow-wrap": "anywhere" => overflow_wrap = OverflowWrap::Anywhere;
-        "word-break": "keep-all" => word_break = WordBreak::KeepAll;
-        "white-space": "pre-line" => white_space = WhiteSpace::PreLine;
-        "text-overflow": "ellipsis" => text_overflow = TextOverflow::Ellipsis;
-        "text-align": "center" => alignment = Alignment::Center;
-        "text-box-trim": "cap-baseline" => text_box_trim = TextBoxTrim::CapBaseline;
-        "text-direction": "rtl" => direction = TextDirection::Rtl;
-        "locale": "he-IL" => locale = Some("he-IL".into());
+        "wrap": "false" => wrap = false;
+        "overflow-wrap": r#""anywhere""# => overflow_wrap = OverflowWrap::Anywhere;
+        "word-break": r#""keep-all""# => word_break = WordBreak::KeepAll;
+        "white-space": r#""pre-line""# => white_space = WhiteSpace::PreLine;
+        "text-overflow": r#""ellipsis""# => text_overflow = TextOverflow::Ellipsis;
+        "text-align": r#""center""# => alignment = Alignment::Center;
+        "text-box-trim": r#""cap-baseline""# => text_box_trim = TextBoxTrim::CapBaseline;
+        "text-direction": r#""rtl""# => direction = TextDirection::Rtl;
+        "locale": r#""he-IL""# => locale = Some("he-IL".into());
         "visible-chars": "2" => visible_chars = Some(2);
         "visible-ratio": "0.5" => visible_ratio = Some(0.5);
-        "visible-chars-mode": "before-shaping" => visible_chars_mode = VisibleCharsMode::BeforeShaping;
+        "visible-chars-mode": r#""before-shaping""# => visible_chars_mode = VisibleCharsMode::BeforeShaping;
         "text-effect": r#""shake(2, 12)""# => text_effect = Some(TextEffect::Shake { amplitude: 2.0, frequency: 0.0, speed: 12.0 });
     );
     observe_fields!(styled(coverage, "text_input", ""), text_style;
@@ -433,24 +433,24 @@ fn typography(coverage: &mut Coverage) {
         "selection-color": "\"#ff0000\"" => selection_color = Some(RED);
         "placeholder-color": "\"#ff0000\"" => placeholder_color = Some(RED);
     );
-    observe_fields!(styled(coverage, "text", "\"Sample\""), |sample: &Fixture| text_style(sample).decoration;
-        "text-decoration": "underline" => line = TextDecorationLine::UNDERLINE;
+    observe_fields!(styled(coverage, "text", r#"value: "Sample""#), |sample: &Fixture| text_style(sample).decoration;
+        "text-decoration": r#""underline""# => line = TextDecorationLine::UNDERLINE;
         "text-decoration-color": "\"#ff0000\"" => color = Some(RED);
         "text-decoration-thickness": "2" => thickness = Some(2.0);
         "text-underline-offset": "2" => offset = Some(2.0);
     );
-    observe_fields!(styled(coverage, "text", "\"Sample\" text-shadow-color=\"#ffffff\""), |sample: &Fixture| text_style(sample).shadow.unwrap();
+    observe_fields!(styled(coverage, "text", r#"value: "Sample"; text-shadow-color: #ffffff"#), |sample: &Fixture| text_style(sample).shadow.unwrap();
         "text-shadow-offset-x": "2" => offset[0] = 2.0;
         "text-shadow-offset-y": "2" => offset[1] = 2.0;
     );
-    observe_fields!(styled(coverage, "text", "\"Sample\""), |sample: &Fixture| text_style(sample).shadow.unwrap();
+    observe_fields!(styled(coverage, "text", r#"value: "Sample""#), |sample: &Fixture| text_style(sample).shadow.unwrap();
         "text-shadow-color": "\"#ff0000\"" => color = RED;
     );
-    observe_fields!(styled(coverage, "text", "\"Sample\""), |sample: &Fixture| text_style(sample).stroke.unwrap();
+    observe_fields!(styled(coverage, "text", r#"value: "Sample""#), |sample: &Fixture| text_style(sample).stroke.unwrap();
         "text-stroke-width": "2" => width = 2.0;
         "text-stroke-color": "\"#ff0000\"" => color = RED;
     );
-    let sample = styled(coverage, "text", "\"Sample\"")("vertical-align", "bottom");
+    let sample = styled(coverage, "text", r#"value: "Sample""#)("vertical-align", r#""bottom""#);
     assert_eq!(
         sample.tree.text_vertical_align(sample.node()),
         TextVerticalAlign::Bottom
@@ -479,6 +479,6 @@ fn compositing(coverage: &mut Coverage) {
         sample.tree.color_matrix(sample.node()),
         Some(&fret_render::ColorMatrix::brightness(0.5))
     );
-    let sample = styled(coverage, "box", "backdrop-blur=7")("backdrop-saturation", "0.25");
+    let sample = styled(coverage, "box", "backdrop-blur: 7")("backdrop-saturation", "0.25");
     assert_eq!(sample.tree.backdrop_saturation(sample.node()), 0.25);
 }

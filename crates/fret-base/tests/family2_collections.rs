@@ -20,7 +20,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(body: &str) -> Self {
-        let source = format!("template Main {{ box flex-direction=column {{ {body} }} }}");
+        let source =
+            format!(r#"@fret(1); template Main {{ box {{ flex-direction: "column"; {body} }} }}"#);
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut runtime = BaseRuntime::default();
@@ -107,16 +108,29 @@ impl Fixture {
 fn authored_palette_keeps_its_opening_context_live_for_the_host_callback() {
     let mut fixture = Fixture::new(
         r#"
-        button "Editor" id=editor height=24;
-        command_palette id=collection authored-results=#true {
-            box id=popup part=content {
-                text_input id=search part=input height=24 width=160;
-                box part=results {
-                    button "Run" part=option item-key=run on-click=select arg=run height=24;
+            button &editor {
+                value: "Editor"
+                height: 24px
+            }
+            command_palette &collection {
+                authored-results: true
+                box &popup @part(content) {
+                    text_input &search @part(input) {
+                        height: 24px
+                        width: 160px
+                    }
+                    box @part(results) {
+                        button @part(option) {
+                            value: "Run"
+                            item-key: "run"
+                            on-click: "select"
+                            arg: "run"
+                            height: 24px
+                        }
+                    }
                 }
             }
-        }
-    "#,
+        "#,
     );
     let content = fixture.node("popup");
     let editor = fixture.node("editor");
@@ -172,15 +186,18 @@ fn authored_palette_keeps_its_opening_context_live_for_the_host_callback() {
 fn virtual_select_reopen_remaps_the_retained_slot_by_key_after_deferred_reorder() {
     let mut fixture = Fixture::new(
         r#"
-        select id=collection {
-            box id=trigger part=trigger width=100 height=24;
-            box id=popup part=content;
-        }
-    "#,
+            select &collection {
+                box &trigger @part(trigger) {
+                    width: 100px
+                    height: 24px
+                }
+                box &popup @part(content)
+            }
+        "#,
     );
     let id = fixture.id();
     let content = fixture.node("popup");
-    let model = parse_blueprint("template Row { text \"A\" height=24; }")
+    let model = parse_blueprint(r#"@fret(1); template Row { text { value: "A"; height: 24px } }"#)
         .unwrap()
         .compile(&[])
         .unwrap();
@@ -236,17 +253,22 @@ fn virtual_select_reopen_remaps_the_retained_slot_by_key_after_deferred_reorder(
 fn virtual_select_extends_from_the_accepted_anchor_across_windows() {
     let mut fixture = Fixture::new(
         r#"
-        select id=collection multiple=#true {
-            box id=trigger part=trigger width=100 height=24;
-            box part=content;
-        }
-    "#,
+            select &collection {
+                multiple: true
+                box &trigger @part(trigger) {
+                    width: 100px
+                    height: 24px
+                }
+                box @part(content)
+            }
+        "#,
     );
     let id = fixture.id();
-    let model = parse_blueprint("template Row { text \"Row\" height=24; }")
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let model =
+        parse_blueprint(r#"@fret(1); template Row { text { value: "Row"; height: 24px } }"#)
+            .unwrap()
+            .compile(&[])
+            .unwrap();
     let mut pool = VirtualRowPool::new(model, "Row", 1, std::iter::empty::<&str>());
     let aster = CollectionItem::new("aster", "Aster");
     let mut birch = CollectionItem::new("birch", "Birch");
@@ -301,13 +323,14 @@ fn virtual_select_extends_from_the_accepted_anchor_across_windows() {
 
 #[test]
 fn another_seat_cannot_clear_a_pending_virtual_reveal_or_unblock_confirm() {
-    let mut fixture = Fixture::new("listbox id=collection { box part=content; }");
+    let mut fixture = Fixture::new("listbox &collection { box @part(content) }");
     let id = fixture.id();
     let surface = fixture.mount.root();
-    let model = parse_blueprint("template Row { text \"Row\" height=24; }")
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let model =
+        parse_blueprint(r#"@fret(1); template Row { text { value: "Row"; height: 24px } }"#)
+            .unwrap()
+            .compile(&[])
+            .unwrap();
     let mut pool = VirtualRowPool::new(model, "Row", 1, std::iter::empty::<&str>());
     assert!(fixture.runtime.set_collection_items(
         &mut fixture.tree,
@@ -361,9 +384,9 @@ fn another_seat_cannot_clear_a_pending_virtual_reveal_or_unblock_confirm() {
 fn stable_highlight_has_constant_semantic_dirtiness() {
     for count in [4, 512] {
         let rows: String = (0..count)
-            .map(|index| format!("text \"Entry {index}\" id=row-{index} part=option height=20;\n"))
+            .map(|index| format!("text @part(option) {{ id: \"row-{index}\"; value: \"Entry {index}\"; height: 20px }}\n"))
             .collect();
-        let mut fixture = Fixture::new(&format!("listbox id=collection {{ {rows} }}"));
+        let mut fixture = Fixture::new(&format!("listbox &collection {{ {rows} }}"));
         fixture.focus("collection");
         fixture.key(KeyCode::Home);
         let mut cursor = fixture.tree.subscribe_a11y();
@@ -392,17 +415,24 @@ fn stable_highlight_has_constant_semantic_dirtiness() {
 fn virtual_select_blocks_commit_until_the_logical_key_is_realized() {
     let mut fixture = Fixture::new(
         r#"
-        select id=collection default-value="last" {
-            box id=trigger part=trigger width=100 height=24;
-            box part=content flex-direction=column;
-        }
-    "#,
+            select &collection {
+                default-value: "last"
+                box &trigger @part(trigger) {
+                    width: 100px
+                    height: 24px
+                }
+                box @part(content) {
+                    flex-direction: "column"
+                }
+            }
+        "#,
     );
     let id = fixture.id();
-    let model = parse_blueprint("template Row { text \"Row\" height=24; }")
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let model =
+        parse_blueprint(r#"@fret(1); template Row { text { value: "Row"; height: 24px } }"#)
+            .unwrap()
+            .compile(&[])
+            .unwrap();
     let mut pool = VirtualRowPool::new(model, "Row", 1, std::iter::empty::<&str>());
     assert!(fixture.runtime.set_collection_items(
         &mut fixture.tree,
@@ -459,11 +489,20 @@ fn free_text_equal_to_an_option_key_is_preserved_by_both_confirm_devices() {
     ] {
         let mut fixture = Fixture::new(
             r#"
-            autocomplete id=collection {
-                text_input id=editor part=input height=24 width=160;
-                box part=content { text "Different label" id=option part=option item-key=typed height=24; }
-            }
-        "#,
+                autocomplete &collection {
+                    text_input &editor @part(input) {
+                        height: 24px
+                        width: 160px
+                    }
+                    box @part(content) {
+                        text &option @part(option) {
+                            value: "Different label"
+                            item-key: "typed"
+                            height: 24px
+                        }
+                    }
+                }
+            "#,
         );
         fixture.focus("editor");
         fixture.event(InputEvent::TextCommit("typed".into()));
@@ -521,18 +560,32 @@ fn long_fuzzy_match_returns_exact_grapheme_spans_with_bounded_work() {
 fn controlled_palette_readback_reranks_results_and_aliases_without_false_label_spans() {
     let mut fixture = Fixture::new(
         r#"
-        button "Editor" id=editor height=24;
-        command_palette id=collection query="{query}" {
-            box part=content {
-                text_input id=search part=input bind:value="{query}" height=24 width=160;
-                box part=results {
-                    text part=option height=24;
-                    text part=option height=24;
-                    text part=option height=24;
+            button &editor {
+                value: "Editor"
+                height: 24px
+            }
+            command_palette &collection {
+                query: query
+                box @part(content) {
+                    text_input &search @part(input) {
+                        value <=> query
+                        height: 24px
+                        width: 160px
+                    }
+                    box @part(results) {
+                        text @part(option) {
+                            height: 24px
+                        }
+                        text @part(option) {
+                            height: 24px
+                        }
+                        text @part(option) {
+                            height: 24px
+                        }
+                    }
                 }
             }
-        }
-    "#,
+        "#,
     );
     let id = fixture.id();
     let query = fixture.store.path("query");
@@ -593,11 +646,20 @@ fn controlled_palette_readback_reranks_results_and_aliases_without_false_label_s
 fn autocomplete_keeps_the_first_character_typed_during_exit() {
     let mut fixture = Fixture::new(
         r#"
-        autocomplete id=collection {
-            text_input id=editor part=input height=24 width=160;
-            box id=popup part=content { text "Abacus" part=option item-key=abacus height=24; }
-        }
-    "#,
+            autocomplete &collection {
+                text_input &editor @part(input) {
+                    height: 24px
+                    width: 160px
+                }
+                box &popup @part(content) {
+                    text @part(option) {
+                        value: "Abacus"
+                        item-key: "abacus"
+                        height: 24px
+                    }
+                }
+            }
+        "#,
     );
     let popup = fixture.node("popup");
     fixture.tree.set_exit_transition(popup, true);
@@ -627,22 +689,41 @@ fn autocomplete_keeps_the_first_character_typed_during_exit() {
 fn programmatic_blur_retires_the_popup_before_options_are_cleared() {
     let mut fixture = Fixture::new(
         r#"
-        autocomplete id=collection {
-            text_input id=editor part=input height=24 width=160;
-            box id=popup part=content flex-direction=column {
-                for item=label in="{items}" key=self {
-                    text "{label}" id=option part=option item-key="{label}" height=24;
+            autocomplete &collection {
+                text_input &editor @part(input) {
+                    height: 24px
+                    width: 160px
+                }
+                box &popup @part(content) {
+                    flex-direction: "column"
+                    for row in (items) key (row.label) {
+                        text &option @part(option) {
+                            value: row.label
+                            item-key: row.label
+                            height: 24px
+                        }
+                    }
                 }
             }
-        }
-        button "After" id=after height=24;
-    "#,
+            button &after {
+                value: "After"
+                height: 24px
+            }
+        "#,
     );
     let items = fixture.store.path("items");
-    assert!(fixture.store.set(
-        items,
-        UiValue::List(["Cedar".into(), "Aster".into()].into())
-    ));
+    assert!(
+        fixture.store.set(
+            items,
+            UiValue::List(
+                ["Cedar", "Aster"]
+                    .map(|label| UiValue::Object(std::sync::Arc::new(
+                        [("label".into(), label.into())].into()
+                    )))
+                    .into()
+            )
+        )
+    );
     fixture
         .runtime
         .flush(&mut fixture.tree, &mut fixture.store, &mut fixture.mount)
@@ -709,13 +790,28 @@ fn programmatic_blur_retires_the_popup_before_options_are_cleared() {
 fn rejected_multiselect_write_preserves_the_accepted_range_anchor() {
     let mut fixture = Fixture::new(
         r#"
-        listbox id=collection multiple=#true bind:value="{selection}" {
-            text "Aster" part=option item-key=aster;
-            text "Birch" part=option item-key=birch disabled=#true;
-            text "Cedar" part=option item-key=cedar;
-            text "Dogwood" part=option item-key=dogwood;
-        }
-    "#,
+            listbox &collection {
+                multiple: true
+                value <=> selection
+                text @part(option) {
+                    value: "Aster"
+                    item-key: "aster"
+                }
+                text @part(option) {
+                    value: "Birch"
+                    item-key: "birch"
+                    disabled: true
+                }
+                text @part(option) {
+                    value: "Cedar"
+                    item-key: "cedar"
+                }
+                text @part(option) {
+                    value: "Dogwood"
+                    item-key: "dogwood"
+                }
+            }
+        "#,
     );
     let selection = fixture.store.path("selection");
     assert!(fixture.store.set(selection, UiValue::List([].into())));

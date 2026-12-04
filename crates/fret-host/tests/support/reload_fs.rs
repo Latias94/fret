@@ -563,11 +563,11 @@ fn scoped_fs_overlay_reloads_a_sandboxed_import_with_injected_events() {
     let entry = "@org/pkg/parts/panel.fret";
     let denied = "@org/pkg/secret.fret";
     let path = mounted.join("parts/panel.fret");
-    let initial = br#"tokens { title "before"; }"#;
-    let replacement = br#"tokens { title "after"; }"#;
+    let initial = br#"@fret(1); @tokens { title: "before" }"#;
+    let replacement = br#"@fret(1); @tokens { title: "after" }"#;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, initial).unwrap();
-    fs::write(mounted.join("secret.fret"), b"template Secret {}").unwrap();
+    fs::write(mounted.join("secret.fret"), b"@fret(1); template Secret {}").unwrap();
 
     let (mut overlay, send) = injected(dir.path());
     overlay.mount_package("@org/pkg", &mounted).unwrap();
@@ -577,15 +577,16 @@ fn scoped_fs_overlay_reloads_a_sandboxed_import_with_injected_events() {
         .insert(
             root.as_str(),
             AssetBytes::Static(
-                br#"import "@org/pkg/parts/panel.fret"
-template Main { text id=label value="{$title}"; }"#,
+                br#"@fret(1)
+import "@org/pkg/parts/panel.fret"
+template Main { text &label { value: $(title) } }"#,
             ),
         )
         .unwrap();
     memory
         .insert(
             entry,
-            AssetBytes::Static(br#"tokens { title "fallback"; }"#),
+            AssetBytes::Static(br#"@fret(1); @tokens { title: "fallback" }"#),
         )
         .unwrap();
     let mut assets = CompositeAssetProvider::new(overlay, memory).unwrap();
@@ -614,8 +615,9 @@ template Main { text id=label value="{$title}"; }"#,
     };
     fs::write(
         &path,
-        br#"import "../secret.fret"
-tokens { title "denied"; }"#,
+        br#"@fret(1)
+import "../secret.fret"
+@tokens { title: "denied" }"#,
     )
     .unwrap();
     report_save();

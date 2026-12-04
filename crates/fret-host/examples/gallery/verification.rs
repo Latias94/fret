@@ -123,7 +123,7 @@ fn check_settings_error(
 }
 
 fn check_settings_summary(ui: &HostedSurface, project: &str, samples: &str) -> Result<()> {
-    for (key, expected) in [("committed-name", project), ("committed-samples", samples)] {
+    for (key, expected) in [("committed_name", project), ("committed_samples", samples)] {
         let node = required(ui, key)?;
         let Some(NodeKind::Text(actual)) = ui.tree.kind(node) else {
             return Err(format!("expected text at {key}").into());
@@ -195,7 +195,7 @@ pub(super) fn verify_settings(
         fret_core::behaviors::PlacementTarget::ViewportCenter
     );
     edit(gallery, ui, samples, "65")?;
-    assert!(required(ui, "settings-dirty").is_ok());
+    assert!(required(ui, "settings_dirty").is_ok());
     click_node(gallery, surface, ui, save, screen)?;
     step_headless(gallery, surface, ui, screen)?;
     assert_eq!(modal(ui), Some(panel));
@@ -272,7 +272,7 @@ pub(super) fn verify_settings(
     assert!(settings::change_samples_in_host(&mut ui.store, 24));
     let external = ui.store.get(path).cloned();
     step_headless(gallery, surface, ui, screen)?;
-    let warning = required(ui, "settings-conflict")?;
+    let warning = required(ui, "settings_conflict")?;
     assert!(
         matches!(ui.tree.kind(warning), Some(NodeKind::Text(message)) if message.contains("changed elsewhere"))
     );
@@ -286,7 +286,7 @@ pub(super) fn verify_settings(
     let reload = by_test_id(ui, "settings-reload")?;
     click_node(gallery, surface, ui, reload, screen)?;
     step_headless(gallery, surface, ui, screen)?;
-    assert!(required(ui, "settings-conflict").is_err());
+    assert!(required(ui, "settings_conflict").is_err());
     assert_eq!(
         ui.tree.text_edit(samples).map(|edit| edit.draft()),
         Some("24")

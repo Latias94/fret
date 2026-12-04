@@ -16,93 +16,260 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const RACK: &str = r#"
-action strike
-action seal
-action wrench
-action route_change
+@fret(1)
+
+action strike(Value) @host-action("strike")
+action seal() @host-action("seal")
+action wrench() @host-action("wrench")
+action route_change() @host-action("route_change")
 template SignalRack {
-    box flex-direction=column {
-        base_button on-press=strike arg="signal" {
-            box height=32 { box id=lever part=trigger class=handle width=88 height=32; }
-        }
-        hold_button on-press=seal hold-ms=400 cancel-threshold=6 {
-            box id=seal-pad part=trigger height=34 width=100 aria-label="Seal"
-        }
-        switch id=circuit bind:value="{powered}" {
-            box id=wire part=trigger height=30 aria-label="Power"
-        }
-        checkbox id=latch default-value=#null {
-            text "Latch" id=lock part=trigger height=30
-        }
-        checkbox_group id=filters default-value="{initial_filters}" {
-            text "All" id=all-filters part=trigger height=27
-            box flex-direction=row height=28 {
-                text "Lime" id=lime-chip part=item item-key=lime width=80
-                text "Ash" id=ash-chip part=item item-key=ash width=80
-                text "Clay" id=clay-chip part=item item-key=clay width=80 disabled=#true
-            }
-        }
-        radio_group id=routes orientation=horizontal direction=rtl value="{route}" on-change=route_change {
-            box flex-direction=row height=34 {
-                text "Canal" id=canal-pad part=item item-key=canal width=80
-                text "Hill" id=hill-pad part=item item-key=hill width=80 disabled=#true
-                text "Harbor" id=harbor-pad part=item item-key=harbor width=80
-                text "Forest" id=forest-pad part=item item-key=forest width=80
-            }
-        }
-        toggle_group id=marks multiple=#true allow-empty=#false {
-            box flex-direction=row height=34 {
-                text "Pin" id=pin-pad part=item item-key=pin width=80
-                text "Flag" id=flag-pad part=item item-key=flag width=80
-            }
-        }
-        toggle_group id=marker {
-            text "Dot" id=dot-pad part=item item-key=dot height=27
-        }
-        toolbar id=bench orientation=vertical {
-            box flex-direction=column {
-                button "Wrench" id=wrench-pad part=item height=30 on-click=wrench
-                button "Clamp" id=clamp-pad part=item height=30
-                toggle id=lathe part=item {
-                    text "Lathe" id=lathe-pad part=trigger height=30
+    box {
+        flex-direction: "column"
+        base_button {
+            on-press: "strike"
+            arg: "signal"
+            box {
+                height: 32px
+                box &lever @part(trigger) {
+                    class: "handle"
+                    width: 88px
+                    height: 32px
                 }
             }
         }
-        button "Exit" id=exit-pad height=30
+        hold_button {
+            on-press: "seal"
+            hold-ms: 400
+            cancel-threshold: 6
+            box @part(trigger) {
+                id: "seal-pad"
+                height: 34px
+                width: 100px
+                aria-label: "Seal"
+            }
+        }
+        switch &circuit {
+            value <=> powered
+            box &wire @part(trigger) {
+                height: 30px
+                aria-label: "Power"
+            }
+        }
+        checkbox &latch {
+            default-value: null
+            text &lock @part(trigger) {
+                value: "Latch"
+                height: 30px
+            }
+        }
+        checkbox_group &filters {
+            default-value: initial_filters
+            text @part(trigger) {
+                id: "all-filters"
+                value: "All"
+                height: 27px
+            }
+            box {
+                flex-direction: "row"
+                height: 28px
+                text @part(item) {
+                    id: "lime-chip"
+                    value: "Lime"
+                    item-key: "lime"
+                    width: 80px
+                }
+                text @part(item) {
+                    id: "ash-chip"
+                    value: "Ash"
+                    item-key: "ash"
+                    width: 80px
+                }
+                text @part(item) {
+                    id: "clay-chip"
+                    value: "Clay"
+                    item-key: "clay"
+                    width: 80px
+                    disabled: true
+                }
+            }
+        }
+        radio_group &routes {
+            orientation: "horizontal"
+            direction: "rtl"
+            value: route
+            on-change: "route_change"
+            box {
+                flex-direction: "row"
+                height: 34px
+                text @part(item) {
+                    id: "canal-pad"
+                    value: "Canal"
+                    item-key: "canal"
+                    width: 80px
+                }
+                text @part(item) {
+                    id: "hill-pad"
+                    value: "Hill"
+                    item-key: "hill"
+                    width: 80px
+                    disabled: true
+                }
+                text @part(item) {
+                    id: "harbor-pad"
+                    value: "Harbor"
+                    item-key: "harbor"
+                    width: 80px
+                }
+                text @part(item) {
+                    id: "forest-pad"
+                    value: "Forest"
+                    item-key: "forest"
+                    width: 80px
+                }
+            }
+        }
+        toggle_group &marks {
+            multiple: true
+            allow-empty: false
+            box {
+                flex-direction: "row"
+                height: 34px
+                text @part(item) {
+                    id: "pin-pad"
+                    value: "Pin"
+                    item-key: "pin"
+                    width: 80px
+                }
+                text @part(item) {
+                    id: "flag-pad"
+                    value: "Flag"
+                    item-key: "flag"
+                    width: 80px
+                }
+            }
+        }
+        toggle_group &marker {
+            text @part(item) {
+                id: "dot-pad"
+                value: "Dot"
+                item-key: "dot"
+                height: 27px
+            }
+        }
+        toolbar &bench {
+            orientation: "vertical"
+            box {
+                flex-direction: "column"
+                button @part(item) {
+                    id: "wrench-pad"
+                    value: "Wrench"
+                    height: 30px
+                    on-click: "wrench"
+                }
+                button @part(item) {
+                    id: "clamp-pad"
+                    value: "Clamp"
+                    height: 30px
+                }
+                toggle &lathe @part(item) {
+                    text @part(trigger) {
+                        id: "lathe-pad"
+                        value: "Lathe"
+                        height: 30px
+                    }
+                }
+            }
+        }
+        button {
+            id: "exit-pad"
+            value: "Exit"
+            height: 30px
+        }
     }
 }
 "#;
 
 const LEDGER: &str = r#"
-action archive
+@fret(1)
+
+action archive() @host-action("archive")
 template LedgerPage {
-    box flex-direction=column {
-        form id=ledger on-submit=archive {
-            box flex-direction=column {
-                fieldset id=details disabled="{frozen}" flex-direction=column {
-                    text "Record" part=label id=heading
-                    field id=origin required=#true required-message="Name the origin" {
-                        box flex-direction=column {
-                            text "Origin" id=origin-label part=label
-                            text_input id=origin-editor part=input height=34 width=240
-                            text "" id=origin-error part=error height=24
-                        }
+    box {
+        flex-direction: "column"
+        form &ledger {
+            on-submit: "archive"
+            box {
+                flex-direction: "column"
+                fieldset &details {
+                    disabled: frozen
+                    flex-direction: "column"
+                    text &heading @part(label) {
+                        value: "Record"
                     }
-                    field id=destination required=#true {
-                        text_input id=destination-editor part=input height=34 width=240
-                        text "" id=destination-error part=error height=24
-                    }
-                    field id=amount error="{host_error}" {
-                        box part=input {
-                            drag_number id=weight bind:value="{weight}" min=0 max=100 {
-                                text_input id=weight-editor part=input height=34 width=240
+                    field &origin {
+                        required: true
+                        required-message: "Name the origin"
+                        box {
+                            flex-direction: "column"
+                            text @part(label) {
+                                id: "origin-label"
+                                value: "Origin"
+                            }
+                            text_input @part(input) {
+                                id: "origin-editor"
+                                height: 34px
+                                width: 240px
+                            }
+                            text @part(error) {
+                                id: "origin-error"
+                                value: ""
+                                height: 24px
                             }
                         }
-                        text "" id=weight-error part=error height=24
+                    }
+                    field &destination {
+                        required: true
+                        text_input @part(input) {
+                            id: "destination-editor"
+                            height: 34px
+                            width: 240px
+                        }
+                        text @part(error) {
+                            id: "destination-error"
+                            value: ""
+                            height: 24px
+                        }
+                    }
+                    field &amount {
+                        error: host_error
+                        box @part(input) {
+                            drag_number &weight {
+                                value <=> weight
+                                min: 0
+                                max: 100
+                                text_input @part(input) {
+                                    id: "weight-editor"
+                                    height: 34px
+                                    width: 240px
+                                }
+                            }
+                        }
+                        text @part(error) {
+                            id: "weight-error"
+                            value: ""
+                            height: 24px
+                        }
                     }
                 }
-                box id=archive-pad part=trigger class=stamp height=32 aria-label="Archive"
-                box id=divider height=16
+                box @part(trigger) {
+                    id: "archive-pad"
+                    class: "stamp"
+                    height: 32px
+                    aria-label: "Archive"
+                }
+                box &divider {
+                    height: 16px
+                }
             }
         }
     }
@@ -311,7 +478,10 @@ fn trigger_uses_core_press_and_keyboard_activation_once() {
     assert_eq!(ui.action_count("strike"), 1);
     assert_eq!(ui.semantics("lever").role, SemanticsRole::Button);
     let mut disabled = Harness::new(
-        &RACK.replace("on-press=strike", "on-press=strike disabled=#true"),
+        &RACK.replace(
+            "on-press: \"strike\"",
+            "on-press: \"strike\"; disabled: true",
+        ),
         "SignalRack",
     );
     disabled.pointer("lever", true);
@@ -585,10 +755,20 @@ fn disabled_fieldset_preserves_host_errors_and_excludes_disabled_fields_from_sub
 #[test]
 fn standalone_field_shows_required_error_after_user_clears_text() {
     let source = r#"
+@fret(1)
+
 template Ticket {
-    field id=subject required=#true {
-        text_input id=subject-input part=input width=180 height=34
-        text "" id=subject-error part=error
+    field &subject {
+        required: true
+        text_input @part(input) {
+            id: "subject-input"
+            width: 180px
+            height: 34px
+        }
+        text @part(error) {
+            id: "subject-error"
+            value: ""
+        }
     }
 }
 "#;
@@ -610,11 +790,23 @@ template Ticket {
 }
 
 const TEXT_FIELD: &str = r#"
-action rename
+@fret(1)
+
+action rename() @host-action("rename")
 template Ticket {
-    field id=subject @PORT@ required=#true {
-        text_input id=subject-input part=input width=180 height=34 select-all-on-focus=#true
-        text "" id=subject-error part=error
+    field &subject {
+        @PORT@
+        required: true
+        text_input @part(input) {
+            id: "subject-input"
+            width: 180px
+            height: 34px
+            select-all-on-focus: true
+        }
+        text @part(error) {
+            id: "subject-error"
+            value: ""
+        }
     }
 }
 "#;
@@ -622,8 +814,8 @@ template Ticket {
 #[test]
 fn local_and_host_text_fields_use_the_same_draft_and_commit_path() {
     for (port, local) in [
-        ("default-value=Initial", true),
-        (r#"bind:value="{subject}" commit=enter"#, false),
+        (r#"default-value: "Initial""#, true),
+        (r#"value <=> subject using enter"#, false),
     ] {
         let mut ui = Harness::new(&TEXT_FIELD.replace("@PORT@", port), "Ticket");
         if !local {
@@ -678,7 +870,7 @@ fn local_and_host_text_fields_use_the_same_draft_and_commit_path() {
 
 #[test]
 fn controlled_text_rejection_restores_the_submitted_draft_and_reason() {
-    let source = TEXT_FIELD.replace("@PORT@", r#"value="{subject}" on-change=rename"#);
+    let source = TEXT_FIELD.replace("@PORT@", r#"value: subject; on-change: "rename""#);
     let mut ui = Harness::new(&source, "Ticket");
     ui.set("subject", "Initial".into());
     ui.focus("subject-input");
@@ -727,7 +919,7 @@ fn controlled_text_rejection_restores_the_submitted_draft_and_reason() {
 
 #[test]
 fn candidate_confirmation_in_the_same_frame_does_not_submit_the_form() {
-    let source = LEDGER.replace("required=#true", "required=#false");
+    let source = LEDGER.replace("required: true", "required: false");
     for (end, key) in [
         (InputEvent::TextCommit("東京".into()), KeyCode::Enter),
         (
@@ -798,7 +990,7 @@ fn nested_write_rejection_displays_inline_without_retiring_draft_or_focus() {
 
 #[test]
 fn enter_confirms_the_field_before_the_form_can_submit() {
-    let source = LEDGER.replace("required=#true", "required=#false");
+    let source = LEDGER.replace("required: true", "required: false");
     let mut ui = Harness::new(&source, "LedgerPage");
     ui.focus("weight-editor");
     let editor = ui.node("weight-editor");
@@ -848,7 +1040,7 @@ fn enter_confirms_the_field_before_the_form_can_submit() {
     ui.key(KeyCode::Enter);
     assert_eq!(ui.action_count("archive"), 1);
 
-    let source = source.replace("bind:value=\"{weight}\"", "default-value=25");
+    let source = source.replace("value <=> weight", "default-value: 25");
     let mut ui = Harness::new(&source, "LedgerPage");
     ui.focus("weight-editor");
     let editor = ui.node("weight-editor");
@@ -865,8 +1057,8 @@ fn invalid_part_cardinality_rejects_the_replacement_skin_without_detaching_live_
     ui.focus("origin-editor");
     let editor = ui.node("origin-editor");
     let source = LEDGER.replace(
-        "id=origin-editor part=input",
-        "id=origin-editor part=decoration",
+        "text_input @part(input) {\n                                id: \"origin-editor\"",
+        "text_input @part(decoration) {\n                                id: \"origin-editor\"",
     );
     let error = ui
         .runtime
@@ -891,8 +1083,8 @@ fn invalid_part_cardinality_rejects_the_replacement_skin_without_detaching_live_
     assert_eq!(ui.node("origin-editor"), editor);
 
     let source = LEDGER.replace(
-        "text \"Origin\" id=origin-label part=label",
-        "text \"Origin\" part=label; text \"Duplicate\" part=label;",
+        "text @part(label) {\n                                id: \"origin-label\"",
+        "text(\"Duplicate\") @part(label)\n                            text @part(label) {\n                                id: \"origin-label\"",
     );
     let error = ui
         .runtime

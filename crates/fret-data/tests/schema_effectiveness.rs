@@ -102,7 +102,19 @@ impl Fixture {
 
     fn styled(tag: &str, attrs: &str, name: &str, value: &str) -> Self {
         Self::new(&format!(
-            "style \"{tag}.probe\" {{ {name} {value}; }}\ntemplate Main {{ {tag} class=probe {attrs}; }}"
+            r#"
+@fret(1)
+
+style ({tag}.probe) {{
+    {name}: {value}
+}}
+template Main {{
+    {tag} {{
+        class: "probe"
+        {attrs}
+    }}
+}}
+"#
         ))
     }
 
@@ -184,20 +196,20 @@ fn every_schema_property_reaches_its_consumer() {
 fn contextual_property_grammar_reports_invalid_forms() {
     for (source, diagnostic) in [
         (
-            r#"template Main { text "Label" selectable="{enabled}"; }"#,
+            r#"@fret(1); template Main { text { value: "Label"; selectable: enabled } }"#,
             "`selectable` requires a literal boolean",
         ),
         (
-            "template Main { custom material-param.float.3=1; }",
-            "expected a material parameter type and aligned byte offset",
+            r#"@fret(1); template Main { custom @material(7, params: {invalid: 1}) }"#,
+            "invalid material field alias",
         ),
         (
-            r#"template Main { box animation="fade"; }"#,
+            r#"@fret(1); template Main { box { animation: "fade" } }"#,
             "motion declarations belong in style blocks",
         ),
         (
-            "style box { transition opacity 100; }\ntemplate Main { box; }",
-            "motion durations require a quoted unit or (ms)/(s)",
+            "@fret(1); style (box) { @transition(opacity, 100) } template Main { box }",
+            "invalid numeric spelling",
         ),
     ] {
         let error = match parse_blueprint(source).and_then(|document| document.compile(&[])) {
@@ -210,8 +222,20 @@ fn contextual_property_grammar_reports_invalid_forms() {
 
 #[test]
 fn enum_keywords_are_validated_at_the_authoring_boundary() {
-    let scene =
-        Fixture::new("style box { flex-wrap wrap; }\ntemplate Main { box flex-wrap=nowrap; }");
+    let scene = Fixture::new(
+        r#"
+@fret(1)
+
+style (box) {
+    flex-wrap: "wrap"
+}
+template Main {
+    box {
+        flex-wrap: "nowrap"
+    }
+}
+"#,
+    );
     assert_eq!(
         scene.tree.style(scene.node()).unwrap().flex_wrap,
         fret_core::layout::FlexWrap::NoWrap,
@@ -224,8 +248,8 @@ fn enum_keywords_are_validated_at_the_authoring_boundary() {
         ("role", "tree-item"),
     ] {
         for source in [
-            format!("template Main {{ box {name}={value}; }}"),
-            format!("style box {{ {name} {value}; }}\ntemplate Main {{ box; }}"),
+            format!("@fret(1); template Main {{ box {{ {name}: {value:?} }} }}"),
+            format!("@fret(1); style (box) {{ {name}: {value:?} }} template Main {{ box; }}"),
         ] {
             let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
             let error = module
@@ -245,7 +269,17 @@ fn enum_keywords_are_validated_at_the_authoring_boundary() {
 fn builtin_scroll_view_defaults_to_vertical_scroll_without_custom_tags() {
     use fret_core::layout::Overflow;
     let compiled = parse_blueprint(
-        "template Main { scroll_view; scroll-view; scroll_view scroll-axis=horizontal; }",
+        r#"
+@fret(1)
+
+template Main {
+    scroll_view
+    scroll_view
+    scroll_view {
+        scroll-axis: "horizontal"
+    }
+}
+"#,
     )
     .unwrap()
     .compile(&[])

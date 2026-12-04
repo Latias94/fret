@@ -45,8 +45,16 @@ mod native {
         let mut store = DataStore::new();
         let width = store.key::<i32>("width");
         let _ = store.set_typed(width, 80);
-        let source =
-            parse_blueprint(r#"template Main { box display=grid width="{width}"; }"#).unwrap();
+        let source = parse_blueprint(
+            r#"
+            @fret(1)
+            extern width: Int @read-only()
+            template Main {
+                box { display: "grid"; width: width }
+            }
+            "#,
+        )
+        .unwrap();
         let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
         let grid = tree.children(mount.root())[0];
         tree.node_mut(grid)
