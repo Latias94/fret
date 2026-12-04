@@ -63,12 +63,12 @@ export template ScrollArea {
     param reverse: Bool = false
     param content_padding: String = "none"
     param overscroll: String = "contain"
-    param ...rest: Props
-    scroll_area &scroll_area ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    scroll_area &scroll_area ...root {
         class: "app-scroll-area"
         min-thumb-length: 18
         visibility: visibility
-        scroll_view &scroll_area_viewport @part(viewport) {
+        scroll_view &scroll_area_viewport export @part(viewport) @part(viewport) {
             class: "app-scroll-area-viewport"
             focusable: orientation == "both"
             scroll-axis: orientation
@@ -76,21 +76,21 @@ export template ScrollArea {
             overscroll-behavior: overscroll
             aria-label: label
             flex-direction: orientation == "horizontal" ?(reverse ? "row-reverse" : "row") :(reverse ? "column-reverse" : "column")
-            slot default @branch("content")
+            slot default
         }
-        if (orientation != "horizontal") @branch("vertical-bar") {
-            box &scroll_area_track @part(vertical-track) {
+        if (orientation != "horizontal") {
+            box &scroll_area_track export @part(vertical-track) @part(vertical-track) {
                 class: "app-scroll-area-track vertical"
-                box &scroll_area_thumb @part(vertical-thumb) {
+                box &scroll_area_thumb export @part(vertical-thumb) @part(vertical-thumb) {
                     class: "app-scroll-area-thumb"
                     aria-label: label
                 }
             }
         }
-        if (orientation != "vertical") @branch("horizontal-bar") {
-            box &scroll_area_horizontal_track @part(horizontal-track) {
+        if (orientation != "vertical") {
+            box &scroll_area_horizontal_track export @part(horizontal-track) @part(horizontal-track) {
                 class: "app-scroll-area-track horizontal"
-                box &scroll_area_horizontal_thumb @part(horizontal-thumb) {
+                box &scroll_area_horizontal_thumb export @part(horizontal-thumb) @part(horizontal-thumb) {
                     class: "app-scroll-area-thumb"
                     aria-label: label
                 }

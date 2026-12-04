@@ -1,5 +1,6 @@
 @fret(1)
 
+import "select.fret"
 style (.app-radio-group) {
     width: 100%
     flex-direction: "column"
@@ -91,15 +92,15 @@ style (.app-radio-caption:disabled) {
     color: $(text.disabled)
 }
 export template RadioGroup {
-    param items: List<Value>
-    param selected: Value @inout()
+    param items: List<ChoiceItem>
+    param inout selected: String?
     param label: String = "Options"
     param orientation: String = "vertical"
     param activation: String = "automatic"
     param enter_activates: Bool = false
     param disabled: Bool = false
-    param ...rest: Props
-    box &radio_group @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &radio_group export @part(root) ...root {
         class: "app-radio-group"
         disabled: disabled
         text &radio_group_label @part(label) {
@@ -113,8 +114,8 @@ export template RadioGroup {
                 orientation: orientation
                 activation: activation
                 enter-activates: enter_activates
-                value <=> selected
-                for item in (items) key (item.id) @branch("radio-items") {
+                value <=>? selected
+                for item in (items) key (item.id) {
                     box &radio_option @part(item) {
                         class: "app-radio-option"
                         item-key: item.id

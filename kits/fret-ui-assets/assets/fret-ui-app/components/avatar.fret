@@ -1,34 +1,32 @@
 @fret(1)
 
-layer components {
-    style (.app-avatar) {
-        flex-shrink: 0
-        align-items: "center"
-        justify-content: "center"
-        clip-children: true
-        bg: $(surface.elevated)
-        border-width: 1
-        border-color: $(border.default)
-        radius: $(radius.pill)
-    }
-    style (.app-avatar-initials) {
-        min-width: 0px
-        color: $(text.primary)
-        font-family: $(font.ui)
-        font-size: $(font.size-sm)
-        font-weight: 600
-        text-box-trim: "cap-alphabetic"
-        text-overflow: "ellipsis"
-        wrap: false
-    }
+style (.app-avatar) {
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+    clip-children: true
+    bg: $(surface.elevated)
+    border-width: 1
+    border-color: $(border.default)
+    radius: $(radius.pill)
+}
+style (.app-avatar-initials) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 600
+    text-box-trim: "cap-alphabetic"
+    text-overflow: "ellipsis"
+    wrap: false
 }
 export template Avatar {
-    param label: Value
+    param label: String
     param initials: String = ""
-    param texture: Value = null
-    param size: Value = $(control.height)
-    param ...rest: Props
-    box &avatar @part(root) ...rest {
+    param texture: Texture? = null
+    param size: Int = $(control.height)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &avatar export @part(root) ...root {
         class: "app-avatar"
         role: "img"
         aria-label: label

@@ -96,15 +96,15 @@ style (.app-spinner-icon) {
     )
 }
 export template ProgressBar {
-    param value: Value = null
+    param value: Number? = null
     param label: String = "Progress"
     param busy_label: String = "In progress"
     param show_value: Bool = true
-    param ...rest: Props
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
     @tokens {
         progress.percent: f"{clamp(value ?? 0, 0, 100):.0}%"
     }
-    box &progress_bar @part(root) ...rest {
+    box &progress_bar export @part(root) ...root {
         class: "app-progress"
         role: "progressbar"
         aria-valuenow: value
@@ -136,19 +136,19 @@ export template ProgressBar {
     }
 }
 export template Progress {
-    param value: Value = null
+    param value: Number? = null
     param label: String = "Progress"
     param busy_label: String = "In progress"
     param show_value: Bool = true
-    param ...rest: Props
-    ProgressBar(value: value, label: label, busy_label: busy_label, show_value: show_value) ...rest
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    ProgressBar(value: value, label: label, busy_label: busy_label, show_value: show_value) ...root
 }
 export template Spinner {
     param label: String = "Loading"
     param size: Number = 16
     param show_label: Bool = false
-    param ...rest: Props
-    box &spinner @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &spinner export @part(root) ...root {
         class: "app-spinner"
         role: "status"
         aria-live: "polite"
@@ -156,7 +156,6 @@ export template Spinner {
         box &spinner_rotation {
             class: "app-spinner-icon"
             icons::Icon &spinner_icon(
-                part: "icon",
                 path: $(icons::icon.refresh),
                 size: size,
                 color: $(accent.brand),
@@ -171,18 +170,18 @@ export template Spinner {
     }
 }
 export template Meter {
-    param value: Value
+    param value: Number
     param label: String = "Meter"
     param min: Int = 0
     param max: Int = 100
-    param low: Value = min
-    param high: Value = max
-    param optimum: Value = null
+    param low: Number = min
+    param high: Number = max
+    param optimum: Number? = null
     param show_value: Bool = true
     param invalid_reading: String = "Unavailable"
-    param value_text: Value = null
-    param ...rest: Props
-    meter &meter @part(root) ...rest {
+    param value_text: String? = null
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    meter &meter @part(root) ...root {
         class: "app-progress"
         labelled-by: "#meter_label"
         value: value

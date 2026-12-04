@@ -1,22 +1,23 @@
 // fret-story {"schema": 1, "id": "app.controls", "title": "App input and choice controls", "symbols": ["Input", "InputGroup", "Autocomplete", "CheckboxGroup", "RangeSlider", "Stepper", "Toggle", "ToggleGroup", "ButtonGroup", "Button"], "viewport": [720, 760]}
 @fret(1)
 
+@story("app.controls")
+
 import "@fret-ui/app/index.fret"
 import "@fret-ui/app/themes/light.fret"
 
 state name: String = "Atlas"
-state checked: List<Value> = ["atlas"]
-state selected: List<Value> = ["atlas"]
+state checked: List<RowKey> = ["atlas"]
+state selected: List<RowKey> = ["atlas"]
 state enabled: Bool = false
-state choices: List<Value> = [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }]
+state choices: List<ChoiceItem> = [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }]
 action save()
 
 export template Story {
-    box {
+    col {
         width: 100%
         padding: 20px
         gap: 12px
-        flex-direction: "column"
         bg: $(surface.base)
         Input(label: "Project name", value <=> name)
         InputGroup {
@@ -25,12 +26,17 @@ export template Story {
         Autocomplete(items: choices, value <=> name, label: "Workspace")
         CheckboxGroup(items: choices, selected <=> checked)
         RangeSlider(value: [0.25, 0.75])
-        Stepper(steps: choices, current: "atlas")
+        Stepper(steps: [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }], current: "atlas")
         Toggle(checked <=> enabled, label: "Show guides")
         ToggleGroup(items: choices, selected <=> selected)
         ButtonGroup {
-            Button(label: "Save", action: save)
-            Button(label: "Preview", variant: "outline")
+            Button &save_button(label: "Save") {
+                on activate => emit save()
+            }
+            Button(label: "Preview", variant: outline) {
+                style (::part(caption)) { text-overflow: "ellipsis" }
+            }
         }
+        style (&save_button::part(caption)) { font-weight: 600 }
     }
 }

@@ -1,5 +1,7 @@
 @fret(1)
 
+// Keep the Craft and Collections preview palettes tied to the active App theme.
+
 @tokens {
     craft.surface.base: $(surface.base)
     craft.surface.raised: $(surface.raised)

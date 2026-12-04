@@ -1,6 +1,11 @@
 @fret(1)
 
 import "@fret-ui/app/components/button.fret" as app
+extern readonly status: String? = "showcase.status"
+extern readonly current_theme: String? = "showcase.theme"
+action change_view(String) = "showcase.view"
+action change_direction() = "showcase.dir"
+action change_theme(String) = "showcase.theme"
 style (.showcase-bar) {
     width: 100%
     min-height: 48px
@@ -31,31 +36,45 @@ style (.showcase-status) {
     text-align: "end"
 }
 export template ShowcaseBar {
-    param view: Value
-    box &showcase_bar {
+    param view: "app" | "studio" | "dual" | "story"
+    row &showcase_bar {
         class: "showcase-bar"
-        box {
+        row {
             class: "showcase-group"
             role: "navigation"
             aria-label: "Registry view"
-            app::Button &nav_app(test_id: "nav-app", size: "sm", label: "App", selected: view == "app", variant: view == "app" ? "secondary" : "ghost", action: "showcase.view", payload: "app")
-            app::Button &nav_studio(test_id: "nav-studio", size: "sm", label: "Studio", selected: view == "studio", variant: view == "studio" ? "secondary" : "ghost", action: "showcase.view", payload: "studio")
-            app::Button &nav_dual(test_id: "nav-dual", size: "sm", label: "Dual", selected: view == "dual", variant: view == "dual" ? "secondary" : "ghost", action: "showcase.view", payload: "dual")
+            app::Button &nav_app(test_id: "nav-app", size: sm, label: "App", selected: view == "app", variant: view == "app" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_view("app")
+            }
+            app::Button &nav_studio(test_id: "nav-studio", size: sm, label: "Studio", selected: view == "studio", variant: view == "studio" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_view("studio")
+            }
+            app::Button &nav_dual(test_id: "nav-dual", size: sm, label: "Dual", selected: view == "dual", variant: view == "dual" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_view("dual")
+            }
         }
         text &showcase_status {
             class: "showcase-status"
-            value: showcase.status
+            value: status ?? ""
             role: "status"
             aria-live: "polite"
         }
-        box {
+        row {
             class: "showcase-group"
             role: "group"
             aria-label: "Appearance"
-            app::Button &dir_toggle(test_id: "dir-toggle", size: "sm", label: $(locale.dir) == "rtl" ? "RTL" : "LTR", variant: "ghost", action: "showcase.dir")
-            app::Button &theme_dark(test_id: "theme-dark", size: "sm", label: "Dark", variant: showcase.theme == "dark" ? "secondary" : "ghost", action: "showcase.theme", payload: "dark")
-            app::Button &theme_light(test_id: "theme-light", size: "sm", label: "Light", variant: showcase.theme == "light" ? "secondary" : "ghost", action: "showcase.theme", payload: "light")
-            app::Button &theme_hc(test_id: "theme-hc", size: "sm", label: "High contrast", variant: showcase.theme == "high-contrast" ? "secondary" : "ghost", action: "showcase.theme", payload: "high-contrast")
+            app::Button &dir_toggle(test_id: "dir-toggle", size: sm, label: $(locale.dir) == "rtl" ? "RTL" : "LTR", variant: ghost) {
+                on activate => emit change_direction()
+            }
+            app::Button &theme_dark(test_id: "theme-dark", size: sm, label: "Dark", variant: current_theme == "dark" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_theme("dark")
+            }
+            app::Button &theme_light(test_id: "theme-light", size: sm, label: "Light", variant: current_theme == "light" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_theme("light")
+            }
+            app::Button &theme_hc(test_id: "theme-hc", size: sm, label: "High contrast", variant: current_theme == "high-contrast" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_theme("high-contrast")
+            }
         }
     }
 }

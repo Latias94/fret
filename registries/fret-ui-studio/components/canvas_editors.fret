@@ -53,29 +53,29 @@ layer components {
     }
 }
 export template CanvasEditors {
-    param ...rest: Props
-    box &canvas_editors ...rest {
+    forward root: Props<Layout, Paint, A11y>
+    row &canvas_editors ...root {
         class: "studio-canvas-editors"
-        box {
+        col {
             class: "studio-canvas-section"
             text &curve_title {
                 class: "studio-canvas-title"
                 value: "Curve"
             }
-            viewport &curve_plot {
+            viewport &curve_plot export @part(curve) {
                 class: "studio-canvas-plot"
                 interactive: true
                 focusable: true
                 labelled-by: "#curve_title"
             }
         }
-        box {
+        col {
             class: "studio-canvas-section"
             text &gradient_title {
                 class: "studio-canvas-title"
                 value: "Gradient"
             }
-            viewport &gradient_ramp {
+            viewport &gradient_ramp export @part(gradient) {
                 class: "studio-canvas-plot studio-gradient-ramp"
                 interactive: true
                 focusable: true

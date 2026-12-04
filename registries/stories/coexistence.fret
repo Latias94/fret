@@ -1,6 +1,8 @@
 // fret-story {"schema": 1, "id": "coexistence", "title": "App settings in a Studio workspace", "symbols": ["app::Input", "app::NumberField", "studio::StatusBar"], "viewport": [520, 240]}
 @fret(1)
 
+@story("coexistence")
+
 import "@fret-ui/app/index.fret" as app
 import "@fret-ui/studio/components/status_bar.fret" as studio
 
@@ -17,11 +19,10 @@ state project_name: String = "Atlas"
 state sample_count: Int = 8
 
 export template Story {
-    box @theme(apply: "dark") {
+    col @theme(apply: "dark") {
         width: 100%
         padding: $(studio::space.xl)
         gap: $(studio::space.md)
-        flex-direction: "column"
         bg: $(studio::surface.base)
         studio::StatusBar(label: "Atlas")
         app::Input(label: "Project name", value <=> project_name)

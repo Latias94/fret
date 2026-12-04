@@ -185,8 +185,44 @@ layer components {
         color: $(text.disabled)
     }
 }
+export enum MenuEntryKind { command, checkbox, radio }
+
+export struct MenuOption {
+    id: RowKey
+    label: String = ""
+    icon: String? = null
+    shortcut: String? = null
+    disabled: Bool = false
+    separator: Bool = false
+    kind: MenuEntryKind = command
+    group: String = ""
+    checked: Bool? = null
+}
+
+export struct MenuEntry {
+    id: RowKey
+    label: String = ""
+    icon: String? = null
+    shortcut: String? = null
+    disabled: Bool = false
+    separator: Bool = false
+    kind: MenuEntryKind = command
+    group: String = ""
+    checked: Bool? = null
+    items: List<MenuOption> = []
+}
+
+export struct MenuItem {
+    id: RowKey
+    label: String
+    icon: String? = null
+    shortcut: String? = null
+    disabled: Bool = false
+    items: List<MenuEntry> = []
+}
+
 template StudioMenuCaption {
-    param item: Value
+    param item: MenuOption
     param indicator: Bool = false
     param marked: Bool = false
     param submenu: Bool = false
@@ -196,7 +232,7 @@ template StudioMenuCaption {
         box {
             width: 16px
             flex-shrink: 0
-            if (item.icon != null) @branch("has-icon") {
+            if (item.icon != null) {
                 icon &icon @part(icon) {
                     path: item.icon
                     class: "studio-context-icon studio-context-ink"
@@ -212,9 +248,9 @@ template StudioMenuCaption {
             class: "studio-context-label studio-context-ink"
             value: item.label
         }
-        if (indicator) @branch("has-indicator") {
+        if (indicator) {
             icon &checkmark @part(indicator) @class(marked, marked) {
-                path: item.kind == "radio" ? "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10" : $(icons::icon.check)
+                path: item.kind == MenuEntryKind::radio ? "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10" : $(icons::icon.check)
                 class: "studio-context-check studio-context-ink"
                 width: 14px
                 height: 14px
@@ -224,7 +260,7 @@ template StudioMenuCaption {
                 stroke-linejoin: "round"
             }
         }
-        if (submenu) @branch("has-submenu") {
+        if (submenu) {
             icon &submenu_chevron {
                 path: "m9 6 6 6-6 6"
                 class: "studio-context-icon"
@@ -234,7 +270,7 @@ template StudioMenuCaption {
                 mirror-rtl: true
             }
         }
-        if (item.shortcut != null && item.shortcut != "") @branch("has-shortcut") {
+        if (item.shortcut != null && item.shortcut != "") {
             text &shortcut @part(shortcut) {
                 class: "studio-context-shortcut studio-context-ink"
                 value: item.shortcut
@@ -243,159 +279,184 @@ template StudioMenuCaption {
     }
 }
 template StudioMenuCheck {
-    param item: Value
-    param on_select: Value
+    param item: MenuOption
+    event select(RowKey)
     menu_item_checkbox &check @part(entry) {
         class: "studio-context-option"
         item-key: item.id
         aria-label: item.label
         aria-keyshortcuts: item.shortcut
-        disabled: item.disabled == true
+        disabled: item.disabled
         default-value: item.checked == true
-        on-click: on_select
-        arg: item.id
+        on click => emit self::select(item.id)
         StudioMenuCaption(item: item, indicator: true)
     }
 }
 template StudioMenuRadio {
-    param item: Value
-    param on_select: Value
+    param item: MenuOption
+    event select(RowKey)
     menu_item_radio &radio @part(entry) {
         class: "studio-context-option"
         item-key: item.id
-        group: item.group ?? ""
+        group: item.group
         aria-label: item.label
         aria-keyshortcuts: item.shortcut
-        disabled: item.disabled == true
+        disabled: item.disabled
         default-value: item.checked == true
-        on-click: on_select
-        arg: item.id
+        on click => emit self::select(item.id)
         StudioMenuCaption(item: item, indicator: true)
     }
 }
 template StudioMenuEntry {
-    param item: Value
-    param on_select: Value
-    if (item.separator == true) @branch("separator-item") {
+    param item: MenuOption
+    event select(RowKey)
+    if (item.separator == true) {
         box &separator @part(separator) {
             class: "studio-context-separator"
             role: "separator"
         }
-    } else if (item.kind == "radio") @branch("radio-item") {
-        StudioMenuRadio &menu_radio(item: item, on_select: on_select)
-    } else if (item.kind == "checkbox" || item.checked != null) @branch("check-item") {
-        StudioMenuCheck &menu_check(item: item, on_select: on_select)
+    } else if (item.kind == MenuEntryKind::radio) {
+        StudioMenuRadio &menu_radio(item: item) {
+            on select(key) => emit self::select(key)
+        }
+    } else if (item.kind == MenuEntryKind::checkbox || item.checked != null) {
+        StudioMenuCheck &menu_check(item: item) {
+            on select(key) => emit self::select(key)
+        }
     } else {
-        box &option @part(item) {
+        menu_item &option @part(entry) {
             class: "studio-context-option"
             item-key: item.id
             focusable: true
             aria-label: item.label
             aria-keyshortcuts: item.shortcut
-            disabled: item.disabled == true
-            on-select: on_select
-            arg: item.id
+            disabled: item.disabled
+            on select => emit self::select(item.id)
             StudioMenuCaption(item: item)
         }
     }
 }
 export template Submenu {
-    param item: Value
-    param on_select: Value = null
-    param ...rest: Props
-    menu &submenu @part(entry) ...rest {
-        disabled: item.disabled == true
-        box &submenu_trigger @part(trigger) {
+    param item: MenuItem
+    event select(RowKey)
+    forward root: Props<Layout, Paint, A11y>
+    menu &submenu @part(entry) ...root {
+        disabled: item.disabled
+        row &submenu_trigger @part(trigger) {
             class: "studio-context-option"
             aria-label: item.label
             aria-keyshortcuts: item.shortcut
             slot trigger {
-                StudioMenuCaption(item: item, submenu: true)
+                StudioMenuCaption(item: { id: item.id, label: item.label, icon: item.icon, shortcut: item.shortcut }, submenu: true)
             }
         }
-        box &submenu_panel @part(content) {
+        col &submenu_panel @part(content) export @part(panel) {
             class: "studio-context-panel"
             aria-label: item.label
             slot items {
-                for child in (item.items) key (child.id) @branch("commands") {
-                    StudioMenuEntry(item: child, on_select: on_select)
+                for child in (item.items) key (child.id) {
+                    StudioMenuEntry(item: {
+                        id: child.id, label: child.label, icon: child.icon, shortcut: child.shortcut,
+                        disabled: child.disabled, separator: child.separator, kind: child.kind,
+                        group: child.group, checked: child.checked,
+                    }) {
+                        on select(key) => emit self::select(key)
+                    }
                 }
             }
         }
     }
 }
+
 template StudioMenuItems {
-    param items: Value
-    param on_select: Value
-    for item in (items) key (item.id) @branch("commands") {
-        if (len(item.items) > 0) @branch("submenu-item") {
-            Submenu &submenu_entry(item: item, on_select: on_select)
+    param items: List<MenuEntry>
+    event select(RowKey)
+    for item in (items) key (item.id) {
+        if (len(item.items) > 0) {
+            Submenu &submenu_entry(item: { id: item.id, label: item.label, icon: item.icon, shortcut: item.shortcut, disabled: item.disabled }) {
+                slot items {
+                    for child in (item.items) key (child.id) @bounded(max: 64) {
+                        StudioMenuEntry(item: child) {
+                            on select(key) => emit self::select(key)
+                        }
+                    }
+                }
+            }
         } else {
-            StudioMenuEntry(item: item, on_select: on_select)
+            StudioMenuEntry(item: {
+                id: item.id, label: item.label, icon: item.icon, shortcut: item.shortcut,
+                disabled: item.disabled, separator: item.separator, kind: item.kind,
+                group: item.group, checked: item.checked,
+            }) {
+                on select(key) => emit self::select(key)
+            }
         }
     }
 }
 export template ContextMenu {
     param label: String = "Context menu"
-    param menu_group: Value = null
-    param open: Value = null
-    param point: Value = null
-    param anchor: Value = null
-    param items: Value = null
-    param on_open: Value = null
-    param on_select: Value = null
-    param on_dismiss: Value = null
-    param ...rest: Props
+    param menu_group: String? = null
+    param disabled: Bool = false
+    param inout open: Bool? = null
+    param point: Vec2? = null
+    param anchor: NodeRef? = null
+    param items: List<MenuEntry> = []
+    event open()
+    event select(RowKey)
+    event dismiss()
+    forward root: Props<Layout, Paint, A11y>
     state context_open: Bool = false
-    if (has_slot("trigger")) @branch("has-trigger") {
-        menu &context_menu @part(root) ...rest {
+    if (has_slot("trigger")) {
+        menu &context_menu @part(entry) ...root {
             menu-group: menu_group
+            disabled: disabled
             button &menu_trigger @part(trigger) {
                 class: "studio-menu-trigger"
                 aria-label: label
-                slot trigger @branch("slot-trigger")
+                slot trigger
             }
             box &context_panel @part(content) {
                 class: "studio-context-panel"
                 aria-label: label
-                on dismiss => emit (on_dismiss)()
+                on dismiss => emit self::dismiss()
                 slot items {
-                    StudioMenuItems(items: items, on_select: on_select)
+                    StudioMenuItems(items: items) {
+                        on select(key) => emit self::select(key)
+                    }
                 }
             }
         }
-    } else if (open != null || point != null || anchor != null || on_open != null) @branch(
-        "host-managed"
-    ) {
-        context_menu &context_menu @part(root) @anchor-to(
-            anchor ??(has_slot("target") ? "#context_target" : null)
-        ) ...rest {
-            open: open
+    } else if (open != null || point != null || anchor != null) {
+        context_menu &context_menu @part(root) @anchor-to(anchor) ...root {
+            open <=>? open
             placement-point: point
-            on-context-menu: has_slot("target") ? null : on_open
-            if (has_slot("target")) @branch("has-target") {
+            on context-menu => emit self::open()
+            if (has_slot("target")) {
                 box &context_target @part(trigger) {
-                    on-context-menu: on_open
-                    slot target @branch("slot-target")
+                    on context-menu => emit self::open()
+                    slot target
                 }
             }
             box &context_panel @part(content) {
                 class: "studio-context-panel"
                 aria-label: label
-                on dismiss => emit (on_dismiss)()
+                on dismiss => emit self::dismiss()
                 slot items {
-                    StudioMenuItems(items: items, on_select: on_select)
+                    StudioMenuItems(items: items) {
+                        on select(key) => emit self::select(key)
+                    }
                 }
             }
         }
     } else {
-        context_menu &context_menu @part(root) ...rest {
+        context_menu &context_menu @part(root) ...root {
             open <=> context_open
             box &context_target @part(trigger) {
                 focusable: true
                 aria-label: label
                 on context-menu => {
                     set context_open = true
+                    emit self::open()
                 }
                 slot target {
                     text {
@@ -406,9 +467,11 @@ export template ContextMenu {
             box &context_panel @part(content) {
                 class: "studio-context-panel"
                 aria-label: label
-                on dismiss => emit (on_dismiss)()
+                on dismiss => emit self::dismiss()
                 slot items {
-                    StudioMenuItems(items: items, on_select: on_select)
+                    StudioMenuItems(items: items) {
+                        on select(key) => emit self::select(key)
+                    }
                 }
             }
         }

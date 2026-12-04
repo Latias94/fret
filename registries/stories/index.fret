@@ -1,5 +1,7 @@
 @fret(1)
 
+// Namespaced entries for the catalog and its preview tooling.
+
 import "app/workspace.fret" as workspace
 import "app/craft.fret" as craft
 import "app/collections.fret" as collections

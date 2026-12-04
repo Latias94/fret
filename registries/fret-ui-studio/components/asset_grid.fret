@@ -110,18 +110,20 @@ export template AssetGrid {
     param content_height: Int = 0
     param empty: Bool = false
     param empty_label: String = "No assets"
-    param ...rest: Props
-    box &asset_browser @part(asset-browser) ...rest {
+    event context_menu()
+    forward root: Props<Layout, Paint, A11y>
+    col &asset_browser @part(asset-browser) ...root {
         class: "studio-asset-grid"
+        on context-menu => emit self::context_menu()
         box &header @part(header) {
             class: "studio-panel-header"
             text &title @part(title) {
                 class: "studio-panel-title"
                 value: label
             }
-            slot tools @branch("slot-tools")
+            slot tools
         }
-        if (virtual) @branch("virtual-assets") {
+        if (virtual) {
             scroll_view &assets_scroll @part(grid) {
                 role: "listbox"
                 labelled-by: "#title"
@@ -135,7 +137,7 @@ export template AssetGrid {
                     width: 100%
                     height: content_height
                     flex-shrink: 0
-                    slot default @branch("slot-default")
+                    slot default
                 }
             }
         } else {
@@ -147,11 +149,11 @@ export template AssetGrid {
                 header-height: 24
                 sticky-headers: sticky_headers
                 labelled-by: "#title"
-                slot default @branch("slot-default")
+                slot default
             }
         }
-        if (empty) @branch("assets-is-empty") {
-            slot empty @branch("slot-empty") {
+        if (empty) {
+            slot empty {
                 text &assets_empty @part(empty) {
                     class: "studio-asset-empty"
                     value: empty_label
@@ -161,22 +163,32 @@ export template AssetGrid {
     }
 }
 export template AssetTile {
-    param asset_key: String = ""
+    param asset_key: RowKey = ""
     param label: String = "Untitled"
     param kind_label: String = "Asset"
     param selected: Bool = false
-    param on_select: String = "fret-ui-studio.assets.select"
-    param ...rest: Props
-    button &tile @part(tile) ...rest {
+    param draggable: Bool = false
+    param drag_kind: Int? = null
+    param drag_handle: RowKey? = null
+    param drag_effect: "move" | "copy" | "link" = "move"
+    param drag_preview: String? = null
+    event select(RowKey)
+    forward root: Props<Layout, Paint, A11y>
+    button &tile @part(tile) ...root {
         class: "studio-asset-card"
         role: "option"
         selected: selected
+        draggable: draggable
+        drag-kind: drag_kind
+        drag-handle: drag_handle
+        drag-effect: drag_effect
+        drag-preview: drag_preview
         aria-label: label
-        on click => emit (on_select)(asset_key)
-        box &preview @part(preview) {
+        on click => emit self::select(asset_key)
+        box &preview export @part(preview) {
             class: "studio-asset-preview"
             pointer-filter: "ignore-tree"
-            slot preview @branch("slot-preview") {
+            slot preview {
                 icon {
                     path: "M12 3 3 8.5v7L12 21l9-5.5v-7ZM3 8.5 12 14l9-5.5M12 14v7"
                     stroke-width: 2
@@ -191,7 +203,7 @@ export template AssetTile {
                 }
             }
         }
-        text &caption @part(caption) {
+        text &caption export @part(caption) {
             class: "studio-asset-caption"
             value: label
             pointer-filter: "ignore-tree"

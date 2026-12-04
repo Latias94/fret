@@ -1,80 +1,80 @@
 @fret(1)
 
 @tokens {
-    surface.track: #111214
-    surface.input: #17181A
-    surface.frame: #1A1B1D
-    surface.panel: #222326
-    surface.section: #2A2B2F
-    surface.control: #303236
-    surface.hover: #383B41
-    surface.pressed: #42464E
-    surface.overlay: #323438
-    surface.base: $(surface.frame)
-    surface.raised: $(surface.panel)
-    surface.elevated: $(surface.section)
-    text.primary: #F2F3F4
-    text.secondary: #CFD2D7
-    text.muted: #BABFC7
-    text.disabled: #7D7E82
-    text.on-accent: #101822
-    accent.primary: #79B9FF
-    accent.hover: #A0CBFF
-    accent.active: #6AA7EC
-    accent.subtle: #222C38
-    scrub.fill: #272F3B
-    border.hairline: #111214
-    border.subtle: #32343A
-    border.default: #3C3E44
-    border.control: #7D828C
-    border.strong: #969BA6
-    border.focus: #6AB0FF
-    rim.highlight: #00000000
-    picker.marker-light: #FFFFFF
-    picker.marker-dark: #111214
-    scrim.modal: #0000008C
-    shadow.overlay: #00000066
-    status.info: #91BFF2
-    status.success: #91C99A
-    status.warning: #E4BF7B
-    status.danger: #FFA7AB
-    status.info-tint: #243144
-    status.success-tint: #28382C
-    status.warning-tint: #352F25
-    status.danger-tint: #3A292C
-    axis.x.base: #EF7676
-    axis.y.base: #6FD078
-    axis.z.base: #63A8FA
-    axis.w.base: #B18CF2
-    axis.x.ink: #FFA5A4
-    axis.y.ink: #9AE1A0
-    axis.z.ink: #8DC4FF
-    axis.w.ink: #CCAEFF
-    override.bar: #65D6D0
-    keyframe.none: $(text.muted)
-    keyframe.keyed: #F2C077
-    keyframe.animated: #77C9FF
-    keyframe.driven: #D2A6FF
-    dirty.indicator: #FFAA90
-    density.row: 22
-    density.input: 20
-    density.section: 24
-    density.chrome: 26
-    density.status: 22
-    control.height: $(density.row)
-    space.xs: 2
-    space.sm: 4
-    space.md: 6
-    space.lg: 8
-    space.xl: 12
-    radius.xs: 2
-    radius.sm: 3
-    radius.md: 4
-    radius.lg: 6
-    radius.pill: 999
-    font.ui: "system-ui, sans-serif"
-    font.mono: "ui-monospace, monospace"
-    font.size-sm: 12
-    font.size-md: 13
-    font.size-lg: 16
+    export surface.track: Color = #111214
+    export surface.input: Color = #17181A
+    export surface.frame: Color = #1A1B1D
+    export surface.panel: Color = #222326
+    export surface.section: Color = #2A2B2F
+    export surface.control: Color = #303236
+    export surface.hover: Color = #383B41
+    export surface.pressed: Color = #42464E
+    export surface.overlay: Color = #323438
+    export surface.base: Color = $(surface.frame)
+    export surface.raised: Color = $(surface.panel)
+    export surface.elevated: Color = $(surface.section)
+    export text.primary: Color = #F2F3F4
+    export text.secondary: Color = #CFD2D7
+    export text.muted: Color = #BABFC7
+    export text.disabled: Color = #7D7E82
+    export text.on-accent: Color = #101822
+    export accent.primary: Color = #79B9FF
+    export accent.hover: Color = #A0CBFF
+    export accent.active: Color = #6AA7EC
+    export accent.subtle: Color = #222C38
+    export scrub.fill: Color = #272F3B
+    export border.hairline: Color = #111214
+    export border.subtle: Color = #32343A
+    export border.default: Color = #3C3E44
+    export border.control: Color = #7D828C
+    export border.strong: Color = #969BA6
+    export border.focus: Color = #6AB0FF
+    export rim.highlight: Color = #00000000
+    export picker.marker-light: Color = #FFFFFF
+    export picker.marker-dark: Color = #111214
+    export scrim.modal: Color = #0000008C
+    export shadow.overlay: Color = #00000066
+    export status.info: Color = #91BFF2
+    export status.success: Color = #91C99A
+    export status.warning: Color = #E4BF7B
+    export status.danger: Color = #FFA7AB
+    export status.info-tint: Color = #243144
+    export status.success-tint: Color = #28382C
+    export status.warning-tint: Color = #352F25
+    export status.danger-tint: Color = #3A292C
+    export axis.x.base: Color = #EF7676
+    export axis.y.base: Color = #6FD078
+    export axis.z.base: Color = #63A8FA
+    export axis.w.base: Color = #B18CF2
+    export axis.x.ink: Color = #FFA5A4
+    export axis.y.ink: Color = #9AE1A0
+    export axis.z.ink: Color = #8DC4FF
+    export axis.w.ink: Color = #CCAEFF
+    export override.bar: Color = #65D6D0
+    export keyframe.none: Color = $(text.muted)
+    export keyframe.keyed: Color = #F2C077
+    export keyframe.animated: Color = #77C9FF
+    export keyframe.driven: Color = #D2A6FF
+    export dirty.indicator: Color = #FFAA90
+    export density.row: Number = 22
+    export density.input: Number = 20
+    export density.section: Number = 24
+    export density.chrome: Number = 26
+    export density.status: Number = 22
+    export control.height: Number = $(density.row)
+    export space.xs: Number = 2
+    export space.sm: Number = 4
+    export space.md: Number = 6
+    export space.lg: Number = 8
+    export space.xl: Number = 12
+    export radius.xs: Number = 2
+    export radius.sm: Number = 3
+    export radius.md: Number = 4
+    export radius.lg: Number = 6
+    export radius.pill: Number = 999
+    export font.ui: String = "system-ui, sans-serif"
+    export font.mono: String = "ui-monospace, monospace"
+    export font.size-sm: Number = 12
+    export font.size-md: Number = 13
+    export font.size-lg: Number = 16
 }

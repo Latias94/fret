@@ -29,8 +29,8 @@ style (.app-kbd-label) {
 export template Kbd {
     param label: String = "Enter"
     param accessible_label: String = label
-    param ...rest: Props
-    box &kbd @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &kbd export @part(root) ...root {
         class: "app-kbd"
         text &kbd_label @part(label) {
             class: "app-kbd-label"

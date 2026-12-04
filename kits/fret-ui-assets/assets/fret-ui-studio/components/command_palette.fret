@@ -97,49 +97,56 @@ layer components {
         color: $(text.disabled)
     }
 }
+export struct CommandItem {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+}
+
 template StudioRegisteredCommand {
     text @part(option) {
         class: "studio-palette-option"
     }
 }
 export template CommandPalette {
-    param open: Value @inout()
-    param query: Value @inout()
-    param commands: Value
-    param on_open: Value
-    param on_close: Value
-    param on_select: Value
-    param on_submit: Value
-    param ...rest: Props
-    command_palette &command_palette ...rest {
-        open <=> open
+    param inout open: Bool
+    param inout query: String
+    param commands: List<CommandItem>? = null
+    event open()
+    event close()
+    event select(RowKey)
+    event submit()
+    forward root: Props<Layout, Paint, A11y>
+    command_palette &command_palette ...root {
+        open <=>? open
         query: query
         authored-results: commands != null
         placement-inset: 56
         scrim-color: $(scrim.modal)
-        box &palette_trigger {
-            slot trigger(merge: true, part: trigger) {
-                on click => emit (on_open)()
-                button &palette_open @part(trigger) {
+        box &palette_trigger @part(trigger) {
+            aria-label: "Command palette"
+            on click => emit self::open()
+            slot trigger {
+                button &palette_open {
                     class: "studio-palette-option"
                     label: "Commands"
                     aria-label: "Command palette"
-                    on click => emit (on_open)()
+                    on click => emit self::open()
                 }
             }
         }
-        box &palette_panel @part(content) {
+        col &palette_panel @part(content) export @part(panel) {
             class: "studio-palette-panel"
             role: "dialog"
             aria-label: "Command palette"
-            on dismiss => emit (on_close)()
+            on dismiss => emit self::close()
             text_input &palette_query @part(input) {
                 class: "studio-palette-search"
-                value <=> query using change
+                value <=>? query using change
                 autofocus: true
                 placeholder: "Type a command…"
                 aria-label: "Search commands"
-                on submit => emit (on_submit)()
+                on submit => emit self::submit()
             }
             scroll_view &palette_results @part(results) {
                 width: 100%
@@ -147,16 +154,16 @@ export template CommandPalette {
                 flex-direction: "column"
                 scroll-axis: "vertical"
                 focusable: false
-                for command in (commands) key (command.id) @branch("palette-items") {
+                for command in (commands) key (command.id) {
                     button &palette_result @part(option) {
                         item-key: command.id
                         class: "studio-palette-option"
                         label: command.label
                         disabled: command.disabled
-                        on click => emit (on_select)(command.id)
+                        on click => emit self::select(command.id)
                     }
                 }
-                if (commands == null) @branch("palette-registered") {
+                if (commands == null) {
                     StudioRegisteredCommand &command_slot_1()
                     StudioRegisteredCommand &command_slot_2()
                     StudioRegisteredCommand &command_slot_3()

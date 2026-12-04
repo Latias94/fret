@@ -1,10 +1,17 @@
 @fret(1)
 
-action hud_pulse() @host-action("hud.pulse")
-action hud_repair() @host-action("hud.repair")
-action hud_scan() @host-action("hud.scan")
-action hud_shield() @host-action("hud.shield")
 import "hud_theme.fret"
+
+extern readonly atlas: Texture = "hud.atlas"
+extern readonly panel_uv: Vec4 = "hud.panel_uv"
+extern readonly panel_insets: Vec4 = "hud.panel_insets"
+extern readonly status: String = "hud.status"
+
+action hud_pulse() = "hud.pulse"
+action hud_repair() = "hud.repair"
+action hud_scan() = "hud.scan"
+action hud_shield() = "hud.shield"
+
 @tokens {
     text: #eff6fc
     muted: #9ab0c4
@@ -44,7 +51,6 @@ style (.summary) {
 }
 style (.details) {
     width: 320px
-    flex-direction: "column"
     gap: 6px
 }
 style (.subtle) {
@@ -113,30 +119,34 @@ style (.skill:focus) {
 style (.skill:focus-visible) {
     bg: $(focus)
 }
-template PlayerHud {
+export template PlayerHud {
     box &screen {
+        key: "screen"
         class: "screen"
         nine_slice &panel {
+            key: "panel"
             class: "panel"
-            texture: hud.atlas
-            uv: hud.panel_uv
-            nine-slice: hud.panel_insets
+            texture: atlas
+            uv: panel_uv
+            nine-slice: panel_insets
             text {
                 class: "eyebrow"
                 value: "ORBITAL STATION / 07"
             }
             text &title {
+                key: "title"
                 class: "title"
                 value: "Field operations"
             }
-            box {
+            row {
                 class: "summary"
                 custom &cooldown {
+                    key: "cooldown"
                     @material("hud_glow.wgsl")
                     width: 128px
                     height: 128px
                 }
-                box {
+                col {
                     class: "details"
                     text {
                         class: "subtle"
@@ -144,39 +154,47 @@ template PlayerHud {
                     }
                     text {
                         class: "status"
-                        value: hud.status
+                        value: status
                     }
                 }
             }
-            box &upper {
+            row &upper {
+                key: "upper"
                 class: "row"
                 button &shield {
+                    key: "shield"
                     class: "skill"
                     label: "Shield"
                     on click => emit hud_shield()
                 }
                 button &pulse {
+                    key: "pulse"
                     class: "skill"
                     label: "Pulse"
                     on click => emit hud_pulse()
                 }
             }
-            box &lower {
+            row &lower {
+                key: "lower"
                 class: "row"
                 button &repair {
+                    key: "repair"
                     class: "skill"
                     label: "Repair"
                     on click => emit hud_repair()
                 }
                 button &scan {
+                    key: "scan"
                     class: "skill"
                     label: "Scan"
                     on click => emit hud_scan()
                 }
             }
-            box &log_and_note {
+            row &log_and_note {
+                key: "log-and-note"
                 class: "row"
                 scroll_view &log {
+                    key: "log"
                     class: "log"
                     focusable: false
                     text {
@@ -197,6 +215,7 @@ template PlayerHud {
                     }
                 }
                 text_input &note {
+                    key: "note"
                     class: "note"
                     value <=> crew_note using enter
                 }

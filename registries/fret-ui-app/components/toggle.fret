@@ -1,100 +1,114 @@
 @fret(1)
 
+import "select.fret"
 import "button.fret"
-layer components {
-    style (.app-toggle-group) {
-        min-width: 0px
-        flex-wrap: "wrap"
-        gap: $(space.xs)
-    }
-    style (.app-toggle-group[data-orientation="vertical"]) {
-        flex-direction: "column"
-        flex-wrap: "nowrap"
-        align-items: "start"
-    }
-    style (.app-toggle:checked:not(:disabled)) {
-        bg: $(accent.subtle)
-        border-color: $(border.strong)
-    }
-    style (.app-toggle:checked:hover:not(:disabled)) {
-        bg: $(surface.hover)
-        border-color: $(border.strong)
-    }
-    style (.app-toggle:checked:active:not(:disabled)) {
-        bg: $(surface.pressed)
-        border-color: $(border.strong)
-    }
-    style (.app-toggle-caption) {
-        min-width: 0px
-        pointer-filter: "ignore-tree"
-    }
+export enum ToggleSize { xs, sm, md, lg, xl, icon }
+
+@style-facts {
+    toggle-size: ToggleSize
+}
+
+style (.app-toggle[toggle-size=xs], .app-toggle-caption[toggle-size=xs]) {
+    font-size: $(font.size-xs)
+}
+style (.app-toggle[toggle-size=sm], .app-toggle-caption[toggle-size=sm]) {
+    font-size: $(font.size-sm)
+}
+
+style (.app-toggle-group) {
+    min-width: 0px
+    flex-wrap: "wrap"
+    gap: $(space.xs)
+}
+style (.app-toggle-group[data-orientation="vertical"]) {
+    flex-direction: "column"
+    flex-wrap: "nowrap"
+    align-items: "start"
+}
+style (.app-toggle:checked:not(:disabled)) {
+    bg: $(accent.subtle)
+    border-color: $(border.strong)
+}
+style (.app-toggle:checked:hover:not(:disabled)) {
+    bg: $(surface.hover)
+    border-color: $(border.strong)
+}
+style (.app-toggle:checked:active:not(:disabled)) {
+    bg: $(surface.pressed)
+    border-color: $(border.strong)
+}
+style (.app-toggle-caption) {
+    min-width: 0px
+    pointer-filter: "ignore-tree"
 }
 export template Toggle {
-    param checked: Value @inout()
+    param inout checked: Bool
     param label: String = "Toggle"
-    param size: String = "md"
+    param size: ToggleSize = md
     param disabled: Bool = false
-    param on_change: Value = null
-    param ...rest: Props
-    toggle &toggle @part(root) ...rest {
-        value <=> checked
-        on change => emit (on_change)()
+    event change(Bool)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    toggle &toggle @part(root) ...root {
+        value <=>? checked
+        on change(value) => emit self::change(value)
         disabled: disabled
-        box &toggle_trigger @part(trigger) {
+        box &toggle_trigger @part(trigger) @fact(toggle-size, size) {
+            key: "toggle_trigger"
             class: "app-button app-button-text app-toggle"
-            variant: "outline"
-            size: size
+            data-button-variant: "outline"
+            data-button-size: match (size) { xs => "xs", sm => "sm", md => "md", lg => "lg", xl => "xl", icon => "icon" }
             aria-label: label
             text &toggle_label @part(label) {
                 class: "app-button-text app-toggle-caption"
-                variant: "outline"
-                size: size
+                data-button-variant: "outline"
+                data-button-size: match (size) { xs => "xs", sm => "sm", md => "md", lg => "lg", xl => "xl", icon => "icon" }
                 value: label
             }
         }
     }
 }
-// Supply a string id in single mode or a list of ids in multiple mode.
+// The native port writes a row key in single mode and a list of row keys in multiple mode.
 export template ToggleGroup {
-    param items: List<Value>
-    param selected: Value @inout()
+    param items: List<ChoiceItem>
+    param inout selected: Value?
     param label: String = "Options"
     param multiple: Bool = false
     param allow_empty: Bool = true
     param orientation: String = "horizontal"
-    param size: String = "md"
+    param size: ToggleSize = md
     param disabled: Bool = false
-    param on_change: Value = null
-    param ...rest: Props
+    event change(Value?)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
     if ((len(items) ?? 0) > 0) {
-        toggle_group &toggle_group @part(root) ...rest {
+        toggle_group &toggle_group @part(root) ...root {
             class: "app-toggle-group"
             aria-label: label
-            value <=> selected
-            on change => emit (on_change)()
+            value <=>? selected
+            on change(value) => emit self::change(value)
             multiple: multiple
             allow-empty: allow_empty
             orientation: orientation
             disabled: disabled
-            for item in (items) key (item.id) @branch("toggle-items") {
-                box &toggle_item @part(item) {
+            for item in (items) key (item.id) {
+                box &toggle_item @part(item) @fact(toggle-size, size) {
                     class: "app-button app-button-text app-toggle"
-                    variant: "outline"
-                    size: size
+                    data-button-variant: "outline"
+                    data-button-size: match (size) { xs => "xs", sm => "sm", md => "md", lg => "lg", xl => "xl", icon => "icon" }
                     item-key: item.id
                     labelled-by: "#toggle_item_label"
                     disabled: item.disabled == true
-                    text &toggle_item_label {
+                    text &toggle_item_label @fact(toggle-size, size) {
+                        key: "toggle_item_label"
                         class: "app-button-text app-toggle-caption"
-                        variant: "outline"
-                        size: size
+                        data-button-variant: "outline"
+                        data-button-size: match (size) { xs => "xs", sm => "sm", md => "md", lg => "lg", xl => "xl", icon => "icon" }
                         value: item.label
                     }
                 }
             }
         }
     } else {
-        box ...rest {
+        box ...root {
             display: "none"
         }
     }

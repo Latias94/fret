@@ -1,5 +1,6 @@
 @fret(1)
 
+import "select.fret"
 style (.app-segments) {
     min-width: 0px
     flex-direction: "column"
@@ -72,25 +73,26 @@ style (.app-segments-caption:disabled) {
     color: $(text.disabled)
 }
 export template SegmentedControl {
-    param items: List<Value>
-    param selected: Value = null @inout()
+    param items: List<ChoiceItem>
+    param inout selected: String? = null
     param label: String = "View"
     param disabled: Bool = false
-    param on_change: Value = null
-    param ...rest: Props
+    event change(RowKey)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
     // An explicit value property with on_change requests controlled selection.
     if ((len(items) ?? 0) > 0) {
-        radio_group &segmented_control @part(root) ...rest {
+        radio_group &segmented_control @part(root) ...root {
             class: "app-segments"
             orientation: "horizontal"
             aria-label: label
-            value <=> selected
-            on change => emit (on_change)()
+            value <=>? selected
+            on change(value) => emit self::change(value)
             disabled: disabled
             box &segment_track @part(strip) {
                 class: "app-segments-track"
-                for item in (items) key (item.id) @branch("segments") {
+                for item in (items) key (item.id) {
                     box &segment @part(item) {
+                        key: "segment"
                         class: "app-segments-item"
                         item-key: item.id
                         disabled: item.disabled == true
@@ -104,7 +106,7 @@ export template SegmentedControl {
             }
         }
     } else {
-        box ...rest {
+        box ...root {
             display: "none"
         }
     }

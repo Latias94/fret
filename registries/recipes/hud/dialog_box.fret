@@ -1,11 +1,13 @@
 @fret(1)
 
 import "cue_profiles.fret"
+
+@layer(components)
+
 style (.hud-dialog) {
     min-width: 0px
     max-width: 560px
     padding: 12px
-    flex-direction: "column"
     gap: 8px
     bg: #171c24
     border-width: 1
@@ -44,31 +46,41 @@ style (.hud-dialog-action:disabled) {
     opacity: 0.55
     cursor: "auto"
 }
+
+export struct DialogChoice {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+}
+
 export template DialogBox {
     param speaker: String = ""
     param line: String = ""
-    param reveal_progress: Int = 1
-    param choices: Value = null
+    param reveal_progress: Number = 1
+    param choices: List<DialogChoice> = []
     param label: String = "Dialogue"
     param advance_label: String = "Continue"
     param cancel_label: String = "Cancel"
-    param on_choose: Value = null
-    param on_advance: Value = null
-    param on_cancel: Value = null
-    param cue: Value = null
-    param ...rest: Props
-    box &dialog_box @part(root) ...rest {
+    param show_advance: Bool = false
+    param show_cancel: Bool = false
+    param cue: String? = null
+    event choose(RowKey)
+    event advance()
+    event cancel()
+    forward root: Props<Layout, Paint, A11y>
+    col &dialog_box ...root export @part(root) {
         class: "hud-dialog"
         role: "group"
         aria-label: label
-        on cancel => emit (on_cancel)()
+        on cancel => emit self::cancel()
         if (speaker != "") {
-            text &dialog_speaker @part(speaker) {
+            text &dialog_speaker export @part(speaker) {
                 class: "hud-dialog-speaker"
                 value: speaker
             }
         }
-        box &dialog_announcement @part(announcement) {
+        box &dialog_announcement export @part(announcement) {
+            key: "dialog_announcement"
             position: "absolute"
             width: 0px
             height: 0px
@@ -77,33 +89,33 @@ export template DialogBox {
             aria-live: "polite"
             aria-label: f"{speaker}{speaker == "" ? "" : ": "}{line}"
         }
-        text &dialog_line @part(line) {
+        text &dialog_line export @part(line) {
             class: "hud-dialog-line"
             value: line
-            visible-ratio: $(env.reduced-motion) ? 1 : clamp(reveal_progress, 0, 1)
+            visible-ratio: ($(env.reduced-motion) == true) ? 1 : clamp(reveal_progress, 0, 1)
         }
-        box &dialog_actions {
+        row &dialog_actions {
             class: "hud-dialog-actions"
-            for choice in (choices) key (choice.id) @branch("choices") {
-                button &dialog_choice @part(choice) {
+            for choice in (choices) key (choice.id) {
+                button &dialog_choice {
                     class: f"hud-dialog-action {cue ?? ""}"
                     label: choice.label
-                    disabled: choice.disabled == true
-                    on click => emit (on_choose)(choice.id)
+                    disabled: choice.disabled
+                    on click => emit self::choose(choice.id)
                 }
             }
-            if (on_advance != null) {
-                button &dialog_advance @part(advance) {
+            if (show_advance) {
+                button &dialog_advance export @part(advance) {
                     class: f"hud-dialog-action {cue ?? ""}"
                     label: advance_label
-                    on click => emit (on_advance)()
+                    on click => emit self::advance()
                 }
             }
-            if (on_cancel != null) {
-                button &dialog_cancel @part(cancel) {
+            if (show_cancel) {
+                button &dialog_cancel export @part(cancel) {
                     class: "hud-dialog-action"
                     label: cancel_label
-                    on click => emit (on_cancel)()
+                    on click => emit self::cancel()
                 }
             }
         }

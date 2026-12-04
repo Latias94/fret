@@ -23,10 +23,10 @@ style (.app-tag-label) {
 }
 export template Tag {
     param label: String = "Tag"
-    param ...rest: Props
-    box &tag @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &tag export @part(root) ...root {
         class: "app-tag"
-        slot prefix @branch("tag-prefix")
+        slot prefix
         text &tag_label @part(label) {
             class: "app-tag-label"
             value: label

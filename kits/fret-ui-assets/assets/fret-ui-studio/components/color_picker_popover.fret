@@ -1,10 +1,10 @@
 @fret(1)
 
-action save_swatch() @host-action("fret.color.save_swatch")
-action eyedropper() @host-action("fret.color.eyedropper")
-action cancel_eyedropper() @host-action("fret.color.cancel_eyedropper")
-action saved_swatch(Color) @host-action("fret.color.saved_swatch")
-action recent_swatch(Color) @host-action("fret.color.recent_swatch")
+action save_swatch() = "fret.color.save_swatch"
+action eyedropper() = "fret.color.eyedropper"
+action cancel_eyedropper() = "fret.color.cancel_eyedropper"
+action saved_swatch(Color) = "fret.color.saved_swatch"
+action recent_swatch(Color) = "fret.color.recent_swatch"
 
 import "scrub_number.fret"
 layer components {
@@ -166,10 +166,47 @@ layer components {
         ring-color: $(border.focus)
     }
 }
+export struct ColorPickerView {
+    open: Bool = false
+    linear: Color? = null
+    base_rgba: Vec4? = null
+    hue: Number = 0
+    saturation: Number = 0
+    tone: Number = 0
+    alpha: Number = 1
+    ev: Number = 0
+    ev_min: Number = 0
+    ev_max: Number = 0
+    ev_step: Number = 0
+    plane_x: Length = 0%
+    plane_y: Length = 100%
+    hue_x: Length = 0%
+    alpha_x: Length = 100%
+    ev_x: Length = 0%
+    plane_mode: Number = 0
+    readout: "linear" | "srgb" | "hex" = "srgb"
+    hex: String = ""
+    hex_sdr_preview: Bool = false
+    invalid_part: String = ""
+    sampling: Bool = false
+}
+
+export struct ColorPickerSwatch {
+    id: RowKey
+    color: Color
+    display: Color
+    label: String
+}
+
+export struct ColorPickerSwatches {
+    saved: List<ColorPickerSwatch> = []
+    recent: List<ColorPickerSwatch> = []
+}
+
 export template ColorPickerPalette {
-    param picker_view: Value
-    param swatches: Value
-    param sample_scope: Value = null
+    param picker_view: ColorPickerView? = null
+    param swatches: ColorPickerSwatches? = null
+    param sample_scope: String? = null
     param disabled: Bool = false
     box {
         class: "studio-palette"
@@ -179,26 +216,26 @@ export template ColorPickerPalette {
                 value: "Save swatch"
                 class: "studio-palette-command"
                 disabled: disabled
-                on-click: save_swatch
+                on click => emit save_swatch()
             }
-            if (sample_scope != null && picker_view.sampling != true) @branch("start-sampling") {
+            if (sample_scope != null && picker_view.sampling != true) {
                 button &eyedropper @part(eyedropper) {
                     value: "Eyedropper"
                     class: "studio-palette-command"
                     disabled: disabled
                     tooltip: sample_scope
-                    on-click: eyedropper
+                    on click => emit eyedropper()
                 }
             }
-            if (picker_view.sampling == true) @branch("stop-sampling") {
+            if (picker_view.sampling == true) {
                 button &cancel_eyedropper @part(cancel-eyedropper) {
                     value: "Cancel eyedropper"
                     class: "studio-palette-command"
-                    on-click: cancel_eyedropper
+                    on click => emit cancel_eyedropper()
                 }
             }
         }
-        if (picker_view.sampling == true) @branch("sampling-status") {
+        if (picker_view.sampling == true) {
             text {
                 class: "studio-color-label"
                 role: "status"
@@ -206,40 +243,38 @@ export template ColorPickerPalette {
                 value: sample_scope
             }
         }
-        if (len(swatches.saved) > 0) @branch("saved-colors") {
+        if (len(swatches.saved) > 0) {
             box {
                 class: "studio-palette-line"
                 text {
                     value: "Saved"
                     class: "studio-color-label"
                 }
-                for swatch in (swatches.saved) key (swatch.id) @branch("saved-swatches") {
+                for swatch in (swatches.saved) key (swatch.id) {
                     button &saved_swatch @part(saved-swatch) {
                         class: "studio-palette-color"
                         bg: swatch.display
                         aria-label: swatch.label
                         disabled: disabled
-                        on-click: saved_swatch
-                        arg: swatch.color
+                        on click => emit saved_swatch(swatch.color)
                     }
                 }
             }
         }
-        if (len(swatches.recent) > 0) @branch("recent-colors") {
+        if (len(swatches.recent) > 0) {
             box {
                 class: "studio-palette-line"
                 text {
                     value: "Recent"
                     class: "studio-color-label"
                 }
-                for swatch in (swatches.recent) key (swatch.id) @branch("recent-swatches") {
+                for swatch in (swatches.recent) key (swatch.id) {
                     button &recent_swatch @part(recent-swatch) {
                         class: "studio-palette-color"
                         bg: swatch.display
                         aria-label: swatch.label
                         disabled: disabled
-                        on-click: recent_swatch
-                        arg: swatch.color
+                        on click => emit recent_swatch(swatch.color)
                     }
                 }
             }
@@ -247,21 +282,22 @@ export template ColorPickerPalette {
     }
 }
 export template ColorPickerPopover {
-    param open: Value @inout()
-    param sv_material: Value = null
+    param inout open: Bool
+    param sv_material: Material? = null
     param label: String = "Color"
-    param on_open: Value = null
-    param sample_scope: Value = null
-    param ...rest: Props
-    state picker_view: Value = null
-    state picker_swatches: Value = null
-    state h: Value = null
-    state s: Value = null
-    state v: Value = null
-    state r: Value = null
-    state g: Value = null
-    state b: Value = null
-    state a: Value = null
+    param delegate_open: Bool = false
+    event open()
+    param sample_scope: String? = null
+    forward root: Props<Layout, Paint, A11y>
+    state picker_view: ColorPickerView? = null
+    state picker_swatches: ColorPickerSwatches? = null
+    state h: Number? = null
+    state s: Number? = null
+    state v: Number? = null
+    state r: Number? = null
+    state g: Number? = null
+    state b: Number? = null
+    state a: Number? = null
     state hex: String = ""
     state hex_invalid: Bool = false
     state mixed: Bool = false
@@ -270,30 +306,31 @@ export template ColorPickerPopover {
     state plane_hue: Number = 0.0
     state cursor_x: Length = 0%
     state cursor_y: Length = 100%
-    popover &color_picker ...rest {
-        open <=> open
-        delegate-open: on_open != null
+    popover &color_picker ...root {
+        open <=>? open
+        delegate-open: delegate_open
         trigger-wrapper: has_slot("trigger")
-        if (has_slot("trigger")) @branch("color-picker-custom-trigger") {
+        if (has_slot("trigger")) {
             box &color_picker_anchor @part(trigger) {
-                slot trigger @branch("trigger-content")
+                slot trigger
             }
         } else {
             button &color_picker_trigger @part(trigger) {
                 label: label
-                on click => emit (open ? null : on_open)()
+                on click => {
+                    if (delegate_open && !open) { emit self::open() }
+                }
             }
         }
-        scroll_view &color_picker_panel @part(content) {
+        scroll_view &color_picker_panel @part(content) export @part(panel) {
             class: "studio-color-panel"
             aria-label: label
             pointer-filter: "stop"
             scroll-axis: "vertical"
             focusable: false
             overscroll-behavior: "contain"
-            max-height: max(1, $(env.vh) - 2 * $(space.sm))
-            box @part(panel) {
-                flex-direction: "column"
+            max-height: max(1px, 100vh - 2 * $(space.sm))
+            col @part(panel) {
                 flex-shrink: 0
                 align-items: "start"
                 gap: $(space.lg)
@@ -380,7 +417,7 @@ export template ColorPickerPopover {
                     gap: $(space.sm)
                     display: picker_view == null ? "flex" : "none"
                     ScrubNumber &color_picker_h(
-                        target: h,
+                        target <=> h,
                         label: "H",
                         accessible_name: "Hue in degrees",
                         min: 0,
@@ -390,10 +427,11 @@ export template ColorPickerPopover {
                         drag_speed: 1,
                         feedback: false,
                         disabled: read_only,
-                        width: 79,
-                    )
+                    ) {
+                        root { width: 79 }
+                    }
                     ScrubNumber &color_picker_s(
-                        target: s,
+                        target <=> s,
                         label: "S",
                         accessible_name: "Saturation",
                         min: 0,
@@ -402,10 +440,11 @@ export template ColorPickerPopover {
                         precision: 2,
                         feedback: false,
                         disabled: read_only,
-                        width: 75,
-                    )
+                    ) {
+                        root { width: 75 }
+                    }
                     ScrubNumber &color_picker_v(
-                        target: v,
+                        target <=> v,
                         label: "V",
                         accessible_name: "Value",
                         min: 0,
@@ -414,15 +453,16 @@ export template ColorPickerPopover {
                         precision: 2,
                         feedback: false,
                         disabled: read_only,
-                        width: 75,
-                    )
+                    ) {
+                        root { width: 75 }
+                    }
                 }
                 box {
                     width: 239px
                     gap: $(space.sm)
                     display: picker_view == null ? "flex" : "none"
                     ScrubNumber &color_picker_r(
-                        target: r,
+                        target <=> r,
                         label: "R",
                         accessible_name: "sRGB red",
                         min: 0,
@@ -432,10 +472,11 @@ export template ColorPickerPopover {
                         feedback: false,
                         disabled: read_only,
                         compact: true,
-                        width: 56,
-                    )
+                    ) {
+                        root { width: 56 }
+                    }
                     ScrubNumber &color_picker_g(
-                        target: g,
+                        target <=> g,
                         label: "G",
                         accessible_name: "sRGB green",
                         min: 0,
@@ -445,10 +486,11 @@ export template ColorPickerPopover {
                         feedback: false,
                         disabled: read_only,
                         compact: true,
-                        width: 56,
-                    )
+                    ) {
+                        root { width: 56 }
+                    }
                     ScrubNumber &color_picker_b(
-                        target: b,
+                        target <=> b,
                         label: "B",
                         accessible_name: "sRGB blue",
                         min: 0,
@@ -458,10 +500,11 @@ export template ColorPickerPopover {
                         feedback: false,
                         disabled: read_only,
                         compact: true,
-                        width: 56,
-                    )
+                    ) {
+                        root { width: 56 }
+                    }
                     ScrubNumber &color_picker_a(
-                        target: a,
+                        target <=> a,
                         label: "A",
                         accessible_name: "Alpha",
                         min: 0,
@@ -471,9 +514,9 @@ export template ColorPickerPopover {
                         feedback: false,
                         disabled: read_only || !has_alpha,
                         compact: true,
-                        display: has_alpha ? "flex" : "none",
-                        width: 56,
-                    )
+                    ) {
+                        root { display: has_alpha ? "flex" : "none"; width: 56 }
+                    }
                 }
                 box {
                     width: 239px
@@ -493,13 +536,13 @@ export template ColorPickerPopover {
                         disabled: read_only && picker_view == null
                     }
                 }
-                if (hex_invalid || picker_view.invalid_part == "hex") @branch("hex-error-visible") {
+                if (hex_invalid || picker_view.invalid_part == "hex") {
                     text &hex_feedback @part(feedback) {
                         class: "studio-color-error"
                         value: "Enter #RRGGBB or #RRGGBBAA."
                     }
                 }
-                if (picker_view != null) @branch("picker-palette") {
+                if (picker_view != null) {
                     ColorPickerPalette &palette(
                         picker_view: picker_view,
                         swatches: picker_swatches,

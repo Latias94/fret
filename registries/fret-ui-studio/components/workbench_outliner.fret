@@ -1,11 +1,11 @@
 @fret(1)
 
-action editor_outliner_eye(Value) @host-action("editor.outliner_eye")
-action editor_outliner_layer(Value) @host-action("editor.outliner_layer")
-action editor_outliner_lock(Value) @host-action("editor.outliner_lock")
+action editor_outliner_eye(Value) = "editor.outliner_eye"
+action editor_outliner_layer(Value) = "editor.outliner_layer"
+action editor_outliner_lock(Value) = "editor.outliner_lock"
 import "inspector_section.fret"
-action editor_delete(Value) @host-action("editor.delete")
-action editor_drop(Value) @host-action("editor.outliner_drop")
+action editor_delete(List<RowKey>) = "editor.delete"
+action editor_drop(Object) = "editor.outliner_drop"
 import "outliner_row.fret"
 import "@fret-ui/icons/index.fret" as icons
 layer components {
@@ -91,13 +91,11 @@ layer components {
     }
 }
 export template WorkbenchOutliner {
-    param query: Value @inout()
-    param on_rename: Value = null
-    param on_delete: String = editor_delete
-    param on_drop: String = editor_drop
-    param ...rest: Props
+    param inout query: String
+    event rename(Object)
+    forward root: Props<Layout, Paint, A11y>
     state selection: Value = null
-    tree_view &outline ...rest {
+    tree_view &outline ...root {
         class: "outline-frame"
         row-height: $(density.row)
         row-template: "WorkbenchOutlinerRow"
@@ -108,9 +106,9 @@ export template WorkbenchOutliner {
         selection-mode: "multiple"
         value <=> selection
         aria-label: "Outliner"
-        on-rename: on_rename
-        on-delete: on_delete
-        on-drop: on_drop
+        on rename(request) => emit self::rename(request)
+        on delete(request) => emit editor_delete(request)
+        on drop(request) => emit editor_drop(request)
         box {
             class: "studio-panel-header"
             text {
@@ -122,7 +120,7 @@ export template WorkbenchOutliner {
             class: "outline-input outline-search"
             aria-label: "Search objects"
             placeholder: "Search objects…"
-            value <=> query using change
+            value <=>? query using change
         }
         box {
             class: "outline-stack"
@@ -135,6 +133,7 @@ export template WorkbenchOutliner {
                 scroll-axis: "vertical"
                 overscroll-behavior: "contain"
                 host_slot &outline_content @part(content) {
+                    key: "outline-content"
                     width: 100%
                     flex-direction: "column"
                 }
@@ -159,8 +158,8 @@ export template WorkbenchOutlinerRow {
                     path: "M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z",
                     size: 12,
                     color: $(text.secondary),
-                ) ...{
-                    pointer-filter: "ignore-tree";
+                ) {
+                    root { pointer-filter: "ignore-tree" }
                 }
             }
             button &outline_lock {
@@ -171,16 +170,16 @@ export template WorkbenchOutlinerRow {
                     path: "M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5Z",
                     size: 12,
                     color: $(text.secondary),
-                ) ...{
-                    pointer-filter: "ignore-tree";
+                ) {
+                    root { pointer-filter: "ignore-tree" }
                 }
             }
             button &outline_layer {
                 class: "outline-command"
                 aria-label: "Change object layer"
                 on click => emit editor_outliner_layer(row_key)
-                icons::Icon(path: $(icons::icon.layers), size: 12, color: $(text.secondary)) ...{
-                    pointer-filter: "ignore-tree";
+                icons::Icon(path: $(icons::icon.layers), size: 12, color: $(text.secondary)) {
+                    root { pointer-filter: "ignore-tree" }
                 }
             }
         }

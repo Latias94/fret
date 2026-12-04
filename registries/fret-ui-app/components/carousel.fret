@@ -1,43 +1,46 @@
 @fret(1)
 
 import "pagination.fret"
-layer components {
-    style (.app-carousel) {
-        min-width: 0px
-        flex-direction: "column"
-        gap: $(space.sm)
-    }
-    style (.app-carousel-slide) {
-        min-width: 0px
-        flex-direction: "column"
-    }
-    style (.app-carousel-caption) {
-        color: $(text.primary)
-        font-family: $(font.ui)
-        font-size: $(font.size-md)
-    }
+export struct CarouselSlide {
+    id: RowKey
+    label: String
+}
+
+style (.app-carousel) {
+    min-width: 0px
+    flex-direction: "column"
+    gap: $(space.sm)
+}
+style (.app-carousel-slide) {
+    min-width: 0px
+    flex-direction: "column"
+}
+style (.app-carousel-caption) {
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
 }
 export template Carousel {
-    param slides: Value = null
-    param page: Value @inout(required: true)
+    param slides: List<CarouselSlide> = []
+    param inout! page: Int
     param label: String = "Carousel"
     param previous_label: String = "Previous slide"
     param next_label: String = "Next slide"
     param disabled: Bool = false
-    param ...rest: Props
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
     computed page_count: Value = len(slides) ?? 0
     computed current_page: Value = page_count > 0 ? clamp(round(page ?? 1), 1, page_count) : 0
-    box &carousel @part(root) ...rest {
+    box &carousel export @part(root) ...root {
         class: "app-carousel"
         role: "group"
         aria-label: label
-        for slide in (slides) key (slide.id) @branch("slides") {
-            if (index + 1 == current_page) @branch("active-slide") {
+        for slide, index in (slides) key (slide.id) {
+            if (index + 1 == current_page) {
                 box &slide @part(slide) {
                     class: "app-carousel-slide"
                     role: "group"
                     aria-label: slide.label
-                    slot content(slide: slide) @branch("slot-slide") {
+                    slot content(slide: slide) {
                         text &slide_label {
                             class: "app-carousel-caption"
                             value: slide.label

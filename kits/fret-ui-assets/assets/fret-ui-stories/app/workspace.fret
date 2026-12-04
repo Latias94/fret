@@ -1,24 +1,29 @@
 // fret-story {"schema": 1, "id": "app.workspace", "title": "Project workspace", "symbols": ["Frame", "FramePanel", "Form", "Field", "NumberField", "Select", "Slider", "Fieldset", "Checkbox", "Switch", "Button", "Card", "TextArea", "Separator", "PasswordInput", "ConfirmDialog", "CardFrame", "SearchInput", "EmptyState", "Dialog", "SegmentedControl", "RadioGroup", "Combobox", "Badge"], "viewport": [1220, 860], "fixture": "app.workspace"}
 @fret(1)
 
+@story("app.workspace")
+
 import "@fret-ui/app/index.fret"
 import "@fret-ui/icons/index.fret" as icons
 import "_page_styles.fret"
 import "_themes.fret"
-action gallery_apply() @host-action("gallery.apply")
-action gallery_password_submit() @host-action("gallery.password.submit")
-action gallery_confirm_open() @host-action("gallery.confirm.open")
-action gallery_confirm_cancel() @host-action("gallery.confirm.cancel")
-action gallery_confirm_apply() @host-action("gallery.confirm.apply")
-action gallery_export() @host-action("gallery.export")
-action gallery_export_cancel() @host-action("gallery.export.cancel")
-action gallery_export_confirm() @host-action("gallery.export.confirm")
+
+extern readonly quality_options: List<ChoiceItem>? = "gallery.quality_options"
+
+action gallery_apply() = "gallery.apply"
+action gallery_password_submit() = "gallery.password.submit"
+action gallery_confirm_open() = "gallery.confirm.open"
+action gallery_confirm_cancel() = "gallery.confirm.cancel"
+action gallery_confirm_apply() = "gallery.confirm.apply"
+action gallery_export() = "gallery.export"
+action gallery_export_cancel() = "gallery.export.cancel"
+action gallery_export_confirm() = "gallery.export.confirm"
 state project_name: String = "Atlas"
 state samples: Number = 8.0
 state show_grid: Bool = false
 state autosave: Bool = true
 state preview_scale: Int = 50
-state quality: String = "Balanced"
+state quality: RowKey? = "Balanced"
 state export_open: Bool = false
 state confirm_open: Bool = false
 state workspace_notes: String = "Keep a copy of the approved preview."
@@ -38,15 +43,12 @@ layer base {
     }
 }
 export template Story {
-    if ($(surface.base) == null) {
-        WorkspacePage() @theme(apply: "light")
-    } else {
-        WorkspacePage()
-    }
+    WorkspacePage()
 }
 export template WorkspacePage {
-    param selected_render_quality: Value = render_quality
+    param selected_render_quality: String? = render_quality
     box &workspace_page {
+        key: "workspace_page"
         class: "app-gallery-page"
         box {
             class: "app-gallery-heading"
@@ -63,18 +65,19 @@ export template WorkspacePage {
                 )
             }
         }
-        box &workspace_columns @class(stacked, $(env.vw) < 840) {
+        box &workspace_columns @class(stacked, ($(env.vw) ?? 1220) < 840) {
             class: "app-gallery-columns"
-            box &settings_column @class(stacked, $(env.vw) < 840) {
+            box &settings_column @class(stacked, ($(env.vw) ?? 1220) < 840) {
                 class: "app-gallery-column wide"
                 Frame &workspace_frame(title: t("Project settings", fallback: "Project settings")) {
                     FramePanel &workspace_card() {
                         Form &workspace_form(
-                            on_submit: gallery_apply,
+                            show_submit: true,
                             submit_label: t("Apply settings", fallback: "Apply settings"),
-                            class: "app-gallery-fields",
                             label: t("Project settings", fallback: "Project settings"),
                         ) {
+                            root { class: "app-gallery-fields" }
+                            on submit => emit gallery_apply()
                             Field &workspace_name_field(
                                 required: true,
                                 required_message: t(
@@ -113,7 +116,7 @@ export template WorkspacePage {
                                     Select &quality_select(
                                         label: t("Quality", fallback: "Quality"),
                                         value <=> quality,
-                                        items: gallery.quality_options,
+                                        options: quality_options ?? [],
                                     )
                                 }
                             }
@@ -126,18 +129,18 @@ export template WorkspacePage {
                             Fieldset(appearance: "app-gallery-tools") {
                                 Checkbox &grid_toggle(
                                     label: t("Show grid", fallback: "Show grid"),
-                                    checked: show_grid,
+                                    checked <=> show_grid,
                                 )
                                 Switch &autosave_toggle(
                                     label: t("Auto-save", fallback: "Auto-save"),
-                                    checked: autosave,
+                                    checked <=> autosave,
                                 )
                             }
                             box {
                                 align-self: "start"
                                 Button(
                                     label: t("Publish preview", fallback: "Publish preview"),
-                                    variant: "outline",
+                                    variant: outline,
                                     disabled: true,
                                 )
                             }
@@ -154,22 +157,27 @@ export template WorkspacePage {
                     Separator(label: t("Access", fallback: "Access"))
                     PasswordInput(
                         label: t("Preview password", fallback: "Preview password"),
-                        on_submit: gallery_password_submit,
-                    )
+                        show_submit: true,
+                    ) {
+                        on submit => emit gallery_password_submit()
+                    }
                     ConfirmDialog(
                         open <=> confirm_open,
                         title: "Clear review notes?",
                         description: "This removes the notes in this workspace.",
                         trigger_label: "Clear notes",
+                        request_open: true,
+                        request_cancel: true,
                         confirm_label: "Clear notes",
                         destructive: true,
-                        on_open: "gallery.confirm.open",
-                        on_cancel: "gallery.confirm.cancel",
-                        on_confirm: "gallery.confirm.apply",
-                    )
+                    ) {
+                        on open => emit gallery_confirm_open()
+                        on cancel => emit gallery_confirm_cancel()
+                        on confirm => emit gallery_confirm_apply()
+                    }
                 }
             }
-            box &output_column @class(stacked, $(env.vw) < 840) {
+            box &output_column @class(stacked, ($(env.vw) ?? 1220) < 840) {
                 class: "app-gallery-column"
                 CardFrame &recent_exports(title: t("Recent exports", fallback: "Recent exports")) {
                     SearchInput(
@@ -182,17 +190,17 @@ export template WorkspacePage {
                     )
                     RecentExport(
                         name: "Review.png",
-                        detail: "PNG · 1920 × 1080",
+                        detail: "PNG / 1920 × 1080",
                         visible: contains("review.png", lower(trim(file_search))),
                         label: "Ready",
-                        tone: "success",
+                        tone: success,
                     )
                     RecentExport(
                         name: "Draft.jpeg",
-                        detail: "JPEG · 960 × 540",
+                        detail: "JPEG / 960 × 540",
                         visible: contains("draft.jpeg", lower(trim(file_search))),
                         label: "Saved",
-                        tone: "neutral",
+                        tone: neutral,
                         last: true,
                     )
                     if (!contains("review.png", lower(trim(file_search))) && !contains(
@@ -208,25 +216,30 @@ export template WorkspacePage {
                             trigger_label: "Export project…",
                             description: "Create a snapshot for review.",
                             confirm_label: "Export",
-                            on_open: "gallery.export",
-                            on_close: "gallery.export.cancel",
-                            on_confirm: "gallery.export.confirm",
-                        )
+                            request_open: true,
+                            request_dismiss: true,
+                            show_cancel: true,
+                            show_confirm: true,
+                        ) {
+                            on open => emit gallery_export()
+                            on close => emit gallery_export_cancel()
+                            on confirm => emit gallery_export_confirm()
+                        }
                     }
                 }
                 Card &choice_staples(title: t("Preview choices", fallback: "Preview choices")) {
                     SegmentedControl &preview_segments(
-                        items: gallery.tabs,
+                        items: [{ id: "overview", label: "Overview" }, { id: "history", label: "History" }],
                         selected: preview_mode,
                         label: "Preview view",
                     )
                     RadioGroup(
-                        items: gallery.quality_options,
+                        items: quality_options ?? [],
                         selected: selected_render_quality,
                         label: "Render quality",
                     )
                     Combobox(
-                        items: gallery.quality_options,
+                        items: quality_options ?? [],
                         value: asset_choice,
                         label: "Preview quality",
                     )
@@ -236,11 +249,11 @@ export template WorkspacePage {
     }
 }
 template RecentExport {
-    param name: Value
-    param detail: Value
-    param label: Value
-    param tone: Value
-    param visible: Value
+    param name: String
+    param detail: String
+    param label: String
+    param tone: StatusTone
+    param visible: Bool
     param last: Bool = false
     if (visible) {
         box @class(last, last) {

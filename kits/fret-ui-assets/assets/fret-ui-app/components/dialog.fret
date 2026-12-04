@@ -3,71 +3,89 @@
 import "button.fret"
 import "edge_overlays.fret"
 import "overlay_motion.fret"
-layer components {
-    style (.app-dialog) {
-        width: 100%
-        flex-direction: "column"
-        align-items: "start"
-        gap: $(space.sm)
-    }
-    export style (.app-dialog-panel) {
-        padding: $(space.xl)
-        radius: $(radius.xl)
-    }
-    style (.app-dialog-panel[presentation="embedded"]) {
-        box-shadow: $(shadow.control)
-    }
-    export style (.app-dialog-footer) {
-        justify-content: "end"
-        flex-wrap: "wrap"
-        gap: $(space.sm)
-    }
+export enum DialogPresentation { modal, embedded }
+
+@style-facts {
+    presentation: DialogPresentation
+}
+
+style (.app-dialog) {
+    width: 100%
+    flex-direction: "column"
+    align-items: "start"
+    gap: $(space.sm)
+}
+export style (.app-dialog-panel) {
+    padding: $(space.xl)
+    radius: $(radius.xl)
+}
+style (.app-dialog-panel[presentation=embedded]) {
+    box-shadow: $(shadow.control)
+}
+export style (.app-dialog-footer) {
+    justify-content: "end"
+    flex-wrap: "wrap"
+    gap: $(space.sm)
 }
 export template Dialog {
-    param open: Value @inout()
-    param presentation: String = "modal"
+    param inout open: Bool = false
+    param presentation: DialogPresentation = modal
     param role: String = "dialog"
     param title: String = "Project settings"
     param description: String = ""
     param trigger_label: String = "Open settings"
     param cancel_label: String = "Cancel"
     param confirm_label: String = "Save changes"
-    param on_open: Value = null
-    param on_close: Value = null
-    param on_dismiss: Value = null
-    param on_confirm: Value = null
+    param request_open: Bool = false
+    param request_dismiss: Bool = false
+    param show_cancel: Bool = false
+    param show_confirm: Bool = false
+    event open()
+    event close()
+    event dismiss()
+    event confirm()
     param dismiss_on_backdrop: Bool = true
-    param ...rest: Props
-    if (presentation != "embedded") @branch("modal-dialog") {
-        dialog &dialog ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    if (presentation != embedded) {
+        dialog &dialog ...root {
             class: "app-dialog"
-            open <=> open
-            delegate-open: on_open != null
+            open <=>? open
+            delegate-open: request_open
+            delegate-close: show_cancel
+            delegate-dismiss: request_dismiss
             trigger-wrapper: has_slot("trigger")
             dismiss-on-backdrop: dismiss_on_backdrop
             scrim-color: $(scrim.modal)
-            scrim-blur: $(env.high-contrast) || $(env.reduced-transparency) ? 0 : $(overlay.blur)
-            if (has_slot("trigger")) @branch("dialog-custom-trigger") {
+            scrim-blur: ($(env.high-contrast) == true) || ($(env.reduced-transparency) == true) ? 0 : $(overlay.blur)
+            if (has_slot("trigger")) {
                 box &dialog_anchor @part(trigger) {
-                    slot trigger @branch("custom-trigger")
+                    slot trigger
                 }
             } else {
                 button &dialog_trigger @part(trigger) {
+                    key: "dialog_trigger"
                     class: "app-button app-button-text"
-                    variant: "outline"
+                    data-button-variant: "outline"
                     label: trigger_label
-                    on click => emit (on_open)()
+                    on click => emit self::open()
                 }
             }
             box &dialog_panel @part(content) {
+                key: "dialog_panel"
+                overscroll-behavior: "contain"
                 class: "app-overlay-surface app-dialog-panel app-overlay-motion"
                 width: min(416, max(0, $(env.vw) - 2 * $(space.lg)))
-                on dismiss => emit (on_dismiss ?? on_close)()
+                on dismiss => {
+                    if (request_dismiss) {
+                        emit self::dismiss()
+                    } else {
+                        emit self::close()
+                    }
+                }
                 role: role
                 labelled-by: "#dialog_title"
                 described-by: "#dialog_description"
-                box @part(panel) {
-                    flex-direction: "column"
+                col @part(panel) {
                     gap: $(space.md)
                     text &dialog_title @part(title) {
                         class: "app-overlay-title"
@@ -79,47 +97,38 @@ export template Dialog {
                             value: description
                         }
                     }
-                    slot body @branch("body")
-                    box &dialog_footer @part(footer) {
-                        class: "app-dialog-footer"
-                        slot footer @branch("custom-footer") {
-                            button &dialog_cancel @part(close) {
-                                class: "app-button app-button-text"
-                                variant: "outline"
-                                label: cancel_label
-                                on click => emit (on_close)()
-                                autofocus: true
-                            }
-                            button &dialog_confirm {
-                                class: "app-button app-button-text"
-                                label: confirm_label
-                                on click => emit (on_confirm)()
-                            }
-                        }
+                    slot body
+                    AppDialogFooter(
+                        cancel_label: cancel_label, confirm_label: confirm_label,
+                        show_cancel: show_cancel, show_confirm: show_confirm,
+                    ) export @part(footer = footer, styles: [paint]) {
+                        on close => emit self::close()
+                        on confirm => emit self::confirm()
+                        slot footer(relay: true)
                     }
                 }
             }
         }
-    } else @branch("embedded-dialog") {
-        box &dialog ...rest {
+    } else {
+        box &dialog ...root {
             class: "app-dialog"
-            if (has_slot("trigger")) @branch("dialog-show-trigger") {
+            if (has_slot("trigger")) {
                 box &dialog_anchor @part(trigger) {
-                    slot trigger @branch("custom-trigger") {
+                    slot trigger {
                         button &dialog_trigger {
                             class: "app-button app-button-text"
-                            variant: "outline"
+                            data-button-variant: "outline"
                             label: trigger_label
                             aria-expanded: open
-                            on click => emit (on_open)()
+                            on click => emit self::open()
                         }
                     }
                 }
             }
-            if (open) @branch("dialog-present") {
-                box &dialog_panel @part(panel) {
+            if (open) {
+                col &dialog_panel @fact(presentation, embedded) {
+                    key: "dialog_panel"
                     class: "app-overlay-surface app-dialog-panel"
-                    presentation: "embedded"
                     width: 100%
                     role: role
                     labelled-by: "#dialog_title"
@@ -128,30 +137,54 @@ export template Dialog {
                         class: "app-overlay-title"
                         value: title
                     }
-                    if (description != "") @branch("description-visible") {
+                    if (description != "") {
                         text &dialog_description @part(description) {
                             class: "app-overlay-description"
                             value: description
                         }
                     }
-                    slot body @branch("body")
-                    box &dialog_footer @part(footer) {
-                        class: "app-dialog-footer"
-                        slot footer @branch("custom-footer") {
-                            button &dialog_cancel {
-                                class: "app-button app-button-text"
-                                variant: "outline"
-                                label: cancel_label
-                                on click => emit (on_close)()
-                                autofocus: true
-                            }
-                            button &dialog_confirm {
-                                class: "app-button app-button-text"
-                                label: confirm_label
-                                on click => emit (on_confirm)()
-                            }
-                        }
+                    slot body
+                    AppDialogFooter(
+                        cancel_label: cancel_label, confirm_label: confirm_label,
+                        show_cancel: show_cancel, show_confirm: show_confirm,
+                    ) {
+                        on close => emit self::close()
+                        on confirm => emit self::confirm()
+                        slot footer(relay: true)
                     }
+                }
+            }
+        }
+    }
+}
+
+template AppDialogFooter {
+    param cancel_label: String
+    param confirm_label: String
+    param show_cancel: Bool
+    param show_confirm: Bool
+    event close()
+    event confirm()
+
+    row &dialog_footer export @part(footer, styles: [paint]) {
+        class: "app-dialog-footer"
+        slot footer {
+            if (show_cancel) {
+                button &dialog_cancel @part(close) {
+                    key: "dialog_cancel"
+                    class: "app-button app-button-text"
+                    data-button-variant: "outline"
+                    label: cancel_label
+                    autofocus: true
+                    on click => emit self::close()
+                }
+            }
+            if (show_confirm) {
+                button &dialog_confirm {
+                    key: "dialog_confirm"
+                    class: "app-button app-button-text"
+                    label: confirm_label
+                    on click => emit self::confirm()
                 }
             }
         }

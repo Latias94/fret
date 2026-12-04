@@ -1,6 +1,8 @@
 // fret-story {"schema": 1, "id": "app.craft", "title": "Control craft and overlays", "symbols": ["Card", "CardFrame", "Button", "Tabs", "Accordion", "Collapsible", "ProgressBar", "Meter", "Switch", "Spinner", "Popover", "Tooltip", "Menu", "Sheet", "Drawer", "HoverCard", "Alert", "Badge"], "viewport": [1220, 860], "fixture": "app.craft"}
 @fret(1)
 
+@story("app.craft")
+
 import "_craft_page.fret"
 import "_themes.fret"
 

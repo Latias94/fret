@@ -1,6 +1,6 @@
 @fret(1)
 
-extern settings_show_details: Bool @host-path("settings.show_details")
+extern settings_show_details: Bool = "settings.show_details"
 style (.details-switch) {
     bg: #32465b
     radius: 8
@@ -14,12 +14,11 @@ style (.details-switch:focus-visible) {
     ring-offset: 2
 }
 template Settings {
-    box &settings_page {
+    col &settings_page {
         width: 100%
         height: 100%
         padding: 28px
         gap: 14px
-        flex-direction: "column"
         bg: #151f2c
         text &settings_heading {
             value: "Settings"

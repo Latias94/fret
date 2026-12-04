@@ -13,6 +13,13 @@ layer components {
         border-color: $(border.subtle)
         bg: $(surface.frame)
     }
+    style (.studio-status-indicator) {
+        bg: $(text.muted)
+        [tone=success] { bg: $(status.success) }
+        [tone=warning] { bg: $(status.warning) }
+        [tone=danger] { bg: $(status.danger) }
+        [tone=info] { bg: $(status.info) }
+    }
     style (.studio-status-label) {
         width: 0px
         min-width: 0px
@@ -35,31 +42,37 @@ layer components {
         wrap: false
     }
 }
+export enum StatusTone { neutral, info, success, warning, danger }
+
+@style-facts {
+    tone: StatusTone
+}
+
 export template StatusBar {
     param label: String = "Ready"
     param metric: String = ""
-    param tone: String = "neutral"
-    param ...rest: Props
-    box &status_bar @part(status) ...rest {
+    param tone: StatusTone = neutral
+    forward root: Props<Layout, Paint, A11y>
+    row &status_bar @part(status) ...root {
         class: "studio-status-bar"
         role: "status"
         aria-label: label
-        box &indicator @part(indicator) {
+        box &indicator export @part(indicator) @fact(tone, tone) {
+            class: "studio-status-indicator"
             width: 6px
             height: 6px
             flex-shrink: 0
             radius: $(radius.pill)
             pointer-filter: "ignore-tree"
-            bg: tone == "success" ? $(status.success) : tone == "warning" ? $(status.warning) : tone == "danger" ? $(status.danger) : tone == "info" ? $(status.info) : $(text.muted)
-        }
-        text &label @part(label) {
+            }
+        text &label export @part(label) {
             class: "studio-status-label"
             value: label
         }
-        text &metric @part(metric) {
+        text &metric export @part(metric) {
             class: "studio-status-metric"
             value: metric
         }
-        slot trailing @branch("slot-trailing")
+        slot trailing
     }
 }

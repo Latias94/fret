@@ -37,33 +37,35 @@ layer components {
     }
 }
 export template SplitPanel {
-    param ratio: Number = 0.5
+    param inout ratio: Number = 0.5
+    param default_ratio: Number = 0.5
     param reset_ratio: Number = 0.5
-    param orientation: String = "horizontal"
+    param orientation: "horizontal" | "vertical" = "horizontal"
     param min_first: Int = 0
     param min_second: Int = 0
     param label: String = "Primary pane"
-    param ...rest: Props
-    split_pane &split_panel @part(root) ...rest {
+    forward root: Props<Layout, Paint, A11y>
+    split_pane &split_panel @part(root) ...root {
         class: "studio-split-panel"
         orientation: orientation
-        default-value: ratio
+        value <=>? ratio
+        default-value: default_ratio
         reset-ratio: reset_ratio
         min-first: min_first
         min-second: min_second
-        box &first @part(first) {
+        col &first @part(first) export @part(first) {
             class: "studio-split-pane"
             role: "group"
             aria-label: label
-            slot first @branch("slot-first")
+            slot first
         }
-        box &divider @part(handle) {
+        box &divider @part(handle) export @part(divider) {
             class: f"studio-split-divider {orientation}"
             aria-label: label
         }
-        box &second @part(second) {
+        col &second @part(second) export @part(second) {
             class: "studio-split-pane"
-            slot second @branch("slot-second")
+            slot second
         }
     }
 }

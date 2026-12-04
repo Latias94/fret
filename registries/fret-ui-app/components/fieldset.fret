@@ -1,27 +1,25 @@
 @fret(1)
 
-layer components {
-    style (.app-fieldset) {
-        min-width: 0px
-        flex-direction: "column"
-        gap: $(space.sm)
-    }
-    style (.app-fieldset-label) {
-        color: $(text.primary)
-        font-family: $(font.ui)
-        font-size: $(font.size-md)
-        font-weight: 600
-    }
-    style (.app-fieldset-label:disabled) {
-        color: $(text.disabled)
-    }
+style (.app-fieldset) {
+    min-width: 0px
+    flex-direction: "column"
+    gap: $(space.sm)
+}
+style (.app-fieldset-label) {
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    font-weight: 600
+}
+style (.app-fieldset-label:disabled) {
+    color: $(text.disabled)
 }
 export template Fieldset {
     param label: String = ""
     param disabled: Bool = false
     param appearance: String = ""
-    param ...rest: Props
-    fieldset &fieldset @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    fieldset &fieldset @part(root) ...root {
         class: f"app-fieldset {appearance}"
         disabled: disabled
         if (label != "") {
@@ -30,6 +28,6 @@ export template Fieldset {
                 value: label
             }
         }
-        slot default @branch("slot-fields")
+        slot default
     }
 }

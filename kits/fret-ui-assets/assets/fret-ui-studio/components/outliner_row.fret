@@ -118,24 +118,24 @@ template OutlinerRowBody {
     box {
         flex-shrink: 0
         align-items: "center"
-        if (compact) @branch("compact-indent") {
+        if (compact) {
             box &outline_indent @part(indent) {
                 height: $(density.row)
                 flex-shrink: 0
                 pointer-filter: "ignore-tree"
-                slot guides @branch("slot-compact-guides")
+                slot guides
             }
             box &outline_fold {
                 class: "studio-outliner-fold"
                 width: 16px
                 OutlinerDisclosure &disclosure(compact: true)
             }
-        } else @branch("regular-indent") {
+        } else {
             box &indent @part(indent) {
                 height: $(density.row)
                 flex-shrink: 0
                 pointer-filter: "ignore-tree"
-                slot guides @branch("slot-regular-guides")
+                slot guides
             }
             box &fold {
                 class: "studio-outliner-fold"
@@ -151,7 +151,7 @@ template OutlinerRowBody {
         min-width: 0px
         align-items: "center"
         pointer-filter: "ignore-self"
-        if (compact) @branch("compact-text") {
+        if (compact) {
             text &outline_label {
                 class: "studio-outliner-label studio-outliner-compact-text"
                 value: label
@@ -161,7 +161,7 @@ template OutlinerRowBody {
                 class: "studio-outliner-rename studio-outliner-compact-text"
                 aria-label: t("fret-ui-studio-tree-outliner-rename", fallback: "Object name")
             }
-        } else @branch("regular-text") {
+        } else {
             text &label {
                 class: "studio-outliner-label"
                 value: label
@@ -177,38 +177,40 @@ template OutlinerRowBody {
 export template OutlinerRow {
     param label: String = ""
     param compact: Bool = false
-    param ...rest: Props
-    if (compact) @branch("compact-row") {
-        box &outline_row @part(item) ...rest {
+    forward root: Props<Layout, Paint, A11y>
+    if (compact) {
+        box &outline_row @part(item) ...root {
             class: "studio-outliner-row studio-outliner-compact"
             focus-mode: "accessibility"
             OutlinerRowBody &body(label: label, compact: true) {
                 slot guides {
-                    slot guides @branch("slot-guides") {
+                    slot guides {
                         host_slot &indent_guides @part(guides) {
+                            key: "indent-guides"
                             width: 100%
                             height: 100%
                         }
                     }
                 }
             }
-            slot accessories @branch("slot-accessories")
+            slot accessories
         }
-    } else @branch("regular-row") {
-        box &row @part(item) ...rest {
+    } else {
+        box &row @part(item) ...root {
             class: "studio-outliner-row"
             focus-mode: "accessibility"
             OutlinerRowBody &body(label: label) {
                 slot guides {
-                    slot guides @branch("slot-guides") {
+                    slot guides {
                         host_slot &indent_guides @part(guides) {
+                            key: "indent-guides"
                             width: 100%
                             height: 100%
                         }
                     }
                 }
             }
-            slot accessories @branch("slot-accessories")
+            slot accessories
         }
     }
 }

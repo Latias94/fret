@@ -1,10 +1,11 @@
 @fret(1)
 
+import "components/segmented_control.fret"
+import "components/toast.fret"
 import "@fret-ui/stories/app/workspace.fret"
 import "@fret-ui/stories/app/_craft_page.fret"
 import "@fret-ui/stories/app/_collections_page.fret"
 import "@fret-ui/stories/app/_command_palette.fret"
-import "@fret-ui/stories/app/_gallery_palette.fret"
 state gallery_tab: String = "workspace"
 layer base {
     style (.app-gallery) {
@@ -39,7 +40,7 @@ layer base {
 }
 export template Gallery {
     param hosted_collections: Bool = false
-    param selected_render_quality: Value = render_quality
+    param selected_render_quality: String? = render_quality
     param show_palette: Bool = true
     box &app_gallery {
         class: "app-gallery"
@@ -51,25 +52,25 @@ export template Gallery {
                 selected <=> gallery_tab,
                 label: t("Gallery section", fallback: "Gallery section"),
             )
-            if (show_palette) @branch("has-command-launcher") {
+            if (show_palette) {
                 GalleryCommandPalette &palette(show_trigger: true)
             }
         }
-        if (gallery_tab == "workspace") @branch("show-workspace") {
+        if (gallery_tab == "workspace") {
             scroll_view &showcase_scroll {
                 class: "app-gallery-scroll"
                 aria-label: t("Workspace and settings", fallback: "Workspace and settings")
                 WorkspacePage(selected_render_quality: selected_render_quality)
             }
         }
-        if (gallery_tab == "craft") @branch("show-craft") {
+        if (gallery_tab == "craft") {
             scroll_view &showcase_scroll {
                 class: "app-gallery-scroll"
                 aria-label: t("Craft and overlays", fallback: "Craft and overlays")
                 CraftPage()
             }
         }
-        if (gallery_tab == "data") @branch("show-data") {
+        if (gallery_tab == "data") {
             scroll_view &showcase_scroll {
                 class: "app-gallery-scroll"
                 aria-label: t("Data and collections", fallback: "Data and collections")

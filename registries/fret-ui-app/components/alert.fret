@@ -1,56 +1,64 @@
 @fret(1)
 
 import "badge.fret"
-layer components {
-    style (.app-alert) {
-        width: 100%
-        min-width: 0px
-        align-items: "start"
-        gap: $(space.sm)
-        padding: $(space.md)
-        bg: $(status.info-tint)
-        border-width: 1
-        border-color: $(border.subtle)
-        radius: $(radius.md)
-    }
-    style (.app-alert-body) {
-        min-width: 0px
-        flex-grow: 1
-        flex-direction: "column"
-        gap: $(space.xs)
-    }
-    style (.app-alert-title) {
-        color: $(status.info-ink)
-        font-family: $(font.ui)
-        font-size: $(font.size-md)
-        font-weight: 600
-        overflow-wrap: "anywhere"
-    }
-    style (.app-alert-description) {
-        color: $(text.primary)
-        font-family: $(font.ui)
-        font-size: $(font.size-sm)
-        overflow-wrap: "anywhere"
-    }
+@style-facts {
+    tone: StatusTone
+}
+
+style (.app-status-tint[tone=success]) { bg: $(status.success-tint) }
+style (.app-status-tint[tone=warning]) { bg: $(status.warning-tint) }
+style (.app-status-tint[tone=danger]) { bg: $(status.danger-tint) }
+style (.app-status-tint[tone=info]) { bg: $(status.info-tint) }
+style (.app-status-ink[tone=success]) { color: $(status.success-ink) }
+style (.app-status-ink[tone=warning]) { color: $(status.warning-ink) }
+style (.app-status-ink[tone=danger]) { color: $(status.danger-ink) }
+
+style (.app-alert) {
+    width: 100%
+    min-width: 0px
+    align-items: "start"
+    gap: $(space.sm)
+    padding: $(space.md)
+    bg: $(status.info-tint)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.md)
+}
+style (.app-alert-body) {
+    min-width: 0px
+    flex-grow: 1
+    flex-direction: "column"
+    gap: $(space.xs)
+}
+style (.app-alert-title) {
+    color: $(status.info-ink)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    font-weight: 600
+    overflow-wrap: "anywhere"
+}
+style (.app-alert-description) {
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    overflow-wrap: "anywhere"
 }
 export template Alert {
     param title: String = "Notice"
     param description: String = ""
-    param tone: String = "info"
-    param ...rest: Props
-    box &alert @part(root) ...rest {
-        class: f"app-alert app-status-tint {tone}"
-        tone: tone
-        role: tone == "danger" ? "alert" : "status"
-        aria-live: tone == "danger" ? "assertive" : "polite"
+    param tone: StatusTone = info
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &alert export @part(root) ...root @fact(tone, tone) {
+        class: "app-alert app-status-tint"
+        role: tone == StatusTone::danger ? "alert" : "status"
+        aria-live: tone == StatusTone::danger ? "assertive" : "polite"
         labelled-by: "#alert_title"
         described-by: "#alert_description"
-        StatusIcon &alert_icon(part: "icon", tone: tone, margin_top: $(space.xs) / 2)
+        StatusIcon &alert_icon(tone: tone, margin_top: $(space.xs) / 2) export @part(icon = icon)
         box &alert_body @part(body) {
             class: "app-alert-body"
-            text &alert_title @part(title) {
+            text &alert_title @part(title) @fact(tone, tone) {
                 class: "app-alert-title app-status-ink"
-                tone: tone
                 value: title
             }
             if (description != "") {
@@ -59,7 +67,7 @@ export template Alert {
                     value: description
                 }
             }
-            slot default @branch("alert-content")
+            slot default
         }
     }
 }

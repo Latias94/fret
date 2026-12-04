@@ -91,22 +91,24 @@ layer components {
     }
 }
 export template AssetPickerPopover {
-    param open: Value @inout()
-    param query: Value @inout()
+    param inout open: Bool
+    param inout query: String
     param empty: Bool = false
     param label: String = "Asset"
     param reference: String = ""
     param can_clear: Bool = true
-    param on_open: String = "fret-ui-studio.asset.choose"
-    param on_pick: String = "fret-ui-studio.asset.pick"
-    param on_clear: String = "fret-ui-studio.asset.clear"
-    param ...rest: Props
-    box &asset_picker @part(asset-picker) ...rest {
+    event open()
+    event pick(RowKey)
+    event clear()
+    forward root: Props<Layout, Paint, A11y>
+    box &asset_picker @part(asset-picker) ...root {
         width: 100%
         box &asset_picker_anchor @part(anchor) {
             width: 100%
-            slot trigger @branch("asset-picker-trigger") {
-                AssetReferenceField(label: label, reference: reference, on_click: on_open)
+            slot trigger {
+                AssetReferenceField(label: label, reference: reference) {
+                    on activate => emit self::open()
+                }
             }
         }
         box &asset_picker_panel @part(panel) @anchor-to(&asset_picker_anchor) {
@@ -115,7 +117,7 @@ export template AssetPickerPopover {
             aria-label: f"Choose {label}"
             layer: "popover"
             placement: "below-start"
-            open <=> open
+            open <=>? open
             box &asset_picker_tools {
                 width: 100%
                 gap: $(space.sm)
@@ -124,7 +126,7 @@ export template AssetPickerPopover {
                     class: "studio-asset-picker-search"
                     aria-label: "Search assets"
                     placeholder: "Search assets…"
-                    value <=> query using change
+                    value <=>? query using change
                     autofocus: true
                 }
                 button &asset_picker_clear @part(clear) {
@@ -132,7 +134,7 @@ export template AssetPickerPopover {
                     disabled: !can_clear
                     label: "×"
                     aria-label: f"Clear {label}"
-                    on click => emit (on_clear)()
+                    on click => emit self::clear()
                 }
             }
             tree_view &asset_picker_results @part(results) {
@@ -142,14 +144,14 @@ export template AssetPickerPopover {
                 selection-mode: "single"
                 aria-label: "Matching assets"
                 activate-on-click: true
-                on activate => emit (on_pick)()
+                on activate(key) => emit self::pick(key)
                 scroll_view &asset_picker_viewport @part(viewport) {
                     width: 100%
                     height: 168px
                     focusable: false
                     flex-direction: "column"
                     overscroll-behavior: "contain"
-                    if (empty) @branch("asset-picker-is-empty") {
+                    if (empty) {
                         text &asset_picker_empty @part(empty) {
                             value: "No matching assets"
                             class: "studio-asset-picker-empty"
@@ -158,6 +160,7 @@ export template AssetPickerPopover {
                         }
                     }
                     host_slot &asset_picker_content @part(content) {
+                        key: "asset-picker-content"
                         width: 100%
                         flex-direction: "column"
                     }

@@ -29,21 +29,20 @@ layer components {
 export template MenuBar {
     param label: String = "Main menu"
     param group: String = "studio-menu-bar"
-    param menus: Value = null
-    param on_select: Value = null
-    param ...rest: Props
-    menu_bar &menu_bar @part(menu-bar) ...rest {
+    param menus: List<MenuItem> = []
+    event select(RowKey)
+    forward root: Props<Layout, Paint, A11y>
+    menu_bar &menu_bar @part(menu-bar) ...root {
         class: "studio-menu-bar"
         aria-label: label
-        for menu in (menus) key (menu.id) @branch("menus") {
+        for menu in (menus) key (menu.id) {
             ContextMenu &top_menu(
-                part: "entry",
                 label: menu.label,
                 disabled: menu.disabled == true,
                 items: menu.items,
-                on_select: on_select,
                 menu_group: group,
             ) {
+                on select(key) => emit self::select(key)
                 slot trigger {
                     text &menu_caption {
                         class: "studio-menu-bar-label"

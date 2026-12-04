@@ -37,28 +37,25 @@ layer components {
     }
 }
 export template IconButton {
-    param label: Value
-    param icon: Value
-    param on_click: Value = null
-    param action_arg: Value = null
+    param label: String
+    param icon: String
+    event activate()
     param disabled: Bool = false
     param part: String = "button"
-    param ...rest: Props
+    forward root: Props<Layout, Paint, A11y>
     base_button &icon_button_control @part(name: part) {
-        box &icon_button @part(trigger) ...rest {
+        box &icon_button @part(trigger) export @part(trigger) ...root {
             class: "studio-icon-button"
             aria-label: label
             tooltip: label
-            on-press: on_click
-            arg: action_arg
+            on press => emit self::activate()
             disabled: disabled
-            slot default @branch("slot-icon") {
+            slot default {
                 icons::Icon(
                     path: icon,
-                    part: "icon",
                     color: disabled ? $(text.disabled) : $(text.secondary),
-                ) ...{
-                    pointer-filter: "ignore-tree";
+                ) {
+                    root { pointer-filter: "ignore-tree" }
                 }
             }
         }

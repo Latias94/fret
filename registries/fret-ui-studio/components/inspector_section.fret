@@ -79,46 +79,25 @@ layer components {
         color: $(text.disabled)
     }
 }
-template StudioInspectorFrame {
-    param expanded: Value = null @inout()
-    param default_expanded: Value
-    param reveal_duration: Value
-    param ...rest: Props
-    if (expanded != null) @branch("controlled-disclosure") {
-        collapsible &section @part(section) ...rest {
-            class: "studio-inspector-section"
-            open <=> expanded
-            atomic-change: true
-            reveal-duration: $(env.reduced-motion) ? 0 : reveal_duration
-            slot default @branch("slot-frame")
-        }
-    } else @branch("local-disclosure") {
-        collapsible &section @part(section) ...rest {
-            class: "studio-inspector-section"
-            default-open: default_expanded
-            reveal-duration: $(env.reduced-motion) ? 0 : reveal_duration
-            slot default @branch("slot-frame")
-        }
-    }
-}
 export template InspectorSection {
     param label: String = "Inspector"
     // Pass a writable boolean path to control expansion from the host.
-    param expanded: Value = null @inout()
+    param inout expanded: Bool? = null
     param default_expanded: Bool = true
-    param reveal_duration: Int = 0
-    param ...rest: Props
-    StudioInspectorFrame(default_expanded: default_expanded, reveal_duration: reveal_duration) @forward(
-        expanded,
-        expanded
-    ) ...rest {
+    param reveal_duration: Duration = 0ms
+    forward root: Props<Layout, Paint, A11y>
+    collapsible &section ...root {
+        class: "studio-inspector-section"
+        open <=>? expanded
+        default-open: default_expanded
+        atomic-change: provided(expanded)
+        reveal-duration: ($(env.reduced-motion) == true) ? 0ms : reveal_duration
         box &header @part(toggle) {
             class: "studio-panel-header"
             box &toggle @part(trigger) {
                 class: "studio-inspector-disclosure"
                 aria-label: label
-                @cue(click, "@fret-ui/studio/cues/click")
-                haptic: "light"
+                @cue(click, "@fret-ui/studio/cues/click", haptic: "light")
                 box &disclosure {
                     width: 16px
                     height: 16px
@@ -156,14 +135,12 @@ export template InspectorSection {
                     pointer-filter: "ignore-tree"
                 }
             }
-            slot tools @branch("slot-tools")
+            slot tools
         }
-        box &body_content @part(content) {
-            flex-direction: "column"
-            box &body @part(body) {
+        col &body_content @part(content) export @part(content) {
+            col &body @part(body) {
                 class: "studio-inspector-body"
-                flex-direction: "column"
-                slot default @branch("slot-default")
+                slot default
             }
         }
     }

@@ -1,17 +1,17 @@
 @fret(1)
 
-action fret_devtools_apply_draft() @host-action("fret.devtools.apply-draft")
-action fret_devtools_close() @host-action("fret.devtools.close")
-action fret_devtools_filter_events(Value) @host-action("fret.devtools.filter-events")
-action fret_devtools_pause_events() @host-action("fret.devtools.pause-events")
-action fret_devtools_pick() @host-action("fret.devtools.pick")
-action fret_devtools_select_element() @host-action("fret.devtools.select-element")
-action fret_devtools_select_path(Value) @host-action("fret.devtools.select-path")
-action fret_devtools_store_page(Value) @host-action("fret.devtools.store-page")
-action fret_devtools_toggle_branch() @host-action("fret.devtools.toggle-branch")
-action fret_devtools_toggle_overlay(Value) @host-action("fret.devtools.toggle-overlay")
-action fret_devtools_toggle_pseudo(Value) @host-action("fret.devtools.toggle-pseudo")
-action fret_devtools_view(Value) @host-action("fret.devtools.view")
+action fret_devtools_apply_draft() = "fret.devtools.apply-draft"
+action fret_devtools_close() = "fret.devtools.close"
+action fret_devtools_filter_events(String) = "fret.devtools.filter-events"
+action fret_devtools_pause_events() = "fret.devtools.pause-events"
+action fret_devtools_pick() = "fret.devtools.pick"
+action fret_devtools_select_element() = "fret.devtools.select-element"
+action fret_devtools_select_path(Int) = "fret.devtools.select-path"
+action fret_devtools_store_page(String) = "fret.devtools.store-page"
+action fret_devtools_toggle_branch() = "fret.devtools.toggle-branch"
+action fret_devtools_toggle_overlay(String) = "fret.devtools.toggle-overlay"
+action fret_devtools_toggle_pseudo(String) = "fret.devtools.toggle-pseudo"
+action fret_devtools_view(String) = "fret.devtools.view"
 layer components {
     style (.studio-devtools) {
         width: 100%
@@ -293,6 +293,7 @@ export template DevTools {
                 role: "group"
                 aria-label: "DevTools commands"
                 button &devtools_pick {
+                    key: "devtools_pick"
                     class: "studio-devtools-button"
                     label: "Pick"
                     aria-label: "Pick an element"
@@ -387,15 +388,17 @@ export template DevTools {
                 }
             }
             host_slot &devtools_element_rows @part(element-rows) {
+                key: "devtools-element-rows"
                 class: "studio-devtools-scroll"
                 scroll-axis: "vertical"
                 role: "tree"
                 aria-label: "UI tree"
             }
             scroll_view &devtools_accessibility_details @part(accessibility-details) {
+                key: "devtools_accessibility_details"
                 class: "studio-devtools-accessibility"
                 scroll-axis: "vertical"
-                if (elements.accessibility != null) @branch("has-accessibility") {
+                if (elements.accessibility != null) {
                     box {
                         class: "studio-devtools-group"
                         role: "group"
@@ -428,7 +431,7 @@ export template DevTools {
                             class: "studio-devtools-detail-line"
                             value: f"Value: {elements.accessibility.redacted ? "Redacted" : elements.accessibility.value ?? "None"}"
                         }
-                        if (elements.accessibility.numeric != null) @branch("accessibility-numeric") {
+                        if (elements.accessibility.numeric != null) {
                             text {
                                 class: "studio-devtools-detail-line"
                                 value: f"Numeric: {elements.accessibility.numeric.value} (min {elements.accessibility.numeric.min}, max {elements.accessibility.numeric.max}, step {elements.accessibility.numeric.step})"
@@ -444,36 +447,32 @@ export template DevTools {
             aria-label: "Cascade"
             scroll_view &devtools_cascade_list {
                 class: "studio-devtools-scroll"
-                if (cascade.available != true) @branch("cascade-empty") {
+                if (cascade.available != true) {
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-note"
                         value: "Select an authored node in Elements."
                     }
                 }
-                for property in (cascade.properties) key (property.property) @branch(
-                    "cascade-properties"
-                ) {
+                for property in (cascade.properties) key (property.property) {
                     box {
                         class: "studio-devtools-group"
                         text {
                             class: "studio-devtools-row studio-devtools-heading studio-devtools-caption studio-devtools-mono"
                             value: property.property
                         }
-                        for rule in (property.declarations) key (rule.id) @branch(
-                            "cascade-declarations"
-                        ) {
+                        for rule in (property.declarations) key (rule.id) {
                             box {
                                 class: "studio-devtools-group"
                                 padding-start: $(space.md)
                                 text @class(studio-devtools-winner, rule.winner) {
                                     class: "studio-devtools-row studio-devtools-caption"
-                                    value: f"{rule.winner ? "Winner" : rule.matches ? "Overridden" : "Unmatched"} · {rule.selector ?? "Inline"}"
+                                    value: f"{rule.winner ? "Winner" : rule.matches ? "Overridden" : "Unmatched"} / {rule.selector ?? "Inline"}"
                                 }
                                 text {
                                     class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
-                                    value: f"{rule.layer ?? "Unlayered"}  {rule.specificity[0]}/{rule.specificity[1]}/{rule.specificity[2]}  {rule.source.file_id ?? ""} {rule.source.start ?? ""}+{rule.source.length ?? ""}"
+                                    value: f"{rule.layer ?? "components"}  {rule.specificity[0]}/{rule.specificity[1]}/{rule.specificity[2]}  {rule.source.file_id ?? ""} {rule.source.start ?? ""}+{rule.source.length ?? ""}"
                                 }
-                                for token in (rule.tokens) key (token.id) @branch("cascade-tokens") {
+                                for token in (rule.tokens) key (token.id) {
                                     text {
                                         class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
                                         value: token.redacted ? "Redacted token" : token.name ?? token.id
@@ -502,25 +501,25 @@ export template DevTools {
                     label: "‹"
                     class: "studio-devtools-button studio-devtools-page-arrow"
                     aria-label: "Previous page"
-                    disabled: !store_model.has_previous
+                    disabled: store_model.has_previous != true
                     on click => emit fret_devtools_store_page("previous")
                 }
                 text {
                     class: "studio-devtools-caption studio-devtools-note studio-devtools-mono"
-                    value: f"{store_model.page ?? 1} · {store_model.count ?? 0} paths"
+                    value: f"{store_model.page ?? 1} / {store_model.count ?? 0} paths"
                 }
                 button &devtools_next_page {
                     label: "›"
                     class: "studio-devtools-button studio-devtools-page-arrow"
                     aria-label: "Next page"
-                    disabled: !store_model.has_next
+                    disabled: store_model.has_next != true
                     on click => emit fret_devtools_store_page("next")
                 }
             }
             scroll_view &devtools_store_paths {
                 class: "studio-devtools-scroll"
                 min-height: 44px
-                for path in (store_model.rows) key (path.id) @branch("store-paths") {
+                for path in (store_model.rows) key (path.id) {
                     button &devtools_select_path {
                         class: "studio-devtools-row studio-devtools-button studio-devtools-mono studio-devtools-tree-label"
                         label: path.name ?? "Redacted path"
@@ -529,13 +528,13 @@ export template DevTools {
                     }
                 }
             }
-            if (store_model.selected != null) @branch("details") {
+            if (store_model.selected != null) {
                 box {
                     class: "studio-devtools-tools"
                     text_input &devtools_store_draft {
                         class: "studio-devtools-input"
                         value <=> store_draft using change
-                        disabled: !store_model.selected.text_editable
+                        disabled: store_model.selected.text_editable != true
                         aria-label: "Proposed value"
                         placeholder: "Proposed value"
                         on submit => emit fret_devtools_apply_draft()
@@ -543,7 +542,7 @@ export template DevTools {
                     button &devtools_apply_draft {
                         class: "studio-devtools-button"
                         label: "Apply"
-                        disabled: !store_model.selected.text_editable
+                        disabled: store_model.selected.text_editable != true
                         on click => emit fret_devtools_apply_draft()
                     }
                 }
@@ -556,44 +555,40 @@ export template DevTools {
                     }
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
-                        value: f"{store_model.selected.kind ?? "?"} · {store_model.selected.origin} · {store_model.selected.status}"
+                        value: f"{store_model.selected.kind ?? "?"} / {store_model.selected.origin} / {store_model.selected.status}"
                     }
-                    if (store_model.selected.status == "public") @branch("store-value") {
+                    if (store_model.selected.status == "public") {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
                             value: store_model.selected.value
                         }
                     }
-                    if (store_model.issue != null) @branch("store-error") {
+                    if (store_model.issue != null) {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-error"
                             value: store_model.issue.message
                         }
                     }
-                    for edge in (store_model.selected.dependencies) key (edge.id) @branch(
-                        "store-dependencies"
-                    ) {
+                    for edge in (store_model.selected.dependencies) key (edge.id) {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
                             value: f"Uses {edge.name ?? "redacted path"}"
                         }
                     }
-                    for edge in (store_model.selected.dependents) key (edge.id) @branch(
-                        "store-dependents"
-                    ) {
+                    for edge in (store_model.selected.dependents) key (edge.id) {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
                             value: f"Used by {edge.name ?? "redacted path"}"
                         }
                     }
-                    if (len(store_model.selected.subscribers) > 0) @branch("store-subscribers") {
+                    if (len(store_model.selected.subscribers) > 0) {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
                             value: f"{len(store_model.selected.subscribers)} subscribers"
                         }
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
-                            value: f"{store_model.selected.subscribers[0].node} · {store_model.selected.subscribers[0].property}  {store_model.selected.subscribers[0].last_invalidation.cause ?? ""}"
+                            value: f"{store_model.selected.subscribers[0].node} / {store_model.selected.subscribers[0].property}  {store_model.selected.subscribers[0].last_invalidation.cause ?? ""}"
                         }
                     }
                 }
@@ -656,7 +651,7 @@ export template DevTools {
             }
             scroll_view &devtools_event_list {
                 class: "studio-devtools-scroll"
-                for event in (events.rows) key (event.id) @branch("event-rows") {
+                for event in (events.rows) key (event.id) {
                     box {
                         class: "studio-devtools-row"
                         text {
@@ -691,24 +686,24 @@ export template DevTools {
             }
             scroll_view &devtools_perf_details {
                 class: "studio-devtools-scroll"
-                for series in (perf.series) key (series.id) @branch("perf-series") {
+                for series in (perf.series) key (series.id) {
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
-                        value: f"{series.device} · {series.stage}  {series.latest_ms:.2} ms"
+                        value: f"{series.device} / {series.stage}  {series.latest_ms:.2} ms"
                     }
                 }
-                if (perf.counters != null) @branch("perf-counters") {
+                if (perf.counters != null) {
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
-                        value: f"{perf.counters.live_nodes} nodes · {perf.counters.layout_passes} layouts"
+                        value: f"{perf.counters.live_nodes} nodes / {perf.counters.layout_passes} layouts"
                     }
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
-                        value: f"{perf.counters.draw_commands} draws · {perf.counters.glyphs} glyphs"
+                        value: f"{perf.counters.draw_commands} draws / {perf.counters.glyphs} glyphs"
                     }
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
-                        value: f"{perf.counters.invalidations} invalidations · {perf.counters.input_events} inputs"
+                        value: f"{perf.counters.invalidations} invalidations / {perf.counters.input_events} inputs"
                     }
                 }
             }

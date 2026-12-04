@@ -1,99 +1,98 @@
 @fret(1)
 
-layer components {
-    style (.app-switch) {
-        min-width: 0px
-        min-height: $(control.height)
-        align-items: "center"
-        justify-content: "space-between"
-        gap: $(space.md)
-        padding-start: $(space.xs)
-        padding-end: $(space.xs)
-        radius: $(radius.sm)
-        cursor: "pointer"
-        @cue(value-change, "@fret-ui/app/cues/click", haptic: "light")
-        @transition(bg, 80.0ms, "ease-out")
-    }
-    style (.app-switch:hover:not(:disabled)) {
-        bg: $(surface.hover)
-    }
-    style (.app-switch:active:not(:disabled)) {
-        bg: $(surface.pressed)
-        @transition(bg, 0.0ms, "linear")
-    }
-    style (.app-switch:focus-visible:not(:disabled)) {
-        ring-color: $(border.focus)
-        ring-width: 2
-        ring-offset: 1
-    }
-    style (.app-switch:invalid:focus-visible:not(:disabled)) {
-        ring-color: $(status.danger)
-    }
-    style (.app-switch:disabled) {
-        cursor: "auto"
-    }
-    style (.app-switch-label) {
-        min-width: 0px
-        color: $(text.primary)
-        font-family: $(font.ui)
-        font-size: $(font.size-md)
-        font-weight: 500
-        text-overflow: "ellipsis"
-        text-box-trim: "cap-alphabetic"
-        wrap: false
-    }
-    style (.app-switch-label:disabled) {
-        color: $(text.disabled)
-    }
-    style (.app-switch-track) {
-        width: 34px
-        height: 20px
-        flex-shrink: 0
-        padding: $(space.xs) / 2
-        align-items: "center"
-        justify-content: "start"
-        bg: $(surface.input)
-        border-width: 1
-        border-color: $(border.strong)
-        radius: $(radius.pill)
-        pointer-filter: "ignore-tree"
-    }
-    style (.app-switch-track[data-state="on"]) {
-        bg: $(accent.primary)
-        border-color: $(accent.primary)
-    }
-    style (.app-switch-track:disabled) {
-        bg: $(surface.elevated)
-        border-color: $(border.default)
-    }
-    style (.app-switch-thumb) {
-        width: 14px
-        height: 14px
-        radius: $(radius.pill)
-        bg: $(text.muted)
-        box-shadow: $(shadow.control)
-        @transition(translate-x, 120.0ms, "ease-out")
-    }
-    // Track width minus thumb width, both borders, and combined inline padding.
-    style (.app-switch-thumb[data-state="on"]) {
-        translate-x: 18 - $(space.xs)
-        bg: $(text.on-accent)
-    }
-    style (.app-switch-thumb[data-state="on"]:rtl) {
-        translate-x: $(space.xs) - 18
-    }
-    style (.app-switch-thumb:disabled) {
-        bg: $(text.disabled)
-        box-shadow: "none"
-    }
+style (.app-switch) {
+    min-width: 0px
+    min-height: $(control.height)
+    align-items: "center"
+    justify-content: "space-between"
+    gap: $(space.md)
+    padding-start: $(space.xs)
+    padding-end: $(space.xs)
+    radius: $(radius.sm)
+    cursor: "pointer"
+    @cue(value-change, "@fret-ui/app/cues/click", haptic: "light")
+    @transition(bg, 80.0ms, "ease-out")
+}
+style (.app-switch:hover:not(:disabled)) {
+    bg: $(surface.hover)
+}
+style (.app-switch:active:not(:disabled)) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-switch:focus-visible:not(:disabled)) {
+    ring-color: $(border.focus)
+    ring-width: 2
+    ring-offset: 1
+}
+style (.app-switch:invalid:focus-visible:not(:disabled)) {
+    ring-color: $(status.danger)
+}
+style (.app-switch:disabled) {
+    cursor: "auto"
+}
+style (.app-switch-label) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    font-weight: 500
+    text-overflow: "ellipsis"
+    text-box-trim: "cap-alphabetic"
+    wrap: false
+}
+style (.app-switch-label:disabled) {
+    color: $(text.disabled)
+}
+style (.app-switch-track) {
+    width: 34px
+    height: 20px
+    flex-shrink: 0
+    padding: $(space.xs) / 2
+    align-items: "center"
+    justify-content: "start"
+    bg: $(surface.input)
+    border-width: 1
+    border-color: $(border.strong)
+    radius: $(radius.pill)
+    pointer-filter: "ignore-tree"
+}
+style (.app-switch-track[data-state="on"]) {
+    bg: $(accent.primary)
+    border-color: $(accent.primary)
+}
+style (.app-switch-track:disabled) {
+    bg: $(surface.elevated)
+    border-color: $(border.default)
+}
+style (.app-switch-thumb) {
+    width: 14px
+    height: 14px
+    radius: $(radius.pill)
+    bg: $(text.muted)
+    box-shadow: $(shadow.control)
+    @transition(translate-x, 120.0ms, "ease-out")
+}
+// Track width minus thumb width, both borders, and combined inline padding.
+style (.app-switch-thumb[data-state="on"]) {
+    translate-x: 18 - $(space.xs)
+    bg: $(text.on-accent)
+}
+style (.app-switch-thumb[data-state="on"]:rtl) {
+    translate-x: $(space.xs) - 18
+}
+style (.app-switch-thumb:disabled) {
+    bg: $(text.disabled)
+    box-shadow: "none"
 }
 export template Switch {
-    param checked: Value @inout()
+    param inout checked: Bool
     param label: String = "Auto-save"
-    param ...rest: Props
-    switch &switch_control @part(control) ...rest {
-        value <=> checked
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    switch &switch_control @part(control) ...root {
+        value <=>? checked
         box &switch @part(trigger) {
+            key: "switch"
             class: "app-switch"
             labelled-by: "#switch_label"
             text &switch_label @part(caption) {

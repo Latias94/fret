@@ -32,15 +32,15 @@ style (.app-separator-label) {
 export template Separator {
     param orientation: String = "horizontal"
     param label: String = ""
-    param ...rest: Props
-    box &separator @part(root) @class(vertical, orientation == "vertical") ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &separator export @part(root) @class(vertical, orientation == "vertical") ...root {
         class: "app-separator"
         role: "separator"
         aria-label: label == "" ? null : label
         box &separator_start @part(line) @class(vertical, orientation == "vertical") {
             class: "app-separator-line"
         }
-        if (label != "") @branch("label-visible") {
+        if (label != "") {
             text &separator_label @part(label) {
                 class: "app-separator-label"
                 value: label

@@ -1,9 +1,9 @@
 @fret(1)
 
-action editor_preview_asset_dismissed() @host-action("editor.preview_asset_dismissed")
-action editor_preview_asset_open() @host-action("editor.preview_asset_open")
-action fret_asset_clear() @host-action("fret.asset.clear")
-action fret_asset_pick() @host-action("fret.asset.pick")
+action editor_preview_asset_dismissed() = "editor.preview_asset_dismissed"
+action editor_preview_asset_open() = "editor.preview_asset_open"
+action fret_asset_clear() = "fret.asset.clear"
+action fret_asset_pick() = "fret.asset.pick"
 import "property_row.fret"
 layer components {
     style (.studio-reference-panel) {
@@ -77,8 +77,24 @@ layer components {
         font-size: $(font.size-sm)
     }
 }
+export struct PreviewAsset {
+    id: RowKey
+    name: String
+    asset_type: String
+    reference: String
+    label: String
+}
+
+export struct PreviewInventory {
+    reference: String
+    label: String
+    status: "empty" | "resolved" | "missing" | "incompatible"
+    can_clear: Bool
+    options: List<PreviewAsset>
+}
+
 export template PreviewInspector {
-    state inventory: Value = null
+    state inventory: PreviewInventory? = null
     state open: Bool = false
     state feedback: String = ""
     asset_picker &preview_inspector {
@@ -120,7 +136,7 @@ export template PreviewInspector {
                             class: "studio-reference-line"
                             combobox &asset_picker_combobox @part(search) {
                                 value: ""
-                                on-change: fret_asset_pick
+                                on change => emit fret_asset_pick()
                                 width: 0px
                                 min-width: 0px
                                 flex-grow: 1
@@ -149,11 +165,11 @@ export template PreviewInspector {
                                 label: "×"
                                 aria-label: "Clear mesh"
                                 tooltip: "Clear mesh"
-                                disabled: !inventory.can_clear
+                                disabled: !(inventory.can_clear ?? false)
                                 on click => emit fret_asset_clear()
                             }
                         }
-                        if (len(inventory.options) == 0) @branch("no-meshes") {
+                        if (len(inventory.options) == 0) {
                             text {
                                 value: "No matching meshes"
                                 class: "studio-reference-message"
@@ -172,6 +188,7 @@ export template PreviewInspector {
                                 scroll-axis: "vertical"
                                 overscroll-behavior: "contain"
                                 host_slot &asset_picker_rows @part(content) {
+                                    key: "asset-picker-rows"
                                     width: 100%
                                     flex-direction: "column"
                                 }
@@ -190,7 +207,7 @@ export template PreviewInspector {
                 }
             }
         }
-        if (feedback != "") @branch("asset-error") {
+        if (feedback != "") {
             text &asset_picker_feedback {
                 class: "studio-reference-error"
                 value: feedback

@@ -1,5 +1,12 @@
 @fret(1)
 
+export struct TabItem {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+    content: String = ""
+}
+
 style (.app-tabs) {
     width: 100%
     min-width: 0px
@@ -97,27 +104,27 @@ style (.app-tabs-copy) {
     font-size: $(font.size-md)
 }
 export template Tabs {
-    param items: Value
-    param selected: Value @inout()
+    param items: List<TabItem>
+    param inout selected: String?
     param label: String = "Tabs"
     param indicator_duration: Int = 160
     param activation: String = "automatic"
     param orientation: String = "horizontal"
-    param on_close: Value = null
-    param ...rest: Props
-    if (len(items) > 0 || has_slot("tabs")) @branch("with-tabs") {
-        tabs &tabs @part(root) ...rest {
+    event close(RowKey)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    if (len(items) > 0 || has_slot("tabs")) {
+        tabs &tabs @part(root) ...root {
             class: "app-tabs"
             activation: activation
             orientation: orientation
-            on-close: on_close
-            value <=> selected
+            on close(request) => emit self::close(request.key)
+            value <=>? selected
             indicator-duration: indicator_duration
             box &tabs_list @part(strip) {
                 class: "app-tabs-list"
                 aria-label: label
-                slot tabs @branch("slot-tabs") {
-                    for tab in (items) key (tab.id) @branch("tab-items") {
+                slot tabs {
+                    for tab in (items) key (tab.id) {
                         box &tab @part(tab) {
                             class: "app-tab"
                             item-key: tab.id
@@ -135,12 +142,12 @@ export template Tabs {
                     class: "app-tabs-indicator"
                 }
             }
-            for tab in (items) key (tab.id) @branch("tab-panels") {
+            for tab in (items) key (tab.id) {
                 box &tabs_panel @part(panel) {
                     class: "app-tabs-panel"
                     item-key: tab.id
                     aria-label: tab.label
-                    slot panel(tab: tab) @branch("slot-panel") {
+                    slot panel(tab: tab) {
                         text &tabs_content {
                             class: "app-tabs-copy"
                             value: tab.content
@@ -151,7 +158,7 @@ export template Tabs {
             }
         }
     } else {
-        box ...rest {
+        box ...root {
             display: "none"
         }
     }
