@@ -567,7 +567,7 @@ fn live_windows_recreate_surfaces_and_can_open_during_device_loss() {
     #[cfg(target_os = "linux")]
     use winit::platform::x11::EventLoopBuilderExtX11;
 
-    use crate::dock::HostWindowId;
+    use crate::HostWindowId;
     use crate::session::window::{WindowOptions, window_attributes};
 
     struct Smoke(Option<EventLoopProxy<HostEvent>>);

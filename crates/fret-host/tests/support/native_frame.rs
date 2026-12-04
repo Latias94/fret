@@ -9,7 +9,7 @@ use fret_data::{frame::SurfaceFrameInput, patch::MountedBlueprint};
 use fret_render::{DrawCmd, DrawList, MaterialId, Rect};
 
 use super::redraw_after_frame;
-use crate::dock::SurfaceId;
+use crate::SurfaceId;
 use crate::session::driver::input::redraw_after_input;
 use crate::session::{
     ClipboardService, HostApp, HostedSurface, RedrawPolicy, driver::drain_actions,
@@ -131,9 +131,9 @@ fn pointer_input_reconciles_virtual_rows_after_programmatic_scroll() {
 }
 
 #[test]
-fn transferring_a_surface_preserves_the_tree_view_rename_draft() {
+fn relayout_preserves_the_tree_view_rename_draft() {
     use crate::session::input::surface_input;
-    use fret_core::{KeyCode, KeyStroke, PointerButton, SeatId, UiAction, input::PointerCapture};
+    use fret_core::{KeyCode, KeyStroke, SeatId, UiAction};
 
     let (mut ui, mut app, input, control) = tree_view_fixture();
     let mut text = TextLayoutCache::new();
@@ -153,22 +153,16 @@ fn transferring_a_surface_preserves_the_tree_view_rename_draft() {
         ui.tree.text_edit(editor).map(|edit| edit.draft()),
         Some("Renamed")
     );
-    assert!(ui.tree.capture_pointer(PointerCapture {
-        id: PointerId::Mouse,
-        button: PointerButton::Primary,
-        target: editor,
-        pointer_lock: false,
-        cancel_on_escape: true,
-    }));
-
-    ui.suspend_for_transfer();
-    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    let tree = ui.tree.id();
+    let resized = SurfaceFrameInput::new(ui.root, ViewportMetrics::new([400.0, 320.0]), 1.0, 0.0);
+    ui.step_with_app(SURFACE, resized, &mut text, &mut app)
+        .unwrap();
+    assert_eq!(ui.tree.id(), tree);
     assert_eq!(ui.tree.focused(), Some(editor));
     assert_eq!(
         ui.tree.text_edit(editor).map(|edit| edit.draft()),
         Some("Renamed")
     );
-    surface_input(&mut ui, &InputEvent::WindowFocus(true), |_| None);
     let confirm = InputEvent::KeyDown {
         stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
         repeat: false,
@@ -550,7 +544,7 @@ fn native_host_decides_before_publishing_modal_dismissal() {
             drain_actions(
                 &mut app,
                 &mut clipboard,
-                (crate::dock::HostWindowId::PRIMARY, SURFACE),
+                (crate::HostWindowId::PRIMARY, SURFACE),
                 &mut ui,
                 Some(&down),
                 &mut response,
@@ -570,7 +564,7 @@ fn native_host_decides_before_publishing_modal_dismissal() {
             drain_actions(
                 &mut app,
                 &mut clipboard,
-                (crate::dock::HostWindowId::PRIMARY, SURFACE),
+                (crate::HostWindowId::PRIMARY, SURFACE),
                 &mut ui,
                 Some(&up),
                 &mut response,
@@ -708,7 +702,7 @@ fn external_widget_requests_one_on_demand_repaint_from_input_and_from_a_frame() 
         drain_actions(
             &mut app,
             &mut ClipboardService::default(),
-            (crate::dock::HostWindowId::PRIMARY, SURFACE),
+            (crate::HostWindowId::PRIMARY, SURFACE),
             &mut ui,
             Some(&event),
             &mut InputResponse::default(),
@@ -885,132 +879,470 @@ fn property_row_aligns_a_mixed_font_label_and_numeric_editor() {
     }
 }
 
-#[test]
-fn a_transferred_surface_retires_input_and_grafts_a_fresh_accessibility_tree() {
-    use crate::a11y::Accessibility;
-    use crate::dock::{Dockspace, HostWindowId, PresentationReceipt};
-    use crate::session::window::SurfaceCoordinates;
-    use accesskit::{Action, ActionRequest, NodeId as AccessId, Role};
-    use fret_core::{
-        ActionId, ChangeSource, PointerButton, SeatId, UiAction, input::PointerCapture,
-    };
+#[cfg(feature = "backend-cpu")]
+mod live {
+    use super::{super::Driver, *};
+    use crate::HostWindowId;
+    use crate::session::{HostBackend, HostCommand, HostConfig, HostEvent, HostSession};
+    use accesskit::{Action, ActionRequest, NodeId as AccessId};
+    use dockspace::model::{DockspaceAxis, DockspaceLayout, DockspaceNode, ItemId};
+    use fret_core::{ActionId, UiAction, UiScalePolicy, behaviors::KeepLifecycle};
+    use winit::application::ApplicationHandler;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+    use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 
-    #[derive(Default)]
-    struct ActionLog(Vec<(SurfaceId, UiAction)>);
+    const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
+    const SIBLING: SurfaceId = SurfaceId(2);
+    const UTILITY: SurfaceId = SurfaceId(3);
+    const CLICK: ActionId = ActionId(7);
 
-    impl HostApp for ActionLog {
-        fn unhandled_action(&mut self, surface: SurfaceId, action: UiAction) {
-            self.0.push((surface, action));
+    // A winit process permits only one event loop. Run the scenarios in separate sessions.
+    #[cfg_attr(any(target_os = "linux", target_os = "windows"), test)]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "windows"),
+        ignore = "requires a native desktop (X11 on Linux) and the backend-cpu feature"
+    )]
+    fn native_window_driver_regressions() {
+        struct Suite(Option<EventLoopProxy<HostEvent>>);
+
+        impl ApplicationHandler<HostEvent> for Suite {
+            fn resumed(&mut self, events: &ActiveEventLoop) {
+                let Some(proxy) = self.0.take() else { return };
+                dropped_dock_frame_keeps_pointer_and_accessibility_routes(events, &proxy);
+                Driver::<()>::native_dock_escape(events, &proxy);
+                Driver::<()>::native_close_approval(events, &proxy);
+                Driver::<()>::native_dock_ime(events, &proxy);
+                Driver::<()>::native_popup_retry(events, &proxy);
+                events.exit();
+            }
+
+            fn window_event(
+                &mut self,
+                _: &ActiveEventLoop,
+                _: winit::window::WindowId,
+                _: WindowEvent,
+            ) {
+            }
+        }
+
+        let mut builder = EventLoop::<HostEvent>::with_user_event();
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_any_thread(true).with_x11();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_any_thread(true);
+        }
+        let events = builder.build().unwrap();
+        let mut suite = Suite(Some(events.create_proxy()));
+        events.run_app(&mut suite).unwrap();
+        assert!(suite.0.is_none());
+    }
+
+    // Compile the scenarios on macOS too. AppKit requires an event loop on the process main thread.
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    const _: fn() = native_window_driver_regressions;
+
+    impl<A: HostApp> Driver<A> {
+        pub(in crate::session) fn native_test_session(root: HostedSurface) -> HostSession {
+            HostSession::new(
+                HostConfig {
+                    backend: HostBackend::Cpu,
+                    ..HostConfig::new("Fret native regression test", 800, 600)
+                },
+                root,
+            )
+        }
+
+        pub(in crate::session) fn open_native_test_window(
+            mut session: HostSession,
+            app: A,
+            events: &ActiveEventLoop,
+            proxy: &EventLoopProxy<HostEvent>,
+        ) -> Self {
+            session.proxy = Some(proxy.clone());
+            let mut driver = Self {
+                session,
+                app,
+                check_popup_lifetimes: false,
+                gpu_recovery: Default::default(),
+            };
+            driver.resumed(events);
+            assert!(driver.session.fatal.is_none(), "{:?}", driver.session.fatal);
+            driver
+        }
+
+        pub(in crate::session) fn native_test_event(
+            &mut self,
+            events: &ActiveEventLoop,
+            window: HostWindowId,
+            event: WindowEvent,
+        ) {
+            let native = self.session.windows[&window].window.id();
+            self.window_event(events, native, event);
+        }
+
+        pub(in crate::session) fn native_test_command(
+            &mut self,
+            events: &ActiveEventLoop,
+            command: HostCommand,
+        ) {
+            self.user_event(events, HostEvent::Commands(vec![command]));
+        }
+
+        pub(in crate::session) fn native_test_move(
+            &mut self,
+            events: &ActiveEventLoop,
+            point: [f32; 2],
+        ) {
+            let [x, y] = self.session.windows[&PRIMARY]
+                .input_mapping()
+                .physical_point(point);
+            self.native_test_event(
+                events,
+                PRIMARY,
+                WindowEvent::CursorMoved {
+                    device_id: DeviceId::dummy(),
+                    position: PhysicalPosition::new(f64::from(x), f64::from(y)),
+                },
+            );
+            self.flush_mouse_motion(events);
+        }
+
+        pub(in crate::session) fn native_test_button(
+            &mut self,
+            events: &ActiveEventLoop,
+            state: ElementState,
+        ) {
+            self.native_test_event(
+                events,
+                PRIMARY,
+                WindowEvent::MouseInput {
+                    device_id: DeviceId::dummy(),
+                    state,
+                    button: MouseButton::Left,
+                },
+            );
+        }
+
+        pub(in crate::session) fn drop_native_dock_candidate(
+            &mut self,
+            events: &ActiveEventLoop,
+        ) -> Vec<SurfaceId> {
+            let mut composed = None;
+            self.redraw_dock(events, |host, app, display| {
+                let dock = host.dock.as_mut().unwrap();
+                super::super::compose_dock(
+                    dock,
+                    display,
+                    host.windows.get_mut(&PRIMARY).unwrap(),
+                    &mut host.surfaces,
+                    app,
+                    &mut host.text,
+                    |_, _, _, _, _| Ok(Default::default()),
+                )?;
+                // Reject the completed composition at the renderer's presentation boundary.
+                composed = Some(
+                    display
+                        .panes()
+                        .map(|pane| dock.surface(pane.item))
+                        .collect(),
+                );
+                Ok(None)
+            })
+            .unwrap();
+            composed.expect("the driver must compose a candidate before dropping it")
         }
     }
 
-    let (mut ui, mut app, input) = fixture();
-    let mut text = TextLayoutCache::new();
-    let _ = ui
-        .step_with_app(SURFACE, input, &mut text, &mut app)
-        .unwrap();
-    ui.tree
-        .set_click_action(ui.root, Some(fret_core::ActionId(7)));
-    ui.tree
-        .node_mut(ui.root)
-        .unwrap()
-        .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
-        .unwrap();
-    assert!(ui.tree.set_focus_in(ui.root, ui.root));
-    assert!(ui.tree.capture_pointer(PointerCapture {
-        id: PointerId::Mouse,
-        button: PointerButton::Primary,
-        target: ui.root,
-        pointer_lock: true,
-        cancel_on_escape: true,
-    }));
-    let mut dock = Dockspace::default();
-    let [source, destination] = [HostWindowId::PRIMARY, HostWindowId(2)];
-    assert!(dock.register(SURFACE, source));
-    let ticket = dock.begin_presentation(SURFACE, destination).unwrap();
-    let mut bridges = [Accessibility::default(), Accessibility::default()];
-    for bridge in &mut bridges {
-        bridge.set_active(true);
+    #[derive(Default)]
+    struct App {
+        clicks: Vec<SurfaceId>,
+        presses: Vec<(SurfaceId, [f32; 2])>,
+        presentations: usize,
     }
-    let mut consumers = [Consumer::default(), Consumer::default()];
-    let coordinates = SurfaceCoordinates::new([100, 30], 1.0, 1.0);
-    consumers[0].publish(&mut bridges[0], Some(&mut ui), coordinates, &mut text);
-    consumers[1].publish(&mut bridges[1], None, coordinates, &mut text);
-    let old_tree = ui.tree_id;
-    let origin = ui.surface_origin();
-    let root_id = AccessId(ui.tree.semantics_id(ui.root));
-    assert_eq!(
-        consumers[0].tree().state().focus().unwrap().locate(),
-        (root_id, old_tree)
-    );
-    assert_eq!(consumers[1].tree().state().root().child_ids().len(), 0);
 
-    ui.tree.emit_trigger(
-        ui.root,
-        ActionId(8),
-        None,
-        ChangeSource::Programmatic,
-        SeatId::PRIMARY,
-    );
-    assert!(
-        dock.acknowledge(ticket, PresentationReceipt::Presented(destination))
-            .is_some()
-    );
-    consumers[0].publish(&mut bridges[0], None, coordinates, &mut text);
-    ui.suspend_for_transfer();
-    assert_eq!(dock.window(SURFACE), Some(destination));
-    assert_eq!(ui.surface_origin(), origin);
-    let mut delivered = ActionLog::default();
-    let mut response = InputResponse::default();
-    drain_actions(
-        &mut delivered,
-        &mut ClipboardService::default(),
-        (crate::dock::HostWindowId::PRIMARY, SURFACE),
-        &mut ui,
-        None,
-        &mut response,
-        &mut text,
-    );
-    assert!(
-        matches!(delivered.0.as_slice(), [(SURFACE, UiAction::Trigger { action: ActionId(8), surface, .. })] if *surface == origin)
-    );
-    assert_eq!(ui.tree.focused(), Some(ui.root));
-    assert!(!ui.tree.window_has_focus(ui.root));
-    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
-    assert_eq!(response.pointer_lock, Some(false));
-    let source_root = consumers[0].tree().state().root();
-    assert_eq!(source_root.role(), Role::Window);
-    assert_eq!(source_root.child_ids().len(), 0);
-    assert!(
-        consumers[0]
-            .tree()
-            .state()
-            .node_by_tree_local_id(root_id, old_tree)
-            .is_none()
-    );
-    let click = |target_tree| ActionRequest {
-        action: Action::Click,
-        target_tree,
-        target_node: root_id,
-        data: None,
+    impl HostApp for App {
+        fn intercept_input(
+            &mut self,
+            surface: SurfaceId,
+            _: &mut HostedSurface,
+            event: &InputEvent,
+        ) -> bool {
+            if let InputEvent::PointerDown { point, .. } = *event {
+                self.presses.push((surface, point));
+            }
+            false
+        }
+
+        fn unhandled_action(&mut self, surface: SurfaceId, action: UiAction) {
+            if matches!(action, UiAction::Trigger { action: CLICK, .. }) {
+                self.clicks.push(surface);
+            }
+        }
+
+        fn dock_presented(&mut self, _: HostWindowId, _: &dockspace::host::SurfaceDisplayList) {
+            self.presentations += 1;
+        }
+
+        fn on_error(&mut self, window: HostWindowId, error: &str) {
+            panic!("{window:?}: {error}");
+        }
+    }
+
+    fn button() -> HostedSurface {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.focus_mode = fret_core::FocusMode::All;
+                style.width = Length::Percent(100.0);
+                style.height = Length::Percent(100.0);
+            }),
+        );
+        tree.set_click_action(root, Some(CLICK));
+        HostedSurface::new(tree, Default::default(), Default::default(), root)
+    }
+
+    fn access_event(
+        driver: &mut Driver<App>,
+        events: &ActiveEventLoop,
+        window_event: accesskit_winit::WindowEvent,
+    ) {
+        driver.user_event(
+            events,
+            HostEvent::Accessibility(accesskit_winit::Event {
+                window_id: driver.session.windows[&PRIMARY].window.id(),
+                window_event,
+            }),
+        );
+    }
+
+    fn access_request(driver: &Driver<App>, surface: SurfaceId, action: Action) -> ActionRequest {
+        let ui = &driver.session.surfaces[&surface].0;
+        ActionRequest {
+            action,
+            target_tree: ui.tree_id,
+            target_node: AccessId(ui.tree.semantics_id(ui.root)),
+            data: None,
+        }
+    }
+
+    fn dropped_dock_frame_keeps_pointer_and_accessibility_routes(
+        events: &ActiveEventLoop,
+        proxy: &EventLoopProxy<HostEvent>,
+    ) {
+        use accesskit_winit::WindowEvent::{ActionRequested, InitialTreeRequested};
+
+        let mut session = Driver::<App>::native_test_session(button());
+        session.config.ui_scale_policy = UiScalePolicy::ContainAspect {
+            reference: [640.0, 360.0],
+        };
+        assert!(session.add_tab(SIBLING, button(), KeepLifecycle::Keep));
+        assert!(session.add_tab(UTILITY, button(), KeepLifecycle::Keep));
+        let [document, sibling, utility] =
+            [SURFACE, SIBLING, UTILITY].map(|surface| ItemId::new(surface.0));
+        session
+            .set_dockspace(
+                DockspaceLayout::single(
+                    DockspaceNode::equal_split(
+                        DockspaceAxis::Horizontal,
+                        [
+                            DockspaceNode::tabs([document, sibling]),
+                            DockspaceNode::pane(utility),
+                        ],
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
+        access_event(&mut driver, events, InitialTreeRequested);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        assert_eq!(driver.app.presentations, 1);
+
+        let dock = driver.session.dock.as_ref().unwrap();
+        let pane = dock.placement(SURFACE).unwrap();
+        let point = [pane.layout_bounds.x + 20.0, pane.layout_bounds.y + 20.0];
+        let mapping = driver.session.windows[&PRIMARY].input_mapping();
+        assert!(mapping.physical_content_rect().y > 0.0);
+        let old_click = access_request(&driver, SURFACE, Action::Click);
+        let old_focus = access_request(&driver, SURFACE, Action::Focus);
+        let utility_click = access_request(&driver, UTILITY, Action::Click);
+        let utility_focus = access_request(&driver, UTILITY, Action::Focus);
+        let sibling_click = access_request(&driver, SIBLING, Action::Click);
+        let sibling_focus = access_request(&driver, SIBLING, Action::Focus);
+
+        driver.native_test_command(events, HostCommand::Show(SIBLING));
+        driver.native_test_command(
+            events,
+            HostCommand::Zoom {
+                window: PRIMARY,
+                factor: 0.75,
+            },
+        );
+        assert_eq!(
+            driver.drop_native_dock_candidate(events),
+            [SIBLING, UTILITY]
+        );
+        assert_eq!(driver.app.presentations, 1);
+        assert_eq!(driver.session.windows[&PRIMARY].input_mapping(), mapping);
+        let [x, y] = mapping.physical_point(point);
+        driver.native_test_event(
+            events,
+            PRIMARY,
+            WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: PhysicalPosition::new(f64::from(x), f64::from(y)),
+            },
+        );
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.native_test_button(events, ElementState::Released);
+        let [(surface, [x, y])] = driver.app.presses.as_slice() else {
+            panic!("expected a single pane press: {:?}", driver.app.presses);
+        };
+        assert_eq!(*surface, SURFACE);
+        assert!(
+            (x - 20.0).abs() < 0.001 && (y - 20.0).abs() < 0.001,
+            "{x}, {y}"
+        );
+        assert_eq!(driver.app.clicks, [SURFACE]);
+
+        access_event(&mut driver, events, ActionRequested(old_click.clone()));
+        access_event(&mut driver, events, ActionRequested(utility_click));
+        access_event(&mut driver, events, ActionRequested(sibling_click.clone()));
+        assert_eq!(driver.app.clicks, [SURFACE, SURFACE, UTILITY]);
+
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        assert_eq!(driver.app.presentations, 2);
+        assert_ne!(driver.session.windows[&PRIMARY].input_mapping(), mapping);
+        access_event(&mut driver, events, ActionRequested(sibling_click));
+        access_event(&mut driver, events, ActionRequested(utility_focus));
+        assert_eq!(driver.session.windows[&PRIMARY].active, Some(UTILITY));
+        access_event(&mut driver, events, ActionRequested(old_focus));
+        access_event(&mut driver, events, ActionRequested(old_click));
+        assert_eq!(driver.session.windows[&PRIMARY].active, Some(UTILITY));
+        assert_eq!(driver.app.clicks, [SURFACE, SURFACE, UTILITY, SIBLING]);
+        access_event(&mut driver, events, ActionRequested(sibling_focus));
+        assert_eq!(driver.session.windows[&PRIMARY].active, Some(SIBLING));
+    }
+}
+
+#[test]
+fn workspace_restore_rebinds_panes_and_keeps_the_default_layout_on_legacy_json() {
+    use crate::session::{HostConfig, HostSession, gpu::GpuOwnership};
+    use dockspace::host::LogicalPaintOutcome;
+    use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId};
+    use dockspace::runtime::persistence::{DockspaceDocumentBootstrap, DockspaceDocumentId};
+    use fret_core::behaviors::KeepLifecycle;
+
+    struct App;
+    impl HostApp for App {}
+
+    fn surface() -> HostedSurface {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        HostedSurface::new(tree, Default::default(), Default::default(), root)
+    }
+
+    let session = || {
+        HostSession::with_instance(
+            HostConfig::default(),
+            surface(),
+            GpuOwnership::Owned(Default::default()),
+            None,
+        )
     };
-    assert!(!ui.accessibility_action(SURFACE, &mut app, &bridges[0], click(old_tree)));
-    assert!(!ui.accessibility_action(SURFACE, &mut app, &bridges[1], click(old_tree)));
-    let _ = ui
-        .tree
-        .dispatch(ui.root, InputEvent::WindowFocus(true), Default::default());
-    consumers[1].publish(&mut bridges[1], Some(&mut ui), coordinates, &mut text);
-    let new_tree = ui.tree_id;
-    assert_ne!(old_tree, new_tree);
-    assert_eq!(
-        consumers[1].tree().state().focus().unwrap().locate(),
-        (root_id, new_tree)
-    );
-    assert!(!ui.accessibility_action(SURFACE, &mut app, &bridges[1], click(old_tree)));
-    assert!(ui.accessibility_action(SURFACE, &mut app, &bridges[1], click(new_tree)));
+    let [old_preview, preview] = [SurfaceId(2), SurfaceId(42)];
+    let mut original = session();
+    assert!(original.add_tab(old_preview, surface(), KeepLifecycle::Keep));
+    let document = || {
+        let mut bootstrap =
+            DockspaceDocumentBootstrap::new(DockspaceDocumentId::from_name("test-editor"));
+        let editor_item = bootstrap.ensure_item("editor").unwrap();
+        let preview_item = bootstrap.ensure_item("preview").unwrap();
+        let tabs =
+            DockspaceNode::tabs_with_selection([editor_item, preview_item], Some(preview_item))
+                .unwrap();
+        let layout = DockspaceLayout::single(tabs).unwrap();
+        (bootstrap, layout, editor_item, preview_item)
+    };
+    let (bootstrap, layout, editor_item, preview_item) = document();
+    assert_eq!(preview_item.get(), old_preview.0);
     assert!(
-        matches!(ui.tree.pending_actions(), [UiAction::Trigger { action: ActionId(7), surface, .. }] if *surface == origin)
+        original
+            .set_dockspace_document(layout, bootstrap, [(editor_item, SURFACE)])
+            .is_err()
     );
+    let (bootstrap, layout, editor_item, preview_item) = document();
+    original
+        .set_dockspace_document(
+            layout,
+            bootstrap,
+            [(editor_item, SURFACE), (preview_item, old_preview)],
+        )
+        .unwrap();
+    let saved = original.snapshot_workspace().unwrap();
+
+    let mut restored = session();
+    assert!(restored.add_tab(old_preview, surface(), KeepLifecycle::Keep));
+    assert!(restored.add_tab(preview, surface(), KeepLifecycle::Keep));
+    restored
+        .set_dockspace(
+            DockspaceLayout::single(DockspaceNode::pane(ItemId::new(SURFACE.0))).unwrap(),
+        )
+        .unwrap();
+    let lookup = |key: &str| match key {
+        "editor" => Some(SURFACE),
+        "preview" => Some(preview),
+        _ => None,
+    };
+    for version in [1, 2] {
+        let old = serde_json::json!({
+            "schema_version": version,
+            "windows": [{
+                "mode": "windowed",
+                "size": [800, 600],
+                "active": "preview",
+                "layout": {"kind": "tabs", "panels": ["editor", "preview"], "active": "preview"},
+            }],
+        });
+        assert!(
+            restored
+                .restore_dockspace_document(old.to_string().as_bytes(), lookup)
+                .is_err()
+        );
+        assert_eq!(restored.dock.as_ref().unwrap().open_surfaces(), [SURFACE]);
+    }
+    restored.restore_dockspace_document(&saved, lookup).unwrap();
+
+    let dock = restored.dock.as_mut().unwrap();
+    let LogicalPaintOutcome::Ready {
+        payload,
+        presentation,
+        ..
+    } = dock
+        .prepare(&App, &mut restored.text, [800.0, 600.0], 1.0)
+        .unwrap()
+    else {
+        panic!("restored workspace should be paintable")
+    };
+    let mapping = crate::session::SurfaceCoordinates::new([800, 600], 1.0, 1.0).mapping();
+    assert!(
+        dock.publish(&payload, presentation, mapping, true)
+            .unwrap()
+            .0
+    );
+    assert_eq!(dock.open_surfaces(), [SURFACE, preview]);
+    assert!(dock.placement(preview).is_some());
+    assert!(dock.placement(old_preview).is_none());
+    assert!(dock.placement(SURFACE).is_none());
+    assert!(restored.window_for_surface(old_preview).is_none());
 }
 
 #[derive(Default)]
@@ -1027,6 +1359,12 @@ impl Consumer {
         coordinates: crate::session::SurfaceCoordinates,
         text: &mut TextLayoutCache,
     ) {
+        crate::session::window::publish_accessibility(bridge, ui, coordinates, text, |produce| {
+            self.deliver(produce());
+        });
+    }
+
+    fn deliver(&mut self, update: accesskit::TreeUpdate) {
         use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
         struct IgnoreChanges;
         impl TreeChangeHandler for IgnoreChanges {
@@ -1035,15 +1373,12 @@ impl Consumer {
             fn focus_moved(&mut self, _: Option<&NodeRef<'_>>, _: Option<&NodeRef<'_>>) {}
             fn node_removed(&mut self, _: &NodeRef<'_>) {}
         }
-        crate::session::window::publish_accessibility(bridge, ui, coordinates, text, |produce| {
-            let update = produce();
-            self.updates += 1;
-            if let Some(tree) = &mut self.tree {
-                tree.update_and_process_changes(update, &mut IgnoreChanges);
-            } else {
-                self.tree = Some(Tree::new(update, true));
-            }
-        });
+        self.updates += 1;
+        if let Some(tree) = &mut self.tree {
+            tree.update_and_process_changes(update, &mut IgnoreChanges);
+        } else {
+            self.tree = Some(Tree::new(update, true));
+        }
     }
 
     fn tree(&self) -> &accesskit_consumer::Tree {

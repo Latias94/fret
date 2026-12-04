@@ -1,10 +1,3 @@
-use std::collections::HashMap;
-
-use fret_host::dock::{
-    DockEdge, DockPlacement, Dockspace, HostWindowId, PresentationReceipt, SavedWorkspaceLayout,
-    SplitAxis, SurfaceId, WORKSPACE_LAYOUT_SCHEMA_VERSION, WindowGeometry, WindowMode,
-    WorkspaceLayout, WorkspaceLayoutError,
-};
 use fret_render::{Corners, MaterialId, NineSliceInsets, Rect, UvRect};
 
 #[test]
@@ -36,162 +29,114 @@ fn render_values_round_trip_with_named_geometry_and_material_identity() {
     );
 }
 
-#[test]
-fn workspace_json_restores_committed_splits_tabs_and_window_geometry_with_fresh_ids() {
-    let primary = HostWindowId::PRIMARY;
-    let preview_window = HostWindowId(11);
-    let output_window = HostWindowId(23);
-    let editor = SurfaceId(10);
-    let scene = SurfaceId(12);
-    let inspector = SurfaceId(15);
-    let preview = SurfaceId(21);
-    let output = SurfaceId(42);
+#[cfg(not(target_arch = "wasm32"))]
+mod docking {
+    use dockspace::geometry::LogicalRect;
+    use dockspace::host::{LogicalHost, LogicalPaintOutcome, SurfaceMetrics};
+    use dockspace::model::{
+        DockspaceAxis, DockspaceLayout, DockspaceNode, DockspaceRootLayout, DockspaceSurfaceLayout,
+        RootId, SurfaceId,
+    };
+    use dockspace::policy::DockPolicy;
+    use dockspace::runtime::persistence::{
+        DockspaceDocumentBootstrap, DockspaceDocumentId, DockspacePersistenceErrorKind,
+    };
+    use dockspace::runtime::{DockspaceSession, paint::SurfacePresentationResult};
 
-    let mut dock = Dockspace::default();
-    assert!(dock.register(editor, primary));
-    let split = dock
-        .begin_presentations_at(
-            &[scene, inspector],
-            primary,
-            DockPlacement::Split {
-                anchor: editor,
-                edge: DockEdge::Right,
-                ratio: 0.25,
-            },
-        )
+    const PRIMARY: SurfaceId = SurfaceId::new(1);
+
+    #[test]
+    fn document_json_restores_selected_tabs_and_contained_panes_by_external_key() {
+        let document = DockspaceDocumentId::from_name("fret-host-test-workspace");
+        let mut bootstrap = DockspaceDocumentBootstrap::new(document);
+        let editor = bootstrap.ensure_item("editor").unwrap();
+        let preview = bootstrap.ensure_item("preview").unwrap();
+        let inspector = bootstrap.ensure_item("inspector").unwrap();
+        let output = bootstrap.ensure_item("output").unwrap();
+        let layout = DockspaceLayout::new([DockspaceSurfaceLayout::new(
+            PRIMARY,
+            DockspaceRootLayout::new(
+                RootId::new(1),
+                DockspaceNode::split(
+                    DockspaceAxis::Horizontal,
+                    [
+                        (
+                            DockspaceNode::tabs_with_selection([editor, preview], Some(preview))
+                                .unwrap(),
+                            3.0,
+                        ),
+                        (DockspaceNode::tabs([inspector, output]), 1.0),
+                    ],
+                )
+                .unwrap(),
+            ),
+        )])
         .unwrap();
-    assert!(
-        dock.acknowledge(split, PresentationReceipt::Presented(primary))
-            .is_some()
-    );
-    assert!(dock.set_split_ratio(primary, &[], 0.625));
-    assert!(dock.activate(primary, inspector));
-    for (surface, window) in [(output, output_window), (preview, preview_window)] {
-        let ticket = dock.begin_presentation(surface, window).unwrap();
-        assert!(
-            dock.acknowledge(ticket, PresentationReceipt::Presented(window))
-                .is_some()
+        let mut policy = DockPolicy::default();
+        policy.set_allow_contained_floating(true);
+        let session =
+            DockspaceSession::from_persistent_layout(layout, policy.clone(), bootstrap).unwrap();
+        let mut host = LogicalHost::new(session).unwrap();
+        let mut metrics = SurfaceMetrics::new(LogicalRect::new(0.0, 0.0, 900.0, 600.0).unwrap());
+        let LogicalPaintOutcome::Ready { presentation, .. } =
+            host.paint_display_list(PRIMARY, &mut metrics).unwrap()
+        else {
+            panic!("initial logical workspace should be paintable")
+        };
+        host.finish_presentation(presentation, SurfacePresentationResult::Presented)
+            .unwrap();
+        let mut frame = host.session_mut().begin_host_frame().unwrap();
+        frame.float_item_current(output, PRIMARY).unwrap();
+        frame.commit().unwrap();
+        let json = host.session_mut().save_document_json().unwrap();
+
+        let recognized = |id, key: &str| {
+            id == document && matches!(key, "editor" | "preview" | "inspector" | "output")
+        };
+        let restored = DockspaceSession::from_document_json(&json, policy, recognized).unwrap();
+        for (key, item) in [
+            ("editor", editor),
+            ("preview", preview),
+            ("inspector", inspector),
+            ("output", output),
+        ] {
+            assert_eq!(restored.item_id_for_external_key(key), Some(item));
+            assert_eq!(restored.external_key_for_item(item), Some(key));
+        }
+        assert_eq!(restored.next_document_generation(), Some(1));
+
+        let mut restored = LogicalHost::new(restored).unwrap();
+        let LogicalPaintOutcome::Ready {
+            payload,
+            presentation,
+            ..
+        } = restored.paint_display_list(PRIMARY, &mut metrics).unwrap()
+        else {
+            panic!("restored logical workspace should be paintable")
+        };
+        assert_eq!(
+            payload.panes().map(|pane| pane.item).collect::<Vec<_>>(),
+            [preview, inspector, output]
+        );
+        assert_eq!(payload.contained_frames().count(), 1);
+        assert_eq!(payload.splitters().count(), 1);
+        restored
+            .finish_presentation(presentation, SurfacePresentationResult::Presented)
+            .unwrap();
+    }
+
+    #[test]
+    fn future_workspace_version_is_a_typed_restore_error() {
+        let future = format!("[{}, {{}}]", u32::MAX);
+        let error = DockspaceSession::from_document_json(
+            future.as_bytes(),
+            DockPolicy::default(),
+            |_, _| panic!("unsupported documents should be rejected before key recognition"),
+        )
+        .expect_err("future documents must be rejected");
+        assert_eq!(
+            error.kind(),
+            DockspacePersistenceErrorKind::UnsupportedVersion
         );
     }
-    let _pending = dock
-        .begin_presentation(inspector, HostWindowId(99))
-        .unwrap();
-
-    let panels = HashMap::from([
-        (editor, "editor"),
-        (scene, "scene"),
-        (inspector, "inspector"),
-        (preview, "preview"),
-        (output, "output"),
-    ]);
-    let geometry = HashMap::from([
-        (
-            primary,
-            WindowGeometry {
-                mode: WindowMode::Windowed,
-                size: [1280, 720],
-                position: Some([-1000, 60]),
-            },
-        ),
-        (
-            preview_window,
-            WindowGeometry {
-                mode: WindowMode::Maximized,
-                size: [800, 600],
-                position: None,
-            },
-        ),
-        (
-            output_window,
-            WindowGeometry {
-                mode: WindowMode::Fullscreen,
-                size: [1920, 1080],
-                position: Some([1900, 0]),
-            },
-        ),
-    ]);
-    let saved = dock.snapshot(
-        |surface| panels.get(&surface).copied(),
-        |window| geometry[&window],
-    );
-    let json = serde_json::to_string(&saved).unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&json).unwrap(),
-        serde_json::json!({
-            "schema_version": WORKSPACE_LAYOUT_SCHEMA_VERSION,
-            "windows": [
-                {"mode": "windowed", "size": [1280, 720], "position": [-1000, 60], "active": "inspector", "layout": {
-                    "kind": "split", "axis": "horizontal", "ratio": 0.625,
-                    "first": {"kind": "tabs", "panels": ["editor"], "active": "editor"},
-                    "second": {"kind": "tabs", "panels": ["scene", "inspector"], "active": "inspector"}
-                }},
-                {"mode": "maximized", "size": [800, 600], "active": "preview", "layout": {
-                    "kind": "tabs", "panels": ["preview"], "active": "preview"
-                }},
-                {"mode": "fullscreen", "size": [1920, 1080], "position": [1900, 0], "active": "output", "layout": {
-                    "kind": "tabs", "panels": ["output"], "active": "output"
-                }}
-            ]
-        })
-    );
-
-    let decoded = serde_json::from_str(&json).unwrap();
-    let panels = HashMap::from([
-        ("editor", SurfaceId(110)),
-        ("scene", SurfaceId(112)),
-        ("inspector", SurfaceId(115)),
-        ("preview", SurfaceId(121)),
-        ("output", SurfaceId(142)),
-    ]);
-    let mut restored = Dockspace::default();
-    let windows = restored
-        .restore(&decoded, |key| panels.get(key).copied(), &[])
-        .unwrap();
-    assert_eq!(
-        windows,
-        [
-            (primary, geometry[&primary]),
-            (HostWindowId(2), geometry[&preview_window]),
-            (HostWindowId(3), geometry[&output_window]),
-        ]
-    );
-    assert_eq!(
-        restored.layout(primary),
-        Some(&WorkspaceLayout::Split {
-            axis: SplitAxis::Horizontal,
-            ratio: 0.625,
-            first: Box::new(WorkspaceLayout::Tabs {
-                surfaces: vec![panels["editor"]],
-                active: Some(panels["editor"])
-            }),
-            second: Box::new(WorkspaceLayout::Tabs {
-                surfaces: vec![panels["scene"], panels["inspector"]],
-                active: Some(panels["inspector"])
-            }),
-        })
-    );
-    assert_eq!(restored.active_surface(primary), Some(panels["inspector"]));
-    assert_eq!(restored.window(panels["preview"]), Some(HostWindowId(2)));
-    assert_eq!(restored.window(panels["output"]), Some(HostWindowId(3)));
-    assert_eq!(restored.window(inspector), None);
-    assert!(!restored.is_admitted(preview_window));
-    assert!(!restored.is_admitted(output_window));
-}
-
-#[test]
-fn future_workspace_version_is_a_typed_restore_error() {
-    let version = WORKSPACE_LAYOUT_SCHEMA_VERSION + 1;
-    let future: SavedWorkspaceLayout = serde_json::from_value(serde_json::json!({
-        "schema_version": version, "windows": []
-    }))
-    .unwrap();
-    let mut dock = Dockspace::default();
-    assert_eq!(
-        dock.restore(&future, |_| None, &[]),
-        Err(WorkspaceLayoutError::UnsupportedVersion {
-            found: version,
-            supported: WORKSPACE_LAYOUT_SCHEMA_VERSION,
-        })
-    );
-    assert!(dock.register(SurfaceId::ROOT, HostWindowId::PRIMARY));
 }

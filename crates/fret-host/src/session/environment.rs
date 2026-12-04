@@ -1,4 +1,4 @@
-use fret_core::layout::Edges;
+use fret_core::layout::{Edges, RootSizing, ViewportMetrics};
 use fret_data::{
     Breakpoints, ColorScheme, SurfaceEnvironment, frame::SurfaceFrameInput,
     i18n::document_direction,
@@ -6,7 +6,7 @@ use fret_data::{
 use winit::window::{Theme, Window};
 
 use super::{HostApp, HostedSurface, SurfaceCoordinates};
-use crate::dock::SurfaceId;
+use crate::SurfaceId;
 
 #[cfg(any(target_os = "linux", test))]
 mod portal;
@@ -70,8 +70,22 @@ impl HostEnvironment {
         let mut preferences = self.clone();
         app.environment(surface, &mut preferences);
         let mapping = coordinates.mapping_with_safe_area(preferences.safe_area);
-        *input = input.with_mapping(mapping);
-        let mut environment = SurfaceEnvironment::for_mapping(mapping)
+        let environment = if input.root_sizing == RootSizing::Pane {
+            input.mapping().map_or_else(
+                || {
+                    SurfaceEnvironment::new(
+                        ViewportMetrics::new(input.viewport.size),
+                        mapping.dpi(),
+                        mapping.scale(),
+                    )
+                },
+                SurfaceEnvironment::for_mapping,
+            )
+        } else {
+            *input = input.with_mapping(mapping);
+            SurfaceEnvironment::for_mapping(mapping)
+        };
+        let mut environment = environment
             .with_breakpoints(preferences.breakpoints)
             .with_font_scale(preferences.text_scale_factor);
         environment.color_scheme = Some(match preferences.theme {

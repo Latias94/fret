@@ -11,7 +11,7 @@ use winit::event_loop::EventLoopProxy;
 
 use super::window::WindowGpu;
 use super::{HostApp, HostBackend, HostError, HostEvent, HostSession};
-use crate::dock::records;
+use crate::records;
 
 #[derive(Debug, Default)]
 struct DeviceStatus {

@@ -27,7 +27,8 @@ GPU pass and presentation run outside this measurement.
 GPU texture into the viewport and uses the modular workbench APIs for everyday editing tasks.
 [Editor layout](../examples/editor.fret) | [Studio registry](../registries/fret-ui-studio)
 
-- `fret-dock` provides five-way dock targets and native window tear-out and dock-back.
+- `dockspace` provides tabs, split targets, and floating panes within the primary window.
+  `fret-dockspace` connects the layout to retained Fret panes and text measurement.
 - `TreeOutliner` supports filtering and inline rename. The virtualized `LogConsole` handles
   100,000 entries with recycled rows.
 - `fret-inspector` provides reflected multi-select scrubbing, HDR/OKHSL color picking, four

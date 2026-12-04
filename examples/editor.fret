@@ -70,7 +70,6 @@ template "EditorWorkspace" {
                 }
             }
         }
-        use "studio::DockTabBar" tabs="{editor.dock_tabs}" active="{editor.dock_active}" on_close="editor.close_tab"
         use "studio::SplitPanel" id=workspace-split height=0 min-height=0 flex-grow=1 bind:value="{editor_left_ratio}" reset_ratio=0.20 \
             min_first=152 min_second=522 label="Resize Outliner" {
             slot first {
@@ -125,10 +124,8 @@ template "EditorWorkspace" {
 
 template "EditorConsole" {
     box class=screen id=console {
-        use "studio::DockTabBar" tabs="{editor.dock_tabs}" active="{editor.dock_active}" on_close="editor.close_tab" {
-            slot tools {
-                button id=console_window class=button label="{editor.window_action}" on-click="editor.window"
-            }
+        box class=toolbar {
+            button id=console_window class=button label="{editor.window_action}" on-click="editor.window"
         }
         use "studio::LogConsole" id=editor-log height=0 min-height=0 flex-grow=1 label="Log Console" count="{editor.log_count}" \
             collapsible=#true severity_counts="{editor.log_severity_counts}" new_count="{editor.log_new_count}" \
@@ -145,12 +142,10 @@ template "EditorConsole" {
 
 template "EditorPreview" {
     box class=screen id=preview {
-        use "studio::DockTabBar" tabs="{editor.dock_tabs}" active="{editor.dock_active}" on_close="editor.close_tab" {
-            slot tools {
-                button id=preview_window class=button label="{editor.preview_window_action}" on-click="editor.preview_window"
-            }
+        box class=toolbar {
+            button id=preview_window class=button label="{editor.preview_window_action}" on-click="editor.preview_window"
         }
-        host_slot id=preview_fields class=panel
+        host_slot id=preview_fields class=panel height=0 flex-grow=1
         use "studio::StatusBar" id=preview-status label="{editor.preview_status}" tone=info
     }
 }

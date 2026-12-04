@@ -258,7 +258,7 @@ fn destroying_surface_delivers_final_mount_delta_while_owners_are_live() {
             &mut app,
             &mut clipboard,
             &mut surfaces,
-            (crate::dock::HostWindowId::PRIMARY, SURFACE),
+            (crate::HostWindowId::PRIMARY, SURFACE),
             &mut text,
         );
         assert!(app.final_delta.is_none());
@@ -270,7 +270,7 @@ fn destroying_surface_delivers_final_mount_delta_while_owners_are_live() {
         &mut app,
         &mut clipboard,
         &mut surfaces,
-        (crate::dock::HostWindowId::PRIMARY, SURFACE),
+        (crate::HostWindowId::PRIMARY, SURFACE),
         &mut text,
     );
     assert!(!surfaces.contains_key(&SURFACE));
@@ -280,7 +280,7 @@ fn destroying_surface_delivers_final_mount_delta_while_owners_are_live() {
         &mut app,
         &mut clipboard,
         &mut surfaces,
-        (crate::dock::HostWindowId::PRIMARY, SURFACE),
+        (crate::HostWindowId::PRIMARY, SURFACE),
         &mut text,
     );
 }

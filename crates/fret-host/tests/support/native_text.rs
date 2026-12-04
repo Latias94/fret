@@ -81,7 +81,78 @@ fn native_ime_sends_only_changes_to_the_window() {
     );
     assert!(cache.invalidate_cursor_area());
     assert_eq!(sync(&mut cache, Some(query.clone()), 2.0), [moved]);
-    assert!(sync(&mut cache, Some(query), 2.0).is_empty());
+    assert!(sync(&mut cache, Some(query.clone()), 2.0).is_empty());
+
+    let coordinates = SurfaceCoordinates::new([200, 100], 2.0, 1.0).with_policy(
+        fret_core::UiScalePolicy::ContainAspect {
+            reference: [100.0, 100.0],
+        },
+        fret_core::UiScaleSnap::Continuous,
+    );
+    let mut calls = Vec::new();
+    cache.sync_for_window(Some(query), coordinates.mapping(), |call| calls.push(call));
+    assert_eq!(calls, [CursorArea([28.0, 4.0, 0.5, 6.0])]);
+}
+
+#[test]
+fn native_ime_fences_events_when_the_editor_changes_in_the_same_pane() {
+    use crate::SurfaceId;
+    use winit::event::Ime;
+
+    let mut tree = UiTree::new();
+    let first = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let second = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let mapping = SurfaceCoordinates::new([240, 60], 1.0, 1.0).mapping();
+    let mut cache = ImeCache::default();
+    let sync = |cache: &mut ImeCache, node, x| {
+        let mut updates = Vec::new();
+        cache.sync_target(
+            Some((SurfaceId::ROOT, tree.id(), node)),
+            Some(ImeQuery {
+                node,
+                cursor_area: Rect::new(x, 8.0, 1.0, 12.0),
+                purpose: ImePurpose::Normal,
+                marked_range_utf16: None,
+            }),
+            mapping,
+            |update| updates.push(update),
+        );
+        updates
+    };
+    let preedit = Ime::Preedit("中".into(), Some((0, 3)));
+    let commit = Ime::Commit("中".into());
+
+    assert_eq!(
+        sync(&mut cache, first, 4.0),
+        [
+            ImeUpdate::Allowed(true),
+            ImeUpdate::CursorArea([4.0, 8.0, 1.0, 12.0])
+        ]
+    );
+    assert!(!cache.accepts_event(&Ime::Enabled));
+    assert!(cache.accepts_event(&preedit));
+
+    assert_eq!(
+        sync(&mut cache, second, 4.0),
+        [
+            ImeUpdate::Allowed(false),
+            ImeUpdate::Allowed(true),
+            ImeUpdate::CursorArea([4.0, 8.0, 1.0, 12.0])
+        ]
+    );
+    assert!(!cache.accepts_event(&preedit));
+    assert!(!cache.accepts_event(&commit));
+    assert!(!cache.accepts_event(&Ime::Disabled));
+    assert!(!cache.accepts_event(&Ime::Enabled));
+    assert!(cache.accepts_event(&preedit));
+    assert!(sync(&mut cache, second, 4.0).is_empty());
+
+    assert_eq!(
+        sync(&mut cache, second, 12.0),
+        [ImeUpdate::CursorArea([12.0, 8.0, 1.0, 12.0])]
+    );
+    assert!(sync(&mut cache, second, 12.0).is_empty());
+    assert!(cache.accepts_event(&commit));
 }
 
 #[test]
@@ -113,48 +184,162 @@ fn native_ime_restores_the_same_candidate_area_after_refocus() {
     assert_eq!(sync(&ui), first);
 }
 
-#[test]
-fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_area() {
-    use crate::dock::{
-        Dockspace, HandoffPolicy, HostWindowId, PresentationReceipt, SurfaceId, SurfaceMoveReceipt,
-    };
-    use crate::session::input::ime_input;
-    use fret_core::{CommitPolicy, PathId, UiScalePolicy, UiScaleSnap, WriteBinding};
-    use fret_data::frame::SurfaceFrameInput;
-    use winit::event::Ime;
+#[cfg(feature = "backend-cpu")]
+impl crate::session::driver::Driver<()> {
+    pub(in crate::session) fn native_dock_ime(
+        events: &winit::event_loop::ActiveEventLoop,
+        proxy: &winit::event_loop::EventLoopProxy<crate::session::HostEvent>,
+    ) {
+        use crate::session::{HostApp, HostCommand, driver::Driver};
+        use crate::{HostWindowId, SurfaceId};
+        use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId};
+        use fret_core::{
+            CommitPolicy, PathId, UiScalePolicy, WriteBinding, behaviors::KeepLifecycle,
+        };
+        use winit::event::{Ime, WindowEvent};
 
-    struct App;
-    impl crate::session::HostApp for App {}
+        const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
+        const DOCUMENT: SurfaceId = SurfaceId::ROOT;
+        const OTHER: SurfaceId = SurfaceId(2);
 
-    let surface = SurfaceId::ROOT;
-    let [docked, floating] = [HostWindowId::PRIMARY, HostWindowId(2)];
-    let mut dock = Dockspace::default();
-    assert!(dock.register(surface, docked));
-    let (mut ui, mut text) = editor();
-    let node = ui.root;
-    assert!(
-        text.register_font_bytes(include_bytes!(
-            "../../../fret-wgpu/tests/fixtures/atlas_cjk.otf"
-        )) > 0
-    );
-    ui.tree.set_write_bindings(
-        node,
-        &[(
-            "value".into(),
-            WriteBinding {
-                path: PathId(1),
-                commit: CommitPolicy::Enter,
+        struct App;
+        impl HostApp for App {
+            fn on_error(&mut self, window: HostWindowId, error: &str) {
+                panic!("{window:?}: {error}");
+            }
+        }
+
+        fn assert_cursor_area(driver: &mut Driver<App>) -> [f64; 4] {
+            let window = &driver.session.windows[&PRIMARY];
+            let pane = window.pane_placement.unwrap();
+            let mapping = window.input_mapping();
+            let ui = &driver.session.surfaces[&DOCUMENT].0;
+            let local = ui
+                .tree
+                .ime_query(ui.root, &mut driver.session.text)
+                .unwrap()
+                .cursor_area;
+            let physical = mapping
+                .physical_rect(local.translated([pane.layout_bounds.x, pane.layout_bounds.y]));
+            let expected = [physical.x, physical.y, physical.width, physical.height]
+                .map(|value| f64::from(value) / f64::from(mapping.dpi()));
+            let actual = window
+                .ime
+                .last_sent_ime_area
+                .expect("native candidate area");
+            for (sent, expected) in actual.into_iter().zip(expected) {
+                assert!(
+                    (sent - expected).abs() < 0.001,
+                    "{actual:?} should match {expected}"
+                );
+            }
+            actual
+        }
+
+        let (mut ui, _) = editor();
+        let (node, tree_id) = (ui.root, ui.tree.id());
+        ui.tree.set_write_bindings(
+            node,
+            &[(
+                "value".into(),
+                WriteBinding {
+                    path: PathId(1),
+                    commit: CommitPolicy::Enter,
+                },
+            )],
+        );
+        let mut session = Driver::<App>::native_test_session(ui);
+        session.config.ui_scale_policy = UiScalePolicy::ContainAspect {
+            reference: [640.0, 360.0],
+        };
+        let text = session.text_cache_mut();
+        assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+        assert!(
+            text.register_font_bytes(include_bytes!(
+                "../../../fret-wgpu/tests/fixtures/atlas_cjk.otf"
+            )) > 0
+        );
+        assert!(session.add_tab(OTHER, editor().0, KeepLifecycle::Keep));
+        session
+            .set_dockspace(
+                DockspaceLayout::single(DockspaceNode::tabs([
+                    ItemId::new(DOCUMENT.0),
+                    ItemId::new(OTHER.0),
+                ]))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut driver = Driver::open_native_test_window(session, App, events, proxy);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        if driver.session.windows[&PRIMARY].active != Some(DOCUMENT) {
+            let pane = driver
+                .session
+                .dock
+                .as_ref()
+                .unwrap()
+                .placement(DOCUMENT)
+                .unwrap();
+            driver.native_test_move(
+                events,
+                [pane.layout_bounds.x + 8.0, pane.layout_bounds.y + 8.0],
+            );
+            driver.native_test_button(events, winit::event::ElementState::Pressed);
+            driver.native_test_button(events, winit::event::ElementState::Released);
+        }
+        driver.native_test_event(events, PRIMARY, WindowEvent::Focused(true));
+        let ui = &mut driver.session.surfaces.get_mut(&DOCUMENT).unwrap().0;
+        assert!(ui.tree.set_text_selection_utf16(node, [10, 10]));
+        driver.native_test_event(events, PRIMARY, WindowEvent::Ime(Ime::Enabled));
+        driver.native_test_event(
+            events,
+            PRIMARY,
+            WindowEvent::Ime(Ime::Commit(" draft".into())),
+        );
+        let ui = &mut driver.session.surfaces.get_mut(&DOCUMENT).unwrap().0;
+        assert!(ui.tree.set_text_selection_utf16(node, [5, 0]));
+        driver.native_test_event(
+            events,
+            PRIMARY,
+            WindowEvent::Ime(Ime::Preedit("中午".into(), Some((3, 6)))),
+        );
+        let before = driver.session.windows[&PRIMARY].pane_placement.unwrap();
+        let old_area = assert_cursor_area(&mut driver);
+        assert_eq!(
+            driver.session.surfaces[&DOCUMENT]
+                .0
+                .tree
+                .marked_range_utf16(node),
+            Some(Utf16Range::new(0, 2))
+        );
+
+        driver.native_test_command(events, HostCommand::FloatPane(DOCUMENT));
+        driver.native_test_command(
+            events,
+            HostCommand::Zoom {
+                window: PRIMARY,
+                factor: 0.75,
             },
-        )],
-    );
-    let dispatch = |ui: &mut HostedSurface, event| surface_input(ui, &event, |_| None);
-    assert!(dispatch(&mut ui, InputEvent::TextCommit(" draft".into())).consumed);
-    assert!(ui.tree.set_text_selection_utf16(node, [5, 0]));
-    let preedit = Ime::Preedit("中午".into(), Some((3, 6)));
-    assert!(dispatch(&mut ui, ime_input(preedit.clone()).unwrap()).consumed);
-    let verify_edit = |ui: &HostedSurface| {
+        );
+        assert!(
+            driver
+                .drop_native_dock_candidate(events)
+                .contains(&DOCUMENT)
+        );
+        assert_eq!(
+            driver.session.windows[&PRIMARY].pane_placement,
+            Some(before)
+        );
+        assert_eq!(
+            driver.session.windows[&PRIMARY].ime.last_sent_ime_area,
+            Some(old_area)
+        );
+
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        let floating = driver.session.windows[&PRIMARY].pane_placement.unwrap();
+        assert_ne!(floating.layout_bounds, before.layout_bounds);
+        let ui = &driver.session.surfaces[&DOCUMENT].0;
+        assert_eq!(ui.tree.id(), tree_id);
         assert_eq!(ui.tree.focused(), Some(node));
-        assert!(ui.tree.is_text_editing(node));
         assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "中午 beta draft");
         assert_eq!(
             ui.tree.selected_range_utf16(node),
@@ -164,166 +349,34 @@ fn native_transfer_releases_ime_and_restores_preedit_selection_and_candidate_are
             ui.tree.marked_range_utf16(node),
             Some(Utf16Range::new(0, 2))
         );
-        assert!(ui.tree.pending_actions().is_empty());
-    };
-    verify_edit(&ui);
+        let floating_area = assert_cursor_area(&mut driver);
+        assert_ne!(floating_area, old_area);
 
-    let coordinates = [
-        SurfaceCoordinates::new([240, 60], 1.0, 1.0),
-        SurfaceCoordinates::new([520, 340], 2.0, 0.75).with_policy(
-            UiScalePolicy::ContainAspect {
-                reference: [260.0, 120.0],
-            },
-            UiScaleSnap::Continuous,
-        ),
-    ];
-    let sync = |ui: &HostedSurface, cache: &mut ImeCache, coords, text: &mut TextLayoutCache| {
-        let mut calls = Vec::new();
-        cache.sync_for_window(ui.tree.ime_query(node, text), coords, |event| {
-            calls.push(event)
-        });
-        calls
-    };
-    let mut caches = [ImeCache::default(), ImeCache::default()];
-    assert!(matches!(
-        sync(&ui, &mut caches[0], coordinates[0], &mut text).as_slice(),
-        [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(_)]
-    ));
-    assert!(!caches[0].accepts_event(&Ime::Enabled));
-    assert!(caches[0].accepts_event(&preedit));
-
-    let mut initial_tree_id = ui.tree_id;
-    for (from, to, destination, scale, [x, y]) in [
-        (0, 1, floating, 0.75, [32.5, 40.0]),
-        (1, 0, docked, 1.0, [0.0, 0.0]),
-    ] {
-        let source = dock.window(surface).unwrap();
-        let ticket = dock.begin_presentation(surface, destination).unwrap();
-        assert!(dock.transferring_from(source, surface));
+        driver.native_test_command(events, HostCommand::DockPane(DOCUMENT));
         assert!(
-            caches[from]
-                .input_event(Ime::Preedit(String::new(), None), true)
-                .is_none()
+            driver
+                .drop_native_dock_candidate(events)
+                .contains(&DOCUMENT)
         );
-        verify_edit(&ui);
-
-        let (_, handoffs) = dock
-            .acknowledge_with_handoffs(ticket, PresentationReceipt::Presented(destination))
-            .unwrap();
         assert_eq!(
-            handoffs,
-            [SurfaceMoveReceipt {
-                surface,
-                source,
-                target: destination,
-                policy: HandoffPolicy::TransferComposition,
-            }]
+            driver.session.windows[&PRIMARY].ime.last_sent_ime_area,
+            Some(floating_area)
         );
-        let mut source_updates = Vec::new();
-        caches[from].sync_for_window(None, coordinates[from], |event| source_updates.push(event));
-        assert_eq!(source_updates, [ImeUpdate::Allowed(false)]);
-        assert!(!caches[from].accepts_event(&Ime::Disabled));
-        assert!(!caches[from].accepts_event(&Ime::Commit("late".into())));
-        ui.suspend_for_transfer();
-        assert_ne!(ui.tree_id, initial_tree_id);
-        initial_tree_id = ui.tree_id;
-        assert_eq!(dock.window(surface), Some(destination));
-        assert!(ui.tree.ime_query(node, &mut text).is_none());
-        let mapping = coordinates[to].mapping();
-        let input = SurfaceFrameInput::new(node, mapping.into(), mapping.scale(), 0.0)
-            .with_mapping(mapping);
-        ui.layout_with_app(surface, input, &mut text, &mut App);
-        dispatch(&mut ui, InputEvent::WindowFocus(true));
-        verify_edit(&ui);
-
-        let rect = ui.tree.ime_query(node, &mut text).unwrap().cursor_area;
-        assert!(rect.width > 0.0 && rect.height > 0.0);
-        let area = ImeUpdate::CursorArea([
-            f64::from(rect.x) * scale + x,
-            f64::from(rect.y) * scale + y,
-            f64::from(rect.width) * scale,
-            f64::from(rect.height) * scale,
-        ]);
-        let calls = sync(&ui, &mut caches[to], coordinates[to], &mut text);
-        let [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(actual)] = calls.as_slice() else {
-            panic!("destination must enable IME and send a fresh candidate area: {calls:?}");
-        };
-        let ImeUpdate::CursorArea(expected) = area else {
-            unreachable!()
-        };
-        assert!(
-            actual
-                .iter()
-                .zip(expected)
-                .all(|(a, e)| (a - e).abs() < 0.0001)
+        driver.native_test_event(
+            events,
+            PRIMARY,
+            WindowEvent::Ime(Ime::Commit("中文".into())),
         );
-        assert!(!caches[to].accepts_event(&Ime::Disabled));
-        assert!(!caches[to].accepts_event(&Ime::Enabled));
+        let ui = &driver.session.surfaces[&DOCUMENT].0;
+        assert_eq!(ui.tree.id(), tree_id);
+        assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "中文 beta draft");
+        assert!(ui.tree.marked_range_utf16(node).is_none());
         assert_eq!(
-            sync(&ui, &mut caches[to], coordinates[to], &mut text),
-            [ImeUpdate::CursorArea(*actual)]
+            driver.session.windows[&PRIMARY].pane_placement,
+            Some(floating)
         );
-        verify_edit(&ui);
+        assert_cursor_area(&mut driver);
     }
-
-    let clear = Ime::Preedit(String::new(), None);
-    assert!(caches[0].accepts_event(&clear));
-    dispatch(&mut ui, ime_input(clear).unwrap());
-    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "alpha beta draft");
-    assert_eq!(ui.tree.text_edit(node).unwrap().caret_utf16(), 0);
-    let commit = Ime::Commit("中午".into());
-    assert!(caches[0].accepts_event(&commit));
-    assert!(dispatch(&mut ui, ime_input(commit).unwrap()).consumed);
-    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "中午 beta draft");
-    assert!(ui.tree.marked_range_utf16(node).is_none());
-}
-
-#[test]
-fn ime_commit_during_a_pending_transfer_survives_rollback() {
-    use crate::dock::{Dockspace, HostWindowId, PresentationReceipt, SurfaceId};
-    use winit::event::Ime;
-
-    let mut dock = Dockspace::default();
-    let source = HostWindowId::PRIMARY;
-    let destination = HostWindowId(2);
-    let surface = SurfaceId::ROOT;
-    assert!(dock.register(surface, source));
-    let (mut ui, mut text) = editor();
-    let node = ui.root;
-    let coordinates = SurfaceCoordinates::new([240, 60], 1.0, 1.0);
-    let mut ime = ImeCache::default();
-    ime.sync_for_window(ui.tree.ime_query(node, &mut text), coordinates, |_| {});
-    assert!(ime.input_event(Ime::Enabled, false).is_none());
-    let preedit = ime
-        .input_event(Ime::Preedit("中".into(), None), false)
-        .unwrap();
-    assert!(surface_input(&mut ui, &preedit, |_| None).consumed);
-
-    let ticket = dock.begin_presentation(surface, destination).unwrap();
-    let transferring = dock.transferring_from(source, surface);
-    assert!(transferring);
-    let commit = ime
-        .input_event(Ime::Commit("中文".into()), transferring)
-        .unwrap();
-    assert!(surface_input(&mut ui, &commit, |_| None).consumed);
-    dock.acknowledge(ticket, PresentationReceipt::Dropped(destination))
-        .unwrap();
-    assert_eq!(dock.window(surface), Some(source));
-    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "alpha beta中文");
-    assert!(ui.tree.marked_range_utf16(node).is_none());
-
-    let ticket = dock.begin_presentation(surface, destination).unwrap();
-    dock.acknowledge(ticket, PresentationReceipt::Presented(destination))
-        .unwrap();
-    ime.sync_for_window(None, coordinates, |_| {});
-    assert!(
-        ime.input_event(
-            Ime::Commit("late".into()),
-            dock.transferring_from(source, surface)
-        )
-        .is_none()
-    );
-    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "alpha beta中文");
 }
 
 #[test]

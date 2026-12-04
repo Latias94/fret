@@ -10,7 +10,7 @@ use fret_core::{
 use fret_data::DataStore;
 
 use super::FileDrag;
-use crate::dock::SurfaceId;
+use crate::SurfaceId;
 use crate::session::input::surface_input;
 use crate::session::{HostApp, HostedSurface, SurfaceCoordinates, frame_input};
 

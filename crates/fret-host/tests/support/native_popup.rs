@@ -2,13 +2,10 @@ use super::{
     HostEnvironment, HostedSurface, InTreePopups, NativePopup, anchor_bounds,
     measurement_coordinates, popup_dismissals, popup_frame, present_popup,
 };
-use crate::dock::{
-    ActiveDocumentPane, DockPlacement, Dockspace, HostWindowId, PresentationOutcome,
-    PresentationReceipt, SurfaceId, SurfaceRole,
-};
 use crate::session::{
     HostApp, HostError, SurfaceCoordinates, UiSurfaceRuntime, driver::suspend_surface, frame_input,
 };
+use crate::{HostWindowId, SurfaceId};
 use fret_core::behaviors::{KeepLifecycle, Layer, LayerKind, Placement, PlacementSide};
 use fret_core::input::PointerPhase;
 use fret_core::layout::{AvailableSpace, Display, Length, Size};
@@ -475,66 +472,6 @@ fn unavailable_global_origin_opens_an_anchored_owner_layer_without_a_window() {
 }
 
 #[test]
-fn dropped_popup_first_frame_does_not_admit_a_window_or_reserve_its_surface() {
-    let mut dock = Dockspace::default();
-    let surface = SurfaceId(4);
-    let first = HostWindowId(2);
-    let retry = HostWindowId(3);
-    let ticket = dock
-        .begin_presentation_with_role(surface, first, DockPlacement::Tab, SurfaceRole::Utility)
-        .unwrap();
-    assert!(dock.begin_retirement(first).is_none());
-    assert!(matches!(
-        dock.acknowledge(ticket, PresentationReceipt::Dropped(first)),
-        Some(PresentationOutcome::Dropped)
-    ));
-    assert!(!dock.is_admitted(first));
-    assert_eq!(dock.window(surface), None);
-    let retirement = dock.begin_retirement(first).unwrap();
-    assert!(dock.acknowledge_retirement(retirement));
-    let ticket = dock.begin_presentation(surface, retry).unwrap();
-    assert!(matches!(
-        dock.acknowledge(ticket, PresentationReceipt::Presented(retry)),
-        Some(PresentationOutcome::Presented {
-            first_live: true,
-            ..
-        })
-    ));
-    assert_eq!(dock.window(surface), Some(retry));
-    assert_eq!(
-        dock.active_document_context(),
-        Some(ActiveDocumentPane {
-            window: retry,
-            surface
-        })
-    );
-}
-
-#[test]
-fn accepted_native_popup_frames_keep_the_document_context() {
-    let mut dock = Dockspace::default();
-    let owner = HostWindowId::PRIMARY;
-    let document = SurfaceId::ROOT;
-    let popup = SurfaceId(2);
-    let window = HostWindowId(2);
-    let context = Some(ActiveDocumentPane {
-        window: owner,
-        surface: document,
-    });
-    assert!(dock.register(document, owner));
-    let ticket = dock
-        .begin_presentation_with_role(popup, window, DockPlacement::Tab, SurfaceRole::Utility)
-        .unwrap();
-    assert_eq!(dock.active_document_context(), context);
-    dock.acknowledge(ticket, PresentationReceipt::Presented(window))
-        .unwrap();
-    assert_eq!(dock.active_document_context(), context);
-    assert!(dock.activate(window, popup));
-    assert_eq!(dock.active_surface(window), Some(popup));
-    assert_eq!(dock.active_document_context(), context);
-}
-
-#[test]
 fn native_popup_family_survives_focus_entering_the_popup_until_focus_leaves() {
     let owner = HostWindowId::PRIMARY;
     let popup = HostWindowId(2);
@@ -612,7 +549,7 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
             &mut App,
             &mut Default::default(),
             &mut surfaces,
-            (crate::dock::HostWindowId::PRIMARY, id),
+            (crate::HostWindowId::PRIMARY, id),
             &mut text,
         );
 
@@ -635,9 +572,167 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
             &mut App,
             &mut Default::default(),
             &mut surfaces,
-            (crate::dock::HostWindowId::PRIMARY, id),
+            (crate::HostWindowId::PRIMARY, id),
             &mut text,
         );
         assert_eq!(surfaces[&id].0.focused, Some(root));
+    }
+}
+
+#[cfg(feature = "backend-cpu")]
+impl super::Driver<()> {
+    pub(in crate::session) fn native_popup_retry(
+        events: &winit::event_loop::ActiveEventLoop,
+        proxy: &winit::event_loop::EventLoopProxy<crate::session::HostEvent>,
+    ) {
+        use crate::session::{
+            ActiveDocumentPane, FrameRequests, HostCommand, SharedCpuContext, driver::Driver,
+        };
+        use fret_data::frame::SurfaceFrameInput;
+        use winit::event::WindowEvent;
+
+        const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
+        const POPUP: SurfaceId = SurfaceId(4);
+        const ABORT: &str = "injected first popup frame failure";
+
+        #[derive(Default)]
+        struct App {
+            reject_first_frame: bool,
+            fail_flush: bool,
+            errors: Vec<(HostWindowId, String)>,
+            presentations: Vec<(HostWindowId, SurfaceId)>,
+            documents: Vec<Option<ActiveDocumentPane>>,
+        }
+        impl HostApp for App {
+            fn before_cpu_frame(
+                &mut self,
+                surface: SurfaceId,
+                _: &mut HostedSurface,
+                _: &mut SharedCpuContext,
+                _: SurfaceFrameInput,
+                _: &mut TextLayoutCache,
+            ) -> FrameRequests {
+                if surface == POPUP && std::mem::take(&mut self.reject_first_frame) {
+                    self.fail_flush = true;
+                }
+                FrameRequests::default()
+            }
+
+            fn flush_surface_mounts(
+                &mut self,
+                id: SurfaceId,
+                runtime: &mut UiSurfaceRuntime<'_>,
+            ) -> Result<(), BlueprintError> {
+                if id == POPUP && std::mem::take(&mut self.fail_flush) {
+                    return Err(BlueprintError::new(Default::default(), ABORT));
+                }
+                runtime.flush(std::iter::empty())
+            }
+
+            fn cpu_presented(
+                &mut self,
+                surface: SurfaceId,
+                window: HostWindowId,
+                _: fret_cpu::CpuFrameStats,
+            ) -> Vec<HostCommand> {
+                self.presentations.push((window, surface));
+                Vec::new()
+            }
+
+            fn active_document_context(&mut self, document: Option<ActiveDocumentPane>) {
+                self.documents.push(document);
+            }
+
+            fn on_error(&mut self, id: HostWindowId, error: &str) {
+                self.errors.push((id, error.into()));
+            }
+        }
+
+        fn box_surface(width: f32, height: f32) -> HostedSurface {
+            let mut tree = UiTree::new();
+            let root = tree.spawn(
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(width);
+                    style.height = Length::Px(height);
+                    style.background = Color::from_srgb8(40, 82, 100, 255);
+                }),
+            );
+            HostedSurface::new(tree, Default::default(), Default::default(), root)
+        }
+
+        let mut owner = box_surface(400.0, 300.0);
+        let anchor = owner.tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(40.0);
+                style.height = Length::Px(20.0);
+            }),
+        );
+        owner.tree.append_child(owner.root, anchor).unwrap();
+        let fallback = owner.tree.spawn(NodeKind::Box, NodeStyle::default());
+        let mut session = Driver::<App>::native_test_session(owner);
+        assert!(session.add_tab(POPUP, box_surface(90.0, 32.0), KeepLifecycle::Keep));
+        let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        let document = Some(ActiveDocumentPane {
+            window: PRIMARY,
+            surface: SurfaceId::ROOT,
+        });
+        assert_eq!(driver.app.documents, [document]);
+        assert_eq!(driver.session.active_document_context(), document);
+
+        driver.native_test_command(
+            events,
+            HostCommand::OpenPopup(NativePopup {
+                owner: PRIMARY,
+                surface: POPUP,
+                anchor,
+                placement: Placement::default(),
+                working_area: None,
+                fallback_root: fallback,
+            }),
+        );
+        assert!(driver.app.errors.is_empty(), "{:?}", driver.app.errors);
+        let popup = driver
+            .session
+            .window_for_surface(POPUP)
+            .expect("native popup window");
+        assert_ne!(popup, PRIMARY);
+        let native = driver.session.windows[&popup].window.id();
+        assert_eq!(driver.session.windows[&popup].pending, Some(POPUP));
+
+        driver.app.reject_first_frame = true;
+        driver.native_test_event(events, popup, WindowEvent::RedrawRequested);
+        assert!(
+            matches!(driver.app.errors.as_slice(), [(id, error)] if *id == popup && error.contains(ABORT))
+        );
+        let window = &driver.session.windows[&popup];
+        assert!(!window.retiring);
+        assert!(!window.revealed);
+        assert_eq!(window.pending, Some(POPUP));
+        assert_eq!(window.active, None);
+        assert_eq!(driver.app.presentations, [(PRIMARY, SurfaceId::ROOT)]);
+        assert_eq!(driver.session.active_document_context(), document);
+
+        driver.native_test_command(events, HostCommand::Redraw(POPUP));
+        driver.native_test_event(events, popup, WindowEvent::RedrawRequested);
+        let window = &driver.session.windows[&popup];
+        assert_eq!(window.window.id(), native);
+        assert_eq!(window.active, Some(POPUP));
+        assert_eq!(window.pending, None);
+        assert!(window.revealed);
+        assert_eq!(driver.app.errors.len(), 1);
+        assert_eq!(
+            driver.app.presentations,
+            [(PRIMARY, SurfaceId::ROOT), (popup, POPUP)]
+        );
+        driver.native_test_event(events, PRIMARY, WindowEvent::Focused(false));
+        driver.native_test_event(events, popup, WindowEvent::Focused(true));
+        assert_eq!(driver.session.active_document_context(), document);
+        driver.native_test_event(events, popup, WindowEvent::CloseRequested);
+        assert!(driver.session.window_for_surface(POPUP).is_none());
+        assert_eq!(driver.session.active_document_context(), document);
+        assert_eq!(driver.app.documents, [document]);
     }
 }

@@ -78,8 +78,8 @@ Inspired by Blender 4.x, Godot 4 Editor, Dear ImGui, and Rerun:
   - Unified keymap collision catalog merging built-in editing/navigation shortcuts with application command bindings, plus platform-native chord rendering in `Kbd`.
   - Automated WCAG contrast guardrails for custom accent tokens in `fret tokens`.
 - **`[PLANNED]` Native OS Multi-Viewport Plumbing & Multi-Monitor HiDPI Polish (`fret-host` + `dockspace`)**
-  - Plan 14a retires `crates/fret-dock` in favor of `dockspace` directly + hostless `kits/fret-dockspace` on stock upstream `winit` first so Studio single-window, contained-floating, and standard multi-window flows land cleanly without blocking on OS windowing work.
-  - Full native OS multiview plumbing — cross-window z-order occlusion proofs, reliable pointer passthrough, live outer-window drag moves, global cursor tracking across 100%/125%/150%/200% mixed DPI on macOS/Windows/X11/Wayland, Wayland post-map fractional-scale sync, IME candidate rect verification after moves, and integrating a dedicated `winit` fork / `dockspace_winit` native-host seam when prioritized — lives here as a dedicated later host track.
+  - The desktop host uses `dockspace` and `fret-dockspace` for contained floating in the primary window. Independent application windows and popups use stock `winit` 0.30.
+  - [Plan 17b](plans/17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md) covers native pane tear-out and docking across windows, cross-window occlusion, pointer passthrough, live window moves, mixed-DPI cursor tracking, Wayland fractional-scale sync, and IME candidate positioning after a move.
 - **`[PLANNED]` Keyed Table Scroll Anchors**
   - Add an explicit `TableRowKey` anchor policy to `fret-table` that preserves the first visible
     row and its intra-row offset across prepend, sort, and grouping changes. Define and test a

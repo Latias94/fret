@@ -16,15 +16,16 @@ navigation drives a `RadialMenu` and `HoldButton`.
 
 ### Studio, a 3D/GPU workbench
 
-The `editor` example uses `@fret-ui/studio` around a live 3D viewport. It combines native
-tear-out docking, a virtualized outliner and log console, multi-selection editing with Undo,
-interactive curves and gradient ramps, and on-demand DevTools.
+The `editor` example uses `@fret-ui/studio` around a live 3D viewport. The main window supports
+split panes, tabs and floating panels. The workbench includes a virtualized outliner and log
+console, multi-selection editing with Undo, interactive curves and gradient ramps, and on-demand
+DevTools.
 [Editor source](crates/fret-host/examples/editor) | [Studio registry](registries/fret-ui-studio) |
 [Frame measurements](docs/why-fret.md#3d-and-gpu-studio-workbench)
 
 ## Try it
 
-Run from a checkout with a current stable Rust toolchain and a native `wgpu` adapter.
+Run from a checkout with Rust 1.95 or newer and a native `wgpu` adapter.
 
 | Example | Command |
 | --- | --- |
@@ -54,7 +55,7 @@ presentation through `softbuffer` on native desktop or Canvas2D in the browser. 
 | Layer | Crates and assets |
 | --- | --- |
 | Retained runtime | `fret-core` owns the structure-of-arrays `UiTree`, layout, text, input and semantics. `fret-data` compiles KDL v2 `.fret` files, bindings and themes. |
-| Controls and workbench subsystems | `fret-base` provides headless controls and virtualization. `fret-dock`, `fret-canvas`, `fret-inspector` and `fret-devtools` handle specialized workflows. |
+| Controls and workbench subsystems | `fret-base` provides headless controls and virtualization. `fret-canvas`, `fret-inspector` and `fret-devtools` handle specialized workflows. The optional hostless `fret-dockspace` kit adapts `dockspace` to Fret panes. |
 | Rendering | `fret-render` defines the shared `DrawList`. `fret-wgpu` records into caller-owned passes with a cap of five built-in WGSL files. `fret-cpu` rasterizes into caller-owned pixel buffers. |
 | Optional integrations | `fret-a11y` projects semantics to AccessKit. `fret-host` supplies a native `winit` shell. [Companion kits](kits/README.md) provide assets, testing, binding generation and more. |
 

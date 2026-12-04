@@ -3,7 +3,7 @@ use winit::{error::ExternalError, window::Window};
 use super::{
     Fullscreen, HostApp, HostCommand, Icon, ResizeDirection, UserAttentionType, WindowLevel,
 };
-use crate::dock::HostWindowId;
+use crate::HostWindowId;
 
 #[derive(Debug)]
 pub(super) enum WindowAction {

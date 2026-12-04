@@ -2,33 +2,104 @@
 
 use std::time::{Duration, Instant};
 
+use dockspace::host::{LogicalPaintOutcome, SurfaceDisplayList};
+use dockspace::runtime::{DockspaceFocusTarget, DockspacePaneFocusObservation};
 use fret_core::text::TextLayoutCache;
 use fret_core::{InputResponse, PointerButton, input::PointerPhase};
 use fret_data::frame::{SurfaceFrameInput, SurfaceFrameResult};
 #[cfg(feature = "backend-cpu")]
-use fret_render::{DamageRegion, DrawList};
+use fret_render::DamageRegion;
+use fret_render::DrawList;
 use fret_wgpu::{FrameStats, PassTargetKey};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 
+use super::super::docking::{DOCK_SURFACE, DockContainer};
 #[cfg(feature = "vello")]
 use super::super::gpu::VectorFrame;
 use super::super::gpu::gpu_error;
 use super::super::window::{NativeWindow, WindowGpu, live_window, native_drop_target};
 use super::super::{
     DeviceErrorState, FrameRequests, HostApp, HostError, HostedSurface, RedrawPolicy,
-    SurfacePaintIdentity, Surfaces, restore_surface,
+    SurfacePaintIdentity, Surfaces,
 };
 use super::Driver;
+use super::dock_paint::{Painter, compose_pane, compose_surface};
 use super::drag::{ActiveDrag, Drag};
 use super::input::redraw_after_input;
 #[cfg(feature = "backend-cpu")]
 use crate::cpu::PresentFrame;
-use crate::dock::{HandoffPolicy, HostWindowId, PresentationOutcome, RetirementTicket, SurfaceId};
+use crate::{HostWindowId, SurfaceId};
 
 enum PresentedFrame {
     Wgpu(FrameStats),
     #[cfg(feature = "backend-cpu")]
     Cpu(Option<fret_cpu::CpuFrameStats>),
+}
+
+fn compose_dock<A: HostApp>(
+    dock: &mut DockContainer,
+    display: &SurfaceDisplayList,
+    window: &mut NativeWindow,
+    surfaces: &mut Surfaces,
+    app: &mut A,
+    text: &mut TextLayoutCache,
+    mut before: impl FnMut(
+        &mut A,
+        SurfaceId,
+        &mut HostedSurface,
+        SurfaceFrameInput,
+        &mut TextLayoutCache,
+    ) -> Result<FrameRequests, HostError>,
+) -> Result<Vec<SurfaceId>, HostError> {
+    let now = Instant::now();
+    let dt = window
+        .frame
+        .replace(now)
+        .map_or(0.0, |then| (now - then).as_secs_f32().min(0.1));
+    dock.epoch = dock.epoch.wrapping_add(1);
+    let epoch = dock.epoch;
+    let mut list = std::mem::take(&mut dock.list);
+    let mut titles = std::mem::take(&mut dock.titles);
+    list.clear();
+    list.set_font_scope(text.font_scope());
+    let mapping = window.coordinates.mapping();
+    let mut siblings = Vec::new();
+    let result = compose_surface(&mut list, mapping, |list| {
+        fret_dockspace::paint_display_list(
+            display,
+            &mut Painter {
+                list,
+                text,
+                titles: &mut titles,
+                scale: mapping.scale(),
+                pane: |pane: fret_dockspace::PanePlacement,
+                       list: &mut DrawList,
+                       text: &mut TextLayoutCache| {
+                    let surface = dock.surface(pane.item);
+                    let (ui, _) = surfaces.get_mut(&surface).ok_or(HostError::Dock)?;
+                    let _ = ui.tree.take_anim_frame_request();
+                    if window.active == Some(surface) {
+                        window.caret_clock.tick(ui, now);
+                    }
+                    let mut input = window.pane_input(pane, ui, dt, epoch, mapping);
+                    window.sync_surface_environment(surface, ui, app, &mut input);
+                    ui.flush_mounts_with_app(surface, text, app)?;
+                    ui.layout_with_app(surface, input, text, app);
+                    let requests = before(app, surface, ui, input, text)?;
+                    let frame = ui.step_with_app(surface, input, text, app)?;
+                    compose_pane(list, &ui.list, pane)?;
+                    siblings.extend(requests.siblings);
+                    if redraw_after_frame(ui, requests.redraw, frame) {
+                        window.window.request_redraw();
+                    }
+                    Ok(())
+                },
+            },
+        )
+    });
+    dock.list = list;
+    dock.titles = titles;
+    result.map(|()| siblings)
 }
 
 fn begin_window_frame(
@@ -193,134 +264,22 @@ impl<A: HostApp> Driver<A> {
         id: HostWindowId,
         surface: SurfaceId,
     ) -> bool {
-        let pending = self
-            .session
-            .windows
-            .get_mut(&id)
-            .and_then(|window| window.pending.take_if(|(target, _)| *target == surface));
-        let Some((_, ticket)) = pending else {
-            return true;
-        };
-        let moved = ticket.and_then(|ticket| {
-            self.session
-                .drag
-                .settle_dock(&mut self.session.dock, ticket, true)
-        });
-        if ticket.is_some() && !matches!(moved, Some((PresentationOutcome::Presented { .. }, _))) {
-            self.discard_frame(event_loop, id, surface);
+        let host = &mut self.session;
+        let Some(window) = live_window(&mut host.windows, id) else {
             return false;
-        }
-        self.session.dock.activate(id, surface);
-        self.publish_document_context();
-        if self.session.windows[&id].active != Some(surface) {
-            self.session.clear_drag(event_loop, Some(id));
-        }
-        let now = Instant::now();
-        let previous = self
-            .session
-            .windows
-            .get_mut(&id)
-            .expect("presented window")
-            .show(Some(surface), &mut self.session.surfaces, now);
-        let mut sources = Vec::new();
-        let mut transferred = Vec::new();
-        if let Some((PresentationOutcome::Presented { .. }, handoffs)) = moved {
-            for handoff in handoffs {
-                if handoff.policy == HandoffPolicy::KeepComposition {
-                    continue;
-                }
-                let source = handoff.source;
-                let moving = handoff.surface;
-                let host = &mut self.session;
-                let retained_drag = if host.drag.attached_to(source)
-                    && host.drag.is_transferable()
-                    && host
-                        .windows
-                        .get(&source)
-                        .is_some_and(|window| window.active == Some(moving))
-                {
-                    let window = &host.windows[&source];
-                    let point = window.cursor.and_then(|cursor| window.point(cursor));
-                    point.and_then(|point| {
-                        let (ui, _) = host.surfaces.get_mut(&moving)?;
-                        Some((ui.tree.take_drag_session()?, point))
-                    })
-                } else {
-                    None
-                };
-                if host
-                    .windows
-                    .get(&source)
-                    .is_some_and(|window| window.active == Some(moving))
-                {
-                    if moving != surface
-                        || host.drag.attached_to(source) && retained_drag.is_none()
-                        || !host.drag.rebind(source, id, moving)
-                    {
-                        host.clear_drag(event_loop, Some(source));
-                    }
-                    let window = host.windows.get_mut(&source).expect("presented source");
-                    window.show(None, &mut host.surfaces, now);
-                    window.extracted = None;
-                    window.pending = None;
-                    sources.push(source);
-                }
-                transferred.push((moving, retained_drag));
-            }
-        }
-        let mut commands = Vec::new();
-        for (moved, drag) in transferred {
-            if let Some((ui, _)) = self.session.surfaces.get_mut(&moved) {
-                ui.suspend_for_transfer();
-                commands.extend(super::drain_actions(
-                    &mut self.app,
-                    &mut self.session.clipboard,
-                    (id, moved),
-                    ui,
-                    None,
-                    &mut InputResponse::default(),
-                    &mut self.session.text,
-                ));
-                if moved == surface
-                    && let Some((drag, point)) = drag
-                    && ui.tree.resume_drag_session(ui.root, drag, point).is_err()
-                {
-                    self.session.clear_drag(event_loop, Some(id));
-                }
-            }
-        }
-        if let Some(previous) = previous.filter(|&old| old != surface) {
-            commands.extend(self.suspend_tab(event_loop, previous));
-        }
-        for source in sources {
-            let host = &mut self.session;
-            let next = host
-                .dock
-                .surfaces_by_recency(source)
-                .find(|&next| restore_surface(&mut self.app, &mut host.surfaces, next));
-            if let Some(window) = host.windows.get_mut(&source) {
-                window.pending = next.map(|next| (next, None));
-                window.window.request_redraw();
-            }
-            if source != HostWindowId::PRIMARY && host.dock.surfaces(source).next().is_none() {
-                host.retire(event_loop, source);
-            }
-            self.report_layout(source);
-            self.sync_popups(event_loop, source);
-        }
-        if let Some((window, active, ui, _)) = self.session.active_mut(id)
-            && active == surface
+        };
+        if window
+            .pending
+            .take_if(|pending| *pending == surface)
+            .is_some()
         {
-            if let Some(focus) = ui.focused.take() {
-                ui.tree.set_focus(Some(focus));
+            let previous = window.show(Some(surface), &mut host.surfaces, Instant::now());
+            if let Some(previous) = previous.filter(|previous| *previous != surface) {
+                self.suspend(event_loop, previous);
             }
-            if ui.tree.has_dirty_visuals() {
-                window.window.request_redraw();
-            }
+            self.remember_document(id, surface);
+            self.sync_window_input(event_loop, id);
         }
-        self.sync_window_input(event_loop, id);
-        self.report_layout(id);
-        self.commands(event_loop, commands);
         true
     }
 
@@ -330,51 +289,16 @@ impl<A: HostApp> Driver<A> {
         id: HostWindowId,
     ) {
         let host = &mut self.session;
-        let Some((surface, ticket)) = host.windows.get_mut(&id).and_then(|w| w.pending.take())
-        else {
-            return;
-        };
-        if let Some(ticket) = ticket {
-            host.drag.settle_dock(&mut host.dock, ticket, false);
-        }
-        self.discard_frame(event_loop, id, surface);
-    }
-
-    fn discard_frame(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        id: HostWindowId,
-        surface: SurfaceId,
-    ) {
-        let host = &mut self.session;
-        let blurred_source = host.dock.window(surface).filter(|&source| {
-            live_window(&mut host.windows, source).is_some_and(|window| {
-                window.active == Some(surface) && std::mem::take(&mut window.transfer_blur)
-            })
-        });
-        for (&key, window) in &mut host.windows {
-            if !window.retiring && (key == id || window.active == Some(surface)) {
-                window.extracted = None;
-                if window.active.is_some() {
-                    window.window.request_redraw();
-                }
+        if let Some(window) = live_window(&mut host.windows, id)
+            && window.pending.take().is_some()
+        {
+            window.extracted = None;
+            if window.active.is_some() {
+                window.window.request_redraw();
+            } else {
+                host.retire(event_loop, id);
             }
         }
-        if !host.dock.is_admitted(id) {
-            host.retire(event_loop, id);
-        }
-        if let Some(source) = blurred_source {
-            self.sync_window_input(event_loop, source);
-        }
-    }
-
-    pub(super) fn cancel_presentation(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
-        let native = self
-            .session
-            .dock
-            .cancel_presentation(id)
-            .map_or(id, |ticket| ticket.target());
-        self.drop_frame(event_loop, native);
     }
 
     pub(super) fn redraw(
@@ -383,18 +307,9 @@ impl<A: HostApp> Driver<A> {
         id: HostWindowId,
     ) -> Result<(), HostError> {
         self.advance_window_shortcut_clock(event_loop, id, Instant::now());
-        if self
-            .session
-            .windows
-            .get(&id)
-            .and_then(|window| window.pending?.1)
-            .is_some_and(|ticket| self.session.drag.expired_dock(ticket))
-        {
-            self.drop_frame(event_loop, id);
-            return Ok(());
-        }
         let host = &mut self.session;
-        if let Some(window) = live_window(&mut host.windows, id)
+        if !(id == HostWindowId::PRIMARY && host.dock.is_some())
+            && let Some(window) = live_window(&mut host.windows, id)
             && !flush_window_semantics(
                 id,
                 window,
@@ -425,7 +340,6 @@ impl<A: HostApp> Driver<A> {
             return Ok(());
         };
         if window.coordinates.pixels.contains(&0) || window.occluded {
-            self.cancel_presentation(event_loop, id);
             return Ok(());
         }
         #[cfg(feature = "backend-cpu")]
@@ -446,7 +360,7 @@ impl<A: HostApp> Driver<A> {
         else {
             return Ok(());
         };
-        let surface = window.pending.map(|(id, _)| id).or(window.active);
+        let surface = window.pending.or(window.active);
         window.configure_surface(gpu);
         let Some(graphics) = &window.gpu else {
             let instance = host.instance.as_ref().expect("active GPU instance");
@@ -467,9 +381,7 @@ impl<A: HostApp> Driver<A> {
                 return Ok(());
             }
             Acquire::Occluded => {
-                if window.revealed {
-                    self.cancel_presentation(event_loop, id);
-                } else if window.window.is_visible() != Some(true) {
+                if !window.revealed && window.window.is_visible() != Some(true) {
                     window.window.set_visible(true);
                     window.window.request_redraw();
                 }
@@ -491,6 +403,9 @@ impl<A: HostApp> Driver<A> {
             Acquire::Validation if gpu.errors.is_lost() => return Ok(()),
             Acquire::Validation => return Err(gpu_error("invalid surface configuration")),
         };
+        if id == HostWindowId::PRIMARY && host.dock.is_some() {
+            return self.redraw_dock_gpu(event_loop, frame, suboptimal);
+        }
         let Some(surface) = surface else {
             present_clear(window, gpu, frame, graphics.clear_color);
             if suboptimal {
@@ -621,20 +536,11 @@ impl<A: HostApp> Driver<A> {
             registry.submitted(&_submission)?;
             prepass.submitted(&_submission);
         }
-        if window
-            .pending
-            .and_then(|(_, ticket)| ticket)
-            .is_some_and(|ticket| host.drag.expired_dock(ticket))
-        {
-            drop(frame);
-            self.drop_frame(event_loop, id);
+        if gpu.errors.is_lost() {
             return Ok(());
         }
         window.window.pre_present_notify();
         gpu.queue.present(frame);
-        if gpu.errors.is_lost() {
-            return Ok(());
-        }
         window.reveal_on_present();
         let stats = ui.frame_stats;
         if suboptimal {
@@ -659,6 +565,9 @@ impl<A: HostApp> Driver<A> {
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
     ) -> Result<(), HostError> {
+        if id == HostWindowId::PRIMARY && self.session.dock.is_some() {
+            return self.redraw_dock_cpu(event_loop);
+        }
         let host = &mut self.session;
         let (Some(window), Some(cpu)) = (live_window(&mut host.windows, id), host.cpu.as_mut())
         else {
@@ -666,7 +575,7 @@ impl<A: HostApp> Driver<A> {
         };
         let size = window.coordinates.pixels;
         let clear_color = window.options.clear_color;
-        let Some(surface) = window.pending.map(|(id, _)| id).or(window.active) else {
+        let Some(surface) = window.pending.or(window.active) else {
             let frame = PresentFrame {
                 list: &DrawList::new(),
                 size,
@@ -705,20 +614,13 @@ impl<A: HostApp> Driver<A> {
             damage: cpu_frame_damage(ui, result, input.force_extract || window.pending.is_some()),
             fonts: &host.text,
         };
-        let ticket = window.pending.and_then(|(_, ticket)| ticket);
-        let drag = &host.drag;
-        let can_present = || !ticket.is_some_and(|ticket| drag.expired_dock(ticket));
         let stats = window.cpu.as_mut().expect("CPU window presenter").present(
             cpu,
             Some(ui.paint_identity(surface)),
             clear_color,
             frame,
-            can_present,
+            || true,
         )?;
-        if stats.is_none() && !can_present() {
-            self.drop_frame(event_loop, id);
-            return Ok(());
-        }
         if stats.is_some() {
             window.reveal_on_present();
         }
@@ -733,6 +635,390 @@ impl<A: HostApp> Driver<A> {
             PresentedFrame::Cpu(stats),
         );
         Ok(())
+    }
+
+    #[cfg(feature = "backend-cpu")]
+    fn redraw_dock_cpu(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
+        self.redraw_dock(event_loop, |host, app, display| {
+            let window = host
+                .windows
+                .get_mut(&HostWindowId::PRIMARY)
+                .ok_or(HostError::Dock)?;
+            let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
+            let cpu = host.cpu.as_mut().ok_or(HostError::Dock)?;
+            let siblings = compose_dock(
+                dock,
+                display,
+                window,
+                &mut host.surfaces,
+                app,
+                &mut host.text,
+                |app, surface, ui, input, text| {
+                    Ok(app.before_cpu_frame(surface, ui, cpu, input, text))
+                },
+            )?;
+            let frame = PresentFrame {
+                list: &dock.list,
+                size: window.coordinates.pixels,
+                scale_factor: window.coordinates.scale() as f32,
+                damage: DamageRegion::FULL,
+                fonts: &host.text,
+            };
+            let stats = window.cpu.as_mut().expect("CPU window presenter").present(
+                cpu,
+                None,
+                window.options.clear_color,
+                frame,
+                || true,
+            )?;
+            Ok(stats.map(|stats| (PresentedFrame::Cpu(Some(stats)), siblings)))
+        })
+    }
+
+    fn redraw_dock_gpu(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        frame: wgpu::SurfaceTexture,
+        suboptimal: bool,
+    ) -> Result<(), HostError> {
+        self.redraw_dock(event_loop, |host, app, display| {
+            let window = host
+                .windows
+                .get_mut(&HostWindowId::PRIMARY)
+                .ok_or(HostError::Dock)?;
+            let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
+            let gpu = host.gpu.as_mut().ok_or(HostError::Dock)?;
+            let screen = window.coordinates.surface();
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let validation = Some(gpu.device.push_error_scope(wgpu::ErrorFilter::Validation));
+            #[cfg(feature = "vello")]
+            let mut validation = validation;
+            #[cfg(feature = "vello")]
+            let mut prepass = host
+                .vectors
+                .get_or_insert_with(|| fret_wgpu::VelloLayerRenderer::new(&gpu.device, &gpu.queue))
+                .begin_prepass();
+            let siblings = compose_dock(
+                dock,
+                display,
+                window,
+                &mut host.surfaces,
+                app,
+                &mut host.text,
+                |app, surface, ui, input, text| {
+                    let requests = app.before_frame(surface, ui, gpu, &mut encoder, input, text);
+                    #[cfg(feature = "vello")]
+                    app.vector_frame(
+                        surface,
+                        ui,
+                        VectorFrame::new(&mut prepass, &mut encoder, input.render_surface())
+                            .with_validation(&gpu.device, &mut validation),
+                    )?;
+                    Ok(requests)
+                },
+            )?;
+            if gpu.errors.is_lost() {
+                return Ok(None);
+            }
+            #[cfg(feature = "vello")]
+            let mut registry = gpu.renderer.texture_transaction();
+            #[cfg(feature = "vello")]
+            let prepass = prepass.stage_registry(|layer, desc| {
+                registry.stage(fret_render::TextureId(layer.0), desc)
+            })?;
+            #[cfg(feature = "vello")]
+            let renderer = &mut registry;
+            #[cfg(not(feature = "vello"))]
+            let renderer = &mut gpu.renderer;
+            let graphics = window.gpu.as_mut().expect("acquired window surface");
+            let target = PassTargetKey::new(graphics.config.format);
+            let stats = renderer.prepare_with_resolver(
+                &mut graphics.pass,
+                &gpu.queue,
+                &dock.list,
+                target,
+                screen,
+                &host.text,
+            )?;
+            let extent = [frame.texture.width(), frame.texture.height()];
+            let clear = graphics.clear_color;
+            renderer.prepare_layers(
+                &mut graphics.pass,
+                &mut encoder,
+                extent,
+                fret_wgpu::BackdropSource::Clear(clear),
+            )?;
+            let view = frame.texture.create_view(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                renderer.render_screen(
+                    &graphics.pass,
+                    &mut fret_wgpu::UiRenderPass::new(&mut pass, extent),
+                )?;
+            }
+            let _submission = gpu.submissions.submit(&gpu.queue, encoder.finish());
+            if !validate_submission(&gpu.errors, || {
+                validation
+                    .and_then(|scope| pollster::block_on(scope.pop()))
+                    .map(gpu_error)
+            })? {
+                return Ok(None);
+            }
+            #[cfg(feature = "vello")]
+            {
+                registry.submitted(&_submission)?;
+                prepass.submitted(&_submission);
+            }
+            if gpu.errors.is_lost() {
+                return Ok(None);
+            }
+            window.window.pre_present_notify();
+            gpu.queue.present(frame);
+            if suboptimal {
+                window.refresh_surface(gpu);
+            }
+            Ok(Some((PresentedFrame::Wgpu(stats), siblings)))
+        })
+    }
+
+    fn redraw_dock(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        render: impl FnOnce(
+            &mut super::super::HostSession,
+            &mut A,
+            &SurfaceDisplayList,
+        ) -> Result<Option<(PresentedFrame, Vec<SurfaceId>)>, HostError>,
+    ) -> Result<(), HostError> {
+        let id = HostWindowId::PRIMARY;
+        let previous_document = self.session.active_document_context();
+        let host = &mut self.session;
+        let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
+        let mapping = window.coordinates.mapping();
+        let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
+        let LogicalPaintOutcome::Ready {
+            payload,
+            presentation,
+            ..
+        } = dock.prepare(
+            &self.app,
+            &mut host.text,
+            mapping.logical_size(),
+            mapping.scale(),
+        )?
+        else {
+            window.window.request_redraw();
+            return Ok(());
+        };
+        let result = render(host, &mut self.app, &payload);
+        let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
+        let (accepted, repaint) = dock.publish(
+            &payload,
+            presentation,
+            mapping,
+            matches!(result, Ok(Some(_))),
+        )?;
+        if repaint {
+            self.request_dock_redraw();
+        }
+        let Some((stats, siblings)) = result? else {
+            return Ok(());
+        };
+        if !accepted {
+            self.request_dock_redraw();
+            return Ok(());
+        }
+        self.session
+            .windows
+            .get_mut(&id)
+            .ok_or(HostError::Dock)?
+            .dock_mapping = Some(mapping);
+        self.commit_dock_focus(event_loop)?;
+        self.session
+            .windows
+            .get_mut(&id)
+            .expect("presented dock window")
+            .reveal_on_present();
+        self.app.dock_presented(id, &payload);
+        let dock = self.session.dock.as_mut().expect("presented dock");
+        for surface in std::mem::take(&mut dock.closing) {
+            let dock = self.session.dock.as_mut().expect("presented dock");
+            let item = dock.item(surface);
+            if !dock.host.view().is_item_open(item) {
+                dock.titles.remove(
+                    &mut self.session.text,
+                    dockspace::model::TabKey::for_item(item),
+                );
+                self.cancel_pane_captures(event_loop, surface);
+                self.destroy_surface(event_loop, surface);
+            }
+        }
+        self.publish_document_change(previous_document);
+        self.publish_dock_accessibility();
+        if let Some(surface) = self.session.windows[&id].active {
+            self.finish_window_frame(event_loop, id, surface, siblings, stats);
+        }
+        Ok(())
+    }
+
+    fn commit_dock_focus(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
+        let id = HostWindowId::PRIMARY;
+        let host = &mut self.session;
+        let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
+        let request = dock.host.pane_focus_request(DOCK_SURFACE)?;
+        let window = &host.windows[&id];
+        let previous = window.active;
+        let window_focused = window.window.has_focus();
+        let held_gap = previous.filter(|&surface| dock.is_source_gap(surface));
+        let requested = request.map(|request| request.target());
+        let requested_pane = match requested {
+            Some(DockspaceFocusTarget::Pane(item)) => Some(dock.surface(item)),
+            _ => None,
+        };
+        if requested == Some(DockspaceFocusTarget::Workspace) {
+            dock.workspace_focus = true;
+        }
+        let available = |surface| dock.placement(surface).is_some();
+        let active = if dock.workspace_focus && !requested_pane.is_some_and(available) {
+            None
+        } else {
+            requested_pane
+                .filter(|&surface| available(surface))
+                .or(held_gap)
+                .or(previous.filter(|&surface| available(surface)))
+                .or_else(|| {
+                    dock.presented
+                        .as_ref()?
+                        .panes
+                        .panes()
+                        .first()
+                        .map(|pane| dock.surface(pane.item))
+                })
+        };
+        let observed = requested == Some(DockspaceFocusTarget::Workspace)
+            || requested_pane.is_some_and(|surface| Some(surface) == active && available(surface));
+        self.change_dock_focus(event_loop, active);
+        if let Some(request) = request {
+            let host = &mut self.session;
+            let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
+            let observation = if !observed {
+                DockspacePaneFocusObservation::Unavailable
+            } else if window_focused {
+                DockspacePaneFocusObservation::Focused
+            } else {
+                DockspacePaneFocusObservation::NotFocused
+            };
+            let report = dock
+                .host
+                .submit_pane_focus_observation(request.prepare_observation(observation))?;
+            if report.repaint_surfaces().contains(&DOCK_SURFACE) {
+                self.request_dock_redraw();
+            }
+        }
+        self.report_dock_focus();
+        Ok(())
+    }
+
+    pub(super) fn change_dock_focus(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        target: Option<SurfaceId>,
+    ) {
+        let id = HostWindowId::PRIMARY;
+        let host = &mut self.session;
+        if target.is_some()
+            && let Some(dock) = &mut host.dock
+        {
+            dock.workspace_focus = false;
+        }
+        let placement = target.and_then(|surface| host.dock.as_ref()?.placement(surface));
+        let Some(window) = live_window(&mut host.windows, id) else {
+            return;
+        };
+        if window.active == target {
+            if placement.is_some() || target.is_none() {
+                window.pane_placement = placement;
+            }
+            return;
+        }
+        let previous = window.show(target, &mut host.surfaces, Instant::now());
+        window.pane_placement = placement;
+        if let Some(previous) = previous {
+            self.blur_dock_pane(event_loop, previous);
+            self.settle_surface_drag(event_loop, previous);
+        }
+        if let Some(surface) = target {
+            self.record_document(id, surface);
+            self.sync_window_input(event_loop, id);
+        }
+    }
+
+    pub(super) fn report_dock_focus(&mut self) {
+        use dockspace::runtime::DockspaceHostFocus;
+        let id = HostWindowId::PRIMARY;
+        let host = &mut self.session;
+        let (Some(dock), Some(window)) = (&mut host.dock, host.windows.get(&id)) else {
+            return;
+        };
+        if dock.presented.is_none() {
+            return;
+        }
+        let focus = if window.window.has_focus() {
+            window
+                .active
+                .map_or(DockspaceHostFocus::Workspace, |surface| {
+                    DockspaceHostFocus::Pane(dock.item(surface))
+                })
+        } else {
+            DockspaceHostFocus::None
+        };
+        match dock.report_focus(focus) {
+            Ok(true) => self.request_dock_redraw(),
+            Ok(false) => {}
+            Err(error) => self.app.on_error(id, &error.to_string()),
+        }
+    }
+
+    pub(super) fn publish_dock_accessibility(&mut self) {
+        let host = &mut self.session;
+        let (Some(dock), Some(window)) =
+            (&mut host.dock, host.windows.get_mut(&HostWindowId::PRIMARY))
+        else {
+            return;
+        };
+        if !dock.a11y.active
+            || !dock
+                .presented
+                .as_ref()
+                .is_some_and(|frame| frame.panes.matches(dock.host.session()))
+        {
+            return;
+        }
+        let panes: Vec<_> = dock
+            .presented
+            .iter()
+            .flat_map(|frame| frame.panes.panes())
+            .map(|&pane| (dock.surface(pane.item), pane))
+            .collect();
+        dock.a11y.publish(
+            &panes,
+            window.active.filter(|_| window.window.has_focus()),
+            window.input_mapping(),
+            &mut host.surfaces,
+            &mut host.text,
+            |update| window.accesskit.update_if_active(|| update),
+        );
     }
 
     fn finish_window_frame(
@@ -785,9 +1071,12 @@ impl<A: HostApp> Driver<A> {
         self.commands(event_loop, commands);
     }
 
-    pub(super) fn finish_retirement(&mut self, ticket: RetirementTicket) {
-        if self.session.dock.acknowledge_retirement(ticket)
-            && let Some(window) = self.session.windows.remove(&ticket.window())
+    pub(super) fn finish_retirement(&mut self, id: HostWindowId) {
+        if let Some(window) = self
+            .session
+            .windows
+            .remove_entry(&id)
+            .map(|(_, window)| window)
         {
             self.session.native.remove(&window.window.id());
             drop(window);
@@ -814,7 +1103,12 @@ impl<A: HostApp> Driver<A> {
         if self.gpu_recovery.deadline().is_none()
             && let Some(device) = self.session.lost_gpu().cloned()
         {
-            let retirements: Vec<_> = self.session.dock.retirement_tickets().collect();
+            let retirements: Vec<_> = self
+                .session
+                .windows
+                .iter()
+                .filter_map(|(&id, window)| window.retiring.then_some(id))
+                .collect();
             for ticket in retirements {
                 self.finish_retirement(ticket);
             }
@@ -852,6 +1146,14 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn wait(&mut self, event_loop: &ActiveEventLoop) {
         self.flush_mouse_motion(event_loop);
+        if self
+            .session
+            .dock
+            .as_mut()
+            .is_some_and(|dock| std::mem::take(&mut dock.device_release))
+        {
+            self.cancel_dock_mouse(event_loop, HostWindowId::PRIMARY);
+        }
         // A popup can gain focus in the same event batch that its owner loses it.
         // Use native focus here even if the app intercepted the focus event.
         if std::mem::take(&mut self.check_popup_lifetimes) {
@@ -860,19 +1162,6 @@ impl<A: HostApp> Driver<A> {
         let hovering_files = self.dispatch_file_batch(event_loop);
         let host = &self.session;
         if host.drag.released
-            && let Some(ActiveDrag {
-                window: source,
-                surface,
-                state: Drag::Floating(_),
-            }) = host.drag.active
-        {
-            self.drop_floating(
-                event_loop,
-                source,
-                surface,
-                native_drop_target(host, source),
-            );
-        } else if host.drag.released
             && host.drag.is_transferable()
             && let Some(active) = &host.drag.active
         {
@@ -897,6 +1186,9 @@ impl<A: HostApp> Driver<A> {
             .iter_mut()
             .filter(|(_, window)| !window.retiring)
         {
+            if id == HostWindowId::PRIMARY && host.dock.is_some() {
+                continue;
+            }
             flush_window_semantics(
                 id,
                 window,

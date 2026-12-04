@@ -1,11 +1,12 @@
 //! Native event-loop orchestration and docking commands.
 
+mod dock_paint;
 mod drag;
 mod input;
 mod redraw;
 
 pub(super) use drag::MouseDrag;
-pub(super) use input::MouseMotionBatch;
+pub(super) use input::{DockScroll, MouseMotionBatch};
 
 use std::time::Instant;
 
@@ -16,68 +17,22 @@ use fret_render::DrawList;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::monitor::MonitorHandle;
 use winit::window::{WindowAttributes, WindowId};
 
 use super::gpu::GpuRecovery;
-use super::window::{
-    WindowOptions, live_window, restored_window_attributes, window_attributes,
-    workspace_monitor_bounds,
-};
+use super::window::{WindowOptions, live_window, window_attributes};
 use super::{
-    ClipboardService, CloseReason, HostApp, HostCommand, HostError, HostEvent, HostSession,
-    HostedSurface, Surfaces, restore_surface,
+    ActiveDocumentPane, ClipboardService, CloseDecision, ClosePlan, CloseReason, HostApp,
+    HostCommand, HostError, HostEvent, HostSession, HostedSurface, SurfaceRole, Surfaces,
+    restore_surface,
 };
-use crate::dock::{
-    CloseDecision, CloseOutcome, ClosePlan, DockPlacement, DockRect, HostWindowId, MonitorBounds,
-    PresentationReceipt, SurfaceId, SurfaceRole, records,
-};
+use crate::{HostWindowId, SurfaceId};
 
 pub(super) struct Driver<A> {
     pub(super) session: HostSession,
     pub(super) app: A,
     pub(super) check_popup_lifetimes: bool,
     pub(super) gpu_recovery: GpuRecovery,
-}
-
-struct StartupWindow {
-    id: HostWindowId,
-    active: Option<SurfaceId>,
-    attributes: WindowAttributes,
-    container: Option<DockRect>,
-}
-
-impl HostSession {
-    fn startup_windows(
-        &self,
-        monitors: &[MonitorHandle],
-        work_areas: &[MonitorBounds],
-    ) -> Vec<StartupWindow> {
-        if self.restored_windows.is_empty() {
-            return vec![StartupWindow {
-                id: HostWindowId::PRIMARY,
-                active: Some(SurfaceId::ROOT),
-                attributes: window_attributes(&self.config),
-                container: None,
-            }];
-        }
-        self.restored_windows
-            .iter()
-            .map(|&(id, geometry)| {
-                let (geometry, monitor) = geometry.clamped(work_areas);
-                let monitor = monitor.and_then(|index| monitors.get(index)).cloned();
-                StartupWindow {
-                    id,
-                    active: self.dock.active_surface(id),
-                    attributes: restored_window_attributes(&self.config, geometry, monitor),
-                    container: Some(DockRect::new(
-                        [0.0; 2],
-                        geometry.size.map(|extent| extent as f32),
-                    )),
-                }
-            })
-            .collect()
-    }
 }
 
 pub(super) fn drain_actions(
@@ -175,378 +130,165 @@ pub(super) fn remove_surface(app: &mut impl HostApp, surfaces: &mut Surfaces, su
 
 impl<A: HostApp> Driver<A> {
     fn open_startup_windows(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
-        let monitors = if self.session.restored_windows.is_empty() {
-            Vec::new()
-        } else {
-            event_loop.available_monitors().collect()
-        };
-        let primary = (!monitors.is_empty())
-            .then(|| event_loop.primary_monitor())
-            .flatten();
-        #[cfg(target_os = "linux")]
-        let desktop_work_area = (!monitors.is_empty())
-            .then(|| super::window::workspace_x11_work_area(event_loop))
-            .flatten();
-        let work_areas: Vec<_> = monitors
-            .iter()
-            .map(|monitor| {
-                workspace_monitor_bounds(
-                    monitor,
-                    primary.as_ref() == Some(monitor),
-                    #[cfg(target_os = "macos")]
-                    &self.session.config,
-                    #[cfg(target_os = "linux")]
-                    desktop_work_area,
-                )
-            })
-            .collect();
-        let windows = self.session.startup_windows(&monitors, &work_areas);
-        let options = WindowOptions::from(&self.session.config);
-        let mut opened = Vec::with_capacity(windows.len());
-        for StartupWindow {
-            id,
-            active,
-            attributes,
-            container,
-        } in windows
-        {
-            if let Some(container) = container {
-                self.session.dock.clamp_contained(id, container);
-            }
-            self.session.open(event_loop, id, attributes, options)?;
-            opened.push((id, active));
+        let id = HostWindowId::PRIMARY;
+        let host = &mut self.session;
+        let attributes = window_attributes(&host.config);
+        let options = WindowOptions::from(&host.config);
+        host.open(event_loop, id, attributes, options)?;
+        let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
+        if host.dock.is_none() {
+            window.pending = Some(SurfaceId::ROOT);
         }
-        if self.session.restored_windows.is_empty() {
-            let _ = self
-                .session
-                .dock
-                .register(SurfaceId::ROOT, HostWindowId::PRIMARY);
-        }
-        self.session.restored_windows.clear();
-        for &surface in self.session.surfaces.keys() {
-            self.session
-                .dock
-                .set_surface_role(surface, self.app.surface_role(surface));
-        }
-        let now = Instant::now();
-        for (id, active) in opened {
-            let window = self.session.windows.get_mut(&id).expect("opened window");
-            self.session
-                .dock
-                .clamp_contained(id, window.dock_container());
-            window.show(active, &mut self.session.surfaces, now);
-            // An empty window has no panel frame to trigger the normal reveal.
-            if active.is_none() {
-                window.window.set_visible(true);
-                window.revealed = true;
-            }
-            window.window.request_redraw();
-            self.sync_environment(id, event_loop.system_theme(), false);
-            self.sync_window_input(event_loop, id);
-            self.report_layout(id);
-        }
-        self.publish_document_context();
+        window.window.request_redraw();
         Ok(())
     }
 
     fn commands(&mut self, event_loop: &ActiveEventLoop, commands: Vec<HostCommand>) {
-        use HostCommand::*;
         for command in commands {
-            let host = &mut self.session;
-            let result = match command {
-                TearOut {
-                    surface,
-                    mut config,
-                } => {
-                    let source = host
-                        .dock
-                        .window(surface)
-                        .and_then(|id| host.windows.get(&id));
-                    let zoom = source.map_or(1.0, |window| {
-                        if config.position.is_none() {
-                            config.position = window
-                                .window
-                                .outer_position()
-                                .ok()
-                                .map(|point| [point.x, point.y]);
-                        }
-                        window.coordinates.zoom()
-                    });
-                    let id = HostWindowId(host.next_window);
-                    host.next_window += 1;
-                    self.present_at(
-                        event_loop,
-                        surface,
-                        id,
-                        DockPlacement::Tab,
-                        None,
-                        Some((
-                            window_attributes(&config),
-                            zoom,
-                            WindowOptions::from(&config),
-                        )),
-                    )
-                    .map(|_| ())
-                }
-                Dock {
-                    surface,
-                    window,
-                    placement,
-                } => self
-                    .present_at(event_loop, surface, window, placement, None, None)
-                    .map(|_| ()),
-                CloseTab(surface) => self.close_tab(event_loop, surface),
-                OpenPopup(popup) => self.open_popup(event_loop, popup),
-                ClosePopup(surface) => {
-                    self.close_popup(event_loop, surface);
-                    Ok(())
-                }
-                Show(surface) => {
-                    let window = host.dock.window(surface).unwrap_or(HostWindowId::PRIMARY);
-                    self.present_at(event_loop, surface, window, DockPlacement::Tab, None, None)
-                        .map(|_| ())
-                }
-                Zoom { window: id, factor } => {
-                    let zoom = factor.clamp(0.25, 4.0);
-                    if let Some(window) = live_window(&mut host.windows, id)
-                        && factor.is_finite()
-                        && window.coordinates.zoom() != zoom
-                    {
-                        window.coordinates.set_zoom(zoom);
-                        window.extracted = None;
-                        window.window.request_redraw();
-                        self.sync_dock_container(id);
-                    }
-                    self.sync_environment(id, None, false);
-                    Ok(())
-                }
-                command @ (SetSplitRatio { .. } | SnapshotWorkspace) => {
-                    self.workspace_command(command)
-                }
-                Redraw(surface) => {
-                    if let Some(window) = host
-                        .dock
-                        .window(surface)
-                        .and_then(|id| live_window(&mut host.windows, id))
-                    {
-                        window.window.request_redraw();
-                    }
-                    Ok(())
-                }
-                FlushSemantics(surface) => {
-                    if let Some(window) = host
-                        .dock
-                        .window(surface)
-                        .and_then(|id| live_window(&mut host.windows, id))
-                        .filter(|window| window.active == Some(surface))
-                    {
-                        window.semantic_flush = true;
-                    }
-                    Ok(())
-                }
-                #[cfg(feature = "vello")]
-                RemoveVelloLayer(texture) => {
-                    let _ = host.remove_vello_layer(texture);
-                    Ok(())
-                }
-                SetPointerLock { window, owner } => live_window(&mut host.windows, window)
-                    .is_some_and(|window| window.set_lock(owner))
-                    .then_some(())
-                    .ok_or(HostError::Dock),
-                Exit => {
-                    self.request_exit(event_loop);
-                    Ok(())
-                }
-                command @ (SetTitle { .. }
-                | SetIcon { .. }
-                | SetMaximized { .. }
-                | SetMinimized { .. }
-                | SetFullscreen { .. }
-                | DragWindow { .. }
-                | DragResizeWindow { .. }
-                | SetWindowLevel { .. }
-                | RequestUserAttention { .. }
-                | SetDocumentEdited { .. }) => {
-                    let unhandled = super::commands::dispatch_window_action(
-                        command,
-                        &mut self.app,
-                        |id, action| {
-                            live_window(&mut host.windows, id)
-                                .map_or(Ok(()), |window| action.apply(&window.window))
-                        },
-                    );
-                    debug_assert!(unhandled.is_none());
-                    Ok(())
-                }
-            };
-            if let Err(error) = result {
+            if let Err(error) = self.command(event_loop, command) {
                 self.app.on_error(HostWindowId::PRIMARY, &error.to_string());
             }
         }
     }
 
-    fn workspace_command(&mut self, command: HostCommand) -> Result<(), HostError> {
+    fn command(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        command: HostCommand,
+    ) -> Result<(), HostError> {
+        use HostCommand::*;
+        let host = &mut self.session;
         match command {
-            HostCommand::SetSplitRatio {
-                window,
-                path,
-                ratio,
-            } => {
-                if !self.session.dock.set_split_ratio(window, &path, ratio) {
+            OpenWindow { surface, config } => {
+                let id = HostWindowId(host.next_window);
+                host.next_window += 1;
+                self.open_independent(
+                    event_loop,
+                    surface,
+                    id,
+                    window_attributes(&config),
+                    WindowOptions::from(&config),
+                )?;
+            }
+            FloatPane(surface) => {
+                host.dock.as_mut().ok_or(HostError::Dock)?.float(surface)?;
+                self.request_dock_redraw();
+            }
+            DockPane(surface) => {
+                host.dock
+                    .as_mut()
+                    .ok_or(HostError::Dock)?
+                    .dock_back(surface)?;
+                self.request_dock_redraw();
+            }
+            Show(surface) => {
+                if let Some(id) = host.window_for_surface(surface)
+                    && id != HostWindowId::PRIMARY
+                {
+                    if let Some(window) = live_window(&mut host.windows, id) {
+                        window.window.focus_window();
+                        window.window.request_redraw();
+                    }
+                    return Ok(());
+                }
+                if !restore_surface(&mut self.app, &mut host.surfaces, surface) {
                     return Err(HostError::Dock);
                 }
-                self.report_layout(window);
+                if let Some(dock) = &mut host.dock {
+                    dock.show(surface)?;
+                    self.request_dock_redraw();
+                } else if let Some(window) = live_window(&mut host.windows, HostWindowId::PRIMARY) {
+                    window.pending = (window.active != Some(surface)).then_some(surface);
+                    window.window.request_redraw();
+                }
             }
-            HostCommand::SnapshotWorkspace => {
-                let layout = self
-                    .session
-                    .snapshot_workspace(|surface| self.app.workspace_panel_key(surface));
-                self.app.workspace_snapshot(layout);
+            CloseTab(surface) => self.close_tab(event_loop, surface)?,
+            OpenPopup(popup) => self.open_popup(event_loop, popup)?,
+            ClosePopup(surface) => self.close_popup(event_loop, surface),
+            Zoom { window: id, factor } => {
+                if let Some(window) = live_window(&mut host.windows, id)
+                    && factor.is_finite()
+                    && window.coordinates.zoom() != factor.clamp(0.25, 4.0)
+                {
+                    window.coordinates.set_zoom(factor.clamp(0.25, 4.0));
+                    window.extracted = None;
+                    window.window.request_redraw();
+                }
+                self.sync_environment(id, None, false);
             }
-            _ => return Err(HostError::Dock),
+            SnapshotWorkspace => self.app.workspace_snapshot(host.snapshot_workspace()?),
+            Redraw(surface) | FlushSemantics(surface) => {
+                let flush = matches!(command, FlushSemantics(_));
+                if let Some(id) = host.window_for_surface(surface)
+                    && let Some(window) = live_window(&mut host.windows, id)
+                {
+                    window.semantic_flush |= flush;
+                    window.window.request_redraw();
+                }
+            }
+            #[cfg(feature = "vello")]
+            RemoveVelloLayer(texture) => {
+                let _ = host.remove_vello_layer(texture);
+            }
+            SetPointerLock { window, owner } => {
+                if !live_window(&mut host.windows, window)
+                    .is_some_and(|window| window.set_lock(owner))
+                {
+                    return Err(HostError::Dock);
+                }
+            }
+            Exit => self.request_exit(event_loop),
+            command => {
+                let unhandled = super::commands::dispatch_window_action(
+                    command,
+                    &mut self.app,
+                    |id, action| {
+                        live_window(&mut host.windows, id)
+                            .map_or(Ok(()), |window| action.apply(&window.window))
+                    },
+                );
+                debug_assert!(unhandled.is_none());
+            }
         }
         Ok(())
     }
 
-    records! {
-        pub(super) fn present_at(
-            &mut self, event_loop: &ActiveEventLoop, surface: SurfaceId, id: HostWindowId,
-            placement: DockPlacement, role: Option<SurfaceRole>,
-            create: Option<(WindowAttributes, f64, WindowOptions)>,
-        ) -> Result<Option<crate::dock::PresentationTicket>, HostError> {
-            let source = self.session.dock.window(surface);
-            if !self.presentation_available(source, id, create.is_some()) {
-                return Err(HostError::Dock);
-            }
-            let role = role.or_else(|| source.is_none().then(|| self.app.surface_role(surface)));
-            let host = &mut self.session;
-            if !host.surfaces.contains_key(&surface)
-                    && (source.is_none()
-                        || !restore_surface(&mut self.app, &mut host.surfaces, surface))
-            {
-                return Err(HostError::Dock);
-            }
-            let transfer = (source != Some(id) || placement != DockPlacement::Tab || role.is_some()).then(|| {
-                    match role {
-                        Some(role) => host.dock.begin_presentation_with_role(surface, id, placement, role),
-                        None => host.dock.begin_presentation_at(surface, id, placement),
-                    }.ok_or(HostError::Dock)
-                })
-                .transpose()?;
-            if let Some((attributes, zoom, options)) = create {
-                if let Err(error) = host.open(event_loop, id, attributes, options) {
-                    if let Some(ticket) = transfer {
-                        host.dock.acknowledge(ticket, PresentationReceipt::Dropped(id));
-                    }
-                    if let Some(ticket) = host.dock.begin_retirement(id) {
-                        let _ = host.dock.acknowledge_retirement(ticket);
-                    }
-                    return Err(error);
-                }
-                let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
-                window.coordinates.set_zoom(zoom);
-                host.dock.clamp_contained(id, window.dock_container());
-            }
-            let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
-            if window.active != Some(surface) || transfer.is_some() {
-                window.pending = Some((surface, transfer));
-            } else {
-                window.pending = None;
-            }
+    pub(super) fn request_dock_redraw(&self) {
+        if let Some(window) = self.session.windows.get(&HostWindowId::PRIMARY) {
             window.window.request_redraw();
-            Ok(transfer)
-        }
-        pub(super) fn close(&mut self, event_loop: &ActiveEventLoop, plan: ClosePlan, decision: CloseDecision) {
-            if let Some(waiting) = &mut self.session.exit_pending {
-                if let Some((expected, previous)) = waiting.get_mut(&plan.window()) && *expected == plan {
-                    *previous = decision;
-                    self.resolve_exit(event_loop);
-                }
-                return;
-            }
-            if decision == CloseDecision::Defer {
-                self.session.deferred_close.insert(plan.window(), plan);
-                return;
-            }
-            let Some(CloseOutcome::Approved(surfaces)) = self.session.dock.resolve_close(&plan, decision)
-            else {
-                if self.session.deferred_close.get(&plan.window()) == Some(&plan) {
-                    self.session.deferred_close.remove(&plan.window());
-                }
-                return;
-            };
-            self.session.deferred_close.remove(&plan.window());
-            self.publish_document_context();
-            self.session.clear_drag(event_loop, Some(plan.window()));
-            self.session.retire(event_loop, plan.window());
-            let commands = surfaces.into_iter().flat_map(|surface| self.destroy_surface(event_loop, surface)).collect();
-            self.sync_popups(event_loop, plan.window());
-            self.commands(event_loop, commands);
-        }
-        pub(super) fn suspend(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId) {
-            let commands = self.suspend_tab(event_loop, surface);
-            self.commands(event_loop, commands);
         }
     }
 
-    fn presentation_available(
-        &self,
-        source: Option<HostWindowId>,
+    pub(super) fn open_independent(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        surface: SurfaceId,
         id: HostWindowId,
-        creating: bool,
-    ) -> bool {
-        let host = &self.session;
-        !host.exiting
-            && host.exit_pending.is_none()
-            && !host.deferred_close.contains_key(&id)
-            && !source
-                .and_then(|id| host.windows.get(&id))
-                .is_some_and(|w| w.popup.is_some())
-            && host.windows.get(&id).map_or(creating, |w| {
-                !w.retiring
-                    && !w.occluded
-                    && w.popup.is_none()
-                    && !matches!(w.pending, Some((_, Some(_))))
-            })
-    }
-
-    fn suspend_tab(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        surface: SurfaceId,
-    ) -> Vec<HostCommand> {
-        if self
-            .session
-            .surfaces
-            .get(&surface)
-            .is_some_and(|(_, lifecycle)| *lifecycle == KeepLifecycle::Destroy)
+        attributes: WindowAttributes,
+        options: WindowOptions,
+    ) -> Result<(), HostError> {
+        let host = &mut self.session;
+        if host.exiting
+            || host.exit_pending.is_some()
+            || host.window_for_surface(surface).is_some()
+            || !restore_surface(&mut self.app, &mut host.surfaces, surface)
         {
-            self.settle_surface_drag(event_loop, surface);
+            return Err(HostError::Dock);
         }
-        suspend_surface(
-            &mut self.app,
-            &mut self.session.clipboard,
-            &mut self.session.surfaces,
-            (
-                self.session
-                    .dock
-                    .window(surface)
-                    .unwrap_or(HostWindowId::PRIMARY),
-                surface,
-            ),
-            &mut self.session.text,
-        )
+        host.open(event_loop, id, attributes, options)?;
+        let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
+        window.pending = Some(surface);
+        window.window.request_redraw();
+        Ok(())
     }
 
-    fn destroy_surface(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        surface: SurfaceId,
-    ) -> Vec<HostCommand> {
-        if let Some((_, lifecycle)) = self.session.surfaces.get_mut(&surface) {
-            *lifecycle = KeepLifecycle::Destroy;
+    fn make_close_plan(&mut self, window: HostWindowId, surfaces: Vec<SurfaceId>) -> ClosePlan {
+        self.session.next_close += 1;
+        ClosePlan {
+            window,
+            generation: self.session.next_close,
+            surfaces,
         }
-        self.suspend_tab(event_loop, surface)
     }
 
     fn close_tab(
@@ -554,49 +296,134 @@ impl<A: HostApp> Driver<A> {
         event_loop: &ActiveEventLoop,
         surface: SurfaceId,
     ) -> Result<(), HostError> {
-        if self.session.exit_pending.is_some() {
+        if self.session.exiting || self.session.exit_pending.is_some() {
             return Err(HostError::Dock);
         }
-        let id = self.session.dock.window(surface).ok_or(HostError::Dock)?;
-        if self.session.deferred_close.contains_key(&id) {
-            return Err(HostError::Dock);
-        }
-        self.cancel_presentation(event_loop, id);
-        self.session
-            .dock
-            .detach_surface(surface)
+        let id = self
+            .session
+            .window_for_surface(surface)
             .ok_or(HostError::Dock)?;
-        let host = &mut self.session;
-        if host
-            .windows
-            .get(&id)
-            .is_some_and(|window| window.active == Some(surface))
+        if id == HostWindowId::PRIMARY
+            && let Some(dock) = &mut self.session.dock
         {
-            host.clear_drag(event_loop, Some(id));
-            let window = host.windows.get_mut(&id).ok_or(HostError::Dock)?;
-            window.show(None, &mut host.surfaces, Instant::now());
-            window.extracted = None;
-            let next = host
-                .dock
-                .surfaces_by_recency(id)
-                .find(|&next| restore_surface(&mut self.app, &mut host.surfaces, next));
-            window.pending = next.map(|next| (next, None));
-            window.window.request_redraw();
+            dock.request_close(surface)?;
+            self.approve_dock_closes(event_loop)?;
+        } else {
+            self.request_close(event_loop, id);
         }
-        if id != HostWindowId::PRIMARY && host.dock.surfaces(id).next().is_none() {
-            host.retire(event_loop, id);
-        }
-        let commands = self.destroy_surface(event_loop, surface);
-        self.publish_document_context();
-        self.report_layout(id);
-        self.sync_popups(event_loop, id);
-        self.commands(event_loop, commands);
         Ok(())
     }
 
-    fn report_layout(&mut self, id: HostWindowId) {
-        if let Some(layout) = self.session.dock.layout(id) {
-            self.app.dock_layout(id, layout);
+    pub(super) fn approve_dock_closes(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), HostError> {
+        let Some(dock) = &self.session.dock else {
+            return Ok(());
+        };
+        let plans: Vec<_> = dock
+            .host
+            .session()
+            .pending_content_close_plans()
+            .filter_map(|plan| {
+                if self
+                    .session
+                    .deferred_pane_close
+                    .values()
+                    .any(|(_, pending)| pending.request() == plan.request())
+                {
+                    return None;
+                }
+                let surfaces = plan
+                    .items()
+                    .iter()
+                    .map(|item| dock.surface(item.item()))
+                    .collect();
+                Some((plan, surfaces))
+            })
+            .collect();
+        for (plan, surfaces) in plans {
+            let host_plan = self.make_close_plan(HostWindowId::PRIMARY, surfaces);
+            let decision = self.app.on_close(&host_plan, CloseReason::Window);
+            self.session
+                .deferred_pane_close
+                .insert(host_plan.generation, (host_plan.clone(), plan));
+            self.close(event_loop, host_plan, decision);
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, event_loop: &ActiveEventLoop, plan: ClosePlan, decision: CloseDecision) {
+        let host = &mut self.session;
+        if let Some(waiting) = &mut host.exit_pending
+            && let Some((expected, previous)) = waiting.get_mut(&plan.window)
+            && *expected == plan
+        {
+            *previous = decision;
+            self.resolve_exit(event_loop);
+            return;
+        }
+        if let Some((expected, _)) = host.deferred_pane_close.get(&plan.generation) {
+            if *expected != plan || decision == CloseDecision::Defer {
+                return;
+            }
+            if host.exit_pending.is_some() {
+                host.pane_close_during_exit
+                    .insert(plan.generation, (plan, decision));
+                return;
+            }
+            let (_, upstream) = host
+                .deferred_pane_close
+                .remove(&plan.generation)
+                .expect("matched close plan");
+            if let Some(dock) = &mut host.dock {
+                match dock.resolve_close(&upstream, decision) {
+                    Ok(()) => self.request_dock_redraw(),
+                    Err(error) => self.app.on_error(plan.window, &error.to_string()),
+                }
+            }
+            return;
+        }
+        if host.exit_pending.is_some()
+            || host.deferred_close.get(&plan.window) != Some(&plan)
+            || decision == CloseDecision::Defer
+        {
+            return;
+        }
+        host.deferred_close.remove(&plan.window);
+        if decision == CloseDecision::Allow {
+            host.retire(event_loop, plan.window);
+            self.publish_document_context();
+            for surface in plan.surfaces {
+                self.destroy_surface(event_loop, surface);
+            }
+            self.sync_popups(event_loop, plan.window);
+        }
+    }
+
+    pub(super) fn remember_document(&mut self, window: HostWindowId, surface: SurfaceId) {
+        let previous = self.session.active_document_context();
+        self.record_document(window, surface);
+        self.publish_document_change(previous);
+    }
+
+    fn record_document(&mut self, window: HostWindowId, surface: SurfaceId) {
+        if self.app.surface_role(surface) == SurfaceRole::Document
+            && self
+                .session
+                .windows
+                .get(&window)
+                .is_some_and(|window| window.popup.is_none())
+        {
+            let document = ActiveDocumentPane { window, surface };
+            self.session.documents.retain(|stored| *stored != document);
+            self.session.documents.push(document);
+        }
+    }
+
+    fn publish_document_change(&mut self, previous: Option<ActiveDocumentPane>) {
+        if self.session.active_document_context() != previous {
+            self.publish_document_context();
         }
     }
 
@@ -605,15 +432,27 @@ impl<A: HostApp> Driver<A> {
             .active_document_context(self.session.active_document_context());
     }
 
-    fn sync_dock_container(&mut self, id: HostWindowId) {
-        if let Some(window) = self.session.windows.get(&id)
-            && self
-                .session
-                .dock
-                .clamp_contained(id, window.dock_container())
-        {
-            self.report_layout(id);
+    pub(super) fn suspend(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId) {
+        self.settle_surface_drag(event_loop, surface);
+        let host = &mut self.session;
+        let id = host
+            .window_for_surface(surface)
+            .unwrap_or(HostWindowId::PRIMARY);
+        let commands = suspend_surface(
+            &mut self.app,
+            &mut host.clipboard,
+            &mut host.surfaces,
+            (id, surface),
+            &mut host.text,
+        );
+        self.commands(event_loop, commands);
+    }
+
+    fn destroy_surface(&mut self, event_loop: &ActiveEventLoop, surface: SurfaceId) {
+        if let Some((_, lifecycle)) = self.session.surfaces.get_mut(&surface) {
+            *lifecycle = KeepLifecycle::Destroy;
         }
+        self.suspend(event_loop, surface);
     }
 
     fn request_close(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
@@ -622,12 +461,12 @@ impl<A: HostApp> Driver<A> {
         }
         if id == HostWindowId::PRIMARY {
             self.request_exit(event_loop);
-        } else {
-            self.cancel_presentation(event_loop, id);
-            if let Some(plan) = self.session.dock.request_close(id) {
-                let decision = self.app.on_close(&plan, CloseReason::Window);
-                self.close(event_loop, plan, decision);
-            }
+        } else if !self.session.deferred_close.contains_key(&id) {
+            let surfaces = self.session.window_surfaces(id);
+            let plan = self.make_close_plan(id, surfaces);
+            let decision = self.app.on_close(&plan, CloseReason::Window);
+            self.session.deferred_close.insert(id, plan.clone());
+            self.close(event_loop, plan, decision);
         }
     }
 
@@ -635,16 +474,26 @@ impl<A: HostApp> Driver<A> {
         if self.session.exiting || self.session.exit_pending.is_some() {
             return;
         }
-        let mut ids: Vec<_> = self.session.windows.keys().copied().collect();
-        ids.sort_unstable_by_key(|id| id.0);
-        for id in ids {
-            self.cancel_presentation(event_loop, id);
-        }
-        let pending = exit_plans(
-            &mut self.session.dock,
-            &mut self.session.deferred_close,
-            &mut self.app,
-        );
+        let mut windows: Vec<_> = self
+            .session
+            .windows
+            .iter()
+            .filter_map(|(&id, window)| (!window.retiring && window.popup.is_none()).then_some(id))
+            .collect();
+        windows.sort_unstable();
+        let pending = windows
+            .into_iter()
+            .map(|id| {
+                let (plan, decision) = if let Some(plan) = self.session.deferred_close.get(&id) {
+                    (plan.clone(), CloseDecision::Defer)
+                } else {
+                    let plan = self.make_close_plan(id, self.session.window_surfaces(id));
+                    let decision = self.app.on_close(&plan, CloseReason::SessionExit);
+                    (plan, decision)
+                };
+                (id, (plan, decision))
+            })
+            .collect();
         self.session.exit_pending = Some(pending);
         self.resolve_exit(event_loop);
     }
@@ -657,11 +506,13 @@ impl<A: HostApp> Driver<A> {
             .values()
             .any(|(_, decision)| *decision == CloseDecision::Cancel)
         {
-            for (_, (plan, _)) in self.session.exit_pending.take().unwrap_or_default() {
-                let _ = self
-                    .session
-                    .dock
-                    .resolve_close(&plan, CloseDecision::Cancel);
+            self.session.exit_pending = None;
+            let mut decisions: Vec<_> = std::mem::take(&mut self.session.pane_close_during_exit)
+                .into_values()
+                .collect();
+            decisions.sort_unstable_by_key(|(plan, _)| plan.generation);
+            for (plan, decision) in decisions {
+                self.close(event_loop, plan, decision);
             }
         } else if pending
             .values()
@@ -677,6 +528,8 @@ impl<A: HostApp> Driver<A> {
         }
         self.session.exit_pending = None;
         self.session.deferred_close.clear();
+        self.session.deferred_pane_close.clear();
+        self.session.pane_close_during_exit.clear();
         self.session.shutdown(event_loop);
         self.publish_document_context();
         let surfaces: Vec<_> = self.session.surfaces.keys().copied().collect();
@@ -684,28 +537,6 @@ impl<A: HostApp> Driver<A> {
             self.destroy_surface(event_loop, surface);
         }
     }
-}
-
-fn exit_plans(
-    dock: &mut crate::dock::Dockspace,
-    deferred: &mut std::collections::HashMap<HostWindowId, ClosePlan>,
-    app: &mut impl HostApp,
-) -> std::collections::HashMap<HostWindowId, (ClosePlan, CloseDecision)> {
-    let mut windows: Vec<_> = dock.live_windows().collect();
-    windows.sort_unstable_by_key(|window| window.0);
-    windows
-        .into_iter()
-        .filter_map(|window| {
-            let (plan, decision) = if let Some(plan) = deferred.remove(&window) {
-                (plan, CloseDecision::Defer)
-            } else {
-                let plan = dock.request_close(window)?;
-                let decision = app.on_close(&plan, CloseReason::SessionExit);
-                (plan, decision)
-            };
-            Some((window, (plan, decision)))
-        })
-        .collect()
 }
 
 impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
@@ -727,6 +558,67 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 let Some(&id) = self.session.native.get(&event.window_id) else {
                     return;
                 };
+                if id == HostWindowId::PRIMARY
+                    && let Some(dock) = &mut self.session.dock
+                {
+                    match event.window_event {
+                        AccessEventKind::InitialTreeRequested => {
+                            dock.a11y.set_active(true);
+                            self.request_dock_redraw();
+                        }
+                        AccessEventKind::AccessibilityDeactivated => dock.a11y.set_active(false),
+                        AccessEventKind::ActionRequested(request) => {
+                            if !dock
+                                .presented
+                                .as_ref()
+                                .is_some_and(|frame| frame.panes.matches(dock.host.session()))
+                            {
+                                return;
+                            }
+                            let target =
+                                dock.a11y.panes.keys().copied().find(|surface| {
+                                    dock.placement(*surface).is_some()
+                                        && self.session.surfaces.get(surface).is_some_and(
+                                            |(ui, _)| ui.tree_id == request.target_tree,
+                                        )
+                                });
+                            let Some(surface) = target else {
+                                return;
+                            };
+                            let focus = request.action == accesskit::Action::Focus;
+                            let host = &mut self.session;
+                            let bridge =
+                                &host.dock.as_ref().expect("dock window").a11y.panes[&surface];
+                            let (ui, _) = host.surfaces.get_mut(&surface).expect("published pane");
+                            if !ui.accessibility_action(surface, &mut self.app, bridge, request) {
+                                return;
+                            }
+                            if focus {
+                                let previous = self.session.active_document_context();
+                                self.change_dock_focus(event_loop, Some(surface));
+                                self.publish_document_change(previous);
+                                self.report_dock_focus();
+                            }
+                            let host = &mut self.session;
+                            if host.windows[&id].active == Some(surface) {
+                                self.actions(event_loop, id, None, InputResponse::default());
+                            } else if let Some((ui, _)) = host.surfaces.get_mut(&surface) {
+                                let commands = drain_actions(
+                                    &mut self.app,
+                                    &mut host.clipboard,
+                                    (id, surface),
+                                    ui,
+                                    None,
+                                    &mut InputResponse::default(),
+                                    &mut host.text,
+                                );
+                                self.commands(event_loop, commands);
+                            }
+                            self.request_dock_redraw();
+                        }
+                    }
+                    return;
+                }
                 let Some(window) = live_window(&mut self.session.windows, id) else {
                     return;
                 };
@@ -792,29 +684,15 @@ mod native_shutdown;
 
 #[cfg(test)]
 mod workspace_tests {
-    use std::collections::HashMap;
-
     use fret_core::{NodeKind, NodeStyle, UiTree};
-    use winit::dpi::{LogicalSize, PhysicalPosition};
-    use winit::window::Fullscreen;
 
     use super::*;
-    use crate::dock::{SavedWorkspaceLayout, SplitBranch, WindowMode, WorkspaceLayout};
-    use crate::session::{HostConfig, gpu::GpuOwnership, window::workspace_position};
+    use crate::{HostConfig, session::gpu::GpuOwnership};
 
     fn surface() -> HostedSurface {
         let mut tree = UiTree::new();
         let root = tree.spawn(NodeKind::Box, NodeStyle::default());
         HostedSurface::new(tree, Default::default(), Default::default(), root)
-    }
-
-    fn headless_session(config: HostConfig) -> HostSession {
-        HostSession::with_instance(
-            config,
-            surface(),
-            GpuOwnership::Owned(Default::default()),
-            None,
-        )
     }
 
     #[test]
@@ -875,323 +753,5 @@ mod workspace_tests {
             let resolved_font = list.glyphs()[0].key.font_id;
             assert_eq!(*font_id.get_or_insert(resolved_font), resolved_font);
         }
-    }
-
-    #[test]
-    fn restored_workspace_maps_installed_surfaces_to_startup_windows() {
-        let saved: SavedWorkspaceLayout = serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "windows": [
-                {"mode": "maximized", "size": [1100, 720], "position": [-80, 40], "active": "inspect", "layout": {
-                    "kind": "split", "axis": "horizontal", "ratio": 0.625,
-                    "first": {"kind": "tabs", "panels": ["editor"], "active": "editor"},
-                    "second": {"kind": "tabs", "panels": ["uninstalled", "inspect"], "active": "inspect"}
-                }},
-                {"mode": "windowed", "size": [640, 480], "layout": {"kind": "tabs", "panels": ["uninstalled"]}},
-                {"mode": "fullscreen", "size": [960, 540], "layout": {"kind": "tabs", "panels": ["preview"]}}
-            ]
-        })).unwrap();
-        let mut config = HostConfig::new("Restored workspace", 800, 600);
-        config.position = Some([20, 30]);
-        let mut session = headless_session(config);
-        let inspect = SurfaceId(87);
-        let preview = SurfaceId(94);
-        assert!(session.add_tab(inspect, surface(), KeepLifecycle::Keep));
-        assert!(session.add_tab(preview, surface(), KeepLifecycle::Keep));
-        let panels = HashMap::from([
-            ("editor", SurfaceId::ROOT),
-            ("inspect", inspect),
-            ("preview", preview),
-            ("uninstalled", SurfaceId(99)),
-        ]);
-
-        session
-            .restore_workspace(&saved, |key| panels.get(key).copied(), &[])
-            .unwrap();
-
-        let startup = session.startup_windows(&[], &[]);
-        let [primary, floating] = startup.as_slice() else {
-            panic!("expected two startup windows");
-        };
-        assert_eq!(primary.id, HostWindowId::PRIMARY);
-        assert_eq!(primary.active, Some(inspect));
-        assert_eq!(
-            primary.attributes.inner_size,
-            Some(LogicalSize::new(1100_u32, 720).into())
-        );
-        assert_eq!(
-            primary.attributes.position,
-            Some(workspace_position([-80, 40]))
-        );
-        assert!(primary.attributes.maximized);
-        assert_eq!(floating.id, HostWindowId(2));
-        assert_eq!(floating.active, Some(preview));
-        assert_eq!(
-            floating.attributes.inner_size,
-            Some(LogicalSize::new(960_u32, 540).into())
-        );
-        assert_eq!(floating.attributes.position, None);
-        assert_eq!(
-            floating.attributes.fullscreen,
-            Some(Fullscreen::Borderless(None))
-        );
-        assert_eq!(session.next_window, 3);
-        assert!(session.windows.is_empty());
-        assert!(session.instance.is_none());
-
-        assert!(
-            matches!(session.dock.layout(primary.id), Some(WorkspaceLayout::Split { ratio, .. }) if *ratio == 0.625)
-        );
-        assert_eq!(
-            session.dock.surfaces(primary.id).collect::<Vec<_>>(),
-            [SurfaceId::ROOT, inspect]
-        );
-        assert_eq!(session.dock.window(SurfaceId(99)), None);
-        let keys: HashMap<_, _> = panels.into_iter().map(|(key, id)| (id, key)).collect();
-        let snapshot = session.snapshot_workspace(|id| keys.get(&id).copied());
-        assert_eq!(snapshot.windows.len(), 2);
-        assert_eq!(snapshot.windows[0].active.as_deref(), Some("inspect"));
-        assert_eq!(snapshot.windows[1].geometry.mode, WindowMode::Fullscreen);
-    }
-
-    #[test]
-    fn startup_reclamps_a_workspace_restored_without_monitors() {
-        let preview = SurfaceId(2);
-        let saved: SavedWorkspaceLayout = serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "windows": [
-                {"mode": "windowed", "size": [800, 600], "position": [40, 80], "layout": {"kind": "tabs", "panels": ["editor"]}},
-                {"mode": "windowed", "size": [1600, 1000], "position": [2200, -200], "layout": {"kind": "tabs", "panels": ["preview"]}}
-            ]
-        })).unwrap();
-        let mut session = headless_session(HostConfig::default());
-        assert!(session.add_tab(preview, surface(), KeepLifecycle::Keep));
-        session
-            .restore_workspace(
-                &saved,
-                |key| match key {
-                    "editor" => Some(SurfaceId::ROOT),
-                    "preview" => Some(preview),
-                    _ => None,
-                },
-                &[],
-            )
-            .unwrap();
-        assert_eq!(session.restored_windows[1].1.position, Some([2200, -200]));
-
-        let live = [MonitorBounds {
-            position: [0, 32],
-            size: [1400, 870],
-            scale_factor: 1.0,
-            primary: true,
-        }];
-        let startup = session.startup_windows(&[], &live);
-        let [primary, floating] = startup.as_slice() else {
-            panic!("expected two startup windows")
-        };
-        assert_eq!(
-            primary.attributes.position,
-            Some(workspace_position([40, 80]))
-        );
-        assert_eq!(
-            floating.attributes.position,
-            Some(workspace_position([0, 32]))
-        );
-        assert_eq!(
-            floating.attributes.inner_size,
-            Some(LogicalSize::new(1400_u32, 870).into())
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_workspace_uses_desktop_points_across_mixed_dpi_monitors() {
-        use winit::dpi::PhysicalSize;
-
-        use crate::session::window::sampled_workspace_geometry;
-
-        let work_areas = [
-            MonitorBounds {
-                position: [0, 30],
-                size: [1920, 1000],
-                scale_factor: 1.0,
-                primary: true,
-            },
-            MonitorBounds {
-                position: [1920, -180],
-                size: [1512, 980],
-                scale_factor: 1.0,
-                primary: false,
-            },
-        ];
-        for (scale, position, size, expected_monitor) in [
-            (1.0, [1600, 75], [300, 400], 0),
-            (2.0, [2220, -100], [780, 500], 1),
-        ] {
-            let [x, y] = position;
-            let geometry = sampled_workspace_geometry(
-                WindowMode::Windowed,
-                LogicalSize::new(size[0], size[1]).to_physical::<u32>(scale),
-                Some(winit::dpi::LogicalPosition::new(x, y).to_physical::<i32>(scale)),
-                scale,
-            );
-            assert_eq!(geometry.position, Some(position));
-            assert_eq!(geometry.size, size);
-            assert_eq!(
-                geometry.clamped(&work_areas),
-                (geometry, Some(expected_monitor))
-            );
-            let attributes = restored_window_attributes(&HostConfig::default(), geometry, None);
-            for startup_scale in [1.0, 2.0] {
-                assert_eq!(
-                    attributes
-                        .position
-                        .unwrap()
-                        .to_logical::<i32>(startup_scale),
-                    winit::dpi::LogicalPosition::new(x, y)
-                );
-                assert_eq!(
-                    attributes
-                        .inner_size
-                        .unwrap()
-                        .to_physical::<u32>(startup_scale),
-                    PhysicalSize::new(
-                        (f64::from(size[0]) * startup_scale) as u32,
-                        (f64::from(size[1]) * startup_scale) as u32
-                    )
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn split_ratio_command_reports_layout_and_round_trips_through_workspace_snapshot() {
-        #[derive(Default)]
-        struct App {
-            layouts: Vec<(HostWindowId, WorkspaceLayout)>,
-            snapshot: Option<SavedWorkspaceLayout>,
-        }
-        impl HostApp for App {
-            fn dock_layout(&mut self, window: HostWindowId, layout: &WorkspaceLayout) {
-                self.layouts.push((window, layout.clone()));
-            }
-
-            fn workspace_panel_key(&self, surface: SurfaceId) -> Option<&str> {
-                match surface.0 {
-                    1 => Some("editor"),
-                    2 => Some("inspector"),
-                    3 => Some("preview"),
-                    _ => None,
-                }
-            }
-
-            fn workspace_snapshot(&mut self, snapshot: SavedWorkspaceLayout) {
-                self.snapshot = Some(snapshot);
-            }
-        }
-        let saved: SavedWorkspaceLayout = serde_json::from_value(serde_json::json!({
-            "schema_version": 1,
-            "windows": [{"mode": "windowed", "size": [800, 600], "layout": {
-                "kind": "split", "axis": "horizontal", "ratio": 0.5,
-                "first": {"kind": "tabs", "panels": ["editor"]},
-                "second": {"kind": "split", "axis": "vertical", "ratio": 0.5,
-                    "first": {"kind": "tabs", "panels": ["inspector"]},
-                    "second": {"kind": "tabs", "panels": ["preview"]}
-                }
-            }}]
-        }))
-        .unwrap();
-        let mut session = headless_session(HostConfig::default());
-        let mut fresh = headless_session(HostConfig::default());
-        for (host, inspector, preview) in [
-            (&mut session, SurfaceId(2), SurfaceId(3)),
-            (&mut fresh, SurfaceId(4), SurfaceId(5)),
-        ] {
-            assert!(host.add_tab(inspector, surface(), KeepLifecycle::Keep));
-            assert!(host.add_tab(preview, surface(), KeepLifecycle::Keep));
-        }
-        let panels = |key: &str, ids: [SurfaceId; 2]| match key {
-            "editor" => Some(SurfaceId::ROOT),
-            "inspector" => Some(ids[0]),
-            "preview" => Some(ids[1]),
-            _ => None,
-        };
-        session
-            .restore_workspace(&saved, |key| panels(key, [SurfaceId(2), SurfaceId(3)]), &[])
-            .unwrap();
-        let mut driver = Driver {
-            session,
-            app: App::default(),
-            check_popup_lifetimes: false,
-            gpu_recovery: Default::default(),
-        };
-        let primary = HostWindowId::PRIMARY;
-        assert!(
-            driver
-                .workspace_command(HostCommand::SetSplitRatio {
-                    window: primary,
-                    path: vec![SplitBranch::First],
-                    ratio: 0.4
-                })
-                .is_err()
-        );
-        assert!(driver.app.layouts.is_empty());
-        driver
-            .workspace_command(HostCommand::SetSplitRatio {
-                window: primary,
-                path: vec![SplitBranch::Second],
-                ratio: 0.375,
-            })
-            .unwrap();
-        let check = |layout: &WorkspaceLayout, preview| {
-            let WorkspaceLayout::Split { ratio, second, .. } = layout else {
-                panic!("expected a split")
-            };
-            assert_eq!(*ratio, 0.5);
-            let WorkspaceLayout::Split { ratio, second, .. } = second.as_ref() else {
-                panic!("expected nested split")
-            };
-            assert_eq!(*ratio, 0.375);
-            assert_eq!(second.surfaces().collect::<Vec<_>>(), [preview]);
-        };
-        let [(window, layout)] = driver.app.layouts.as_slice() else {
-            panic!("expected one layout update")
-        };
-        assert_eq!(*window, primary);
-        check(layout, SurfaceId(3));
-        driver
-            .workspace_command(HostCommand::SnapshotWorkspace)
-            .unwrap();
-        let snapshot = driver.app.snapshot.unwrap();
-        fresh
-            .restore_workspace(
-                &snapshot,
-                |key| panels(key, [SurfaceId(4), SurfaceId(5)]),
-                &[],
-            )
-            .unwrap();
-        check(fresh.dock.layout(primary).unwrap(), SurfaceId(5));
-    }
-
-    #[test]
-    fn startup_without_saved_windows_uses_the_primary_config() {
-        let mut config = HostConfig::new("Default startup", 712, 492);
-        config.position = Some([50, 80]);
-        let session = headless_session(config);
-        let startup = session.startup_windows(&[], &[]);
-        let [primary] = startup.as_slice() else {
-            panic!("expected a primary window");
-        };
-        assert_eq!(primary.id, HostWindowId::PRIMARY);
-        assert_eq!(primary.active, Some(SurfaceId::ROOT));
-        assert_eq!(
-            primary.attributes.inner_size,
-            Some(LogicalSize::new(712_u32, 492).into())
-        );
-        assert_eq!(
-            primary.attributes.position,
-            Some(PhysicalPosition::new(50, 80).into())
-        );
-        assert_eq!(session.next_window, 2);
     }
 }

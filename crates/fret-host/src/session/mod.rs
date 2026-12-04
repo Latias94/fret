@@ -6,6 +6,7 @@ mod commands;
 mod cpu;
 #[cfg(feature = "devtools")]
 mod devtools_skin;
+mod docking;
 mod driver;
 mod environment;
 mod files;
@@ -46,7 +47,6 @@ use accesskit::TreeId;
 use accesskit_winit::Event as AccessEvent;
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, ControlKind, DraftPhase};
 use fret_core::behaviors::KeepLifecycle;
-use fret_core::input::{DragKindId, DragPayload};
 use fret_core::layout::{AvailableSpace, Size, ViewportMetrics};
 use fret_core::paint::{PaintCache, PaintOverlay};
 use fret_core::semantics::{SemanticActionRequest, SemanticsActions};
@@ -70,12 +70,9 @@ use self::gpu::GpuOwnership;
 use self::inspector::HostInspector;
 use self::window::{NativeWindow, Windows, live_window};
 use crate::a11y::{Accessibility, ActionResult};
-use crate::dock::{
-    ActiveDocumentPane, CloseDecision, ClosePlan, DockPlacement, DockRect, Dockspace, DropTarget,
-    HostWindowId, MonitorBounds, PaneHit, PointerClearance, RetirementTicket, SavedWorkspaceLayout,
-    SplitBranch, SurfaceId, SurfaceRole, WindowGeometry, WorkspaceLayout, WorkspaceLayoutError,
-    accessors, records,
-};
+use crate::{HostWindowId, SurfaceId, accessors, records};
+use docking::DockContainer;
+use dockspace::host::{PointerClearance, SurfaceDisplayList};
 
 records! {
     #[derive(Debug, Clone)]
@@ -169,16 +166,13 @@ records! {
         PopupUnavailable,
         #[error("dock transaction was rejected")]
         Dock,
+        #[error(transparent)]
+        DockRuntime(#[from] dockspace::runtime::DockspaceRuntimeError),
+        #[error(transparent)]
+        DockPersistence(#[from] dockspace::runtime::persistence::DockspacePersistenceError),
+        #[error(transparent)]
+        DockPresentation(#[from] dockspace::host::LogicalPresentationError),
     }
-}
-
-/// Native dock hover geometry in destination-window logical coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NativeDockPreview {
-    pub container: DockRect,
-    pub pane: Option<PaneHit>,
-    pub target: DropTarget,
-    pub bounds: DockRect,
 }
 
 records! {
@@ -191,7 +185,7 @@ records! {
         #[cfg(feature = "devtools")]
         inspector: HostInspector,
         active_touches: Vec<PointerId>,
-        shortcut_epoch: Instant, native_dock_preview: Option<NativeDockPreview>,
+        shortcut_epoch: Instant,
     }
 }
 
@@ -210,7 +204,7 @@ impl HostedSurface {
                 #[cfg(feature = "devtools")]
                 inspector: HostInspector::default(),
                 active_touches: Vec::new(),
-                shortcut_epoch: Instant::now(), native_dock_preview: None,
+                shortcut_epoch: Instant::now(),
             }
         };
         /// Routes a native request through the published tree, host, and built-in controls.
@@ -290,11 +284,6 @@ impl HostedSurface {
     /// Returns the origin stored in actions issued by this logical surface.
     pub fn surface_origin(&self) -> SurfaceOrigin {
         self.tree.surface_origin(self.root)
-    }
-
-    /// Returns the current native drop preview for painting over this surface.
-    pub fn native_dock_preview(&self) -> Option<NativeDockPreview> {
-        self.native_dock_preview
     }
 
     fn advance_shortcut_clock(&mut self, now: Instant) -> bool {
@@ -544,20 +533,6 @@ impl HostedSurface {
         self.tree.set_focus(None);
     }
 
-    fn suspend_for_transfer(&mut self) {
-        self.tree.suspend_input_for_window_transfer(self.root);
-        // Core has released capture. Retire pointer transactions while preserving the focused editor.
-        self.retire_control_gesture(InputEvent::PointerCancel {
-            id: PointerId::Mouse,
-        });
-        let mut touches = std::mem::take(&mut self.active_touches);
-        for id in touches.drain(..) {
-            self.retire_control_gesture(InputEvent::PointerCancel { id });
-        }
-        self.active_touches = touches;
-        self.tree_id = TreeId(uuid::Uuid::new_v4());
-    }
-
     fn retire_control_gesture(&mut self, event: InputEvent) {
         let before = self.controls.capture_input(&self.tree, &event);
         self.controls.route_host_input(
@@ -568,12 +543,6 @@ impl HostedSurface {
             before,
             &mut InputResponse::default(),
         );
-    }
-
-    accessors! {
-        /// Makes a node a grip for docking this surface when it is in a floating window.
-        pub fn set_dock_drag_handle(&mut self, node: NodeId, surface: SurfaceId) -> () =
-            self.tree.set_drag_source(node, Some(DragPayload::new(DragKindId::DOCK, surface.0)));
     }
 }
 
@@ -628,10 +597,9 @@ records! {
     #[derive(Debug)]
     #[non_exhaustive]
     pub enum HostCommand {
-        TearOut { surface: SurfaceId, config: HostConfig },
-        Dock { surface: SurfaceId, window: HostWindowId, placement: DockPlacement },
-        /// Resizes a committed split. An empty path addresses the window's root split.
-        SetSplitRatio { window: HostWindowId, path: Vec<SplitBranch>, ratio: f32 },
+        OpenWindow { surface: SurfaceId, config: HostConfig },
+        FloatPane(SurfaceId),
+        DockPane(SurfaceId),
         CloseTab(SurfaceId),
         Show(SurfaceId),
         OpenPopup(NativePopup),
@@ -667,7 +635,7 @@ records! {
         Accessibility(AccessEvent),
         GpuError { device: Arc<DeviceErrorState>, error: Arc<str>, lost: bool },
         Commands(Vec<HostCommand>),
-        GpuDrained(RetirementTicket), ResolveClose { plan: ClosePlan, decision: CloseDecision },
+        GpuDrained(HostWindowId), ResolveClose { plan: ClosePlan, decision: CloseDecision },
     }
 }
 
@@ -690,6 +658,43 @@ pub struct FrameRequests {
 pub enum CloseReason {
     Window,
     SessionExit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    Allow,
+    Cancel,
+    Defer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosePlan {
+    window: HostWindowId,
+    generation: u64,
+    surfaces: Vec<SurfaceId>,
+}
+
+impl ClosePlan {
+    pub const fn window(&self) -> HostWindowId {
+        self.window
+    }
+
+    pub fn surfaces(&self) -> &[SurfaceId] {
+        &self.surfaces
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceRole {
+    #[default]
+    Document,
+    Utility,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveDocumentPane {
+    pub window: HostWindowId,
+    pub surface: SurfaceId,
 }
 
 impl From<AccessEvent> for HostEvent {
@@ -804,16 +809,15 @@ pub trait HostApp {
         fn cpu_presented(&mut self, _surface: SurfaceId, _window: HostWindowId, _stats: fret_cpu::CpuFrameStats)
             -> Vec<HostCommand> = Vec::new();
         fn on_close(&mut self, _plan: &ClosePlan, _reason: CloseReason) -> CloseDecision = CloseDecision::Allow;
-        /// Receives the committed ordered layout after docking or resizing a split.
-        fn dock_layout(&mut self, _window: HostWindowId, _layout: &WorkspaceLayout) -> () = ();
+        /// Receives the ordered dock display list after native presentation.
+        fn dock_presented(&mut self, _window: HostWindowId, _list: &SurfaceDisplayList) -> () = ();
+        fn pane_title(&self, _surface: SurfaceId) -> Option<&str> = None;
         /// Classifies application surfaces when they first enter or are restored into the workspace.
         fn surface_role(&self, _surface: SurfaceId) -> SurfaceRole = SurfaceRole::Document;
         /// Supplies the committed document fallback for command contexts, including detached tools.
         fn active_document_context(&mut self, _document: Option<ActiveDocumentPane>) -> () = ();
-        /// Supplies a stable key for a persistent panel when capturing the workspace.
-        fn workspace_panel_key(&self, _surface: SurfaceId) -> Option<&str> = None;
         /// Receives the snapshot requested by [`HostCommand::SnapshotWorkspace`].
-        fn workspace_snapshot(&mut self, _layout: SavedWorkspaceLayout) -> () = ();
+        fn workspace_snapshot(&mut self, _json: Vec<u8>) -> () = ();
         fn restore_tab(&mut self, _id: SurfaceId) -> Option<HostedSurface> = None;
         fn pointer_clearance(&mut self, _id: SurfaceId, _ui: &HostedSurface, _point: [f32; 2])
             -> PointerClearance = PointerClearance::Unobstructed;
@@ -825,8 +829,10 @@ records! {
     pub struct HostSession {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
         text: TextLayoutCache,
-        dock: Dockspace, drag: MouseDrag, mouse_motion: MouseMotionBatch,
-        restored_windows: Vec<(HostWindowId, WindowGeometry)>,
+        dock: Option<DockContainer>, drag: MouseDrag, mouse_motion: MouseMotionBatch,
+        documents: Vec<ActiveDocumentPane>, next_close: u64,
+        deferred_pane_close: HashMap<u64, (ClosePlan, dockspace::runtime::close::DockspaceClosePlan)>,
+        pane_close_during_exit: HashMap<u64, (ClosePlan, CloseDecision)>,
         clipboard: ClipboardService,
         #[cfg(target_os = "linux")]
         x11: files::X11,
@@ -868,7 +874,20 @@ accessors! {
 impl HostSession {
     /// Returns the most recently active committed document, excluding utility surfaces.
     pub fn active_document_context(&self) -> Option<ActiveDocumentPane> {
-        self.dock.active_document_context()
+        self.documents.iter().rev().copied().find(|document| {
+            self.windows.get(&document.window).is_some_and(|window| {
+                !window.retiring
+                    && if document.window == HostWindowId::PRIMARY && self.dock.is_some() {
+                        self.dock.as_ref().is_some_and(|dock| {
+                            dock.placement(document.surface).is_some()
+                                || window.active == Some(document.surface)
+                                    && dock.is_source_gap(document.surface)
+                        })
+                    } else {
+                        window.active == Some(document.surface)
+                    }
+            })
+        })
     }
 
     /// Accesses the shared clipboard before handing the session to the native event loop.
@@ -879,48 +898,6 @@ impl HostSession {
     /// Registers fonts and configures shaping for every surface in this session.
     pub fn text_cache_mut(&mut self) -> &mut TextLayoutCache {
         &mut self.text
-    }
-
-    /// Restores a workspace before [`Self::run`]. Install its surfaces with [`Self::add_tab`]
-    /// first. The primary surface passed to [`Self::new`] uses [`SurfaceId::ROOT`].
-    /// Keys resolving to unavailable surfaces are treated as missing panels.
-    /// If no monitor bounds are supplied, native startup still clamps to the live work areas.
-    pub fn restore_workspace(
-        &mut self,
-        saved: &SavedWorkspaceLayout,
-        mut panel_id: impl FnMut(&str) -> Option<SurfaceId>,
-        monitors: &[MonitorBounds],
-    ) -> Result<(), WorkspaceLayoutError> {
-        let surfaces = &self.surfaces;
-        self.restored_windows = self.dock.restore(
-            saved,
-            |key| panel_id(key).filter(|id| surfaces.contains_key(id)),
-            monitors,
-        )?;
-        if let Some((last, _)) = self.restored_windows.last() {
-            self.next_window = last.0 + 1;
-        }
-        Ok(())
-    }
-
-    /// Captures the committed workspace, using startup geometry before native windows open.
-    /// During [`Self::run`], request a snapshot through [`HostCommand::SnapshotWorkspace`].
-    pub fn snapshot_workspace<'key>(
-        &self,
-        panel_key: impl FnMut(SurfaceId) -> Option<&'key str>,
-    ) -> SavedWorkspaceLayout {
-        self.dock.snapshot(panel_key, |id| {
-            self.windows.get(&id).map_or_else(
-                || {
-                    self.restored_windows
-                        .iter()
-                        .find(|(window, _)| *window == id)
-                        .expect("placement for a restored window")
-                        .1
-                },
-                NativeWindow::workspace_geometry,
-            )
-        })
     }
 
     accessors! {
@@ -943,8 +920,10 @@ impl HostSession {
         ) -> Self = Self {
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
             text: native_fonts(),
-            windows: HashMap::new(), native: HashMap::new(), dock: Dockspace::default(),
-            drag: MouseDrag::default(), mouse_motion: MouseMotionBatch::default(), restored_windows: Vec::new(),
+            windows: HashMap::new(), native: HashMap::new(), dock: None,
+            drag: MouseDrag::default(), mouse_motion: MouseMotionBatch::default(),
+            documents: Vec::new(), next_close: 0, deferred_pane_close: HashMap::new(),
+            pane_close_during_exit: HashMap::new(),
             clipboard: ClipboardService::default(),
             #[cfg(target_os = "linux")]
             x11: files::X11::default(),

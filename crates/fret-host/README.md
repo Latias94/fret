@@ -4,9 +4,20 @@
 
 1. Create a `HostedSurface` and `HostSession` with your `HostConfig`.
 2. Implement `HostApp` to consume UI actions and update application state. Run the session with `HostSession::run`.
-3. Let the session create its GPU context, or supply one with `HostSession::with_gpu` and implement the shared-GPU recovery hooks. The `dock` module provides multi-window docking and serializable workspace layouts.
+3. Let the session create its GPU context, or supply one with `HostSession::with_gpu` and implement the shared-GPU recovery hooks.
 
 If you already own the event loop and render passes, use `fret-core`, `fret-base`, and `fret-wgpu` directly. See the [engine integration guide](https://github.com/Latias94/fret/blob/main/docs/engine-integration.md) for that route.
+
+## Docking
+
+Use `HostSession::set_dockspace(layout)` with a `DockspaceLayout` to present tabs, splits, and
+contained floating panes in the primary window. Docking uses `dockspace::host::LogicalHost` and the
+hostless `fret-dockspace` kit. Both `fret-host` and `fret-dockspace` require Rust 1.95.
+
+`HostCommand::FloatPane` floats a pane inside that window. `HostCommand::CloseTab` requests a
+close for the app to approve. Escape during a docking drag cancels the drag and consumes its
+matching release. Save the upstream dockspace document with stable external item keys to restore
+the pane layout at startup. Independent application windows and popups use stock `winit` 0.30.
 
 ## Controls and DevTools
 

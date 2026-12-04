@@ -4,7 +4,7 @@ use winit::keyboard::{Key, NamedKey};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
-use crate::dock::records;
+use crate::records;
 
 /// Winit's logical and physical key state, also usable by headless drivers.
 #[derive(Debug)]

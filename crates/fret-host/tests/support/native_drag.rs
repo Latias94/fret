@@ -1,14 +1,13 @@
 use super::{
-    ActiveDrag, Drag, FloatingDropHit, HostApp, HostWindowId, HostedSurface, Mouse, MouseDrag,
-    PointerButton, PointerId, SurfaceId, Surfaces, has_active_overlay,
+    ActiveDrag, Drag, HostApp, HostWindowId, HostedSurface, Mouse, MouseDrag, PointerButton,
+    PointerId, SurfaceId, Surfaces, has_active_overlay,
 };
-use crate::dock::{Dockspace, PresentationOutcome, PresentationReceipt};
 use crate::session::driver::suspend_surface;
 use fret_core::text::TextLayoutCache;
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiAction, UiTree,
     behaviors::{KeepLifecycle, Layer, LayerKind},
-    input::{DragEffect, DragKindId, DragPayload, DragSession, DropTarget, DropZone},
+    input::{DragEffect, DragKindId, DragPayload, DropTarget, DropZone},
     semantics::{SemanticsFlags, SemanticsNode},
 };
 use fret_render::Rect;
@@ -47,14 +46,6 @@ fn start(ui: &mut HostedSurface) {
         );
     }
     assert!(ui.tree.drag_session().is_some());
-}
-
-fn floating_session() -> (HostedSurface, DragSession) {
-    let mut origin = surface();
-    origin.set_dock_drag_handle(origin.root, ORIGIN);
-    start(&mut origin);
-    let session = origin.tree.take_drag_session().unwrap();
-    (origin, session)
 }
 
 #[test]
@@ -236,214 +227,11 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
             &mut app,
             &mut Default::default(),
             &mut surfaces,
-            (crate::dock::HostWindowId::PRIMARY, ORIGIN),
+            (crate::HostWindowId::PRIMARY, ORIGIN),
             &mut text,
         );
         assert_eq!(app.0, ["cancel", "authored cancellation", "destroy"]);
         assert!(!surfaces.contains_key(&ORIGIN));
-    }
-}
-
-#[test]
-fn expired_floating_drag_is_rejected_before_staging_a_presentation() {
-    let (mut origin, session) = floating_session();
-    let mut mouse = MouseDrag {
-        active: Some(ActiveDrag {
-            window: CHILD,
-            surface: ORIGIN,
-            state: Drag::Floating(session),
-        }),
-        ..Default::default()
-    };
-    origin.tree.set_drag_source(origin.root, None);
-    assert!(mouse.take_live_floating(CHILD).is_none());
-    assert!(mouse.active.is_none());
-    assert!(matches!(
-        origin.tree.drain_actions().next(),
-        Some(UiAction::DragCancel { .. })
-    ));
-}
-
-#[test]
-fn floating_drag_preview_and_release_share_dock_guides_and_recheck_clearance() {
-    use crate::dock::{
-        DockEdge, DockPlacement, DockRect, DropTarget, PointerClearance, PointerPassthroughAck,
-        WorkspaceLayout,
-    };
-
-    let primary = HostWindowId::PRIMARY;
-    let right_panel = SurfaceId(3);
-    let container = DockRect::new([0.0; 2], [800.0, 600.0]);
-    for (point, expected, obstructed) in [
-        ([200.0, 300.0], DropTarget::CenterTab, false),
-        ([360.0, 300.0], DropTarget::Split(DockEdge::Right), false),
-        ([20.0, 300.0], DropTarget::OuterEdge(DockEdge::Left), false),
-        ([200.0, 300.0], DropTarget::CenterTab, true),
-    ] {
-        let (origin, session) = floating_session();
-        let mut surfaces = Surfaces::from([
-            (ORIGIN, (origin, KeepLifecycle::Keep)),
-            (RECEIVER, (surface(), KeepLifecycle::Keep)),
-            (right_panel, (surface(), KeepLifecycle::Keep)),
-        ]);
-        let mut mouse = MouseDrag {
-            active: Some(ActiveDrag {
-                window: CHILD,
-                surface: ORIGIN,
-                state: Drag::Floating(session),
-            }),
-            ..Default::default()
-        };
-        let mut dock = Dockspace::default();
-        assert!(dock.register(RECEIVER, primary));
-        let split = dock
-            .begin_presentation_at(
-                right_panel,
-                primary,
-                DockPlacement::Split {
-                    anchor: RECEIVER,
-                    edge: DockEdge::Right,
-                    ratio: 0.5,
-                },
-            )
-            .unwrap();
-        dock.acknowledge(split, PresentationReceipt::Presented(primary))
-            .unwrap();
-        let tear_out = dock.begin_presentation(ORIGIN, CHILD).unwrap();
-        dock.acknowledge(tear_out, PresentationReceipt::Presented(CHILD))
-            .unwrap();
-        assert!(dock.begin_drag(ORIGIN));
-        let effect = dock.set_pointer_passthrough(CHILD, true).unwrap();
-        assert!(dock.acknowledge_pointer_passthrough(effect, PointerPassthroughAck::Applied));
-
-        let hit = |dock: &Dockspace, point| {
-            FloatingDropHit::new(
-                dock,
-                primary,
-                container,
-                point,
-                container,
-                PointerClearance::Unobstructed,
-                Some(right_panel),
-            )
-            .unwrap()
-        };
-        let first_preview = hit(&dock, [200.0, 300.0]).hover(&mut dock).unwrap();
-        let first = *dock.drag_session().unwrap().ghost();
-        assert_eq!(first_preview.target, DropTarget::CenterTab);
-        assert!(first.visible);
-        let mut hit = hit(&dock, point);
-        let preview = hit.hover(&mut dock).unwrap();
-        let ghost = dock.drag_session().unwrap().ghost();
-        assert_eq!(ghost.generation, first.generation);
-        assert_eq!(ghost.target, Some(expected));
-        assert_eq!(preview.target, expected);
-        assert_eq!(Some(preview.bounds), ghost.bounds);
-        assert_eq!(preview.pane, hit.viewport.pane);
-        assert_eq!(dock.window(ORIGIN), Some(CHILD));
-        if obstructed {
-            hit.clearance = PointerClearance::Obstructed;
-        }
-        let ticket = mouse.stage_floating_drop(&mut dock, &mut surfaces, CHILD, ORIGIN, hit);
-        assert!(dock.drag_session().is_none());
-        assert_eq!(dock.window(ORIGIN), Some(CHILD));
-        if obstructed {
-            assert!(ticket.is_none());
-            assert!(mouse.docking.is_empty());
-            continue;
-        }
-        let ticket = ticket.unwrap();
-        assert!(matches!(
-            mouse.settle_dock(&mut dock, ticket, true),
-            Some((PresentationOutcome::Presented { .. }, _))
-        ));
-        let layout = dock.layout(primary).unwrap();
-        let WorkspaceLayout::Split { first, second, .. } = layout else {
-            panic!("existing split must survive")
-        };
-        let panes = |layout: &WorkspaceLayout| layout.surfaces().collect::<Vec<_>>();
-        match expected {
-            DropTarget::CenterTab => {
-                assert!(
-                    matches!(first.as_ref(), WorkspaceLayout::Tabs { surfaces, active: Some(ORIGIN) } if surfaces == &[RECEIVER, ORIGIN])
-                );
-                assert_eq!(panes(second), [right_panel]);
-            }
-            DropTarget::Split(_) => {
-                assert!(matches!(first.as_ref(), WorkspaceLayout::Split { .. }));
-                assert_eq!(panes(first), [RECEIVER, ORIGIN]);
-                assert_eq!(panes(second), [right_panel]);
-            }
-            DropTarget::OuterEdge(_) => {
-                assert_eq!(panes(first), [ORIGIN]);
-                assert_eq!(panes(second), [RECEIVER, right_panel]);
-            }
-            DropTarget::Float => unreachable!(),
-        }
-    }
-}
-
-#[test]
-fn floating_drag_that_expires_after_staging_leaves_committed_dock_unchanged() {
-    use fret_core::semantics::SemanticsFlags;
-
-    for (source_expires, target_expires) in [(false, false), (true, false), (false, true)] {
-        let (mut origin, session) = floating_session();
-        let mut receiver = surface();
-        let mut dock = Dockspace::default();
-        let primary = HostWindowId::PRIMARY;
-        assert!(dock.register(RECEIVER, primary));
-        let first = dock.begin_presentation(ORIGIN, CHILD).unwrap();
-        assert!(
-            dock.acknowledge(first, PresentationReceipt::Presented(CHILD))
-                .is_some()
-        );
-        let ticket = dock.begin_presentation(ORIGIN, primary).unwrap();
-        let destination = receiver
-            .tree
-            .capture_drop_destination(receiver.root, receiver.root, DropZone::Inside)
-            .unwrap();
-        let mut mouse = MouseDrag::default();
-        mouse.docking.insert(ticket, (session, destination));
-        if source_expires {
-            origin
-                .tree
-                .node_mut(origin.root)
-                .unwrap()
-                .set_semantics(Some(
-                    SemanticsNode::default().with(|spec| spec.flags = SemanticsFlags::DISABLED),
-                ))
-                .unwrap();
-        }
-        if target_expires {
-            receiver.tree.rotate_semantic_ids(receiver.root);
-        }
-        let expired = source_expires || target_expires;
-        assert_eq!(mouse.expired_dock(ticket), expired);
-        let (presented, handoffs) = mouse.settle_dock(&mut dock, ticket, true).unwrap();
-        assert!(mouse.docking.is_empty());
-        assert_eq!(
-            dock.window(ORIGIN),
-            Some(if expired { CHILD } else { primary })
-        );
-        if expired {
-            assert_eq!(presented, PresentationOutcome::Dropped);
-            assert!(handoffs.is_empty());
-            assert_eq!(dock.surfaces(primary).collect::<Vec<_>>(), [RECEIVER]);
-            assert_eq!(dock.active_surface(CHILD), Some(ORIGIN));
-            assert!(matches!(
-                origin.tree.drain_actions().next(),
-                Some(UiAction::DragCancel { .. })
-            ));
-            assert!(dock.begin_presentation(ORIGIN, primary).is_some());
-        } else {
-            assert!(matches!(presented, PresentationOutcome::Presented { .. }));
-            assert_eq!(handoffs[0].surface, ORIGIN);
-            assert!(matches!(
-                origin.tree.drain_actions().next(),
-                Some(UiAction::DragEnd { .. })
-            ));
-        }
     }
 }
 
@@ -488,62 +276,30 @@ fn ordinary_drag_can_drop_on_the_same_tree_after_moving_windows() {
     );
     assert!(tree.drag_session().is_some());
 
+    let session = tree.take_drag_session().unwrap();
+    let mut ui = HostedSurface::new(tree, Default::default(), Default::default(), root);
     let mut drag = MouseDrag {
         active: Some(ActiveDrag {
             window: HostWindowId::PRIMARY,
             surface: ORIGIN,
-            state: Drag::Attached { transferable: true },
+            state: Drag::Transfer(session),
         }),
         ..Default::default()
     };
-    assert!(drag.rebind(HostWindowId::PRIMARY, CHILD, ORIGIN));
+    assert!(drag.attach_transfer(CHILD, ORIGIN, &mut ui, [50.0, 5.0]));
     assert!(drag.take(Some(HostWindowId::PRIMARY)).is_none());
     assert!(drag.attached_to(CHILD));
 
-    let _ = tree.dispatch(
+    let _ = ui.tree.dispatch(
         root,
         Mouse::Up(button).at(pointer, [50.0, 5.0]),
         Default::default(),
     );
     assert!(matches!(
-        tree.drain_actions().next(),
+        ui.tree.drain_actions().find(|action| matches!(action, UiAction::DragDrop { .. })),
         Some(UiAction::DragDrop { source: Some(origin), target: hit, payload, .. })
             if origin == source && hit == target && payload.handles.as_slice() == [42]
     ));
-}
-
-#[test]
-fn floating_drag_stays_with_its_native_passthrough_window() {
-    let surface = SurfaceId(3);
-    let mut tree = UiTree::new();
-    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    tree.node_mut(root)
-        .and_then(|mut node| node.set_bounds(Rect::new(0.0, 0.0, 80.0, 40.0)))
-        .unwrap();
-    tree.set_drag_source(root, Some(DragPayload::new(DragKindId::DOCK, surface.0)));
-    let _ = tree.dispatch(
-        root,
-        Mouse::Down(PointerButton::Primary).at(PointerId::Mouse, [5.0, 5.0]),
-        Default::default(),
-    );
-    let _ = tree.dispatch(
-        root,
-        Mouse::Move([20.0, 0.0]).at(PointerId::Mouse, [25.0, 5.0]),
-        Default::default(),
-    );
-    let session = tree.take_drag_session().unwrap();
-    let mut drag = MouseDrag {
-        active: Some(ActiveDrag {
-            window: CHILD,
-            surface,
-            state: Drag::Floating(session),
-        }),
-        ..Default::default()
-    };
-    assert!(!drag.rebind(CHILD, HostWindowId::PRIMARY, surface));
-    assert!(
-        matches!(drag.take(Some(CHILD)), Some(ActiveDrag { window: CHILD, surface: id, state: Drag::Floating(_) }) if id == surface)
-    );
 }
 
 #[test]
@@ -604,6 +360,167 @@ fn raw_release_only_survives_for_the_drag_it_ended() {
     assert!(drag.released);
     assert!(drag.take(None).is_some());
     assert!(!drag.released);
+}
+
+#[cfg(feature = "backend-cpu")]
+impl crate::session::driver::Driver<()> {
+    pub(in crate::session) fn native_dock_escape(
+        events: &winit::event_loop::ActiveEventLoop,
+        proxy: &winit::event_loop::EventLoopProxy<crate::session::HostEvent>,
+    ) {
+        use crate::session::{driver::Driver, key::NativeKey};
+        use dockspace::host::{DEFAULT_MOUSE_POINTER, SurfaceDisplayList};
+        use dockspace::model::{DockspaceLayout, DockspaceNode, ItemId};
+        use fret_core::{ActionId, InputEvent, KeyCode};
+        use winit::event::{ElementState, WindowEvent};
+        use winit::keyboard::{Key, NamedKey};
+
+        const CLICK: ActionId = ActionId(7);
+        const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
+
+        #[derive(Default)]
+        struct App {
+            tab_point: Option<[f32; 2]>,
+            keys: Vec<ElementState>,
+            button_events: Vec<ElementState>,
+            clicks: usize,
+        }
+        impl HostApp for App {
+            fn dock_presented(&mut self, _: HostWindowId, frame: &SurfaceDisplayList) {
+                self.tab_point = frame
+                    .tabs()
+                    .find(|tab| tab.item == Some(ItemId::new(ORIGIN.0)))
+                    .map(|tab| {
+                        let rect = tab.visible_bounds;
+                        [
+                            (rect.x() + 8.0) as f32,
+                            (rect.y() + rect.height() * 0.5) as f32,
+                        ]
+                    });
+            }
+
+            fn intercept_input(
+                &mut self,
+                _: SurfaceId,
+                _: &mut HostedSurface,
+                event: &InputEvent,
+            ) -> bool {
+                match event {
+                    InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape => {
+                        self.keys.push(ElementState::Pressed)
+                    }
+                    InputEvent::KeyUp { stroke } if stroke.key == KeyCode::Escape => {
+                        self.keys.push(ElementState::Released)
+                    }
+                    InputEvent::PointerDown { .. } => {
+                        self.button_events.push(ElementState::Pressed)
+                    }
+                    InputEvent::PointerUp { .. } => self.button_events.push(ElementState::Released),
+                    _ => {}
+                }
+                false
+            }
+
+            fn unhandled_action(&mut self, id: SurfaceId, action: UiAction) {
+                if matches!(action, UiAction::Trigger { action: CLICK, .. }) {
+                    assert_eq!(id, ORIGIN);
+                    self.clicks += 1;
+                }
+            }
+
+            fn on_error(&mut self, window: HostWindowId, error: &str) {
+                panic!("{window:?}: {error}");
+            }
+        }
+
+        let mut origin = surface();
+        origin
+            .tree
+            .node_mut(origin.root)
+            .unwrap()
+            .edit_style(|style| {
+                style.width = fret_core::layout::Length::Px(80.0);
+                style.height = fret_core::layout::Length::Px(40.0);
+            })
+            .unwrap();
+        origin.tree.set_click_action(origin.root, Some(CLICK));
+        let mut session = Driver::<App>::native_test_session(origin);
+        assert!(session.add_tab(RECEIVER, surface(), KeepLifecycle::Keep));
+        session
+            .set_dockspace(
+                DockspaceLayout::single(DockspaceNode::tabs([
+                    ItemId::new(ORIGIN.0),
+                    ItemId::new(RECEIVER.0),
+                ]))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        let tab = driver.app.tab_point.expect("presented tab");
+        let pane = driver
+            .session
+            .dock
+            .as_ref()
+            .unwrap()
+            .placement(ORIGIN)
+            .unwrap();
+        let body = [pane.layout_bounds.x + 24.0, pane.layout_bounds.y + 20.0];
+        driver.native_test_move(events, tab);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.native_test_move(events, body);
+        let dragging = |driver: &Driver<App>| {
+            driver
+                .session
+                .dock
+                .as_ref()
+                .unwrap()
+                .host
+                .has_active_manipulation(DEFAULT_MOUSE_POINTER)
+        };
+        assert!(
+            dragging(&driver),
+            "native pointer press and move must start a drag"
+        );
+
+        let escape = |state, repeat| NativeKey {
+            key: &Key::Named(NamedKey::Escape),
+            key_without_modifiers: None,
+            physical_key: None,
+            state,
+            repeat,
+            text: None,
+            modifiers: Default::default(),
+            right_alt: false,
+            is_synthetic: false,
+        };
+        driver.route_key(events, PRIMARY, escape(ElementState::Pressed, false));
+        assert!(!dragging(&driver));
+        driver.route_key(events, PRIMARY, escape(ElementState::Pressed, true));
+        driver.route_key(events, PRIMARY, escape(ElementState::Released, false));
+        assert!(driver.app.keys.is_empty());
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+
+        driver.native_test_button(events, ElementState::Released);
+        assert!(
+            driver.app.button_events.is_empty(),
+            "the drag's late release reached the pane"
+        );
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.native_test_button(events, ElementState::Released);
+        assert_eq!(
+            driver.app.button_events,
+            [ElementState::Pressed, ElementState::Released]
+        );
+        assert_eq!(driver.app.clicks, 1);
+        assert!(!dragging(&driver));
+        driver.route_key(events, PRIMARY, escape(ElementState::Pressed, false));
+        driver.route_key(events, PRIMARY, escape(ElementState::Released, false));
+        assert_eq!(
+            driver.app.keys,
+            [ElementState::Pressed, ElementState::Released]
+        );
+    }
 }
 
 #[test]
@@ -676,7 +593,7 @@ fn first_frame_and_tab_switch_route_pointer_lock_to_the_presented_surface() {
                 drain_actions(
                     &mut window.app,
                     &mut window.clipboard,
-                    (crate::dock::HostWindowId::PRIMARY, active),
+                    (crate::HostWindowId::PRIMARY, active),
                     &mut window.tabs[active.0 as usize],
                     None,
                     &mut response,

@@ -10,15 +10,12 @@ use fret_core::{
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Color, ColorTransfer, UiSurface};
 use fret_wgpu::{UiPassState, WgpuUiRenderer};
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{Ime, InnerSizeWriter, Modifiers as NativeModifiers};
 use winit::event_loop::ActiveEventLoop;
-use winit::monitor::MonitorHandle;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{
-    CursorGrabMode, Fullscreen, ImePurpose as WinitIme, Theme, Window, WindowAttributes,
-};
+use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Theme, Window, WindowAttributes};
 
 #[cfg(feature = "backend-cpu")]
 use super::cpu::WindowCpu;
@@ -34,10 +31,7 @@ use super::{
     SharedGpuContext, SurfacePaintIdentity, Surfaces, frame_input,
 };
 use crate::a11y::{Accessibility, GraftTarget};
-use crate::dock::{
-    DockRect, HostWindowId, MonitorBounds, PresentationTicket, SurfaceId, WindowGeometry,
-    WindowMode, accessors, records,
-};
+use crate::{HostWindowId, SurfaceId, accessors, records};
 
 records! {
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -290,26 +284,43 @@ enum ImeUpdate {
     CursorArea([f64; 4]),
 }
 
+type ImeTarget = (SurfaceId, fret_core::TreeId, fret_core::NodeId);
+
 #[derive(Default)]
 struct ImeCache {
     last_ime_allowed: bool,
     enabled: bool,
+    target: Option<ImeTarget>,
     last_ime_purpose: WinitIme,
     last_sent_ime_area: Option<[f64; 4]>,
 }
 
 impl ImeCache {
+    fn sync_target(
+        &mut self,
+        target: Option<ImeTarget>,
+        query: Option<ImeQuery>,
+        mapping: SurfaceMapping,
+        mut send: impl FnMut(ImeUpdate),
+    ) {
+        if self.target != target {
+            self.sync_for_window(None, mapping, &mut send);
+            self.target = target;
+        }
+        self.sync_for_window(query, mapping, send);
+    }
+
     fn sync_for_window(
         &mut self,
         query: Option<ImeQuery>,
-        coordinates: SurfaceCoordinates,
+        mapping: SurfaceMapping,
         send: impl FnMut(ImeUpdate),
     ) {
         let query = query.map(|mut query| {
-            query.cursor_area = coordinates.mapping().physical_rect(query.cursor_area);
+            query.cursor_area = mapping.physical_rect(query.cursor_area);
             query
         });
-        self.sync(query, coordinates.dpi().recip(), send);
+        self.sync(query, f64::from(mapping.dpi()).recip(), send);
     }
 
     fn sync(&mut self, query: Option<ImeQuery>, zoom: f64, mut send: impl FnMut(ImeUpdate)) {
@@ -355,20 +366,11 @@ impl ImeCache {
         match event {
             Ime::Enabled => {
                 self.enabled = self.last_ime_allowed;
-                self.invalidate_cursor_area();
                 false
             }
             Ime::Disabled => std::mem::take(&mut self.enabled),
             Ime::Preedit(..) | Ime::Commit(_) => self.enabled,
         }
-    }
-
-    fn input_event(&mut self, event: Ime, transferring: bool) -> Option<fret_core::InputEvent> {
-        let accepts = self.accepts_event(&event);
-        if accepts && (!transferring || matches!(event, Ime::Commit(_))) {
-            return ime_input(event);
-        }
-        None
     }
 }
 
@@ -390,7 +392,9 @@ records! {
         pub(super) trackpad: TrackpadHandoff,
         pub(super) caret_clock: CaretClock,
         ime: ImeCache,
-        pub(super) transfer_blur: bool,
+        pub(super) pane_placement: Option<fret_dockspace::PanePlacement>,
+        pub(super) dock_mapping: Option<SurfaceMapping>,
+        pub(super) dock_escape: bool,
         ui_cursor: CursorIcon,
         lock_cursor_visible: bool,
         pub(super) touches: TouchPositions,
@@ -398,7 +402,7 @@ records! {
         pub(super) popup: Option<PopupWindow>,
         pub(super) in_tree_popups: InTreePopups,
         pub(super) extracted: Option<SurfacePaintIdentity>, pub(super) retiring: bool, pub(super) active: Option<SurfaceId>,
-        pub(super) pending: Option<(SurfaceId, Option<PresentationTicket>)>,
+        pub(super) pending: Option<SurfaceId>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         pub(super) focused_at: Option<Instant>,
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -427,7 +431,7 @@ impl NativeWindow {
                 modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
                 mouse_press: None, trackpad: TrackpadHandoff::default(),
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
-                transfer_blur: false,
+                pane_placement: None, dock_mapping: None, dock_escape: false,
                 ui_cursor: CursorIcon::Default,
                 lock_cursor_visible: true,
                 touches: TouchPositions::default(),
@@ -441,28 +445,6 @@ impl NativeWindow {
                 cursor_entered: false,
             }
         };
-    }
-
-    pub(super) fn workspace_geometry(&self) -> WindowGeometry {
-        let mode = if self.window.fullscreen().is_some() {
-            WindowMode::Fullscreen
-        } else if self.window.is_maximized() {
-            WindowMode::Maximized
-        } else {
-            WindowMode::Windowed
-        };
-        // Winit interprets startup positions as client origins on macOS.
-        let position = if cfg!(target_os = "macos") {
-            self.window.inner_position()
-        } else {
-            self.window.outer_position()
-        };
-        sampled_workspace_geometry(
-            mode,
-            self.window.inner_size(),
-            position.ok(),
-            self.window.scale_factor(),
-        )
     }
 
     pub(super) fn show(
@@ -485,11 +467,13 @@ impl NativeWindow {
             self.caret_clock = CaretClock::new(now);
         }
         self.a11y.reset();
-        self.touches.clear();
-        self.mouse_press = None;
-        self.trackpad.reset();
-        self.files = FileDrag::default();
-        self.transfer_blur = false;
+        if self.dock_mapping.is_none() {
+            self.touches.clear();
+            self.files = FileDrag::default();
+            self.mouse_press = None;
+            self.trackpad.reset();
+        }
+        self.pane_placement = None;
         self.disable_ime();
         self.set_lock(LockOwner::None);
         let previous = std::mem::replace(&mut self.active, surface);
@@ -610,12 +594,42 @@ impl NativeWindow {
     }
 
     pub(super) fn frame_input(&self, ui: &HostedSurface, dt: f32) -> SurfaceFrameInput {
+        if let Some(pane) = self.pane_placement {
+            return self.pane_input(pane, ui, dt, 0, self.input_mapping());
+        }
         let mapping = self.coordinates.mapping_with_safe_area(self.safe_area);
         let mut input = frame_input(ui.root, mapping.render_surface(), dt).with_mapping(mapping);
         input.viewport.root_font_size = self.root_font_size;
         if self.popup.is_some() {
             input.root_sizing = fret_core::layout::RootSizing::Pane;
         }
+        input
+    }
+
+    pub(super) fn pane_input(
+        &self,
+        pane: fret_dockspace::PanePlacement,
+        ui: &HostedSurface,
+        dt: f32,
+        epoch: u64,
+        mapping: SurfaceMapping,
+    ) -> SurfaceFrameInput {
+        let scale = mapping.scale();
+        let size = [
+            pane.layout_bounds.width * scale,
+            pane.layout_bounds.height * scale,
+        ];
+        let local = SurfaceMapping::new(
+            size,
+            fret_render::Rect::new(0.0, 0.0, size[0], size[1]),
+            mapping.dpi(),
+            scale,
+            [0.0; 4],
+        );
+        let mut input = pane
+            .frame_input(ui.root, local.render_surface(), dt, epoch)
+            .with_mapping(local);
+        input.viewport.root_font_size = self.root_font_size;
         input
     }
 
@@ -633,13 +647,13 @@ impl NativeWindow {
     }
 
     pub(super) fn point(&self, cursor: PhysicalPosition<f64>) -> Option<[f32; 2]> {
-        self.coordinates
-            .mapping()
+        self.input_mapping()
             .hit_point([cursor.x as f32, cursor.y as f32])
     }
 
-    pub(super) fn dock_container(&self) -> DockRect {
-        DockRect::new([0.0; 2], self.coordinates.mapping().logical_size())
+    pub(super) fn input_mapping(&self) -> SurfaceMapping {
+        self.dock_mapping
+            .unwrap_or_else(|| self.coordinates.mapping())
     }
 
     pub(super) fn set_ui_cursor(&mut self, icon: CursorIcon) -> bool {
@@ -701,40 +715,75 @@ impl NativeWindow {
         ui: &mut HostedSurface,
         text: &mut fret_core::text::TextLayoutCache,
     ) {
-        if self.transfer_blur {
-            return;
-        }
-        self.sync_ime(ui.tree.ime_query(ui.root, text));
+        let query = ui.tree.ime_query(ui.root, text).map(|mut query| {
+            if let Some(pane) = self.pane_placement {
+                query.cursor_area.x += pane.layout_bounds.x;
+                query.cursor_area.y += pane.layout_bounds.y;
+            }
+            query
+        });
+        let target = query
+            .as_ref()
+            .and_then(|query| Some((self.active?, ui.tree.id(), query.node)));
+        self.sync_ime(target, query);
     }
 
     pub(super) fn disable_ime(&mut self) {
-        self.sync_ime(None);
+        self.sync_ime(None, None);
     }
 
     pub(super) fn ime_event(
         &mut self,
+        ui: &HostedSurface,
         event: Ime,
-        transferring: bool,
     ) -> Option<fret_core::InputEvent> {
-        self.ime.input_event(event, transferring)
+        let target = self.active.zip(ui.tree.focused()).and_then(|(pane, node)| {
+            (ui.tree.window_has_focus(ui.root) && ui.tree.is_text_editing(node)).then_some((
+                pane,
+                ui.tree.id(),
+                node,
+            ))
+        });
+        if target != self.ime.target {
+            self.disable_ime();
+            self.window.request_redraw();
+            return None;
+        }
+        let enabled = matches!(event, Ime::Enabled);
+        let input = if self.ime.accepts_event(&event) {
+            ime_input(event)
+        } else {
+            None
+        };
+        if enabled && self.ime.enabled {
+            // Wayland can activate text input after the first cursor area was sent.
+            if let Some(area) = self.ime.last_sent_ime_area {
+                set_ime_area(&self.window, area);
+            } else {
+                self.window.request_redraw();
+            }
+        }
+        input
     }
 
     pub(super) fn invalidate_ime_area(&mut self) -> bool {
         self.ime.invalidate_cursor_area()
     }
 
-    fn sync_ime(&mut self, query: Option<ImeQuery>) {
+    fn sync_ime(&mut self, target: Option<ImeTarget>, query: Option<ImeQuery>) {
+        let mapping = self.input_mapping();
         let window = &self.window;
         self.ime
-            .sync_for_window(query, self.coordinates, |update| match update {
+            .sync_target(target, query, mapping, |update| match update {
                 ImeUpdate::Allowed(allowed) => window.set_ime_allowed(allowed),
                 ImeUpdate::Purpose(purpose) => window.set_ime_purpose(purpose),
-                ImeUpdate::CursorArea([x, y, width, height]) => window.set_ime_cursor_area(
-                    LogicalPosition::new(x, y),
-                    LogicalSize::new(width, height),
-                ),
+                ImeUpdate::CursorArea(area) => set_ime_area(window, area),
             });
     }
+}
+
+fn set_ime_area(window: &Window, [x, y, width, height]: [f64; 4]) {
+    window.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(width, height));
 }
 
 pub(super) fn apply_cursor_lock(
@@ -856,7 +905,7 @@ records! {
         }).ok();
         let Some(from) = origin(&window.window) else { return observed_hit };
         host.windows.iter().filter_map(|(&id, window)| {
-            if id == source || window.retiring || !host.dock.is_admitted(id) { return None; }
+            if id == source || window.retiring || window.active.is_none() { return None; }
             let to = origin(&window.window)?;
             let point = PhysicalPosition::new(
                 cursor.x + f64::from(from.x) - f64::from(to.x),
@@ -898,215 +947,6 @@ pub(super) fn window_attributes(config: &HostConfig) -> WindowAttributes {
         return attributes.with_position(PhysicalPosition::new(x, y));
     }
     attributes
-}
-
-pub(super) fn restored_window_attributes(
-    config: &HostConfig,
-    geometry: WindowGeometry,
-    monitor: Option<MonitorHandle>,
-) -> WindowAttributes {
-    let [width, height] = geometry.size;
-    let mut attributes = window_attributes(config).with_inner_size(LogicalSize::new(width, height));
-    attributes.position = geometry.position.map(workspace_position);
-    match geometry.mode {
-        WindowMode::Windowed => attributes,
-        WindowMode::Maximized => attributes.with_maximized(true),
-        WindowMode::Fullscreen => attributes.with_fullscreen(Some(Fullscreen::Borderless(monitor))),
-    }
-}
-
-pub(super) fn workspace_position([x, y]: [i32; 2]) -> Position {
-    if cfg!(target_os = "macos") {
-        LogicalPosition::new(x, y).into()
-    } else {
-        PhysicalPosition::new(x, y).into()
-    }
-}
-
-pub(super) fn sampled_workspace_geometry(
-    mode: WindowMode,
-    size: PhysicalSize<u32>,
-    position: Option<PhysicalPosition<i32>>,
-    scale: f64,
-) -> WindowGeometry {
-    let size = size.to_logical::<u32>(scale);
-    let position = position.map(|point| {
-        if cfg!(target_os = "macos") {
-            // Winit scaled the entire AppKit desktop position by this window's backing scale.
-            let point = point.to_logical::<i32>(scale);
-            [point.x, point.y]
-        } else {
-            [point.x, point.y]
-        }
-    });
-    WindowGeometry {
-        mode,
-        size: [size.width, size.height],
-        position,
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn workspace_monitor_bounds(
-    monitor: &MonitorHandle,
-    primary: bool,
-    config: &HostConfig,
-) -> MonitorBounds {
-    use objc2_app_kit::{NSScreen, NSWindow, NSWindowStyleMask};
-    use objc2_foundation::{MainThreadMarker, NSNumber, NSPoint, NSRect, NSSize, NSString};
-    use winit::platform::macos::MonitorHandleExtMacOS;
-
-    let scale = monitor.scale_factor();
-    let origin = monitor.position().to_logical::<f64>(scale);
-    let size = monitor.size().to_logical::<u32>(scale);
-    let fallback = MonitorBounds {
-        position: [origin.x.round() as i32, origin.y.round() as i32],
-        size: [size.width, size.height],
-        scale_factor: 1.0,
-        primary,
-    };
-    let Some(main) = MainThreadMarker::new() else {
-        return fallback;
-    };
-    let screens = NSScreen::screens(main);
-    let key = NSString::from_str("NSScreenNumber");
-    let Some(screen) = screens.iter().find(|screen| {
-        screen
-            .deviceDescription()
-            .objectForKey(&key)
-            .and_then(|value| value.downcast::<NSNumber>().ok())
-            .is_some_and(|number| number.unsignedIntValue() == monitor.native_id())
-    }) else {
-        return fallback;
-    };
-    let frame = screen.frame();
-    let visible = screen.visibleFrame();
-    // Match winit's top-left content coordinates while keeping the title bar in the work area.
-    let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
-    let decoration = if config.decorations {
-        NSWindow::frameRectForContentRect_styleMask(content, NSWindowStyleMask::Titled, main)
-    } else {
-        content
-    };
-    let x = origin.x + visible.origin.x - frame.origin.x;
-    let y = origin.y + frame.origin.y + frame.size.height - visible.origin.y - visible.size.height;
-    let left = (x - decoration.origin.x).ceil() as i32;
-    let top =
-        (y + decoration.origin.y + decoration.size.height - content.size.height).ceil() as i32;
-    let right = (x + visible.size.width - decoration.origin.x - decoration.size.width
-        + content.size.width)
-        .floor() as i32;
-    let bottom = (y + visible.size.height + decoration.origin.y).floor() as i32;
-    MonitorBounds {
-        position: [left, top],
-        size: [
-            right.saturating_sub(left).max(0) as u32,
-            bottom.saturating_sub(top).max(0) as u32,
-        ],
-        ..fallback
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(super) fn workspace_monitor_bounds(
-    monitor: &MonitorHandle,
-    primary: bool,
-    #[cfg(target_os = "linux")] desktop_work_area: Option<[i32; 4]>,
-) -> MonitorBounds {
-    let position = monitor.position();
-    let size = monitor.size();
-    let bounds = MonitorBounds {
-        position: [position.x, position.y],
-        size: [size.width, size.height],
-        scale_factor: monitor.scale_factor(),
-        primary,
-    };
-    #[cfg(target_os = "windows")]
-    {
-        use winsafe::{HMONITOR, POINT, co::MONITOR};
-        let [x, y] = std::array::from_fn(|axis| {
-            bounds.position[axis].saturating_add_unsigned(bounds.size[axis] / 2)
-        });
-        let native = HMONITOR::MonitorFromPoint(POINT::with(x, y), MONITOR::DEFAULTTONEAREST);
-        if let Ok(info) = native.GetMonitorInfo() {
-            let area = info.rcWork;
-            return MonitorBounds {
-                position: [area.left, area.top],
-                size: [
-                    (area.right - area.left) as u32,
-                    (area.bottom - area.top) as u32,
-                ],
-                ..bounds
-            };
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if let Some([left, top, width, height]) = desktop_work_area {
-        let [x, y] = bounds.position;
-        let right = x
-            .saturating_add_unsigned(bounds.size[0])
-            .min(left.saturating_add(width));
-        let bottom = y
-            .saturating_add_unsigned(bounds.size[1])
-            .min(top.saturating_add(height));
-        let left = left.max(x);
-        let top = top.max(y);
-        if right > left && bottom > top {
-            return MonitorBounds {
-                position: [left, top],
-                size: [right.abs_diff(left), bottom.abs_diff(top)],
-                ..bounds
-            };
-        }
-    }
-    bounds
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn workspace_x11_work_area(event_loop: &ActiveEventLoop) -> Option<[i32; 4]> {
-    use winit::platform::x11::ActiveEventLoopExtX11;
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
-
-    if !event_loop.is_x11() {
-        return None;
-    }
-    let (connection, index) = x11rb::connect(None).ok()?;
-    let root = connection.setup().roots.get(index)?.root;
-    let property = |name| Some(connection.intern_atom(true, name).ok()?.reply().ok()?.atom);
-    let desktop = connection
-        .get_property(
-            false,
-            root,
-            property(b"_NET_CURRENT_DESKTOP")?,
-            AtomEnum::CARDINAL,
-            0,
-            1,
-        )
-        .ok()?
-        .reply()
-        .ok()?
-        .value32()?
-        .next()?;
-    let area = connection
-        .get_property(
-            false,
-            root,
-            property(b"_NET_WORKAREA")?,
-            AtomEnum::CARDINAL,
-            desktop.checked_mul(4)?,
-            4,
-        )
-        .ok()?
-        .reply()
-        .ok()?;
-    let mut values = area.value32()?;
-    Some([
-        values.next()? as i32,
-        values.next()? as i32,
-        values.next()? as i32,
-        values.next()? as i32,
-    ])
 }
 
 impl HostSession {
@@ -1218,8 +1058,8 @@ impl HostSession {
         pub(super) fn retire(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
             self.clear_drag(event_loop, Some(id));
             let Some(window) = live_window(&mut self.windows, id) else { return; };
-            let Some(ticket) = self.dock.begin_retirement(id) else { return; };
             window.show(None, &mut self.surfaces, Instant::now());
+            window.pending = None;
             window.retiring = true;
             window.disable_ime();
             window.window.set_visible(false);
@@ -1227,10 +1067,10 @@ impl HostSession {
             let proxy = self.proxy.as_ref().expect("running host").clone();
             if let Some(gpu) = self.gpu.as_ref().filter(|gpu| !gpu.errors.is_lost()) {
                 gpu.queue.on_submitted_work_done(move || {
-                    let _ = proxy.send_event(HostEvent::GpuDrained(ticket));
+                    let _ = proxy.send_event(HostEvent::GpuDrained(id));
                 });
             } else {
-                let _ = proxy.send_event(HostEvent::GpuDrained(ticket));
+                let _ = proxy.send_event(HostEvent::GpuDrained(id));
             }
         }
 
@@ -1238,14 +1078,7 @@ impl HostSession {
             self.clear_drag(event_loop, None);
             self.exiting = true;
             self.shutdown_deadline = Some(Instant::now() + Duration::from_secs(2));
-            for window in self.windows.values_mut() {
-                if let Some((_, Some(ticket))) = window.pending.take() {
-                    self.drag.settle_dock(&mut self.dock, ticket, false);
-                }
-                window.show(None, &mut self.surfaces, Instant::now());
-            }
             for id in self.windows.keys().copied().collect::<Vec<_>>() {
-                self.dock.quiesce(id);
                 self.retire(event_loop, id);
             }
         }

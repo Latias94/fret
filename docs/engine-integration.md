@@ -1,9 +1,10 @@
 # Embedding Fret in a wgpu engine
 
-This guide targets Fret `0.2.0` and `wgpu 30`. An engine can use `fret-render`, `fret-core`,
-`fret-data`, `fret-base`, and `fret-wgpu` directly. For workbenches, compose `fret-dock`,
-`fret-canvas`, `fret-inspector`, and `fret-devtools` on the same hostless UI. `fret-host` supplies
-an optional native `winit` shell with docking and AccessKit. [Examples](../examples/README.md) · [Contracts](contracts.md)
+This guide uses `wgpu 30`. An engine can use `fret-render`, `fret-core`,
+`fret-data`, `fret-base`, and `fret-wgpu` directly. For workbenches, compose the hostless
+`fret-dockspace`, `fret-canvas`, `fret-inspector`, and `fret-devtools` on the same UI.
+`fret-host` supplies an optional stock `winit` shell with primary-window docking and AccessKit.
+[Examples](../examples/README.md) · [Contracts](contracts.md)
 
 ## Lifetime and frame ownership
 
@@ -17,6 +18,13 @@ an optional native `winit` shell with docking and AccessKit. [Examples](../examp
 The logical surface can outlive the window or camera that presents it. Keep a reusable `DrawList`
 per surface and retain the `UiPassState` for each concurrently prepared target.
 [Tree and surface ownership](contracts.md#tree-and-surface-ownership)
+
+For embedded docking, drive `fret_dockspace::dockspace::host::LogicalHost` with the engine's input,
+clock, and target geometry. Use the kit to measure tabs with Fret text and paint pane content in
+dockspace order. Lay out each pane at its full bounds and clip its drawing to the visible region.
+Keep each pane's draw resources with its commands, or remap resource IDs when combining lists.
+Commit the routing map after presentation and use it for subsequent pointer routing; keep the last
+committed map if the frame is dropped.
 
 Target pipeline selection uses `PassTargetKey::new(color_format)`. Add `.with_depth_format(depth_format)` for a
 depth attachment and call `.with_sample_count(sample_count, &renderer)?` after setting the

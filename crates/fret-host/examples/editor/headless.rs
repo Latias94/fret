@@ -8,7 +8,7 @@ use fret_core::{
     input::PointerPhase, text::TextLayoutCache,
 };
 use fret_host::{
-    dock::SurfaceId,
+    SurfaceId,
     session::{HostApp, HostCommand, HostedSurface},
 };
 use fret_render::UiSurface;
@@ -503,17 +503,29 @@ pub(super) fn run(enforce_budget: bool, dump_dir: Option<std::path::PathBuf>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::super::{PRIMARY, docking, model, studio::STAGE};
+    use super::super::{
+        PRIMARY, Smoke, SmokeMode, SmokeRun, config, docking, model, studio::STAGE,
+    };
     use super::*;
+    use dockspace::{
+        close::CloseDecision as DockCloseDecision,
+        geometry::{LogicalPoint, LogicalRect},
+        host::{
+            DEFAULT_MOUSE_POINTER, LogicalHost, LogicalPaintOutcome, LogicalPointerEvent,
+            PointerClearance, SurfaceDisplayList, SurfaceMetrics,
+        },
+        model::{DockAnchor, DockPlacement},
+        runtime::{
+            paint::{DockspaceDropDirection, SurfacePresentationResult, SurfaceUnavailableReason},
+            pointer::{HostPointerCapture, PointerButton as DockButton, PointerCancelReason},
+        },
+    };
     use fret_core::{NavDirection, PseudoState, layout::Direction};
     use fret_data::{
         UiReflect,
         i18n::{L10nRequest, Localizer, PseudoLocalizer},
     };
-    use fret_host::dock::{
-        DockEdge, DockPlacement, DockRect, Dockspace, DropTarget, HostWindowId,
-        PresentationReceipt, WorkspaceLayout,
-    };
+    use fret_host::{CloseDecision, CloseReason, session::HostSession};
     use fret_inspector::TargetId;
 
     fn with_workbench_stack(test: fn() -> Result<()>) -> Result<()> {
@@ -586,6 +598,22 @@ mod tests {
             let initially_visible = editor.app.workspace.document.targets.objects[0].visible;
             click(&mut editor, SCENE, &mut scene, visible)?;
             assert!(editor.app.workspace.document.history.is_dirty());
+            assert_eq!(editor.app.pane_title(SCENE), Some("Scene *"));
+            assert_eq!(editor.app.pane_title(PREVIEW), Some("Preview *"));
+            assert_eq!(
+                editor.app.close_decision(&[PREVIEW], CloseReason::Window),
+                CloseDecision::Cancel
+            );
+            assert_eq!(
+                editor.app.close_decision(&[CONSOLE], CloseReason::Window),
+                CloseDecision::Allow
+            );
+            assert_eq!(
+                editor
+                    .app
+                    .close_decision(&[SCENE, CONSOLE, PREVIEW], CloseReason::SessionExit),
+                CloseDecision::Cancel
+            );
 
             for (menu, item, expected_visibility) in [
                 ("Edit", "Undo", initially_visible),
@@ -621,6 +649,21 @@ mod tests {
                 assert!(scene.tree.layer_surface(layer.root).is_none());
             }
             assert!(!editor.app.workspace.document.history.is_dirty());
+            assert_eq!(editor.app.pane_title(SCENE), Some("Scene"));
+            assert_eq!(
+                editor
+                    .app
+                    .close_decision(&[SCENE], CloseReason::SessionExit),
+                CloseDecision::Allow
+            );
+            assert_eq!(
+                editor.app.close_decision(&[SCENE], CloseReason::Window),
+                CloseDecision::Cancel
+            );
+            assert_eq!(
+                editor.app.close_decision(&[PREVIEW], CloseReason::Window),
+                CloseDecision::Allow
+            );
             assert_eq!(editor.app.workspace.document.history.undo_len(), 1);
             Ok(())
         })
@@ -866,7 +909,6 @@ mod tests {
         outliner_workflow(&mut editor, &mut scene)?;
         inspector_workflow(&mut editor, &mut scene)?;
         asset_transfer(&mut editor, &mut scene, &mut preview)?;
-        dock_workflow(&mut editor, &mut scene, &mut logs)?;
         command_and_diagnostics_workflow(&mut editor, &mut scene, &mut logs)
     }
 
@@ -1322,181 +1364,374 @@ mod tests {
         })
     }
 
-    fn dock_workflow(
-        editor: &mut HeadlessEditor,
-        scene: &mut HostedSurface,
-        logs: &mut HostedSurface,
-    ) -> Result<()> {
-        let initial = docking::initial_layout();
-        let mut dock = Dockspace::default();
-        dock.restore(&initial, docking::panel_id, &[])?;
-        let container = DockRect::new([0.0; 2], SIZE.map(|n| n as f32));
-        let tab = labelled(scene, "Console")?;
-        let tab_center = center(scene, tab);
-        assert!(
-            point(
-                editor,
-                SCENE,
-                scene,
-                PointerPhase::Up(PointerButton::Middle),
-                tab_center,
-            )?
-            .iter()
-            .any(|command| matches!(command, HostCommand::CloseTab(CONSOLE)))
-        );
+    #[test]
+    fn workbench_docking() -> Result<()> {
+        with_workbench_stack(dock_workflow)
+    }
 
-        let layout = dock.layout(PRIMARY).unwrap();
-        let mut right = None;
-        for (end, target) in [
-            ([640.0, 380.0], DropTarget::CenterTab),
-            ([616.0, 380.0], DropTarget::Split(DockEdge::Left)),
-            ([664.0, 380.0], DropTarget::Split(DockEdge::Right)),
-            ([640.0, 356.0], DropTarget::Split(DockEdge::Top)),
-            ([640.0, 404.0], DropTarget::Split(DockEdge::Bottom)),
-            ([1.0, 360.0], DropTarget::OuterEdge(DockEdge::Left)),
-        ] {
-            let (guide, expected_placement) =
-                docking::guide_at(layout, container, SCENE, CONSOLE, end, false, None)
-                    .ok_or("Missing docking guide")?;
-            assert_eq!(guide.target, target);
-            let placement = dock_drag(editor, scene, end)?;
-            assert_eq!(placement, expected_placement, "{target:?}");
-            if target == DropTarget::Split(DockEdge::Right) {
-                right = Some(placement);
-            }
-        }
-        let placement = right.ok_or("Missing right split placement")?;
-        let ticket = dock
-            .begin_presentation_at(CONSOLE, PRIMARY, placement)
-            .ok_or("Split reservation")?;
-        dock.acknowledge(ticket, PresentationReceipt::Presented(PRIMARY))
-            .ok_or("Split receipt")?;
-        assert!(matches!(
-            dock.layout(PRIMARY),
-            Some(WorkspaceLayout::Split { .. })
-        ));
-
-        editor
-            .app
-            .dock_layout(PRIMARY, dock.layout(PRIMARY).unwrap());
-        key(
-            editor,
-            SCENE,
+    #[test]
+    fn editor_workspace_document_round_trips_external_keys() -> Result<()> {
+        let (mut original, items) = editor_workspace(None)?;
+        let docking::PaneItems {
             scene,
-            KeyCode::Modifier,
-            Modifiers {
-                alt: true,
-                ..Default::default()
-            },
-        )?;
-        let float = dock_drag(editor, scene, [500.0, 360.0])?;
-        key(editor, SCENE, scene, KeyCode::Modifier, Default::default())?;
-        assert!(matches!(float, DockPlacement::ContainedFloating { .. }));
-        let ticket = dock
-            .begin_presentation_at(CONSOLE, PRIMARY, float)
-            .ok_or("Contained float reservation")?;
-        dock.acknowledge(ticket, PresentationReceipt::Presented(PRIMARY))
-            .ok_or("Contained float receipt")?;
-        assert!(matches!(
-            dock.layout(PRIMARY),
-            Some(WorkspaceLayout::ContainedFloating { .. })
-        ));
-        editor
-            .app
-            .dock_layout(PRIMARY, dock.layout(PRIMARY).unwrap());
+            console,
+            preview,
+        } = items;
+        let mut dock = LogicalHost::new(docking::read_document(&original.snapshot_workspace()?)?)?;
+        let mut metrics = SurfaceMetrics::new(LogicalRect::new(
+            0.0,
+            0.0,
+            f64::from(SIZE[0]),
+            f64::from(SIZE[1]),
+        )?);
+        let initial = dock_frame(&mut dock, &mut metrics)?;
+        assert_eq!(docking::presented_floating(&initial, scene), Some(false));
+        assert_eq!(docking::presented_floating(&initial, console), None);
 
-        assert!(
-            keyed_click(editor, CONSOLE, logs, "console_window")?
-                .iter()
-                .any(|command| matches!(
-                    command,
-                    HostCommand::TearOut {
-                        surface: CONSOLE,
-                        ..
-                    }
-                ))
+        let mut frame = dock.session_mut().begin_host_frame()?;
+        frame.float_item_current(preview, docking::SURFACE)?;
+        frame.select_item_current(console)?;
+        frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
+        frame.commit()?;
+        let changed = dock_frame(&mut dock, &mut metrics)?;
+        let floating =
+            docking::contained_frame(&changed, preview).ok_or("Preview did not float")?;
+        assert_eq!(docking::presented_floating(&changed, scene), None);
+        assert_eq!(docking::presented_floating(&changed, console), Some(false));
+
+        let json = dock.session_mut().save_document_json()?;
+        let (mut restored, restored_items) = editor_workspace(Some(&json))?;
+        assert_eq!(restored_items, items);
+        let mut restored =
+            LogicalHost::new(docking::read_document(&restored.snapshot_workspace()?)?)?;
+        assert_eq!(
+            restored.session().item_id_for_external_key("scene"),
+            Some(scene)
         );
-        let native = HostWindowId(2);
-        let ticket = dock
-            .begin_presentation(CONSOLE, native)
-            .ok_or("Native tear-out reservation")?;
-        let (_, handoffs) = dock
-            .acknowledge_with_handoffs(ticket, PresentationReceipt::Presented(native))
-            .ok_or("Native tear-out receipt")?;
-        assert_eq!(handoffs[0].source, PRIMARY);
-        let _ = editor.app.presented(CONSOLE, native, FrameStats::default());
-        for window in [PRIMARY, native] {
-            editor.app.dock_layout(window, dock.layout(window).unwrap());
-        }
-        assert!(
-            keyed_click(editor, CONSOLE, logs, "console_window")?
-                .iter()
-                .any(|command| matches!(
-                    command,
-                    HostCommand::Dock {
-                        surface: CONSOLE,
-                        window: PRIMARY,
-                        ..
-                    }
-                ))
+        assert_eq!(
+            restored.session().item_id_for_external_key("console"),
+            Some(console)
         );
-        let ticket = dock
-            .begin_presentation(CONSOLE, PRIMARY)
-            .ok_or("Dock-back reservation")?;
-        let (_, handoffs) = dock
-            .acknowledge_with_handoffs(ticket, PresentationReceipt::Presented(PRIMARY))
-            .ok_or("Dock-back receipt")?;
-        assert_eq!(handoffs[0].source, native);
-        assert_eq!(dock.window(CONSOLE), Some(PRIMARY));
-        for window in [PRIMARY, native] {
-            if let Some(layout) = dock.layout(window) {
-                editor.app.dock_layout(window, layout);
-            }
-        }
-        let _ = editor
-            .app
-            .presented(CONSOLE, PRIMARY, FrameStats::default());
+        assert_eq!(
+            restored.session().item_id_for_external_key("preview"),
+            Some(preview)
+        );
+
+        let settled = dock_frame(&mut restored, &mut metrics)?;
+        assert_eq!(docking::presented_floating(&settled, scene), None);
+        assert_eq!(docking::presented_floating(&settled, console), Some(false));
+        assert!(docking::shares_tab_group(&settled, scene, console));
+        let restored_float = docking::contained_frame(&settled, preview)
+            .ok_or("Preview was not restored as a float")?;
+        assert_eq!(restored_float.outer_bounds, floating.outer_bounds);
         Ok(())
     }
 
-    fn dock_drag(
-        editor: &mut HeadlessEditor,
-        scene: &mut HostedSurface,
-        end: [f32; 2],
-    ) -> Result<DockPlacement> {
-        let tab = labelled(scene, "Console")?;
-        let start = center(scene, tab);
-        point(
-            editor,
-            SCENE,
+    fn editor_workspace(json: Option<&[u8]>) -> Result<(HostSession, docking::PaneItems)> {
+        use fret_core::behaviors::KeepLifecycle;
+
+        let pane = || {
+            let mut tree = fret_core::UiTree::new();
+            let root = tree.spawn(fret_core::NodeKind::Box, fret_core::NodeStyle::default());
+            HostedSurface::new(tree, fret_data::DataStore::new(), Default::default(), root)
+        };
+        let mut host = HostSession::new(config("Fret Editor", SIZE), pane());
+        assert!(host.add_tab(CONSOLE, pane(), KeepLifecycle::Keep));
+        assert!(host.add_tab(PREVIEW, pane(), KeepLifecycle::Keep));
+        let items = docking::install_workspace(&mut host, json)?;
+        Ok((host, items))
+    }
+
+    fn dock_workflow() -> Result<()> {
+        let (mut editor, _, mut logs, _) = HeadlessEditor::new()?;
+        let (mut workspace, items) = editor_workspace(None)?;
+        let docking::PaneItems {
             scene,
-            PointerPhase::Down(PointerButton::Primary),
+            console,
+            preview,
+        } = items;
+        editor.app.dock_items = Some(items);
+        let mut dock = LogicalHost::new(docking::read_document(&workspace.snapshot_workspace()?)?)?;
+        let mut metrics = SurfaceMetrics::new(LogicalRect::new(
+            0.0,
+            0.0,
+            f64::from(SIZE[0]),
+            f64::from(SIZE[1]),
+        )?);
+        let initial = dock_frame(&mut dock, &mut metrics)?;
+        assert_eq!(docking::presented_floating(&initial, scene), Some(false));
+        assert_eq!(docking::presented_floating(&initial, console), None);
+        let start = dock_center(
+            initial
+                .tabs()
+                .find(|tab| tab.item == Some(console))
+                .ok_or("Console tab missing")?
+                .drag_bounds,
+        )?;
+        let scene_center = dock_center(
+            initial
+                .panes()
+                .next()
+                .ok_or("Scene pane missing")?
+                .content_geometry
+                .layout_bounds(),
+        )?;
+        let press = LogicalPointerEvent::pressed(
+            docking::SURFACE,
             start,
+            DockButton::Primary,
+            PointerClearance::Unobstructed,
+        )
+        .with_capture(HostPointerCapture::ProviderEndpoint);
+        let move_to = |point| {
+            LogicalPointerEvent::moved(docking::SURFACE, point, PointerClearance::Unobstructed)
+                .with_capture(HostPointerCapture::ProviderEndpoint)
+        };
+        let release = |point| {
+            LogicalPointerEvent::released(
+                docking::SURFACE,
+                point,
+                DockButton::Primary,
+                PointerClearance::Unobstructed,
+            )
+        };
+
+        let mut moved_metrics = SurfaceMetrics::new(LogicalRect::new(250.0, 0.0, 1030.0, 760.0)?);
+        let LogicalPaintOutcome::Ready { presentation, .. } =
+            dock.paint_display_list(docking::SURFACE, &mut moved_metrics)?
+        else {
+            return Err("Editor dock frame deferred".into());
+        };
+        dock.finish_presentation(presentation, SurfacePresentationResult::Dropped)?;
+        dock.submit_pointer_batch([press, move_to(scene_center)])?;
+        let drag = dock_frame(&mut dock, &mut metrics)?;
+        assert!(drag.drag_preview().is_some());
+        assert!(dock.has_active_manipulation(DEFAULT_MOUSE_POINTER));
+        dock.cancel_pointer(
+            DEFAULT_MOUSE_POINTER,
+            docking::SURFACE,
+            PointerCancelReason::ExplicitCancellation,
         )?;
-        point(
-            editor,
-            SCENE,
-            scene,
-            PointerPhase::Move([end[0] - start[0], end[1] - start[1]]),
-            end,
+        dock.submit_pointer(release(scene_center))?;
+        let canceled = dock_frame(&mut dock, &mut metrics)?;
+        assert!(!dock.has_active_manipulation(DEFAULT_MOUSE_POINTER));
+        assert!(canceled.drag_preview().is_none());
+        assert_eq!(canceled.splitters().count(), 0);
+
+        dock.submit_pointer_batch([press, move_to(scene_center)])?;
+        let drag = dock_frame(&mut dock, &mut metrics)?;
+        let right = dock_center(
+            drag.drop_guides()
+                .flat_map(|guide| &guide.targets)
+                .find(|target| target.direction == DockspaceDropDirection::Right)
+                .ok_or("Right split guide missing")?
+                .hit_bounds,
         )?;
-        point(
-            editor,
-            SCENE,
-            scene,
-            PointerPhase::Up(PointerButton::Primary),
-            end,
-        )?
-        .into_iter()
-        .find_map(|command| match command {
-            HostCommand::Dock {
-                surface: CONSOLE,
-                placement,
-                ..
-            } => Some(placement),
-            _ => None,
-        })
-        .ok_or_else(|| format!("Dock drag to {end:?} did not commit a placement").into())
+        dock.submit_pointer(move_to(right))?;
+        dock_frame(&mut dock, &mut metrics)?;
+        dock.submit_pointer(release(right))?;
+        let split = dock_frame(&mut dock, &mut metrics)?;
+        assert_eq!(split.splitters().count(), 1);
+        assert_eq!(docking::presented_floating(&split, scene), Some(false));
+        assert_eq!(docking::presented_floating(&split, console), Some(false));
+
+        editor.app.dock_presented(PRIMARY, &split);
+        assert!(
+            keyed_click(&mut editor, CONSOLE, &mut logs, "console_window")?
+                .iter()
+                .any(|command| matches!(command, HostCommand::FloatPane(CONSOLE)))
+        );
+        editor.app.console.rows.offset = 1_250.0;
+        let mut frame = dock.session_mut().begin_host_frame()?;
+        frame.float_item_current(console, docking::SURFACE)?;
+        frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
+        frame.commit()?;
+        let floating = dock_frame(&mut dock, &mut metrics)?;
+        assert_eq!(floating.contained_frames().count(), 1);
+        assert_eq!(docking::presented_floating(&floating, console), Some(true));
+        assert_eq!(docking::presented_floating(&floating, scene), Some(false));
+        editor.app.dock_presented(PRIMARY, &floating);
+        let bounds = floating
+            .panes()
+            .find(|pane| pane.item == console)
+            .ok_or("Floating console missing")?
+            .content_geometry
+            .layout_bounds();
+        editor.frame(
+            CONSOLE,
+            &mut logs,
+            [bounds.width() as u32, bounds.height() as u32],
+            Duration::ZERO,
+        )?;
+        assert_eq!(editor.app.console.rows.offset, 1_250.0);
+        assert!(
+            keyed_click(&mut editor, CONSOLE, &mut logs, "console_window")?
+                .iter()
+                .any(|command| matches!(command, HostCommand::DockPane(CONSOLE)))
+        );
+
+        let mut frame = dock.session_mut().begin_host_frame()?;
+        frame.dock_item_current(console, DockPlacement::Center(DockAnchor::Item(scene)))?;
+        frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
+        frame.commit()?;
+        let returned = dock_frame(&mut dock, &mut metrics)?;
+        editor.app.dock_presented(PRIMARY, &returned);
+        assert_eq!(returned.contained_frames().count(), 0);
+        assert_eq!(docking::presented_floating(&returned, console), Some(false));
+        assert!(docking::shares_tab_group(&returned, scene, console));
+        editor.frame(CONSOLE, &mut logs, SIZE, Duration::ZERO)?;
+        assert_eq!(editor.app.console.rows.offset, 1_250.0);
+
+        let smoke = SmokeRun::new(SmokeMode::Drag, logs.root, None);
+        smoke.step.set(Smoke::Docked);
+        editor.app.smoke = Some(smoke.clone());
+        editor.frame(CONSOLE, &mut logs, SIZE, Duration::ZERO)?;
+        editor.app.dock_presented(PRIMARY, &returned);
+        let Smoke::Floating { offset } = smoke.step.get() else {
+            return Err(
+                "Drag smoke did not see rendered Console glyphs in the docked frame".into(),
+            );
+        };
+
+        let console_tab = dock_center(
+            returned
+                .tabs()
+                .find(|tab| tab.item == Some(console))
+                .ok_or("Returned Console tab missing")?
+                .drag_bounds,
+        )?;
+        let float_point = LogicalPoint::new(300.0, 225.0)?;
+        dock.submit_pointer_batch([
+            LogicalPointerEvent::pressed(
+                docking::SURFACE,
+                console_tab,
+                DockButton::Primary,
+                PointerClearance::Unobstructed,
+            )
+            .with_capture(HostPointerCapture::ProviderEndpoint)
+            .with_docking_enabled(false),
+            move_to(float_point).with_docking_enabled(false),
+        ])?;
+        let float_preview = dock_frame(&mut dock, &mut metrics)?;
+        editor.app.dock_presented(PRIMARY, &float_preview);
+        assert_eq!(smoke.step.get(), Smoke::Floating { offset });
+        dock.submit_pointer(release(float_point).with_docking_enabled(false))?;
+        let floated = dock_frame(&mut dock, &mut metrics)?;
+        assert_eq!(docking::presented_floating(&floated, console), Some(true));
+        let float =
+            docking::contained_frame(&floated, console).ok_or("Floating Console missing")?;
+        editor.frame(
+            CONSOLE,
+            &mut logs,
+            [
+                float.content_bounds.width() as u32,
+                float.content_bounds.height() as u32,
+            ],
+            Duration::ZERO,
+        )?;
+        editor.app.dock_presented(PRIMARY, &floated);
+        assert_eq!(smoke.step.get(), Smoke::Returning { offset });
+        let floating_tab = dock_center(
+            floated
+                .tabs()
+                .find(|tab| tab.item == Some(console) && tab.root == float.root)
+                .ok_or("Console tab missing from the floating frame")?
+                .drag_bounds,
+        )?;
+        dock.submit_pointer_batch([
+            LogicalPointerEvent::pressed(
+                docking::SURFACE,
+                floating_tab,
+                DockButton::Primary,
+                PointerClearance::Unobstructed,
+            )
+            .with_capture(HostPointerCapture::ProviderEndpoint),
+            move_to(scene_center),
+        ])?;
+        let dragging = dock_frame(&mut dock, &mut metrics)?;
+        let center_guide = dock_center(
+            dragging
+                .drop_guides()
+                .flat_map(|guide| &guide.targets)
+                .find(|target| target.direction == DockspaceDropDirection::Center)
+                .ok_or("Center docking guide missing")?
+                .hit_bounds,
+        )?;
+        dock.submit_pointer(move_to(center_guide))?;
+        let merge_preview = dock_frame(&mut dock, &mut metrics)?;
+        editor.app.dock_presented(PRIMARY, &merge_preview);
+        assert_eq!(smoke.step.get(), Smoke::Returning { offset });
+        dock.submit_pointer(release(center_guide))?;
+        let redocked = dock_frame(&mut dock, &mut metrics)?;
+        assert_eq!(redocked.contained_frames().count(), 0);
+        assert_eq!(docking::presented_floating(&redocked, console), Some(false));
+        assert!(
+            docking::shares_tab_group(&redocked, scene, console),
+            "The center-guide drop must put Console directly beside Scene in the tab strip"
+        );
+        editor.frame(CONSOLE, &mut logs, SIZE, Duration::ZERO)?;
+        editor.app.dock_presented(PRIMARY, &redocked);
+        assert_eq!(smoke.step.get(), Smoke::Complete);
+
+        assert!(editor.app.workspace.document.toggle_visibility(0)?);
+        for decision in [CloseDecision::Cancel, CloseDecision::Allow] {
+            let mut frame = dock.session_mut().begin_host_frame()?;
+            frame.request_close_item_current(preview)?;
+            frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
+            frame.commit()?;
+            let plan = dock
+                .session()
+                .pending_content_close_plans()
+                .next()
+                .ok_or("Preview close plan missing")?;
+            let [item] = plan.items() else {
+                return Err("Expected one Preview close decision".into());
+            };
+            assert_eq!(item.item(), preview);
+            assert_eq!(
+                editor.app.close_decision(&[PREVIEW], CloseReason::Window),
+                decision
+            );
+            let mut frame = dock.session_mut().begin_host_frame()?;
+            let close = if decision == CloseDecision::Allow {
+                DockCloseDecision::Allow
+            } else {
+                DockCloseDecision::Veto
+            };
+            frame.resolve_close(plan.request(), item.token(), close)?;
+            frame.complete_unpainted_surfaces(SurfaceUnavailableReason::Deferred)?;
+            frame.commit()?;
+            let settled = dock_frame(&mut dock, &mut metrics)?;
+            assert_eq!(
+                settled.tabs().any(|tab| tab.item == Some(preview)),
+                decision == CloseDecision::Cancel
+            );
+            editor.app.workspace.document.history.mark_saved();
+        }
+        Ok(())
+    }
+
+    fn dock_frame(
+        host: &mut LogicalHost,
+        metrics: &mut SurfaceMetrics,
+    ) -> Result<SurfaceDisplayList> {
+        let LogicalPaintOutcome::Ready {
+            payload,
+            presentation,
+            ..
+        } = host.paint_display_list(docking::SURFACE, metrics)?
+        else {
+            return Err("Editor dock frame deferred".into());
+        };
+        host.finish_presentation(presentation, SurfacePresentationResult::Presented)?;
+        Ok(payload)
+    }
+
+    fn dock_center(rect: LogicalRect) -> Result<LogicalPoint> {
+        Ok(LogicalPoint::new(
+            rect.x() + rect.width() / 2.0,
+            rect.y() + rect.height() / 2.0,
+        )?)
     }
 
     #[test]

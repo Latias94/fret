@@ -20,6 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use dockspace::{
+    host::{OwnedDragDecoration, OwnedDragPreview, SurfaceDisplayList},
+    runtime::paint::{DockspaceDropAction, DockspacePreviewVisual},
+};
 use fret_base::{CONTROL_TAGS, UiSurfaceRuntime};
 use fret_core::behaviors::{KeepLifecycle, Placement};
 use fret_core::layout::Length;
@@ -37,11 +41,11 @@ use fret_data::asset::{
 use fret_data::frame::SurfaceFrameInput;
 use fret_data::patch::{CompiledModule, MountOptions, MountedBlueprint};
 use fret_data::{BlueprintError, DataStore, UiBlueprint};
-use fret_host::dock::{CloseDecision, ClosePlan, HostWindowId, SurfaceId, WorkspaceLayout};
 use fret_host::session::{
     ClipboardService, HostApp, HostCommand, HostConfig, HostEvent, HostSession, HostedSurface,
     NativePopup, SharedGpuContext,
 };
+use fret_host::{CloseDecision, ClosePlan, CloseReason, HostWindowId, SurfaceId, SurfaceRole};
 use fret_inspector::MergeMode;
 use fret_inspector::TargetId;
 use fret_render::{Color, DrawList, Rect, UiSurface};
@@ -52,7 +56,6 @@ use winit::event_loop::EventLoopProxy;
 use assets::AssetBrowser;
 use console::{Console, LOG_COUNT};
 use diagnostics::Diagnostics;
-use docking::DockChrome;
 use inspector::WorkbenchInspector;
 use lists::Hierarchy;
 use model::{Document, DocumentEdit};
@@ -68,7 +71,6 @@ const OVERFLOW: SurfaceId = SurfaceId(3);
 const PREVIEW: SurfaceId = SurfaceId(4);
 const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
 const SIZE: [u32; 2] = [1280, 760];
-const FLOAT_SIZE: [u32; 2] = [880, 540];
 const SCENE_TEXTURES: u32 = 1;
 
 #[derive(Clone, Copy)]
@@ -117,9 +119,8 @@ impl Workspace {
         event: Option<&InputEvent>,
         response: &mut InputResponse,
         clipboard: &mut ClipboardService,
-        dock: &DockChrome,
-        mut commands: Vec<HostCommand>,
     ) -> Result<Vec<HostCommand>> {
+        let mut commands = Vec::new();
         if self.sync_preview_history(ui)? {
             commands.push(HostCommand::Redraw(PREVIEW));
         }
@@ -152,10 +153,6 @@ impl Workspace {
                 break;
             }
             for action in actions {
-                if let Some(command) = dock.handle_action(ui, &action, SCENE) {
-                    commands.push(command);
-                    continue;
-                }
                 self.scene_action(ui, action, clipboard, &mut commands)?;
             }
         }
@@ -306,7 +303,9 @@ impl Workspace {
                 ],
             )?,
             Some("editor.show_console") => commands.push(HostCommand::Show(CONSOLE)),
-            Some("editor.show_preview") => commands.push(docking::tear_out(PREVIEW)),
+            Some("editor.show_preview") => {
+                commands.extend([HostCommand::Show(PREVIEW), HostCommand::FloatPane(PREVIEW)]);
+            }
             Some("editor.asset_zoom_in") => self.assets.zoom_by(1)?,
             Some("editor.asset_zoom_out") => self.assets.zoom_by(-1)?,
             Some("editor.select_asset") => {
@@ -495,9 +494,39 @@ enum SmokeMode {
 struct SmokeRun {
     mode: SmokeMode,
     step: Rc<Cell<Smoke>>,
-    popup_closed: Rc<Cell<bool>>,
     popup_fallback: Option<NodeId>,
-    popup_in_owner: Cell<bool>,
+    console_root: NodeId,
+    console_glyphs: bool,
+    saw_drag_preview: bool,
+}
+
+impl SmokeRun {
+    fn new(mode: SmokeMode, console_root: NodeId, popup_fallback: Option<NodeId>) -> Self {
+        Self {
+            mode,
+            step: Rc::new(Cell::new(Smoke::Scene)),
+            popup_fallback,
+            console_root,
+            console_glyphs: false,
+            saw_drag_preview: false,
+        }
+    }
+
+    fn finished_drag_preview(
+        &mut self,
+        list: &SurfaceDisplayList,
+        matches_drag: impl FnOnce(&OwnedDragDecoration, &OwnedDragPreview) -> bool,
+    ) -> Option<bool> {
+        // The active preview can project the target layout before the drop commits.
+        let preview = list.drag_preview();
+        if let Some(source) = list.drag_decoration() {
+            self.saw_drag_preview = preview.is_some_and(|preview| matches_drag(source, preview));
+            return None;
+        }
+        preview
+            .is_none()
+            .then(|| std::mem::take(&mut self.saw_drag_preview))
+    }
 }
 
 fn smoke_popup_content(tree: &mut UiTree) -> NodeId {
@@ -516,14 +545,15 @@ struct Editor {
     console: Console,
     console_mount: MountedBlueprint,
     preview: Preview,
-    dock: DockChrome,
     paint_surface: SurfaceId,
     parked_console: Option<HostedSurface>,
     parked_preview: Option<HostedSurface>,
-    console_window: HostWindowId,
-    preview_window: HostWindowId,
+    console_floating: bool,
+    preview_floating: bool,
+    dock_items: Option<docking::PaneItems>,
     proxy: Option<EventLoopProxy<HostEvent>>,
     smoke: Option<SmokeRun>,
+    popup_in_owner: bool,
     frame_started: Option<Instant>,
     frames: u64,
 }
@@ -539,7 +569,6 @@ impl Editor {
         Studio::seed(&mut store);
         palette::seed(&mut store);
         AssetBrowser::seed(&mut store);
-        DockChrome::seed(&mut store, SCENE);
         set_label(&mut store, "editor.selection_label", "1 selected");
         set_value(
             &mut store,
@@ -599,10 +628,9 @@ impl Editor {
         };
 
         let mut store = DataStore::new();
-        DockChrome::seed(&mut store, CONSOLE);
         set_label(&mut store, "editor.log_count", "100000 entries");
         set_label(&mut store, "editor.row_mode", "Uniform rows");
-        set_label(&mut store, "editor.window_action", "Tear Out");
+        set_label(&mut store, "editor.window_action", "Float Pane");
         let (mut console_ui, console_mount) =
             mount_surface(blueprint.clone(), "EditorConsole", store, text)?;
         let console = Console::new(
@@ -613,27 +641,33 @@ impl Editor {
             "studio::LogRow",
         )?;
         console_ui.layout(screen(SIZE), text);
-        let (preview, preview_ui) = Preview::new(
+        let (preview, mut preview_ui) = Preview::new(
             blueprint,
             inspector_skin,
             &workspace.studio.catalog,
             &workspace.document,
             text,
         )?;
+        set_label(
+            &mut preview_ui.store,
+            "editor.preview_window_action",
+            "Float Pane",
+        );
 
         let mut editor = Self {
             workspace,
             console,
             console_mount,
             preview,
-            dock: DockChrome::default(),
             paint_surface: SCENE,
             parked_console: None,
             parked_preview: None,
-            console_window: PRIMARY,
-            preview_window: PRIMARY,
+            console_floating: false,
+            preview_floating: false,
+            dock_items: None,
             proxy: None,
             smoke: None,
+            popup_in_owner: false,
             frame_started: None,
             frames: 0,
         };
@@ -656,19 +690,14 @@ impl Editor {
         self.console.input(ui, event, response);
         let actions: Vec<_> = ui.tree.drain_actions().collect();
         for action in actions {
-            if let Some(command) = self.dock.handle_action(ui, &action, CONSOLE) {
-                commands.push(command);
-                continue;
-            }
             let name = match &action {
                 UiAction::Trigger { action, .. } => ui.store.action_interner().resolve(*action),
                 _ => None,
             };
             match name {
-                Some("editor.window") if self.console_window == PRIMARY => {
-                    commands.push(tear_out())
+                Some("editor.window") => {
+                    commands.push(toggle_floating(CONSOLE, self.console_floating))
                 }
-                Some("editor.window") if !self.drag_smoke() => commands.push(dock_back()),
                 Some("editor.latest") => self.console.latest(),
                 Some("editor.append") => self.console.append(ui),
                 Some("editor.row_mode") => self.console.toggle_mode(ui),
@@ -690,12 +719,6 @@ impl Editor {
     ) -> Result<()> {
         self.workspace.update_snap(ui);
         self.workspace.update_history_label(ui);
-        self.dock.prepare(
-            ui,
-            &self.workspace.mount,
-            SCENE,
-            self.workspace.document.history.is_dirty(),
-        );
         if ui.tree.bounds(ui.root).is_none_or(|bounds| {
             (bounds.width, bounds.height) != input.render_surface().logical_size()
         }) {
@@ -717,134 +740,137 @@ impl Editor {
         {
             self.console.append(ui);
         }
-        self.dock.prepare(
-            ui,
-            &self.console_mount,
-            CONSOLE,
-            self.workspace.document.history.is_dirty(),
-        );
         set_label(
             &mut ui.store,
             "editor.window_action",
-            if self.console_window == PRIMARY {
-                "Tear Out"
-            } else {
-                "Dock Back"
-            },
+            floating_action_label(self.console_floating),
         );
-        if self.console_window != PRIMARY {
-            ui.set_dock_drag_handle(find(ui, "console_window")?, CONSOLE);
-        }
         self.console.sync(ui)
     }
 
     fn prepare_preview(&mut self, ui: &mut HostedSurface) -> Result<()> {
-        self.dock.prepare(
-            ui,
-            &self.preview.mount,
-            PREVIEW,
-            self.workspace.document.history.is_dirty(),
-        );
         set_label(
             &mut ui.store,
             "editor.preview_window_action",
-            if self.preview_window == PRIMARY {
-                "Tear Out"
-            } else {
-                "Dock Back"
-            },
+            floating_action_label(self.preview_floating),
         );
-        if self.preview_window != PRIMARY {
-            ui.set_dock_drag_handle(find(ui, "preview_window")?, PREVIEW);
-        }
         self.preview
             .prepare(ui, &self.workspace.studio.catalog, &self.workspace.document)
     }
 
-    fn drag_smoke(&self) -> bool {
-        self.smoke
-            .as_ref()
-            .is_some_and(|smoke| smoke.mode == SmokeMode::Drag)
+    fn close_decision(&self, panes: &[SurfaceId], reason: CloseReason) -> CloseDecision {
+        let dirty = self.workspace.document.history.is_dirty();
+        let closes_document = panes.iter().any(|id| matches!(*id, SCENE | PREVIEW));
+        if reason != CloseReason::SessionExit && panes.contains(&SCENE) {
+            eprintln!("editor: the Scene pane stays open while the editor is running");
+            CloseDecision::Cancel
+        } else if dirty && (reason == CloseReason::SessionExit || closes_document) {
+            eprintln!("editor: close canceled; use File > Set save point first");
+            CloseDecision::Cancel
+        } else {
+            CloseDecision::Allow
+        }
     }
 
-    fn verify_presentation(
+    fn smoke_frame(
         &mut self,
-        surface: SurfaceId,
-        window: HostWindowId,
-        stats: FrameStats,
-    ) -> Option<HostCommand> {
-        let smoke = self.smoke.as_ref()?;
-        let console_ok =
-            self.console.count == LOG_COUNT + 1 && !self.console.rows.window.is_empty();
-        let (next, command) = match (smoke.step.get(), surface, window) {
-            (Smoke::Scene, SCENE, PRIMARY)
-                if stats.external_textures == SCENE_TEXTURES && stats.glyph_instances > 0 =>
-            {
-                (Smoke::Docked, Some(HostCommand::Show(CONSOLE)))
+        list: &SurfaceDisplayList,
+        items: docking::PaneItems,
+        commands: &mut Vec<HostCommand>,
+    ) {
+        let Some(smoke) = &mut self.smoke else {
+            return;
+        };
+        let floating = docking::presented_floating(list, items.console);
+        let console_ok = self.console.count == LOG_COUNT + 1
+            && !self.console.rows.window.is_empty()
+            && smoke.console_glyphs;
+        let next = match smoke.step.get() {
+            Smoke::Scene if docking::presented_floating(list, items.scene) == Some(false) => {
+                commands.push(HostCommand::Show(CONSOLE));
+                Smoke::Docked
             }
-            (Smoke::Docked, CONSOLE, PRIMARY) if console_ok && stats.glyph_instances > 0 => {
+            Smoke::Docked if floating == Some(false) && console_ok => {
                 let offset = (self.console.rows.limit() - 1_400.0).max(0.0);
                 self.console.rows.offset = offset;
-                (Smoke::Floating { offset }, Some(tear_out()))
-            }
-            (Smoke::Floating { offset }, CONSOLE, window)
-                if window != PRIMARY
-                    && console_ok
-                    && self.console.rows.offset == offset
-                    && stats.glyph_instances > 0 =>
-            {
-                if smoke.mode == SmokeMode::Commands {
-                    (
-                        Smoke::OpeningPopup { offset },
-                        Some(HostCommand::OpenPopup(NativePopup {
-                            owner: window,
-                            surface: OVERFLOW,
-                            anchor: self.console.rows.panel,
-                            placement: Placement::default(),
-                            working_area: None,
-                            fallback_root: smoke.popup_fallback?,
-                        })),
-                    )
+                if smoke.mode == SmokeMode::Drag {
+                    println!(
+                        "Hold Alt (Option on macOS), drag the Console tab into the editor, and release before letting go of Alt."
+                    );
+                    commands.push(HostCommand::Redraw(CONSOLE));
                 } else {
-                    (Smoke::Returning { offset }, None)
+                    commands.push(HostCommand::FloatPane(CONSOLE));
+                }
+                Smoke::Floating { offset }
+            }
+            Smoke::Docked if floating == Some(false) => Smoke::Failed,
+            Smoke::Floating { offset } => {
+                let dragged = smoke.mode == SmokeMode::Drag;
+                let Some(previewed) = smoke.finished_drag_preview(list, |source, preview| {
+                    source.item == Some(items.console)
+                        && matches!(preview.visual, DockspacePreviewVisual::Contained { .. })
+                }) else {
+                    return;
+                };
+                if floating != Some(true) {
+                    return;
+                }
+                if (dragged && !previewed) || !console_ok || self.console.rows.offset != offset {
+                    Smoke::Failed
+                } else if let Some(fallback_root) = smoke.popup_fallback {
+                    commands.push(HostCommand::OpenPopup(NativePopup {
+                        owner: PRIMARY,
+                        surface: OVERFLOW,
+                        anchor: self.console.rows.panel,
+                        placement: Placement::default(),
+                        working_area: None,
+                        fallback_root,
+                    }));
+                    Smoke::OpeningPopup { offset }
+                } else {
+                    println!(
+                        "Drag the Console tab from inside the floating frame over the Scene pane, then release on its center docking guide."
+                    );
+                    Smoke::Returning { offset }
                 }
             }
-            (Smoke::OpeningPopup { offset }, OVERFLOW, window)
-                if window != PRIMARY && window != self.console_window && stats.draw_calls > 0 =>
-            {
-                (Smoke::Returning { offset }, Some(dock_back()))
+            Smoke::OpeningPopup { offset } if floating == Some(true) && self.popup_in_owner => {
+                commands.extend(close_popup_and_dock());
+                Smoke::Returning { offset }
             }
-            (Smoke::OpeningPopup { offset }, CONSOLE, window)
-                if window != PRIMARY && smoke.popup_in_owner.get() && stats.draw_calls > 0 =>
-            {
-                (Smoke::Returning { offset }, Some(dock_back()))
-            }
-            (Smoke::Returning { offset }, CONSOLE, PRIMARY)
-                if console_ok
+            Smoke::Returning { offset } => {
+                let Some(previewed) = smoke.finished_drag_preview(list, |source, preview| {
+                    source.item == Some(items.console)
+                        && preview.target.is_some_and(|target| {
+                            matches!(
+                                target.action(),
+                                DockspaceDropAction::Merge | DockspaceDropAction::InsertTab { .. }
+                            )
+                        })
+                }) else {
+                    return;
+                };
+                if floating != Some(false) {
+                    return;
+                }
+                if (smoke.mode == SmokeMode::Commands || previewed)
+                    && docking::shares_tab_group(list, items.scene, items.console)
+                    && console_ok
                     && self.console.rows.offset == offset
-                    && stats.glyph_instances > 0
-                    && (smoke.mode == SmokeMode::Drag || smoke.popup_closed.get()) =>
-            {
-                (Smoke::Complete, Some(HostCommand::Exit))
+                    && !self.popup_in_owner
+                {
+                    Smoke::Complete
+                } else {
+                    Smoke::Failed
+                }
             }
-            (Smoke::Scene, SCENE, PRIMARY)
-            | (Smoke::Docked | Smoke::Returning { .. }, CONSOLE, PRIMARY) => {
-                (Smoke::Failed, Some(HostCommand::Exit))
-            }
-            (Smoke::Floating { .. }, CONSOLE, window) if window != PRIMARY => {
-                (Smoke::Failed, Some(HostCommand::Exit))
-            }
-            _ => return None,
+            _ => return,
         };
-        println!(
-            "editor smoke: presented surface {} in window {} -> {next:?}",
-            surface.0, window.0
-        );
-        if smoke.mode == SmokeMode::Drag && matches!(next, Smoke::Returning { .. }) {
-            println!("Drag Dock Back from the floating console into the main editor and release.");
+        if matches!(next, Smoke::Complete | Smoke::Failed) {
+            commands.push(HostCommand::Exit);
         }
+        println!("editor smoke: committed dock frame -> {next:?}");
         smoke.step.set(next);
-        command
     }
 }
 
@@ -949,14 +975,11 @@ impl HostApp for Editor {
             }
             CONSOLE => {
                 report(self.prepare_console(ui));
-                if let Some(smoke) = &self.smoke
-                    && matches!(smoke.step.get(), Smoke::OpeningPopup { .. })
-                    && smoke
-                        .popup_fallback
-                        .is_some_and(|root| ui.tree.layer_surface(root) == Some(ui.root))
-                {
-                    smoke.popup_in_owner.set(true);
-                }
+                self.popup_in_owner = self
+                    .smoke
+                    .as_ref()
+                    .and_then(|smoke| smoke.popup_fallback)
+                    .is_some_and(|root| ui.tree.layer_surface(root) == Some(ui.root));
             }
             PREVIEW => {
                 report(self.prepare_preview(ui));
@@ -1039,17 +1062,11 @@ impl HostApp for Editor {
         clipboard: &mut ClipboardService,
         _text: &mut TextLayoutCache,
     ) -> Vec<HostCommand> {
-        let mut commands: Vec<_> = event
-            .and_then(|event| self.dock.input(id, ui, event, response))
-            .into_iter()
-            .collect();
+        let mut commands = Vec::new();
         match id {
             SCENE => {
-                return report(
-                    self.workspace
-                        .actions(ui, event, response, clipboard, &self.dock, commands),
-                )
-                .unwrap_or_default();
+                return report(self.workspace.actions(ui, event, response, clipboard))
+                    .unwrap_or_default();
             }
             PREVIEW => {
                 if let Some(event) = event {
@@ -1063,19 +1080,9 @@ impl HostApp for Editor {
                 let mut forwarded = Vec::new();
                 let actions: Vec<_> = ui.tree.drain_actions().collect();
                 for action in actions {
-                    if let Some(command) = self.dock.handle_action(ui, &action, id) {
-                        commands.push(command);
-                    } else if matches!(&action, UiAction::Trigger { action, .. } if ui.store.action_interner().resolve(*action) == Some("editor.preview_window"))
+                    if matches!(&action, UiAction::Trigger { action, .. } if ui.store.action_interner().resolve(*action) == Some("editor.preview_window"))
                     {
-                        commands.push(if self.preview_window == PRIMARY {
-                            docking::tear_out(PREVIEW)
-                        } else {
-                            HostCommand::Dock {
-                                surface: PREVIEW,
-                                window: PRIMARY,
-                                placement: Default::default(),
-                            }
-                        });
+                        commands.push(toggle_floating(PREVIEW, self.preview_floating));
                     } else {
                         forwarded.push(action);
                     }
@@ -1104,24 +1111,6 @@ impl HostApp for Editor {
             }
             CONSOLE => {
                 report(self.console_actions(ui, event, response, &mut commands));
-                if let Some(smoke) = &self.smoke
-                    && smoke.popup_in_owner.get()
-                    && matches!(smoke.step.get(), Smoke::Returning { .. })
-                    && smoke
-                        .popup_fallback
-                        .is_some_and(|root| !ui.tree.layers().contains(root))
-                {
-                    smoke.popup_closed.set(true);
-                }
-            }
-            OVERFLOW => {
-                if let Some(smoke) = &self.smoke
-                    && event.is_none()
-                    && smoke.mode == SmokeMode::Commands
-                    && matches!(smoke.step.get(), Smoke::Returning { .. })
-                {
-                    smoke.popup_closed.set(true);
-                }
             }
             _ => {}
         }
@@ -1150,50 +1139,81 @@ impl HostApp for Editor {
         window: HostWindowId,
         stats: FrameStats,
     ) -> Vec<HostCommand> {
-        let changed = match surface {
-            CONSOLE => std::mem::replace(&mut self.console_window, window) != window,
-            PREVIEW => std::mem::replace(&mut self.preview_window, window) != window,
-            SCENE => {
-                if let Some(started) = self.frame_started.take() {
-                    self.frames += 1;
-                    if let Some(history) = self.workspace.diagnostics.tools.perf_tap() {
-                        use fret_devtools::{FrameTiming, StageTiming, TimingStage};
-                        history.record(FrameTiming {
-                            frame: self.frames,
-                            stages: [(
-                                TimingStage::Present,
-                                StageTiming {
-                                    cpu: Some(started.elapsed()),
-                                    gpu: None,
-                                },
-                            )]
-                            .into(),
-                        });
-                    }
-                }
-                false
+        if surface == SCENE
+            && let Some(started) = self.frame_started.take()
+        {
+            self.frames += 1;
+            if let Some(history) = self.workspace.diagnostics.tools.perf_tap() {
+                use fret_devtools::{FrameTiming, StageTiming, TimingStage};
+                history.record(FrameTiming {
+                    frame: self.frames,
+                    stages: [(
+                        TimingStage::Present,
+                        StageTiming {
+                            cpu: Some(started.elapsed()),
+                            gpu: None,
+                        },
+                    )]
+                    .into(),
+                });
             }
-            _ => false,
+        }
+        if surface == SCENE
+            && window == PRIMARY
+            && let Some(smoke) = &self.smoke
+            && matches!(smoke.step.get(), Smoke::Scene | Smoke::Docked)
+            && (stats.external_textures != SCENE_TEXTURES || stats.glyph_instances == 0)
+        {
+            smoke.step.set(Smoke::Failed);
+            return vec![HostCommand::Exit];
+        }
+        if surface == OVERFLOW
+            && window != PRIMARY
+            && stats.draw_calls > 0
+            && let Some(smoke) = &self.smoke
+            && let Smoke::OpeningPopup { offset } = smoke.step.get()
+        {
+            smoke.step.set(Smoke::Returning { offset });
+            return close_popup_and_dock().into();
+        }
+        Vec::new()
+    }
+
+    fn dock_presented(&mut self, window: HostWindowId, list: &SurfaceDisplayList) {
+        if window != PRIMARY || list.surface() != docking::SURFACE {
+            return;
+        }
+        let Some(items) = self.dock_items else {
+            return;
         };
-        self.verify_presentation(surface, window, stats)
-            .or_else(|| changed.then_some(HostCommand::Redraw(surface)))
-            .into_iter()
-            .collect()
+        let mut commands = Vec::new();
+        for (pane, item, previous) in [
+            (CONSOLE, items.console, &mut self.console_floating),
+            (PREVIEW, items.preview, &mut self.preview_floating),
+        ] {
+            if let Some(floating) = docking::presented_floating(list, item)
+                && std::mem::replace(previous, floating) != floating
+            {
+                commands.push(HostCommand::Redraw(pane));
+            }
+        }
+        self.smoke_frame(list, items, &mut commands);
+        if !commands.is_empty()
+            && let Some(proxy) = &self.proxy
+        {
+            let _ = proxy.send_event(HostEvent::Commands(commands));
+        }
     }
 
-    fn dock_layout(&mut self, window: HostWindowId, layout: &WorkspaceLayout) {
-        self.dock.update(window, layout);
+    fn pane_title(&self, id: SurfaceId) -> Option<&str> {
+        docking::pane_title(id, self.workspace.document.history.is_dirty())
     }
 
-    fn workspace_panel_key(&self, id: SurfaceId) -> Option<&str> {
-        docking::panel_key(id)
-    }
-
-    fn surface_role(&self, id: SurfaceId) -> fret_host::dock::SurfaceRole {
+    fn surface_role(&self, id: SurfaceId) -> SurfaceRole {
         if id == SCENE {
-            fret_host::dock::SurfaceRole::Document
+            SurfaceRole::Document
         } else {
-            fret_host::dock::SurfaceRole::Utility
+            SurfaceRole::Utility
         }
     }
 
@@ -1232,32 +1252,21 @@ impl HostApp for Editor {
         }
     }
 
-    fn on_close(&mut self, plan: &ClosePlan, reason: fret_host::CloseReason) -> CloseDecision {
-        if reason == fret_host::CloseReason::Window
-            && plan.window() != PRIMARY
-            && let [surface @ (CONSOLE | PREVIEW)] = plan.surfaces()
-        {
-            if self.drag_smoke() {
-                return CloseDecision::Cancel;
-            }
-            if let Some(proxy) = &self.proxy
-                && proxy
-                    .send_event(HostEvent::Commands(vec![HostCommand::Dock {
-                        surface: *surface,
-                        window: PRIMARY,
-                        placement: Default::default(),
-                    }]))
-                    .is_ok()
-            {
-                return CloseDecision::Cancel;
-            }
-        }
-        CloseDecision::Allow
+    fn on_close(&mut self, plan: &ClosePlan, reason: CloseReason) -> CloseDecision {
+        self.close_decision(plan.surfaces(), reason)
     }
 }
 
 impl PaintOverlay for Editor {
     fn bounds(&self, node: NodeId, bounds: Rect) -> Option<Rect> {
+        if self.paint_surface == CONSOLE
+            && self
+                .smoke
+                .as_ref()
+                .is_some_and(|smoke| node == smoke.console_root)
+        {
+            return Some(bounds);
+        }
         if self.paint_surface == SCENE {
             let workspace = &self.workspace;
             for painter in [
@@ -1271,10 +1280,17 @@ impl PaintOverlay for Editor {
                 }
             }
         }
-        self.dock.paint.bounds(node, bounds)
+        None
     }
 
     fn paint(&mut self, tree: &UiTree, context: PaintOverlayContext, out: &mut DrawList) {
+        if self.paint_surface == CONSOLE
+            && let Some(smoke) = &mut self.smoke
+            && context.node == smoke.console_root
+        {
+            // The root overlay runs after its descendants, with only Console's draw list.
+            smoke.console_glyphs = !out.glyphs().is_empty();
+        }
         if self.paint_surface == SCENE {
             let workspace = &mut self.workspace;
             for painter in [
@@ -1287,14 +1303,6 @@ impl PaintOverlay for Editor {
                     painter.paint(tree, context, out);
                 }
             }
-        }
-        if self
-            .dock
-            .paint
-            .bounds(context.node, context.bounds)
-            .is_some()
-        {
-            self.dock.paint.paint(tree, context, out);
         }
     }
 }
@@ -1465,23 +1473,32 @@ fn config(title: &str, [width, height]: [u32; 2]) -> HostConfig {
     HostConfig::new(title.to_owned(), width, height)
 }
 
-fn tear_out() -> HostCommand {
-    docking::tear_out(CONSOLE)
-}
-
-fn dock_back() -> HostCommand {
-    HostCommand::Dock {
-        surface: CONSOLE,
-        window: PRIMARY,
-        placement: Default::default(),
+fn toggle_floating(id: SurfaceId, floating: bool) -> HostCommand {
+    if floating {
+        HostCommand::DockPane(id)
+    } else {
+        HostCommand::FloatPane(id)
     }
 }
 
+fn floating_action_label(floating: bool) -> &'static str {
+    if floating { "Dock Back" } else { "Float Pane" }
+}
+
+fn close_popup_and_dock() -> [HostCommand; 2] {
+    [
+        HostCommand::ClosePopup(OVERFLOW),
+        HostCommand::DockPane(CONSOLE),
+    ]
+}
+
 pub(super) fn run() -> Result<()> {
+    const USAGE: &str = "usage: editor [--restore-workspace <path> | --smoke | --smoke-drag | --headless [--enforce-budget] [--dump-dir <dir>]]";
     let mut mode = None;
     let mut headless = false;
     let mut enforce = false;
     let mut dump_dir = None;
+    let mut workspace = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1491,22 +1508,19 @@ pub(super) fn run() -> Result<()> {
             "--enforce-budget" if mode.is_none() => enforce = true,
             "--dump-dir" if mode.is_none() => {
                 let path = args.next().ok_or("--dump-dir requires a path")?;
-                dump_dir = Some(std::path::PathBuf::from(path));
+                dump_dir = Some(PathBuf::from(path));
                 headless = true;
             }
-            _ => {
-                return Err(
-                    "usage: editor [--smoke | --smoke-drag | --headless [--enforce-budget] [--dump-dir <dir>]]"
-                        .into(),
-                );
+            "--restore-workspace" if workspace.is_none() => {
+                workspace = Some(PathBuf::from(
+                    args.next().ok_or("--restore-workspace requires a path")?,
+                ));
             }
+            _ => return Err(USAGE.into()),
         }
     }
-    if enforce && !headless {
-        return Err(
-            "usage: editor [--smoke | --smoke-drag | --headless [--enforce-budget] [--dump-dir <dir>]]"
-                .into(),
-        );
+    if (enforce && !headless) || (workspace.is_some() && (headless || mode.is_some())) {
+        return Err(USAGE.into());
     }
     if headless {
         return headless::run(enforce, dump_dir);
@@ -1515,6 +1529,7 @@ pub(super) fn run() -> Result<()> {
     let (mut editor, primary, mut console, preview) = Editor::new(&mut text)?;
     let popup_fallback =
         (mode == Some(SmokeMode::Commands)).then(|| smoke_popup_content(&mut console.tree));
+    let console_root = console.root;
     let mut host = HostSession::new(config("Fret Editor", SIZE), primary);
     *host.text_cache_mut() = text;
     if !host.add_tab(CONSOLE, console, KeepLifecycle::Keep) {
@@ -1523,14 +1538,9 @@ pub(super) fn run() -> Result<()> {
     if !host.add_tab(PREVIEW, preview, KeepLifecycle::Keep) {
         return Err("could not register the Preview tab".into());
     }
-    host.restore_workspace(&docking::initial_layout(), docking::panel_id, &[])?;
-    let smoke = mode.map(|mode| SmokeRun {
-        mode,
-        step: Rc::new(Cell::new(Smoke::Scene)),
-        popup_closed: Rc::new(Cell::new(false)),
-        popup_fallback,
-        popup_in_owner: Cell::new(false),
-    });
+    let snapshot = workspace.map(std::fs::read).transpose()?;
+    editor.dock_items = Some(docking::install_workspace(&mut host, snapshot.as_deref())?);
+    let smoke = mode.map(|mode| SmokeRun::new(mode, console_root, popup_fallback));
     editor.smoke = smoke.clone();
     host.run(editor)?;
     if let Some(smoke) = smoke {

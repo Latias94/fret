@@ -13,61 +13,288 @@ import check_boundaries
 
 
 class BoundaryReportTests(unittest.TestCase):
-    def test_only_violating_crates_report_failed(self):
-        dependencies = {
-            "fret-core": ["fret-base"],
-            "fret-data": ["winit"],
-        }
-        workspaces = {
-            "Cargo.toml": check_boundaries.ALLOWED_INTERNAL_DEPS,
-            "kits/Cargo.toml": check_boundaries.KIT_DEPS,
-            "fuzz/Cargo.toml": {"fret-fuzz": set()},
-        }
+    workspaces = {
+        "Cargo.toml": check_boundaries.ALLOWED_INTERNAL_DEPS,
+        "kits/Cargo.toml": check_boundaries.KIT_DEPS,
+        "fuzz/Cargo.toml": {"fret-fuzz": set()},
+    }
 
-        def metadata(command, **_kwargs):
-            manifest = command[-1]
-            return json.dumps({"packages": [
-                {
-                    "name": name,
-                    "manifest_path": (
-                        check_boundaries.ROOT / "crates" / name / "Cargo.toml"
-                        if manifest == "Cargo.toml" else
-                        check_boundaries.ROOT / "kits" / name / "Cargo.toml"
-                        if manifest == "kits/Cargo.toml" else
-                        check_boundaries.ROOT / manifest
-                    ),
-                    "targets": [],
-                    "dependencies": [
-                        {"name": dependency, "kind": None}
-                        for dependency in dependencies.get(name, [])
-                    ],
-                }
-                for name in workspaces[manifest]
-            ]}, default=str)
+    def report(self, dependencies=None, resolved=None, manifests=None, package_paths=None, trees=None):
+        dependencies = dependencies or {}
+        resolved = resolved or {}
+        manifests = manifests or {}
+        package_paths = package_paths or {}
+        trees = trees or {}
+        commands = []
+
+        def package(name, manifest):
+            paths = {
+                "Cargo.toml": f"crates/{name}/Cargo.toml",
+                "kits/Cargo.toml": f"kits/{name}/Cargo.toml",
+                "fuzz/Cargo.toml": manifest,
+            }
+            return {
+                "id": name,
+                "name": name,
+                "manifest_path": str(check_boundaries.ROOT / package_paths.get((manifest, name), paths[manifest])),
+                "targets": [],
+                "dependencies": dependencies.get((manifest, name), dependencies.get(name, [])),
+            }
+
+        def check_output(command, **_kwargs):
+            commands.append(command)
+            if command == ["rustc", "--print", "target-list"]:
+                return "riscv64gc-unknown-linux-gnu\nx86_64-pc-windows-msvc\nx86_64-unknown-linux-gnu\n"
+            manifest = command[command.index("--manifest-path") + 1]
+            if command[1] == "tree":
+                self.assertIn("--locked", command)
+                self.assertEqual(command[command.index("--edges") + 1], "normal,build")
+                self.assertEqual(command[command.index("--color") + 1], "never")
+                root = command[command.index("--package") + 1]
+                target = command[command.index("--target") + 1]
+                return trees.get((root, target), f"0 {root} v1.0.0\n")
+
+            members = self.workspaces[manifest]
+            packages = [package(name, manifest) for name in members]
+            result = {"packages": packages, "workspace_members": list(members)}
+            if "--no-deps" not in command:
+                edges = resolved.get(manifest, {})
+                names = set(edges) | {dep["pkg"] for deps in edges.values() for dep in deps}
+                packages.extend(package(name, manifest) for name in sorted(names - members.keys()))
+                result["resolve"] = {"nodes": [
+                    {"id": pkg["id"], "deps": edges.get(pkg["id"], [])} for pkg in packages
+                ]}
+            return json.dumps(result)
+
+        def read_manifest(path):
+            relative = path.relative_to(check_boundaries.ROOT).as_posix()
+            return manifests.get(relative, {
+                "workspace": {},
+                "lints": {"rust": {"unsafe_code": "forbid"}},
+            })
 
         stdout, stderr = StringIO(), StringIO()
-        with patch.object(
-            check_boundaries.subprocess,
-            "check_output",
-            side_effect=metadata,
+        with (
+            patch.object(check_boundaries.subprocess, "check_output", side_effect=check_output),
+            patch.object(check_boundaries, "read_manifest", side_effect=read_manifest),
+            redirect_stdout(stdout), redirect_stderr(stderr),
         ):
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(check_boundaries.main(), 1)
+            status = check_boundaries.main()
+        return status, stdout.getvalue(), stderr.getvalue(), commands
+
+    def test_only_violating_crates_report_failed(self):
+        dependencies = {
+            "fret-core": [{"name": "fret-base", "kind": None}],
+            "fret-data": [{"name": "winit", "kind": None}],
+        }
+        status, stdout, stderr, _ = self.report(dependencies=dependencies)
+        self.assertEqual(status, 1)
         statuses = dict(
             (line.split()[0], line.split()[-1])
-            for line in stdout.getvalue().splitlines()
+            for line in stdout.splitlines()
             if line.endswith(("[OK]", "[FAILED]")) and not line.strip().startswith("WGSL manifest")
         )
         self.assertEqual(
             statuses,
             {
                 name: "[FAILED]" if name in dependencies else "[OK]"
-                for packages in workspaces.values()
+                for packages in self.workspaces.values()
                 for name in packages
             },
         )
-        self.assertIn("disallowed internal dependencies ['fret-base']", stderr.getvalue())
-        self.assertIn("forbidden external dependencies ['winit']", stderr.getvalue())
+        self.assertIn("disallowed internal dependencies ['fret-base']", stderr)
+        self.assertIn("forbidden external dependencies ['winit']", stderr)
+
+    def test_aliased_target_dockspace_edges_are_restricted_for_every_kind(self):
+        for kind in (None, "build", "dev"):
+            with self.subTest(kind=kind):
+                edge = {"name": "dockspace", "rename": "layout", "kind": kind, "target": "cfg(windows)"}
+                status, _, stderr, _ = self.report(dependencies={"fret-core": [edge]})
+                self.assertEqual(status, 1)
+                self.assertIn("crates/fret-core/Cargo.toml: dockspace", stderr)
+                status, _, stderr, _ = self.report(dependencies={
+                    "fret-host": [edge], "fret-dockspace": [edge],
+                })
+                self.assertEqual(status, 0, stderr)
+
+    def test_dockspace_owner_is_matched_by_manifest_path_even_for_inactive_declarations(self):
+        for kind in (None, "build", "dev"):
+            with self.subTest(kind=kind):
+                status, _, stderr, _ = self.report(
+                    dependencies={("fuzz/Cargo.toml", "fret-host"): [{
+                        "name": "dockspace", "rename": "layout", "kind": kind,
+                        "target": "cfg(windows)", "optional": True,
+                    }]},
+                    resolved={"fuzz/Cargo.toml": {"fret-fuzz": [self.edge("fret-host")]}},
+                    package_paths={("fuzz/Cargo.toml", "fret-host"): "third-party/fret-host/Cargo.toml"},
+                )
+                self.assertEqual(status, 1)
+                self.assertIn("third-party/fret-host/Cargo.toml: dockspace", stderr)
+
+    def test_chrono_is_rejected_in_manifests_and_all_workspace_locks(self):
+        status, _, stderr, _ = self.report(
+            dependencies={"fret-data": [
+                {"name": "chrono", "rename": "calendar", "kind": "dev", "target": "cfg(windows)"},
+            ]},
+            manifests={
+                "kits/Cargo.toml": {"workspace": {"dependencies": {"calendar": {"package": "chrono"}}}},
+                **{path: {"package": [{"name": "chrono"}]} for path in (
+                    "Cargo.lock", "kits/Cargo.lock", "fuzz/Cargo.lock",
+                )},
+            },
+        )
+        self.assertEqual(status, 1)
+        for path in ("crates/fret-data/Cargo.toml", "kits/Cargo.toml", "Cargo.lock", "kits/Cargo.lock", "fuzz/Cargo.lock"):
+            with self.subTest(path=path):
+                self.assertIn(f"\n  - {path}: chrono", stderr)
+
+    def test_chrono_is_rejected_in_aliased_patches_and_unused_lock_entries(self):
+        patch_table = {"patch": {"crates-io": {"calendar": {"package": "chrono", "path": "vendor/calendar"}}}}
+        status, _, stderr, _ = self.report(manifests={
+            "Cargo.toml": {"workspace": {}, **patch_table},
+            "kits/fret-grid/Cargo.toml": {"lints": {"rust": {"unsafe_code": "forbid"}}, **patch_table},
+            "kits/Cargo.lock": {"patch": {"unused": [{"name": "chrono"}]}},
+        })
+        self.assertEqual(status, 1)
+        self.assertIn("\n  - Cargo.toml: chrono", stderr)
+        self.assertIn("kits/fret-grid/Cargo.toml: chrono", stderr)
+        self.assertIn("kits/Cargo.lock: chrono", stderr)
+
+    def test_retired_dock_is_rejected_before_kind_filtering(self):
+        for kind in (None, "build", "dev"):
+            with self.subTest(kind=kind):
+                status, _, stderr, _ = self.report(dependencies={"fret-core": [{
+                    "name": "fret-dock", "rename": "layout", "kind": kind,
+                    "target": "cfg(windows)", "optional": True,
+                }]})
+                self.assertEqual(status, 1)
+                self.assertIn("crates/fret-core/Cargo.toml: fret-dock", stderr)
+
+    def test_transitive_declarations_ban_retired_dock_and_allow_third_party_chrono_tests(self):
+        for name, expected in (("chrono", 0), ("fret-dock", 1)):
+            with self.subTest(name=name):
+                status, _, stderr, _ = self.report(
+                    dependencies={"helper": [{"name": name, "kind": "dev"}]},
+                    resolved={"fuzz/Cargo.toml": {"fret-fuzz": [self.edge("helper")]}},
+                    package_paths={("fuzz/Cargo.toml", "helper"): "vendor/helper/Cargo.toml"},
+                )
+                self.assertEqual(status, expected, stderr)
+                if expected:
+                    self.assertIn("vendor/helper/Cargo.toml: fret-dock", stderr)
+
+    def test_retired_dock_is_rejected_in_every_product_lockfile(self):
+        for lockfile in ("Cargo.lock", "kits/Cargo.lock", "fuzz/Cargo.lock"):
+            with self.subTest(lockfile=lockfile):
+                status, _, stderr, _ = self.report(manifests={lockfile: {"package": [
+                    {"name": "helper", "dependencies": ["fret-dock"]}, {"name": "fret-dock"},
+                ]}})
+                self.assertEqual(status, 1)
+                self.assertIn(f"{lockfile}: fret-dock", stderr)
+
+    def test_dependency_and_patch_aliases_can_match_forbidden_package_names(self):
+        status, _, stderr, _ = self.report(
+            dependencies={"fret-data": [
+                {"name": "calendar", "rename": "chrono", "kind": "dev"},
+                {"name": "layout", "rename": "dockspace", "kind": "dev"},
+                {"name": "layout", "rename": "fret-dock", "kind": "dev"},
+            ]},
+            manifests={"Cargo.toml": {"workspace": {}, "patch": {"crates-io": {
+                "chrono": {"package": "calendar", "path": "vendor/calendar"},
+            }}}},
+        )
+        self.assertEqual(status, 0, stderr)
+
+    def test_locked_resolution_is_limited_to_product_workspaces(self):
+        status, _, stderr, commands = self.report(manifests={
+            "benches/fret-bench/Cargo.toml": {
+                "dependencies": {"chrono": "0.4"},
+                "patch": {"crates-io": {"calendar": {"package": "chrono"}}},
+            },
+            "benches/fret-bench/Cargo.lock": {
+                "package": [{"name": "chrono"}, {"name": "fret-dock"}],
+                "patch": {"unused": [{"name": "chrono"}]},
+            },
+        })
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(
+            [command[-1] for command in commands if command[:2] == ["cargo", "metadata"]
+             and "--all-features" in command and "--no-deps" not in command and "--locked" in command],
+            ["Cargo.toml", "kits/Cargo.toml", "fuzz/Cargo.toml"],
+        )
+
+    @staticmethod
+    def edge(package, kind=None, *, alias=None, target=None):
+        return {"pkg": package, "name": alias or package, "dep_kinds": [{"kind": kind, "target": target}]}
+
+    def test_minimal_closure_ignores_dev_edges_and_allows_platform_support(self):
+        status, _, stderr, _ = self.report(resolved={"Cargo.toml": {
+            "fret-core": [self.edge("windows-sys"), self.edge("codec", "dev")],
+            "windows-sys": [self.edge("syn", "build"), self.edge("winit", "dev")],
+            "codec": [self.edge("metal")],
+            "fret-host": [self.edge("wgpu")],
+        }}, trees={
+            ("fret-core", "all"): "0 fret-core v1.0.0\n1 windows-sys v1.0.0\n2 syn v1.0.0 (proc-macro)\n",
+        })
+        self.assertEqual(status, 0, stderr)
+
+    def test_minimal_closure_reports_build_and_target_edges_by_package_name(self):
+        for forbidden in ("winit", "wgpu-core", "accesskit_macos", "bevy_ecs", "godot-core"):
+            with self.subTest(forbidden=forbidden):
+                chain = f"0 fret-dockspace v1.0.0\n1 codec v1.0.0\n2 {forbidden} v1.0.0\n"
+                status, _, stderr, _ = self.report(resolved={"kits/Cargo.toml": {
+                    "fret-dockspace": [self.edge("codec", target="cfg(windows)")],
+                    "codec": [self.edge(forbidden, "build", alias="platform")],
+                }}, trees={
+                    ("fret-dockspace", "all"): chain,
+                    ("fret-dockspace", "x86_64-pc-windows-msvc"): chain,
+                })
+                self.assertEqual(status, 1)
+                self.assertIn(f"fret-dockspace -> codec -> {forbidden}", stderr)
+
+    def test_lsp_has_a_separate_denylist(self):
+        chain = "0 fret-lsp v1.0.0\n1 helper v1.0.0\n2 fret-cpu v1.0.0\n"
+        status, _, stderr, _ = self.report(resolved={"kits/Cargo.toml": {
+            "fret-lsp": [self.edge("helper")],
+            "helper": [self.edge("fret-cpu", "build")],
+        }}, trees={("fret-lsp", "all"): chain, ("fret-lsp", "x86_64-unknown-linux-gnu"): chain})
+        self.assertEqual(status, 1)
+        self.assertIn("fret-lsp -> helper -> fret-cpu", stderr)
+
+    def test_closures_ignore_features_enabled_by_other_workspace_members(self):
+        for manifest, root, other, forbidden in (
+            ("Cargo.toml", "fret-core", "fret-host", "wgpu"),
+            ("kits/Cargo.toml", "fret-lsp", "fret-cli", "fret-cpu"),
+        ):
+            with self.subTest(root=root):
+                status, _, stderr, commands = self.report(resolved={manifest: {
+                    root: [self.edge("shared")], other: [self.edge("shared")],
+                    "shared": [self.edge(forbidden)],
+                }}, trees={(root, "all"): f"0 {root} v1.0.0\n1 shared v1.0.0\n"})
+                self.assertEqual(status, 0, stderr)
+                self.assertEqual(
+                    {command[command.index("--package") + 1] for command in commands if command[1] == "tree"},
+                    check_boundaries.MINIMAL_ROOTS | {"fret-lsp"},
+                )
+
+    def test_closures_do_not_join_mutually_exclusive_target_edges(self):
+        status, _, stderr, _ = self.report(resolved={"Cargo.toml": {
+            "fret-core": [self.edge("codec", target="cfg(unix)")],
+            "codec": [self.edge("winit", target="cfg(windows)")],
+        }}, trees={
+            ("fret-core", "all"): "0 fret-core v1.0.0\n1 codec v1.0.0\n2 winit v1.0.0\n",
+            ("fret-core", "x86_64-unknown-linux-gnu"): "0 fret-core v1.0.0\n1 codec v1.0.0\n",
+        })
+        self.assertEqual(status, 0, stderr)
+
+    def test_closure_checks_targets_outside_the_ci_matrix(self):
+        chain = "0 fret-base v1.0.0\n1 codec v1.0.0\n2 winit v1.0.0\n"
+        status, _, stderr, _ = self.report(trees={
+            ("fret-base", "all"): chain,
+            ("fret-base", "riscv64gc-unknown-linux-gnu"): chain,
+        })
+        self.assertEqual(status, 1)
+        self.assertIn("fret-base -> codec -> winit", stderr)
+        self.assertIn("riscv64gc-unknown-linux-gnu", stderr)
 
     def test_unregistered_wgsl_file_is_rejected(self):
         with patch.object(
@@ -75,9 +302,8 @@ class BoundaryReportTests(unittest.TestCase):
             "BUILTIN_WGSL_MANIFEST",
             check_boundaries.BUILTIN_WGSL_MANIFEST - {"src/shaders/glyph.wgsl"},
         ):
-            stdout, stderr = StringIO(), StringIO()
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                self.assertEqual(check_boundaries.main(), 1)
-        self.assertIn("WGSL manifest", stdout.getvalue())
-        self.assertIn("[FAILED]", stdout.getvalue())
-        self.assertIn("unregistered .wgsl files ['src/shaders/glyph.wgsl']", stderr.getvalue())
+            status, stdout, stderr, _ = self.report()
+        self.assertEqual(status, 1)
+        self.assertIn("WGSL manifest", stdout)
+        self.assertIn("[FAILED]", stdout)
+        self.assertIn("unregistered .wgsl files ['src/shaders/glyph.wgsl']", stderr)

@@ -1,5 +1,5 @@
 use super::{HostedSurface, SurfaceCoordinates, TouchPositions, cursor_icon, surface_input};
-use crate::dock::SurfaceId;
+use crate::SurfaceId;
 use crate::session::{HostApp, LockOwner, frame_input, native_fonts, window::apply_cursor_lock};
 use fret_base::BaseRuntime;
 use fret_core::input::PointerPhase;
@@ -131,15 +131,24 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
     };
     let mut positions = TouchPositions::default();
     let start = positions
-        .route(coordinates, touch(1, TouchPhase::Started, 20.0, 20.0))
+        .route(
+            coordinates.mapping(),
+            touch(1, TouchPhase::Started, 20.0, 20.0),
+        )
         .unwrap();
     assert_eq!(
         surface_input(&mut ui, &start, |_| None).target,
         Some(number)
     );
-    positions.route(coordinates, touch(2, TouchPhase::Started, 100.0, 100.0));
+    positions.route(
+        coordinates.mapping(),
+        touch(2, TouchPhase::Started, 100.0, 100.0),
+    );
     let crossed = positions
-        .route(coordinates, touch(1, TouchPhase::Moved, 38.0, 22.0))
+        .route(
+            coordinates.mapping(),
+            touch(1, TouchPhase::Moved, 38.0, 22.0),
+        )
         .unwrap();
     assert_eq!(
         crossed,
@@ -160,7 +169,10 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
     assert_eq!(value(&ui), 13.0);
 
     let moved = positions
-        .route(coordinates, touch(1, TouchPhase::Moved, 56.0, 24.0))
+        .route(
+            coordinates.mapping(),
+            touch(1, TouchPhase::Moved, 56.0, 24.0),
+        )
         .unwrap();
     assert_eq!(
         moved,
@@ -172,7 +184,10 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
     assert_eq!(value(&ui), 22.0);
 
     let other = positions
-        .route(coordinates, touch(2, TouchPhase::Moved, 96.0, 104.0))
+        .route(
+            coordinates.mapping(),
+            touch(2, TouchPhase::Moved, 96.0, 104.0),
+        )
         .unwrap();
     assert_eq!(
         other,
@@ -184,12 +199,15 @@ fn touches_report_independent_scaled_deltas_and_drive_a_number_scrub() {
     ] {
         assert!(
             positions
-                .route(coordinates, touch(id, phase, x, y))
+                .route(coordinates.mapping(), touch(id, phase, x, y))
                 .is_some()
         );
         assert!(
             positions
-                .route(coordinates, touch(id, TouchPhase::Moved, x + 1.0, y))
+                .route(
+                    coordinates.mapping(),
+                    touch(id, TouchPhase::Moved, x + 1.0, y)
+                )
                 .is_none()
         );
     }

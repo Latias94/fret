@@ -16,7 +16,7 @@ use super::window::NativeWindow;
 use super::{
     HostApp, HostEnvironment, HostError, HostedSurface, SurfaceCoordinates, restore_surface,
 };
-use crate::dock::{DockPlacement, HostWindowId, SurfaceId, SurfaceRole};
+use crate::{HostWindowId, SurfaceId};
 
 /// Presents a popup in a borderless window when global positioning is available.
 /// Otherwise, presents an anchored popover in the owner's active surface.
@@ -236,7 +236,7 @@ impl<A: HostApp> Driver<A> {
         request: NativePopup,
     ) -> Result<(), HostError> {
         let host = &self.session;
-        if host.dock.window(request.surface).is_some()
+        if host.window_for_surface(request.surface).is_some()
             || host.windows.iter().any(|(&id, window)| {
                 window
                     .popup
@@ -347,21 +347,16 @@ impl<A: HostApp> Driver<A> {
         let id = HostWindowId(host.next_window);
         host.next_window += 1;
         let result = frame.and_then(|frame| {
-            self.present_at(
+            self.open_independent(
                 event_loop,
                 request.surface,
                 id,
-                DockPlacement::Tab,
-                Some(SurfaceRole::Utility),
-                Some((
-                    popup_attributes(
-                        frame,
-                        #[cfg(target_os = "windows")]
-                        &owner_window,
-                    ),
-                    zoom,
-                    options,
-                )),
+                popup_attributes(
+                    frame,
+                    #[cfg(target_os = "windows")]
+                    &owner_window,
+                ),
+                options,
             )?;
             Ok(frame)
         });
@@ -429,7 +424,6 @@ impl<A: HostApp> Driver<A> {
             return false;
         };
         self.drop_frame(event_loop, id);
-        self.session.dock.quiesce(id);
         self.session.retire(event_loop, id);
         self.suspend(event_loop, popup.request.surface);
         self.sync_popups(event_loop, id);
@@ -719,14 +713,17 @@ fn popup_target(
     previous: Option<&Target>,
     #[cfg(target_os = "linux")] x11: Option<&super::files::X11Connection>,
 ) -> Option<Target> {
-    let anchor = anchor_bounds(ui, request.anchor)?;
+    let mut anchor = anchor_bounds(ui, request.anchor)?;
+    if let Some(pane) = owner.pane_placement {
+        anchor = anchor.translated([pane.layout_bounds.x, pane.layout_bounds.y]);
+        anchor = anchor.intersection(pane.clip)?;
+    }
     let monitor = owner
         .window
         .current_monitor()
         .or_else(|| owner.window.available_monitors().next())?;
     let anchor = owner
-        .coordinates
-        .mapping()
+        .input_mapping()
         .physical_rect(anchor)
         .translated([origin.x as f32, origin.y as f32]);
     let center = [

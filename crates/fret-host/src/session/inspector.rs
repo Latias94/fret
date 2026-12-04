@@ -13,7 +13,7 @@ use fret_devtools::{
 };
 
 use super::{HostApp, HostedSurface, devtools_skin};
-use crate::dock::SurfaceId;
+use crate::SurfaceId;
 
 #[derive(Debug, Default)]
 pub(super) struct HostInspector {
@@ -309,7 +309,7 @@ mod tests {
 
     use super::super::{ClipboardService, driver::drain_actions, input::surface_input};
     use super::*;
-    use crate::dock::HostWindowId;
+    use crate::HostWindowId;
 
     struct App {
         mount: MountedBlueprint,

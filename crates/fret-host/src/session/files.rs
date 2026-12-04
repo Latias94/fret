@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use fret_core::InputEvent;
 
 use super::HostSession;
-use crate::dock::HostWindowId;
+use crate::HostWindowId;
 
 #[cfg(target_os = "linux")]
 pub(super) type X11Connection = (x11rb::rust_connection::RustConnection, usize);
@@ -122,6 +122,10 @@ impl FileDrag {
 
     pub(super) fn is_hovering(&self) -> bool {
         !self.hovered.is_empty()
+    }
+
+    pub(super) fn invalidate_hover(&mut self) {
+        self.hover_changed = true;
     }
 
     pub(super) fn pending(&self) -> bool {

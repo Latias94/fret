@@ -12,8 +12,10 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, Ime, MouseButton, Touch, TouchPhase, WindowEvent};
 use winit::window::CursorIcon as WinitCursor;
 
-use super::{HostApp, HostError, HostedSurface, SurfaceCoordinates};
-use crate::dock::{SurfaceId, accessors};
+#[cfg(test)]
+use super::SurfaceCoordinates;
+use super::{HostApp, HostError, HostedSurface};
+use crate::{SurfaceId, accessors};
 
 accessors! {
     pub(super) fn cursor_icon(icon: CursorIcon) -> Option<WinitCursor> = Some(match icon {
@@ -166,10 +168,10 @@ impl TrackpadHandoff {
     pub(super) fn cursor_moved(
         &mut self,
         position: PhysicalPosition<f64>,
-        coordinates: SurfaceCoordinates,
+        mapping: fret_render::SurfaceMapping,
     ) {
         if let TrackpadState::Ended(ended) | TrackpadState::AwaitingDirection(ended) = self.0
-            && !ended.near(coordinates.logical([position.x, position.y]))
+            && !ended.near(mapping.logical_point([position.x as f32, position.y as f32]))
         {
             self.reset();
         }
@@ -433,11 +435,11 @@ impl TouchPositions {
 
     pub(super) fn route(
         &mut self,
-        coordinates: SurfaceCoordinates,
+        mapping: fret_render::SurfaceMapping,
         touch: Touch,
     ) -> Option<InputEvent> {
         let pointer = PointerId::Touch(touch.id);
-        let point = coordinates.logical([touch.location.x, touch.location.y]);
+        let point = mapping.logical_point([touch.location.x as f32, touch.location.y as f32]);
         let button = PointerButton::Primary;
         let event = match touch.phase {
             TouchPhase::Started => {
@@ -446,8 +448,8 @@ impl TouchPositions {
             }
             TouchPhase::Moved => {
                 let previous = self.positions.get_mut(&touch.id)?;
-                let delta = coordinates
-                    .logical_delta([touch.location.x - previous.x, touch.location.y - previous.y]);
+                let delta = [touch.location.x - previous.x, touch.location.y - previous.y]
+                    .map(|delta| (delta / f64::from(mapping.scale())) as f32);
                 *previous = touch.location;
                 Mouse::Move(delta).at(pointer, point)
             }
@@ -469,6 +471,12 @@ impl TouchPositions {
     pub(super) fn clear(&mut self) {
         self.positions.clear();
         self.mouse_echo = TouchMouseEcho::default();
+    }
+
+    pub(super) fn forget(&mut self, pointer: PointerId) {
+        if let PointerId::Touch(id) = pointer {
+            self.positions.remove(&id);
+        }
     }
 }
 
@@ -492,6 +500,8 @@ impl HostedSurface {
                 | ExternalFileHover { .. }
                 | ExternalFileDrop { .. }
                 | KeyDown { .. }
+                | ImePreedit { .. }
+                | TextCommit(_)
                 | Navigate { .. }
         ) || matches!(event, TrackpadScroll {
                 phase: ScrollPhase::Started | ScrollPhase::Moved | ScrollPhase::Ended,

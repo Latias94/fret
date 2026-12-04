@@ -315,7 +315,7 @@ fn action_drain_releases_pointer_lock_without_a_native_input_event() {
     drain_actions(
         &mut App,
         &mut Default::default(),
-        (crate::dock::HostWindowId::PRIMARY, SurfaceId(1)),
+        (crate::HostWindowId::PRIMARY, SurfaceId(1)),
         &mut ui,
         None,
         &mut response,
