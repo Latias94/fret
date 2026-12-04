@@ -296,7 +296,12 @@ fn builtin_manifest(
         let dependencies: &[&str] = match id.as_str() {
             "@fret-ui/app" => &["@fret-ui/icons"],
             "@fret-ui/studio" => &["@fret-ui/app", "@fret-ui/icons"],
-            "@fret-ui/stories" => &["@fret-ui/app", "@fret-ui/icons", "@fret-ui/studio"],
+            "@fret-ui/stories" => &[
+                "@fret-ui/app",
+                "@fret-ui/hud",
+                "@fret-ui/icons",
+                "@fret-ui/studio",
+            ],
             _ => &[],
         };
         recipes.push(Recipe {
@@ -306,6 +311,13 @@ fn builtin_manifest(
             entry: "index.fret".into(),
             dependencies: dependencies
                 .iter()
+                .filter(|&&dependency| {
+                    dependency != "@fret-ui/hud"
+                        || catalog
+                            .packages
+                            .iter()
+                            .any(|package| package.package_id == dependency)
+                })
                 .map(|&recipe| Dependency {
                     recipe: recipe.into(),
                     version: version.clone(),

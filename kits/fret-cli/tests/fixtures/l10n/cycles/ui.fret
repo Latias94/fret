@@ -1,4 +1,10 @@
+@fret(1)
+
 template Main {
-    text (t)"a"
-    text (t)"title"
+    text {
+        value: t("a")
+    }
+    text {
+        value: t("title")
+    }
 }

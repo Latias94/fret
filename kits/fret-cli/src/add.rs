@@ -596,7 +596,8 @@ mod tests {
     const HTTPS: &str = "https://fixtures.example/catalog/";
     const GIT: &str = "https://fixtures.example/registry.git";
     const COMMIT: &str = "6d0d86d9f4f435ad91c439ce9eda785cd6babbb8a";
-    const ENTRY: &str = "export template Main { box width=19; }\n";
+    const ENTRY: &str =
+        "@fret(1)\n\nexport template Main {\n    box {\n        width: 19px\n    }\n}\n";
     const FILE: &str = "sources/hello world.fret";
     const ENCODED_FILE: &str = "sources/hello%20world.fret";
 

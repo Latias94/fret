@@ -21,6 +21,10 @@ fn cli_output_matches_generated_fixture() {
             "bindings",
             "--path-type",
             "player.level=crate::Level",
+            "--path-type",
+            "player.score=::core::primitive::i32",
+            "--path-type",
+            "hud.zoom=::core::primitive::f32",
             "--action-name",
             "hud.cast=cast_spell",
         ])
@@ -55,7 +59,7 @@ fn cli_bindgen_output_keeps_the_existing_mtime_when_bytes_match() {
         );
         assert!(result.stdout.is_empty());
     };
-    let document = "template Feature { button width=100 on-click=save; }";
+    let document = "@fret(1)\n\naction save() @host-action(\"save\")\ntemplate Feature {\n    button {\n        width: 100px\n        on click => emit save()\n    }\n}\n";
     fs::write(&source, document).unwrap();
     run("-o");
     let original = fs::read(&output).unwrap();
@@ -66,11 +70,15 @@ fn cli_bindgen_output_keeps_the_existing_mtime_when_bytes_match() {
         .unwrap()
         .set_modified(time)
         .unwrap();
-    fs::write(&source, document.replace("width=100", "width=120")).unwrap();
+    fs::write(&source, document.replace("width: 100px", "width: 120px")).unwrap();
     run("--output");
     assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), time);
     assert_eq!(fs::read(&output).unwrap(), original);
-    fs::write(&source, document.replace("on-click=save", "on-click=apply")).unwrap();
+    fs::write(
+        &source,
+        document.replace("host-action(\"save\")", "host-action(\"apply\")"),
+    )
+    .unwrap();
     run("-o");
     assert_ne!(fs::read(&output).unwrap(), original);
     assert_ne!(fs::metadata(&output).unwrap().modified().unwrap(), time);

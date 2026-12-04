@@ -1,7 +1,21 @@
+@fret(1)
+
 template Container {
-    tokens { callee-only "#123456"; }
-    slot detail { box bg=$callee-only; }
+    @tokens {
+        callee-only: #123456
+    }
+    slot detail {
+        box {
+            bg: $(callee-only)
+        }
+    }
 }
 template Main {
-    use Container { slot detail { box bg=$callee-only; }; }
+    Container() {
+        slot detail {
+            box {
+                bg: $(callee-only)
+            }
+        }
+    }
 }

@@ -1,10 +1,23 @@
-style "box" { blend-mode overlay; }
-style "viewport" { fit stretch; }
-style ".concave" { clip-path "polygon(0% 0%, 100% 0%, 25% 25%, 100% 100%, 0% 100%)"; }
-style ".wrong-unit" { translate-z "50%"; }
-style ".wrong-angle" { rotate-x "15turn"; }
+@fret(1)
 
+style (box) {
+    blend-mode: "overlay"
+}
+style (viewport) {
+    fit: "stretch"
+}
+style (.concave) {
+    clip-path: "polygon(0% 0%, 100% 0%, 25% 25%, 100% 100%, 0% 100%)"
+}
+style (.wrong-unit) {
+    translate-z: 50%
+}
+style (.wrong-angle) {
+    rotate-x: "15turn"
+}
 template Main {
-    box class="concave wrong-unit wrong-angle"
+    box {
+        class: "concave wrong-unit wrong-angle"
+    }
     viewport
 }

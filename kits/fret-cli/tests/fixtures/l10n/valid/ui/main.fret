@@ -1,12 +1,22 @@
-import "nested/shared.fret" as=shared
-computed compact "t('compact')"
+@fret(1)
 
+import "nested/shared.fret" as shared
+computed compact: Value = t("compact")
 template Main {
-    text (t)"title"
-    text "Ready: {t('headline', name=t('guest'), fallback=t('offline'))} {show ? t('visible') : t('hidden')}"
-    text "{t('items', domain='inventory', context='toolbar', plural=inventory_count)}"
-    text (string)"{t('ignored-literal')}"
-    text "{{t('ignored-escaped')}}"
-    /-text (t)"ignored-comment"
-    use "shared::Label"
+    text {
+        value: t("title")
+    }
+    text {
+        value: f"Ready: {t("headline", args: { name: t("guest") }, fallback: "Offline")} {show ? t("visible") : t("hidden")} {t("offline")}"
+    }
+    text {
+        value: t("items", domain: "inventory", args: { context: "toolbar", count: inventory_count })
+    }
+    text {
+        value: "{t('ignored-literal')}"
+    }
+    text {
+        value: f"{{t('ignored-escaped')}}"
+    }
+    shared::Label()
 }

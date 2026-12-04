@@ -70,6 +70,22 @@ impl Bindings {
             _ => ::core::option::Option::None,
         }
     }
+
+    pub fn action_envelope(
+        &self,
+        store: &::fret_data::DataStore,
+        action: &::fret_data::UiAction,
+    ) -> ::core::result::Result<::core::option::Option<::fret_data::ActionWireEnvelope>, ::fret_data::ActionWireError> {
+        match action {
+            ::fret_data::UiAction::Trigger { action, payload, .. }
+                if self.actions.decode(*action).is_some() =>
+            {
+                ::fret_data::ActionWireEnvelope::from_action(store.action_interner(), *action, payload.clone())
+                    .map(::core::option::Option::Some)
+            }
+            _ => ::core::result::Result::Ok(::core::option::Option::None),
+        }
+    }
 }
 
 #[allow(dead_code)]

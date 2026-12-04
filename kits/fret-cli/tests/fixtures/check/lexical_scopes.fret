@@ -1,40 +1,77 @@
-theme wrapper { fallback-color "#0000ff"; }
-theme light { light-only "#dddddd"; }
+@fret(1)
+
+theme wrapper {
+    @tokens {
+        fallback-color: #0000ff
+    }
+}
+theme light {
+    @tokens {
+        light-only: #dddddd
+    }
+}
 theme toolbar {
-    opener-width 42
-    style ".popup-content" { border-color $opener-accent; }
+    @tokens {
+        opener-width: 42
+        opener-accent: #123456
+    }
+    style (.popup-content) {
+        border-color: $(opener-accent)
+        width: $(opener-width)
+    }
 }
-style ".popup-content" { width $opener-width; }
-
 template Content {
-    param tint: color = $caller-accent
-    box bg="{tint}" {
-        slot body { box bg=$fallback-color; }
-    }
-}
-
-template Wrapper {
-    use Content theme=wrapper {
-        slot body { slot body { box bg=$fallback-color; }; }
-    }
-}
-
-template Main {
-    box id=popup-parent {
-        box layer=popover anchor="#opener" open=#true border-color=$opener-accent {
-            box class=popup-content bg=$opener-accent
+    param tint: Color = $(caller-accent)
+    box {
+        bg: tint
+        slot body {
+            box {
+                bg: $(fallback-color)
+            }
         }
     }
-    box theme=toolbar {
-        tokens { opener-accent "#123456"; }
-        if "false" { box id=opener; }
-        box id=opener
+}
+template Wrapper {
+    Content() @theme(apply: "wrapper") {
+        slot body {
+            slot body {
+                box {
+                    bg: $(fallback-color)
+                }
+            }
+        }
     }
-    box theme=light {
-        tokens { caller-accent "#abcdef"; }
-        use Content theme=wrapper
-        use Wrapper {
-            slot body { box bg=$caller-accent border-color=$light-only; }
+}
+template Main {
+    box &popup_parent {
+        box @anchor-to(&opener) @theme(apply: "toolbar") {
+            layer: "popover"
+            open: true
+            border-color: $(opener-accent)
+            box {
+                class: "popup-content"
+                bg: $(opener-accent)
+            }
+        }
+    }
+    box {
+        if (false) {
+            box &opener
+        }
+        box &opener
+    }
+    box @theme(apply: "light") {
+        @tokens {
+            caller-accent: #abcdef
+        }
+        Content() @theme(apply: "wrapper")
+        Wrapper() {
+            slot body {
+                box {
+                    bg: $(caller-accent)
+                    border-color: $(light-only)
+                }
+            }
         }
     }
 }

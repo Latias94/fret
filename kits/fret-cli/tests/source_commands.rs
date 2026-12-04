@@ -28,7 +28,7 @@ fn builtin_docs_show_the_canonical_story_source() {
         .split_once("\n```")
         .unwrap()
         .0;
-    assert!(snippet.contains("use NumberField"));
+    assert!(snippet.contains("NumberField(") || snippet.contains("NumberField &"));
     assert!(story.source.contains(snippet));
     let unknown = Command::new(env!("CARGO_BIN_EXE_fret"))
         .args(["docs", "missing::NumberField"])

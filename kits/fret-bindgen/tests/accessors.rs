@@ -177,7 +177,7 @@ fn instance_and_vector_handles_are_generated_and_work_on_the_live_store() {
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint(&SOURCE.replace("caption \"lexical\"", "caption \"edited theme\""))
+        parse_blueprint(&SOURCE.replace("caption: \"lexical\"", "caption: \"edited theme\""))
             .unwrap(),
     )
     .unwrap();
@@ -231,10 +231,14 @@ fn overrides_for_channels_reject_non_numeric_codecs() {
 
 #[test]
 fn a_flat_path_can_use_a_reserved_override_prefix() {
-    let source = r#"
-        extern "local:A::choice" int
-        template A { state choice: int = 0; box; }
-    "#;
+    let source = r#"@fret(1)
+
+extern local_a_choice: Int @host-path("local:A::choice")
+template A {
+    state choice: Int = 0
+    box
+}
+"#;
     let mut options = Options::default();
     options
         .path_types

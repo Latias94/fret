@@ -1,8 +1,9 @@
 use std::{fs, path::Path, process::Command};
 
-const SOURCE: &str = r#"
-import "@fret-ui/app/components/field.fret" as=app
-import "@fret-ui/studio/components/tree_outliner.fret" as=studio
+const SOURCE: &str = r#"@fret(1)
+
+import "@fret-ui/app/components/field.fret" as app
+import "@fret-ui/studio/components/tree_outliner.fret" as studio
 "#;
 
 const CATALOG: &str = r#"

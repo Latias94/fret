@@ -101,6 +101,7 @@ impl Handles {
                     &hint,
                     path_override(&options.path_names, &key, alternate.as_deref())?,
                     "path",
+                    options.edition,
                     &mut global_names,
                 )?;
                 let external = externs.get(base);
@@ -200,6 +201,7 @@ impl Handles {
                     &hint,
                     options.path_names.get(&key),
                     "local state",
+                    options.edition,
                     &mut local_names,
                 )?;
                 let ty = path_type(

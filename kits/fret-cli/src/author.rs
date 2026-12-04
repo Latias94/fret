@@ -8,7 +8,11 @@ use std::{
 
 use fret_data::asset::{AssetUri, LoadOutcome, load_blueprint};
 use fret_tooling::{
-    ProjectSchema, format_source, standard_tags, stories::StoryCatalog, symbol_docs,
+    ProjectSchema,
+    native::{format_native_source, native_symbol_docs, standard_descriptor_catalog},
+    standard_tags,
+    stories::StoryCatalog,
+    symbol_docs,
 };
 use fret_ui_assets::BuiltinAssetProvider;
 
@@ -82,19 +86,26 @@ pub(super) fn docs(
     } else if template.is_some() {
         return Err("--template requires --entry".into());
     }
-    let mut text = symbol_docs(&schema, symbol, &tags);
-    if text.is_none() && sources.builtin {
-        let (files, _) = sources.resolve(Path::new("@fret-ui/app/index.fret"))?;
-        let mut provider = files.into_provider()?;
-        for package in ["app", "studio", "icons"] {
-            let uri = AssetUri::new(&format!("@fret-ui/{package}/index.fret"))?;
-            if let LoadOutcome::Ready(blueprint) = load_blueprint(&mut *provider, &uri)? {
-                let compiled = blueprint.clone().compile(&tags)?;
-                schema.add(&blueprint, &compiled.manifest_all()?);
+    let catalog = standard_descriptor_catalog();
+    let mut text = catalog
+        .iter()
+        .find(|tag| tag.key == symbol || format!("{}::{}", tag.package, tag.key) == symbol)
+        .map(|tag| {
+            let mut docs = native_symbol_docs(tag);
+            let slot = match tag.key.as_str() {
+                "host_slot" => Some("    host_slot &control\n"),
+                "render_slot" => Some("    render_slot &control { id: 0; }\n"),
+                _ => None,
+            };
+            if let Some(slot) = slot
+                && let Some((reference, _)) = docs.split_once("\n## Minimal Skin\n")
+            {
+                docs.truncate(reference.len());
+                let _ = writeln!(docs, "\n## Minimal Skin\n\n```fret\n@fret(1)\n\ntemplate MinimalSkin {{\n{slot}}}\n```");
             }
-        }
-        text = symbol_docs(&schema, symbol, &tags);
-    }
+            docs
+        })
+        .or_else(|| symbol_docs(&schema, symbol, &tags));
     let assets = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(assets.story_sources())?;
     let mut examples = String::new();
@@ -108,10 +119,22 @@ pub(super) fn docs(
             story.header.title, story.uri, snippet,
         )?;
     }
+    if text.is_none() && examples.is_empty() && sources.builtin {
+        let (files, _) = sources.resolve(Path::new("@fret-ui/app/index.fret"))?;
+        let mut provider = files.into_provider()?;
+        for package in ["app", "studio", "icons"] {
+            let uri = AssetUri::new(&format!("@fret-ui/{package}/index.fret"))?;
+            if let LoadOutcome::Ready(blueprint) = load_blueprint(&mut *provider, &uri)? {
+                let compiled = blueprint.clone().compile(&tags)?;
+                schema.add(&blueprint, &compiled.manifest_all()?);
+            }
+        }
+        text = symbol_docs(&schema, symbol, &tags);
+    }
     if !examples.is_empty() {
         let text = text.get_or_insert_with(String::new);
         // Keep the minimal skin at the end for callers that copy it into a `.fret` file.
-        let insert_at = text.find("\nMinimal skin\n\n").unwrap_or(text.len());
+        let insert_at = text.find("\n## Minimal Skin\n").unwrap_or(text.len());
         text.insert_str(insert_at, &examples);
     }
     text.ok_or_else(|| format!("unknown symbol {symbol:?}").into())
@@ -158,8 +181,8 @@ pub(super) fn fmt_run(mut args: impl Iterator<Item = OsString>) -> CliResult<boo
     for path in files {
         let parent = path.parent().ok_or("expected a source path")?;
         let original = String::from_utf8(read_source(parent, &path)?)?;
-        let formatted =
-            format_source(&original).map_err(|error| format!("{}: {error}", path.display()))?;
+        let formatted = format_native_source(&original)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         if let Some(output) = &output {
             if fs::read(output).ok().as_deref() != Some(formatted.as_bytes()) {
                 fs::write(output, formatted)?;

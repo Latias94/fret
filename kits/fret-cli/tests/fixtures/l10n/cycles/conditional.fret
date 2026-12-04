@@ -1,3 +1,7 @@
+@fret(1)
+
 template Main {
-    text "{t('a', form='short')}"
+    text {
+        value: t("a", args: { form: "short" })
+    }
 }

@@ -16,6 +16,7 @@ use fret_data::{
     BlueprintError, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
     patch::CustomTagSpec,
+    schema::DescriptorCatalog,
 };
 use thiserror::Error;
 
@@ -32,8 +33,19 @@ pub struct Options {
     pub path_names: BTreeMap<String, String>,
     /// Field names for actions. These also determine the constant and enum variant names.
     pub action_names: BTreeMap<String, String>,
+    /// Edition used to reserve Rust keywords in generated identifiers.
+    pub edition: RustEdition,
     /// Additional tags recognized by the compiler. Supply the descriptors used by your runtime.
     pub custom_tags: Vec<CustomTagSpec>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RustEdition {
+    E2015,
+    E2018,
+    E2021,
+    #[default]
+    E2024,
 }
 
 /// Rust source and the deduplicated source documents that produced it.
@@ -145,6 +157,31 @@ pub enum Error {
 
 /// Generates Rust handles for a single document or a blueprint with loaded imports.
 pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated, Error> {
+    generate_with(blueprint, options, |blueprint| {
+        blueprint.compile(&options.custom_tags)
+    })
+}
+
+/// Generates bindings using a descriptor catalog locked to qualified runtime registrations.
+pub fn generate_with_descriptor_catalog(
+    blueprint: &UiBlueprint,
+    options: &Options,
+    catalog: &DescriptorCatalog,
+    registrations: &[(&'static str, CustomTagSpec)],
+) -> Result<Generated, Error> {
+    generate_with(blueprint, options, |blueprint| {
+        blueprint.compile_with_descriptor_catalog(catalog, registrations)
+    })
+}
+
+fn generate_with(
+    blueprint: &UiBlueprint,
+    options: &Options,
+    compile: impl FnOnce(
+        UiBlueprint,
+    )
+        -> Result<std::sync::Arc<fret_data::patch::CompiledModule>, BlueprintError>,
+) -> Result<Generated, Error> {
     if blueprint.dependencies.is_empty()
         && let Some(import) = blueprint.declarations("import").next().or_else(|| {
             blueprint
@@ -156,7 +193,7 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
         return Err(Error::UnresolvedImports { span: import.span });
     }
     if let Some(module) = &options.module
-        && !is_identifier(module)
+        && !is_identifier(module, options.edition)
     {
         return Err(Error::InvalidIdentifier {
             kind: "module",
@@ -166,7 +203,7 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
     }
 
     let externs = extern_contracts(blueprint)?;
-    let compiled = blueprint.clone().compile(&options.custom_tags)?;
+    let compiled = compile(blueprint.clone())?;
     let manifest = match &options.entry {
         Some(entry) => compiled.manifest(entry)?,
         None => compiled.manifest_all()?,
@@ -181,6 +218,7 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
             .collect(),
         Some(&options.action_names),
         "action",
+        options.edition,
     )?)?;
     let reachable: BTreeSet<_> = manifest
         .templates
@@ -211,13 +249,19 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
                 templates.iter().map(Cow::as_ref).collect(),
                 None,
                 "template",
+                options.edition,
             )?,
         ),
         (
             "Themes",
-            names(themes.iter().map(Cow::as_ref).collect(), None, "theme")?,
+            names(
+                themes.iter().map(Cow::as_ref).collect(),
+                None,
+                "theme",
+                options.edition,
+            )?,
         ),
-        ("Slots", names(slots, None, "slot")?),
+        ("Slots", names(slots, None, "slot", options.edition)?),
         (
             "Assets",
             names(
@@ -228,6 +272,7 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
                     .collect(),
                 None,
                 "asset",
+                options.edition,
             )?,
         ),
     ];
@@ -326,6 +371,7 @@ fn extern_kind(kind: &str) -> Option<(&'static str, Option<&'static str>)> {
         "bool" => ("bool", Some("::core::primitive::bool")),
         "i32" => ("i32", Some("::core::primitive::i32")),
         "int" | "i64" => ("i64", Some("::core::primitive::i64")),
+        "u64" => ("u64", Some("::core::primitive::u64")),
         "f32" => ("f32", Some("::core::primitive::f32")),
         "float" | "f64" => ("f64", Some("::core::primitive::f64")),
         "string" | "str" => ("string", Some("::std::sync::Arc<::core::primitive::str>")),
@@ -379,6 +425,7 @@ fn names(
     names: BTreeSet<&str>,
     overrides: Option<&BTreeMap<String, String>>,
     kind: &'static str,
+    edition: RustEdition,
 ) -> Result<Vec<Name>, Error> {
     if let Some(overrides) = overrides {
         validate_overrides(overrides, &names, kind)?;
@@ -392,6 +439,7 @@ fn names(
                 source,
                 overrides.and_then(|map| map.get(source)),
                 kind,
+                edition,
                 &mut used,
             )
         })
@@ -403,10 +451,11 @@ fn name(
     hint: &str,
     rename: Option<&String>,
     kind: &'static str,
+    edition: RustEdition,
     used: &mut BTreeMap<String, String>,
 ) -> Result<Name, Error> {
     let ident = match rename {
-        Some(ident) if is_identifier(ident) => ident.clone(),
+        Some(ident) if is_identifier(ident, edition) => ident.clone(),
         Some(ident) => {
             return Err(Error::InvalidIdentifier {
                 kind,
@@ -415,9 +464,9 @@ fn name(
             });
         }
         None if kind == "path" && source.starts_with('$') => {
-            default_identifier(&format!("token {hint}"))
+            default_identifier(&format!("token {hint}"), edition)
         }
-        None => default_identifier(hint),
+        None => default_identifier(hint, edition),
     };
     unique(used, kind, source, &ident)?;
     let constant = ident.to_ascii_uppercase();
@@ -459,7 +508,7 @@ fn validate_overrides(
     Ok(())
 }
 
-fn default_identifier(name: &str) -> String {
+fn default_identifier(name: &str, edition: RustEdition) -> String {
     let ident = name
         .split(|ch: char| !ch.is_ascii_alphanumeric())
         .filter(|part| !part.is_empty())
@@ -472,19 +521,20 @@ fn default_identifier(name: &str) -> String {
     if ident.starts_with(|ch: char| ch.is_ascii_digit()) {
         return format!("binding_{ident}");
     }
-    if !is_identifier(&ident) {
+    if !is_identifier(&ident, edition) {
         return format!("{ident}_");
     }
     ident
 }
 
-fn is_identifier(ident: &str) -> bool {
-    ident != "gen"
+fn is_identifier(ident: &str, edition: RustEdition) -> bool {
+    !(ident == "gen" && edition >= RustEdition::E2024)
         && ident.bytes().any(|byte| byte.is_ascii_alphanumeric())
         && ident
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-        && syn::parse_str::<syn::Ident>(ident).is_ok()
+        && (syn::parse_str::<syn::Ident>(ident).is_ok()
+            || edition == RustEdition::E2015 && matches!(ident, "async" | "await" | "dyn"))
 }
 
 #[cfg(all(test, unix))]

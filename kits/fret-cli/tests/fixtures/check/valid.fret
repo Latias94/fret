@@ -1,14 +1,43 @@
-tokens { primary "#282830"; }
-theme brand { tokens { primary "#ffbb88"; }; }
-layer components { export style ".panel[variant='outline']" { bg $primary; }; }
-action "panel.open"
+@fret(1)
+
+@tokens {
+    primary: #282830
+}
+theme brand {
+    @tokens {
+        primary: #ffbb88
+    }
+}
+layer components {
+    export style (.panel[variant="outline"]) {
+        bg: $(primary)
+    }
+}
+action panel_open() @host-action("panel.open")
 export template Panel {
-    param label: string = "Open"
-    button "{label}" class=panel variant=outline on-click="panel.open" cue-click="panel-open.ogg"
-    sprite texture="{$asset::mark}"
-    box font="ui.ttf" image="mark.png"
-    box font="body.otf"
-    sprite texture="panel.png"
-    text "{$locale.tag}"
+    param label: String = "Open"
+    button {
+        value: label
+        class: "panel"
+        variant: "outline"
+        on click => emit panel_open()
+        @cue(click, "panel-open.ogg")
+    }
+    sprite {
+        texture: $(asset::mark)
+    }
+    box {
+        font: "ui.ttf"
+        image: "mark.png"
+    }
+    box {
+        font: "body.otf"
+    }
+    sprite {
+        texture: "panel.png"
+    }
+    text {
+        value: $(locale.tag)
+    }
     slot body
 }

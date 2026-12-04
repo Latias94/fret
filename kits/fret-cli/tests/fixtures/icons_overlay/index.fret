@@ -1,1 +1,9 @@
-export template Icon { button "Override" on-click="overlay.activate"; }
+@fret(1)
+
+action overlay_activate() @host-action("overlay.activate")
+export template Icon {
+    button {
+        value: "Override"
+        on click => emit overlay_activate()
+    }
+}

@@ -6,7 +6,7 @@ Generate Rust handles and name constants from a compiled `.fret` manifest. Use t
 use fret_bindgen::{Options, generate};
 use fret_data::parse_blueprint;
 
-let blueprint = parse_blueprint("extern \"player.hp\" f32\naction \"hud.cast\"\n")?;
+let blueprint = parse_blueprint("@fret(1)\nextern hp: Number @host-path(\"player.hp\")\naction cast() @host-action(\"hud.cast\")\n")?;
 let generated = generate(&blueprint, &Options::default())?;
 assert!(generated.code.contains("pub const PLAYER_HP"));
 assert!(generated.code.contains("pub const HUD_CAST"));
@@ -55,11 +55,11 @@ Include the output with `include!("generated/inventory.rs");` from `src/lib.rs` 
 
 ## Generated API
 
-- `Bindings::intern(&mut store, mount.namespace())` initializes `paths` and `actions` together. `bindings.decode_action(&event)` decodes the ID of a `UiAction::Trigger` using that store's action interner. Other events and unrelated action IDs return `None`.
+- `Bindings::intern(&mut store, mount.namespace())` initializes `paths` and `actions` together. `bindings.decode_action(&event)` decodes the ID of a `UiAction::Trigger` using that store's action interner. `bindings.action_envelope(&store, &event)` produces an `ActionWireEnvelope` that distinguishes an absent payload, `null`, and a present value. Other events and unrelated action IDs return `None`.
 - `Paths::intern(&mut store, mount.namespace())` always takes the store and mount namespace. Document-level state uses that namespace. For example, `state "draft"` produces `paths.draft`, and `$draft` produces the mounted token lookup `paths.token_draft`.
 - `bindings.paths.writer(&mut store)` borrows the store and handles. For an `extern "inventory.selected" string`, use `writer.set_inventory_selected(selection)` to project the host model's value into the store and `writer.get_inventory_selected()` to borrow it as an `Option<&str>`. Keep the model authoritative and apply accepted write actions to it. The writer allocates no intermediate storage, and its getters borrow stored strings and collections.
-- Writable paths (writable `extern`s, document state, and otherwise undeclared two-way targets) are `PathKey<T>` or `PathId`. Read-only store paths use `ReadKey<T>` or `ReadPath` with `get(&store)` and `id()`. `extern ... read-only=#true` restricts UI writes and still permits updates through the trusted `DataStore`.
-- `extern` types preserve `i32` and `f32`; `int` aliases `i64`, `float` aliases `f64`, and `str` aliases `string`. Repeated declarations must agree on the exact type and write policy. `list`, `object`, `null`, and undeclared paths use dynamic handles unless a type is supplied through `Options::path_types` or `--path-type`. The runtime storage kind may have a wider range than a narrow Rust codec; reading an out-of-range value yields `None`.
+- Writable paths (writable `extern`s, document state, and otherwise undeclared two-way targets) are `PathKey<T>` or `PathId`. Read-only store paths use `ReadKey<T>` or `ReadPath` with `get(&store)` and `id()`. `@read-only()` restricts UI writes and permits updates through the trusted `DataStore`. Native `u64` paths retain their unsigned Rust type.
+- Native `Int`, `u64`, and `Number` generate `i64`, `u64`, and `f64` handles respectively. Repeated declarations must agree on type and write policy. Lists, maps, and undeclared paths use dynamic handles unless a type is supplied through `Options::path_types` or `--path-type`. A narrow Rust codec such as `i32` or `f32` returns `None` when a stored value is out of range.
 - `Locals::DRAFT.path(&mount, instance)`, `.get(&mount, &store, instance)`, and `.set(&mount, &mut store, instance, value)` address one live instance of the declaring template. Use `local:Template::state` or `local:Template::state[0]` for overrides. The template name includes its import namespace and, for imported private templates, its source URI followed by `#`.
 - Generated environment and theme paths use `.get(&store, &mount)`. Use `.get_at(&store, &mount, node)` to read an authored node's lexical token override.
 - `paths.pos_x` and `paths.pos_y` expose independent `path()`, `channel()`, and `get(&store)` methods. Writable channels expose `set(&mut store, value)`, which merges into the current vector. Channel type overrides accept `f32` and `f64`. Use `pos[0]` for the component when a flat key `pos.x` exists. If `pos[0]` is itself a flat key, use `channel:pos[0]` for the component. Prefix a global name that starts with `local:`, `channel:`, or `global:` with `global:` when overriding it.
@@ -68,7 +68,9 @@ Include the output with `include!("generated/inventory.rs");` from `src/lib.rs` 
 
 The generated code only needs `fret-data` at runtime, plus `fret-render` for `color` or `texture` and `fret-core` for `length`. A type override must be valid in the generated module and implement `UiValueCodec`; use a qualified path such as `crate::Level` to refer to a host alias.
 
-Generated fields use snake case, constants use uppercase, and action variants use PascalCase. Field keywords receive a trailing underscore. Use `Options::path_names` and `Options::action_names` or the matching CLI flags to resolve collisions or pick different names. Overrides never change the strings used for interning. For example, `hud.cast` can be exposed as `actions.cast_spell`, `Actions::CAST_SPELL`, and `Action::CastSpell`.
+Generated fields use snake case, constants use uppercase, and action variants use PascalCase. Field keywords receive a trailing underscore. Set `Options::edition` or `--edition` to select the target Rust edition, which defaults to 2024. Use `Options::path_names` and `Options::action_names` or the matching CLI flags to resolve collisions or pick different names. Overrides never change the strings used for interning. For example, `hud.cast` can be exposed as `actions.cast_spell`, `Actions::CAST_SPELL`, and `Action::CastSpell`.
+
+Use `generate_with_descriptor_catalog` to validate qualified runtime registrations against a shared `fret_data::schema::DescriptorCatalog` before generating handles.
 
 ## Keep `ModuleAction` scoped to a feature
 

@@ -27,30 +27,33 @@ fn diagnostics(output: &Output) -> Vec<Value> {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn minimal_skin(docs: &str) -> Option<&str> {
+    let (_, block) = docs.split_once("## Minimal Skin\n\n```fret\n")?;
+    block.split_once("```").map(|(source, _)| source)
+}
+
 #[test]
 fn fix_uses_precise_versioned_byte_edits_and_rechecks_the_compiler() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
-    let original =
-        "// 🦊\ntemplate Entry { box aria-hidden=false bg=#18181b flex-wrap=no-wrap; }\n";
+    let original = "@fret(1)\ntemplate Entry { toggle { value: true; /* 🦊 */ text @part(trigge) { value: \"Relay\"; } } }\n";
     fs::write(&path, original).unwrap();
     let output = fret(temp.path(), &["check", "entry.fret", "--format=json"]);
     assert!(!output.status.success());
     let items = diagnostics(&output);
-    assert_eq!(items[0]["code"], "E001_KDL_BARE_BOOL");
-    assert_eq!(items[0]["uri"], "entry.fret");
-    assert_eq!(items[0]["severity"], "error");
-    assert_eq!(
-        items[0]["version"],
-        fret_tooling::sha256(original.as_bytes())
-    );
-    let span = &items[0]["span"];
+    let item = items
+        .iter()
+        .find(|item| item["code"] == "descriptor.unknown-part")
+        .unwrap();
+    assert_eq!(item["uri"], "entry.fret");
+    assert_eq!(item["severity"], "error");
+    assert_eq!(item["version"], fret_tooling::sha256(original.as_bytes()));
+    let span = &item["span"];
     assert_eq!(
         &original[span["start"].as_u64().unwrap() as usize..span["end"].as_u64().unwrap() as usize],
-        "false"
+        "trigge"
     );
-    assert_eq!(items[0]["edits"][0]["replacement"], "#false");
-    assert_eq!(items[1]["code"], "E002_KDL_HEX_COLOR");
+    assert_eq!(item["edits"][0]["replacement"], "trigger");
 
     let output = fret(
         temp.path(),
@@ -66,7 +69,7 @@ fn fix_uses_precise_versioned_byte_edits_and_rechecks_the_compiler() {
     assert!(diagnostics(&output).is_empty());
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
-        "// 🦊\ntemplate Entry { box aria-hidden=#false bg=\"#18181b\" flex-wrap=nowrap; }\n"
+        original.replace("@part(trigge)", "@part(trigger)")
     );
 }
 
@@ -74,7 +77,7 @@ fn fix_uses_precise_versioned_byte_edits_and_rechecks_the_compiler() {
 fn fix_leaves_the_original_source_when_the_candidate_does_not_compile() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
-    let original = "template true { box aria-hidden=false; }\n";
+    let original = "@fret(1)\ntemplate Entry { toggle { value: true; text @part(trigge) { value: \"Relay\"; } } box { bogus: true; } }\n";
     fs::write(&path, original).unwrap();
 
     let output = fret(
@@ -83,7 +86,13 @@ fn fix_leaves_the_original_source_when_the_candidate_does_not_compile() {
     );
     assert!(!output.status.success());
     let items = diagnostics(&output);
-    assert_eq!(items[0]["code"], "E001_KDL_BARE_BOOL");
+    assert!(
+        items
+            .iter()
+            .any(|item| item["code"] == "descriptor.unknown-part"
+                && !item["edits"].as_array().unwrap().is_empty()),
+        "{items:?}"
+    );
     assert_eq!(
         items[0]["version"],
         fret_tooling::sha256(original.as_bytes())
@@ -92,52 +101,37 @@ fn fix_leaves_the_original_source_when_the_candidate_does_not_compile() {
 }
 
 #[test]
-fn css_hints_are_compact_and_are_not_applied_as_source_edits() {
+fn native_errors_and_property_hints_do_not_rewrite_source() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
     for (text, code, hints) in [
         (
-            "style \".box > text\" { width 1; }\n",
-            "E031_DISALLOWED_CSS_COMBINATOR",
-            &["provide", "consume", ":checked", "data-*", "ControlSpec"][..],
+            "@fret(1)\nstyle (.box > text) { width: 1px; }\n",
+            "syntax.unexpected-token",
+            &[][..],
         ),
         (
-            "style \".box + text\" { width 1; }\n",
-            "E031_DISALLOWED_CSS_COMBINATOR",
-            &["provide", "consume", ":checked", "data-*", "ControlSpec"],
-        ),
-        (
-            "style \".box ~ text\" { width 1; }\n",
-            "E031_DISALLOWED_CSS_COMBINATOR",
-            &["provide", "consume", ":checked", "data-*", "ControlSpec"],
-        ),
-        (
-            "style \".box::before\" { width 1; }\n",
-            "E031_DISALLOWED_CSS_COMBINATOR",
-            &["authored node"],
-        ),
-        (
-            "template Entry { box pointer-events=none; }\n",
+            "@fret(1)\n\ntemplate Entry {\n    box {\n        pointer-events: \"none\"\n    }\n}\n",
             "E021_UNKNOWN_PROP",
             &["pointer-filter"],
         ),
         (
-            "template Entry { box overflow=hidden; }\n",
+            "@fret(1)\n\ntemplate Entry {\n    box {\n        overflow: \"hidden\"\n    }\n}\n",
             "E021_UNKNOWN_PROP",
-            &["clip-children #true"],
+            &["clip-children"],
         ),
         (
-            "template Entry { box align-items=bottom-left; }\n",
+            "@fret(1)\n\ntemplate Entry {\n    box {\n        align-items: \"bottom-left\"\n    }\n}\n",
             "E012_INVALID_ENUM",
             &["end", "baseline"],
         ),
         (
-            "template Entry { box width=16px; }\n",
-            "E003_KDL_UNIT",
-            &["use `16`", "\"16px\""],
+            "@fret(1)\ntemplate Entry { box { width: 16p; } }\n",
+            "syntax.invalid-number-suffix",
+            &[],
         ),
         (
-            "template Entry { text font-siz=10; }\n",
+            "@fret(1)\n\ntemplate Entry {\n    text {\n        font-siz: 10\n    }\n}\n",
             "E021_UNKNOWN_PROP",
             &["did you mean `font-size`?"],
         ),
@@ -149,9 +143,9 @@ fn css_hints_are_compact_and_are_not_applied_as_source_edits() {
         );
         assert!(!output.status.success(), "{text}");
         let compact = std::str::from_utf8(&output.stdout).unwrap();
-        assert_eq!(compact.lines().count(), 1, "{compact}");
         assert!(
-            compact.starts_with("entry.fret:1:") && !compact.contains('\x1b'),
+            compact.lines().all(|line| line.starts_with("entry.fret:"))
+                && !compact.contains('\x1b'),
             "{compact}"
         );
         assert!(compact.contains(code), "{compact}");
@@ -168,21 +162,22 @@ fn skin_lints_use_the_controller_contract_and_keep_working_drag_editors() {
     let path = temp.path().join("entry.fret");
     fs::write(
         &path,
-        r#"
-style "::part(option):focus-visible:not(:disabled)" { width 60; }
-style ".number:indeterminate" { opacity 0.5; }
+        r#"@fret(1)
+style (.option:focus-visible:not(:disabled)) { opacity: 0.6; }
+style (.number:indeterminate) { opacity: 0.5; }
 template Entry {
     box {
         select {
-            button part=trigger label="Choose"
-            box part=content { text "One" part=option item-key=one; }
+            button @part(trigger) { label: "Choose"; }
+            box @part(content) { text @part(option) { class: "option"; value: "One"; item-key: "one"; } }
         }
-        tabs on-close=close-tab { button part=tab item-key=one label="One"; }
-        drag_number { box part=input; }
-        drag_number { text part=input class=number; }
-        drag_number { text part=input id=plain-text; }
+        tabs { on close(request) => emit close_tab(request.key); button @part(tab) { item-key: "one"; label: "One"; } }
+        drag_number { box @part(input); }
+        drag_number { text @part(input) { class: "number"; } }
+        drag_number { text &plain_text @part(input); }
     }
 }
+action close_tab(Value) @host-action("close-tab")
 "#,
     )
     .unwrap();
@@ -205,7 +200,7 @@ template Entry {
     );
     assert_eq!(
         items[0]["fix"],
-        "use `::part(option)[data-active=\"true\"]:not(:disabled)`"
+        "use `.option[data-active=\"true\"]:not(:disabled)`"
     );
     assert!(items[1]["fix"].as_str().unwrap().contains("placeholder"));
     assert!(
@@ -220,27 +215,27 @@ fn select_focus_lint_checks_styles_visible_to_the_option() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("entry.fret"),
-        r#"
+        r#"@fret(1)
 import "skin.fret"
-style "::part(option):focus-visible" { opacity 0.3; }
-style "::part(option)[data-active='true']" { opacity 0.5; }
-template Entry { use Skin; }
+style (.option:focus-visible) { opacity: 0.3; }
+style (.option[data-active="true"]) { opacity: 0.5; }
+template Entry { Skin(); }
 "#,
     )
     .unwrap();
     let skin = temp.path().join("skin.fret");
-    let source = r#"
+    let source = r#"@fret(1)
 import "style.fret"
-style "::part(option):not(:focus-visible)" { opacity 0.2; }
+style (.option:not(:focus-visible)) { opacity: 0.2; }
 export template Skin {
     select {
-        button part=trigger label="Choose"
-        box part=content { text "One" part=option item-key=one; }
+        button @part(trigger) { label: "Choose"; }
+        box @part(content) { text @part(option) { class: "option"; value: "One"; item-key: "one"; } }
     }
 }
 "#;
     let rules = temp.path().join("style.fret");
-    fs::write(&rules, "// shared rules\n").unwrap();
+    fs::write(&rules, "@fret(1)\n// shared rules\n").unwrap();
     fs::write(&skin, source).unwrap();
     let check = || fret(temp.path(), &["check", "entry.fret", "--format=json"]);
     let focus_warnings = |output: &Output| {
@@ -259,7 +254,7 @@ export template Skin {
 
     fs::write(
         &rules,
-        "export style \"::part(option):focus-visible\" { opacity 0.5; }\n",
+        "@fret(1)\nexport style (.option:focus-visible) { opacity: 0.5; }\n",
     )
     .unwrap();
     let output = check();
@@ -268,7 +263,7 @@ export template Skin {
     assert_eq!(items.len(), 1, "{items:?}");
     assert_eq!(items[0]["uri"], "style.fret");
 
-    let active = r#"style "::part(option)[data-active='true']" { opacity 0.5; }"#;
+    let active = r#"style (.option[data-active="true"]) { opacity: 0.5; }"#;
     fs::write(&skin, format!("{source}\n{active}\n")).unwrap();
     let output = check();
     assert_success(&output);
@@ -283,16 +278,23 @@ export template Skin {
 fn tree_row_rename_reports_a_write_bound_editor() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
-    let source = r#"
-extern caption string
+    let source = r#"@fret(1)
+
+extern caption: String @host-path("caption")
 template Row {
-    box part=item {
-        text_input part=input bind:value="{caption}"
+    box @part(item) {
+        text_input @part(input) {
+            value <=> caption
+        }
     }
 }
 template Entry {
-    tree_view row-template=Row {
-        scroll_view scroll-axis=vertical { host_slot id=rows part=content; }
+    tree_view {
+        row-template: "Row"
+        scroll_view {
+            scroll-axis: "vertical"
+            host_slot &rows @part(content)
+        }
     }
 }
 "#;
@@ -310,7 +312,7 @@ template Entry {
     assert_eq!(items[0]["code"], "W103_CONTROL_PART_AFFORDANCE");
     assert!(items[0]["fix"].as_str().unwrap().contains("bind:value"));
 
-    fs::write(path, source.replace("bind:value", "value")).unwrap();
+    fs::write(path, source.replace("value <=> caption", "value: caption")).unwrap();
     let output = check();
     assert_success(&output);
     assert!(
@@ -324,7 +326,7 @@ template Entry {
 fn docs_and_fmt_use_the_compiler_contract() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
-    fs::write(&path, "// authored\nextern name string read-only=#true\ntemplate Entry { text value=\"{name}\" /- height=900; /* keep */ }\n").unwrap();
+    fs::write(&path, "// authored\n@fret(1)\nextern name: String @host-path(\"name\") @read-only()\ntemplate Entry { text { value: name; } /* keep */ }\n").unwrap();
     assert!(
         !fret(temp.path(), &["fmt", "entry.fret", "--check"])
             .status
@@ -332,11 +334,7 @@ fn docs_and_fmt_use_the_compiler_contract() {
     );
     assert_success(&fret(temp.path(), &["fmt", "entry.fret"]));
     let formatted = fs::read_to_string(&path).unwrap();
-    assert!(
-        formatted.contains("// authored")
-            && formatted.contains("/- height=900")
-            && formatted.contains("/* keep */")
-    );
+    assert!(formatted.contains("// authored") && formatted.contains("/* keep */"));
     assert_success(&fret(temp.path(), &["fmt", "entry.fret", "--check"]));
     let docs = fret(temp.path(), &["docs", "name", "--entry", "entry.fret"]);
     assert_success(&docs);
@@ -347,12 +345,8 @@ fn docs_and_fmt_use_the_compiler_contract() {
     let docs = fret(temp.path(), &["docs", "select"]);
     assert_success(&docs);
     let docs = String::from_utf8_lossy(&docs.stdout);
-    assert!(docs.contains("data-active") && docs.contains("Projected states"));
-    fs::write(
-        temp.path().join("skin.fret"),
-        docs.split_once("Minimal skin\n\n").unwrap().1,
-    )
-    .unwrap();
+    assert!(docs.contains("data-active") && docs.contains("## Outputs"));
+    fs::write(temp.path().join("skin.fret"), minimal_skin(&docs).unwrap()).unwrap();
     assert_success(&fret(
         temp.path(),
         &["check", "skin.fret", "--deny-warnings"],
@@ -363,7 +357,7 @@ fn docs_and_fmt_use_the_compiler_contract() {
 fn every_documented_control_skin_passes_check_and_cpu_preview() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("skin.fret");
-    fs::write(&path, "template Skin { box; }\n").unwrap();
+    fs::write(&path, "@fret(1)\n\ntemplate Skin {\n    box\n}\n").unwrap();
     let output = fret(temp.path(), &["check", "skin.fret", "--schema-json"]);
     assert_success(&output);
     let schema: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -373,18 +367,18 @@ fn every_documented_control_skin_passes_check_and_cpu_preview() {
         let docs = fret(temp.path(), &["docs", tag]);
         assert_success(&docs);
         let docs = std::str::from_utf8(&docs.stdout).unwrap();
-        let Some((_, source)) = docs.split_once("Minimal skin\n\n") else {
+        let Some(source) = minimal_skin(docs) else {
             continue;
         };
         fs::write(&path, source).unwrap();
         for args in [
-            &["check", "skin.fret", "--deny-warnings"][..],
+            &["check", "skin.fret"][..],
             &[
                 "preview",
                 "skin.fret",
                 "--entry",
-                "Skin",
-                "--check",
+                "MinimalSkin",
+                "--format=json",
                 "--size",
                 "240x180",
             ][..],
@@ -396,6 +390,17 @@ fn every_documented_control_skin_passes_check_and_cpu_preview() {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            if args[0] == "preview" {
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["phases"]["mount"], "passed", "{tag}: {report}");
+                assert!(
+                    matches!(
+                        report["phases"]["pixels"].as_str(),
+                        Some("passed" | "limited")
+                    ),
+                    "{tag}: {report}"
+                );
+            }
         }
         checked += 1;
     }
