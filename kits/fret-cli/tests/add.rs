@@ -16,19 +16,11 @@ use fret_tooling::registry_lock::FRET_LOCK_FILE as LOCK;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const PANEL: &str = "// Recipe comment\n\
-import \"../local.fret\" as=local\n\
-import \"@test/widgets/widget.fret\" as=widgets\n\
-export template Panel {\n\
-    box {\n\
-        use \"local::Title\"\n\
-        use \"widgets::Widget\"\n\
-    }\n\
-}\n";
-const TITLE: &str = "export template Title { box width=12; }\n";
-const WIDGET: &str = "import \"@test/base/base.fret\" as=base\n\
-export template Widget { use \"base::Leaf\"; }\n";
-const LEAF: &str = "export template Leaf { box width=42; }\n";
+const PANEL: &str = "// Recipe comment\n@fret(1)\n\nimport \"../local.fret\" as local\nimport \"@test/widgets/widget.fret\" as widgets\nexport template Panel {\n    box {\n        local::Title()\n        widgets::Widget()\n    }\n}\n";
+const TITLE: &str =
+    "@fret(1)\n\nexport template Title {\n    box {\n        width: 12px\n    }\n}\n";
+const WIDGET: &str = "@fret(1)\n\nimport \"@test/base/base.fret\" as base\nexport template Widget {\n    base::Leaf()\n}\n";
+const LEAF: &str = "@fret(1)\n\nexport template Leaf {\n    box {\n        width: 42px\n    }\n}\n";
 
 struct Fixture {
     _directory: TempDir,
@@ -164,8 +156,8 @@ fn third_party_consumer_mounts_in_copy_and_import_modes() {
     )
     .unwrap();
     assert!(copied.starts_with("// Recipe comment\n"));
-    assert!(copied.contains("import \"../local.fret\" as=local"));
-    assert!(copied.contains("import \"../../widgets/widget.fret\" as=widgets"));
+    assert!(copied.contains("import \"../local.fret\" as local"));
+    assert!(copied.contains("import \"../../widgets/widget.fret\" as widgets"));
     assert_eq!(
         fs::read_to_string(
             fixture
@@ -181,7 +173,7 @@ fn third_party_consumer_mounts_in_copy_and_import_modes() {
         (&imported, lock["packages"].clone()),
     ] {
         let consumer = format!(
-            "import \"{}\" as=recipe\ntemplate Main {{ use \"recipe::Panel\"; }}\n",
+            "@fret(1)\nimport \"{}\" as recipe\ntemplate Main {{ recipe::Panel(); }}\n",
             added["entry"].as_str().unwrap(),
         );
         fs::write(fixture.workspace.join("consumer.fret"), &consumer).unwrap();
@@ -249,7 +241,7 @@ fn official_recipes_resolve_embedded_assets_in_both_modes() {
     let app = report(&command(root, &["add", "app"], &[]));
     assert_eq!(app["entry"], "ui/fret-ui/app/index.fret");
     let badge = fs::read_to_string(root.join("ui/fret-ui/app/components/badge.fret")).unwrap();
-    assert!(badge.contains("import \"../../icons/index.fret\" as=icons"));
+    assert!(badge.contains("import \"../../icons/index.fret\" as icons"));
     let studio = report(&command(
         root,
         &["add", "@fret-ui/studio", "--mode", "import"],
@@ -285,7 +277,9 @@ fn stories_recipe_installs_with_its_component_dependencies() {
         };
         fs::write(
             root.join("preview.fret"),
-            format!("import {palette:?}\nimport {story:?}\ntemplate Preview {{ use Story; }}\n"),
+            format!(
+                "@fret(1)\nimport {palette:?}\nimport {story:?}\ntemplate Preview {{ Story(); }}\n"
+            ),
         )
         .unwrap();
         success(&command(
@@ -313,7 +307,7 @@ fn rerun_is_content_gated_and_force_restores_a_local_edit() {
     assert_eq!(rerun["preserved"], json!([]));
     assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), file_time);
     assert_eq!(fs::metadata(&lock).unwrap().modified().unwrap(), lock_time);
-    let user_version = b"// locally edited\n";
+    let user_version = b"// locally edited\n@fret(1)\nexport template Panel { box; }\n";
     fs::write(&file, user_version).unwrap();
     let preserved = report(&fixture.install(&[]));
     assert_eq!(preserved["preserved"], json!([initial["entry"]]));
@@ -338,7 +332,7 @@ fn failed_update_preserves_every_previous_output() {
         &fixture.registry,
         "base.fret",
         "base.fret",
-        "export template Leaf { box width=84; }\n",
+        "@fret(1)\n\nexport template Leaf {\n    box {\n        width: 84px\n    }\n}\n",
     );
     fixture.manifest["recipes"][0]["files"][0] = asset(
         &fixture.registry,
@@ -356,7 +350,7 @@ fn failed_update_preserves_every_previous_output() {
 #[test]
 fn mixed_install_must_compile_before_replacing_any_files() {
     let mut fixture = Fixture::new();
-    let old_widget = format!("{WIDGET}export template Extra {{ box width=17; }}\n");
+    let old_widget = format!("{WIDGET}export template Extra {{ box {{ width: 17px; }} }}\n");
     fixture.manifest["recipes"][1]["files"][0] =
         asset(&fixture.registry, "widget.fret", "widget.fret", &old_widget);
     fixture.write_manifest();
@@ -411,14 +405,20 @@ fn transitive_recipe_versions_cycles_and_checksums_fail_before_writes() {
 fn imports_and_literal_resources_are_confined_to_declared_verified_packages() {
     let mut fixture = Fixture::new();
     for (blueprint, error) in [
-        ("import \"@test/base/base.fret\"\n", "undeclared dependency"),
-        ("import \"../../unlisted.fret\"\n", "stays within its root"),
         (
-            "import \"../unlisted.fret\"\n",
+            "@fret(1)\n\nimport \"@test/base/base.fret\"\n",
+            "undeclared dependency",
+        ),
+        (
+            "@fret(1)\n\nimport \"../../unlisted.fret\"\n",
+            "stays within its root",
+        ),
+        (
+            "@fret(1)\n\nimport \"../unlisted.fret\"\n",
             "missing from the verified registry files",
         ),
         (
-            "template Main { sprite src=\"https://example.org/tracker.png\"; }\n",
+            "@fret(1)\n\ntemplate Main {\n    sprite {\n        src: \"https://example.org/tracker.png\"\n    }\n}\n",
             "outside the registry package sandbox",
         ),
     ] {
@@ -435,12 +435,11 @@ fn imports_and_literal_resources_are_confined_to_declared_verified_packages() {
 }
 
 #[test]
-fn keyframe_cues_use_the_registry_asset_allowlist_and_copy_rewrite() {
+fn native_cues_use_the_registry_asset_allowlist_and_copy_rewrite() {
     let mut fixture = Fixture::new();
     let recipe = |cue: &str| {
         format!(
-            "keyframes chime {{ at 0.5 {{ cue \"{cue}\" haptic=light; }}; }}\n\
-             export template Panel {{ box {{ animation chime \"1s\"; }}; }}\n"
+            "@fret(1)\nexport template Panel {{ box {{ @cue(click, /* authored */ \"{cue}\", haptic: \"light\"); }} }}\n"
         )
     };
     fixture.manifest["recipes"][0]["files"][0] = asset(
@@ -542,12 +541,12 @@ fn legacy_mapping_only_lock_survives_rename_and_an_import_install() {
     fs::create_dir_all(root.join("vendor/manual")).unwrap();
     fs::write(
         root.join("vendor/manual/card.fret"),
-        "export template Card { box; }\n",
+        "@fret(1)\n\nexport template Card {\n    box\n}\n",
     )
     .unwrap();
     fs::write(
         root.join("entry.fret"),
-        "import \"@manual/ui/card.fret\"\ntemplate Main { use Card; }\n",
+        "@fret(1)\n\nimport \"@manual/ui/card.fret\"\ntemplate Main {\n    Card()\n}\n",
     )
     .unwrap();
     let legacy = root.join("fret-registry.lock.json");
@@ -617,7 +616,7 @@ fn stories_install_preserves_legacy_gallery_ownership_and_local_edits() {
             .find(|recipe| recipe["id"] == id)
             .unwrap();
         let gallery = format!("{dest}/fret-ui/{package}/gallery.fret");
-        let original = "export template Gallery { box; }\n";
+        let original = "@fret(1)\n\nexport template Gallery {\n    box\n}\n";
         let sha256 = fret_tooling::sha256(original.as_bytes());
         let files = recipe["files"].as_array_mut().unwrap();
         files.push(

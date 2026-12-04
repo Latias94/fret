@@ -1,13 +1,19 @@
-style ".glass" {
-    box-shadow "0 1px -2px #000"
-    gradient "conic-gradient(from oklab, #f00, #00f)"
-    inset-shadow-blur -2
-    background-clip content-box
+@fret(1)
+
+style (.glass) {
+    box-shadow: "0 1px -2px #000"
+    gradient: "conic-gradient(from oklab, #f00, #00f)"
+    inset-shadow-blur: -2
+    background-clip: "content-box"
 }
-
-style ".radial" { gradient "radial-gradient(at 0.5, #f00, #00f)"; }
-
+style (.radial) {
+    gradient: "radial-gradient(at 0.5, #f00, #00f)"
+}
 template Main {
-    box class=glass
-    box box-shadow="0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000"
+    box {
+        class: "glass"
+    }
+    box {
+        box-shadow: "0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000, 0 0 #000"
+    }
 }

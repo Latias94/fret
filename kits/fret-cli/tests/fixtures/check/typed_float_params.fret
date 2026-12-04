@@ -1,10 +1,16 @@
-extern host.size int
+@fret(1)
+
+action icon_click(Value) @host-action("icon.click")
+extern host_size: Int @host-path("host.size")
 template Icon {
-    param size: float = 16
-    button width="{size}" on-click="icon.click" arg="{size}"
+    param size: Number = 16
+    button {
+        width: size
+        on click => emit icon_click(size)
+    }
 }
 template Main {
-    use Icon
-    use Icon size=16
-    use Icon size="{host.size}"
+    Icon()
+    Icon(size: 16)
+    Icon(size: host_size)
 }

@@ -1,6 +1,6 @@
 use std::{fs, io::Cursor, path::Path, process::Command};
 
-const SETTINGS: &[u8] = include_bytes!("../../../examples/settings-starter/ui/settings.fret");
+const SETTINGS: &[u8] = include_bytes!("fixtures/settings_starter.fret");
 const PREVIEW_DATA: &[u8] = include_bytes!("../../../examples/settings-starter/ui/preview.json");
 
 fn fret(dir: &Path, args: &[&str]) -> Vec<u8> {

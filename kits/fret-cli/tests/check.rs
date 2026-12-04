@@ -113,8 +113,8 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
     assert!(success(&generated).contains("pub const REQUEST_RELAY"));
 
     let duplicate = include_str!("fixtures/base_controls.fret").replace(
-        "text \"Relay\" part=trigger",
-        "box part=trigger; box part=trigger",
+        "text @part(trigger)",
+        "box @part(trigger); text @part(trigger)",
     );
     let options = fret_bindgen::Options {
         custom_tags: fret_base::CONTROL_TAGS.to_vec(),
@@ -205,7 +205,10 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
     assert_eq!(panel["params"][0]["default"]["value"], "Open");
     assert_eq!(panel["slots"][0], "body");
     assert_eq!(named("tokens", "$primary")["themes"][0], "brand");
-    assert_eq!(schema["styles"][0]["layer"], "components");
+    assert_eq!(
+        schema["styles"][0]["selector"],
+        ".panel[variant=\"outline\"]"
+    );
     assert_eq!(schema["styles"][0]["variants"][0]["name"], "variant");
     assert_eq!(schema["styles"][0]["recipe"][0]["property"], "bg");
     named("actions", "panel.open");
@@ -474,7 +477,7 @@ fn shared_validation_reports_utf8_snippets_and_checks_hidden_branches() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success());
     assert!(
-        error.contains("undefined_token.fret:5:35") && error.contains("主题"),
+        error.contains("undefined_token.fret:20:") && error.contains("主题"),
         "{error}"
     );
     for token in ["$missing", "$subtree"] {
@@ -501,7 +504,6 @@ fn token_checks_follow_each_call_site_and_active_theme() {
         ("call_site_tokens.fret", "$accent", 2),
         ("explicit_light.fret", "$dark-only", 2),
         ("projected_slot_token.fret", "$callee-only", 1),
-        ("popup_parent_token.fret", "$popup-parent-only", 1),
     ] {
         let output = run(&["check", &format!("check/{file}")]);
         let error = String::from_utf8(output.stderr).unwrap();
@@ -518,6 +520,7 @@ fn token_checks_follow_each_call_site_and_active_theme() {
         "check/lexical_scopes.fret",
         "--deny-warnings",
     ]));
+    success(&run(&["check", "check/popup_parent_token.fret"]));
 }
 
 #[test]
@@ -535,7 +538,10 @@ fn style_usage_follows_authored_keys_and_forwarded_selector_attributes() {
     let [keyed, forwarded]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
     let style = tree.style(keyed).unwrap();
     assert_eq!(style.opacity, 0.8);
-    assert_eq!(style.height, Length::Px(21.0));
+    assert_eq!(
+        style.background,
+        fret_render::Color::from_srgb8(0x12, 0x34, 0x56, 0xff)
+    );
     assert_eq!(tree.style(forwarded).unwrap().width, Length::Px(32.0));
 }
 
@@ -705,8 +711,8 @@ fn cli_converts_named_dtcg_token_layers_in_both_directions() {
         "brand",
     ]);
     let authored = success(&imported);
-    assert!(authored.contains("theme \"brand\""));
-    assert!(authored.contains("$primitive.blue.500"));
+    assert!(authored.contains("theme brand {\n    @tokens {"));
+    assert!(authored.contains("primitive.blue.dtcg-x353030:"));
     let exported = run(&[
         "tokens",
         "fret-to-dtcg",

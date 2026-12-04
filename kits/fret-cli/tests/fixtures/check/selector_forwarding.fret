@@ -1,11 +1,31 @@
-style "#keyed" { opacity 0.8; }
-style ".caller.active::part(exposed)[variant='outline'][id='outer'][key='outer-key']" { height 21; }
-style "#forwarded-key" { width 32; }
+@fret(1)
 
-template Child { box key=keyed class:active=#false part=internal ...rest; }
-template Wrapper { if "true" { use Child ...rest; }; }
-template Unkeyed { box ...rest; }
+style (&keyed) {
+    opacity: 0.8
+}
+export style (Wrapper::part(exposed)) {
+    bg: #123456
+}
+style (&forwarded_key) {
+    width: 32px
+}
+template Child {
+    param ...rest: Props
+    box &keyed @part(internal) @export-part(endpoint = internal, cardinality: one) @class(active, false) ...rest {
+        key: "keyed"
+    }
+}
+template Wrapper {
+    param ...rest: Props
+    if (true) {
+        Child() @export-part(exposed = endpoint, cardinality: optional) ...rest
+    }
+}
+template Unkeyed {
+    param ...rest: Props
+    box ...rest
+}
 template Main {
-    use Wrapper id=outer key=outer-key class=caller class:active=#true part=exposed variant=outline
-    use Unkeyed key=forwarded-key
+    Wrapper &outer(class: "caller", key: "outer-key") @class(active, true)
+    Unkeyed &forwarded_key(key: "forwarded-key")
 }

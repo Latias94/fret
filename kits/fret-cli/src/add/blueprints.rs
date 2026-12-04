@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fret_data::{
-    BlueprintEntry, BlueprintNode, PropExpr, SandboxPolicy, UiValue,
+    BlueprintEntry, BlueprintNode, PropExpr, SandboxPolicy,
     asset::{
-        AssetBytes, AssetRef, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots,
+        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots,
         load_blueprint_with_policy,
     },
     parse_blueprint,
@@ -150,16 +150,8 @@ impl References<'_> {
         node: &BlueprintNode,
         entry: &BlueprintEntry,
     ) -> CliResult<Option<TextEdit>> {
-        let literal;
-        let reference = match &entry.value {
-            PropExpr::Asset(reference) => reference,
-            // The motion compiler also resolves a keyframe marker's positional string as an asset.
-            PropExpr::Literal(UiValue::Str(uri)) if node.tag == "cue" && entry.name.is_none() => {
-                literal = AssetRef::new(uri)
-                    .map_err(|error| format!("{document}: cue {uri:?}: {error}"))?;
-                &literal
-            }
-            _ => return Ok(None),
+        let PropExpr::Asset(reference) = &entry.value else {
+            return Ok(None);
         };
         let target = self
             .roots
@@ -196,21 +188,10 @@ impl References<'_> {
         }
         let from = &self.destinations[document.as_str()];
         let relative = relative_reference(from, path);
-        let mut replacement = String::new();
-        if let Some(name) = &entry.name {
-            replacement.push_str(&serde_json::to_string(name.as_str())?);
-            replacement.push('=');
-        }
-        if let Some(annotation) = &entry.annotation {
-            replacement.push('(');
-            replacement.push_str(&serde_json::to_string(annotation.as_str())?);
-            replacement.push(')');
-        }
-        replacement.push_str(&serde_json::to_string(&relative)?);
         Ok(Some(TextEdit {
             start: entry.span.start,
             end: entry.span.start + entry.span.len,
-            replacement,
+            replacement: serde_json::to_string(&relative)?,
         }))
     }
 }

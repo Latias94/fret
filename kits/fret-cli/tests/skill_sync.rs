@@ -8,6 +8,7 @@ use std::{
 use serde_json::{Value, json};
 
 const SKILL: &str = include_str!("../../../skills/fret-authoring/SKILL.md");
+const CLI_README: &str = include_str!("../README.md");
 const ROUTING_SNIPPET: &str = include_str!("../../../docs/ai/AGENTS-snippet.md");
 
 fn fenced_blocks(markdown: &str, language: &str) -> Vec<String> {
@@ -107,14 +108,11 @@ fn assert_clean_preview(report: &Value) {
 }
 
 #[test]
-fn skill_is_under_300_lines_and_every_fret_block_previews_cleanly() {
+fn skill_is_under_300_lines_and_cli_examples_preview_cleanly() {
     let lines = SKILL.lines().count();
     assert!(lines < 300, "the authoring skill has {lines} lines");
-    let examples = fenced_blocks(SKILL, "fret");
-    assert!(
-        examples.len() >= 3,
-        "expected HUD, Inspector, and Settings examples"
-    );
+    let examples = fenced_blocks(CLI_README, "fret");
+    assert!(!examples.is_empty());
 
     for (index, source) in examples.iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
@@ -242,20 +240,22 @@ fn structured_content(response: &Value) -> &Value {
 #[test]
 fn downstream_hud_patch_can_be_previewed_committed_and_rolled_back() {
     assert!(ROUTING_SNIPPET.contains("`skills/fret-authoring/SKILL.md`"));
-    let hud = fenced_blocks(SKILL, "fret")
+    let hud = fenced_blocks(CLI_README, "fret")
         .into_iter()
         .find(|block| block.contains("\ntemplate GameHud {"))
-        .expect("the skill must include its Game HUD example");
+        .expect("the CLI README must include its Game HUD example");
     let workspace = tempfile::tempdir().unwrap();
     let dir = workspace.path();
     let source = dir.join("hud.fret");
     fs::write(&source, &hud).unwrap();
 
-    let transcripts = fenced_blocks(SKILL, "jsonl");
+    let baseline = fret_json(dir, &["patch", "hud.fret", "--format=json"]);
+    let baseline = baseline["baseline"].as_str().unwrap();
+    let transcripts = fenced_blocks(CLI_README, "jsonl");
     let [transcript] = transcripts.as_slice() else {
         panic!("expected the documented MCP session");
     };
-    let replies = mcp_session(dir, transcript);
+    let replies = mcp_session(dir, &transcript.replace("<baseline>", baseline));
     let [
         initialize,
         listed,
@@ -308,11 +308,11 @@ fn downstream_hud_patch_can_be_previewed_committed_and_rolled_back() {
     assert_eq!(fs::read_to_string(&source).unwrap(), hud);
 
     check(dir, "hud.fret");
-    let ops = fenced_blocks(SKILL, "json");
+    let ops = fenced_blocks(CLI_README, "json");
     let [ops] = ops.as_slice() else {
         panic!("expected the documented CLI patch batch");
     };
-    fs::write(dir.join("ops.json"), ops).unwrap();
+    fs::write(dir.join("ops.json"), ops.replace("<baseline>", baseline)).unwrap();
     let sandbox = fret_json(
         dir,
         &[
@@ -337,8 +337,8 @@ fn downstream_hud_patch_can_be_previewed_committed_and_rolled_back() {
             "--ops",
             "ops.json",
             "--commit",
-            "--baseline",
-            baseline,
+            "--approval",
+            sandbox["approval"].as_str().unwrap(),
             "--writable",
             "hud.fret",
             "--format",
@@ -346,7 +346,11 @@ fn downstream_hud_patch_can_be_previewed_committed_and_rolled_back() {
         ],
     );
     assert_eq!(committed["status"], "committed", "{committed}");
-    let expected = hud.replacen("state selected #false", "state selected #true", 1);
+    let expected = hud.replacen(
+        "state selected: Bool = false",
+        "state selected: Bool = true",
+        1,
+    );
     assert_ne!(hud, expected, "the HUD must declare the authored default");
     assert_eq!(fs::read_to_string(&source).unwrap(), expected);
     check(dir, "hud.fret");

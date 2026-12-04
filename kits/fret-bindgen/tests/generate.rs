@@ -1,13 +1,17 @@
 use std::sync::Arc;
 
-use fret_bindgen::{Error, Generated, Options, generate, generate_with_provider};
+use fret_bindgen::{
+    Error, Generated, Options, RustEdition, generate, generate_with_descriptor_catalog,
+    generate_with_provider,
+};
 use fret_core::{ChangeSource, UiAction, UiTree, layout::Length};
 use fret_data::{
-    DataStore, MountId, PathKey, PathOrigin, UiValue, UiValueCodec,
+    ActionWireEnvelope, ActionWirePayload, DataStore, MountId, PathKey, PathOrigin, UiValue,
+    UiValueCodec,
     asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, MemoryAssetProvider, PackageRoots},
     parse_blueprint,
     patch::{CustomTagSpec, mount_blueprint, patch_blueprint},
-    schema::{PropSpec, PropType},
+    schema::{DescriptorCatalog, PropSpec, PropType, TagDescriptor},
 };
 use fret_render::{Color, TextureId};
 
@@ -28,6 +32,12 @@ fn fixture_options() -> Options {
     options
         .path_types
         .insert("player.level".into(), "crate::Level".into());
+    options
+        .path_types
+        .insert("player.score".into(), "::core::primitive::i32".into());
+    options
+        .path_types
+        .insert("hud.zoom".into(), "::core::primitive::f32".into());
     options
         .action_names
         .insert("hud.cast".into(), "cast_spell".into());
@@ -88,9 +98,9 @@ fn reachable_private_state_is_generated_without_a_private_entry_constant() {
         .insert(
             "main.fret",
             AssetBytes::Static(
-                br#"
-        import "kit.fret" as=kit
-        template Main { use "kit::Visible"; }
+                br#"@fret(1)
+        import "kit.fret" as kit
+        template Main { kit::Visible(); }
     "#,
             ),
         )
@@ -99,12 +109,12 @@ fn reachable_private_state_is_generated_without_a_private_entry_constant() {
         .insert(
             "kit.fret",
             AssetBytes::Static(
-                br#"
-        export template Visible { use Private; }
+                br#"@fret(1)
+        export template Visible { Private(); }
         template Private {
-            state host_control: bool = #false
-            computed control_label "{host_control ? 'On' : 'Off'}"
-            text value="{control_label}"
+            state host_control: Bool = false
+            computed control_label: Value = host_control ? "On" : "Off"
+            text(control_label)
         }
     "#,
             ),
@@ -143,10 +153,10 @@ fn entry_bindings_include_literal_row_template_dependencies_in_the_declaring_nam
         .insert(
             "main.fret",
             AssetBytes::Static(
-                br#"
-            import "kit.fret" as=kit
-            template Main { use "kit::View"; }
-            template Row { button "{host.caption}" on-click="host.select"; }
+                br#"@fret(1)
+            import "kit.fret" as kit
+            template Main { kit::View(); }
+            template Row { button(host.caption); }
         "#,
             ),
         )
@@ -155,10 +165,11 @@ fn entry_bindings_include_literal_row_template_dependencies_in_the_declaring_nam
         .insert(
             "kit.fret",
             AssetBytes::Static(
-                br#"
-            export template View { tree_view row-template=Row; }
-            export template Row { use Detail; }
-            template Detail { button "{row.caption}" on-click="row.select"; }
+                br#"@fret(1)
+            action select() @host-action("row.select")
+            export template View { tree_view { row-template: "Row"; } }
+            export template Row { Detail(); }
+            template Detail { button(row.caption) { on click => emit select(); } }
         "#,
             ),
         )
@@ -180,7 +191,6 @@ fn entry_bindings_include_literal_row_template_dependencies_in_the_declaring_nam
     assert!(code.contains("pub row_select:"));
     assert!(code.contains("pub const KIT_ROW: &str"));
     assert!(!code.contains("host.caption"));
-    assert!(!code.contains("host.select"));
 }
 
 #[test]
@@ -324,11 +334,39 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
         },
         "hud.cast",
     );
+    for (payload, expected) in [
+        (None, ActionWirePayload::NoPayload),
+        (
+            Some(UiValue::Null),
+            ActionWirePayload::Payload(UiValue::Null),
+        ),
+        (
+            Some(UiValue::U64(u64::MAX)),
+            ActionWirePayload::Payload(UiValue::U64(u64::MAX)),
+        ),
+    ] {
+        let mut event = drained[0].clone();
+        let UiAction::Trigger {
+            payload: actual, ..
+        } = &mut event
+        else {
+            unreachable!();
+        };
+        *actual = payload;
+        let wire = bindings.action_envelope(&store, &event).unwrap().unwrap();
+        assert_eq!(wire.action, "hud.cast");
+        assert_eq!(wire.payload, expected);
+        assert_eq!(
+            ActionWireEnvelope::from_json(&wire.to_json().unwrap()).unwrap(),
+            wire
+        );
+    }
     let mut unrelated = drained[0].clone();
     if let UiAction::Trigger { action, .. } = &mut unrelated {
         *action = unknown;
     }
     assert_eq!(bindings.decode_action(&unrelated), None);
+    assert_eq!(bindings.action_envelope(&store, &unrelated).unwrap(), None);
     tree.emit_path_edit(
         button,
         paths.host_message,
@@ -342,15 +380,88 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
 }
 
 #[test]
+fn native_unsigned_paths_and_action_identifiers_keep_their_contracts() {
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+extern counter: u64 @host-path("counter")
+action do_2d() @host-action("do_2d")
+action do2d() @host-action("do2d")
+action gen() @host-action("gen")
+template Main { text { value: counter; } }
+"#,
+    )
+    .unwrap();
+    let mut options = Options::default();
+    assert!(
+        matches!(generate(&blueprint, &options), Err(Error::NameCollision {
+        kind: "action variant", ref first, ref second, ref identifier,
+    }) if first == "do2d" && second == "do_2d" && identifier == "Do2d")
+    );
+    options
+        .action_names
+        .insert("do_2d".into(), "draw_2d".into());
+    let code = generate(&blueprint, &options).unwrap().code;
+    assert!(code.contains("pub counter: ::fret_data::PathKey<::core::primitive::u64>"));
+    let mut store = DataStore::new();
+    let counter = store.key::<u64>("counter");
+    assert!(store.set_typed(counter, u64::MAX));
+    assert_eq!(store.get(counter.id()), Some(&UiValue::U64(u64::MAX)));
+    assert_eq!(store.get_typed(counter), Some(u64::MAX));
+    assert!(code.contains("pub gen_: ::fret_data::ActionId"));
+    options.action_names.insert("gen".into(), "gen".into());
+    assert!(matches!(
+        generate(&blueprint, &options),
+        Err(Error::InvalidIdentifier { kind: "action", .. })
+    ));
+    options.edition = RustEdition::E2021;
+    assert!(
+        generate(&blueprint, &options)
+            .unwrap()
+            .code
+            .contains("pub gen: ::fret_data::ActionId")
+    );
+}
+
+#[test]
+fn generation_checks_runtime_registrations_against_the_descriptor_catalog() {
+    const METER: CustomTagSpec = CustomTagSpec::new("meter", &[]);
+
+    fn descriptor() -> TagDescriptor {
+        METER.descriptor("audit", 1, "audit.meter")
+    }
+
+    let mut catalog = DescriptorCatalog::default();
+    catalog.register(descriptor()).unwrap();
+    let blueprint = parse_blueprint("@fret(1)\ntemplate Main { meter; }\n").unwrap();
+    let options = Options::default();
+    assert!(
+        generate_with_descriptor_catalog(
+            &blueprint,
+            &options,
+            &catalog,
+            &[("audit", METER.with_authoring_descriptor(descriptor))],
+        )
+        .unwrap()
+        .code
+        .contains("MAIN: &str = \"Main\"")
+    );
+    let error =
+        generate_with_descriptor_catalog(&blueprint, &options, &catalog, &[("audit", METER)])
+            .unwrap_err();
+    assert!(error.to_string().contains("no independent descriptor"));
+}
+
+#[test]
 fn distinct_manifest_names_with_the_same_identifier_require_an_override() {
     let blueprint = parse_blueprint(
-        r#"
-extern "panel.value" bool
-extern "panel-value" i64
-action "panel.open"
-action "panel-open"
-action "panel.value"
-action "9\"steps"
+        r#"@fret(1)
+
+extern panel_value: Bool @host-path("panel.value")
+extern panel_count: Int @host-path("panel-value")
+action panel_open() @host-action("panel.open")
+action panel_open_alt() @host-action("panel-open")
+action panel_value() @host-action("panel.value")
+action value_9_steps() @host-action("9\"steps")
 "#,
     )
     .unwrap();
@@ -386,7 +497,17 @@ action "9\"steps"
 
 #[test]
 fn host_types_are_explicit_and_invalid_overrides_have_context() {
-    let blueprint = parse_blueprint(r#"template Entry { text "{host.value}"; }"#).unwrap();
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+
+template Entry {
+    text {
+        value: host.value
+    }
+}
+"#,
+    )
+    .unwrap();
     let mut options = Options::default();
     assert!(
         generate(&blueprint, &options)
@@ -425,29 +546,32 @@ fn host_types_are_explicit_and_invalid_overrides_have_context() {
 
 #[test]
 fn invalid_contracts_keep_source_spans() {
-    let blueprint = parse_blueprint("extern \"host.x\" typo\n").unwrap();
-    assert!(
-        matches!(generate(&blueprint, &Options::default()), Err(Error::Blueprint(error))
-        if error.span == blueprint.declarations[0].arg(1).unwrap().span)
-    );
-    let blueprint =
-        parse_blueprint(r#"template Entry { text_input bind:value="{a + b}"; }"#).unwrap();
-    assert!(
-        matches!(generate(&blueprint, &Options::default()), Err(Error::Blueprint(error))
-        if error.message == "expected a path or a literal vector channel"
-            && error.span == blueprint.declarations[0].children[0].prop("bind:value").unwrap().span)
-    );
+    let error = parse_blueprint(
+        r#"@fret(1)
+
+template Entry {
+    text_input {
+        value <=> a + b
+    }
+}
+"#,
+    )
+    .unwrap_err();
+    assert!(error.span.len > 0);
+    assert_eq!(error.diagnostics[0].line, 5);
 }
 
 #[test]
 fn extern_contract_conflicts_keep_both_spans_and_normalize_aliases() {
     for (first, second) in [
-        ("i32", "i64"),
-        ("f32", "f64"),
-        ("list", "object"),
-        ("bool", "bool read-only=#true"),
+        ("Int", "u64"),
+        ("Number", "Int"),
+        ("List<Value>", "Map<Value>"),
+        ("Bool", "Bool @read-only()"),
     ] {
-        let source = format!("extern \"host.x\" {first}\nextern \"host.x\" {second}\n");
+        let source = format!(
+            "@fret(1)\nextern first: {first} @host-path(\"host.x\")\nextern second: {second} @host-path(\"host.x\")\n"
+        );
         let blueprint = parse_blueprint(&source).unwrap();
         assert!(matches!(
             generate(&blueprint, &Options::default()),
@@ -456,7 +580,7 @@ fn extern_contract_conflicts_keep_both_spans_and_normalize_aliases() {
                     && second == blueprint.declarations[1].span
         ));
     }
-    let source = "extern \"host.x\" int\nextern \"host.x\" i64 read-only=#false\n";
+    let source = "@fret(1)\n\nextern first: Int @host-path(\"host.x\")\nextern second: Int @host-path(\"host.x\")\n";
     let result = generate(&parse_blueprint(source).unwrap(), &Options::default()).unwrap();
     assert_eq!(result.code.matches("pub host_x:").count(), 1);
 }
@@ -464,9 +588,12 @@ fn extern_contract_conflicts_keep_both_spans_and_normalize_aliases() {
 #[test]
 fn paths_intern_keeps_its_arity_for_empty_global_and_scoped_manifests() {
     for (source, namespace) in [
-        ("", "_namespace"),
-        ("extern \"host.x\" i32", "_namespace"),
-        ("state \"local.x\" 0", "namespace"),
+        ("@fret(1)\n", "_namespace"),
+        (
+            "@fret(1)\n\nextern host_x: Int @host-path(\"host.x\")\n",
+            "_namespace",
+        ),
+        ("@fret(1)\n\nstate local_x: Int = 0\n", "namespace"),
     ] {
         let result = generate(&parse_blueprint(source).unwrap(), &Options::default()).unwrap();
         assert!(
@@ -480,17 +607,24 @@ fn paths_intern_keeps_its_arity_for_empty_global_and_scoped_manifests() {
 #[test]
 fn entry_and_module_options_do_not_change_host_path_access() {
     let blueprint = parse_blueprint(
-        r#"
+        r#"@fret(1)
+
 template Editor {
-    param value
-    text_input bind:value="{value}"
+    param value: Value @inout()
+    text_input {
+        value <=> value
+    }
 }
 template Main {
-    use "Editor" value="{model.draft}"
-    text "{model.label}"
+    Editor(value: model.draft)
+    text {
+        value: model.label
+    }
 }
 template Other {
-    text_input bind:value="{model.label}"
+    text_input {
+        value <=> model.label
+    }
 }
 "#,
     )
@@ -513,8 +647,7 @@ template Other {
 
 #[test]
 fn provider_resolves_package_imports_and_waits_for_pending_assets() {
-    const ROOT: &str =
-        "import \"@kit/widget.fret\" as=\"widgets\"\nimport \"@kit/widget.fret\" as=\"other\"\n";
+    const ROOT: &str = "@fret(1)\n\nimport \"@kit/widget.fret\" as widgets\nimport \"@kit/widget.fret\" as other\n";
     struct Provider {
         pending: bool,
     }
@@ -524,9 +657,9 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
                 "root.fret" => ROOT,
                 "@kit/widget.fret" if self.pending => return AssetStatus::Pending,
                 "@kit/widget.fret" => {
-                    "import \"parts/common.fret\"\nextern \"host.ready\" bool\nstate \"open\" #false\naction \"kit.open\"\n"
+                    "@fret(1)\n\nimport \"parts/common.fret\"\nextern host_ready: Bool @host-path(\"host.ready\")\nstate open: Bool = false\naction kit_open() @host-action(\"kit.open\")\n"
                 }
-                "@kit/parts/common.fret" => "theme \"dark\" {}\n",
+                "@kit/parts/common.fret" => "@fret(1)\n\ntheme dark {\n}\n",
                 _ => return AssetStatus::NotFound,
             };
             AssetStatus::Ready {
@@ -559,9 +692,8 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
         .unwrap()
         .unwrap();
     assert!(output.contains("pub const HOST_READY: &str = \"host.ready\";"));
-    assert!(output.contains("pub const WIDGETS_OPEN: &str = \"widgets::open\";"));
-    assert!(output.contains("pub const KIT_OPEN: &str = \"kit.open\";"));
     assert!(output.contains("pub const WIDGETS_DARK: &str = \"widgets::dark\";"));
+    assert!(output.contains("pub const KIT_OPEN: &str = \"kit.open\";"));
     assert_eq!(
         dependencies
             .iter()

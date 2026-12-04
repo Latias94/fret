@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fret_data::PatchOp;
+use fret_tooling::native::patch::NativePatchBatch;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -226,8 +226,9 @@ impl Session {
                     let result = patch::execute(patch::Options {
                         input: &path,
                         sources: &sources,
-                        ops: &[],
+                        batch: None,
                         baseline: Some(&draft.baseline),
+                        approval: None,
                         writable: &draft.writable,
                         commit: false,
                         draft: Some(&draft.sources),
@@ -313,8 +314,8 @@ impl Session {
             self.record(&entry, "rollback", remaining, batch, &mut result);
             return Ok((true, result));
         }
-        let batch = args.ops.ok_or("expected typed ops or rollback=true")?;
-        if batch.is_empty() {
+        let batch = args.ops;
+        if batch.as_ref().is_some_and(|batch| batch.ops.is_empty()) {
             return Err("expected a nonempty patch batch".into());
         }
         if self.drafts.values().map(Vec::len).sum::<usize>() >= MAX_DRAFTS {
@@ -322,7 +323,7 @@ impl Session {
         }
         let previous = self.drafts.get(&entry).and_then(|stack| stack.last());
         let batch_descriptor = Batch {
-            operations: batch.len(),
+            operations: batch.as_ref().map_or(0, |batch| batch.ops.len()),
             batch_sha256: fret_tooling::sha256(&serde_json::to_vec(&batch)?),
         };
         let baseline = args
@@ -350,15 +351,16 @@ impl Session {
         let mut result = patch::execute(patch::Options {
             input: &entry,
             sources,
-            ops: &batch,
+            batch: batch.as_ref(),
             baseline,
+            approval: None,
             writable: &writable,
             commit: false,
             draft: previous.map(|draft| &draft.sources),
             preview: preview.clone(),
             preview_output: None,
         })?;
-        if result.success {
+        if result.success && batch.is_some() {
             let stack = self.drafts.entry(entry.clone()).or_default();
             stack.push(Draft {
                 baseline: result.baseline,
@@ -444,7 +446,7 @@ struct DocsArgs {
 #[serde(deny_unknown_fields)]
 struct PatchArgs {
     entry: PathBuf,
-    ops: Option<Vec<PatchOp>>,
+    ops: Option<NativePatchBatch>,
     baseline: Option<String>,
     #[serde(default)]
     writable: Vec<PathBuf>,
@@ -506,9 +508,9 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "patch_sandbox",
-            "Apply a typed patch to the in-memory draft or roll back its latest batch.",
+            "Inspect the baseline, apply a Protocol 2 patch batch, or roll back the latest draft.",
             &["entry"],
-            json!({"entry":string(), "template":string(), "data":object(), "options":object(), "baseline":string(), "ops":{"type":"array","items":object()}, "writable":{"type":"array","items":string()}, "rollback":boolean()}),
+            json!({"entry":string(), "template":string(), "data":object(), "options":object(), "baseline":string(), "ops":{"type":"object","required":["protocol","baseline","ops"],"additionalProperties":false,"properties":{"protocol":{"const":2},"baseline":string(),"ops":{"type":"array","items":object()}}}, "writable":{"type":"array","items":string()}, "rollback":boolean()}),
         ),
         tool(
             "preview_check",

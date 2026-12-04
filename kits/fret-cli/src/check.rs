@@ -4,12 +4,17 @@ use std::{
 };
 
 use fret_data::{
-    asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
-    patch::CustomTagSpec,
+    BlueprintError, UiBlueprint,
+    asset::{AssetProvider, AssetRef, AssetUri, LoadOutcome, load_blueprint},
+    patch::{CompiledModule, CustomTagSpec},
 };
 use fret_tooling::{
     Diagnostic, ProjectSchema, Severity, Source, SourceOverlay, apply_fixes, check_blueprint,
     check_error,
+    native::{
+        NativeDiagnostic, NativeDocumentIndex, catalog::TagScope, native_diagnostics,
+        native_projection_diagnostics, semantic::NativeProjection, standard_descriptor_catalog,
+    },
 };
 
 use crate::{
@@ -118,7 +123,9 @@ pub(super) fn run(
         }
     }
     if success && let (Some(file), Some(schema)) = (options.schema_output, report.schema) {
-        write_output(file.as_deref(), &schema.to_json()?)?;
+        let mut schema: serde_json::Value = serde_json::from_str(&schema.to_json()?)?;
+        schema["descriptor_catalog"] = serde_json::to_value(standard_descriptor_catalog())?;
+        write_output(file.as_deref(), &serde_json::to_string_pretty(&schema)?)?;
     }
     Ok(success)
 }
@@ -159,13 +166,13 @@ pub(super) fn inspect(
                 uri.as_str(),
                 "waiting for an imported asset",
             )),
-            Err(error) => diagnostics.extend(check_error(&error, uri.as_str(), tags)),
+            Err(error) => diagnostics.extend(load_diagnostics(&error, uri, tags)),
         }
     }
     let mut schema = schema.then(|| ProjectSchema::new(tags));
     let mut entry_found = entry.is_none();
     for (uri, blueprint) in candidates {
-        let (compiled, items) = check_blueprint(&blueprint, provider, tags);
+        let (compiled, items) = inspect_blueprint(&blueprint, provider, tags);
         diagnostics.extend(items);
         let Some(compiled) = compiled else {
             continue;
@@ -208,6 +215,112 @@ pub(super) fn inspect(
         diagnostics,
         schema,
     })
+}
+
+pub(super) fn load_diagnostics(
+    error: &BlueprintError,
+    uri: &AssetUri,
+    tags: &[CustomTagSpec],
+) -> Vec<Diagnostic> {
+    let catalog = standard_descriptor_catalog();
+    let mut checked = BTreeSet::new();
+    let mut diagnostics = Vec::new();
+    for item in &error.diagnostics {
+        let uri = item.uri.as_deref().unwrap_or(uri.as_str());
+        if checked.insert(uri)
+            && let Ok(text) = std::str::from_utf8(item.source().bytes())
+        {
+            let index = NativeDocumentIndex::new(uri, text);
+            if !index.parse().is_ok() {
+                diagnostics.extend(
+                    native_diagnostics(&index, &catalog, &TagScope::default())
+                        .into_iter()
+                        .map(adapt_native),
+                );
+            }
+        }
+    }
+    if diagnostics.is_empty() {
+        check_error(error, uri.as_str(), tags)
+    } else {
+        diagnostics
+    }
+}
+
+pub(super) fn inspect_blueprint(
+    blueprint: &UiBlueprint,
+    provider: &mut dyn AssetProvider,
+    tags: &[CustomTagSpec],
+) -> (Option<std::sync::Arc<CompiledModule>>, Vec<Diagnostic>) {
+    let catalog = standard_descriptor_catalog();
+    let mut documents = BTreeMap::new();
+    for snapshot in &blueprint.source_snapshots {
+        if let Ok(text) = std::str::from_utf8(snapshot.bytes()) {
+            let uri = snapshot.uri().map_or("<source>", AssetUri::as_str);
+            documents
+                .entry(uri)
+                .or_insert_with(|| NativeDocumentIndex::new(uri, text));
+        }
+    }
+    let projections: Vec<_> = documents
+        .values()
+        .map(|index| {
+            let uri = AssetUri::new(index.uri()).ok();
+            let imports = index
+                .imports()
+                .iter()
+                .filter_map(|import| {
+                    let uri = uri.as_ref()?;
+                    let target = provider
+                        .package_roots()
+                        .resolve_ref(uri, &AssetRef::new(&import.path).ok()?)
+                        .ok()?;
+                    Some((import.path.clone(), target.to_string()))
+                })
+                .collect();
+            NativeProjection { index, imports }
+        })
+        .collect();
+    let (compiled, mut diagnostics) = check_blueprint(blueprint, provider, tags);
+    for projection in &projections {
+        let scope = TagScope {
+            package: AssetUri::new(projection.index.uri())
+                .ok()
+                .and_then(|uri| uri.package_id().map(str::to_owned))
+                .unwrap_or_default(),
+            ..TagScope::default()
+        };
+        let items = native_projection_diagnostics(projection, &projections, &catalog, &scope);
+        let native = items
+            .into_iter()
+            .filter(|item| {
+                diagnostics.iter().any(|compiler| {
+                    compiler.uri == item.uri
+                        && compiler.severity == Severity::Error
+                        && compiler.span.start < item.primary.bytes.end
+                        && item.primary.bytes.start < compiler.span.end
+                })
+            })
+            .map(adapt_native)
+            .collect::<Vec<_>>();
+        diagnostics.extend(native);
+    }
+    (compiled, diagnostics)
+}
+
+fn adapt_native(item: NativeDiagnostic) -> Diagnostic {
+    let mut result = Diagnostic::unresolved(&item.uri, item.message);
+    result.code = item.code.as_str();
+    result.severity = item.severity;
+    result.version = Some(item.revision);
+    result.span = item.primary.bytes;
+    result.line = item.primary.start.line + 1;
+    result.column = item.primary.start.character + 1;
+    if let Some(fix) = item.fixes.into_iter().next() {
+        result.fix = Some(fix.title);
+        result.edits = fix.edits;
+    }
+    result
 }
 
 fn fix(

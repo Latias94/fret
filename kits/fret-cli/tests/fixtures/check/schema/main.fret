@@ -1,2 +1,4 @@
-import "shared.fret" as=left
-import "shared.fret" as=right
+@fret(1)
+
+import "shared.fret" as left
+import "shared.fret" as right

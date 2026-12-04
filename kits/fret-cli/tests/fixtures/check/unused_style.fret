@@ -1,9 +1,22 @@
-style ".correct:hover" { opacity 0.9; }
-style ".misspelled" { opacity 0.8; }
-export style ".exported" { opacity 0.7; }
-style ".forwarded[variant='outline']" { opacity 0.6; }
-template Wrapper { box ...rest; }
+@fret(1)
+
+style (.correct:hover) {
+    opacity: 0.9
+}
+style (.misspelled) {
+    opacity: 0.8
+}
+export style (.exported) {
+    opacity: 0.7
+}
+style (.forwarded[variant="outline"]) {
+    opacity: 0.6
+}
+template Wrapper {
+    param ...rest: Props
+    box ...rest
+}
 template Main {
-    box class:correct="{active}"
-    use Wrapper class=forwarded variant=outline
+    box @class(correct, active)
+    Wrapper(class: "forwarded", variant: "outline")
 }

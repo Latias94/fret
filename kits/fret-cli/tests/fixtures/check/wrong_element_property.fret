@@ -1,1 +1,7 @@
-template Main { box algn-items=center; }
+@fret(1)
+
+template Main {
+    box {
+        algn-items: "center"
+    }
+}

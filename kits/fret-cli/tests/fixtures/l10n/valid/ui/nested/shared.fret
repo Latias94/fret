@@ -1,3 +1,7 @@
+@fret(1)
+
 export template Label {
-    text "{t('greeting', attr='short', name=user.name)}"
+    text {
+        value: t("greeting", attr: "short", args: { name: user.name })
+    }
 }

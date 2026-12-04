@@ -22,7 +22,7 @@ use fret_data::{
     sandbox::{BlueprintDraft, SandboxPolicy},
 };
 use fret_render::{DrawList, UiSurface};
-use fret_tooling::{Diagnostic, Severity, check_blueprint, check_error, standard_tags};
+use fret_tooling::{Diagnostic, Severity, check_error, standard_tags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -355,7 +355,8 @@ pub(super) fn preview_uri(
         }
         Err(error) => {
             let mut report = PreviewReport::new(uri, options)?;
-            report.blueprint_error(Phase::Static, &error, &tags);
+            report.diagnostics = crate::check::load_diagnostics(&error, uri, &tags);
+            report.phases.static_check = Status::Failed;
             Ok(PreviewResult { report, png: None })
         }
     }
@@ -420,7 +421,7 @@ fn preview_candidate(
     let mut report = PreviewReport::new(uri, options)?;
     let tags = standard_tags();
     let blueprint = candidate.source();
-    let (compiled, diagnostics) = check_blueprint(blueprint, provider, &tags);
+    let (compiled, diagnostics) = crate::check::inspect_blueprint(blueprint, provider, &tags);
     let has_errors = diagnostics
         .iter()
         .any(|item| item.severity == Severity::Error);
@@ -704,9 +705,9 @@ mod tests {
             .insert(
                 uri.as_str(),
                 AssetBytes::Static(
-                    br#"
-            import "caption.fret" as=parts
-            template Main { use parts::Caption; }
+                    br#"@fret(1)
+            import "caption.fret" as parts
+            template Main { parts::Caption(); }
         "#,
                 ),
             )
@@ -716,8 +717,8 @@ mod tests {
             .insert(
                 caption,
                 AssetBytes::Static(
-                    br#"
-            export template Caption { text "Before" id=caption width=72 height=24; }
+                    br#"@fret(1)
+            export template Caption { text &caption("Before") { width: 72px; height: 24px; } }
         "#,
                 ),
             )
@@ -731,9 +732,16 @@ mod tests {
             caption.into(),
             Source::new(
                 caption,
-                r#"
-            export template Caption { text "After" id=caption width=96 height=24; }
-        "#,
+                r#"@fret(1)
+
+export template Caption {
+    text &caption {
+        value: "After"
+        width: 96px
+        height: 24px
+    }
+}
+"#,
             ),
         )]);
         let after = preview_uri(
@@ -775,10 +783,17 @@ mod tests {
         let uri = AssetUri::new("draft.fret").unwrap();
         let draft = BlueprintDraft::new(
             parse_blueprint(
-                r#"
-            extern "host.caption" string
-            template Main { text id=caption value="{host.caption}" width=96 height=24; }
-        "#,
+                r#"@fret(1)
+
+extern host_caption: String @host-path("host.caption")
+template Main {
+    text &caption {
+        value: host_caption
+        width: 96px
+        height: 24px
+    }
+}
+"#,
             )
             .unwrap(),
         );

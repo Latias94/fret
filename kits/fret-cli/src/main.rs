@@ -20,7 +20,7 @@ use std::{
     process::ExitCode,
 };
 
-use fret_bindgen::{Options, generate_with_provider};
+use fret_bindgen::{Options, RustEdition, generate_with_provider};
 use fret_cli::dtcg;
 use fret_tooling::standard_tags;
 
@@ -30,7 +30,7 @@ type CliResult<T> = Result<T, Box<dyn Error>>;
 
 const BINDGEN_USAGE: &str = "<source.fret> [-o|--output|--out <bindings.rs>] [--root <dir>] \
 [--package @org/pkg=<dir>]... [--builtin] [--entry <template>] [--module <identifier>] \
-[--path-type <path=RustType>] [--path-name <path=identifier>] [--action-name <action=identifier>]";
+[--edition 2015|2018|2021|2024] [--path-type <path=RustType>] [--path-name <path=identifier>] [--action-name <action=identifier>]";
 const CHECK_USAGE: &str = "Usage: fret check <source.fret|dir> [--root <dir>] \
 [--package @org/pkg=<dir>]... [--builtin] [--entry <template>] [--format human|compact|json] [--fix] [--deny-warnings] [--schema-json [out.json]]";
 const TOKENS_USAGE: &str =
@@ -114,6 +114,7 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
         ..Options::default()
     };
     let mut check_options = check::Options::default();
+    let mut edition = None;
     while let Some(arg) = args.next() {
         let flag = arg.to_str();
         match flag {
@@ -137,6 +138,18 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
                 utf8(next(&mut args, &arg)?)?,
                 "--module",
             )?,
+            Some("--edition") if !check => {
+                let value = utf8(next(&mut args, &arg)?)?;
+                let selected = match value.as_str() {
+                    "2015" => RustEdition::E2015,
+                    "2018" => RustEdition::E2018,
+                    "2021" => RustEdition::E2021,
+                    "2024" => RustEdition::E2024,
+                    _ => return Err(format!("unsupported Rust edition {value:?}").into()),
+                };
+                set_once(&mut edition, selected, "--edition")?;
+                options.edition = selected;
+            }
             Some("--path-type" | "--path-name" | "--action-name") if !check => {
                 let overrides = match flag {
                     Some("--path-type") => &mut options.path_types,

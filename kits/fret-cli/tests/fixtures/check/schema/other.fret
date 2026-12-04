@@ -1,1 +1,3 @@
-import "shared.fret" as=left
+@fret(1)
+
+import "shared.fret" as left

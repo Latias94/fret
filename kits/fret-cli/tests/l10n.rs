@@ -29,7 +29,7 @@ fn reports_missing_unused_and_mismatched_parameters_with_source_locations() {
     assert!(!output.status.success());
     let diagnostics = String::from_utf8(output.stderr).unwrap();
     for expected in [
-        "ui.fret:2:10",
+        "ui.fret:5:16",
         "missing key `missing`",
         "missing key `menu.wrong`",
         "missing key `menu.label`",

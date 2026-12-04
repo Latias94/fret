@@ -1,5 +1,10 @@
+@fret(1)
+
 template Main {
-    if "false" {
-        slider value=3 { box part=track; }
+    if (false) {
+        slider {
+            value: 3
+            box @part(track)
+        }
     }
 }

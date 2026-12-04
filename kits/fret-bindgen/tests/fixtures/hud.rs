@@ -53,13 +53,13 @@ pub mod bindings {
         pub draft: ::fret_data::PathId,
         pub host_hint: ReadPath,
         pub host_message: ::fret_data::PathId,
-        pub hud_zoom: ::fret_data::PathKey<::core::primitive::f32>,
+        pub hud_zoom: ::fret_data::PathKey<:: core :: primitive :: f32>,
         pub player_health: ReadKey<::core::primitive::f64>,
         pub player_items: ::fret_data::PathId,
         pub player_level: ::fret_data::PathKey<crate :: Level>,
         pub player_metadata: ReadPath,
         pub player_name: ReadKey<::std::sync::Arc<::core::primitive::str>>,
-        pub player_score: ::fret_data::PathKey<::core::primitive::i32>,
+        pub player_score: ::fret_data::PathKey<:: core :: primitive :: i32>,
         pub ready: ::fret_data::PathKey<::core::primitive::bool>,
     }
 
@@ -212,12 +212,12 @@ pub mod bindings {
             self.store.set(self.paths.host_message, value)
         }
 
-        pub fn get_hud_zoom(&self) -> ::core::option::Option<<::core::primitive::f32 as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+        pub fn get_hud_zoom(&self) -> ::core::option::Option<<:: core :: primitive :: f32 as ::fret_data::UiValueCodec>::Borrowed<'_>> {
             self.store.get_typed_ref(self.paths.hud_zoom)
         }
 
         #[must_use]
-        pub fn set_hud_zoom(&mut self, value: ::core::primitive::f32) -> bool {
+        pub fn set_hud_zoom(&mut self, value: :: core :: primitive :: f32) -> bool {
             self.store.set_typed(self.paths.hud_zoom, value)
         }
 
@@ -251,12 +251,12 @@ pub mod bindings {
             self.store.get_typed_ref(self.paths.player_name.0)
         }
 
-        pub fn get_player_score(&self) -> ::core::option::Option<<::core::primitive::i32 as ::fret_data::UiValueCodec>::Borrowed<'_>> {
+        pub fn get_player_score(&self) -> ::core::option::Option<<:: core :: primitive :: i32 as ::fret_data::UiValueCodec>::Borrowed<'_>> {
             self.store.get_typed_ref(self.paths.player_score)
         }
 
         #[must_use]
-        pub fn set_player_score(&mut self, value: ::core::primitive::i32) -> bool {
+        pub fn set_player_score(&mut self, value: :: core :: primitive :: i32) -> bool {
             self.store.set_typed(self.paths.player_score, value)
         }
 
@@ -333,6 +333,22 @@ pub mod bindings {
             match action {
                 ::fret_data::UiAction::Trigger { action, .. } => self.actions.decode(*action),
                 _ => ::core::option::Option::None,
+            }
+        }
+
+        pub fn action_envelope(
+            &self,
+            store: &::fret_data::DataStore,
+            action: &::fret_data::UiAction,
+        ) -> ::core::result::Result<::core::option::Option<::fret_data::ActionWireEnvelope>, ::fret_data::ActionWireError> {
+            match action {
+                ::fret_data::UiAction::Trigger { action, payload, .. }
+                    if self.actions.decode(*action).is_some() =>
+                {
+                    ::fret_data::ActionWireEnvelope::from_action(store.action_interner(), *action, payload.clone())
+                        .map(::core::option::Option::Some)
+                }
+                _ => ::core::result::Result::Ok(::core::option::Option::None),
             }
         }
     }

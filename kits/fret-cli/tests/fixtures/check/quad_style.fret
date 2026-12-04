@@ -1,21 +1,33 @@
-tokens {
-    bevel "#ffffff29"
-}
+@fret(1)
 
-style ".glass" {
-    background-clip padding-box
-    box-shadow "0 1px 2px #0000000d, inset 0 1px 0 rgb(255 255 255 / 16%)"
-    inset-shadow-offset-x 1
-    inset-shadow-offset-y -1
-    inset-shadow-blur 0
-    inset-shadow-spread -2
-    inset-shadow-color $bevel
-    transition inset-shadow-offset-y "160ms" linear
+@tokens {
+    bevel: #ffffff29
 }
-
+style (.glass) {
+    background-clip: "padding-box"
+    box-shadow: "0 1px 2px #0000000d, inset 0 1px 0 rgb(255 255 255 / 16%)"
+    inset-shadow-offset-x: 1
+    inset-shadow-offset-y: -1
+    inset-shadow-blur: 0
+    inset-shadow-spread: -2
+    inset-shadow-color: $(bevel)
+    @transition(inset-shadow-offset-y, 160.0ms, "linear")
+}
 template Main {
-    box class=glass backdrop-blur=8 gradient="linear-gradient(in linear, 90deg, #f00 0%, transparent, #00f 100%)"
-    box gradient="radial-gradient(in srgb, at 25% 75%, #fff, rgb(128, 128, 128), #000)"
-    box gradient="conic-gradient(in oklab, from 0.25turn at 0.5 0.5, #f00, #0f0 50%, #00f)"
-    box box-shadow=none gradient=none background-clip=border-box
+    box {
+        class: "glass"
+        backdrop-blur: 8
+        gradient: "linear-gradient(in linear, 90deg, #f00 0%, transparent, #00f 100%)"
+    }
+    box {
+        gradient: "radial-gradient(in srgb, at 25% 75%, #fff, rgb(128, 128, 128), #000)"
+    }
+    box {
+        gradient: "conic-gradient(in oklab, from 0.25turn at 0.5 0.5, #f00, #0f0 50%, #00f)"
+    }
+    box {
+        box-shadow: "none"
+        gradient: "none"
+        background-clip: "border-box"
+    }
 }

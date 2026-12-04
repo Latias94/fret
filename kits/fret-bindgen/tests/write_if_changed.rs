@@ -8,13 +8,33 @@ use fret_data::parse_blueprint;
 
 #[test]
 fn visual_edits_preserve_generated_bytes_and_mtime_but_contract_edits_rewrite() {
-    let source = r##"
-        extern "model.hp" int
-        action "hud.cast"
-        keyframes fade { at 0 { opacity 0; }; at 1 { opacity 1; }; }
-        style button { bg "#114477"; animation fade duration="1s" fill=both; }
-        template Hud { button "Cast" width=100 on-click="hud.cast"; text "{model.hp}"; }
-    "##;
+    let source = r#"@fret(1)
+
+extern model_hp: Int @host-path("model.hp")
+action hud_cast() @host-action("hud.cast")
+keyframes fade {
+    from {
+        opacity: 0
+    }
+    to {
+        opacity: 1
+    }
+}
+style (button) {
+    bg: #114477
+    @animation(track: "fade", frames: "fade", duration: 1000.0ms, curve: "linear", fill: "both")
+}
+template Hud {
+    button {
+        value: "Cast"
+        width: 100px
+        on click => emit hud_cast()
+    }
+    text {
+        value: model_hp
+    }
+}
+"#;
     let options = Options {
         entry: Some("Hud".into()),
         ..Options::default()

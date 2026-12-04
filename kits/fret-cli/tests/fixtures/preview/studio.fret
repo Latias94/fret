@@ -1,17 +1,21 @@
-import "@fret-ui/studio/index.fret" as=studio
+@fret(1)
 
-theme light color-scheme=light {
-    import "@fret-ui/studio/themes/light.fret" as=studio
+import "@fret-ui/studio/index.fret" as studio
+theme light @theme(palette: "light") {
+    import "@fret-ui/studio/themes/light.fret" as studio
 }
-theme dark color-scheme=dark {
-    import "@fret-ui/studio/themes/dark.fret" as=studio
+theme dark @theme(palette: "dark") {
+    import "@fret-ui/studio/themes/dark.fret" as studio
 }
-theme high-contrast high-contrast=#true {
-    import "@fret-ui/studio/themes/high-contrast.fret" as=studio
+theme high_contrast @theme(contrast: true) {
+    import "@fret-ui/studio/themes/high-contrast.fret" as studio
 }
-
 template Studio {
-    box id=studio-panel width="100vw" height="100vh" flex-direction=column bg=$studio::surface.frame {
-        use studio::StatusBar id=status label="Scene ready" metric="16 ms" tone=success
+    box &studio_panel {
+        width: 100vw
+        height: 100vh
+        flex-direction: "column"
+        bg: $(studio::surface.frame)
+        studio::StatusBar &status(label: "Scene ready", metric: "16 ms", tone: "success")
     }
 }
