@@ -1,1 +1,3 @@
+@fret(1)
+
 import "@fret-ui/stories/studio/workspace.fret"

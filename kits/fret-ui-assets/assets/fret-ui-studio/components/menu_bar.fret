@@ -1,40 +1,54 @@
+@fret(1)
+
 import "context_menu.fret"
-
-layer "studio-components" {
-    style ".studio-menu-bar" {
-        height $density.chrome
-        align-items center
-        flex-shrink 0
-        gap $space.xs
-        padding-start $space.sm
-        padding-end $space.sm
-        bg $surface.frame
-        border-bottom-width 1
-        border-color $border.subtle
+layer components {
+    style (.studio-menu-bar) {
+        height: $(density.chrome)
+        align-items: "center"
+        flex-shrink: 0
+        gap: $(space.xs)
+        padding-start: $(space.sm)
+        padding-end: $(space.sm)
+        bg: $(surface.frame)
+        border-bottom-width: 1
+        border-color: $(border.subtle)
     }
-    style ".studio-menu-bar-label" {
-        font-family $font.ui
-        font-size $font.size-md
-        font-weight 500
-        color $text.primary
-        text-box-trim "cap-alphabetic"
-        wrap #false
-        pointer-filter ignore-tree
+    style (.studio-menu-bar-label) {
+        font-family: $(font.ui)
+        font-size: $(font.size-md)
+        font-weight: 500
+        color: $(text.primary)
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+        pointer-filter: "ignore-tree"
     }
-    style ".studio-menu-bar-label:disabled" { color $text.disabled; }
+    style (.studio-menu-bar-label:disabled) {
+        color: $(text.disabled)
+    }
 }
-
-export template "MenuBar" {
-    param label "Main menu"
-    param group "studio-menu-bar"
-    param menus #null
-    param on_select #null
-
-    menu_bar id=menu-bar part=menu-bar class=studio-menu-bar aria-label="{label}" ...rest {
-        for id=menus item=menu in="{menus}" key=id {
-            use "ContextMenu" id=top-menu part=entry label="{menu.label}" disabled="{menu.disabled == true}" items="{menu.items}" on_select="{on_select}" menu-group="{group}" {
+export template MenuBar {
+    param label: String = "Main menu"
+    param group: String = "studio-menu-bar"
+    param menus: Value = null
+    param on_select: Value = null
+    param ...rest: Props
+    menu_bar &menu_bar @part(menu-bar) ...rest {
+        class: "studio-menu-bar"
+        aria-label: label
+        for menu in (menus) key (menu.id) @branch("menus") {
+            ContextMenu &top_menu(
+                part: "entry",
+                label: menu.label,
+                disabled: menu.disabled == true,
+                items: menu.items,
+                on_select: on_select,
+                menu_group: group,
+            ) {
                 slot trigger {
-                    text id=menu-caption class=studio-menu-bar-label value="{menu.label}"
+                    text &menu_caption {
+                        class: "studio-menu-bar-label"
+                        value: menu.label
+                    }
                 }
             }
         }

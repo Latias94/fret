@@ -11,9 +11,9 @@ use fret_test::{Finder, FretTester};
 use super::{gallery_data, keyed, mount_registry_fixture, mounted_path, record, set_list, text};
 
 const SECTIONS: [(&str, &str, &str); 3] = [
-    ("workspace", "Workspace & Settings", "workspace-page"),
-    ("craft", "Craft & Overlays", "craft-page"),
-    ("data", "Data & Collections", "collections-page"),
+    ("workspace", "Workspace & Settings", "workspace_page"),
+    ("craft", "Craft & Overlays", "craft_page"),
+    ("data", "Data & Collections", "collections_page"),
 ];
 
 fn mount_gallery(size: (f32, f32), store: DataStore) -> FretTester {
@@ -23,14 +23,19 @@ fn mount_gallery(size: (f32, f32), store: DataStore) -> FretTester {
         "Main",
         format!(
             r#"
-        import "@fret-ui/app/themes/light.fret"
-        import "@fret-ui/app/gallery.fret"
-        template Main {{
-            box id=viewport width={width} height={height} flex-direction=column {{
-                use Gallery
+            @fret(1)
+
+            import "@fret-ui/app/themes/light.fret"
+            import "@fret-ui/app/gallery.fret"
+            template Main {{
+                box &viewport {{
+                    width: {width}px
+                    height: {height}px
+                    flex-direction: "column"
+                    Gallery()
+                }}
             }}
-        }}
-        "#
+            "#
         ),
         size,
         store,
@@ -117,10 +122,14 @@ fn app_modal_samples_entrance_reversal_and_reduced_motion() {
         "app",
         "Main",
         r#"
+        @fret(1)
+
         import "@fret-ui/app/index.fret"
         import "@fret-ui/app/themes/dark.fret"
-        state open #false
-        template Main { use Dialog open="{open}" title="Export preview"; }
+        state open: Bool = false
+        template Main {
+            Dialog(open: open, title: "Export preview")
+        }
         "#
         .into(),
         (720.0, 640.0),
@@ -131,7 +140,7 @@ fn app_modal_samples_entrance_reversal_and_reduced_motion() {
     ui.pump(Duration::ZERO).unwrap();
     assert!(ui.store.set(open, true.into()));
     ui.pump(Duration::ZERO).unwrap();
-    let panel = ui.tree.find_by_key(ui.root(), "dialog-panel").unwrap();
+    let panel = ui.tree.find_by_key(ui.root(), "dialog_panel").unwrap();
     let opacity = |ui: &FretTester| ui.tree.style(panel).unwrap().opacity;
     let mut samples = vec![opacity(&ui)];
     for (before, after) in [(0, 16), (16, 75), (75, 150), (150, 200)] {
@@ -201,7 +210,7 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
     let mut ui = mount_gallery((1220.0, 860.0), gallery_data());
     ui.pump(Duration::ZERO).unwrap();
     let selected = mounted_path(&ui, "gallery_tab");
-    let segment = Finder::Key("segment").within(Finder::Key("gallery-toolbar"));
+    let segment = Finder::Key("segment").within(Finder::Key("gallery_toolbar"));
     let [workspace, craft, data] = segment.find(&ui.snapshot()).try_into().unwrap();
     let root = ui.root();
     assert!(ui.tree.set_focus_in(root, workspace));
@@ -231,7 +240,7 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
         ui.pump(Duration::ZERO).unwrap();
     }
     assert_eq!(ui.tree.focused(), Some(workspace));
-    let trigger = keyed(&ui, "dialog-trigger");
+    let trigger = keyed(&ui, "dialog_trigger");
     assert!(ui.tree.set_focus_in(root, trigger));
     let open = mounted_path(&ui, "export_open");
     assert!(
@@ -245,9 +254,9 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
         if *source == trigger && ui.store.action_interner().resolve(*action) == Some("gallery.export"))));
     assert!(ui.store.set(open, true.into()));
     ui.pump(Duration::from_millis(200)).unwrap();
-    let panel = keyed(&ui, "dialog-panel");
-    let cancel = keyed(&ui, "dialog-cancel");
-    let confirm = keyed(&ui, "dialog-confirm");
+    let panel = keyed(&ui, "dialog_panel");
+    let cancel = keyed(&ui, "dialog_cancel");
+    let confirm = keyed(&ui, "dialog_confirm");
     assert_eq!(ui.tree.focused(), Some(cancel));
     let tree = Tree::new(
         super::accessibility::project(&mut super::accessibility::bridge(), &ui),

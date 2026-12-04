@@ -1,30 +1,35 @@
-style ".app-tag" {
-    min-height 22
-    align-self start
-    align-items center
-    gap $space.xs
-    padding-start $space.sm
-    padding-end $space.sm
-    bg $surface.raised
-    border-width 1
-    border-color $border.subtle
-    radius $radius.pill
-    pointer-filter ignore-tree
-}
-style ".app-tag-label" {
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
-    line-height 18
-    wrap #false
-}
+@fret(1)
 
+style (.app-tag) {
+    min-height: 22px
+    align-self: "start"
+    align-items: "center"
+    gap: $(space.xs)
+    padding-start: $(space.sm)
+    padding-end: $(space.sm)
+    bg: $(surface.raised)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.pill)
+    pointer-filter: "ignore-tree"
+}
+style (.app-tag-label) {
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 500
+    line-height: 18px
+    wrap: false
+}
 export template Tag {
-    param label: string = "Tag"
-
-    box id=tag part=root class=app-tag ...rest {
-        slot prefix id=tag-prefix
-        text id=tag-label part=label class=app-tag-label value="{label}"
+    param label: String = "Tag"
+    param ...rest: Props
+    box &tag @part(root) ...rest {
+        class: "app-tag"
+        slot prefix @branch("tag-prefix")
+        text &tag_label @part(label) {
+            class: "app-tag-label"
+            value: label
+        }
     }
 }

@@ -1,60 +1,187 @@
+@fret(1)
+
+action editor_outliner_eye(Value) @host-action("editor.outliner_eye")
+action editor_outliner_layer(Value) @host-action("editor.outliner_layer")
+action editor_outliner_lock(Value) @host-action("editor.outliner_lock")
 import "inspector_section.fret"
+action editor_delete(Value) @host-action("editor.delete")
+action editor_drop(Value) @host-action("editor.outliner_drop")
 import "outliner_row.fret"
-import "@fret-ui/icons/index.fret" as=icons
-
-layer studio-outliner {
-    style ".outline-frame" { width "100%"; height "100%"; min-width 0; min-height 0; flex-direction column; bg $surface.panel; }
-    style ".outline-stack" { width "100%"; min-height 0; height 0; flex-grow 1; flex-direction column; clip-children #true; }
-    style ".outline-search" { height $density.input; flex-shrink 0; margin $space.sm; }
-    style ".outline-input" { min-width 0; bg $surface.input; color $text.primary; border-width 1; border-color $border.control; radius $radius.xs; padding-x $space.sm; font-size $font.size-sm; text-box-trim "cap-alphabetic"; vertical-align center; }
-    style ".outline-input:focus-visible" { border-color $border.focus; ring-width 1; ring-color $border.focus; }
-    style ".outline-command" { width 19; height $density.input; flex-shrink 0; align-items center; justify-content center; color $text.secondary; radius $radius.xs; }
-    style ".outline-command:hover" { color $text.primary; bg $surface.hover; }
-    style ".outline-command:checked" { color $accent.primary; bg $accent.subtle; }
-    style ".outline-command:focus-visible" { ring-width 1; ring-color $border.focus; }
-    style ".outline-sticky" { position absolute; inset-start 0; inset-top 0; width "100%"; height $density.row; padding-end $space.xs; bg $surface.section; z-index 1; opacity 0; border-bottom-width 1; border-color $border.subtle; pointer-filter ignore-tree; color $text.primary; font-family $font.ui; font-size $font.size-sm; wrap #false; text-overflow ellipsis; text-box-trim "cap-alphabetic"; vertical-align center; }
+import "@fret-ui/icons/index.fret" as icons
+layer components {
+    style (.outline-frame) {
+        width: 100%
+        height: 100%
+        min-width: 0px
+        min-height: 0px
+        flex-direction: "column"
+        bg: $(surface.panel)
+    }
+    style (.outline-stack) {
+        width: 100%
+        min-height: 0px
+        height: 0px
+        flex-grow: 1
+        flex-direction: "column"
+        clip-children: true
+    }
+    style (.outline-search) {
+        height: $(density.input)
+        flex-shrink: 0
+        margin: $(space.sm)
+    }
+    style (.outline-input) {
+        min-width: 0px
+        bg: $(surface.input)
+        color: $(text.primary)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.xs)
+        padding-x: $(space.sm)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+    }
+    style (.outline-input:focus-visible) {
+        border-color: $(border.focus)
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    style (.outline-command) {
+        width: 19px
+        height: $(density.input)
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
+        color: $(text.secondary)
+        radius: $(radius.xs)
+    }
+    style (.outline-command:hover) {
+        color: $(text.primary)
+        bg: $(surface.hover)
+    }
+    style (.outline-command:checked) {
+        color: $(accent.primary)
+        bg: $(accent.subtle)
+    }
+    style (.outline-command:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    style (.outline-sticky) {
+        position: "absolute"
+        inset-start: 0px
+        inset-top: 0px
+        width: 100%
+        height: $(density.row)
+        padding-end: $(space.xs)
+        bg: $(surface.section)
+        z-index: 1
+        opacity: 0
+        border-bottom-width: 1
+        border-color: $(border.subtle)
+        pointer-filter: "ignore-tree"
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        wrap: false
+        text-overflow: "ellipsis"
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+    }
 }
-
 export template WorkbenchOutliner {
-    param query
-    param on_rename
-    param on_delete "editor.delete"
-    param on_drop "editor.outliner_drop"
-
-    state selection #null type=any
-
-    tree_view id=outline class=outline-frame row-height=$density.row row-template=WorkbenchOutlinerRow \
-        row-capacity=160 row-overscan=2 indentation=12 drag-kind=1179796820 selection-mode=multiple \
-        bind:value="{selection}" aria-label="Outliner" on-rename="{on_rename}" on-delete="{on_delete}" on-drop="{on_drop}" ...rest {
-        box class=studio-panel-header {
-            text "Outliner" class=studio-panel-title
-        }
-        text_input id=outline-search class="outline-input outline-search" aria-label="Search objects" placeholder="Search objects…" \
-            bind:value="{query}" commit=change
-        box class=outline-stack {
-            scroll_view id=rows width="100%" height="100%" min-height=0 focusable=#false flex-direction=column scroll-axis=vertical overscroll-behavior=contain {
-                host_slot id=outline-content part=content width="100%" flex-direction=column
+    param query: Value @inout()
+    param on_rename: Value = null
+    param on_delete: String = editor_delete
+    param on_drop: String = editor_drop
+    param ...rest: Props
+    state selection: Value = null
+    tree_view &outline ...rest {
+        class: "outline-frame"
+        row-height: $(density.row)
+        row-template: "WorkbenchOutlinerRow"
+        row-capacity: 160
+        row-overscan: 2
+        indentation: 12
+        drag-kind: 1179796820
+        selection-mode: "multiple"
+        value <=> selection
+        aria-label: "Outliner"
+        on-rename: on_rename
+        on-delete: on_delete
+        on-drop: on_drop
+        box {
+            class: "studio-panel-header"
+            text {
+                value: "Outliner"
+                class: "studio-panel-title"
             }
-            text id=outline-sticky class=outline-sticky
+        }
+        text_input &outline_search {
+            class: "outline-input outline-search"
+            aria-label: "Search objects"
+            placeholder: "Search objects…"
+            value <=> query using change
+        }
+        box {
+            class: "outline-stack"
+            scroll_view &rows {
+                width: 100%
+                height: 100%
+                min-height: 0px
+                focusable: false
+                flex-direction: "column"
+                scroll-axis: "vertical"
+                overscroll-behavior: "contain"
+                host_slot &outline_content @part(content) {
+                    width: 100%
+                    flex-direction: "column"
+                }
+            }
+            text &outline_sticky {
+                class: "outline-sticky"
+            }
         }
     }
 }
-
 // The controller owns focus and the unbound inline text edit. All parts survive slot reuse.
 export template WorkbenchOutlinerRow {
-    state row_key ""
-    state label ""
-
-    use OutlinerRow id=outline-row label="{label}" compact=#true {
+    state row_key: String = ""
+    state label: String = ""
+    OutlinerRow &outline_row(label: label, compact: true) {
         slot accessories {
-            button id=outline-eye class=outline-command aria-label="Toggle visibility" on-click="editor.outliner_eye" arg="{row_key}" {
-                use "icons::Icon" path="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" size=12 color=$text.secondary pointer-filter=ignore-tree
+            button &outline_eye {
+                class: "outline-command"
+                aria-label: "Toggle visibility"
+                on click => emit editor_outliner_eye(row_key)
+                icons::Icon(
+                    path: "M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z",
+                    size: 12,
+                    color: $(text.secondary),
+                ) ...{
+                    pointer-filter: "ignore-tree";
+                }
             }
-            button id=outline-lock class=outline-command aria-label="Toggle object lock" on-click="editor.outliner_lock" arg="{row_key}" {
-                use "icons::Icon" path="M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5Z" size=12 color=$text.secondary pointer-filter=ignore-tree
+            button &outline_lock {
+                class: "outline-command"
+                aria-label: "Toggle object lock"
+                on click => emit editor_outliner_lock(row_key)
+                icons::Icon(
+                    path: "M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5Z",
+                    size: 12,
+                    color: $(text.secondary),
+                ) ...{
+                    pointer-filter: "ignore-tree";
+                }
             }
-            button id=outline-layer class=outline-command aria-label="Change object layer" on-click="editor.outliner_layer" arg="{row_key}" {
-                use "icons::Icon" path=$icons::icon.layers size=12 color=$text.secondary pointer-filter=ignore-tree
+            button &outline_layer {
+                class: "outline-command"
+                aria-label: "Change object layer"
+                on click => emit editor_outliner_layer(row_key)
+                icons::Icon(path: $(icons::icon.layers), size: 12, color: $(text.secondary)) ...{
+                    pointer-filter: "ignore-tree";
+                }
             }
         }
     }

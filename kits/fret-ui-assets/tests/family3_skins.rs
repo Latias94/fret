@@ -23,6 +23,7 @@ use fret_test::FretTester;
 use fret_ui_assets::BuiltinAssetProvider;
 
 const IMPORTS: &str = r#"
+
 import "@fret-ui/app/themes/light.fret"
 import "@fret-ui/app/components/dialog.fret"
 import "@fret-ui/app/components/confirm_dialog.fret"
@@ -31,27 +32,38 @@ import "@fret-ui/app/components/popover.fret"
 import "@fret-ui/app/components/tooltip.fret"
 import "@fret-ui/app/components/toast.fret"
 import "@fret-ui/app/components/progress.fret"
-import "@fret-ui/studio/themes/dark.fret" as=studio
-import "@fret-ui/studio/components/color_picker_popover.fret" as=studio
+import "@fret-ui/studio/themes/dark.fret" as studio
+import "@fret-ui/studio/components/color_picker_popover.fret" as studio
 "#;
 
 fn mount(content: &str, official: bool) -> FretTester {
     let imports = if official { IMPORTS } else { "" };
     let source = format!(
-        r#"{imports}
-        state shown #false
-        state level 72
-        state maximum 100
-        state extra #true
-        action delegate_open
-        action dismissed
+        r#"
+        @fret(1)
+
+        {imports}
+        state shown: Bool = false
+        state level: Int = 72
+        state maximum: Int = 100
+        state extra: Bool = true
+        action delegate_open() @host-action("delegate_open")
+        action dismissed() @host-action("dismissed")
         template Main {{
-            box width=520 height=400 flex-direction=column gap=4 {{
-                button "Outside" id=outside width=100 height=24
+            box {{
+                width: 520px
+                height: 400px
+                flex-direction: "column"
+                gap: 4px
+                button &outside {{
+                    value: "Outside"
+                    width: 100px
+                    height: 24px
+                }}
                 {content}
             }}
         }}
-    "#
+        "#
     );
     let builtin = BuiltinAssetProvider::new();
     let memory = MemoryAssetProvider::new(builtin.package_roots().clone());
@@ -195,13 +207,13 @@ impl Overlay {
     fn key(self) -> &'static str {
         match self {
             Self::Dialog => "dialog",
-            Self::Alert => "confirm-dialog",
+            Self::Alert => "confirm_dialog",
             Self::Sheet => "sheet",
             Self::Drawer => "drawer",
             Self::Popover => "popover",
             Self::Tooltip => "tooltip",
-            Self::HoverCard => "hover-card",
-            Self::ColorPicker => "color-picker",
+            Self::HoverCard => "hover_card",
+            Self::ColorPicker => "color_picker",
         }
     }
 
@@ -216,14 +228,14 @@ impl Overlay {
     fn source(self, official: bool) -> String {
         if official {
             return match self {
-                Self::Dialog => r#"use Dialog open="{shown}" title="Context""#,
-                Self::Alert => r#"use ConfirmDialog open="{shown}" title="Keep this project?""#,
-                Self::Sheet => r#"use Sheet open="{shown}" swipe=#true"#,
-                Self::Drawer => r#"use Drawer open="{shown}""#,
-                Self::Popover => r#"use Popover open="{shown}""#,
-                Self::Tooltip => r#"use Tooltip trigger_label="Help" message="A description""#,
-                Self::HoverCard => r#"use HoverCard title="Context""#,
-                Self::ColorPicker => r#"use studio::ColorPickerPopover open="{shown}""#,
+                Self::Dialog => r#"Dialog(open: shown, title: "Context")"#,
+                Self::Alert => r#"ConfirmDialog(open: shown, title: "Keep this project?")"#,
+                Self::Sheet => r#"Sheet(open: shown, swipe: true)"#,
+                Self::Drawer => r#"Drawer(open: shown)"#,
+                Self::Popover => r#"Popover(open: shown)"#,
+                Self::Tooltip => r#"Tooltip(trigger_label: "Help", message: "A description")"#,
+                Self::HoverCard => r#"HoverCard(title: "Context")"#,
+                Self::ColorPicker => r#"studio::ColorPickerPopover(open: shown)"#,
             }
             .into();
         }
@@ -235,25 +247,59 @@ impl Overlay {
         let open = if matches!(self, Self::Tooltip | Self::HoverCard) {
             ""
         } else {
-            r#"bind:open="{shown}""#
+            "open <=> shown"
         };
         let body = if matches!(self, Self::Tooltip | Self::HoverCard) {
             ""
         } else {
             match self {
-                Self::Alert => "button \"Keep\" part=safe-action",
-                _ => "button \"Close\" part=close",
+                Self::Alert => {
+                    r#"
+                button @part(safe-action) {
+                    value: "Keep"
+                }
+                "#
+                }
+                _ => {
+                    r#"
+                button @part(close) {
+                    value: "Close"
+                }
+                "#
+                }
             }
         };
         format!(
-            r##"{tag} id="{}" {open} {{
-            box {{ button "Help" part=trigger width=110 height=32; }}
-            box {{ box part=content width=170 height=72 flex-direction=column labelled-by="#heading" described-by="#message" {{
-                box {{ text "Context" id=heading; }}
-                text "A description" id=message
-                {body}
-            }}; }}
-        }}"##,
+            r##"
+            {tag} &{} {{
+                {open}
+                box {{
+                    button @part(trigger) {{
+                        value: "Help"
+                        width: 110px
+                        height: 32px
+                    }}
+                }}
+                box {{
+                    box @part(content) {{
+                        width: 170px
+                        height: 72px
+                        flex-direction: "column"
+                        labelled-by: "#heading"
+                        described-by: "#message"
+                        box {{
+                            text &heading {{
+                                value: "Context"
+                            }}
+                        }}
+                        text &message {{
+                            value: "A description"
+                        }}
+                        {body}
+                    }}
+                }}
+            }}
+            "##,
             self.key()
         )
     }
@@ -334,10 +380,21 @@ fn both_skins_replay_modal_anchored_and_hover_semantics() {
 fn callback_popover_uses_the_same_trigger_and_dismissal_contract() {
     for dismiss in [KeyCode::Escape, KeyCode::Tab, KeyCode::Enter] {
         let mut ui = mount(
-            r#"use Popover open="{shown}" on_open=delegate_open on_dismiss=dismissed {
-                slot body { button "Inside" id=inside autofocus=#true; }
+            r#"
+            Popover(open: shown, on_open: "delegate_open", on_dismiss: "dismissed") {
+                slot body {
+                    button &inside {
+                        value: "Inside"
+                        autofocus: true
+                    }
+                }
             }
-            button "Next" id=next width=100 height=24"#,
+            button &next {
+                value: "Next"
+                width: 100px
+                height: 24px
+            }
+            "#,
             true,
         );
         let id = controller(&ui, "popover");
@@ -391,23 +448,28 @@ fn callback_popover_uses_the_same_trigger_and_dismissal_contract() {
 #[test]
 fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
     for (component, controller_key) in [
-        ("Dialog open=\"{shown}\"", "dialog"),
-        ("ConfirmDialog open=\"{shown}\"", "confirm-dialog"),
-        ("Popover open=\"{shown}\"", "popover"),
-        ("Tooltip message=\"Helpful\"", "tooltip"),
-        (
-            "studio::ColorPickerPopover open=\"{shown}\"",
-            "color-picker",
-        ),
+        ("Dialog(open: shown)", "dialog"),
+        ("ConfirmDialog(open: shown)", "confirm_dialog"),
+        ("Popover(open: shown)", "popover"),
+        (r#"Tooltip(message: "Helpful")"#, "tooltip"),
+        ("studio::ColorPickerPopover(open: shown)", "color_picker"),
     ] {
         let mut ui = mount(
             &format!(
-                r#"use {component} {{
-            slot trigger {{
-                button "First" id=first
-                if "{{extra}}" {{ button "Second" id=second; }}
-            }}
-        }}"#
+                r#"
+                {component} {{
+                    slot trigger {{
+                        button &first {{
+                            value: "First"
+                        }}
+                        if (extra) {{
+                            button &second {{
+                                value: "Second"
+                            }}
+                        }}
+                    }}
+                }}
+                "#
             ),
             true,
         );
@@ -437,12 +499,22 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
 #[test]
 fn stationary_scroll_anchor_does_not_keep_frames_running() {
     let mut ui = mount(
-        r#"scroll_view id=scroller width=280 height=120 {
-            box height=300 flex-direction=column flex-shrink=0 {
-                box height=40 flex-shrink=0
-                use Popover open="{shown}"
+        r#"
+        scroll_view &scroller {
+            width: 280px
+            height: 120px
+            box {
+                height: 300px
+                flex-direction: "column"
+                flex-shrink: 0
+                box {
+                    height: 40px
+                    flex-shrink: 0
+                }
+                Popover(open: shown)
             }
-        }"#,
+        }
+        "#,
         true,
     );
     let scroll = find(&ui, "scroller");
@@ -459,9 +531,15 @@ fn empty_tooltip_keeps_the_custom_trigger_parameter() {
     for message in ["", "Helpful"] {
         let mut ui = mount(
             &format!(
-                r#"use Tooltip message="{message}" {{
-            slot trigger {{ button id=custom label="Help: {{tooltip_text}}!"; }}
-        }}"#
+                r#"
+                Tooltip(message: "{message}") {{
+                    slot trigger {{
+                        button &custom {{
+                            label: f"Help: {{tooltip_text}}!"
+                        }}
+                    }}
+                }}
+                "#
             ),
             true,
         );
@@ -486,10 +564,18 @@ fn empty_tooltip_keeps_the_custom_trigger_parameter() {
 #[test]
 fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
     for (source, id) in [
-        (r#"use Dialog open="{shown}" role=alertdialog"#, "dialog"),
+        (r#"Dialog(open: shown, role: "alertdialog")"#, "dialog"),
         (
-            r#"use ConfirmDialog open="{shown}" { slot footer { button "Custom action" id=custom; } }"#,
-            "confirm-dialog",
+            r#"
+            ConfirmDialog(open: shown) {
+                slot footer {
+                    button &custom {
+                        value: "Custom action"
+                    }
+                }
+            }
+            "#,
+            "confirm_dialog",
         ),
     ] {
         let mut ui = mount(source, true);
@@ -507,11 +593,11 @@ fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
                 .iter()
                 .any(|&node| mounted.part(node) == Some("panel"))
         );
-        if id == "confirm-dialog" {
+        if id == "confirm_dialog" {
             find(&ui, "custom");
             assert!(
                 ui.tree
-                    .find_by_key(ui.root(), "confirm-dialog-cancel")
+                    .find_by_key(ui.root(), "confirm_dialog_cancel")
                     .is_none()
             );
             for phase in [
@@ -528,19 +614,47 @@ fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
 #[test]
 fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency() {
     let raw = r#"
-        toast_viewport id=toast-viewport flex-direction=column gap=3 {
-            box { button "Expand" part=trigger width=120 height=20; }
-            box flex-direction=column gap=4 {
-                box part=item height=60 { text "" part=message; box { button "Dismiss" part=toast-dismiss; }; }
-                box part=item height=45 { text "" part=message; button "Dismiss" part=toast-dismiss; }
+    toast_viewport &toast_viewport {
+        flex-direction: "column"
+        gap: 3px
+        box {
+            button @part(trigger) {
+                value: "Expand"
+                width: 120px
+                height: 20px
             }
         }
+        box {
+            flex-direction: "column"
+            gap: 4px
+            box @part(item) {
+                height: 60px
+                text @part(message) {
+                    value: ""
+                }
+                box {
+                    button @part(toast-dismiss) {
+                        value: "Dismiss"
+                    }
+                }
+            }
+            box @part(item) {
+                height: 45px
+                text @part(message) {
+                    value: ""
+                }
+                button @part(toast-dismiss) {
+                    value: "Dismiss"
+                }
+            }
+        }
+    }
     "#;
-    for (source, official) in [("use ToastViewport", true), (raw, false)] {
+    for (source, official) in [(r#"ToastViewport()"#, true), (raw, false)] {
         let mut ui = mount(source, official);
         let mut replay = Replay::default();
         replay.update(&ui);
-        let viewport = controller(&ui, "toast-viewport");
+        let viewport = controller(&ui, "toast_viewport");
         let first = ui
             .base
             .push_toast(
@@ -590,7 +704,7 @@ fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency(
         let old = ui.tree.semantics_id(first_node);
         let first_dismiss = ui
             .tree
-            .find_by_key(first_node, "toast-dismiss")
+            .find_by_key(first_node, "toast_dismiss")
             .or_else(|| {
                 ui.base
                     .state(viewport)?
@@ -630,8 +744,8 @@ fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency(
 
 #[test]
 fn first_accesskit_snapshot_includes_urgent_toast_behind_persistent_card() {
-    let mut ui = mount("use ToastViewport", true);
-    let viewport = controller(&ui, "toast-viewport");
+    let mut ui = mount(r#"ToastViewport()"#, true);
+    let viewport = controller(&ui, "toast_viewport");
     ui.base
         .push_toast(&mut ui.tree, viewport, Toast::new("Persistent", None))
         .unwrap();
@@ -651,7 +765,7 @@ fn first_accesskit_snapshot_includes_urgent_toast_behind_persistent_card() {
     assert!(replay.get(&ui, card).is_none());
     let published = ui
         .tree
-        .children(find(&ui, "toast-viewport"))
+        .children(find(&ui, "toast_viewport"))
         .iter()
         .filter_map(|&node| replay.get(&ui, node))
         .filter(|node| {
@@ -664,8 +778,8 @@ fn first_accesskit_snapshot_includes_urgent_toast_behind_persistent_card() {
 
 #[test]
 fn collapsed_toast_dismiss_promotes_focus_and_reserves_the_exit_row() {
-    let mut ui = mount("use ToastViewport", true);
-    let viewport = controller(&ui, "toast-viewport");
+    let mut ui = mount(r#"ToastViewport()"#, true);
+    let viewport = controller(&ui, "toast_viewport");
     let first = ui
         .base
         .push_toast(&mut ui.tree, viewport, Toast::new("First", None))
@@ -685,7 +799,7 @@ fn collapsed_toast_dismiss_promotes_focus_and_reserves_the_exit_row() {
     };
     let exiting = node(&ui, first);
     let promoted = node(&ui, second);
-    let dismiss = |ui: &FretTester, card| ui.tree.find_by_key(card, "toast-dismiss").unwrap();
+    let dismiss = |ui: &FretTester, card| ui.tree.find_by_key(card, "toast_dismiss").unwrap();
     let root = ui.root();
     let outside = find(&ui, "outside");
     assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, outside));
@@ -718,14 +832,34 @@ fn collapsed_toast_dismiss_promotes_focus_and_reserves_the_exit_row() {
 #[test]
 fn normalized_meter_values_match_the_live_consumer_in_both_skins() {
     let raw = r##"
-        meter id=meter min=0 max="{maximum}" value="{level}" low=20 high=60 optimum=10 aria-valuetext="72%" labelled-by="#label" {
-            box { text "Limit" id=label; text "" id=reading part=value; }
-            box { box part=fill width=120 height=10; }
+    meter &meter {
+        min: 0
+        max: maximum
+        value: level
+        low: 20
+        high: 60
+        optimum: 10
+        aria-valuetext: "72%"
+        labelled-by: "#label"
+        box {
+            text &label {
+                value: "Limit"
+            }
+            text &reading @part(value) {
+                value: ""
+            }
         }
+        box {
+            box @part(fill) {
+                width: 120px
+                height: 10px
+            }
+        }
+    }
     "##;
     for (source, official) in [
         (
-            r#"use Meter label="Limit" value="{level}" max="{maximum}" low=20 high=60 optimum=10 aria-valuetext="72%""#,
+            r#"Meter(label: "Limit", value: level, max: maximum, low: 20, high: 60, optimum: 10, value_text: "72%")"#,
             true,
         ),
         (raw, false),
@@ -775,26 +909,60 @@ enum UiOp {
 
 fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
     let source = if official {
-        r#"use Dialog open="{shown}"
-        use ToastViewport
-        use Meter value="{level}" max="{maximum}""#
+        r#"
+        Dialog(open: shown)
+        ToastViewport()
+        Meter(value: level, max: maximum)
+        "#
     } else {
-        r#"dialog id=dialog open="{shown}" {
-            box { box part=content width=160 height=72 { text "Independent panel"; }; }
-        }
-        toast_viewport id=toast-viewport {
-            box { button "Expand" part=trigger; }
-            box flex-direction=column {
-                box part=item { text "" part=message; }
-                box part=item { text "" part=message; }
+        r#"
+        dialog &dialog {
+            open: shown
+            box {
+                box @part(content) {
+                    width: 160px
+                    height: 72px
+                    text {
+                        value: "Independent panel"
+                    }
+                }
             }
         }
-        meter id=meter value="{level}" max="{maximum}" { box { text "" part=value; }; }"#
+        toast_viewport &toast_viewport {
+            box {
+                button @part(trigger) {
+                    value: "Expand"
+                }
+            }
+            box {
+                flex-direction: "column"
+                box @part(item) {
+                    text @part(message) {
+                        value: ""
+                    }
+                }
+                box @part(item) {
+                    text @part(message) {
+                        value: ""
+                    }
+                }
+            }
+        }
+        meter &meter {
+            value: level
+            max: maximum
+            box {
+                text @part(value) {
+                    value: ""
+                }
+            }
+        }
+        "#
     };
     let mut ui = mount(source, official);
     let dialog = controller(&ui, "dialog");
     let content = part(&ui, dialog, "content");
-    let viewport = controller(&ui, "toast-viewport");
+    let viewport = controller(&ui, "toast_viewport");
     let meter = find(&ui, "meter");
     let expand = part(&ui, viewport, "trigger");
     let mut replay = Replay::default();
@@ -870,7 +1038,7 @@ fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
             }
             let live = ui
                 .tree
-                .children(find(&ui, "toast-viewport"))
+                .children(find(&ui, "toast_viewport"))
                 .iter()
                 .filter_map(|&node| replay.get(&ui, node))
                 .filter(|node| node.data().role() == Role::Alert && node.live() == Live::Assertive)

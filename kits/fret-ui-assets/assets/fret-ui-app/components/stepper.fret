@@ -1,55 +1,101 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "components" {
-    style ".app-stepper" { min-width 0; flex-wrap wrap; align-items center; gap $space.xs; }
-    style ".app-stepper-step" {
-        min-height $control.height-sm
-        padding-x $space.sm
-        align-items center
-        gap $space.xs
-        border-width 1
-        border-color "{with_alpha($border.default, 0)}"
-        radius $radius.sm
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-sm
-        cursor pointer
+layer components {
+    style (.app-stepper) {
+        min-width: 0px
+        flex-wrap: "wrap"
+        align-items: "center"
+        gap: $(space.xs)
     }
-    style ".app-stepper-step:hover" { bg $surface.hover; }
-    style ".app-stepper-step:selected" { border-color $border.default; bg $surface.input; }
-    style ".app-stepper-step:focus-visible" { ring-width 2; ring-color $border.focus; }
-    style ".app-stepper-step:disabled" { color $text.disabled; cursor auto; }
-    style ".app-stepper-number" {
-        min-width 16
-        color $text.secondary
-        font-family $font.ui
-        font-size $font.size-sm
-        font-variant-numeric tabular
-        text-align center
+    style (.app-stepper-step) {
+        min-height: $(control.height-sm)
+        padding-x: $(space.sm)
+        align-items: "center"
+        gap: $(space.xs)
+        border-width: 1
+        border-color: with_alpha($(border.default), 0)
+        radius: $(radius.sm)
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        cursor: "pointer"
     }
-    style ".app-stepper-number:disabled" { color $text.disabled; }
+    style (.app-stepper-step:hover) {
+        bg: $(surface.hover)
+    }
+    style (.app-stepper-step:selected) {
+        border-color: $(border.default)
+        bg: $(surface.input)
+    }
+    style (.app-stepper-step:focus-visible) {
+        ring-width: 2
+        ring-color: $(border.focus)
+    }
+    style (.app-stepper-step:disabled) {
+        color: $(text.disabled)
+        cursor: "auto"
+    }
+    style (.app-stepper-number) {
+        min-width: 16px
+        color: $(text.secondary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        font-variant-numeric: "tabular"
+        text-align: "center"
+    }
+    style (.app-stepper-number:disabled) {
+        color: $(text.disabled)
+    }
 }
-
 export template Stepper {
-    param steps #null
-    param current #null
-    param label "Steps"
-    param on_request_step #null
-
-    box id=stepper part=root class=app-stepper role=navigation aria-label="{label}" ...rest {
-        for item=step in="{steps}" key=id id=steps {
-            button id=step part=step class=app-stepper-step aria-label="{step.label}" on-click="{on_request_step}" arg="{step.id}" \
-                selected="{step.id == current}" \
-                disabled="{step.disabled == true}" aria-current="{step.id == current ? 'step' : 'false'}" \
-                described-by="{step.completed == true ? '#step-completed' : null}" {
-                if "{step.completed == true}" id=completed {
-                    icon "m5 12 4 4L19 6" id=step-check width=14 height=14 stroke-width=1.5 color=$text.secondary pointer-filter=ignore-tree
+    param steps: Value = null
+    param current: Value = null
+    param label: String = "Steps"
+    param on_request_step: Value = null
+    param ...rest: Props
+    box &stepper @part(root) ...rest {
+        class: "app-stepper"
+        role: "navigation"
+        aria-label: label
+        for step in (steps) key (step.id) @branch("steps") {
+            button &step @part(step) {
+                class: "app-stepper-step"
+                aria-label: step.label
+                on click => emit (on_request_step)(step.id)
+                selected: step.id == current
+                disabled: step.disabled == true
+                aria-current: step.id == current ? "step" : "false"
+                described-by: step.completed == true ? "#step_completed" : null
+                if (step.completed == true) @branch("completed") {
+                    icon &step_check {
+                        path: "m5 12 4 4L19 6"
+                        width: 14px
+                        height: 14px
+                        stroke-width: 1.5
+                        color: $(text.secondary)
+                        pointer-filter: "ignore-tree"
+                    }
+                } else {
+                    text &step_number {
+                        class: "app-stepper-number"
+                        value: index + 1
+                        pointer-filter: "ignore-tree"
+                    }
                 }
-                else {
-                    text id=step-number class=app-stepper-number value="{index + 1}" pointer-filter=ignore-tree
+                text {
+                    min-width: 0px
+                    wrap: false
+                    text-overflow: "ellipsis"
+                    value: step.label
+                    pointer-filter: "ignore-tree"
                 }
-                text value="{step.label}" pointer-filter=ignore-tree
-                text "Completed" id=step-completed class=app-stepper-number when="{step.completed == true}" pointer-filter=ignore-tree
+                if (step.completed == true) {
+                    text &step_completed {
+                        value: "Completed"
+                        class: "app-stepper-number"
+                        pointer-filter: "ignore-tree"
+                    }
+                }
             }
         }
     }

@@ -1,50 +1,101 @@
+@fret(1)
+
 import "button.fret"
-
-layer "reset" "base" "components" "overrides"
-
-layer "components" {
-    style ".app-toggle-group" { min-width 0; flex-wrap wrap; gap $space.xs; }
-    style ".app-toggle-group[data-orientation='vertical']" { flex-direction column; flex-wrap nowrap; align-items start; }
-    style ".app-toggle:checked:not(:disabled)" { bg $accent.subtle; border-color $border.strong; }
-    style ".app-toggle:checked:hover:not(:disabled)" { bg $surface.hover; border-color $border.strong; }
-    style ".app-toggle:checked:active:not(:disabled)" { bg $surface.pressed; border-color $border.strong; }
-    style ".app-toggle-caption" { min-width 0; pointer-filter ignore-tree; }
+layer components {
+    style (.app-toggle-group) {
+        min-width: 0px
+        flex-wrap: "wrap"
+        gap: $(space.xs)
+    }
+    style (.app-toggle-group[data-orientation="vertical"]) {
+        flex-direction: "column"
+        flex-wrap: "nowrap"
+        align-items: "start"
+    }
+    style (.app-toggle:checked:not(:disabled)) {
+        bg: $(accent.subtle)
+        border-color: $(border.strong)
+    }
+    style (.app-toggle:checked:hover:not(:disabled)) {
+        bg: $(surface.hover)
+        border-color: $(border.strong)
+    }
+    style (.app-toggle:checked:active:not(:disabled)) {
+        bg: $(surface.pressed)
+        border-color: $(border.strong)
+    }
+    style (.app-toggle-caption) {
+        min-width: 0px
+        pointer-filter: "ignore-tree"
+    }
 }
-
 export template Toggle {
-    param checked required=#true
-    param label "Toggle"
-    param size "md"
-    param disabled #false
-    param on_change #null
-
-    toggle id=toggle part=root bind:value="{checked}" on-change="{on_change}" disabled="{disabled}" ...rest {
-        box id=toggle-trigger part=trigger class="app-button app-button-text app-toggle" variant=outline size="{size}" aria-label="{label}" {
-            text id=toggle-label part=label class="app-button-text app-toggle-caption" variant=outline size="{size}" value="{label}"
+    param checked: Value @inout()
+    param label: String = "Toggle"
+    param size: String = "md"
+    param disabled: Bool = false
+    param on_change: Value = null
+    param ...rest: Props
+    toggle &toggle @part(root) ...rest {
+        value <=> checked
+        on change => emit (on_change)()
+        disabled: disabled
+        box &toggle_trigger @part(trigger) {
+            class: "app-button app-button-text app-toggle"
+            variant: "outline"
+            size: size
+            aria-label: label
+            text &toggle_label @part(label) {
+                class: "app-button-text app-toggle-caption"
+                variant: "outline"
+                size: size
+                value: label
+            }
         }
     }
 }
-
 // Supply a string id in single mode or a list of ids in multiple mode.
 export template ToggleGroup {
-    param items: list
-    param selected required=#true
-    param label "Options"
-    param multiple #false
-    param allow_empty #true
-    param orientation "horizontal"
-    param size "md"
-    param disabled #false
-    param on_change #null
-
-    toggle_group id=toggle-group part=root class=app-toggle-group aria-label="{label}" \
-        bind:value="{selected}" on-change="{on_change}" multiple="{multiple}" allow-empty="{allow_empty}" orientation="{orientation}" \
-        disabled="{disabled}" when="{(len(items) ?? 0) > 0}" ...rest {
-        for id=toggle-items item=item in="{items}" key=id {
-            box id=toggle-item part=item class="app-button app-button-text app-toggle" variant=outline size="{size}" item-key="{item.id}" \
-                labelled-by="#toggle-item-label" disabled="{item.disabled == true}" {
-                text id=toggle-item-label class="app-button-text app-toggle-caption" variant=outline size="{size}" value="{item.label}"
+    param items: List<Value>
+    param selected: Value @inout()
+    param label: String = "Options"
+    param multiple: Bool = false
+    param allow_empty: Bool = true
+    param orientation: String = "horizontal"
+    param size: String = "md"
+    param disabled: Bool = false
+    param on_change: Value = null
+    param ...rest: Props
+    if ((len(items) ?? 0) > 0) {
+        toggle_group &toggle_group @part(root) ...rest {
+            class: "app-toggle-group"
+            aria-label: label
+            value <=> selected
+            on change => emit (on_change)()
+            multiple: multiple
+            allow-empty: allow_empty
+            orientation: orientation
+            disabled: disabled
+            for item in (items) key (item.id) @branch("toggle-items") {
+                box &toggle_item @part(item) {
+                    class: "app-button app-button-text app-toggle"
+                    variant: "outline"
+                    size: size
+                    item-key: item.id
+                    labelled-by: "#toggle_item_label"
+                    disabled: item.disabled == true
+                    text &toggle_item_label {
+                        class: "app-button-text app-toggle-caption"
+                        variant: "outline"
+                        size: size
+                        value: item.label
+                    }
+                }
             }
+        }
+    } else {
+        box ...rest {
+            display: "none"
         }
     }
 }

@@ -1,6 +1,8 @@
 // Optional `cue` selects a class from the host's overlay of cue_profiles.fret.
 // Export a style with literal cue-click (buttons) or cue-value-change (RadialWheel
 // after an accepted change) and haptic=light. Omitting cue adds no audio dependency.
+@fret(1)
+
 import "hotbar.fret"
 import "radial_wheel.fret"
 import "dialog_box.fret"

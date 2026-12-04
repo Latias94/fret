@@ -1,119 +1,179 @@
+@fret(1)
+
 import "property_row.fret"
-
-layer studio-asset-picker {
-    style ".studio-asset-picker-panel" {
-        width 288
-        flex-direction column
-        gap $space.sm
-        padding $space.sm
-        bg $surface.overlay
-        border-width 1
-        border-color $border.control
-        radius $radius.lg
-        shadow-color $shadow.overlay
-        shadow-blur 12
-        shadow-offset-y 5
+layer components {
+    style (.studio-asset-picker-panel) {
+        width: 288px
+        flex-direction: "column"
+        gap: $(space.sm)
+        padding: $(space.sm)
+        bg: $(surface.overlay)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.lg)
+        shadow-color: $(shadow.overlay)
+        shadow-blur: 12
+        shadow-offset-y: 5
     }
-    style ".studio-asset-picker-search" {
-        width 0
-        flex-grow 1
-        height $density.input
-        padding-start $space.sm
-        padding-end $space.sm
-        bg $surface.input
-        border-width 1
-        border-color $border.control
-        radius $radius.sm
-        font-family $font.ui
-        font-size $font.size-sm
-        text-box-trim "cap-alphabetic"
-        vertical-align center
-        color $text.primary
+    style (.studio-asset-picker-search) {
+        width: 0px
+        flex-grow: 1
+        height: $(density.input)
+        padding-start: $(space.sm)
+        padding-end: $(space.sm)
+        bg: $(surface.input)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+        color: $(text.primary)
     }
-    style ".studio-asset-picker-search:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    style ".studio-asset-picker-clear" {
-        width 24
-        height $density.row
-        flex-shrink 0
-        align-items center
-        justify-content center
-        font-family $font.ui
-        font-size $font.size-sm
-        text-box-trim "cap-alphabetic"
-        vertical-align center
-        color $text.secondary
-        radius $radius.sm
+    style (.studio-asset-picker-search:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
     }
-    style ".studio-asset-picker-clear:hover" { bg $surface.hover; color $text.primary; }
-    style ".studio-asset-picker-clear:active" { bg $surface.pressed; }
-    style ".studio-asset-picker-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    style ".studio-asset-picker-clear:disabled" { color $text.disabled; }
-    style ".studio-asset-picker-label" {
-        width 0
-        flex-grow 1
-        font-family $font.ui
-        font-size $font.size-sm
-        text-box-trim "cap-alphabetic"
-        vertical-align center
-        color $text.primary
-        wrap #false
-        text-overflow ellipsis
+    style (.studio-asset-picker-clear) {
+        width: 24px
+        height: $(density.row)
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+        color: $(text.secondary)
+        radius: $(radius.sm)
     }
-    style ".studio-asset-picker-empty" {
-        padding $space.sm
-        font-family $font.ui
-        font-size $font.size-sm
-        color $text.secondary
+    style (.studio-asset-picker-clear:hover) {
+        bg: $(surface.hover)
+        color: $(text.primary)
     }
-    style ".studio-asset-picker-row" { align-items center; padding-start $space.sm; padding-end $space.sm; }
-    style ".studio-asset-picker-row[part='selected-row']" { bg $accent.subtle; }
+    style (.studio-asset-picker-clear:active) {
+        bg: $(surface.pressed)
+    }
+    style (.studio-asset-picker-clear:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
+    }
+    style (.studio-asset-picker-clear:disabled) {
+        color: $(text.disabled)
+    }
+    style (.studio-asset-picker-label) {
+        width: 0px
+        flex-grow: 1
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+        color: $(text.primary)
+        wrap: false
+        text-overflow: "ellipsis"
+    }
+    style (.studio-asset-picker-empty) {
+        padding: $(space.sm)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        color: $(text.secondary)
+    }
+    style (.studio-asset-picker-row) {
+        align-items: "center"
+        padding-start: $(space.sm)
+        padding-end: $(space.sm)
+    }
+    style (.studio-asset-picker-row:selected) {
+        bg: $(accent.subtle)
+    }
 }
-
 export template AssetPickerPopover {
-    param open
-    param query
-    param empty: bool = #false
-    param label: string = "Asset"
-    param reference: string = ""
-    param can_clear: bool = #true
-    param on_open "fret-ui-studio.asset.choose"
-    param on_pick "fret-ui-studio.asset.pick"
-    param on_clear "fret-ui-studio.asset.clear"
-
-    box id=asset-picker part=asset-picker width="100%" ...rest {
-        box id=asset-picker-anchor part=anchor width="100%" {
-            slot trigger id=asset-picker-trigger {
-                use AssetReferenceField label="{label}" reference="{reference}" on_click="{on_open}"
+    param open: Value @inout()
+    param query: Value @inout()
+    param empty: Bool = false
+    param label: String = "Asset"
+    param reference: String = ""
+    param can_clear: Bool = true
+    param on_open: String = "fret-ui-studio.asset.choose"
+    param on_pick: String = "fret-ui-studio.asset.pick"
+    param on_clear: String = "fret-ui-studio.asset.clear"
+    param ...rest: Props
+    box &asset_picker @part(asset-picker) ...rest {
+        width: 100%
+        box &asset_picker_anchor @part(anchor) {
+            width: 100%
+            slot trigger @branch("asset-picker-trigger") {
+                AssetReferenceField(label: label, reference: reference, on_click: on_open)
             }
         }
-        box id=asset-picker-panel part=panel class=studio-asset-picker-panel role=dialog aria-label="Choose {label}" \
-            layer=popover anchor="#asset-picker-anchor" placement=below-start bind:open="{open}" {
-            box id=asset-picker-tools width="100%" gap=$space.sm align-items=center {
-                text_input id=asset-picker-search part=search class=studio-asset-picker-search aria-label="Search assets" \
-                    placeholder="Search assets…" bind:value="{query}" commit=change autofocus=#true
-                button id=asset-picker-clear part=clear class=studio-asset-picker-clear disabled="{!can_clear}" \
-                    label="×" aria-label="Clear {label}" on-click="{on_clear}"
+        box &asset_picker_panel @part(panel) @anchor-to(&asset_picker_anchor) {
+            class: "studio-asset-picker-panel"
+            role: "dialog"
+            aria-label: f"Choose {label}"
+            layer: "popover"
+            placement: "below-start"
+            open <=> open
+            box &asset_picker_tools {
+                width: 100%
+                gap: $(space.sm)
+                align-items: "center"
+                text_input &asset_picker_search @part(search) {
+                    class: "studio-asset-picker-search"
+                    aria-label: "Search assets"
+                    placeholder: "Search assets…"
+                    value <=> query using change
+                    autofocus: true
+                }
+                button &asset_picker_clear @part(clear) {
+                    class: "studio-asset-picker-clear"
+                    disabled: !can_clear
+                    label: "×"
+                    aria-label: f"Clear {label}"
+                    on click => emit (on_clear)()
+                }
             }
-            tree_view id=asset-picker-results part=results width="100%" row-height=24 \
-                indentation=0 selection-mode=single aria-label="Matching assets" \
-                activate-on-click=#true on-activate="{on_pick}" {
-                scroll_view id=asset-picker-viewport part=viewport width="100%" height=168 focusable=#false \
-                    flex-direction=column overscroll-behavior=contain {
-                    if "{empty}" id=asset-picker-is-empty {
-                        text "No matching assets" id=asset-picker-empty part=empty class=studio-asset-picker-empty role=status aria-live=polite
+            tree_view &asset_picker_results @part(results) {
+                width: 100%
+                row-height: 24
+                indentation: 0
+                selection-mode: "single"
+                aria-label: "Matching assets"
+                activate-on-click: true
+                on activate => emit (on_pick)()
+                scroll_view &asset_picker_viewport @part(viewport) {
+                    width: 100%
+                    height: 168px
+                    focusable: false
+                    flex-direction: "column"
+                    overscroll-behavior: "contain"
+                    if (empty) @branch("asset-picker-is-empty") {
+                        text &asset_picker_empty @part(empty) {
+                            value: "No matching assets"
+                            class: "studio-asset-picker-empty"
+                            role: "status"
+                            aria-live: "polite"
+                        }
                     }
-                    host_slot id=asset-picker-content part=content width="100%" flex-direction=column
+                    host_slot &asset_picker_content @part(content) {
+                        width: 100%
+                        flex-direction: "column"
+                    }
                 }
             }
         }
     }
 }
-
 export template AssetPickerRow {
-    state row_key ""
-    state label ""
-
-    box part=item class=studio-asset-picker-row {
-        text part=label class=studio-asset-picker-label value="{label}"
+    state row_key: String = ""
+    state label: String = ""
+    box @part(item) {
+        class: "studio-asset-picker-row"
+        text @part(label) {
+            class: "studio-asset-picker-label"
+            value: label
+        }
     }
 }

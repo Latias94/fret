@@ -1,28 +1,35 @@
+@fret(1)
+
 import "button.fret"
-
-layer "reset" "base" "components" "overrides"
-
-layer "components" {
-    style ".app-form" { min-width 0; flex-direction column; gap $space.md; }
-    style ".app-form-submit" { align-self start; }
+layer components {
+    style (.app-form) {
+        min-width: 0px
+        flex-direction: "column"
+        gap: $(space.md)
+    }
 }
-
 // The submit slot projects one control. Other actions can go in the default slot.
 export template Form {
-    param label ""
-    param labelled_by #null
-    param on_submit #null
-    param submit_label "Submit"
-    param disabled #false
-
-    form id=form part=root class=app-form aria-label="{label}" labelled-by="{labelled_by}" on-submit="{on_submit}" disabled="{disabled}" ...rest {
-        if "{has_slot('label')}" id=has-label {
-            slot label id=slot-label merge-props=#true part=label
+    param label: String = ""
+    param labelled_by: Value = null
+    param on_submit: Value = null
+    param submit_label: String = "Submit"
+    param disabled: Bool = false
+    param ...rest: Props
+    form &form @part(root) ...rest {
+        class: "app-form"
+        aria-label: label
+        labelled-by: labelled_by
+        on-submit: on_submit
+        disabled: disabled
+        if (has_slot("label")) @branch("has-label") {
+            slot label(merge: true, part: label) @branch("slot-label")
         }
-        slot default id=slot-fields
-        if "{has_slot('submit') || on_submit != null}" id=has-submit {
-            slot submit id=slot-submit merge-props=#true part=trigger class=app-form-submit {
-                use Button id=form-submit part=trigger class=app-form-submit label="{submit_label}" variant=solid
+        slot default @branch("slot-fields")
+        if (has_slot("submit") || on_submit != null) @branch("has-submit") {
+            slot submit(merge: true, part: trigger) @branch("slot-submit") {
+                align-self: "start"
+                Button &form_submit(part: "trigger", label: submit_label, variant: "solid")
             }
         }
     }

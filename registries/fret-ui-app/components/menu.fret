@@ -1,250 +1,391 @@
+@fret(1)
+
 import "button.fret"
 import "overlay_motion.fret"
-
-style ".app-menu" { flex-direction column; align-items start; }
-
-style ".app-menu-trigger:open:not(:disabled):not(:active)" { bg $accent.subtle; }
-
-style ".app-menu-panel" {
-    min-width 196
-    max-width 320
-    padding $space.xs
-    gap "{$space.xs / 2}"
-    radius $radius.md
+style (.app-menu) {
+    flex-direction: "column"
+    align-items: "start"
 }
-style ".app-menu-panel[data-side='top']" { origin-y 1; }
-style ".app-menu-separator" { height 1; flex-shrink 0; margin $space.xs; bg $border.subtle; }
-
-style ".app-menu-title" {
-    padding $space.sm
-    color $text.muted
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
+style (.app-menu-trigger:open:not(:disabled):not(:active)) {
+    bg: $(accent.subtle)
 }
-
-style ".app-menu-option" {
-    min-height $control.row-height
-    min-width 0
-    padding-start $space.sm
-    padding-end $space.sm
-    align-items center
-    justify-content space-between
-    flex-shrink 0
-    gap $space.md
-    radius $radius.sm
-    cursor pointer
-    cue-click "@fret-ui/app/cues/menu-select" haptic=light
-    transition bg "80ms" ease
+style (.app-menu-panel) {
+    min-width: 196px
+    max-width: 320px
+    padding: $(space.xs)
+    gap: $(space.xs) / 2
+    radius: $(radius.md)
+    overscroll-behavior: "contain"
 }
-style ".app-menu-option.selected" { bg $accent.subtle; }
-style ".app-menu-option:hover" { bg $surface.hover; }
-style ".app-menu-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
-style ".app-menu-option:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset -2; }
-style ".app-menu-option:disabled" { bg "{alpha($surface.overlay, 0)}"; cursor auto; }
-
-style ".app-menu-label" {
-    min-width 0
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-    text-box-trim "cap-alphabetic"
-    text-overflow ellipsis
-    wrap #false
+style (.app-menu-panel[data-side="top"]) {
+    origin-y: 1
 }
-style ".app-menu-label:disabled" { color $text.disabled; }
-style ".app-menu-chevron" { width 14; height 14; color $text.muted; flex-shrink 0; pointer-filter ignore-tree; }
-style ".app-menu-chevron:disabled" { color $text.disabled; }
-style ".app-menu-accessory" { align-items center; gap $space.xs; pointer-filter ignore-tree; }
-style ".app-menu-shortcut" { color $text.secondary; font-family $font.mono; font-features "liga=0, calt=0"; font-size $font.size-sm; wrap #false; }
-style ".app-menu-shortcut:disabled" { color $text.disabled; }
-style ".app-menu-check" { width 14; height 14; color $text.primary; flex-shrink 0; opacity 0; pointer-filter ignore-tree; }
-style ".app-menu-check:checked" { opacity 1; }
-style ".app-menu-check.marked" { opacity 1; }
-style ".app-menu-check:disabled" { color $text.disabled; }
-
+style (.app-menu-separator) {
+    height: 1px
+    flex-shrink: 0
+    margin: $(space.xs)
+    bg: $(border.subtle)
+}
+style (.app-menu-title) {
+    padding: $(space.sm)
+    color: $(text.muted)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 500
+}
+style (.app-menu-option) {
+    min-height: $(control.row-height)
+    min-width: 0px
+    padding-start: $(space.sm)
+    padding-end: $(space.sm)
+    align-items: "center"
+    justify-content: "space-between"
+    flex-shrink: 0
+    gap: $(space.md)
+    radius: $(radius.sm)
+    cursor: "pointer"
+    @cue(click, "@fret-ui/app/cues/menu-select", haptic: "light")
+    @transition(bg, 80.0ms, "ease")
+}
+style (.app-menu-option.selected) {
+    bg: $(accent.subtle)
+}
+style (.app-menu-option:hover) {
+    bg: $(surface.hover)
+}
+style (.app-menu-option:active) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-menu-option:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.app-menu-option:disabled) {
+    bg: alpha($(surface.overlay), 0)
+    cursor: "auto"
+}
+style (.app-menu-label) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    text-box-trim: "cap-alphabetic"
+    text-overflow: "ellipsis"
+    wrap: false
+}
+style (.app-menu-label:disabled) {
+    color: $(text.disabled)
+}
+style (.app-menu-chevron) {
+    width: 14px
+    height: 14px
+    color: $(text.muted)
+    flex-shrink: 0
+    pointer-filter: "ignore-tree"
+}
+style (.app-menu-chevron:disabled) {
+    color: $(text.disabled)
+}
+style (.app-menu-accessory) {
+    align-items: "center"
+    gap: $(space.xs)
+    pointer-filter: "ignore-tree"
+}
+style (.app-menu-shortcut) {
+    color: $(text.secondary)
+    font-family: $(font.mono)
+    font-features: "liga=0, calt=0"
+    font-size: $(font.size-sm)
+    wrap: false
+}
+style (.app-menu-shortcut:disabled) {
+    color: $(text.disabled)
+}
+style (.app-menu-check) {
+    width: 14px
+    height: 14px
+    color: $(text.primary)
+    flex-shrink: 0
+    opacity: 0
+    pointer-filter: "ignore-tree"
+}
+style (.app-menu-check:checked) {
+    opacity: 1
+}
+style (.app-menu-check.marked) {
+    opacity: 1
+}
+style (.app-menu-check:disabled) {
+    color: $(text.disabled)
+}
 template AppMenuCaption {
-    param item
-    param marked #false
-    param submenu #false
-    param radio #false
-    text id=menu-option-label class=app-menu-label value="{item.label}" pointer-filter=ignore-tree
-    box id=menu-accessory part=accessory class=app-menu-accessory {
-        if "{item.shortcut != null && item.shortcut != ''}" id=menu-has-shortcut {
-            text id=menu-shortcut part=shortcut class=app-menu-shortcut value="{item.shortcut}"
+    param item: Value
+    param marked: Bool = false
+    param submenu: Bool = false
+    param radio: Bool = false
+    text &menu_option_label {
+        class: "app-menu-label"
+        value: item.label
+        pointer-filter: "ignore-tree"
+    }
+    box &menu_accessory @part(accessory) {
+        class: "app-menu-accessory"
+        if (item.shortcut != null && item.shortcut != "") @branch("menu-has-shortcut") {
+            text &menu_shortcut @part(shortcut) {
+                class: "app-menu-shortcut"
+                value: item.shortcut
+            }
         }
-        if "{submenu}" id=menu-has-submenu {
-            icon "m9 6 6 6-6 6" id=submenu-chevron class=app-menu-chevron stroke-width=1.5 mirror-rtl=#true
-        }
-        else-if "{radio}" id=menu-is-radio {
-            icon "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10" id=menu-mark part=indicator class=app-menu-check
-        }
-        else {
-            icon "m5 12 4 4L19 6" id=menu-mark part=indicator class=app-menu-check class:marked="{marked}" stroke-width=1.5
+        if (submenu) @branch("menu-has-submenu") {
+            icon &submenu_chevron {
+                path: "m9 6 6 6-6 6"
+                class: "app-menu-chevron"
+                stroke-width: 1.5
+                mirror-rtl: true
+            }
+        } else if (radio) @branch("menu-is-radio") {
+            icon &menu_mark @part(indicator) {
+                path: "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10"
+                class: "app-menu-check"
+            }
+        } else {
+            icon &menu_mark @part(indicator) @class(marked, marked) {
+                path: "m5 12 4 4L19 6"
+                class: "app-menu-check"
+                stroke-width: 1.5
+            }
         }
     }
 }
-
 template AppMenuCheck {
-    param item
-    param on_select
-    menu_item_checkbox id=menu-check part=entry class=app-menu-option item-key="{item.id}" aria-label="{item.label}" \
-        aria-keyshortcuts="{item.shortcut}" disabled="{item.disabled == true}" default-value="{item.checked == true}" on-click="{on_select}" arg="{item.id}" {
-        use AppMenuCaption item="{item}"
+    param item: Value
+    param on_select: Value
+    menu_item_checkbox &menu_check @part(entry) {
+        class: "app-menu-option"
+        item-key: item.id
+        aria-label: item.label
+        aria-keyshortcuts: item.shortcut
+        disabled: item.disabled == true
+        default-value: item.checked == true
+        on-click: on_select
+        arg: item.id
+        AppMenuCaption(item: item)
     }
 }
-
 template AppMenuRadio {
-    param item
-    param on_select
-    menu_item_radio id=menu-radio part=entry class=app-menu-option item-key="{item.id}" aria-label="{item.label}" \
-        aria-keyshortcuts="{item.shortcut}" group="{item.group ?? ''}" disabled="{item.disabled == true}" \
-        default-value="{item.checked == true}" on-click="{on_select}" arg="{item.id}" {
-        use AppMenuCaption item="{item}" radio=#true
+    param item: Value
+    param on_select: Value
+    menu_item_radio &menu_radio @part(entry) {
+        class: "app-menu-option"
+        item-key: item.id
+        aria-label: item.label
+        aria-keyshortcuts: item.shortcut
+        group: item.group ?? ""
+        disabled: item.disabled == true
+        default-value: item.checked == true
+        on-click: on_select
+        arg: item.id
+        AppMenuCaption(item: item, radio: true)
     }
 }
-
 template AppMenuItem {
-    param item
-    param selected
-    param on_select
-    if "{item.separator == true}" id=menu-separator-item {
-        box id=menu-separator part=separator class=app-menu-separator role=separator
-    }
-    else-if "{item.kind == 'radio'}" id=menu-radio-item {
-        use AppMenuRadio id=menu-radio-entry item="{item}" on_select="{on_select}"
-    }
-    else-if "{item.kind == 'checkbox' || item.checked != null}" id=menu-check-item {
-        use AppMenuCheck id=menu-check-entry item="{item}" on_select="{on_select}"
-    }
-    else {
-        box id=menu-option part=item class=app-menu-option class:selected="{item.id == selected}" item-key="{item.id}" \
-            aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" disabled="{item.disabled == true}" on-select="{on_select}" {
-            use AppMenuCaption item="{item}" marked="{item.id == selected}"
+    param item: Value
+    param selected: Value
+    param on_select: Value
+    if (item.separator == true) @branch("menu-separator-item") {
+        box &menu_separator @part(separator) {
+            class: "app-menu-separator"
+            role: "separator"
+        }
+    } else if (item.kind == "radio") @branch("menu-radio-item") {
+        AppMenuRadio &menu_radio_entry(item: item, on_select: on_select)
+    } else if (item.kind == "checkbox" || item.checked != null) @branch("menu-check-item") {
+        AppMenuCheck &menu_check_entry(item: item, on_select: on_select)
+    } else {
+        box &menu_option @part(item) @class(selected, item.id == selected) {
+            class: "app-menu-option"
+            item-key: item.id
+            aria-label: item.label
+            aria-keyshortcuts: item.shortcut
+            disabled: item.disabled == true
+            on-select: on_select
+            AppMenuCaption(item: item, marked: item.id == selected)
         }
     }
 }
-
 template AppSubmenuFrame {
-    param item
-    menu id=menu-submenu-entry part=entry disabled="{item.disabled == true}" ...rest {
-        box id=menu-submenu part=trigger class=app-menu-option aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" {
-            slot trigger { use AppMenuCaption item="{item}" submenu=#true; }
+    param item: Value
+    param ...rest: Props
+    menu &menu_submenu_entry @part(entry) ...rest {
+        disabled: item.disabled == true
+        box &menu_submenu @part(trigger) {
+            class: "app-menu-option"
+            aria-label: item.label
+            aria-keyshortcuts: item.shortcut
+            slot trigger {
+                AppMenuCaption(item: item, submenu: true)
+            }
         }
-        scroll_view id=menu-submenu-panel part=content class="app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored" \
-            scroll-axis=vertical focusable=#false max-height="{max(1, $env.vh - 2 * $space.sm)}" aria-label="{item.label}" {
+        scroll_view &menu_submenu_panel @part(content) {
+            class: "app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored"
+            scroll-axis: "vertical"
+            focusable: false
+            max-height: max(1, $(env.vh) - 2 * $(space.sm))
+            aria-label: item.label
             slot items
         }
     }
 }
-
 template AppMenuLeaves {
-    param items
-    param selected
-    param on_select
-    for item=child in="{items}" key=id id=menu-submenu-items {
-        if "{len(child.items) > 0}" id=unsupported-submenu {
-            box id=menu-unsupported-branch part=item class=app-menu-option item-key="{child.id}" aria-label="{child.label}" disabled=#true {
-                use AppMenuCaption item="{child}"
+    param items: Value
+    param selected: Value
+    param on_select: Value
+    for child in (items) key (child.id) @branch("menu-submenu-items") {
+        if (len(child.items) > 0) @branch("unsupported-submenu") {
+            box &menu_unsupported_branch @part(item) {
+                class: "app-menu-option"
+                item-key: child.id
+                aria-label: child.label
+                disabled: true
+                AppMenuCaption(item: child)
             }
-        }
-        else {
-            use AppMenuItem id=submenu-option item="{child}" selected="{selected}" on_select="{on_select}"
+        } else {
+            AppMenuItem &submenu_option(item: child, selected: selected, on_select: on_select)
         }
     }
 }
-
 export template Submenu {
-    param item
-    param selected #null
-    param on_select #null
-    use AppSubmenuFrame item="{item}" ...rest {
-        slot trigger { slot trigger { use AppMenuCaption item="{item}" submenu=#true; } }
+    param item: Value
+    param selected: Value = null
+    param on_select: Value = null
+    param ...rest: Props
+    AppSubmenuFrame(item: item) ...rest {
+        slot trigger {
+            slot trigger {
+                AppMenuCaption(item: item, submenu: true)
+            }
+        }
         slot items {
             slot items {
-                for item=child in="{item.items}" key=id id=menu-submenu-items {
-                    if "{len(child.items) > 0}" id=menu-nested-submenu {
-                        use AppSubmenuFrame id=submenu item="{child}" {
+                for child in (item.items) key (child.id) @branch("menu-submenu-items") {
+                    if (len(child.items) > 0) @branch("menu-nested-submenu") {
+                        AppSubmenuFrame &submenu(item: child) {
                             slot items {
-                                use AppMenuLeaves items="{child.items}" selected="{selected}" on_select="{on_select}"
+                                AppMenuLeaves(
+                                    items: child.items,
+                                    selected: selected,
+                                    on_select: on_select,
+                                )
                             }
                         }
-                    }
-                    else {
-                        use AppMenuItem id=submenu-option item="{child}" selected="{selected}" on_select="{on_select}"
+                    } else {
+                        AppMenuItem &submenu_option(
+                            item: child,
+                            selected: selected,
+                            on_select: on_select,
+                        )
                     }
                 }
             }
         }
     }
 }
-
 template AppMenuItems {
-    param items
-    param selected
-    param on_select
-
-    for item=item in="{items}" key=id id=menu-items {
-        if "{len(item.items) > 0}" id=menu-submenu-item {
-            use Submenu id=submenu item="{item}" selected="{selected}" on_select="{on_select}"
-        }
-        else {
-            use AppMenuItem id=menu-entry item="{item}" selected="{selected}" on_select="{on_select}"
+    param items: Value
+    param selected: Value
+    param on_select: Value
+    for item in (items) key (item.id) @branch("menu-items") {
+        if (len(item.items) > 0) @branch("menu-submenu-item") {
+            Submenu &submenu(item: item, selected: selected, on_select: on_select)
+        } else {
+            AppMenuItem &menu_entry(item: item, selected: selected, on_select: on_select)
         }
     }
 }
-
 // Items use unique string ids and can include a shortcut, disabled state, a
 // separator flag, an initial checked value, or an items list for a submenu.
 // Selection is supplied by the caller. on_select reports an activated item id.
 // The items slot accepts Base `item` and `entry` parts for custom menus.
 export template Menu {
-    param items #null
-    param selected #null
-    param title ""
-    param trigger_label "Open menu"
-    param on_select #null
-    param on_dismiss #null
-    menu id=menu part=root class=app-menu ...rest {
-        box id=menu-trigger part=trigger class="app-button app-button-text app-menu-trigger" variant=outline aria-label="{trigger_label}" {
-            slot trigger id=slot-trigger {
-                text id=menu-trigger-label class=app-menu-label value="{trigger_label}" pointer-filter=ignore-tree
-                icon "m6 9 6 6 6-6" id=menu-chevron stroke-width=2 class=app-menu-chevron
+    param items: Value = null
+    param selected: Value = null
+    param title: String = ""
+    param trigger_label: String = "Open menu"
+    param on_select: Value = null
+    param on_dismiss: Value = null
+    param ...rest: Props
+    menu &menu @part(root) ...rest {
+        class: "app-menu"
+        box &menu_trigger @part(trigger) {
+            class: "app-button app-button-text app-menu-trigger"
+            variant: "outline"
+            aria-label: trigger_label
+            slot trigger @branch("slot-trigger") {
+                text &menu_trigger_label {
+                    class: "app-menu-label"
+                    value: trigger_label
+                    pointer-filter: "ignore-tree"
+                }
+                icon &menu_chevron {
+                    path: "m6 9 6 6 6-6"
+                    stroke-width: 2
+                    class: "app-menu-chevron"
+                }
             }
         }
-        box id=menu-panel part=content class="app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored" \
-            aria-label="{title == '' ? trigger_label : title}" on-dismiss="{on_dismiss}" {
-            if "{title != ''}" id=menu-has-title {
-                text id=menu-title part=title class=app-menu-title value="{title}"
+        box &menu_panel @part(content) {
+            class: "app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored"
+            aria-label: title == "" ? trigger_label : title
+            on dismiss => emit (on_dismiss)()
+            if (title != "") @branch("menu-has-title") {
+                text &menu_title @part(title) {
+                    class: "app-menu-title"
+                    value: title
+                }
             }
-            slot items id=slot-items {
-                use AppMenuItems id=menu-entries items="{items}" selected="{selected}" on_select="{on_select}"
+            slot items @branch("slot-items") {
+                AppMenuItems &menu_entries(items: items, selected: selected, on_select: on_select)
             }
         }
     }
 }
-
 export template ContextMenu {
-    param items #null
-    param selected #null
-    param label "Context menu"
-    param on_select #null
-    param on_dismiss #null
-
-    state context_open: bool = #false
-    context_menu id=context-menu part=root class=app-menu bind:open="{context_open}" ...rest {
-        box id=context-menu-target {
-            slot default id=slot-context-target {
-                button part=trigger label="{label}" class="app-button app-button-text" variant=outline {
-                    on context-menu { set context_open "{true}"; }
+    param items: Value = null
+    param selected: Value = null
+    param label: String = "Context menu"
+    param on_select: Value = null
+    param on_dismiss: Value = null
+    param ...rest: Props
+    state context_open: Bool = false
+    context_menu &context_menu @part(root) ...rest {
+        class: "app-menu"
+        open <=> context_open
+        box &context_menu_target {
+            slot default @branch("slot-context-target") {
+                button @part(trigger) {
+                    label: label
+                    class: "app-button app-button-text"
+                    variant: "outline"
+                    on context-menu => {
+                        set context_open = true
+                    }
                 }
             }
         }
-        on context-menu { set context_open "{true}"; }
-        box id=context-menu-panel part=content class="app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored" \
-            aria-label="{label}" on-dismiss="{on_dismiss}" {
-            slot items id=slot-context-items {
-                use AppMenuItems id=context-menu-entries items="{items}" selected="{selected}" on_select="{on_select}"
+        on context-menu => {
+            set context_open = true
+        }
+        box &context_menu_panel @part(content) {
+            class: "app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored"
+            aria-label: label
+            on dismiss => emit (on_dismiss)()
+            slot items @branch("slot-context-items") {
+                AppMenuItems &context_menu_entries(
+                    items: items,
+                    selected: selected,
+                    on_select: on_select,
+                )
             }
         }
     }

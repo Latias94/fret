@@ -9,132 +9,176 @@
 // reconciles pooled nodes. The host positions them from TableWindow and supplies skin content.
 // Give the last logical row the `last-row` class when projecting the row slot.
 // Use variant=card when the surrounding card already supplies the outer border.
+@fret(1)
 
-style ".app-data-table" {
-    width "100%"
-    min-width 0
-    flex-direction "column"
-    clip-children #true
-    bg $surface.raised
-    border-width 1
-    border-color $border.subtle
-    radius $radius.lg
+style (.app-data-table) {
+    width: 100%
+    min-width: 0px
+    flex-direction: "column"
+    clip-children: true
+    bg: $(surface.raised)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.lg)
 }
-style ".app-data-table.card" { border-width 0; radius $radius.md; }
-
-export style ".app-data-table-columns" {
-    width "100%"
-    align-items center
-    border-bottom-width 1
-    border-color $border.subtle
-    bg $surface.elevated
+style (.app-data-table.card) {
+    border-width: 0
+    radius: $(radius.md)
 }
-
-style ".app-data-table-viewport" {
-    width "100%"
-    flex-direction "column"
-    flex-shrink 0
-    clip-children #true
-    overscroll-behavior contain
-    bg $surface.base
+export style (.app-data-table-columns) {
+    width: 100%
+    align-items: "center"
+    border-bottom-width: 1
+    border-color: $(border.subtle)
+    bg: $(surface.elevated)
 }
-
-export style ".app-data-table-row" {
-    width "100%"
-    align-items "center"
-    flex-shrink 0
-    bg $surface.raised
-    border-bottom-width 1
-    border-color $border.subtle
-    transition bg "80ms" ease
+style (.app-data-table-viewport) {
+    width: 100%
+    flex-direction: "column"
+    flex-shrink: 0
+    clip-children: true
+    overscroll-behavior: "contain"
+    bg: $(surface.base)
 }
-
-export style ".app-data-table-row:hover" { bg $surface.elevated; }
-export style ".app-data-table-row:focus-visible" { ring-width 2; ring-offset -2; ring-color $border.focus; }
-export style ".app-data-table-row:selected" { bg $accent.subtle; }
-export style ".app-data-table-row:selected:hover" { bg $accent.subtle; }
-export style ".app-data-table-row.last-row" { border-bottom-width 0; }
-
-export style ".app-data-table-cell" {
-    width 0
-    min-width 0
-    flex-grow 1
-    padding $space.xs
-    padding-start $space.md
-    padding-end $space.md
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-    text-align "start"
-    text-overflow ellipsis
-    max-lines 1
-    font-variant-numeric tabular
+export style (.app-data-table-row) {
+    width: 100%
+    align-items: "center"
+    flex-shrink: 0
+    bg: $(surface.raised)
+    border-bottom-width: 1
+    border-color: $(border.subtle)
+    @transition(bg, 80.0ms, "ease")
 }
-
-export style ".app-data-table-cell.app-data-table-column" {
-    color $text.secondary
-    font-size $font.size-sm
-    font-weight 600
+export style (.app-data-table-row:hover) {
+    bg: $(surface.elevated)
 }
-
-export style ".app-data-table-cell:selected" { bg $accent.subtle; }
-export style ".app-data-table-cell:focus-visible" { ring-width 2; ring-offset -2; ring-color $border.focus; }
-
-style ".app-data-table-empty" {
-    width "100%"
-    padding $space.md
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-sm
+export style (.app-data-table-row:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
 }
-
+export style (.app-data-table-row:selected) {
+    bg: $(accent.subtle)
+}
+export style (.app-data-table-row:selected:hover) {
+    bg: $(accent.subtle)
+}
+export style (.app-data-table-row.last-row) {
+    border-bottom-width: 0
+}
+export style (.app-data-table-cell) {
+    width: 0px
+    min-width: 0px
+    flex-grow: 1
+    padding: $(space.xs)
+    padding-start: $(space.md)
+    padding-end: $(space.md)
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    text-align: "start"
+    text-overflow: "ellipsis"
+    max-lines: 1
+    font-variant-numeric: "tabular"
+}
+export style (.app-data-table-cell.app-data-table-column) {
+    color: $(text.secondary)
+    font-size: $(font.size-sm)
+    font-weight: 600
+}
+export style (.app-data-table-cell:selected) {
+    bg: $(accent.subtle)
+}
+export style (.app-data-table-cell:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.app-data-table-empty) {
+    width: 100%
+    padding: $(space.md)
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+}
 export template DataTable {
-    param label "Data table"
-    param variant "default"
-    param row_height 30
-    param viewport_height 96
-    param columns #null
-    param rows #null
-    param selected #null
-    param empty #false
-    param empty_label "No rows"
-    box id=data-table part=root class=app-data-table class:card="{variant == 'card'}" role=table aria-label="{label}" ...rest {
-        if "{has_slot('header')}" id=data-table-has-header {
-            box id=data-table-header part=header align-items=center padding=$space.sm padding-start=$space.md padding-end=$space.md \
-                border-bottom-width=1 border-color=$border.subtle {
-                slot header id=slot-header
+    param label: String = "Data table"
+    param variant: String = "default"
+    param row_height: Int = 30
+    param viewport_height: Int = 96
+    param columns: Value = null
+    param rows: Value = null
+    param selected: Value = null
+    param empty: Bool = false
+    param empty_label: String = "No rows"
+    param ...rest: Props
+    box &data_table @part(root) @class(card, variant == "card") ...rest {
+        class: "app-data-table"
+        role: "table"
+        aria-label: label
+        if (has_slot("header")) @branch("data-table-has-header") {
+            box &data_table_header @part(header) {
+                align-items: "center"
+                padding: $(space.sm)
+                padding-start: $(space.md)
+                padding-end: $(space.md)
+                border-bottom-width: 1
+                border-color: $(border.subtle)
+                slot header @branch("slot-header")
             }
         }
-        if "{has_slot('columns') || len(columns) > 0}" id=data-table-has-columns {
-            box id=data-table-columns part=columns class=app-data-table-columns role=row {
-                slot columns id=slot-columns {
-                    if "{rows == null}" id=virtual-columns {
-                        for item=column in="{columns}" key=id id=columns {
-                            text part=column class="app-data-table-cell app-data-table-column" role=columnheader value="{column.label}"
+        if (has_slot("columns") || len(columns) > 0) @branch("data-table-has-columns") {
+            box &data_table_columns @part(columns) {
+                class: "app-data-table-columns"
+                role: "row"
+                slot columns @branch("slot-columns") {
+                    if (rows == null) @branch("virtual-columns") {
+                        for column in (columns) key (column.id) @branch("columns") {
+                            text @part(column) {
+                                class: "app-data-table-cell app-data-table-column"
+                                role: "columnheader"
+                                value: column.label
+                            }
                         }
-                    }
-                    else id=preview-columns {
-                        for item=column in="{columns}" key=id id=columns {
-                            text id=data-table-column part=column class="app-data-table-cell app-data-table-column" role=columnheader value="{column.label}"
+                    } else @branch("preview-columns") {
+                        for column in (columns) key (column.id) @branch("columns") {
+                            text &data_table_column @part(column) {
+                                class: "app-data-table-cell app-data-table-column"
+                                role: "columnheader"
+                                value: column.label
+                            }
                         }
                     }
                 }
             }
         }
-        data_table id=data-table-viewport part=viewport class=app-data-table-viewport role=box \
-            row-height="{row_height}" height="{viewport_height}" {
-            if "{empty || (rows != null && len(rows) == 0 && !has_slot('row'))}" id=data-table-is-empty {
-                slot empty id=slot-empty {
-                    text id=data-table-empty part=empty class=app-data-table-empty value="{empty_label}"
+        data_table &data_table_viewport @part(viewport) {
+            class: "app-data-table-viewport"
+            role: "box"
+            row-height: row_height
+            height: viewport_height
+            if (empty == true ||(rows != null && len(rows) == 0 && !has_slot("row"))) @branch(
+                "data-table-is-empty"
+            ) {
+                slot empty @branch("slot-empty") {
+                    text &data_table_empty @part(empty) {
+                        class: "app-data-table-empty"
+                        value: empty_label
+                    }
                 }
             }
-            slot row id=slot-row {
-                for item=row in="{rows}" key=id id=rows {
-                    box id=data-table-row part=row class=app-data-table-row role=row height="{row_height}" \
-                        selected="{row.id == selected}" class:last-row="{index + 1 == len(rows)}" {
-                        slot cell id=slot-cell row="{row}" {
-                            for item=cell in="{row.cells}" key=id id=cells {
-                                text id=data-table-cell part=cell class=app-data-table-cell role=cell value="{cell.label}"
+            slot row @branch("slot-row") {
+                for row in (rows) key (row.id) @branch("rows") {
+                    box &data_table_row @part(row) @class(last-row, index + 1 == len(rows)) {
+                        class: "app-data-table-row"
+                        role: "row"
+                        height: row_height
+                        selected: row.id == selected
+                        slot cell(row: row) @branch("slot-cell") {
+                            for cell in (row.cells) key (cell.id) @branch("cells") {
+                                text &data_table_cell @part(cell) {
+                                    class: "app-data-table-cell"
+                                    role: "cell"
+                                    value: cell.label
+                                }
                             }
                         }
                     }

@@ -1,239 +1,415 @@
-import "@fret-ui/icons/index.fret" as=icons
+@fret(1)
 
-keyframes studio-context-enter {
-    at 0 { opacity 0; scale-x 0.97; scale-y 0.97; }
-    at 1 { opacity 1; scale-x 1; scale-y 1; }
+import "@fret-ui/icons/index.fret" as icons
+keyframes studio_context_enter {
+    from {
+        opacity: 0
+        scale-x: 0.97
+        scale-y: 0.97
+    }
+    to {
+        opacity: 1
+        scale-x: 1
+        scale-y: 1
+    }
 }
-keyframes studio-context-exit {
-    at 0 { opacity 1; scale-x 1; scale-y 1; }
-    at 1 { opacity 0; scale-x 0.97; scale-y 0.97; }
+keyframes studio_context_exit {
+    from {
+        opacity: 1
+        scale-x: 1
+        scale-y: 1
+    }
+    to {
+        opacity: 0
+        scale-x: 0.97
+        scale-y: 0.97
+    }
 }
-
-layer "studio-components" {
-    style ".studio-menu-trigger" {
-        height $density.row
-        padding-start $space.lg
-        padding-end $space.lg
-        align-items center
-        justify-content center
-        gap $space.sm
-        radius $radius.sm
-        border-width 1
-        border-color "{alpha($border.strong, 0)}"
-        cursor pointer
-        transition bg "80ms" ease-out
-        transition border-color "80ms" ease-out
+layer components {
+    export style (.studio-menu-trigger) {
+        height: $(density.row)
+        padding-start: $(space.lg)
+        padding-end: $(space.lg)
+        align-items: "center"
+        justify-content: "center"
+        gap: $(space.sm)
+        radius: $(radius.sm)
+        border-width: 1
+        border-color: alpha($(border.strong), 0)
+        cursor: "pointer"
+        @transition(bg, 80.0ms, "ease-out")
+        @transition(border-color, 80.0ms, "ease-out")
     }
-    style ".studio-menu-trigger:hover" { bg $surface.hover; border-color $border.strong; }
-    style ".studio-menu-trigger:active" { bg $surface.pressed; border-color $border.strong; transition bg "0ms" linear; transition border-color "0ms" linear; }
-    style ".studio-menu-trigger:open" { bg $accent.subtle; border-color $accent.primary; }
-    style ".studio-menu-trigger:open:hover:not(:disabled)" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
-    style ".studio-menu-trigger:open:active:not(:disabled)" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
-    style ".studio-menu-trigger:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
-    style ".studio-menu-trigger:disabled" { bg $surface.frame; border-color "{alpha($border.strong, 0)}"; cursor auto; }
-
-    style ".studio-context-panel" {
-        min-width 176
-        flex-direction column
-        padding $space.xs
-        radius $radius.lg
-        bg $surface.overlay
-        border-width 1
-        border-color $border.default
-        shadow-color $shadow.overlay
-        shadow-blur 16
-        shadow-offset-y 4
-        origin-x 0
-        origin-y 0
-        animation studio-context-enter "120ms" cubic-bezier 0.23 1 0.32 1
-        exit studio-context-exit "100ms" cubic-bezier 0.23 1 0.32 1
+    export style (.studio-menu-trigger:hover) {
+        bg: $(surface.hover)
+        border-color: $(border.strong)
     }
-    style ".studio-context-panel:rtl" { origin-x 1; }
-    style ".studio-context-separator" { height 1; flex-shrink 0; margin $space.xs; bg $border.default; }
-    style ".studio-context-option" {
-        min-height $density.row
-        padding-start $space.lg
-        padding-end $space.lg
-        align-items center
-        radius $radius.sm
-        cursor pointer
-        transition bg "80ms" ease-out
+    export style (.studio-menu-trigger:active) {
+        bg: $(surface.pressed)
+        border-color: $(border.strong)
+        @transition(bg, 0.0ms, "linear")
+        @transition(border-color, 0.0ms, "linear")
     }
-    style ".studio-context-option:hover" { bg $surface.hover; }
-    style ".studio-context-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
-    style ".studio-context-option:selected" { bg $accent.subtle; }
-    style ".studio-context-option:selected:hover:not(:disabled)" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
-    style ".studio-context-option:selected:active:not(:disabled)" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; }
-    style ".studio-context-option:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
-    style ".studio-context-option:disabled" { bg $surface.overlay; cursor auto; }
-    style ".studio-context-caption" { width "100%"; gap $space.sm; align-items center; }
-    style ".studio-context-label" {
-        min-width 0
-        flex-grow 1
-        font-family $font.ui
-        font-size $font.size-md
-        color $text.primary
-        text-box-trim "cap-alphabetic"
-        text-overflow ellipsis
-        wrap #false
+    export style (.studio-menu-trigger:open) {
+        bg: $(accent.subtle)
+        border-color: $(accent.primary)
     }
-    style ".studio-context-shortcut" {
-        flex-shrink 0
-        font-family $font.mono
-        font-size $font.size-sm
-        color $text.secondary
-        text-box-trim "cap-alphabetic"
-        font-variant-numeric tabular
-        wrap #false
+    export style (.studio-menu-trigger:open:hover:not(:disabled)) {
+        bg: mix($(accent.subtle), $(surface.hover), 0.35)
+        border-color: $(accent.primary)
     }
-    style ".studio-context-icon" { color $text.secondary; }
-    style ".studio-context-check" { color $accent.primary; opacity 0; pointer-filter ignore-tree; }
-    style ".studio-context-check:checked" { opacity 1; }
-    style ".studio-context-check.marked" { opacity 1; }
-    style ".studio-context-ink:disabled" { color $text.disabled; }
+    export style (.studio-menu-trigger:open:active:not(:disabled)) {
+        bg: mix($(accent.subtle), $(surface.pressed), 0.6)
+        border-color: $(accent.primary)
+    }
+    export style (.studio-menu-trigger:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    export style (.studio-menu-trigger:disabled) {
+        bg: $(surface.frame)
+        border-color: alpha($(border.strong), 0)
+        cursor: "auto"
+    }
+    style (.studio-context-panel) {
+        min-width: 176px
+        flex-direction: "column"
+        padding: $(space.xs)
+        radius: $(radius.lg)
+        bg: $(surface.overlay)
+        border-width: 1
+        border-color: $(border.default)
+        shadow-color: $(shadow.overlay)
+        shadow-blur: 16
+        shadow-offset-y: 4
+        origin-x: 0
+        origin-y: 0
+        @animation(
+            track: "studio-context-enter",
+            frames: "studio_context_enter",
+            duration: 120.0ms,
+            curve: "ease-out"
+        )
+        @animation(
+            track: "studio-context-exit",
+            frames: "studio_context_exit",
+            duration: 100.0ms,
+            curve: "ease-in",
+            phase: "exit"
+        )
+    }
+    style (.studio-context-panel) {
+        overscroll-behavior: "contain"
+    }
+    style (.studio-context-panel:rtl) {
+        origin-x: 1
+    }
+    style (.studio-context-separator) {
+        height: 1px
+        flex-shrink: 0
+        margin: $(space.xs)
+        bg: $(border.default)
+    }
+    style (.studio-context-option) {
+        min-height: $(density.row)
+        padding-start: $(space.lg)
+        padding-end: $(space.lg)
+        align-items: "center"
+        radius: $(radius.sm)
+        cursor: "pointer"
+        @transition(bg, 80.0ms, "ease-out")
+    }
+    style (.studio-context-option:hover) {
+        bg: $(surface.hover)
+    }
+    style (.studio-context-option:active) {
+        bg: $(surface.pressed)
+        @transition(bg, 0.0ms, "linear")
+    }
+    style (.studio-context-option:selected) {
+        bg: $(accent.subtle)
+    }
+    style (.studio-context-option:selected:hover:not(:disabled)) {
+        bg: mix($(accent.subtle), $(surface.hover), 0.35)
+    }
+    style (.studio-context-option:selected:active:not(:disabled)) {
+        bg: mix($(accent.subtle), $(surface.pressed), 0.6)
+    }
+    style (.studio-context-option:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    style (.studio-context-option:disabled) {
+        bg: $(surface.overlay)
+        cursor: "auto"
+    }
+    style (.studio-context-caption) {
+        width: 100%
+        gap: $(space.sm)
+        align-items: "center"
+    }
+    style (.studio-context-label) {
+        min-width: 0px
+        flex-grow: 1
+        font-family: $(font.ui)
+        font-size: $(font.size-md)
+        color: $(text.primary)
+        text-box-trim: "cap-alphabetic"
+        text-overflow: "ellipsis"
+        wrap: false
+    }
+    style (.studio-context-shortcut) {
+        flex-shrink: 0
+        font-family: $(font.mono)
+        font-size: $(font.size-sm)
+        color: $(text.secondary)
+        text-box-trim: "cap-alphabetic"
+        font-variant-numeric: "tabular"
+        wrap: false
+    }
+    style (.studio-context-icon) {
+        color: $(text.secondary)
+    }
+    style (.studio-context-check) {
+        color: $(accent.primary)
+        opacity: 0
+        pointer-filter: "ignore-tree"
+    }
+    style (.studio-context-check:checked) {
+        opacity: 1
+    }
+    style (.studio-context-check.marked) {
+        opacity: 1
+    }
+    style (.studio-context-ink:disabled) {
+        color: $(text.disabled)
+    }
 }
-
-template "StudioMenuCaption" {
-    param item
-    param indicator #false
-    param marked #false
-    param submenu #false
-
-    box id=caption class=studio-context-caption pointer-filter=ignore-tree {
-        box width=16 flex-shrink=0 {
-            if "{item.icon != null}" id=has-icon {
-                icon id=icon part=icon path="{item.icon}" class="studio-context-icon studio-context-ink" \
-                    width=16 height=16 stroke-width=2.25 stroke-linecap=round stroke-linejoin=round
+template StudioMenuCaption {
+    param item: Value
+    param indicator: Bool = false
+    param marked: Bool = false
+    param submenu: Bool = false
+    box &caption {
+        class: "studio-context-caption"
+        pointer-filter: "ignore-tree"
+        box {
+            width: 16px
+            flex-shrink: 0
+            if (item.icon != null) @branch("has-icon") {
+                icon &icon @part(icon) {
+                    path: item.icon
+                    class: "studio-context-icon studio-context-ink"
+                    width: 16px
+                    height: 16px
+                    stroke-width: 2.25
+                    stroke-linecap: "round"
+                    stroke-linejoin: "round"
+                }
             }
         }
-        text id=label part=caption class="studio-context-label studio-context-ink" value="{item.label}"
-        if "{indicator}" id=has-indicator {
-            icon id=checkmark part=indicator path="{item.kind == 'radio' ? 'M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10' : $icons::icon.check}" \
-                class="studio-context-check studio-context-ink" class:marked="{marked}" width=14 height=14 flex-shrink=0 \
-                stroke-width=2.57 stroke-linecap=round stroke-linejoin=round
+        text &label @part(caption) {
+            class: "studio-context-label studio-context-ink"
+            value: item.label
         }
-        if "{submenu}" id=has-submenu {
-            icon "m9 6 6 6-6 6" id=submenu-chevron class=studio-context-icon width=14 height=14 stroke-width=1.5 mirror-rtl=#true
+        if (indicator) @branch("has-indicator") {
+            icon &checkmark @part(indicator) @class(marked, marked) {
+                path: item.kind == "radio" ? "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10" : $(icons::icon.check)
+                class: "studio-context-check studio-context-ink"
+                width: 14px
+                height: 14px
+                flex-shrink: 0
+                stroke-width: 2.57
+                stroke-linecap: "round"
+                stroke-linejoin: "round"
+            }
         }
-        if "{item.shortcut != null && item.shortcut != ''}" id=has-shortcut {
-            text id=shortcut part=shortcut class="studio-context-shortcut studio-context-ink" value="{item.shortcut}"
+        if (submenu) @branch("has-submenu") {
+            icon &submenu_chevron {
+                path: "m9 6 6 6-6 6"
+                class: "studio-context-icon"
+                width: 14px
+                height: 14px
+                stroke-width: 1.5
+                mirror-rtl: true
+            }
+        }
+        if (item.shortcut != null && item.shortcut != "") @branch("has-shortcut") {
+            text &shortcut @part(shortcut) {
+                class: "studio-context-shortcut studio-context-ink"
+                value: item.shortcut
+            }
         }
     }
 }
-
 template StudioMenuCheck {
-    param item
-    param on_select
-    menu_item_checkbox id=check part=entry class=studio-context-option item-key="{item.id}" \
-        aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" disabled="{item.disabled == true}" \
-        default-value="{item.checked == true}" on-click="{on_select}" arg="{item.id}" {
-        use "StudioMenuCaption" item="{item}" indicator=#true
+    param item: Value
+    param on_select: Value
+    menu_item_checkbox &check @part(entry) {
+        class: "studio-context-option"
+        item-key: item.id
+        aria-label: item.label
+        aria-keyshortcuts: item.shortcut
+        disabled: item.disabled == true
+        default-value: item.checked == true
+        on-click: on_select
+        arg: item.id
+        StudioMenuCaption(item: item, indicator: true)
     }
 }
-
 template StudioMenuRadio {
-    param item
-    param on_select
-    menu_item_radio id=radio part=entry class=studio-context-option item-key="{item.id}" group="{item.group ?? ''}" \
-        aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" disabled="{item.disabled == true}" \
-        default-value="{item.checked == true}" on-click="{on_select}" arg="{item.id}" {
-        use "StudioMenuCaption" item="{item}" indicator=#true
+    param item: Value
+    param on_select: Value
+    menu_item_radio &radio @part(entry) {
+        class: "studio-context-option"
+        item-key: item.id
+        group: item.group ?? ""
+        aria-label: item.label
+        aria-keyshortcuts: item.shortcut
+        disabled: item.disabled == true
+        default-value: item.checked == true
+        on-click: on_select
+        arg: item.id
+        StudioMenuCaption(item: item, indicator: true)
     }
 }
-
 template StudioMenuEntry {
-    param item
-    param on_select
-    if "{item.separator == true}" id=separator-item {
-        box id=separator part=separator class=studio-context-separator role=separator
-    }
-    else-if "{item.kind == 'radio'}" id=radio-item {
-        use StudioMenuRadio id=menu-radio item="{item}" on_select="{on_select}"
-    }
-    else-if "{item.kind == 'checkbox' || item.checked != null}" id=check-item {
-        use StudioMenuCheck id=menu-check item="{item}" on_select="{on_select}"
-    }
-    else {
-        box id=option part=item class=studio-context-option item-key="{item.id}" focusable=#true \
-            aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" disabled="{item.disabled == true}" on-select="{on_select}" arg="{item.id}" {
-            use "StudioMenuCaption" item="{item}"
+    param item: Value
+    param on_select: Value
+    if (item.separator == true) @branch("separator-item") {
+        box &separator @part(separator) {
+            class: "studio-context-separator"
+            role: "separator"
+        }
+    } else if (item.kind == "radio") @branch("radio-item") {
+        StudioMenuRadio &menu_radio(item: item, on_select: on_select)
+    } else if (item.kind == "checkbox" || item.checked != null) @branch("check-item") {
+        StudioMenuCheck &menu_check(item: item, on_select: on_select)
+    } else {
+        box &option @part(item) {
+            class: "studio-context-option"
+            item-key: item.id
+            focusable: true
+            aria-label: item.label
+            aria-keyshortcuts: item.shortcut
+            disabled: item.disabled == true
+            on-select: on_select
+            arg: item.id
+            StudioMenuCaption(item: item)
         }
     }
 }
-
 export template Submenu {
-    param item
-    param on_select #null
-    menu id=submenu part=entry disabled="{item.disabled == true}" ...rest {
-        box id=submenu-trigger part=trigger class=studio-context-option aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" {
-            slot trigger { use StudioMenuCaption item="{item}" submenu=#true; }
+    param item: Value
+    param on_select: Value = null
+    param ...rest: Props
+    menu &submenu @part(entry) ...rest {
+        disabled: item.disabled == true
+        box &submenu_trigger @part(trigger) {
+            class: "studio-context-option"
+            aria-label: item.label
+            aria-keyshortcuts: item.shortcut
+            slot trigger {
+                StudioMenuCaption(item: item, submenu: true)
+            }
         }
-        box id=submenu-panel part=content class=studio-context-panel aria-label="{item.label}" {
+        box &submenu_panel @part(content) {
+            class: "studio-context-panel"
+            aria-label: item.label
             slot items {
-                for id=commands item=child in="{item.items}" key=id {
-                    use StudioMenuEntry item="{child}" on_select="{on_select}"
+                for child in (item.items) key (child.id) @branch("commands") {
+                    StudioMenuEntry(item: child, on_select: on_select)
                 }
             }
         }
     }
 }
-
-template "StudioMenuItems" {
-    param items
-    param on_select
-
-    for id=commands item=item in="{items}" key=id {
-        if "{len(item.items) > 0}" id=submenu-item {
-            use Submenu id=submenu-entry item="{item}" on_select="{on_select}"
-        }
-        else {
-            use StudioMenuEntry item="{item}" on_select="{on_select}"
+template StudioMenuItems {
+    param items: Value
+    param on_select: Value
+    for item in (items) key (item.id) @branch("commands") {
+        if (len(item.items) > 0) @branch("submenu-item") {
+            Submenu &submenu_entry(item: item, on_select: on_select)
+        } else {
+            StudioMenuEntry(item: item, on_select: on_select)
         }
     }
 }
-
-export template "ContextMenu" {
-    param label "Context menu"
-    param open #null
-    param point #null
-    param anchor #null
-    param items #null
-    param on_open #null
-    param on_select #null
-    param on_dismiss #null
-    state context_open: bool = #false
-
-    if "{has_slot('trigger')}" id=has-trigger {
-        menu id=context-menu part=root ...rest {
-            button id=menu-trigger part=trigger class=studio-menu-trigger aria-label="{label}" {
-                slot trigger id=slot-trigger
+export template ContextMenu {
+    param label: String = "Context menu"
+    param menu_group: Value = null
+    param open: Value = null
+    param point: Value = null
+    param anchor: Value = null
+    param items: Value = null
+    param on_open: Value = null
+    param on_select: Value = null
+    param on_dismiss: Value = null
+    param ...rest: Props
+    state context_open: Bool = false
+    if (has_slot("trigger")) @branch("has-trigger") {
+        menu &context_menu @part(root) ...rest {
+            menu-group: menu_group
+            button &menu_trigger @part(trigger) {
+                class: "studio-menu-trigger"
+                aria-label: label
+                slot trigger @branch("slot-trigger")
             }
-            box id=context-panel part=content class=studio-context-panel aria-label="{label}" on-dismiss="{on_dismiss}" {
-                slot items { use "StudioMenuItems" items="{items}" on_select="{on_select}"; }
-            }
-        }
-    }
-    else-if "{open != null || point != null || anchor != null || on_open != null}" id=host-managed {
-        context_menu id=context-menu part=root open="{open}" anchor="{anchor ?? (has_slot('target') ? '#context-target' : null)}" \
-            placement-point="{point}" on-context-menu="{has_slot('target') ? null : on_open}" ...rest {
-            if "{has_slot('target')}" id=has-target {
-                box id=context-target part=trigger on-context-menu="{on_open}" {
-                    slot target id=slot-target
+            box &context_panel @part(content) {
+                class: "studio-context-panel"
+                aria-label: label
+                on dismiss => emit (on_dismiss)()
+                slot items {
+                    StudioMenuItems(items: items, on_select: on_select)
                 }
             }
-            box id=context-panel part=content class=studio-context-panel aria-label="{label}" on-dismiss="{on_dismiss}" {
-                slot items { use "StudioMenuItems" items="{items}" on_select="{on_select}"; }
+        }
+    } else if (open != null || point != null || anchor != null || on_open != null) @branch(
+        "host-managed"
+    ) {
+        context_menu &context_menu @part(root) @anchor-to(
+            anchor ??(has_slot("target") ? "#context_target" : null)
+        ) ...rest {
+            open: open
+            placement-point: point
+            on-context-menu: has_slot("target") ? null : on_open
+            if (has_slot("target")) @branch("has-target") {
+                box &context_target @part(trigger) {
+                    on-context-menu: on_open
+                    slot target @branch("slot-target")
+                }
+            }
+            box &context_panel @part(content) {
+                class: "studio-context-panel"
+                aria-label: label
+                on dismiss => emit (on_dismiss)()
+                slot items {
+                    StudioMenuItems(items: items, on_select: on_select)
+                }
             }
         }
-    }
-    else {
-        context_menu id=context-menu part=root bind:open="{context_open}" ...rest {
-            box id=context-target part=trigger focusable=#true aria-label="{label}" {
-                on context-menu { set context_open "{true}"; }
-                slot target { text "{label}"; }
+    } else {
+        context_menu &context_menu @part(root) ...rest {
+            open <=> context_open
+            box &context_target @part(trigger) {
+                focusable: true
+                aria-label: label
+                on context-menu => {
+                    set context_open = true
+                }
+                slot target {
+                    text {
+                        value: label
+                    }
+                }
             }
-            box id=context-panel part=content class=studio-context-panel aria-label="{label}" on-dismiss="{on_dismiss}" {
-                slot items { use "StudioMenuItems" items="{items}" on_select="{on_select}"; }
+            box &context_panel @part(content) {
+                class: "studio-context-panel"
+                aria-label: label
+                on dismiss => emit (on_dismiss)()
+                slot items {
+                    StudioMenuItems(items: items, on_select: on_select)
+                }
             }
         }
     }

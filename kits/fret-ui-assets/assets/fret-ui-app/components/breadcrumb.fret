@@ -1,41 +1,78 @@
+@fret(1)
+
 import "button.fret"
-import "@fret-ui/icons/index.fret" as=icons
-
-layer "reset" "base" "components" "overrides"
-
-layer "components" {
-    style ".app-breadcrumb" { min-width 0; flex-wrap wrap; align-items center; gap $space.xs; }
-    style ".app-breadcrumb-caption" {
-        min-width 0
-        color $text.secondary
-        font-family $font.ui
-        font-size $font.size-sm
-        text-overflow ellipsis
-        text-box-trim "cap-alphabetic"
-        wrap #false
+import "@fret-ui/icons/index.fret" as icons
+layer components {
+    style (.app-breadcrumb) {
+        min-width: 0px
+        flex-wrap: "wrap"
+        align-items: "center"
+        gap: $(space.xs)
     }
-    style ".app-breadcrumb-caption.current" { color $text.primary; font-weight 600; }
-    style ".app-breadcrumb-chevron" { width 12; height 12; flex-shrink 0; color $text.muted; pointer-filter ignore-tree; }
+    style (.app-breadcrumb-caption) {
+        min-width: 0px
+        color: $(text.secondary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-overflow: "ellipsis"
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+    }
+    style (.app-breadcrumb-caption.current) {
+        color: $(text.primary)
+        font-weight: 600
+    }
+    style (.app-breadcrumb-chevron:rtl) {
+        rotation: 3.141593
+    }
+    style (.app-breadcrumb-chevron) {
+        width: 12px
+        height: 12px
+        flex-shrink: 0
+        color: $(text.muted)
+        pointer-filter: "ignore-tree"
+    }
 }
-
 export template Breadcrumb {
-    param items: list
-    param label "Breadcrumb"
-    param on_select #null
-
-    box id=breadcrumb part=root class=app-breadcrumb role=navigation aria-label="{label}" ...rest {
-        for id=breadcrumb-items item=item in="{items}" key=id {
-            icon id=breadcrumb-chevron path=$icons::icon.chevron-right class=app-breadcrumb-chevron stroke-width=2 \
-                mirror-rtl=#true when="{index > 0}"
-            if "{index + 1 == len(items)}" id=breadcrumb-last {
-                text id=breadcrumb-current part=current class="app-breadcrumb-caption current" value="{item.label}" aria-current=page
+    param items: List<Value>
+    param label: String = "Breadcrumb"
+    param on_select: Value = null
+    param ...rest: Props
+    box &breadcrumb @part(root) ...rest {
+        class: "app-breadcrumb"
+        role: "navigation"
+        aria-label: label
+        for item in (items) key (item.id) @branch("breadcrumb-items") {
+            if (index > 0) {
+                icon &breadcrumb_chevron {
+                    path: $(icons::icon.chevron-right)
+                    class: "app-breadcrumb-chevron"
+                    stroke-width: 2
+                    mirror-rtl: true
+                }
             }
-            else-if "{on_select != null}" id=breadcrumb-action {
-                use Button id=breadcrumb-link part=segment variant=ghost size=xs role=link \
-                    label="{item.label}" action="{on_select}" payload="{item.id}" disabled="{item.disabled == true}"
-            }
-            else {
-                text id=breadcrumb-segment part=segment class=app-breadcrumb-caption value="{item.label}"
+            if (index + 1 == len(items)) @branch("breadcrumb-last") {
+                text &breadcrumb_current @part(current) {
+                    class: "app-breadcrumb-caption current"
+                    value: item.label
+                    aria-current: "page"
+                }
+            } else if (on_select != null) @branch("breadcrumb-action") {
+                Button &breadcrumb_link(
+                    part: "segment",
+                    variant: "ghost",
+                    size: "xs",
+                    role: "link",
+                    label: item.label,
+                    action: on_select,
+                    payload: item.id,
+                    disabled: item.disabled == true,
+                )
+            } else {
+                text &breadcrumb_segment @part(segment) {
+                    class: "app-breadcrumb-caption"
+                    value: item.label
+                }
             }
         }
     }

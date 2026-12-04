@@ -170,23 +170,31 @@ impl Consumer {
 const TREE_SKINS: [(&str, &str, &str); 2] = [
     (
         r#"
+        @fret(1)
+
         import "@fret-ui/studio/themes/light.fret"
         import "@fret-ui/studio/components/tree_outliner.fret"
-        state selection "scene"
-        template Main { use TreeOutliner width=300 view_height="{px(120)}" selection_mode="single" selection="{selection}"; }
+        state selection: String = "scene"
+        template Main {
+            TreeOutliner(width: 300, view_height: 120, selection_mode: "single", selection: selection)
+        }
         "#,
         "TreeOutlinerRow",
         "row",
     ),
     (
         r#"
+        @fret(1)
+
         import "@fret-ui/studio/themes/light.fret"
         import "@fret-ui/studio/components/workbench_outliner.fret"
-        state search ""
-        template Main { use WorkbenchOutliner width=300 query="{search}" height=208; }
+        state search: String = ""
+        template Main {
+            WorkbenchOutliner(width: 300, query: search, height: 208)
+        }
         "#,
         "WorkbenchOutlinerRow",
-        "outline-row",
+        "outline_row",
     ),
 ];
 
@@ -299,32 +307,70 @@ fn tree_skins_keep_leaf_semantics_and_retire_collapsed_rows() {
 const TABLE_SKINS: [(&str, &str, &str, &str); 2] = [
     (
         r#"
+        @fret(1)
+
         import "@fret-ui/app/themes/light.fret"
         import "@fret-ui/app/components/data_table.fret"
         template Main {
-            use DataTable width=300 label="Files" viewport_height=90 \
-                columns="{headings}";
+            DataTable(width: 300, label: "Files", viewport_height: 90, columns: headings)
         }
         "#,
-        "data-table",
-        "data-table-columns",
-        "data-table-viewport",
+        "data_table",
+        "data_table_columns",
+        "data_table_viewport",
     ),
     (
-        r##"
+        r#"
+        @fret(1)
+
         template Main {
-            box id=sheet role=table aria-label="Files" width=300 bg="#f4f4f6" flex-direction=column {
-                text "File inventory" height=24
-                box id=fixed-header part=columns role=row height=26 {
-                    box role=box { box id=name role=columnheader aria-label="Name" width=100 { text "N"; } }
-                    box role=box { box id=rank role=columnheader aria-label="Rank" width=100 { text "R"; } }
+            box &sheet {
+                role: "table"
+                aria-label: "Files"
+                width: 300px
+                bg: #f4f4f6
+                flex-direction: "column"
+                text {
+                    value: "File inventory"
+                    height: 24px
                 }
-                data_table id=body role=box height=90 row-height=30 clip-children=#true
+                box &fixed_header @part(columns) {
+                    role: "row"
+                    height: 26px
+                    box {
+                        role: "box"
+                        box &name {
+                            role: "columnheader"
+                            aria-label: "Name"
+                            width: 100px
+                            text {
+                                value: "N"
+                            }
+                        }
+                    }
+                    box {
+                        role: "box"
+                        box &rank {
+                            role: "columnheader"
+                            aria-label: "Rank"
+                            width: 100px
+                            text {
+                                value: "R"
+                            }
+                        }
+                    }
+                }
+                data_table &body {
+                    role: "box"
+                    height: 90px
+                    row-height: 30
+                    clip-children: true
+                }
             }
         }
-        "##,
+        "#,
         "sheet",
-        "fixed-header",
+        "fixed_header",
         "body",
     ),
 ];
@@ -547,21 +593,31 @@ fn table_skins_replay_fixed_headers_selected_cells_and_sorted_rows() {
 const GRID_SKINS: [(&str, &str); 2] = [
     (
         r#"
+        @fret(1)
+
         import "@fret-ui/app/themes/light.fret"
         import "@fret-ui/app/components/data_grid.fret"
         template Main {
-            use DataGrid width=300 viewport_height=72 tile_width=42 tile_height=24 {
-                slot header { text "Assets"; }
+            DataGrid(width: 300, viewport_height: 72, tile_width: 42, tile_height: 24) {
+                slot header {
+                    text {
+                        value: "Assets"
+                    }
+                }
             }
         }
         "#,
-        "data-grid-viewport",
+        "data_grid_viewport",
     ),
     (
         r#"
+        @fret(1)
+
         import "@fret-ui/studio/themes/light.fret"
         import "@fret-ui/studio/components/asset_grid.fret"
-        template Main { use AssetGrid width=300 view_height=72 tile_width=42 tile_height=24; }
+        template Main {
+            AssetGrid(width: 300, view_height: 72, tile_width: 42, tile_height: 24)
+        }
         "#,
         "grid",
     ),

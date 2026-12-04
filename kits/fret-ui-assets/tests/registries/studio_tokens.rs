@@ -60,8 +60,14 @@ fn studio_text_and_indicators_keep_contrast_on_their_surfaces() {
             "Fixture",
             format!(
                 r#"
-                import "@fret-ui/studio/themes/{theme}.fret" as=studio
-                template Fixture {{ box bg=$studio::surface.panel; }}
+                @fret(1)
+
+                import "@fret-ui/studio/themes/{theme}.fret" as studio
+                template Fixture {{
+                    box {{
+                        bg: $(studio::surface.panel)
+                    }}
+                }}
                 "#
             ),
             (160.0, 32.0),
@@ -190,6 +196,8 @@ fn studio_dark_inspector_divider_contrasts_with_adjacent_surfaces() {
     pack.replace(
         "fixture.fret",
         r#"
+        @fret(1)
+
         import "@fret-ui/studio/themes/dark.fret"
         import "@fret-ui/studio/components/workbench_inspector.fret"
         "#
@@ -219,8 +227,8 @@ fn studio_dark_inspector_divider_contrasts_with_adjacent_surfaces() {
         )
     );
     ui.pump(Duration::ZERO).unwrap();
-    let section = ui.tree.style(keyed(&ui, "section-fold")).unwrap();
-    let panel = ui.tree.style(keyed(&ui, "property-inspector")).unwrap();
+    let section = ui.tree.style(keyed(&ui, "section_fold")).unwrap();
+    let panel = ui.tree.style(keyed(&ui, "property_inspector")).unwrap();
     assert_eq!(section.border_color, token(&ui, "$border.default"));
     for (name, background) in [("section", section.background), ("panel", panel.background)] {
         let ratio = contrast_over(section.border_color, background);
@@ -243,38 +251,53 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
     let mut ui = mount_registry_fixture(
         "studio",
         "Fixture",
-        r##"
-        import "@fret-ui/studio/themes/dark.fret" as=studio
-        import "@fret-ui/studio/themes/density.fret" as=studio
-        import "@fret-ui/studio/components/breadcrumb.fret" as=studio
-        import "@fret-ui/studio/components/icon_button.fret" as=studio
-        import "@fret-ui/studio/components/inspector_section.fret" as=studio
-        import "@fret-ui/studio/components/menu_bar.fret" as=studio
-        import "@fret-ui/studio/components/status_bar.fret" as=studio
-        import "@fret-ui/studio/components/tool_strip.fret" as=studio
-        tokens { density.row 34; surface.frame "#CCCCCC"; }
+        r#"
+        @fret(1)
+
+        import "@fret-ui/studio/themes/dark.fret" as studio
+        import "@fret-ui/studio/themes/density.fret" as studio
+        import "@fret-ui/studio/components/breadcrumb.fret" as studio
+        import "@fret-ui/studio/components/icon_button.fret" as studio
+        import "@fret-ui/studio/components/inspector_section.fret" as studio
+        import "@fret-ui/studio/components/menu_bar.fret" as studio
+        import "@fret-ui/studio/components/status_bar.fret" as studio
+        import "@fret-ui/studio/components/tool_strip.fret" as studio
+        @tokens {
+            density.row: 34
+            surface.frame: #CCCCCC
+        }
         template Fixture {
-            box width=260 flex-direction=column {
-                box id=outer height=$density.row bg=$surface.frame
-                use "studio::MenuBar"
-                use "studio::ToolStrip"
-                use "studio::InspectorSection"
-                use "studio::StatusBar"
-                use "studio::Breadcrumb" items="{breadcrumbs}" {
-                    slot separator { icon "M9 6l6 6-6 6" id=custom-separator stroke-width=3; }
+            box {
+                width: 260px
+                flex-direction: "column"
+                box &outer {
+                    height: $(density.row)
+                    bg: $(surface.frame)
                 }
-                box id=default-density {
-                    use "studio::IconButton" label="Reset" icon=$studio::icons::icon.reset
+                studio::MenuBar()
+                studio::ToolStrip()
+                studio::InspectorSection()
+                studio::StatusBar()
+                studio::Breadcrumb(items: breadcrumbs) {
+                    slot separator {
+                        icon &custom_separator {
+                            path: "M9 6l6 6-6 6"
+                            stroke-width: 3
+                        }
+                    }
                 }
-                box id=compact theme="studio::compact" {
-                    use "studio::IconButton" label="Reset" icon=$studio::icons::icon.reset
+                box &default_density {
+                    studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
                 }
-                box id=comfortable theme="studio::comfortable" {
-                    use "studio::IconButton" label="Reset" icon=$studio::icons::icon.reset
+                box &compact @theme(apply: "studio::compact") {
+                    studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
+                }
+                box &comfortable @theme(apply: "studio::comfortable") {
+                    studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
                 }
             }
         }
-        "##
+        "#
         .into(),
         (260.0, 260.0),
         store,
@@ -282,10 +305,10 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
     ui.pump(Duration::ZERO).unwrap();
     for (key, height) in [
         ("outer", 34.0),
-        ("menu-bar", 26.0),
-        ("tool-strip", 26.0),
+        ("menu_bar", 26.0),
+        ("tool_strip", 26.0),
         ("header", 24.0),
-        ("status-bar", 22.0),
+        ("status_bar", 22.0),
     ] {
         assert_eq!(
             ui.tree.bounds(keyed(&ui, key)).unwrap().height,
@@ -294,19 +317,19 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
         );
     }
     for (key, size) in [
-        ("default-density", 22.0),
+        ("default_density", 22.0),
         ("compact", 20.0),
         ("comfortable", 26.0),
     ] {
-        let button = ui.tree.find_by_key(keyed(&ui, key), "icon-button").unwrap();
+        let button = ui.tree.find_by_key(keyed(&ui, key), "icon_button").unwrap();
         let bounds = ui.tree.bounds(button).unwrap();
         assert_eq!([bounds.width, bounds.height], [size, size], "{key}");
     }
-    let frame = ui.tree.style(keyed(&ui, "menu-bar")).unwrap().background;
+    let frame = ui.tree.style(keyed(&ui, "menu_bar")).unwrap().background;
     assert_eq!(frame, Color::from_hex("#1A1B1D").unwrap());
     assert_ne!(frame, token(&ui, "$surface.frame"));
 
-    let separator = keyed(&ui, "custom-separator");
+    let separator = keyed(&ui, "custom_separator");
     let bounds = ui.tree.bounds(separator).unwrap();
     assert_eq!([bounds.width, bounds.height], [12.0, 12.0]);
     assert_eq!(
@@ -319,14 +342,18 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
 }
 
 #[test]
-fn studio_split_divider_delays_only_the_hover_paint() {
+fn studio_split_divider_animates_only_the_hover_paint() {
     let mut ui = mount_registry_fixture(
         "studio",
         "Fixture",
         r#"
+        @fret(1)
+
         import "@fret-ui/studio/themes/dark.fret"
         import "@fret-ui/studio/components/split_panel.fret"
-        template Fixture { use SplitPanel width=240 height=100; }
+        template Fixture {
+            SplitPanel(width: 240, height: 100)
+        }
         "#
         .into(),
         (240.0, 100.0),
@@ -352,11 +379,13 @@ fn studio_split_divider_delays_only_the_hover_paint() {
 
     let target = Finder::Key("divider");
     ui.hover(&target, true).unwrap();
-    for ms in [0, 16, 59, 74] {
-        ui.pump(Duration::from_millis(ms)).unwrap();
-        assert_eq!(paint(&ui), resting);
-    }
-    ui.pump(Duration::from_millis(1)).unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(paint(&ui), resting);
+    ui.pump(Duration::from_millis(75)).unwrap();
+    assert_ne!(paint(&ui), resting);
+    assert_ne!(paint(&ui), hover);
+    assert_eq!(ui.tree.bounds(divider).unwrap(), rect);
+    ui.pump(Duration::from_millis(75)).unwrap();
     assert_eq!(paint(&ui), hover);
     ui.pump(Duration::from_millis(50)).unwrap();
     assert_eq!(paint(&ui), hover);

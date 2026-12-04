@@ -21,19 +21,71 @@ const SOLID: GoldenTolerance = GoldenTolerance {
 #[test]
 fn gpu_backdrop_mask_and_sdf_quad() {
     let mut ui = fixture(
-        r##"
+        r#"
+        @fret(1)
+
         template Scene {
-            box width=96 height=72 bg="#0000ff" {
-                box position=absolute inset-left=0 inset-top=0 width=48 height=32 bg="#000000"
-                box position=absolute inset-left=48 inset-top=0 width=48 height=32 bg="#ffffff"
-                box position=absolute inset-left=32 inset-top=4 width=32 height=24 radius=4 backdrop-blur=6
-                box position=absolute inset-left=8 inset-top=40 width=32 height=24 isolate-layer=#true bg="#ff0000" {
-                    box position=absolute inset-left=0 inset-top=0 width=16 height=24 bg="#ffffff" blend-mode=dst-in
+            box {
+                width: 96px
+                height: 72px
+                bg: #0000ff
+                box {
+                    position: "absolute"
+                    inset-left: 0px
+                    inset-top: 0px
+                    width: 48px
+                    height: 32px
+                    bg: #000000
                 }
-                box position=absolute inset-left=56 inset-top=40 width=32 height=24 radius=7 bg="#00ff00" border-width=3 border-color="#ffff00"
+                box {
+                    position: "absolute"
+                    inset-left: 48px
+                    inset-top: 0px
+                    width: 48px
+                    height: 32px
+                    bg: #ffffff
+                }
+                box {
+                    position: "absolute"
+                    inset-left: 32px
+                    inset-top: 4px
+                    width: 32px
+                    height: 24px
+                    radius: 4
+                    backdrop-blur: 6
+                }
+                box {
+                    position: "absolute"
+                    inset-left: 8px
+                    inset-top: 40px
+                    width: 32px
+                    height: 24px
+                    isolate-layer: true
+                    bg: #ff0000
+                    box {
+                        position: "absolute"
+                        inset-left: 0px
+                        inset-top: 0px
+                        width: 16px
+                        height: 24px
+                        bg: #ffffff
+                        blend-mode: "dst-in"
+                    }
+                }
+                box {
+                    position: "absolute"
+                    inset-left: 56px
+                    inset-top: 40px
+                    width: 32px
+                    height: 24px
+                    radius: 7
+                    bg: #00ff00
+                    border-width: 3
+                    border-color: #ffff00
+                }
             }
         }
-    "##,
+        "#,
         [96, 72],
         1.0,
         "en-US",
@@ -188,16 +240,47 @@ fn gpu_custom_material_and_interleaved_caller_pass() {
 #[test]
 fn gpu_cpu_parity_for_shared_primitives() {
     let mut ui = fixture(
-        r##"
+        r#"
+        @fret(1)
+
         template Scene {
-            box width=112 height=72 bg="#223249" {
-                box position=absolute inset-left=6 inset-top=6 width=48 height=56 bg="#467c9d" radius=8 clip-children=#true border-width=2 border-color="#ffd396" {
-                    box position=absolute inset-left=-8 inset-top=19 width=68 height=28 bg="#e16f8cc0"
+            box {
+                width: 112px
+                height: 72px
+                bg: #223249
+                box {
+                    position: "absolute"
+                    inset-left: 6px
+                    inset-top: 6px
+                    width: 48px
+                    height: 56px
+                    bg: #467c9d
+                    radius: 8
+                    clip-children: true
+                    border-width: 2
+                    border-color: #ffd396
+                    box {
+                        position: "absolute"
+                        inset-left: -8px
+                        inset-top: 19px
+                        width: 68px
+                        height: 28px
+                        bg: #e16f8cc0
+                    }
                 }
-                text "Aa" position=absolute inset-left=67 inset-top=24 width=34 font-size=20 font-family="Inter" color="#fef7eb"
+                text {
+                    value: "Aa"
+                    position: "absolute"
+                    inset-left: 67px
+                    inset-top: 24px
+                    width: 34px
+                    font-size: 20px
+                    font-family: "Inter"
+                    color: #fef7eb
+                }
             }
         }
-    "##,
+        "#,
         [112, 72],
         1.25,
         "en-US",

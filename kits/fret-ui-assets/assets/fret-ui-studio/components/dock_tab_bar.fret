@@ -1,97 +1,212 @@
-style ".studio-dock-tab-bar" { width "100%"; min-width 0; flex-shrink 0; flex-direction column; bg $surface.frame; }
-style ".studio-dock-line" {
-    height $density.chrome
-    min-width 0
-    flex-shrink 0
-    align-items stretch
-    gap $space.lg
-    padding-start $space.sm
-    padding-end $space.lg
-    border-bottom-width 1
-    border-color $border.subtle
-}
-style ".studio-dock-strip" { min-width 0; flex-grow 1; align-items stretch; gap $space.xs; }
-style ".studio-dock-tab" {
-    min-width 0
-    align-items center
-    justify-content start
-    gap $space.sm
-    padding-start $space.lg
-    padding-end $space.lg
-    border-bottom-width 2
-    border-color "{alpha($border.strong, 0)}"
-    cursor pointer
-    transition bg "80ms" ease-out
-    transition border-color "80ms" ease-out
-}
-style ".studio-dock-tab:hover" { bg $surface.hover; border-color $border.strong; }
-style ".studio-dock-tab:active" { bg $surface.pressed; border-color $border.strong; transition bg "0ms" linear; transition border-color "0ms" linear; }
-style ".studio-dock-tab:selected" { bg $surface.panel; border-color $accent.primary; }
-style ".studio-dock-tab:selected:hover" { bg "{mix($surface.raised, $surface.hover, 0.6)}"; border-color $accent.primary; }
-style ".studio-dock-tab:selected:active" { bg $surface.pressed; border-color $accent.primary; }
-style ".studio-dock-tab:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
-style ".studio-dock-tab:disabled" { bg $surface.base; border-color "{alpha($border.strong, 0)}"; cursor auto; }
-style ".studio-dock-tab:selected:disabled" { bg $surface.raised; border-color $border.default; }
-style ".studio-dock-label" {
-    min-width 0
-    font-family $font.ui
-    font-size $font.size-md
-    line-height 20
-    font-weight 500
-    color $text.primary
-    wrap #false
-    text-overflow ellipsis
-    text-box-trim "cap-alphabetic"
-}
-style ".studio-dock-label:disabled" { color $text.disabled; }
-style ".studio-dock-close" {
-    width 18
-    height $density.input
-    flex-shrink 0
-    align-items center
-    justify-content center
-    radius $radius.sm
-    cursor pointer
-    transition bg "80ms" ease-out
-}
-style ".studio-dock-trailing" { width 18; height $density.input; flex-shrink 0; align-items center; justify-content center; }
-style ".studio-dock-dot" { width 6; height 6; radius $radius.pill; bg $dirty.indicator; pointer-filter ignore-tree; opacity 0; }
-style ".studio-dock-dot[data-dirty='true']" { opacity 1; }
-style ".studio-dock-close" { color $text.secondary; font-size $font.size-md; text-box-trim "cap-alphabetic"; }
-style ".studio-dock-close[data-dirty='true']" { color "{alpha($text.secondary, 0)}"; }
-style ".studio-dock-close[data-dirty='true'][data-visual-hover]" { color $text.secondary; }
-style ".studio-dock-close[data-dirty='true'][data-visual-focus-within]" { color $text.secondary; }
-style ".studio-dock-dot[data-closable='true'][data-visual-hover]" { opacity 0; }
-style ".studio-dock-dot[data-closable='true'][data-visual-focus-within]" { opacity 0; }
-style ".studio-dock-close:hover" { bg $surface.hover; color $text.primary; }
-style ".studio-dock-close:active" { bg $surface.pressed; color $text.primary; transition bg "0ms" linear; }
-style ".studio-dock-close:focus-visible" { bg $surface.control; color $text.primary; ring-width 2; ring-offset 0; ring-color $border.focus; }
-style ".studio-dock-close:disabled" { color $text.disabled; cursor auto; }
+@fret(1)
 
-export template "DockTabBar" {
-    param label "Workspace"
-    param tabs #null
-    param active
-    param on_close "fret-ui-studio.dock.close"
-
-    tabs id=tabs part=tabs class=studio-dock-tab-bar bind:value="{active}" on-close="{on_close}" selection-fallback=recent ...rest {
-        box id=dock-line part=bar class=studio-dock-line {
-            box id=strip part=strip class=studio-dock-strip aria-label="{label}" {
-                for id=tab-items item=tab in="{tabs}" key=id {
-                    box id=tab part=tab class=studio-dock-tab dirty="{tab.dirty == true}" item-key="{tab.id}" aria-label="{tab.label}" \
-                        focusable=#true closable="{tab.closable == true}" disabled="{tab.disabled == true}" {
-                        text id=tab-label part=label class=studio-dock-label value="{tab.label}" pointer-filter=ignore-tree
-                        box id=trailing class=studio-dock-trailing {
-                            box id=dirty class=studio-dock-dot part=dirty-indicator item-key="{tab.id}" \
-                                position=absolute inset-start=6 inset-top=9 visual-from="#tab hover focus-within"
-                            button id=close part=close class=studio-dock-close item-key="{tab.id}" \
-                                label="×" aria-label="Close {tab.label}" visual-from="#tab hover focus-within"
+style (.studio-dock-tab-bar) {
+    width: 100%
+    min-width: 0px
+    flex-shrink: 0
+    flex-direction: "column"
+    bg: $(surface.frame)
+}
+style (.studio-dock-line) {
+    height: $(density.chrome)
+    min-width: 0px
+    flex-shrink: 0
+    align-items: "stretch"
+    gap: $(space.lg)
+    padding-start: $(space.sm)
+    padding-end: $(space.lg)
+    box-shadow: f"inset 0 -1px 0 {$(border.subtle)}"
+}
+style (.studio-dock-strip) {
+    min-width: 0px
+    flex-grow: 1
+    align-items: "stretch"
+    gap: $(space.xs)
+}
+style (.studio-dock-tab) {
+    min-width: 0px
+    align-items: "center"
+    justify-content: "start"
+    gap: $(space.sm)
+    padding-start: $(space.lg)
+    padding-end: $(space.lg)
+    border-bottom-width: 2
+    border-color: alpha($(border.strong), 0)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease-out")
+    @transition(border-color, 80.0ms, "ease-out")
+}
+style (.studio-dock-tab:hover) {
+    bg: $(surface.hover)
+    border-color: $(border.strong)
+}
+style (.studio-dock-tab:active) {
+    bg: $(surface.pressed)
+    border-color: $(border.strong)
+    @transition(bg, 0.0ms, "linear")
+    @transition(border-color, 0.0ms, "linear")
+}
+style (.studio-dock-tab:selected) {
+    bg: $(surface.panel)
+    border-color: $(accent.primary)
+}
+style (.studio-dock-tab:selected:hover) {
+    bg: mix($(surface.raised), $(surface.hover), 0.6)
+    border-color: $(accent.primary)
+}
+style (.studio-dock-tab:selected:active) {
+    bg: $(surface.pressed)
+    border-color: $(accent.primary)
+}
+style (.studio-dock-tab:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.studio-dock-tab:disabled) {
+    bg: $(surface.base)
+    border-color: alpha($(border.strong), 0)
+    cursor: "auto"
+}
+style (.studio-dock-tab:selected:disabled) {
+    bg: $(surface.raised)
+    border-color: $(border.default)
+}
+style (.studio-dock-label) {
+    min-width: 0px
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    line-height: 20px
+    font-weight: 500
+    color: $(text.primary)
+    wrap: false
+    text-overflow: "ellipsis"
+    text-box-trim: "cap-alphabetic"
+}
+style (.studio-dock-label:disabled) {
+    color: $(text.disabled)
+}
+style (.studio-dock-close) {
+    width: 18px
+    height: $(density.input)
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+    radius: $(radius.sm)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease-out")
+}
+style (.studio-dock-trailing) {
+    width: 18px
+    height: $(density.input)
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+}
+style (.studio-dock-dot) {
+    width: 6px
+    height: 6px
+    radius: $(radius.pill)
+    bg: $(dirty.indicator)
+    pointer-filter: "ignore-tree"
+    opacity: 0
+}
+style (.studio-dock-dot[data-dirty="true"]) {
+    opacity: 1
+}
+style (.studio-dock-close) {
+    color: $(text.secondary)
+    font-size: $(font.size-md)
+    text-box-trim: "cap-alphabetic"
+}
+style (.studio-dock-close[data-dirty="true"]) {
+    color: alpha($(text.secondary), 0)
+}
+style (.studio-dock-close[data-dirty="true"][data-visual-hover]) {
+    color: $(text.secondary)
+}
+style (.studio-dock-close[data-dirty="true"][data-visual-focus-within]) {
+    color: $(text.secondary)
+}
+style (.studio-dock-dot[data-closable="true"][data-visual-hover]) {
+    opacity: 0
+}
+style (.studio-dock-dot[data-closable="true"][data-visual-focus-within]) {
+    opacity: 0
+}
+style (.studio-dock-close:hover) {
+    bg: $(surface.hover)
+    color: $(text.primary)
+}
+style (.studio-dock-close:active) {
+    bg: $(surface.pressed)
+    color: $(text.primary)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.studio-dock-close:focus-visible) {
+    bg: $(surface.control)
+    color: $(text.primary)
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.studio-dock-close:disabled) {
+    color: $(text.disabled)
+    cursor: "auto"
+}
+export template DockTabBar {
+    param label: String = "Workspace"
+    param tabs: Value = null
+    param active: Value @inout()
+    param on_close: String = "fret-ui-studio.dock.close"
+    param ...rest: Props
+    tabs &tabs @part(tabs) ...rest {
+        class: "studio-dock-tab-bar"
+        value <=> active
+        on-close: on_close
+        selection-fallback: "recent"
+        box &dock_line @part(bar) {
+            class: "studio-dock-line"
+            box &strip @part(strip) {
+                class: "studio-dock-strip"
+                aria-label: label
+                for tab in (tabs) key (tab.id) @branch("tab-items") {
+                    box &tab @part(tab) {
+                        class: "studio-dock-tab"
+                        dirty: tab.dirty == true
+                        item-key: tab.id
+                        aria-label: tab.label
+                        focusable: true
+                        closable: tab.closable == true
+                        disabled: tab.disabled == true
+                        text &tab_label @part(label) {
+                            class: "studio-dock-label"
+                            value: tab.label
+                            pointer-filter: "ignore-tree"
+                        }
+                        box &trailing {
+                            class: "studio-dock-trailing"
+                            box &dirty @part(dirty-indicator) @visual-from(
+                                &tab,
+                                hover,
+                                focus-within
+                            ) {
+                                class: "studio-dock-dot"
+                                item-key: tab.id
+                                position: "absolute"
+                                inset-start: 6px
+                                inset-top: 9px
+                            }
+                            button &close @part(close) @visual-from(&tab, hover, focus-within) {
+                                class: "studio-dock-close"
+                                item-key: tab.id
+                                label: "×"
+                                aria-label: f"Close {tab.label}"
+                            }
                         }
                     }
                 }
             }
-            slot tools id=slot-tools
+            slot tools @branch("slot-tools")
         }
-        slot panels id=slot-panels
+        slot panels @branch("slot-panels")
     }
 }

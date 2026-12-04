@@ -1,0 +1,38 @@
+// fret-story {"schema": 1, "id": "hud.mission", "title": "Mission HUD", "symbols": ["Hotbar", "DialogBox", "QuestTracker", "RadialWheel"], "viewport": [720, 760]}
+@fret(1)
+
+import "@fret-ui/hud/index.fret"
+
+state loadout: List<Value> = [
+    { id: "scanner", label: "Scanner" },
+    { id: "beacon", label: "Beacon" },
+]
+state replies: List<Value> = [{ id: "ready", label: "Ready" }, { id: "wait", label: "Wait" }]
+action activate(Value) @host-action("mission.activate")
+
+export template Story {
+    box {
+        width: 100%
+        padding: 24px
+        gap: 16px
+        flex-direction: "column"
+        bg: #131c2b
+        Hotbar(slots: loadout, current: "scanner", on_activate: activate)
+        DialogBox(
+            speaker: "Scout",
+            line: "Meet at the relay station.",
+            choices: replies,
+            on_choose: activate,
+        )
+        QuestTracker(
+            quests: [
+                {
+                    id: "relay",
+                    label: "Reach the relay",
+                    objectives: [{ id: "road", label: "Follow the service road", progress: 0.5 }],
+                },
+            ],
+        )
+        RadialWheel(items: loadout, on_select: activate)
+    }
+}

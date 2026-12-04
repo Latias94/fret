@@ -1,53 +1,96 @@
-import "@fret-ui/icons/index.fret" as=icons
+@fret(1)
 
-layer "studio-components" {
-    style ".studio-breadcrumb" { min-width 0; align-items center; gap $space.xs; }
-    style ".studio-breadcrumb-item" {
-        min-width 0
-        height $density.row
-        align-items center
-        padding-start $space.sm
-        padding-end $space.sm
-        radius $radius.sm
+import "@fret-ui/icons/index.fret" as icons
+layer components {
+    style (.studio-breadcrumb) {
+        min-width: 0px
+        align-items: "center"
+        gap: $(space.xs)
     }
-    style ".studio-breadcrumb-item:hover:not(:disabled)" { bg $surface.hover; }
-    style ".studio-breadcrumb-item:active:not(:disabled)" { bg $surface.pressed; }
-    style ".studio-breadcrumb-item:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    style ".studio-breadcrumb-label" {
-        min-width 0
-        font-family $font.ui
-        font-size $font.size-sm
-        color $text.secondary
-        text-box-trim "cap-alphabetic"
-        wrap #false
-        text-overflow ellipsis
-        pointer-filter ignore-tree
+    style (.studio-breadcrumb-item) {
+        min-width: 0px
+        height: $(density.row)
+        align-items: "center"
+        padding-start: $(space.sm)
+        padding-end: $(space.sm)
+        radius: $(radius.sm)
     }
-    style ".studio-breadcrumb-label.current" { color $text.primary; font-weight 600; }
-    style ".studio-breadcrumb-label:disabled" { color $text.disabled; }
-    export style ".studio-breadcrumb-chevron" { width 12; height 12; flex-shrink 0; color $text.muted; }
-    export style ".studio-breadcrumb-chevron:rtl" { rotation 3.141593; }
+    style (.studio-breadcrumb-item:hover:not(:disabled)) {
+        bg: $(surface.hover)
+    }
+    style (.studio-breadcrumb-item:active:not(:disabled)) {
+        bg: $(surface.pressed)
+    }
+    style (.studio-breadcrumb-item:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
+    }
+    style (.studio-breadcrumb-label) {
+        min-width: 0px
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        color: $(text.secondary)
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+        text-overflow: "ellipsis"
+        pointer-filter: "ignore-tree"
+    }
+    style (.studio-breadcrumb-label.current) {
+        color: $(text.primary)
+        font-weight: 600
+    }
+    style (.studio-breadcrumb-label:disabled) {
+        color: $(text.disabled)
+    }
+    export style (.studio-breadcrumb-chevron) {
+        width: 12px
+        height: 12px
+        flex-shrink: 0
+        color: $(text.muted)
+    }
+    export style (.studio-breadcrumb-chevron:rtl) {
+        rotation: 3.141593
+    }
 }
-
-export template "Breadcrumb" {
-    param items #null
-    param label "Location"
-    param on_select #null
-
-    box id=breadcrumb part=breadcrumb class=studio-breadcrumb role=group aria-label="{label}" ...rest {
-        for id=segments item=item in="{items}" key=id {
-            if "{index > 0}" id=has-separator {
-                slot separator id=slot-separator merge-props=#true part=separator class=studio-breadcrumb-chevron pointer-filter=ignore-tree {
-                    icon id=separator part=separator path=$icons::icon.chevron-right stroke-width=3 \
-                        stroke-linecap=round stroke-linejoin=round class=studio-breadcrumb-chevron pointer-filter=ignore-tree
+export template Breadcrumb {
+    param items: Value = null
+    param label: String = "Location"
+    param on_select: Value = null
+    param ...rest: Props
+    box &breadcrumb @part(breadcrumb) ...rest {
+        class: "studio-breadcrumb"
+        role: "group"
+        aria-label: label
+        for item in (items) key (item.id) @branch("segments") {
+            if (index > 0) @branch("has-separator") {
+                slot separator(merge: true, part: separator) @branch("slot-separator") {
+                    class: "studio-breadcrumb-chevron"
+                    pointer-filter: "ignore-tree"
+                    icon &separator @part(separator) {
+                        path: $(icons::icon.chevron-right)
+                        stroke-width: 3
+                        stroke-linecap: "round"
+                        stroke-linejoin: "round"
+                        class: "studio-breadcrumb-chevron"
+                        pointer-filter: "ignore-tree"
+                    }
                 }
             }
-            if "{index + 1 == len(items) || on_select == null}" id=static-segment {
-                text id=current part=current class=studio-breadcrumb-label class:current="{index + 1 == len(items)}" value="{item.label}"
-            }
-            else {
-                button id=segment part=segment class=studio-breadcrumb-item aria-label="{item.label}" on-click="{on_select}" arg="{item.id}" {
-                    text id=label part=caption class=studio-breadcrumb-label value="{item.label}"
+            if (index + 1 == len(items) || on_select == null) @branch("static-segment") {
+                text &current @part(current) @class(current, index + 1 == len(items)) {
+                    class: "studio-breadcrumb-label"
+                    value: item.label
+                }
+            } else {
+                button &segment @part(segment) {
+                    class: "studio-breadcrumb-item"
+                    aria-label: item.label
+                    on click => emit (on_select)(item.id)
+                    text &label @part(caption) {
+                        class: "studio-breadcrumb-label"
+                        value: item.label
+                    }
                 }
             }
         }

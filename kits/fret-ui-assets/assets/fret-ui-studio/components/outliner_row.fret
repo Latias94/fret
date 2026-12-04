@@ -1,132 +1,214 @@
-import "@fret-ui/icons/index.fret" as=icons
+@fret(1)
 
-style ".studio-outliner-row" {
-    width "100%"
-    height $density.row
-    flex-shrink 0
-    align-items center
-    gap $space.sm
-    padding-start $space.sm
-    padding-end $space.lg
+import "@fret-ui/icons/index.fret" as icons
+style (.studio-outliner-row) {
+    width: 100%
+    height: $(density.row)
+    flex-shrink: 0
+    align-items: "center"
+    gap: $(space.sm)
+    padding-start: $(space.sm)
+    padding-end: $(space.lg)
 }
-style ".studio-outliner-row:not(.studio-outliner-compact)" { border-left-width 2; }
-style ".studio-outliner-row:rtl:not(.studio-outliner-compact)" { border-left-width 0; border-right-width 2; }
-style ".studio-outliner-compact" { gap 0; padding-end $space.xs; bg $surface.panel; }
-style ".studio-outliner-row:hover" { bg $surface.hover; }
-style ".studio-outliner-row:selected" { bg $accent.subtle; border-color $accent.primary; }
-style ".studio-outliner-row:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
-style ".studio-outliner-row:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".studio-outliner-row[data-active='true']" { ring-width 1; ring-offset -1; ring-color $border.focus; }
-style ".studio-outliner-row[data-drop-zone='inside']" { ring-width 2; ring-offset -2; ring-color $border.focus; }
-style ".studio-outliner-row[data-drop-zone='before']" { border-top-width 1; border-color $border.focus; }
-style ".studio-outliner-row[data-drop-zone='after']" { border-bottom-width 1; border-color $border.focus; }
-style ".studio-outliner-fold" { height $density.row; flex-shrink 0; align-items center; justify-content center; }
-style ".studio-outliner-toggle" { width "100%"; align-items center; justify-content center; }
-style ".studio-outliner-toggle:rtl" { rotation 3.141593; }
-style ".studio-outliner-toggle:open" { rotation 1.570796; }
-style ".studio-outliner-label" {
-    width 0
-    flex-grow 1
-    font-family $font.ui
-    font-size $font.size-md
-    line-height 20
-    color $text.primary
-    text-box-trim "cap-alphabetic"
-    vertical-align center
-    wrap #false
-    max-lines 1
-    text-overflow ellipsis
+style (.studio-outliner-row:not(.studio-outliner-compact)) {
+    border-start-width: 2px
 }
-style ".studio-outliner-rename" {
-    position absolute
-    inset-start 0
-    inset-end 0
-    inset-top $space.xs
-    inset-bottom $space.xs
-    padding-x $space.xs
-    bg $surface.input
-    color $text.primary
-    border-width 1
-    border-color $border.focus
-    radius $radius.xs
-    font-family $font.ui
-    font-size $font.size-md
-    text-box-trim "cap-alphabetic"
-    vertical-align center
+style (.studio-outliner-compact) {
+    gap: 0px
+    padding-end: $(space.xs)
+    bg: $(surface.panel)
 }
-style ".studio-outliner-compact-text" { font-size $font.size-sm; }
-
+style (.studio-outliner-row:hover) {
+    bg: $(surface.hover)
+}
+style (.studio-outliner-row:selected) {
+    bg: $(accent.subtle)
+    border-color: $(accent.primary)
+}
+style (.studio-outliner-row:selected:hover) {
+    bg: mix($(accent.subtle), $(surface.hover), 0.35)
+}
+style (.studio-outliner-row:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.studio-outliner-row[data-active="true"]) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.studio-outliner-row[data-drop-zone="inside"]) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.studio-outliner-row[data-drop-zone="before"]) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-offset-y: 1px
+}
+style (.studio-outliner-row[data-drop-zone="after"]) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-offset-y: -1px
+}
+style (.studio-outliner-fold) {
+    height: $(density.row)
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+}
+style (.studio-outliner-toggle) {
+    hit-slop: 4px
+    width: 100%
+    align-items: "center"
+    justify-content: "center"
+}
+style (.studio-outliner-toggle:rtl) {
+    rotation: 3.141593
+}
+style (.studio-outliner-toggle:open) {
+    rotation: 1.570796
+}
+style (.studio-outliner-label) {
+    width: 0px
+    flex-grow: 1
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    line-height: 20px
+    color: $(text.primary)
+    text-box-trim: "cap-alphabetic"
+    vertical-align: "center"
+    wrap: false
+    max-lines: 1
+    text-overflow: "ellipsis"
+}
+style (.studio-outliner-rename) {
+    position: "absolute"
+    inset-start: 0px
+    inset-end: 0px
+    inset-top: $(space.xs)
+    inset-bottom: $(space.xs)
+    padding-x: $(space.xs)
+    bg: $(surface.input)
+    color: $(text.primary)
+    border-width: 1
+    border-color: $(border.focus)
+    radius: $(radius.xs)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    text-box-trim: "cap-alphabetic"
+    vertical-align: "center"
+}
+style (.studio-outliner-compact-text) {
+    font-size: $(font.size-sm)
+}
 template OutlinerDisclosure {
-    param compact: bool = #false
-
-    box part=trigger class=studio-outliner-toggle height="{compact ? px(16) : pct(100)}" \
-        aria-label="{t('fret-ui-studio-tree-outliner-toggle', fallback='Expand or collapse')}" {
-        use "icons::Icon" id=chevron path=$icons::icon.chevron-right size="{compact ? 12 : 14}" color=$text.secondary
+    param compact: Bool = false
+    box @part(trigger) {
+        class: "studio-outliner-toggle"
+        height: compact ? 16px : 100%
+        aria-label: t("fret-ui-studio-tree-outliner-toggle", fallback: "Expand or collapse")
+        icons::Icon &chevron(
+            path: $(icons::icon.chevron-right),
+            size: compact ? 12 : 14,
+            color: $(text.secondary),
+        )
     }
 }
-
 template OutlinerRowBody {
-    param label ""
-    param compact: bool = #false
-
-    box flex-shrink=0 align-items=center {
-        if "{compact}" id=compact-indent {
-            box id=outline-indent part=indent height=$density.row flex-shrink=0 pointer-filter=ignore-tree {
-                slot guides id=slot-compact-guides
+    param label: String = ""
+    param compact: Bool = false
+    box {
+        flex-shrink: 0
+        align-items: "center"
+        if (compact) @branch("compact-indent") {
+            box &outline_indent @part(indent) {
+                height: $(density.row)
+                flex-shrink: 0
+                pointer-filter: "ignore-tree"
+                slot guides @branch("slot-compact-guides")
             }
-            box id=outline-fold class=studio-outliner-fold width=16 {
-                use OutlinerDisclosure id=disclosure compact=#true
+            box &outline_fold {
+                class: "studio-outliner-fold"
+                width: 16px
+                OutlinerDisclosure &disclosure(compact: true)
             }
-        }
-        else id=regular-indent {
-            box id=indent part=indent height=$density.row flex-shrink=0 pointer-filter=ignore-tree {
-                slot guides id=slot-regular-guides
+        } else @branch("regular-indent") {
+            box &indent @part(indent) {
+                height: $(density.row)
+                flex-shrink: 0
+                pointer-filter: "ignore-tree"
+                slot guides @branch("slot-regular-guides")
             }
-            box id=fold class=studio-outliner-fold width=$density.row {
-                use OutlinerDisclosure id=disclosure
+            box &fold {
+                class: "studio-outliner-fold"
+                width: $(density.row)
+                OutlinerDisclosure &disclosure()
             }
         }
     }
-    box width=0 height="100%" flex-grow=1 min-width=0 align-items=center pointer-filter=ignore-self {
-        if "{compact}" id=compact-text {
-            text id=outline-label class="studio-outliner-label studio-outliner-compact-text" value="{label}" pointer-filter=ignore-tree
-            text_input id=outline-rename part=input class="studio-outliner-rename studio-outliner-compact-text" \
-                aria-label="{t('fret-ui-studio-tree-outliner-rename', fallback='Object name')}"
-        }
-        else id=regular-text {
-            text id=label class=studio-outliner-label value="{label}" pointer-filter=ignore-tree
-            text_input id=rename part=input class=studio-outliner-rename \
-                aria-label="{t('fret-ui-studio-tree-outliner-rename', fallback='Object name')}"
+    box {
+        width: 0px
+        height: 100%
+        flex-grow: 1
+        min-width: 0px
+        align-items: "center"
+        pointer-filter: "ignore-self"
+        if (compact) @branch("compact-text") {
+            text &outline_label {
+                class: "studio-outliner-label studio-outliner-compact-text"
+                value: label
+                pointer-filter: "ignore-tree"
+            }
+            text_input &outline_rename @part(input) {
+                class: "studio-outliner-rename studio-outliner-compact-text"
+                aria-label: t("fret-ui-studio-tree-outliner-rename", fallback: "Object name")
+            }
+        } else @branch("regular-text") {
+            text &label {
+                class: "studio-outliner-label"
+                value: label
+                pointer-filter: "ignore-tree"
+            }
+            text_input &rename @part(input) {
+                class: "studio-outliner-rename"
+                aria-label: t("fret-ui-studio-tree-outliner-rename", fallback: "Object name")
+            }
         }
     }
 }
-
 export template OutlinerRow {
-    param label ""
-    param compact: bool = #false
-
-    if "{compact}" id=compact-row {
-        box id=outline-row part=item class="studio-outliner-row studio-outliner-compact" focus-mode=accessibility ...rest {
-            use OutlinerRowBody id=body label="{label}" compact=#true {
+    param label: String = ""
+    param compact: Bool = false
+    param ...rest: Props
+    if (compact) @branch("compact-row") {
+        box &outline_row @part(item) ...rest {
+            class: "studio-outliner-row studio-outliner-compact"
+            focus-mode: "accessibility"
+            OutlinerRowBody &body(label: label, compact: true) {
                 slot guides {
-                    slot guides id=slot-guides {
-                        host_slot id=indent-guides part=guides width="100%" height="100%"
+                    slot guides @branch("slot-guides") {
+                        host_slot &indent_guides @part(guides) {
+                            width: 100%
+                            height: 100%
+                        }
                     }
                 }
             }
-            slot accessories id=slot-accessories
+            slot accessories @branch("slot-accessories")
         }
-    }
-    else id=regular-row {
-        box id=row part=item class=studio-outliner-row focus-mode=accessibility ...rest {
-            use OutlinerRowBody id=body label="{label}" {
+    } else @branch("regular-row") {
+        box &row @part(item) ...rest {
+            class: "studio-outliner-row"
+            focus-mode: "accessibility"
+            OutlinerRowBody &body(label: label) {
                 slot guides {
-                    slot guides id=slot-guides {
-                        host_slot id=indent-guides part=guides width="100%" height="100%"
+                    slot guides @branch("slot-guides") {
+                        host_slot &indent_guides @part(guides) {
+                            width: 100%
+                            height: 100%
+                        }
                     }
                 }
             }
-            slot accessories id=slot-accessories
+            slot accessories @branch("slot-accessories")
         }
     }
 }

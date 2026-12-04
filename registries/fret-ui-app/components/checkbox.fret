@@ -1,71 +1,130 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "components" {
-    style ".app-checkbox" {
-        min-width 0
-        min-height $control.height
-        align-items center
-        gap $space.sm
-        padding-start $space.xs
-        padding-end $space.xs
-        radius $radius.sm
-        cursor pointer
-        cue-value-change "@fret-ui/app/cues/click" haptic=light
-        transition bg "80ms" ease-out
+layer components {
+    style (.app-checkbox) {
+        min-width: 0px
+        min-height: $(control.height)
+        align-items: "center"
+        gap: $(space.sm)
+        padding-start: $(space.xs)
+        padding-end: $(space.xs)
+        radius: $(radius.sm)
+        cursor: "pointer"
+        @cue(value-change, "@fret-ui/app/cues/click", haptic: "light")
+        @transition(bg, 80.0ms, "ease-out")
     }
-    style ".app-checkbox:hover:not(:disabled)" { bg $surface.hover; }
-    style ".app-checkbox:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
-    style ".app-checkbox:focus-visible:not(:disabled)" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-    style ".app-checkbox:invalid:focus-visible:not(:disabled)" { ring-color $status.danger; }
-    style ".app-checkbox:disabled" { cursor auto; }
-
-    style ".app-checkbox-mark" {
-        width 16
-        height 16
-        flex-shrink 0
-        align-items center
-        justify-content center
-        border-width 1
-        border-color $border.strong
-        bg $surface.input
-        radius $radius.xs
-        pointer-filter ignore-tree
+    style (.app-checkbox:hover:not(:disabled)) {
+        bg: $(surface.hover)
     }
-    style ".app-checkbox-mark:not([data-state='unchecked'])" { bg $accent.primary; border-color $accent.primary; }
-    style ".app-checkbox-mark[data-visual-invalid]" { border-color $status.danger; }
-    style ".app-checkbox-mark:disabled" { bg $surface.elevated; border-color $border.default; }
-    style ".app-checkbox-label" {
-        min-width 0
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-md
-        font-weight 500
-        text-overflow ellipsis
-        text-box-trim "cap-alphabetic"
-        wrap #false
+    style (.app-checkbox:active:not(:disabled)) {
+        bg: $(surface.pressed)
+        @transition(bg, 0.0ms, "linear")
     }
-    style ".app-checkbox-label:disabled" { color $text.disabled; }
-    style ".app-checkbox-glyph-slot" { width 12; height 12; }
-    style ".app-checkbox-glyph-slot[data-state='unchecked']" { display none; }
-    style ".app-checkbox-glyph" { width 12; height 12; color $text.on-accent; display none; }
-    style ".app-checkbox-glyph.check[data-state='checked']" { display flex; }
-    style ".app-checkbox-glyph.mixed[data-state='mixed']" { display flex; }
-    style ".app-checkbox-glyph:disabled" { color $text.disabled; }
+    style (.app-checkbox:focus-visible:not(:disabled)) {
+        ring-color: $(border.focus)
+        ring-width: 2
+        ring-offset: 1
+    }
+    style (.app-checkbox:invalid:focus-visible:not(:disabled)) {
+        ring-color: $(status.danger)
+    }
+    style (.app-checkbox:disabled) {
+        cursor: "auto"
+    }
+    style (.app-checkbox-mark) {
+        width: 16px
+        height: 16px
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
+        border-width: 1
+        border-color: $(border.strong)
+        bg: $(surface.input)
+        radius: $(radius.xs)
+        pointer-filter: "ignore-tree"
+    }
+    style (.app-checkbox-mark:not([data-state="unchecked"])) {
+        bg: $(accent.primary)
+        border-color: $(accent.primary)
+    }
+    style (.app-checkbox-mark[data-visual-invalid]) {
+        border-color: $(status.danger)
+    }
+    style (.app-checkbox-mark:disabled) {
+        bg: $(surface.elevated)
+        border-color: $(border.default)
+    }
+    style (.app-checkbox-label) {
+        min-width: 0px
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-md)
+        font-weight: 500
+        text-overflow: "ellipsis"
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+    }
+    style (.app-checkbox-label:disabled) {
+        color: $(text.disabled)
+    }
+    style (.app-checkbox-glyph-slot) {
+        width: 12px
+        height: 12px
+    }
+    style (.app-checkbox-glyph-slot[data-state="unchecked"]) {
+        display: "none"
+    }
+    style (.app-checkbox-glyph) {
+        width: 12px
+        height: 12px
+        color: $(text.on-accent)
+        display: "none"
+    }
+    style (.app-checkbox-glyph.check[data-state="checked"]) {
+        display: "flex"
+    }
+    style (.app-checkbox-glyph.mixed[data-state="mixed"]) {
+        display: "flex"
+    }
+    style (.app-checkbox-glyph:disabled) {
+        color: $(text.disabled)
+    }
 }
-
 export template Checkbox {
-    param checked
-    param label "Show grid"
-    param aria-invalid #false
-    checkbox id=checkbox-control part=control bind:value="{checked}" ...rest {
-        box id=checkbox part=trigger class=app-checkbox labelled-by="#checkbox-label" aria-invalid="{aria-invalid}" {
-            box id=checkbox-mark part=indicator class=app-checkbox-mark visual-from="#checkbox invalid" {
-                box id=checkbox-glyph part=glyph class=app-checkbox-glyph-slot pointer-filter=ignore-tree {
-                    icon "m5 12 4 4L19 6" part=glyph class="app-checkbox-glyph check" stroke-width=2 pointer-filter=ignore-tree
-                    icon "M5 12h14" part=glyph class="app-checkbox-glyph mixed" stroke-width=2 pointer-filter=ignore-tree
+    param checked: Value @inout()
+    param label: String = "Show grid"
+    param aria_invalid: Bool = false
+    param ...rest: Props
+    checkbox &checkbox_control @part(control) ...rest {
+        value <=> checked
+        box &checkbox @part(trigger) {
+            class: "app-checkbox"
+            labelled-by: "#checkbox_label"
+            aria-invalid: aria - invalid
+            box &checkbox_mark @part(indicator) @visual-from(&checkbox, invalid) {
+                class: "app-checkbox-mark"
+                box &checkbox_glyph @part(glyph) {
+                    class: "app-checkbox-glyph-slot"
+                    pointer-filter: "ignore-tree"
+                    icon @part(glyph) {
+                        path: "m5 12 4 4L19 6"
+                        class: "app-checkbox-glyph check"
+                        stroke-width: 2
+                        pointer-filter: "ignore-tree"
+                    }
+                    icon @part(glyph) {
+                        path: "M5 12h14"
+                        class: "app-checkbox-glyph mixed"
+                        stroke-width: 2
+                        pointer-filter: "ignore-tree"
+                    }
                 }
             }
-            text id=checkbox-label part=caption class=app-checkbox-label value="{label}" pointer-filter=ignore-tree
+            text &checkbox_label @part(caption) {
+                class: "app-checkbox-label"
+                value: label
+                pointer-filter: "ignore-tree"
+            }
         }
     }
 }
