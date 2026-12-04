@@ -429,15 +429,22 @@ impl Hierarchy {
         objects: &[SceneObject],
     ) -> Result<()> {
         let ink = token_color(store, &self.mount, "$studio::accent.primary")?;
-        let guide_ink = token_color(store, &self.mount, "$studio::border.subtle")?;
-        let rtl = tree
+        self.paint.color = token_color(store, &self.mount, "$studio::border.subtle")?;
+        self.paint.rtl = tree
             .style(self.outline)
             .is_some_and(|style| style.direction == LayoutDirection::Rtl);
-        let mut lines = HashMap::new();
-        for (key, item) in self.view().mounted_rows() {
-            let Some(info) = self.view().row_info(key) else {
+        self.paint.rows.clear();
+        let view = self.base.tree_view(self.control).expect("mounted Outliner");
+        for (key, item) in view.mounted_rows() {
+            let Some(info) = view.row_info(key) else {
                 continue;
             };
+            if info.depth > 0
+                && let Some(slot) = tree.find_by_key(item, "indent-guides")
+                && let Some(guides) = view.indent_guides(key)
+            {
+                self.paint.rows.insert(slot, (info.depth, guides));
+            }
             let Some(object) = key.parse::<usize>().ok().and_then(|id| objects.get(id)) else {
                 continue;
             };
@@ -481,16 +488,8 @@ impl Hierarchy {
                     tree.node_mut(node)?.set_text(info.row.label.as_str())?;
                 }
             }
-            if let Some(guides) = self.view().indent_guides(key) {
-                lines.insert(item, guides);
-            }
         }
-        self.paint = GuidePaint {
-            lines,
-            color: guide_ink,
-            rtl,
-        };
-        if let Some(sticky) = self.view().sticky_parent() {
+        if let Some(sticky) = view.sticky_parent() {
             tree.node_mut(self.sticky)?
                 .set_text(sticky.label.as_str())?;
             let top = Length::Px(sticky.offset as f32);
@@ -525,34 +524,33 @@ fn accessory(tree: &UiTree, node: NodeId) -> bool {
 
 #[derive(Default)]
 pub(super) struct GuidePaint {
-    lines: HashMap<NodeId, fret_base::IndentGuides>,
+    rows: HashMap<NodeId, (usize, fret_base::IndentGuides)>,
     color: Color,
     rtl: bool,
 }
 
 impl PaintOverlay for GuidePaint {
     fn bounds(&self, node: NodeId, bounds: Rect) -> Option<Rect> {
-        self.lines
-            .get(&node)
-            .filter(|guides| !guides.spans.is_empty())
-            .map(|_| bounds)
+        (bounds.width >= 1.0 && self.rows.contains_key(&node)).then_some(bounds)
     }
 
     fn paint(&mut self, _tree: &UiTree, context: PaintOverlayContext, out: &mut DrawList) {
-        for guide in &self.lines[&context.node].spans {
-            let from_start = 12.0 + INDENT * guide.depth as f32;
-            let b = context.bounds;
+        let (depth, guides) = &self.rows[&context.node];
+        let bounds = context.bounds;
+        let step = bounds.width / *depth as f32;
+        for guide in &guides.spans {
+            let from_start = (step * (guide.depth as f32 + 0.5)).clamp(0.0, bounds.width - 1.0);
             let x = if self.rtl {
-                b.x + b.width - from_start - 1.0
+                bounds.x + bounds.width - from_start - 1.0
             } else {
-                b.x + from_start
+                bounds.x + from_start
             };
             out.push_quad(
                 Rect::new(
                     x,
-                    b.y + b.height * guide.span.start,
+                    bounds.y + bounds.height * guide.span.start,
                     1.0,
-                    b.height * (guide.span.end - guide.span.start),
+                    bounds.height * (guide.span.end - guide.span.start),
                 ),
                 self.color,
                 Default::default(),

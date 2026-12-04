@@ -1,6 +1,8 @@
 import "property_row.fret"
 import "workbench_color_picker.fret"
 import "workbench_preview.fret"
+import "@fret-ui/app/components/select.fret" as=app
+import "@fret-ui/app/themes/dark.fret" as=app
 
 layer studio-workbench-inspector {
     style ".workbench-inspector" { width "100%"; height "100%"; min-width 0; min-height 0; flex-direction column; bg $surface.panel; }
@@ -140,8 +142,10 @@ export template PropertyInspector {
                         }
                     }
                     if "{row.role == 'field'}" id=field {
-                        use PropertyRow label="{row.label}" label_width="30%" label_max_width=116 label_indent="{min(row.depth, 3) * 8}" \
-                            reflow="{row.kind == 'vec4'}" read_only="{row.read_only}" reason="{row.read_only_reason}" \
+                        // Select supplies its own label. Keep only the override bar and indentation beside it.
+                        use PropertyRow label="{row.label}" label_width="{row.kind == 'enum' ? 2 + $space.sm + min(row.depth, 3) * 8 : '30%'}" \
+                            label_max_width=116 label_indent="{min(row.depth, 3) * 8}" reflow="{row.kind == 'vec4' || row.kind == 'enum'}" \
+                            read_only="{row.read_only}" reason="{row.read_only_reason}" \
                             overridden="{row.override == 'overridden' || row.override == 'mixed'}" on_reset=fret.inspector.revert \
                             keyframe_state="{row.driven ? 'driven' : row.keyframe == 'keyed-at-playhead' ? 'keyed' : row.keyframe == 'animated-unkeyed' || row.keyframe == 'mixed' ? 'animated' : 'none'}" \
                             on_keyframe="{row.keyframe != 'unsupported' && row.keyframe != 'unavailable' ? 'fret.inspector.keyframe' : null}" action_arg="{row.id}" {
@@ -177,9 +181,15 @@ export template PropertyInspector {
                                         text_input id=property-text class=workbench-input aria-label="{row.label}" bind:value="{row.editor}" commit=enter \
                                             placeholder="{row.state == 'mixed' ? '—' : ''}" disabled="{row.read_only || (row.optional && !row.present)}"
                                     }
+                                    if "{row.kind == 'enum'}" id=enum {
+                                        use app::Select id=enum-field options="{row.options}" value="{row.value}" label="{row.label}" \
+                                            placeholder="{row.state == 'mixed' ? 'Mixed' : 'Choose an option'}" \
+                                            description="{row.read_only_reason}" disabled="{row.read_only || (row.optional && !row.present)}"
+                                    }
                                     if "{row.kind == 'color' || row.kind == 'rgb'}" id=color {
-                                        use WorkbenchColorPicker color="{row.value}" mixed="{row.state == 'mixed'}" \
-                                            label="{row.label}" read_only="{row.read_only}" material="{editor.sv_material}"
+                                        use WorkbenchColorPicker color="{row.value}" mixed="{row.state == 'mixed' && row.value == null}" \
+                                            label="{row.label}" read_only="{row.read_only}" material="{editor.sv_material}" row="{row.id}" \
+                                            sample_scope="Sample a solid UI fill on the current Scene surface, outside the color picker"
                                     }
                                     if "{row.kind == 'list' || row.kind == 'map'}" id=collection {
                                         text class=workbench-caption value="{row.state == 'mixed' ? '—' : len(row.value)}"

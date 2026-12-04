@@ -389,6 +389,28 @@ impl InspectorParts {
         };
         (route.generation == controller.row_generation(path)).then_some(route)
     }
+
+    pub fn color_edit_target(
+        &self,
+        controller: &InspectorController,
+        tree: &UiTree,
+        mount: &MountedBlueprint,
+        picker: NodeId,
+        row: &str,
+    ) -> Option<crate::ColorEditTarget> {
+        let RowAddress::Field {
+            path,
+            channel: None,
+            ..
+        } = &self.current_row(controller, row)?.row
+        else {
+            return None;
+        };
+        if self.tree != tree.id() || !within(tree, self.sections, picker) {
+            return None;
+        }
+        controller.capture_color_target(path, tree, mount, picker)
+    }
 }
 
 fn within(tree: &UiTree, root: NodeId, node: NodeId) -> bool {
@@ -486,7 +508,12 @@ impl Projection<'_> {
         } else {
             &field.meta.label
         };
-        let value = display_value(&field.value, field.draft.as_ref());
+        let draft = if kind == FieldKindId::Enum {
+            None
+        } else {
+            field.draft.as_ref()
+        };
+        let value = display_value(&field.value, draft);
         let (code, message) = issue(field.draft.as_ref().and_then(|draft| draft.issue.as_ref()));
         self.row(
             format_smolstr!("field/{path}"),

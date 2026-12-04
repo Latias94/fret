@@ -1,0 +1,34 @@
+import "button.fret"
+
+layer "reset" "base" "components" "overrides"
+
+layer "components" {
+    style ".app-file-dropzone" {
+        min-width 0
+        padding $space.lg
+        flex-direction column
+        align-items center
+        gap $space.sm
+        bg $surface.elevated
+        border-width 1
+        border-color $border.default
+        radius $radius.md
+    }
+    style ".app-file-dropzone:drag-over" { bg $accent.subtle; border-color $border.focus; }
+    style ".app-file-dropzone-label" { color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
+}
+
+export template FileDropzone {
+    param label "Drop files here"
+    param browse_label "Browse files"
+    param disabled #false
+    param on_browse #null
+
+    box id=file-dropzone part=root class=app-file-dropzone role=group aria-label="{label}" \
+        drop-kinds=external-files disabled="{disabled}" ...rest {
+        text id=file-dropzone-label part=label class=app-file-dropzone-label value="{label}"
+        if "{on_browse != null}" id=has-browse {
+            use Button id=browse-files part=browse label="{browse_label}" variant=outline action="{on_browse}"
+        }
+    }
+}

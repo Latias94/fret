@@ -19,6 +19,7 @@ const PANEL: &str = "devtools_panel";
 const ROW: &str = "devtools_element";
 const ELEMENTS: &str = "elements";
 const ELEMENT_ROWS: &str = "element-rows";
+const ACCESSIBILITY_DETAILS: &str = "accessibility-details";
 const CASCADE: &str = "cascade";
 const STORE: &str = "store";
 const EVENTS: &str = "events";
@@ -33,6 +34,9 @@ const fn one(name: &'static str) -> PartSpec {
 const PANEL_PARTS: &[PartSpec] = &[
     one(ELEMENTS),
     one(ELEMENT_ROWS).with_placement(PartPlacement::DescendantOf(ELEMENTS)),
+    PartSpec::optional(ACCESSIBILITY_DETAILS)
+        .with_max_count(1)
+        .with_placement(PartPlacement::DescendantOf(ELEMENTS)),
     one(CASCADE),
     one(STORE),
     one(EVENTS),
@@ -86,7 +90,7 @@ impl DevToolsParts {
 
     fn read(tree: &UiTree, mount: &MountedBlueprint) -> Result<Self, DevToolsError> {
         let panel = controller(mount, PANEL)?;
-        let part = |name| part(tree, mount, panel, name);
+        let part = |name| part(tree, mount, panel, name)?.ok_or(DevToolsError::MissingPart(name));
         let parts = Self {
             panel,
             elements: part(ELEMENTS)?,
@@ -127,7 +131,9 @@ impl DevToolsParts {
 
 pub(crate) fn validate_row(tree: &UiTree, mount: &MountedBlueprint) -> Result<(), DevToolsError> {
     let root = controller(mount, ROW)?;
-    part(tree, mount, root, ITEM).map(drop)
+    part(tree, mount, root, ITEM)?
+        .map(drop)
+        .ok_or(DevToolsError::MissingPart(ITEM))
 }
 
 fn controller(mount: &MountedBlueprint, tag: &'static str) -> Result<NodeId, DevToolsError> {
@@ -136,7 +142,8 @@ fn controller(mount: &MountedBlueprint, tag: &'static str) -> Result<NodeId, Dev
             .live_nodes()
             .filter(|&node| mount.tag(node) == Some(tag)),
         tag,
-    )
+    )?
+    .ok_or(DevToolsError::MissingPart(tag))
 }
 
 fn part(
@@ -144,7 +151,7 @@ fn part(
     mount: &MountedBlueprint,
     controller: NodeId,
     name: &'static str,
-) -> Result<NodeId, DevToolsError> {
+) -> Result<Option<NodeId>, DevToolsError> {
     unique(
         mount.live_nodes().filter(|&node| {
             mount.part(node) == Some(name)
@@ -158,10 +165,8 @@ fn part(
 fn unique(
     mut nodes: impl Iterator<Item = NodeId>,
     name: &'static str,
-) -> Result<NodeId, DevToolsError> {
-    let Some(first) = nodes.next() else {
-        return Err(DevToolsError::MissingPart(name));
-    };
+) -> Result<Option<NodeId>, DevToolsError> {
+    let first = nodes.next();
     if nodes.next().is_some() {
         return Err(DevToolsError::DuplicatePart(name));
     }
@@ -251,6 +256,7 @@ pub(crate) struct Panel {
     pub mount: MountedBlueprint,
     pub parts: DevToolsParts,
     pub ports: Ports,
+    pub accessibility_details: Option<NodeId>,
 }
 
 impl Panel {
@@ -273,11 +279,13 @@ impl Panel {
             &skin.panel,
             MountOptions {
                 environment: EnvironmentScope::Shared(surface),
+                track_changes: true,
                 ..MountOptions::default()
             },
         )?;
         let result = (|| {
             let parts = DevToolsParts::read(tree, &mount)?;
+            let accessibility_details = part(tree, &mount, parts.panel, ACCESSIBILITY_DETAILS)?;
             let ports = Ports::read(&mount, store)?;
             let root = mount.root();
             tree.node_mut(root)?
@@ -285,13 +293,14 @@ impl Panel {
                     semantics.flags = SemanticsFlags::DEBUG_OVERLAY;
                 })))?;
             tree.append_child(parent, root)?;
-            Ok((parts, ports))
+            Ok((parts, ports, accessibility_details))
         })();
         match result {
-            Ok((parts, ports)) => Ok(Self {
+            Ok((parts, ports, accessibility_details)) => Ok(Self {
                 mount,
                 parts,
                 ports,
+                accessibility_details,
             }),
             Err(error) => {
                 self::unmount(&mut mount, tree, store);
@@ -302,6 +311,17 @@ impl Panel {
 
     pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) {
         unmount(&mut self.mount, tree, store);
+    }
+
+    pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), DevToolsError> {
+        self.mount.flush(tree, store)?;
+        let delta = self.mount.take_delta(store);
+        if !delta.spawned.is_empty() || !delta.removed.is_empty() || !delta.parts_changed.is_empty()
+        {
+            self.accessibility_details =
+                part(tree, &self.mount, self.parts.panel, ACCESSIBILITY_DETAILS)?;
+        }
+        Ok(())
     }
 
     pub fn set_view(&self, tree: &mut UiTree, store: &mut DataStore, view: DevToolsView) {

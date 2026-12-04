@@ -107,6 +107,18 @@ impl Diagnostics {
         self.marks.clear();
     }
 
+    /// Intercept input on the inspected surface before any editor controller dispatches it.
+    /// Call even when the panel is closed so DevTools can consume a paired release.
+    pub(super) fn pick_input(
+        &mut self,
+        ui: &mut HostedSurface,
+        mounts: &mut [&mut MountedBlueprint],
+        event: &InputEvent,
+    ) -> std::result::Result<bool, DevToolsError> {
+        self.tools
+            .pick_input(&mut ui.tree, &mut ui.store, mounts, ui.root, event)
+    }
+
     pub(super) fn record_input(
         &mut self,
         ui: &HostedSurface,
@@ -171,6 +183,9 @@ impl Diagnostics {
     }
 
     pub(super) fn record_batches(&mut self, batches: impl IntoIterator<Item = BatchBreak>) {
+        if !self.tools.wants_batch_trace() {
+            return;
+        }
         self.tools
             .record_batches(batches.into_iter().map(|batch| BatchTrace {
                 rect: batch.bounds,
@@ -214,7 +229,7 @@ impl Diagnostics {
     }
 
     fn perf_plot(&self) -> Option<NodeId> {
-        (self.tools.view() == Some(DevToolsView::Perf))
+        (!self.tools.is_picking() && self.tools.view() == Some(DevToolsView::Perf))
             .then(|| self.tools.parts().map(|parts| parts.perf_plot))
             .flatten()
     }
@@ -222,7 +237,8 @@ impl Diagnostics {
 
 impl PaintOverlay for Diagnostics {
     fn bounds(&self, node: NodeId, bounds: Rect) -> Option<Rect> {
-        (self.surface.is_some_and(|surface| surface.root == node) && !self.marks.is_empty()
+        let surface = self.surface?;
+        (surface.root == node && !self.marks.is_empty()
             || self.perf_plot() == Some(node)
                 && self
                     .tools

@@ -73,8 +73,9 @@ const fn optional(name: &'static str) -> PartSpec {
 /// pointer hits through. The plane's vertical axis grows upward. Other tracks grow left to right.
 /// Text parts use `text_input` and `commit=enter`, each with a separate local string `bind:value`.
 /// Button parts use `on-click` with any action ID. The optional `picker-swatches` local object
-/// contains `saved` and `recent` lists of `{ id, color }`. Use `id` for row keys and the color
-/// as the button `arg` on `saved-swatch` or `recent-swatch` parts.
+/// contains `saved` and `recent` lists of `{ id, color, display, label }`. Use the raw linear
+/// `color` as the button `arg`, and `display` only for painting. A Base `popover` can use the same
+/// parts with mount-local `picker_view` and `picker_swatches` states instead of custom props.
 #[derive(Debug)]
 pub struct ColorPickerParts {
     tree: TreeId,
@@ -140,11 +141,28 @@ impl ColorPickerParts {
                 .filter(|&path| local_source(mount, store, path))
                 .ok_or(ColorSkinError::Port(name))
         };
-        let view = port(VIEW)?;
-        let swatches = mount
-            .property_source(root, SWATCHES)
-            .map(|_| port(SWATCHES))
-            .transpose()?;
+        let (view, swatches) = if mount.tag(root) == Some("popover") {
+            let instance = mount
+                .instance(root)
+                .unwrap_or_else(|| mount.root_instance());
+            let local = |name| {
+                mount
+                    .local_path(instance, name)
+                    .filter(|&path| local_source(mount, store, path))
+            };
+            (
+                local("picker_view").ok_or(ColorSkinError::Port(VIEW))?,
+                local("picker_swatches"),
+            )
+        } else {
+            (
+                port(VIEW)?,
+                mount
+                    .property_source(root, SWATCHES)
+                    .map(|_| port(SWATCHES))
+                    .transpose()?,
+            )
+        };
         if swatches == Some(view) {
             return Err(ColorSkinError::Port(SWATCHES));
         }
@@ -242,11 +260,10 @@ impl ColorPickerParts {
 }
 
 fn picker_tag(mount: &MountedBlueprint, node: NodeId) -> bool {
-    mount
-        .module()
-        .custom_tags()
-        .iter()
-        .any(|spec| mount.tag(node) == Some(spec.tag) && spec.parts() == ColorPickerParts::SPECS)
+    mount.tag(node) == Some("popover")
+        || mount.module().custom_tags().iter().any(|spec| {
+            mount.tag(node) == Some(spec.tag) && spec.parts() == ColorPickerParts::SPECS
+        })
 }
 
 fn part_boundary(mount: &MountedBlueprint, node: NodeId) -> bool {
@@ -286,8 +303,16 @@ pub enum ColorSkinError {
 pub struct ColorEdit {
     pub tx: TransactionId,
     pub phase: EditPhase,
+    pub kind: ColorEditKind,
     pub before: Color,
     pub after: Color,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorEditKind {
+    Session,
+    Eyedropper,
+    OneShot,
 }
 
 /// Return this same request when completing host pixel sampling.
@@ -360,6 +385,18 @@ impl ColorPickerController {
         &self.picker
     }
 
+    /// Keeps the palette and readout preferences when the host retires an attachment.
+    pub fn into_picker(self) -> ColorPicker {
+        self.picker
+    }
+
+    /// Retires captured input even when the authored picker has already unmounted.
+    pub fn detach(mut self, tree: &mut UiTree) -> ColorPicker {
+        self.retire_input(tree);
+        self.parts.keys(tree, false);
+        self.picker
+    }
+
     pub fn drain_events(&mut self) -> impl Iterator<Item = ColorPickerEvent> + '_ {
         self.events.drain(..)
     }
@@ -386,6 +423,7 @@ impl ColorPickerController {
             .copied()
             .any(relevant)
             || delta.props_changed.contains(&self.parts.root())
+                && mount.tag(self.parts.root()) != Some("popover")
                 && mount
                     .read_binding(self.parts.root(), VIEW)
                     .and_then(|view| view.direct_path())
@@ -500,9 +538,9 @@ impl ColorPickerController {
                 ..color
             })?;
             self.sample = None;
-            self.commit(store, request.id, before)?;
+            self.commit(store, ColorEditKind::Eyedropper, request.id, before)?;
         } else {
-            self.sample = None;
+            self.cancel_sample();
         }
         self.publish(store)?;
         Ok(true)
@@ -570,7 +608,9 @@ impl ColorPickerController {
                         } else {
                             self.invalid = None;
                             self.cancel_sample();
-                            self.commit(store, *tx, before)?;
+                            if self.picker.linear() != before {
+                                self.commit(store, ColorEditKind::OneShot, *tx, before)?;
+                            }
                         }
                         self.publish(store)?;
                     }
@@ -648,9 +688,19 @@ impl ColorPickerController {
                 }
                 self.gesture = None;
                 if self.picker.linear() == gesture.before.linear {
-                    self.edit(EditPhase::Cancel, gesture.tx, gesture.before.linear);
+                    self.edit(
+                        ColorEditKind::Session,
+                        EditPhase::Cancel,
+                        gesture.tx,
+                        gesture.before.linear,
+                    );
                 } else {
-                    self.commit(store, gesture.tx, gesture.before.linear)?;
+                    self.commit(
+                        store,
+                        ColorEditKind::Session,
+                        gesture.tx,
+                        gesture.before.linear,
+                    )?;
                 }
                 response.consumed = true;
                 return self.publish(store);
@@ -716,7 +766,12 @@ impl ColorPickerController {
                 before: self.picker.working,
             };
             self.gesture = Some(gesture);
-            self.edit(EditPhase::Begin, gesture.tx, gesture.before.linear);
+            self.edit(
+                ColorEditKind::Session,
+                EditPhase::Begin,
+                gesture.tx,
+                gesture.before.linear,
+            );
             self.preview(tree, store, gesture, point)?;
             response.consumed = true;
         } else if let InputEvent::KeyDown { stroke, .. } = event
@@ -731,7 +786,14 @@ impl ColorPickerController {
             let before = self.picker.linear();
             if track.apply_key(&mut self.picker, &stroke.key).is_ok() {
                 self.cancel_sample();
-                self.commit(store, TransactionId::allocate(), before)?;
+                if self.picker.linear() != before {
+                    self.commit(
+                        store,
+                        ColorEditKind::OneShot,
+                        TransactionId::allocate(),
+                        before,
+                    )?;
+                }
                 self.publish(store)?;
             }
         }
@@ -776,7 +838,7 @@ impl ColorPickerController {
                     self.cancel_sample();
                     let before = self.picker.linear();
                     self.picker.replace_color(color)?;
-                    self.commit(store, tx, before)?;
+                    self.commit(store, ColorEditKind::OneShot, tx, before)?;
                 }
             }
             Command::Sample => {
@@ -812,15 +874,21 @@ impl ColorPickerController {
             && gesture.track.apply_point(&mut self.picker, x, y).is_ok()
             && self.picker.linear() != before
         {
-            self.edit(EditPhase::Live, gesture.tx, gesture.before.linear);
+            self.edit(
+                ColorEditKind::Session,
+                EditPhase::Live,
+                gesture.tx,
+                gesture.before.linear,
+            );
         }
         self.publish(store)
     }
 
-    fn edit(&mut self, phase: EditPhase, tx: TransactionId, before: Color) {
+    fn edit(&mut self, kind: ColorEditKind, phase: EditPhase, tx: TransactionId, before: Color) {
         self.events.push(ColorPickerEvent::Edit(ColorEdit {
             tx,
             phase,
+            kind,
             before,
             after: self.picker.linear(),
         }));
@@ -829,22 +897,25 @@ impl ColorPickerController {
     fn commit(
         &mut self,
         store: &mut DataStore,
+        kind: ColorEditKind,
         tx: TransactionId,
         before: Color,
     ) -> Result<(), ColorSkinError> {
-        if self.picker.linear() != before {
-            self.edit(EditPhase::Commit, tx, before);
-            self.picker.remember_current();
-            self.publish_swatches(store)?;
-        }
-        Ok(())
+        self.edit(kind, EditPhase::Commit, tx, before);
+        self.picker.remember_current();
+        self.publish_swatches(store)
     }
 
     fn cancel_gesture(&mut self, tree: &mut UiTree) {
         if let Some(gesture) = self.gesture.take() {
             let _ = tree.release_pointer_capture(gesture.pointer, gesture.node);
             self.picker.working = gesture.before;
-            self.edit(EditPhase::Cancel, gesture.tx, gesture.before.linear);
+            self.edit(
+                ColorEditKind::Session,
+                EditPhase::Cancel,
+                gesture.tx,
+                gesture.before.linear,
+            );
         }
     }
 
@@ -954,6 +1025,24 @@ impl ColorPickerController {
                             object([
                                 ("id", format!("{r:08x}{g:08x}{b:08x}{a:08x}").into()),
                                 ("color", color.into()),
+                                (
+                                    "display",
+                                    Color::from_linear(
+                                        color.r.min(1.0),
+                                        color.g.min(1.0),
+                                        color.b.min(1.0),
+                                        color.a,
+                                    )
+                                    .into(),
+                                ),
+                                (
+                                    "label",
+                                    format!(
+                                        "Linear RGBA {:.3}, {:.3}, {:.3}, {:.3}",
+                                        color.r, color.g, color.b, color.a
+                                    )
+                                    .into(),
+                                ),
                             ])
                         })
                         .collect::<Vec<_>>(),

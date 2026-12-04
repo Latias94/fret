@@ -21,6 +21,8 @@ layer "studio-components" {
         border-bottom-width 1
         border-color $border.subtle
     }
+    style ".studio-devtools-tablist" { min-width 0; flex-grow 1; flex-wrap wrap; align-items center; gap $space.xs; }
+    style ".studio-devtools-commands" { flex-shrink 0; align-items center; gap $space.xs; }
     style ".studio-devtools-tools" {
         width "100%"
         min-width 0
@@ -117,6 +119,18 @@ layer "studio-components" {
     style ".studio-devtools-branch" { width $density.row; flex-shrink 0; }
     style ".studio-devtools-group" { width "100%"; min-width 0; flex-shrink 0; flex-direction column; padding-y $space.xs; }
     style ".studio-devtools-heading" { min-height $density.section; bg $surface.section; }
+    style ".studio-devtools-accessibility" {
+        max-height "45%"
+        flex-shrink 0
+        flex-direction column
+        overscroll-behavior contain
+    }
+    style ".studio-devtools-detail-line" {
+        padding-x $space.md
+        color $text.secondary
+        font-family $font.mono
+        font-size $font.size-sm
+    }
     style ".studio-devtools-winner" { color $status.success; }
     style ".studio-devtools-error" { color $status.danger; }
     style ".studio-devtools-plot" {
@@ -144,19 +158,23 @@ export template DevTools {
         margin-color="{with_alpha($status.warning, 0.8)}" box-border-color=$border.strong \
         padding-color=$status.success content-color=$status.info clip-color=$border.focus \
         dirty-color=$status.danger batch-color=$status.warning cpu-color=$status.info gpu-color=$status.success {
-        box class=studio-devtools-tabs role=tablist aria-label="DevTools" {
-            button id=devtools-tab-elements class="studio-devtools-button studio-devtools-tab" role=tab \
-                label="Elements" selected="{view == 'elements'}" on-click=fret.devtools.view arg=elements
-            button id=devtools-tab-cascade class="studio-devtools-button studio-devtools-tab" role=tab \
-                label="Cascade" selected="{view == 'cascade'}" on-click=fret.devtools.view arg=cascade
-            button id=devtools-tab-store class="studio-devtools-button studio-devtools-tab" role=tab \
-                label="Store" selected="{view == 'store'}" on-click=fret.devtools.view arg=store
-            button id=devtools-tab-events class="studio-devtools-button studio-devtools-tab" role=tab \
-                label="Events" selected="{view == 'events'}" on-click=fret.devtools.view arg=events
-            button id=devtools-tab-perf class="studio-devtools-button studio-devtools-tab" role=tab \
-                label="Perf" selected="{view == 'perf'}" on-click=fret.devtools.view arg=perf
-            box class=studio-devtools-fill
-            button id=devtools-close class=studio-devtools-button label="×" aria-label="Close DevTools" on-click=fret.devtools.close
+        box class=studio-devtools-tabs {
+            box id=devtools-tabs class=studio-devtools-tablist role=tablist aria-label="DevTools" {
+                button id=devtools-tab-elements class="studio-devtools-button studio-devtools-tab" role=tab \
+                    label="Elements" selected="{view == 'elements'}" on-click=fret.devtools.view arg=elements
+                button id=devtools-tab-cascade class="studio-devtools-button studio-devtools-tab" role=tab \
+                    label="Cascade" selected="{view == 'cascade'}" on-click=fret.devtools.view arg=cascade
+                button id=devtools-tab-store class="studio-devtools-button studio-devtools-tab" role=tab \
+                    label="Store" selected="{view == 'store'}" on-click=fret.devtools.view arg=store
+                button id=devtools-tab-events class="studio-devtools-button studio-devtools-tab" role=tab \
+                    label="Events" selected="{view == 'events'}" on-click=fret.devtools.view arg=events
+                button id=devtools-tab-perf class="studio-devtools-button studio-devtools-tab" role=tab \
+                    label="Perf" selected="{view == 'perf'}" on-click=fret.devtools.view arg=perf
+            }
+            box class=studio-devtools-commands role=group aria-label="DevTools commands" {
+                button id=devtools-pick class=studio-devtools-button label="Pick" aria-label="Pick an element" on-click=fret.devtools.pick
+                button id=devtools-close class=studio-devtools-button label="×" aria-label="Close DevTools" on-click=fret.devtools.close
+            }
         }
         box part=elements class=studio-devtools-view role=tabpanel aria-label="Elements" {
             box class=studio-devtools-tools {
@@ -177,6 +195,22 @@ export template DevTools {
                 button id=devtools-force-disabled class=studio-devtools-button label="Disabled" selected="{elements.disabled ?? false}" disabled="{elements.selected == null}" on-click=fret.devtools.toggle-pseudo arg=disabled
             }
             host_slot id=devtools-element-rows part=element-rows class=studio-devtools-scroll scroll-axis=vertical role=tree aria-label="UI tree"
+            scroll_view id=devtools-accessibility-details part=accessibility-details class=studio-devtools-accessibility scroll-axis=vertical {
+                if "{elements.accessibility != null}" id=has-accessibility {
+                    box class=studio-devtools-group role=group aria-label="Accessibility" {
+                        text class="studio-devtools-row studio-devtools-heading studio-devtools-caption" "Accessibility"
+                        text class=studio-devtools-detail-line "Role: {elements.accessibility.role}"
+                        text class=studio-devtools-detail-line "Label: {elements.accessibility.label ?? 'None'}"
+                        text class=studio-devtools-detail-line "Description: {elements.accessibility.description ?? 'None'}"
+                        text class=studio-devtools-detail-line "Flags: {elements.accessibility.flags ?? 'None'}"
+                        text class=studio-devtools-detail-line "Actions: {elements.accessibility.actions ?? 'None'}"
+                        text class=studio-devtools-detail-line "Value: {elements.accessibility.redacted ? 'Redacted' : elements.accessibility.value ?? 'None'}"
+                        if "{elements.accessibility.numeric != null}" id=accessibility-numeric {
+                            text class=studio-devtools-detail-line "Numeric: {elements.accessibility.numeric.value} (min {elements.accessibility.numeric.min}, max {elements.accessibility.numeric.max}, step {elements.accessibility.numeric.step})"
+                        }
+                    }
+                }
+            }
         }
         box part=cascade class=studio-devtools-view role=tabpanel aria-label="Cascade" {
             scroll_view id=devtools-cascade-list class=studio-devtools-scroll {

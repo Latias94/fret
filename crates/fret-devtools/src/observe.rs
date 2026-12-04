@@ -50,9 +50,11 @@ pub struct Invalidation {
 
 #[derive(Default)]
 pub(crate) struct Observed {
+    pub paused: bool,
     pub frames: u64,
     pub counters: Option<FrameCounters>,
     pub hierarchy_revision: u64,
+    pub hierarchy_candidates: BTreeSet<NodeId>,
     pub recent_invalidations: VecDeque<Invalidation>,
 }
 
@@ -106,8 +108,10 @@ impl Observer {
 
 impl UiObserver for Observer {
     fn on_frame(&self, stats: CoreFrameStats) {
-        if let Some(observed) = self.observed.upgrade() {
-            let mut observed = observed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(observed) = self.observed.upgrade()
+            && let mut observed = observed.lock().unwrap_or_else(PoisonError::into_inner)
+            && !observed.paused
+        {
             observed.frames = observed.frames.saturating_add(1);
             observed.counters = Some(stats.into());
         }
@@ -117,13 +121,15 @@ impl UiObserver for Observer {
     }
 
     fn on_invalidation(&self, node: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
-        if let Some(observed) = self.observed.upgrade() {
-            let mut observed = observed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(observed) = self.observed.upgrade()
+            && let mut observed = observed.lock().unwrap_or_else(PoisonError::into_inner)
+            && !observed.paused
+        {
             if matches!(
                 cause,
                 InvalidationCause::Topology | InvalidationCause::Semantics
             ) {
-                observed.hierarchy_revision = observed.hierarchy_revision.wrapping_add(1);
+                observed.hierarchy_candidates.insert(node);
             }
             if observed.recent_invalidations.len() == INVALIDATION_LIMIT {
                 observed.recent_invalidations.pop_front();

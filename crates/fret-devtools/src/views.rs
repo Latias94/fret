@@ -1,5 +1,7 @@
 use fret_base::WriteRejection;
-use fret_core::{NodeId, NodeKind, PathId, PseudoState, UiTree, layout::Length};
+use fret_core::{
+    NodeId, NodeKind, PathId, PseudoState, UiTree, layout::Length, semantics::SemanticsFlags,
+};
 use fret_data::{
     DataStore, UiValue, ValueKind,
     patch::{CascadePropertyTrace, MountedBlueprint},
@@ -7,6 +9,7 @@ use fret_data::{
 };
 use fret_render::{Color, TextureId};
 use smol_str::SmolStr;
+use std::iter::successors;
 
 use crate::{
     ActionKind, EventFilter, EventRecord, EventTap, EventTrace, FrameCounters, Invalidation,
@@ -43,11 +46,76 @@ pub(crate) fn elements(session: &Session, tree: &UiTree, can_reset_state: bool) 
         ),
         ("active", forced.contains(PseudoState::ACTIVE).into()),
         ("disabled", forced.contains(PseudoState::DISABLED).into()),
+        (
+            "accessibility",
+            selected
+                .filter(|_| {
+                    session.panel.accessibility_details.is_some_and(|details| {
+                        successors(Some(details), |&node| tree.parent(node))
+                            .all(|node| tree.eligibility(node).is_painted())
+                    })
+                })
+                .map_or(UiValue::Null, |node| accessibility(tree, node)),
+        ),
         ("box_model", overlays.box_model.into()),
         ("clips", overlays.clips.into()),
         ("dirty", overlays.dirty.into()),
         ("batches", overlays.batches.into()),
     ])
+}
+
+fn accessibility(tree: &UiTree, node: NodeId) -> UiValue {
+    let Some(semantics) = tree.semantics_projection().node(node) else {
+        return UiValue::Null;
+    };
+    let redacted = semantics.flags.contains(SemanticsFlags::SECRET);
+    let value = if redacted {
+        UiValue::Null
+    } else {
+        semantics.value.map_or(UiValue::Null, UiValue::from)
+    };
+    let numeric = semantics
+        .numeric
+        .filter(|_| !redacted)
+        .map_or(UiValue::Null, |numeric| {
+            object([
+                ("value", numeric.value.into()),
+                ("min", numeric.min.into()),
+                ("max", numeric.max.into()),
+                ("step", numeric.step.into()),
+            ])
+        });
+    object([
+        ("role", format!("{:?}", semantics.role).into()),
+        (
+            "label",
+            semantics.label.map_or(UiValue::Null, UiValue::from),
+        ),
+        (
+            "description",
+            semantics.description.map_or(UiValue::Null, UiValue::from),
+        ),
+        (
+            "flags",
+            names(semantics.flags.iter_names().map(|(name, _)| name)),
+        ),
+        (
+            "actions",
+            names(semantics.actions.iter_names().map(|(name, _)| name)),
+        ),
+        ("value", value),
+        ("numeric", numeric),
+        ("redacted", redacted.into()),
+    ])
+}
+
+fn names(names: impl Iterator<Item = &'static str>) -> UiValue {
+    let names = names.collect::<Vec<_>>().join(" | ");
+    if names.is_empty() {
+        UiValue::Null
+    } else {
+        names.into()
+    }
 }
 
 impl Session {

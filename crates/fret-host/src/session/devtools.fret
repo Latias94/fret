@@ -81,6 +81,22 @@ template HostDevTools {
                 button "Hard Reset State" id=reset-state class=tools-button on-click=fret.devtools.hard-reset-state disabled="{!elements.can_reset_state}"
             }
             host_slot id=element-rows part=element-rows class=tools-scroll scroll-axis=vertical
+            scroll_view id=accessibility-details part=accessibility-details scroll-axis=vertical max-height="45%" flex-direction=column flex-shrink=0 {
+                if "{elements.accessibility != null}" id=has-accessibility {
+                    box role=group aria-label="Accessibility" flex-direction=column gap=3 {
+                        text "Accessibility" color=$accent
+                        text "Role: {elements.accessibility.role}"
+                        text "Label: {elements.accessibility.label ?? 'None'}"
+                        text "Description: {elements.accessibility.description ?? 'None'}"
+                        text "Flags: {elements.accessibility.flags ?? 'None'}"
+                        text "Actions: {elements.accessibility.actions ?? 'None'}"
+                        text "Value: {elements.accessibility.redacted ? 'Redacted' : elements.accessibility.value ?? 'None'}"
+                        if "{elements.accessibility.numeric != null}" id=accessibility-numeric {
+                            text "Numeric: {elements.accessibility.numeric.value} (min {elements.accessibility.numeric.min}, max {elements.accessibility.numeric.max}, step {elements.accessibility.numeric.step})"
+                        }
+                    }
+                }
+            }
         }
         box part=cascade class=tools-pane {
             text "{cascade.available ? 'Matched declarations' : 'Pick an authored element'}" class=tools-line

@@ -1,62 +1,9 @@
 import "inspector_section.fret"
-import "@fret-ui/icons/index.fret" as=icons
+import "outliner_row.fret"
 
 style ".studio-outliner" { width "100%"; min-height 0; flex-direction column; bg $surface.raised; }
 style ".studio-outline-scroll" { width "100%"; min-height 0; flex-direction column; bg $surface.input; overscroll-behavior contain; }
 style ".studio-outline-branch" { width "100%"; flex-direction column; }
-style ".studio-outliner-row" {
-    width "100%"
-    height $density.row
-    flex-shrink 0
-    align-items center
-    gap $space.sm
-    padding-start $space.sm
-    padding-end $space.lg
-    border-left-width 2
-}
-style ".studio-outliner-row:rtl" { border-left-width 0; border-right-width 2; }
-style ".studio-outliner-row:hover" { bg $surface.hover; }
-style ".studio-outliner-row:selected" { bg $accent.subtle; border-color $accent.primary; }
-style ".studio-outliner-row:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
-style ".studio-outliner-row:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".studio-outliner-row[data-active='true']" { ring-width 1; ring-offset -1; ring-color $border.focus; }
-style ".studio-outliner-row[data-drop-zone='inside']" { ring-width 2; ring-offset -2; ring-color $border.focus; }
-style ".studio-outliner-row[data-drop-zone='before']" { border-top-width 1; border-color $border.focus; }
-style ".studio-outliner-row[data-drop-zone='after']" { border-bottom-width 1; border-color $border.focus; }
-style ".studio-outliner-toggle" { width "100%"; height "100%"; align-items center; justify-content center; }
-style ".studio-outliner-toggle:rtl" { rotation 3.141593; }
-style ".studio-outliner-toggle:open" { rotation 1.570796; }
-style ".studio-outliner-fold" { width $density.row; height $density.row; flex-shrink 0; align-items center; justify-content center; }
-style ".studio-outliner-label" {
-    width 0
-    flex-grow 1
-    font-family $font.ui
-    font-size $font.size-md
-    line-height 20
-    color $text.primary
-    text-box-trim "cap-alphabetic"
-    vertical-align center
-    wrap #false
-    max-lines 1
-    text-overflow ellipsis
-}
-style ".studio-outliner-rename" {
-    position absolute
-    inset-start 0
-    inset-end 0
-    inset-top $space.xs
-    inset-bottom $space.xs
-    padding-x $space.xs
-    bg $surface.input
-    color $text.primary
-    border-width 1
-    border-color $border.focus
-    radius $radius.xs
-    font-family $font.ui
-    font-size $font.size-md
-    text-box-trim "cap-alphabetic"
-    vertical-align center
-}
 style ".studio-outliner-empty" { padding $space.md; color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
 
 export template "TreeOutliner" {
@@ -105,21 +52,6 @@ export template TreeOutlinerRow {
     state label ""
 
     box width="100%" height=$density.row {
-        box id=row part=item class=studio-outliner-row focus-mode=accessibility {
-            box flex-shrink=0 align-items=center {
-                box id=indent part=indent flex-shrink=0 pointer-filter=ignore-tree
-                box id=fold class=studio-outliner-fold {
-                    box part=trigger class=studio-outliner-toggle \
-                        aria-label="{t('fret-ui-studio-tree-outliner-toggle', fallback='Expand or collapse')}" {
-                        use "icons::Icon" id=chevron path=$icons::icon.chevron-right size=14 color=$text.secondary
-                    }
-                }
-            }
-            box width=0 height="100%" flex-grow=1 min-width=0 align-items=center pointer-filter=ignore-self {
-                text id=label class=studio-outliner-label value="{label}" pointer-filter=ignore-tree
-                text_input id=rename part=input class=studio-outliner-rename \
-                    aria-label="{t('fret-ui-studio-tree-outliner-rename', fallback='Object name')}"
-            }
-        }
+        use OutlinerRow id=row label="{label}"
     }
 }

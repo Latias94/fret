@@ -18,13 +18,14 @@ layer "components" {
 export template Pagination {
     param page required=#true
     param page_count 1
+    param normalized_page #null
     param label "Pagination"
     param previous_label "Previous"
     param next_label "Next"
     param disabled #false
 
     computed last_page "{max(0, floor(page_count))}"
-    computed current_page "{last_page > 0 ? clamp(round(page), 1, last_page) : 0}"
+    computed current_page "{normalized_page ?? (last_page > 0 ? clamp(round(page ?? 1), 1, last_page) : 0)}"
 
     box id=pagination part=root class=app-pagination role=navigation aria-label="{label}" disabled="{disabled}" ...rest {
         use Button id=pagination-previous part=previous label="{previous_label}" variant=outline size=sm disabled="{current_page <= 1}" {

@@ -68,15 +68,68 @@ layer studio-color-picker {
     style ".studio-color-hex:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
     style ".studio-color-hex:disabled" { color $text.disabled; }
     style ".studio-color-error" { font-family $font.ui; font-size $font.size-sm; color $status.danger; }
+    style ".studio-palette" { width "100%"; flex-direction column; gap $space.xs; }
+    style ".studio-palette-line" { width "100%"; flex-wrap wrap; align-items center; gap $space.xs; }
+    style ".studio-palette-command" {
+        height $density.input; padding-x $space.sm; align-items center; justify-content center;
+        color $text.primary; font-size $font.size-sm; bg $surface.control; radius $radius.xs;
+    }
+    style ".studio-palette-command:hover" { bg $surface.hover; }
+    style ".studio-palette-command:disabled" { color $text.disabled; }
+    style ".studio-palette-color" { width 22; height 18; border-width 1; border-color $border.control; radius $radius.xs; }
+    style ".studio-palette-command:focus-visible" { ring-width 2; ring-color $border.focus; }
+    style ".studio-palette-color:focus-visible" { ring-width 2; ring-color $border.focus; }
 }
 
-// Attach ColorPickerController to part=sv. The material receives hue at byte 0 and mode at byte 4.
+export template ColorPickerPalette {
+    param picker_view
+    param swatches
+    param sample_scope #null
+    param disabled #false
+    box class=studio-palette {
+        box class=studio-palette-line {
+            button "Save swatch" id=save-swatch part=save-swatch class=studio-palette-command disabled="{disabled}" on-click="{'fret.color.save_swatch'}"
+            if "{sample_scope != null && !picker_view.sampling}" id=start-sampling {
+                button "Eyedropper" id=eyedropper part=eyedropper class=studio-palette-command disabled="{disabled}" \
+                    tooltip="{sample_scope}" on-click="{'fret.color.eyedropper'}"
+            }
+            if "{picker_view.sampling == true}" id=stop-sampling {
+                button "Cancel eyedropper" id=cancel-eyedropper part=cancel-eyedropper class=studio-palette-command on-click="{'fret.color.cancel_eyedropper'}"
+            }
+        }
+        if "{picker_view.sampling == true}" id=sampling-status {
+            text class=studio-color-label role=status aria-live=polite value="{sample_scope}"
+        }
+        if "{len(swatches.saved) > 0}" id=saved-colors {
+            box class=studio-palette-line {
+                text "Saved" class=studio-color-label
+                for id=saved-swatches item=swatch in="{swatches.saved}" key=id {
+                    button id=saved-swatch part=saved-swatch class=studio-palette-color bg="{swatch.display}" \
+                        aria-label="{swatch.label}" disabled="{disabled}" on-click="{'fret.color.saved_swatch'}" arg="{swatch.color}"
+                }
+            }
+        }
+        if "{len(swatches.recent) > 0}" id=recent-colors {
+            box class=studio-palette-line {
+                text "Recent" class=studio-color-label
+                for id=recent-swatches item=swatch in="{swatches.recent}" key=id {
+                    button id=recent-swatch part=recent-swatch class=studio-palette-color bg="{swatch.display}" \
+                        aria-label="{swatch.label}" disabled="{disabled}" on-click="{'fret.color.recent_swatch'}" arg="{swatch.color}"
+                }
+            }
+        }
+    }
+}
+
 export template ColorPickerPopover {
     param open
     param sv_material #null
     param label "Color"
     param on_open #null
+    param sample_scope #null
 
+    state picker_view #null
+    state picker_swatches #null
     state h #null
     state s #null
     state v #null
@@ -100,24 +153,35 @@ export template ColorPickerPopover {
         else {
             button id=color-picker-trigger part=trigger label="{label}" on-click="{open ? null : on_open}"
         }
-        box id=color-picker-panel part=content class=studio-color-panel aria-label="{label}" pointer-filter=stop {
-            box part=panel flex-direction=column align-items=start gap=$space.lg {
-            viewport id=color-picker-sv part=sv class=studio-color-plane interactive=#true focusable=#false \
-                disabled="{read_only}" cursor=crosshair aria-label="Saturation and value" {
+        scroll_view id=color-picker-panel part=content class=studio-color-panel aria-label="{label}" pointer-filter=stop \
+            scroll-axis=vertical focusable=#false max-height="{max(1, $env.vh - 2 * $space.sm)}" {
+            box part=panel flex-direction=column flex-shrink=0 align-items=start gap=$space.lg {
+            viewport id=color-picker-sv part=plane class=studio-color-plane interactive=#true focusable="{picker_view != null}" \
+                disabled="{read_only && picker_view == null}" cursor=crosshair aria-label="Saturation and value" {
                 custom id=color-picker-sv-material part=sv-material material="{sv_material}" \
-                    width="100%" height="100%" material-param.float.0="{plane_hue}" pointer-filter=ignore-tree
+                    width="100%" height="100%" material-param.float.0="{picker_view.hue ?? plane_hue}" pointer-filter=ignore-tree
                 box id=color-picker-cursor part=sv-cursor class=studio-color-cursor position=absolute \
-                    inset-left="{cursor_x}" inset-top="{cursor_y}" pointer-filter=ignore-tree
+                    inset-left="{picker_view.plane_x ?? cursor_x}" inset-top="{picker_view.plane_y ?? cursor_y}" pointer-filter=ignore-tree
             }
             slider id=color-picker-hue part=hue width=234 height=24 align-items=center direction=ltr \
-                min=0 max=360 step=1 bind:value="{h}" disabled="{read_only}" autofocus=#true aria-label="Hue" {
+                min=0 max=360 step=1 bind:value="{h}" disabled="{read_only}" autofocus=#true aria-label="Hue" \
+                display="{picker_view == null ? 'flex' : 'none'}" {
                 box id=hue-track part=track class=studio-color-hue-track {
                     custom id=color-picker-hue-material material="{sv_material}" width="100%" height="100%" \
                         material-param.float.4=1.0 pointer-filter=ignore-tree
                 }
                 box id=hue-thumb part=thumb class=studio-color-hue-thumb position=absolute
             }
-            box width=239 gap=$space.sm {
+            box id=picker-hue part=hue-track class=studio-color-hue-track focusable=#true aria-label="Hue" \
+                display="{picker_view == null ? 'none' : 'flex'}" {
+                custom material="{sv_material}" width="100%" height="100%" material-param.float.4=1.0 pointer-filter=ignore-tree
+                box class=studio-color-hue-thumb position=absolute inset-left="{picker_view.hue_x}" pointer-filter=ignore-tree
+            }
+            box id=picker-alpha part=alpha-track class=studio-color-hue-track focusable=#true aria-label="Opacity" \
+                display="{picker_view == null || !has_alpha ? 'none' : 'flex'}" {
+                box class=studio-color-hue-thumb position=absolute inset-left="{picker_view.alpha_x}" pointer-filter=ignore-tree
+            }
+            box width=239 gap=$space.sm display="{picker_view == null ? 'flex' : 'none'}" {
                 use ScrubNumber id=color-picker-h target="{h}" label=H accessible_name="Hue in degrees" \
                     min=0 max=360 step=1 precision=0 drag_speed=1 feedback=#false disabled="{read_only}" width=79
                 use ScrubNumber id=color-picker-s target="{s}" label=S accessible_name="Saturation" \
@@ -125,7 +189,7 @@ export template ColorPickerPopover {
                 use ScrubNumber id=color-picker-v target="{v}" label=V accessible_name="Value" \
                     min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" width=75
             }
-            box width=239 gap=$space.sm {
+            box width=239 gap=$space.sm display="{picker_view == null ? 'flex' : 'none'}" {
                 use ScrubNumber id=color-picker-r target="{r}" label=R accessible_name="sRGB red" \
                     min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" compact=#true width=56
                 use ScrubNumber id=color-picker-g target="{g}" label=G accessible_name="sRGB green" \
@@ -139,11 +203,14 @@ export template ColorPickerPopover {
             box width=239 gap=$space.lg align-items=center {
                 text "Hex" id=hex-label class=studio-color-label
                 text_input id=color-picker-hex part=hex class=studio-color-hex bind:value="{hex}" commit=enter \
-                    labelled-by="#hex-label" described-by="#hex-feedback" aria-invalid="{hex_invalid}" \
-                    placeholder="{mixed ? 'Mixed colors' : '#RRGGBB'}" disabled="{read_only}"
+                    labelled-by="#hex-label" described-by="#hex-feedback" aria-invalid="{hex_invalid || picker_view.invalid_part == 'hex'}" \
+                    placeholder="{mixed ? 'Mixed colors' : '#RRGGBB'}" disabled="{read_only && picker_view == null}"
             }
-            if "{hex_invalid}" id=hex-error-visible {
+            if "{hex_invalid || picker_view.invalid_part == 'hex'}" id=hex-error-visible {
                 text id=hex-feedback part=feedback class=studio-color-error value="Enter #RRGGBB or #RRGGBBAA."
+            }
+            if "{picker_view != null}" id=picker-palette {
+                use ColorPickerPalette id=palette picker_view="{picker_view}" swatches="{picker_swatches}" sample_scope="{sample_scope}"
             }
             }
         }
