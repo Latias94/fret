@@ -12,12 +12,20 @@ Register `CustomTagSpec::new("timeline", &[])` when compiling the blueprint. See
 `key_time` path in `DataStore`, then pass its `PathId` and current value to the controller. Create
 one controller per tree and enable `MountOptions::track_changes` on the mount.
 
-```kdl
-extern key_time f64
+```fret
+@fret(1)
+extern key_time: Number
 template Timeline {
-    timeline id=track width=200 height=100 bg="#202630"
+    timeline &track {
+        key: "track"
+        width: 200px
+        height: 100px
+        bg: #202630
+    }
 }
 ```
+
+The descriptor grants the track its layout and paint properties. `&track` is lexical and `key: "track"` supplies the public lookup and retained identity. [Component boundaries](fret-language-spec.md#32-component-boundaries-and-control-ports)
 
 After the initial mount, take its `MountDelta` and attach a `ViewPanner` for each spawned
 `timeline` node. The integration test calls `MountedBlueprint::take_delta` after mounting,
@@ -62,7 +70,7 @@ feed it to the controller for painting.
 
 ## Reload and retire
 
-A color-only reload keeps the explicit track ID, tag and write contract. The resulting property
+A color-only reload keeps the public track key, tag and write contract. The resulting property
 delta reuses the same `NodeId`, so attachment keeps the pan, zoom and drag in progress. When a delta
 reports `sessions_reset`, cancel the affected gesture before rebinding and keep the retained view.
 Remove the entries in `removed`, including those reported by `MountedBlueprint::unmount`. The core
@@ -84,7 +92,7 @@ pipeline and passes its `MaterialId` to the painter. `Painter2D::emit_material` 
 vertex-pulling pipeline with triangle payloads. For an external renderer that needs to draw in
 paint order, emit `DrawCmd::RenderSlot` and handle its ID in `render_screen_with_slots` or
 `render_with_projection_and_slots`. A slot runs in the root pass and receives a physical scissor.
-[Renderer contracts](contracts.md) · [Slot recording example](../crates/fret-host/examples/phantom_hud/gpu.rs)
+[Renderer contracts](contracts.md) | [Slot recording example](../crates/fret-host/examples/phantom_hud/gpu.rs)
 
 ### Batch animated graph wires
 

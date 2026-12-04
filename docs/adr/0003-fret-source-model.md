@@ -1,4 +1,4 @@
-# ADR-0003: One Declarative KDL v2 Source Model
+# ADR-0003: Select the Source Grammar Before Linking
 
 - **Status**: Accepted
 - **Date**: 2026-12-04
@@ -11,18 +11,21 @@
 
 ## Decision Outcome
 
-Use KDL v2 `.fret` modules as the declarative source for authored UI. Modules
-describe nodes, templates and slots, conditional and keyed composition, styles,
-and bindings. The [language specification](../fret-language-spec.md) owns their syntax.
+`@fret(1)` selects the grammar before any module item is parsed. `fret-syntax`
+constructs a lossless CST from bytes and limits alone. For an unknown revision,
+tools can index and save the token tree, while strict compilation rejects it.
+[Language specification](../fret-language-spec.md)
 
-Imports compose modules; aliases qualify imported names. Templates and styles
-are file-private by default and cross file boundaries through explicit exports.
-Authors can declare host paths and actions with `extern` and `action`.
+`fret-data` links the pinned module graph and effective tag descriptors, including
+`CONTROL_TAGS` and host registrations. `schema: 1` identifies the descriptor JSON
+shape. An import brings the public declarations into local scope. `export import`
+republishes that closure, preserving namespace, projection and order.
 
-`fret-data` compiles and validates modules against the same schema used for
-mounting. Tooling uses that schema and the module's declared host interface.
-Built-in controls enter through `CONTROL_TAGS` and attach behavior through
-`BaseRuntime`; custom tags extend the same model through registration.
+Lower the checked graph to span-free, revision-erased `CompiledIr`. Keep physical
+source locations in a separate optional `DebugMap`. A shipping `.fretb` loader
+checks section bounds, digests, manifest pins, behavior registrations and current
+grants, and verifies derived proofs before mount. The shipping contract requires zero source parsing and a loader dependency
+graph independent of `fret-syntax`.
 
 The mounted blueprint owns its authored structure and bound properties. Hosts
 update bound values through `DataStore` and attach Rust-owned content through
@@ -35,6 +38,6 @@ dedicated containers. See [Core Contracts](../contracts.md) for mount ownership.
 
 ## Considered Options
 
-- **KDL v2 modules (Chosen)**: A single data model supports source distribution, validation, and retained mounting.
+- **Revision-selected source modules (Chosen)**: A single data model supports source distribution, validation, and retained mounting.
 - **Rust builders or RSX as the primary source (Rejected)**: They integrate with Rust types directly but tie routine content changes to compiling host code.
 - **HTML and CSS compatibility frontend (Rejected)**: Familiar syntax would introduce a second semantic model whose behavior would have to be reconciled with Fret's runtime.

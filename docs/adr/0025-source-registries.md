@@ -24,6 +24,12 @@ Import mode preserves package references. Copy mode rewrites them into editable 
 sources. Record the resolved packages, checksums, and import mappings in the lockfile.
 Preserve local edits on reinstall unless the caller explicitly requests replacement.
 
+A package entry uses `export import` to expose the public closure of component
+modules, preserving their projection, effective layer and source order. Style facts
+remain private to their defining projection. A library cannot export a rule in
+`overrides`. Keep catalog-only `@story` dependencies outside production imports,
+installation, embedded assets and generated host bindings. [Module linking](../fret-language-spec.md#31-symbols-types-and-values)
+
 Installed sources go through the ordinary compiler and validated reload path. Skins
 wire semantic parts and ports to the same headless controllers used by local sources.
 See the [core contracts](../contracts.md) for package resolution and runtime attachment,

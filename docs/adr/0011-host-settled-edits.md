@@ -37,8 +37,9 @@ sink applies the edit atomically and returns canonical values or a structured
 rejection that preserves the draft. The host owns the Undo history of accepted
 domain changes.
 
-Treat visual masking and data privacy separately. Trusted Rust code can read a
-secret draft for submission; public projections and submit intents redact the
+Treat visual masking and data privacy separately. A granted submit route issues a one-shot
+receipt tied to the exact draft, occupant, transaction and privacy generation.
+The trusted recipient claims and revalidates the receipt before reading the draft; public projections and submit intents redact the
 secret value. See [ADR-0012](0012-skin-agnostic-controls.md) for the controller
 protocol and [Core Contracts](../contracts.md) for publication, settlement, and
 privacy guarantees.

@@ -18,6 +18,12 @@ start, the tree withdraws input and semantic eligibility, releases affected
 capture, and reconciles focus with the remaining live scope. An exiting modal
 releases its input shield at the same boundary.
 
+Preflight the proposed structure, routes, controller preparations and physical
+resource reservations before retiring any owner. At a single commit point install
+the admitted layout, settle focus and publish tree, store and routes together.
+An exit track in a `choreography` retains only its retiring generation's paint.
+A portal transfer invalidates old hit and focus receipts. [Portal and Presence](../fret-language-spec.md#36-portal-input-presence-and-privacy)
+
 Settle structural and open-state changes before applying ordinary payload
 bindings, so a close and payload clear in the same batch preserve the last
 valid presentation on the first exit frame. Retain paint while exit motion runs.

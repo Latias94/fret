@@ -29,6 +29,12 @@ the latest observed value retains precedence. Compatible local ports preserve
 edited values and refresh authored defaults while pristine. See
 [ADR-0011](0011-host-settled-edits.md) for edit settlement.
 
+A port bound with `<=>?` carries the supply bit and any live writer. Omission,
+a supplied null and a connected null can therefore produce different edit routes
+for the same display. `<=>` requires a writable target. Replacing the winner
+revokes the previous writer before publishing the new route.
+[Component boundaries](../fret-language-spec.md#32-component-boundaries-and-control-ports)
+
 Snapshot initialized public source values, and apply compatible values on
 hydration through ordinary change notifications. See [Core Contracts](../contracts.md)
 for write permissions and snapshot scope.

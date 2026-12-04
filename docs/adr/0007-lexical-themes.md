@@ -11,12 +11,13 @@
 
 ## Decision Outcome
 
-The presenting surface supplies shared environment values through `$env`,
-including effective color scheme and contrast. Trusted mounts select the
+The presenting surface supplies shared environment values through queries such as
+`$(env.color-scheme)`. Trusted mounts select the
 matching palette and contrast layers, then apply their explicit theme layers
 in order. Density is a named layer for metrics and can vary by mount or subtree.
 
-Resolve tokens first in the applicable import namespace. Within that scope,
+An `@tokens` block declares typed exports or overrides a token in a locked
+projection. Resolve `$(app::accent.primary)` in the `app` namespace. Within that scope,
 search the nearest inline declaration, named subtree themes from inner to
 outer, active mount layers, and package defaults. Evaluate reactive token
 expressions where they were declared and update their readers when they change.

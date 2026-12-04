@@ -16,6 +16,11 @@ Solve with Taffy against the retained tree's topology and layout inputs. The tre
 owns the authoritative layout state and logical geometry for each retained node.
 Layout results serve paint, hit testing, and semantic geometry.
 
+The built-in `row`, `col`, `grid` and `spacer` tags supply defaults on one box.
+A static `display: "contents"` group preserves its logical owner and splices
+children into layout order. Only its children contribute boxes and hit geometry.
+Resolve mixed-unit `Length::Calc` values against the property's layout basis.
+
 Invalidate affected layout dependencies when structure, style, intrinsic size,
 or constraints change; reuse valid results for unaffected work. Verify the
 incremental solve against a clean-cache full solve for the same retained inputs
