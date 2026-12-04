@@ -623,7 +623,7 @@ impl Commands<'_> {
                     .and_then(|id| self.list.quad_paint(id))
                     .and_then(|paint| paint.decoration)
                     .and_then(|id| self.list.decoration(id))
-                    .map_or((0.0, 0.0), |decoration| {
+                    .map_or((0.0, None), |decoration| {
                         quad_outsets(
                             [decoration.ring_width, decoration.ring_offset],
                             decoration.ring_color.a,
@@ -639,7 +639,7 @@ impl Commands<'_> {
                 let body = projected(bounds, shadow + fringe)
                     .expand(2.0 * pixel)
                     .intersect(clip);
-                if ring > 0.0 {
+                if let Some(ring) = ring {
                     // Focus rings may escape the node's ancestor clip.
                     return body.union(projected(bounds, ring + fringe).expand(3.0 * pixel));
                 }

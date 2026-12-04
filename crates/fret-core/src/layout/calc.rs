@@ -127,23 +127,26 @@ enum Op {
     Clamp,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dimension {
+    Scalar,
+    Length,
+}
+
 impl Expression {
     fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        if !["calc(", "min(", "max(", "clamp("]
+        let function = ["calc(", "min(", "max(", "clamp("]
             .iter()
-            .any(|prefix| text.starts_with(prefix))
-        {
-            return None;
-        }
+            .any(|prefix| text.starts_with(prefix));
         let mut parser = Parser {
             rest: text,
             ops: Vec::new(),
             units: UnitFlags::empty(),
             percent: false,
         };
-        parser.primary(0)?;
-        parser.rest.trim().is_empty().then(|| Self {
+        parser.expression(0, 0)?;
+        (parser.rest.trim().is_empty() && (function || parser.ops.len() > 1)).then(|| Self {
             ops: parser.ops.into_boxed_slice(),
             units: parser.units,
             percent: parser.percent,
@@ -170,7 +173,10 @@ impl Expression {
                     let upper = stack.pop().expect("compiled upper bound");
                     let preferred = stack.pop().expect("compiled preferred value");
                     let lower = stack.pop().expect("compiled lower bound");
-                    lower.max(preferred.min(upper))
+                    if lower > upper {
+                        return 0.0;
+                    }
+                    preferred.clamp(lower, upper)
                 }
                 _ => {
                     let right = stack.pop().expect("compiled right operand");
@@ -216,56 +222,65 @@ impl Parser<'_> {
         (self.ops.len() < 128).then(|| self.ops.push(op))
     }
 
-    fn expression(&mut self, depth: u8, precedence: u8) -> Option<()> {
-        self.primary(depth)?;
+    fn expression(&mut self, depth: u8, precedence: u8) -> Option<Dimension> {
+        use Dimension::Scalar;
+        let mut left = self.primary(depth)?;
         loop {
-            let (op, next) = match self.rest.trim_start().as_bytes().first()? {
-                b'+' => (Op::Add, 1),
-                b'-' => (Op::Subtract, 1),
-                b'*' => (Op::Multiply, 2),
-                b'/' => (Op::Divide, 2),
-                _ => return Some(()),
+            let (op, next) = match self.rest.trim_start().as_bytes().first() {
+                Some(b'+') => (Op::Add, 1),
+                Some(b'-') => (Op::Subtract, 1),
+                Some(b'*') => (Op::Multiply, 2),
+                Some(b'/') => (Op::Divide, 2),
+                _ => return Some(left),
             };
             if next < precedence {
-                return Some(());
+                return Some(left);
             }
             self.rest = &self.rest.trim_start()[1..];
-            self.expression(depth + 1, next + 1)?;
+            let right = self.expression(depth + 1, next + 1)?;
+            left = match (op, left, right) {
+                (Op::Add | Op::Subtract, left, right) if left == right => left,
+                (Op::Multiply, Scalar, operand) | (Op::Multiply | Op::Divide, operand, Scalar) => {
+                    operand
+                }
+                _ => return None,
+            };
             self.push(op)?;
         }
     }
 
-    fn primary(&mut self, depth: u8) -> Option<()> {
+    fn primary(&mut self, depth: u8) -> Option<Dimension> {
         (depth < 32).then_some(())?;
         if self.take("+") {
             return self.primary(depth + 1);
         }
         if self.take("-") {
-            self.primary(depth + 1)?;
-            return self.push(Op::Negate);
+            let dimension = self.primary(depth + 1)?;
+            self.push(Op::Negate)?;
+            return Some(dimension);
         }
         if self.take("calc(") || self.take("(") {
-            self.expression(depth + 1, 0)?;
-            return self.take(")").then_some(());
+            let dimension = self.expression(depth + 1, 0)?;
+            return self.take(")").then_some(dimension);
         }
         for (prefix, op) in [("min(", Op::Min), ("max(", Op::Max), ("clamp(", Op::Clamp)] {
             if !self.take(prefix) {
                 continue;
             }
-            self.expression(depth + 1, 0)?;
+            let dimension = self.expression(depth + 1, 0)?;
             if matches!(op, Op::Clamp) {
                 for _ in 0..2 {
                     self.take(",").then_some(())?;
-                    self.expression(depth + 1, 0)?;
+                    (self.expression(depth + 1, 0)? == dimension).then_some(())?;
                 }
                 self.push(op)?;
             } else {
                 while self.take(",") {
-                    self.expression(depth + 1, 0)?;
+                    (self.expression(depth + 1, 0)? == dimension).then_some(())?;
                     self.push(op)?;
                 }
             }
-            return self.take(")").then_some(());
+            return self.take(")").then_some(dimension);
         }
         let (number, unit, rest) = number_unit(self.rest)?;
         let length = numeric_length(number, unit)?;
@@ -278,7 +293,12 @@ impl Parser<'_> {
             _ => {}
         }
         self.rest = rest;
-        self.push(Op::Value(length))
+        self.push(Op::Value(length))?;
+        Some(if unit.is_empty() {
+            Dimension::Scalar
+        } else {
+            Dimension::Length
+        })
     }
 }
 

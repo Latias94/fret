@@ -1,4 +1,8 @@
-use crate::{NodeId, UiTree, semantics::SemanticsFlags, spatial::TransformSpace, tree::accessors};
+use super::RoutingReason;
+use crate::{
+    NodeId, PointerFilter, UiTree, semantics::SemanticsFlags, spatial::TransformSpace,
+    tree::accessors,
+};
 use fret_render::Rect;
 use smallvec::SmallVec;
 
@@ -20,7 +24,36 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, Option<NodeId>) {
-        self.layer_hit_with_menu_filter::<INSPECT>(root, point, filter, None)
+        self.layer_hit_with_menu_filter::<INSPECT, false>(root, point, filter, None, &|_, _| {})
+    }
+
+    pub(super) fn dispatch_hit<const TRACE: bool>(
+        &mut self,
+        root: NodeId,
+        point: [f32; 2],
+        filter: Option<&HitFilter<'_>>,
+    ) -> (Option<NodeId>, Option<NodeId>) {
+        if TRACE {
+            let block = std::cell::Cell::new(None);
+            let picked = self.layer_hit_with_menu_filter::<false, true>(
+                root,
+                point,
+                filter,
+                None,
+                &|id, reason| {
+                    if block.get().is_none() {
+                        block.set(Some((id, reason)));
+                    }
+                },
+            );
+            self.trace_hit_path(root, picked.0);
+            if let Some((id, reason)) = block.get() {
+                self.trace_decision(reason, Some(id), None);
+            }
+            picked
+        } else {
+            self.layer_hit::<false>(root, point, filter)
+        }
     }
 
     pub(super) fn hit_below_menu(
@@ -31,16 +64,23 @@ impl UiTree {
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
         let menu_group = self.layers().menu_group(shield)?;
-        self.layer_hit_with_menu_filter::<false>(root, point, filter, Some(menu_group))
-            .0
+        self.layer_hit_with_menu_filter::<false, false>(
+            root,
+            point,
+            filter,
+            Some(menu_group),
+            &|_, _| {},
+        )
+        .0
     }
 
-    fn layer_hit_with_menu_filter<const INSPECT: bool>(
+    fn layer_hit_with_menu_filter<const INSPECT: bool, const TRACE: bool>(
         &self,
         root: NodeId,
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
         skipped_menu: Option<NodeId>,
+        blocked: &impl Fn(NodeId, RoutingReason),
     ) -> (Option<NodeId>, Option<NodeId>) {
         if !point.into_iter().all(f32::is_finite)
             || self.surface_mapping(root).is_some_and(|mapping| {
@@ -60,7 +100,7 @@ impl UiTree {
                 })
             })
         };
-        let hit = |id| self.hit_branch_in::<INSPECT>(id, point, filter, scope);
+        let hit = |id| self.hit_branch_in::<INSPECT, TRACE>(id, point, filter, scope, blocked);
         let modal = if INSPECT {
             None
         } else {
@@ -109,15 +149,16 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
-        self.hit_branch_in::<INSPECT>(root, point, filter, None)
+        self.hit_branch_in::<INSPECT, false>(root, point, filter, None, &|_, _| {})
     }
 
-    fn hit_branch_in<const INSPECT: bool>(
+    fn hit_branch_in<const INSPECT: bool, const TRACE: bool>(
         &self,
         root: NodeId,
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
         scope: Option<NodeId>,
+        blocked: &impl Fn(NodeId, RoutingReason),
     ) -> Option<NodeId> {
         enum Visit {
             Branch(NodeId, Rect, TransformSpace),
@@ -163,7 +204,7 @@ impl UiTree {
                     continue;
                 }
                 Visit::Target(id, local, bounds) => {
-                    if self.hit_target::<INSPECT>(id, local, bounds, filter) {
+                    if self.hit_target::<INSPECT, TRACE>(id, local, bounds, filter, blocked) {
                         return Some(id);
                     }
                     continue;
@@ -175,6 +216,14 @@ impl UiTree {
             } else {
                 !eligibility.is_pointer_branch()
             } {
+                if TRACE
+                    && self.styles.flags[id].pointer_filter == PointerFilter::IgnoreTree
+                    && world
+                        .unproject(point)
+                        .is_some_and(|[x, y]| bounds.contains(x, y))
+                {
+                    blocked(id, RoutingReason::PointerFilter);
+                }
                 continue;
             }
             let layout_point = world.unproject(point);
@@ -188,9 +237,18 @@ impl UiTree {
                         .is_some_and(|polygon| polygon.contour().contains(point))
                 })
             {
+                if TRACE && layout_point.is_some_and(|[x, y]| bounds.contains(x, y)) {
+                    blocked(id, RoutingReason::Clip);
+                }
                 continue;
             }
             let origin = [bounds.x, bounds.y];
+            if TRACE
+                && self.styles.flags[id].pointer_filter == PointerFilter::IgnoreSelf
+                && layout_point.is_some_and(|[x, y]| bounds.contains(x, y))
+            {
+                blocked(id, RoutingReason::PointerFilter);
+            }
             if scope_path.is_empty()
                 && (INSPECT || eligibility.is_pointer_hittable())
                 && let Some(layout_point) = layout_point
@@ -204,6 +262,9 @@ impl UiTree {
                     shape.resolve(self.space_snap(root, world)).contains(point)
                 })
             }) {
+                if TRACE && !self.children(id).is_empty() {
+                    blocked(id, RoutingReason::Clip);
+                }
                 continue;
             }
             let space = self.child_space(id, world);
@@ -230,12 +291,13 @@ impl UiTree {
         None
     }
 
-    fn hit_target<const INSPECT: bool>(
+    fn hit_target<const INSPECT: bool, const TRACE: bool>(
         &self,
         id: NodeId,
         local: [f32; 2],
         bounds: Rect,
         filter: Option<&HitFilter<'_>>,
+        blocked: &impl Fn(NodeId, RoutingReason),
     ) -> bool {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return false;
@@ -261,7 +323,14 @@ impl UiTree {
         } else {
             inside && rounded_hit(corners, size, local)
         };
-        hit && filter.is_none_or(|filter| filter(id, local))
+        if !hit {
+            return false;
+        }
+        let accepted = filter.is_none_or(|filter| filter(id, local));
+        if TRACE && !accepted {
+            blocked(id, RoutingReason::PointerFilter);
+        }
+        accepted
     }
 }
 

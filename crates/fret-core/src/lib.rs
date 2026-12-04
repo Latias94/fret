@@ -32,9 +32,10 @@ pub use input::{
     GamepadAxis, GestureSlop, HapticKind, HitFilter, InputEvent, InputOrigin, InputResponse,
     InputSample, KeyBinding, KeyChord, KeyCode, KeyRoutePolicy, KeyStroke, Keymap, LockOwner,
     Modifiers, NavDirection, PendingKeyChord, PhysicalKey, PointerButton, PointerId, Ray3,
-    ScrollPhase, SeatId, ShortcutPlatform, ShortcutStroke, SurfaceOrigin, TransactionId, UiAction,
-    UiCue, UndoPolicy, ValueEdit, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit,
-    WorldUiPanel, WorldUiQuad, WriteBinding,
+    RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry, ScrollCandidate,
+    ScrollDecision, ScrollPhase, SeatId, ShortcutPlatform, ShortcutStroke, SurfaceOrigin,
+    TransactionId, UiAction, UiCue, UndoPolicy, ValueEdit, WorldPointerRouter, WorldPointerTarget,
+    WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use resource::{ResourceStatus, TextureResolution, TextureResource};

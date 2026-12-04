@@ -1,6 +1,6 @@
 use super::{
     ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, CueTrigger, HitFilter,
-    InputEvent, InputPath, InputResponse, KeyCode, KeyStroke, NavDirection, SeatId,
+    InputEvent, InputPath, InputResponse, KeyCode, KeyStroke, NavDirection, RoutingReason, SeatId,
 };
 use crate::EventKind;
 use crate::{
@@ -210,7 +210,7 @@ impl UiTree {
         true
     }
 
-    pub(super) fn dispatch_keys(
+    pub(super) fn dispatch_keys<const TRACE: bool>(
         &mut self,
         root: NodeId,
         event: InputEvent,
@@ -223,13 +223,22 @@ impl UiTree {
         let primary = seat == SeatId::PRIMARY;
         let available = self.is_available(root);
         let window_focused = self.window_has_focus(root);
+        if TRACE {
+            self.trace_hit_path(root, self.focused_for_seat(seat));
+        }
         if matches!(event, KeyDown { .. } | KeyUp { .. }) && !(available && window_focused) {
+            if TRACE {
+                self.trace_decision(RoutingReason::WindowInactive, Some(root), None);
+            }
             return InputResponse::default();
         }
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
             self.set_input_modifiers(stroke.modifiers);
         }
         if let Some(response) = self.route_ime_ownership(root, &event) {
+            if TRACE {
+                self.trace_decision(RoutingReason::ImePreedit, response.target, response.target);
+            }
             return response;
         }
         if self.owns_dismiss_key(root, &event) {
@@ -264,6 +273,12 @@ impl UiTree {
         if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
             self.route(root, id, path);
         }
+        if TRACE
+            && target.is_none()
+            && let Some(scope) = scope
+        {
+            self.trace_decision(RoutingReason::ModalTrap, Some(scope), path.first().copied());
+        }
         let editor = target
             .filter(|_| primary)
             .and_then(|id| self.selection_edit(id));
@@ -274,6 +289,9 @@ impl UiTree {
             && matches!(event, KeyDown { .. } | KeyUp { .. })
             && let Some(intercepted) = self.capture_route(path, CaptureIntercept::KEY, source)
         {
+            if TRACE {
+                self.trace_decision(RoutingReason::Capture, Some(intercepted), Some(intercepted));
+            }
             if matches!(event, KeyDown { .. }) {
                 self.cancel_key_chord(root);
             }

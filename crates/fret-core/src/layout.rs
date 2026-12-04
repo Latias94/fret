@@ -14,9 +14,9 @@ use taffy::{MaybeResolve, compute_leaf_layout, compute_root_layout};
 
 pub use taffy::geometry::{Rect as Edges, Size};
 pub use taffy::prelude::{
-    AlignItems, AlignSelf, AvailableSpace, Display, FlexDirection, FlexWrap, JustifyContent,
+    AlignItems, AlignSelf, AvailableSpace, FlexDirection, FlexWrap, JustifyContent,
 };
-pub use taffy::style::{Direction, Overflow};
+pub use taffy::style::Direction;
 
 use crate::semantics::A11yChanges;
 use crate::text::{
@@ -72,10 +72,16 @@ pub(crate) mod scroll;
 mod solve;
 use solve::{
     Children, LayoutCaches, LayoutNode, PostState, ResolvedStyles, RevealBox, Solve, StyleLease,
-    cap_sizes, children_of, has_enclosing_solve, taffy_id,
+    cap_sizes, children_of, gutters, has_enclosing_solve, taffy_id,
 };
 
 records! {
+    #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    /// The retained node's box generation and child layout.
+    pub enum Display { #[default] Flex, Grid, None, Contents }
+    #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    /// Overflow policy for one axis. `Auto` reserves a gutter only when needed.
+    pub enum Overflow { #[default] Visible, Clip, Hidden, Scroll, Auto }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     /// Positions a node relative to its parent or the viewport for a root.
     pub enum Position { #[default] Relative, Absolute, Sticky, }
@@ -111,6 +117,16 @@ records! {
     }
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     pub struct InlineEdgePrecedence(u8);
+}
+
+impl Display {
+    pub const DEFAULT: Self = Self::Flex;
+}
+
+impl Overflow {
+    pub fn is_scroll_container(self) -> bool {
+        matches!(self, Self::Hidden | Self::Scroll | Self::Auto)
+    }
 }
 
 pub(crate) const DEFAULT_ROOT_FONT_SIZE: f32 = 16.0;
@@ -310,6 +326,10 @@ impl UiTree {
                 .then(|| self.parent(node))
                 .flatten();
             scratch.spawn(node, parent);
+            if self.styles.flags[node].auto_scroll_axes().contains(&true) {
+                scratch.nodes[node].measured.scrollbar_size =
+                    self.layout.nodes[node].measured.scrollbar_size;
+            }
             scratch.invalidate(node, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
         }
         for parent in self.node_ids() {
@@ -584,9 +604,19 @@ impl StyleColumns {
         id: NodeId,
         direction: Direction,
         viewport: ViewportMetrics,
+        auto_gutters: [bool; 2],
     ) -> (Style, UnitFlags) {
         let layout = &self.layout[id];
         let flags = &self.flags[id];
+        if flags.display == Display::Contents {
+            return (
+                Style {
+                    direction,
+                    ..Style::DEFAULT
+                },
+                UnitFlags::empty(),
+            );
+        }
         let units = Cell::default();
         let context = LengthContext {
             viewport,
@@ -601,6 +631,7 @@ impl StyleColumns {
             height: layout.height.dimension(context),
         };
         let contain = if flags.clip_axes() == [true; 2]
+            && !flags.auto_scroll_axes().contains(&true)
             && self.reveal(id) == [None; 2]
             && layout.width.absolute()
             && layout.height.absolute()
@@ -614,20 +645,6 @@ impl StyleColumns {
         };
         let min_size = limits(layout.min_width, layout.min_height);
         let max_size = limits(layout.max_width, layout.max_height);
-        let scroll_mode = self.scroll_modes.get(id).copied().unwrap_or_default();
-        let overflow = Point {
-            x: flags.overflow_x,
-            y: flags.overflow_y,
-        }
-        .map(|overflow| {
-            if flags.clip_children() && overflow == Overflow::Visible
-                || scroll_mode == ScrollMode::Never && overflow == Overflow::Scroll
-            {
-                Overflow::Hidden
-            } else {
-                overflow
-            }
-        });
         let gap = |axis: &SparseSecondaryMap<NodeId, Length>| {
             percentage(axis.get(id).copied().unwrap_or(layout.gap))
         };
@@ -639,7 +656,7 @@ impl StyleColumns {
         let [padding_order, margin_order, inset_order, _] =
             self.edge_precedence.get(id).copied().unwrap_or_default();
         let [left, right, top, bottom] = self.layout_border(id, direction).sanitized().0;
-        let style = Style {
+        let mut style = Style {
             size,
             direction,
             min_size,
@@ -650,13 +667,11 @@ impl StyleColumns {
                 .copied()
                 .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
             contain,
-            overflow,
-            scrollbar_width: if matches!(scroll_mode, ScrollMode::Always | ScrollMode::Reserve) {
-                12.0
-            } else {
-                0.0
+            display: match flags.display {
+                Display::None => taffy::Display::None,
+                Display::Grid => taffy::Display::Grid,
+                Display::Flex | Display::Contents => taffy::Display::Flex,
             },
-            display: flags.display,
             flex_direction: layout.flex_direction,
             flex_wrap: layout.flex_wrap,
             flex_grow: layout.flex_grow,
@@ -723,7 +738,37 @@ impl StyleColumns {
             },
             ..Style::DEFAULT
         };
+        self.apply_overflow(id, auto_gutters, &mut style);
         (style, units.get())
+    }
+
+    fn apply_overflow(&self, id: NodeId, auto_gutters: [bool; 2], style: &mut Style) {
+        let flags = self.flags[id];
+        let scroll_mode = self.scroll_modes.get(id).copied().unwrap_or_default();
+        let reserved = matches!(scroll_mode, ScrollMode::Always | ScrollMode::Reserve);
+        let [auto_x, auto_y] = flags.auto_scroll_axes();
+        let auto_gutters = [auto_x && auto_gutters[0], auto_y && auto_gutters[1]];
+        let use_gutter = auto_gutters.contains(&true);
+        let overflow = |axis, gutter| match axis {
+            Overflow::Visible if flags.clip_children() => taffy::Overflow::Hidden,
+            Overflow::Visible if auto_x || auto_y => taffy::Overflow::Clip,
+            Overflow::Visible => taffy::Overflow::Visible,
+            Overflow::Clip => taffy::Overflow::Clip,
+            Overflow::Hidden => taffy::Overflow::Hidden,
+            Overflow::Scroll if scroll_mode == ScrollMode::Never || use_gutter && !reserved => {
+                taffy::Overflow::Hidden
+            }
+            Overflow::Scroll => taffy::Overflow::Scroll,
+            Overflow::Auto if scroll_mode != ScrollMode::Never && (reserved || gutter) => {
+                taffy::Overflow::Scroll
+            }
+            Overflow::Auto => taffy::Overflow::Hidden,
+        };
+        style.overflow = Point {
+            x: overflow(flags.overflow_x, auto_gutters[0]),
+            y: overflow(flags.overflow_y, auto_gutters[1]),
+        };
+        style.scrollbar_width = if reserved || use_gutter { 12.0 } else { 0.0 };
     }
 }
 
@@ -746,6 +791,7 @@ const WARM_SCRATCH_CAPACITY: usize = 64;
 pub(crate) struct LayoutState {
     nodes: SecondaryMap<NodeId, LayoutNode>,
     children: Children,
+    flattened: Children,
     caches: LayoutCaches,
     styles: StyleLease,
     roots: FxHashSet<NodeId>,
@@ -789,6 +835,28 @@ struct LayoutScope {
     surface: Option<NodeId>,
     roots: smallvec::SmallVec<[NodeId; 4]>,
     all_roots: bool,
+}
+
+fn flattened_children(
+    children: &Children,
+    styles: &StyleColumns,
+    parent: NodeId,
+) -> impl Iterator<Item = NodeId> {
+    let mut branches: smallvec::SmallVec<[_; 4]> =
+        smallvec::smallvec![children_of(children, parent).iter()];
+    std::iter::from_fn(move || {
+        while let Some(branch) = branches.last_mut() {
+            let Some(&child) = branch.next() else {
+                branches.pop();
+                continue;
+            };
+            if styles.flags[child].display != Display::Contents {
+                return Some(child);
+            }
+            branches.push(children_of(children, child).iter());
+        }
+        None
+    })
 }
 
 impl LayoutScope {
@@ -858,6 +926,11 @@ impl LayoutState {
         id
     }
 
+    fn box_parent(&self, id: NodeId) -> Option<NodeId> {
+        std::iter::successors(self.parent(id), |&node| self.parent(node))
+            .find(|&node| !self.nodes[node].contents)
+    }
+
     fn surface_mut(&mut self, scope: &LayoutScope) -> &mut SurfaceLayout {
         if let Some(id) = scope.surface {
             self.surfaces.entry(id).expect("live surface").or_default()
@@ -914,6 +987,9 @@ impl LayoutState {
             self.styles.remove(id, node.style);
         }
         self.children.remove(id);
+        if !self.flattened.is_empty() {
+            self.flattened.remove(id);
+        }
         self.caches.remove(id);
         self.roots.remove(&id);
         self.pending.remove(&id);
@@ -988,6 +1064,56 @@ impl LayoutState {
         }
     }
 
+    fn sync_contents(&mut self, styles: &StyleColumns, scope: &LayoutScope) {
+        let mut refresh = FxHashSet::default();
+        for (&id, work) in &self.pending {
+            if !scope.includes(&self.nodes, id) {
+                continue;
+            }
+            let contents = styles.flags[id].display == Display::Contents;
+            let entry = &mut self.nodes[id];
+            let previous = entry.contents;
+            if work.style && contents != previous {
+                entry.contents = contents;
+                if contents {
+                    entry.measured = taffy::Layout::new();
+                    self.reveal_natural_boxes.remove(id);
+                } else {
+                    refresh.insert(id);
+                }
+            }
+            if contents || previous {
+                let mut parent = id;
+                while let Some(next) = self.nodes[parent].parent {
+                    parent = next;
+                    if styles.flags[parent].display != Display::Contents {
+                        break;
+                    }
+                }
+                refresh.insert(parent);
+            } else if !self.flattened.is_empty() && self.flattened.contains_key(id) {
+                refresh.insert(id);
+            }
+        }
+        for parent in refresh {
+            let children = children_of(&self.children, parent);
+            if !children
+                .iter()
+                .any(|&child| styles.flags[child].display == Display::Contents)
+            {
+                self.flattened.remove(parent);
+                continue;
+            }
+            let flattened = self
+                .flattened
+                .entry(parent)
+                .expect("live parent")
+                .or_default();
+            flattened.clear();
+            flattened.extend(flattened_children(&self.children, styles, parent));
+        }
+    }
+
     fn sync(
         &mut self,
         styles: &StyleColumns,
@@ -1012,10 +1138,10 @@ impl LayoutState {
                 }
             }
         }
-        let nodes = &mut self.nodes;
         if cold && (self.default_surface.viewport.is_some() || !self.surfaces.is_empty()) {
             // The thread-local style arena was recreated. Repopulate each surface on demand.
-            for (id, entry) in nodes
+            for (id, entry) in self
+                .nodes
                 .iter_mut()
                 .filter(|(_, entry)| entry.style != Default::default())
             {
@@ -1023,6 +1149,8 @@ impl LayoutState {
                 self.pending.entry(id).or_default().style = true;
             }
         }
+        self.sync_contents(styles, scope);
+        let nodes = &mut self.nodes;
         let stack = &mut self.stack;
         stack.clear();
         let pending = &mut self.pending;
@@ -1060,9 +1188,12 @@ impl LayoutState {
             let mut units = if work.style {
                 let entry = &mut nodes[node];
                 let direction = entry.direction.unwrap_or(root_direction);
-                let (mut style, mut units) = styles.to_taffy(node, direction, viewport);
+                let (mut style, mut units) =
+                    styles.to_taffy(node, direction, viewport, gutters(entry.measured));
                 resolved.sync_calc_view(node, styles.calcs.contains_key(node), viewport);
-                if let Some(&sizing) = self.root_sizing.get(node) {
+                if !entry.contents
+                    && let Some(&sizing) = self.root_sizing.get(node)
+                {
                     units |= sizing.apply(
                         &mut style,
                         viewport,
@@ -1071,7 +1202,7 @@ impl LayoutState {
                     );
                 }
                 entry.style = resolved.sync(node, entry.style, style);
-                if styles.reveal(node) == [None; 2] {
+                if entry.contents || styles.reveal(node) == [None; 2] {
                     resolved.remove_reveal(node);
                 }
                 self.caches.contained.remove(node);
@@ -1110,11 +1241,12 @@ impl LayoutState {
                 .keys()
                 .filter(|&id| !styles.reveal_widths.contains_key(id)),
         );
-        for id in reveal_nodes.filter(|&id| scope.includes(nodes, id)) {
-            let parent_axis = nodes[id]
-                .parent
-                .filter(|&parent| styles.flags[parent].display == Display::Flex)
-                .map(|parent| horizontal(styles.layout[parent].flex_direction));
+        for id in reveal_nodes.filter(|&id| !nodes[id].contents && scope.includes(nodes, id)) {
+            let parent_axis =
+                std::iter::successors(nodes[id].parent, |&parent| nodes[parent].parent)
+                    .find(|&parent| !nodes[parent].contents)
+                    .filter(|&parent| styles.flags[parent].display == Display::Flex)
+                    .map(|parent| horizontal(styles.layout[parent].flex_direction));
             if resolved.sync_reveal(id, nodes[id].style, styles.reveal(id), parent_axis) {
                 self.caches.clear(id);
             }
@@ -1268,7 +1400,11 @@ impl UiTree {
 
     /// Content box in layout coordinates before visual transforms and scrolling.
     pub fn content_bounds(&self, id: NodeId) -> Option<Rect> {
-        let layout = self.layout.nodes.get(id)?.measured;
+        let entry = self.layout.nodes.get(id)?;
+        if entry.contents {
+            return None;
+        }
+        let layout = entry.measured;
         Some(inset_rect(
             self.bounds(id)?,
             layout.padding + self.viewport_insets(id),
@@ -1296,7 +1432,11 @@ impl UiTree {
     /// Margin, border, padding, and content boxes in surface coordinates.
     pub fn box_model(&self, id: NodeId) -> Option<BoxModel> {
         let state = &self.layout;
-        let layout = state.nodes.get(id)?.measured;
+        let entry = state.nodes.get(id)?;
+        if entry.contents {
+            return None;
+        }
+        let layout = entry.measured;
         let border = self.bounds(id)?;
         let padding = inset_rect(border, self.viewport_insets(id));
         let boxes = [
@@ -1789,6 +1929,7 @@ fn solve_layout_root(
     let LayoutState {
         nodes,
         children,
+        flattened,
         caches,
         changed,
         root_sizing,
@@ -1796,7 +1937,8 @@ fn solve_layout_root(
         reveal_natural_boxes,
         ..
     } = layout;
-    let parent = nodes[root].parent;
+    let parent = std::iter::successors(nodes[root].parent, |&id| nodes[id].parent)
+        .find(|&id| !nodes[id].contents);
     let sizing = root_sizing.get(root).copied().unwrap_or_default();
     let capped = placement.map(|constraints| {
         let [width, height] = constraints.max;
@@ -1906,27 +2048,49 @@ fn solve_layout_root(
     ) {
         caches.clear(root);
     }
-    let popup = resolved.popup_style(root).map(|style| (root, style));
     let contained = caches.contained.get(root).copied();
-    let mut solve = Solve {
-        nodes,
-        children,
-        styles: resolved,
-        popup,
-        kinds: &tree.kinds,
-        flags: &tree.styles.flags,
-        layout_calcs: &tree.styles.calcs,
-        natural_node: None,
-        natural_boxes: reveal_natural_boxes,
-        caches,
-        changed,
-        measure: &mut leaf,
-        a11y_changes,
-    };
-    if let Some(input) = contained.filter(|_| parent.is_some()) {
-        solve.compute_contained(root, input);
-    } else {
-        compute_root_layout(&mut solve, taffy_id(root), available);
+    let mut gutter_changes = FxHashMap::default();
+    // The correction can reflow content across the threshold again. Publish that correction
+    // without applying another visibility change during this solve.
+    for probe in [true, false] {
+        let popup = resolved.popup_style(root).map(|style| (root, style));
+        let mut solve = Solve {
+            nodes,
+            children,
+            flattened,
+            styles: resolved,
+            popup,
+            kinds: &tree.kinds,
+            flags: &tree.styles.flags,
+            layout_calcs: &tree.styles.calcs,
+            natural_node: None,
+            natural_boxes: reveal_natural_boxes,
+            caches,
+            changed,
+            scroll_modes: &tree.styles.scroll_modes,
+            gutter_changes: probe.then_some(&mut gutter_changes),
+            measure: &mut leaf,
+            a11y_changes,
+        };
+        if let Some(input) = contained.filter(|_| parent.is_some()) {
+            solve.compute_contained(root, input);
+        } else {
+            compute_root_layout(&mut solve, taffy_id(root), available);
+        }
+        if gutter_changes.is_empty() {
+            break;
+        }
+        for (id, gutters) in gutter_changes.drain() {
+            let style = nodes[id].style;
+            nodes[id].style = resolved.update_overflow(id, style, |style| {
+                tree.styles.apply_overflow(id, gutters, style);
+            });
+            let mut next = Some(id);
+            while let Some(id) = next {
+                caches.clear(id);
+                next = (id != root).then_some(nodes[id].parent).flatten();
+            }
+        }
     }
 }
 
@@ -1951,8 +2115,9 @@ fn publish_layout(tree: &mut UiTree, on_layout: &mut impl FnMut(NodeId, bool)) -
         };
         entry.post = PostState::Clean;
         let bounds = layout_rect(entry.measured);
+        let editor = !entry.contents && tree.text_edits.get(id).is_some();
         bounds_changed |= tree.write_local_bounds(id, bounds);
-        on_layout(id, tree.text_edits.get(id).is_some());
+        on_layout(id, editor);
         if tree.scroll_offsets.contains_key(id) {
             tree.reclamp_scroll(id);
         }

@@ -124,6 +124,7 @@ records! {
         rich: Option<Arc<RichText>>, runs: Vec<GlyphRunPaint>, ellipsis: Option<Arc<TextLayout>>,
         content_widths: Option<ContentWidths>,
         intrinsic_sizes: [Option<MeasuredText>; 2], line_width: Option<WidthKey>, cap_trim: Option<CapTrim>,
+        editor_line: Option<EditorLine>,
         glyph_key: Option<(WidthKey, bool)>, glyphs: Vec<PositionedGlyph>,
         reveal_groups: Vec<RevealGroup>, has_reveal_groups: bool,
         probe: Option<ProbeLayout>, layout_bytes: usize,
@@ -188,10 +189,20 @@ impl CachedTextLayout {
             text_x: self.text_x,
             block: self.block(true),
             single_line: self.presentation.single_line,
+            editor_vertical: self
+                .editor_line(&self.layout)
+                .map(|line| line.edit_vertical(self.layout.scale())),
         }
     }
 
+    fn editor_line(&self, layout: &TextLayout) -> Option<EditorLine> {
+        self.editor_line.filter(|_| layout.len() == 1)
+    }
+
     fn block(&self, editing: bool) -> TextBlock {
+        if let Some(line) = self.editor_line(&self.layout) {
+            return line.block;
+        }
         let limit = self.style.max_lines.filter(|_| !editing);
         text_block(&self.layout, line_count(&self.layout, limit), self.cap_trim)
     }
@@ -204,7 +215,10 @@ impl CachedTextLayout {
         snap: Option<PixelSnap>,
         editing: bool,
     ) -> [f32; 2] {
-        let block = if align == TextVerticalAlign::Top && self.cap_trim.is_none() {
+        let block = if align == TextVerticalAlign::Top
+            && self.cap_trim.is_none()
+            && self.editor_line(&self.layout).is_none()
+        {
             TextBlock::default()
         } else {
             self.block(editing)
@@ -273,6 +287,24 @@ struct CapTrim {
     trim_descent: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct EditorLine {
+    baseline: f32,
+    line_bottom: f32,
+    untrimmed_height: f32,
+    block: TextBlock,
+    content_vertical: [f32; 2],
+}
+
+impl EditorLine {
+    fn edit_vertical(self, scale: f32) -> [f32; 2] {
+        [
+            self.content_vertical[0].min(0.0) / scale,
+            self.content_vertical[1].max(self.line_bottom) / scale,
+        ]
+    }
+}
+
 fn text_block(layout: &TextLayout, count: usize, trim: Option<CapTrim>) -> TextBlock {
     let last = || count.checked_sub(1).and_then(|index| layout.get(index));
     let untrimmed = if count == layout.len() {
@@ -310,8 +342,23 @@ struct MeasuredText {
 }
 
 impl MeasuredText {
-    fn new(layout: &TextLayout, width: f32, count: usize, trim: Option<CapTrim>) -> Self {
+    fn new(
+        layout: &TextLayout,
+        width: f32,
+        count: usize,
+        trim: Option<CapTrim>,
+        editor_line: Option<EditorLine>,
+    ) -> Self {
         let scale = layout.scale();
+        if let Some(line) = editor_line.filter(|_| layout.len() == 1) {
+            return Self {
+                size: (width / scale, line.block.height),
+                first_line: Some(FirstLine {
+                    baseline: line.baseline / scale,
+                    block: line.block,
+                }),
+            };
+        }
         let block = text_block(layout, count, trim);
         Self {
             size: (width / scale, block.height),
@@ -402,6 +449,7 @@ struct TextShaper {
     fonts: FontContext,
     fallbacks: fallback::FontFallbacks,
     scratch: LayoutContext<Brush>,
+    editor_reference: TextLayout,
     font_db_rev: u64,
     by_face: FxHashMap<u64, SmallVec<[u32; 1]>>,
     instances: Vec<GlyphFont>,
@@ -424,6 +472,7 @@ impl TextShaper {
                 source_cache: SourceCache::new_shared(),
             },
             scratch: LayoutContext::new(),
+            editor_reference: TextLayout::new(),
             fallbacks: Default::default(),
             font_db_rev: 0,
             #[cfg(test)]
@@ -442,6 +491,7 @@ impl TextShaper {
             .checked_add(1)
             .expect("font revisions exhausted");
         self.ellipses = FxHashMap::default();
+        self.editor_reference.clear();
         self.next_ellipsis_gc = 64;
     }
 
@@ -523,6 +573,35 @@ impl TextShaper {
             ),
             trim_descent,
         })
+    }
+
+    fn measure_editor_reference(
+        &mut self,
+        style: ResolvedTextStyle<'_>,
+        scale: f32,
+        presentation: TextPresentation,
+    ) -> Option<EditorLine> {
+        const REFERENCE_CAP: &str = "H";
+        let mut layout = std::mem::take(&mut self.editor_reference);
+        self.builder(REFERENCE_CAP, style, scale)
+            .build_into(&mut layout, REFERENCE_CAP);
+        layout.break_all_lines(None);
+        let trim = self.cap_trim(&layout, style, presentation);
+        let metrics = layout.get(0).map(|line| {
+            let metrics = line.metrics();
+            EditorLine {
+                baseline: metrics.baseline,
+                line_bottom: metrics.block_max_coord,
+                untrimmed_height: layout.height(),
+                block: text_block(&layout, 1, trim),
+                content_vertical: [
+                    metrics.content_block_min_coord,
+                    metrics.content_block_max_coord,
+                ],
+            }
+        });
+        self.editor_reference = layout;
+        metrics
     }
 
     fn record_reshape(&mut self, key: LayoutKey) {
@@ -713,11 +792,16 @@ impl TextShaper {
         let source = text;
         let text = map.as_ref().map_or(text, |map| map.text());
         let rich = rich.filter(|_| !presentation.is_masked());
-        if entry.font_rev != Some(self.font_db_rev)
+        let style_changed = entry.font_rev != Some(self.font_db_rev)
             || entry.layout.scale() != scale
-            || entry.style() != style
-        {
+            || entry.style() != style;
+        if style_changed {
             entry.ellipsis = None;
+        }
+        if !presentation.single_line {
+            entry.editor_line = None;
+        } else if style_changed || entry.editor_line.is_none() {
+            entry.editor_line = self.measure_editor_reference(style, scale, presentation);
         }
         self.record_reshape(key);
         if let Some(layout) = Arc::get_mut(&mut entry.layout) {
@@ -817,7 +901,7 @@ impl TextShaper {
         }
         let cap_trim = if let Some(layout) = Arc::get_mut(&mut entry.layout) {
             layout.break_all_lines(width.map(f32::from_bits));
-            self.cap_trim(&entry.layout, entry.style(), entry.presentation)
+            self.layout_trim(entry, &entry.layout)
         } else {
             self.reflow_probe(entry, width);
             let probe = entry.probe.take().expect("probe layout");
@@ -844,7 +928,7 @@ impl TextShaper {
                 return (&probe.layout, probe.cap_trim);
             };
             layout.break_all_lines(width.map(f32::from_bits));
-            let cap_trim = self.cap_trim(&entry.layout, entry.style(), entry.presentation);
+            let cap_trim = self.layout_trim(entry, &entry.layout);
             entry.set_line_width(width, cap_trim);
         }
         (&entry.layout, entry.cap_trim)
@@ -865,7 +949,7 @@ impl TextShaper {
                 .take()
                 .map_or_else(|| Box::new((*entry.layout).clone()), |probe| probe.layout);
             layout.break_all_lines(width.map(f32::from_bits));
-            let cap_trim = self.cap_trim(&layout, entry.style(), entry.presentation);
+            let cap_trim = self.layout_trim(entry, &layout);
             entry.probe = Some(ProbeLayout {
                 layout,
                 width,
@@ -875,9 +959,18 @@ impl TextShaper {
         entry.probe.as_ref().expect("probe layout")
     }
 
+    fn layout_trim(&mut self, entry: &CachedTextLayout, layout: &TextLayout) -> Option<CapTrim> {
+        if entry.editor_line(layout).is_some() {
+            None
+        } else {
+            self.cap_trim(layout, entry.style(), entry.presentation)
+        }
+    }
+
     fn measure(&mut self, entry: &mut CachedTextLayout, available: AvailableSpace) -> MeasuredText {
         let scale = entry.layout.scale();
         let limit = entry.style.max_lines;
+        let editor_line = entry.editor_line;
         if let AvailableSpace::Definite(width) = available {
             let width = entry.width_key(Some(width), scale);
             let ellipsis = entry.style.text_overflow.is_ellipsis();
@@ -895,7 +988,7 @@ impl TextShaper {
             if let Some(width) = width.filter(|_| ellipsis) {
                 advance = advance.min(f32::from_bits(width));
             }
-            return MeasuredText::new(layout, advance, count, trim);
+            return MeasuredText::new(layout, advance, count, trim, editor_line);
         }
         let min_content = available == AvailableSpace::MinContent;
         let index = usize::from(!min_content);
@@ -908,7 +1001,7 @@ impl TextShaper {
         let width = if min_content { widths.min } else { widths.max };
         let key = entry.width_key(min_content.then_some(width), 1.0);
         let (layout, trim) = self.probe(entry, key);
-        let size = MeasuredText::new(layout, width, line_count(layout, limit), trim);
+        let size = MeasuredText::new(layout, width, line_count(layout, limit), trim, editor_line);
         entry.intrinsic_sizes[index] = Some(size);
         size
     }
@@ -1249,13 +1342,13 @@ impl TextLayoutCache {
             .flat_map(|(entry, origin)| {
                 entry.layout.lines().map(move |line| {
                     let m = line.metrics();
-                    let [x0, y0, x1, y1] = [
-                        m.inline_min_coord,
-                        m.block_min_coord,
-                        m.inline_max_coord,
-                        m.block_max_coord,
-                    ]
-                    .map(f64::from);
+                    let (top, bottom) = entry
+                        .editor_line(&entry.layout)
+                        .map_or((m.block_min_coord, m.block_max_coord), |line| {
+                            (0.0, line.line_bottom)
+                        });
+                    let [x0, y0, x1, y1] =
+                        [m.inline_min_coord, top, m.inline_max_coord, bottom].map(f64::from);
                     let bounds =
                         logical_rect(&entry.layout, origin, BoundingBox::new(x0, y0, x1, y1));
                     let range = line.text_range();
@@ -1284,7 +1377,15 @@ impl TextLayoutCache {
         let runs = (!entry.presentation.is_masked()).then(|| {
             let [x, y] = entry.projected_origin(tree, id, content);
             let origin = Rect::new(x - outer.x, y - outer.y, content.width, content.height);
-            shape_runs(&entry.text, &entry.layout, origin, entry.map.as_deref())
+            shape_runs(
+                &entry.text,
+                &entry.layout,
+                origin,
+                entry.map.as_deref(),
+                entry
+                    .editor_line(&entry.layout)
+                    .map(|line| line.content_vertical),
+            )
         });
         self.entries.discard_transient();
         runs
@@ -1646,6 +1747,7 @@ impl TextLayoutCache {
         entry.reveal_groups.clear();
         let decoration = entry.style.decoration;
         let styled = entry.rich.is_some() || !decoration.line.is_empty();
+        let editor_line = entry.editor_line(&entry.layout);
         let mut append =
             |glyph_run: GlyphRun<'_, Brush>,
              range: Range<usize>,
@@ -1733,20 +1835,25 @@ impl TextLayoutCache {
                 groups.clear();
                 groups.extend(visual_groups(line).filter(|group| !group.glyphs.is_empty()));
             }
+            let metrics = line.metrics();
+            let baseline = editor_line.map_or(metrics.baseline, |line| line.baseline);
+            let dy = editor_line.map_or(0.0, |_| baseline - metrics.baseline);
             let marker = cut.as_ref().and_then(|cut| {
                 let x = cut.marker_x?;
                 let marker_line = ellipsis?.get(0)?;
-                let y = line.metrics().baseline - marker_line.metrics().baseline;
+                let y = baseline - marker_line.metrics().baseline;
                 marker_line.items().find_map(|item| match item {
                     PositionedLayoutItem::GlyphRun(run) => Some((run, 0..usize::MAX, [x, y])),
                     PositionedLayoutItem::InlineBox(_) => None,
                 })
             });
-            let metrics = line.metrics();
-            let block = [
-                metrics.content_block_min_coord,
-                metrics.content_block_max_coord,
-            ];
+            let block = editor_line.map_or(
+                [
+                    metrics.content_block_min_coord,
+                    metrics.content_block_max_coord,
+                ],
+                |line| line.content_vertical,
+            );
             if let Some(cut) = cut {
                 let marker_source = line.text_range().end;
                 let marker_source = entry
@@ -1770,7 +1877,7 @@ impl TextLayoutCache {
                         let count = run.glyphs().count();
                         let range = part.glyph_range(prior, count);
                         if !range.is_empty() {
-                            append(run, range, [part.dx, 0.0], block, (&groups, prior, None));
+                            append(run, range, [part.dx, dy], block, (&groups, prior, None));
                         }
                         prior += count;
                     }
@@ -1784,7 +1891,7 @@ impl TextLayoutCache {
                         } else {
                             0
                         };
-                        append(run, 0..usize::MAX, [0.0; 2], block, (&groups, prior, None));
+                        append(run, 0..usize::MAX, [0.0, dy], block, (&groups, prior, None));
                         prior += count;
                     }
                 }
@@ -1993,10 +2100,15 @@ fn text_clip_axes(
     entry: &CachedTextLayout,
 ) -> ([bool; 2], bool, bool) {
     let mut axes = tree.styles.clip_axes(id);
-    let trimmed = entry.cap_trim.is_some();
+    let editor_line = entry.editor_line(&entry.layout);
+    let scale = entry.layout.scale();
     let horizontal_overflow =
-        entry.ellipsis.is_some() || entry.layout.full_width() / entry.layout.scale() > bounds.width;
-    let untrimmed_height = entry.layout.height() / entry.layout.scale();
+        entry.ellipsis.is_some() || entry.layout.full_width() / scale > bounds.width;
+    let untrimmed_height =
+        editor_line.map_or_else(|| entry.layout.height(), |line| line.untrimmed_height) / scale;
+    let trimmed = editor_line.map_or(entry.cap_trim.is_some(), |line| {
+        line.block.height < untrimmed_height
+    });
     let vertical_overflow = if trimmed {
         entry.block(tree.text_edit(id).is_some()).height > bounds.height
     } else {

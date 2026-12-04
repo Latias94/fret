@@ -16,6 +16,7 @@ mod keymap;
 mod keys;
 mod pointer;
 mod submenu;
+mod trace;
 mod world;
 
 pub use capture::{CaptureIntercept, CaptureRule};
@@ -33,6 +34,10 @@ pub use hover::CursorResolver;
 pub use keymap::{KeyBinding, KeyChord, KeyRoutePolicy, Keymap, PendingKeyChord, ShortcutStroke};
 pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
 pub use submenu::SafeCorridor;
+pub use trace::{
+    RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry, ScrollCandidate,
+    ScrollDecision,
+};
 pub use world::{
     Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
     WorldUiQuad,
@@ -657,6 +662,7 @@ records! {
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
         shortcut_availability: Option<CommandAvailability>,
+        routing_trace: Option<RoutingTrace>,
         edits: edits::Edits, handlers: edits::Handlers,
         action_origin: Option<(SeatId, NodeId, Option<TransactionId>)>,
         cue_origin: Option<(ChangeSource, SeatId)>,
@@ -1246,11 +1252,18 @@ impl UiTree {
         hover: HoverTracking,
     ) -> InputResponse {
         self.with_input_origin(root, event.seat(), |tree| {
-            tree.route_input(root, event, options, hover)
+            if tree.input.routing_trace.is_some()
+                && let Some(kind) = RoutingEvent::of(&event)
+            {
+                return tree.trace_dispatch(root, kind, event.seat(), |tree| {
+                    tree.route_input::<true>(root, event, options, hover)
+                });
+            }
+            tree.route_input::<false>(root, event, options, hover)
         })
     }
 
-    fn route_input(
+    fn route_input<const TRACE: bool>(
         &mut self,
         root: NodeId,
         event: InputEvent,
@@ -1291,7 +1304,7 @@ impl UiTree {
                     | InputEvent::Cancel { .. }
             );
         let mut response = if let Some(pointer) = pointer {
-            self.pointer(root, pointer, &mut path, filters)
+            self.pointer::<TRACE>(root, pointer, &mut path, filters)
         } else {
             match event {
                 InputEvent::PointerCancel { id } => {
@@ -1345,7 +1358,7 @@ impl UiTree {
                 InputEvent::GamepadAxis { seat, axis, value } => {
                     self.route_gamepad_axis(root, seat, axis, value)
                 }
-                event => self.dispatch_keys(root, event, &mut path, filters.hit),
+                event => self.dispatch_keys::<TRACE>(root, event, &mut path, filters.hit),
             }
         };
         self.input.ancestor_path = path;
