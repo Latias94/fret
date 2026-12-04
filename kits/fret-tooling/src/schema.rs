@@ -530,7 +530,9 @@ pub(crate) fn entry_value(blueprint: &UiBlueprint, entry: &BlueprintEntry) -> Va
             };
             ("literal", value)
         }
-        PropExpr::Expression(value) => ("expression", json!(value.as_str())),
+        PropExpr::Expression(value) | PropExpr::NativeExpression(value) => {
+            ("expression", json!(value.as_str()))
+        }
         PropExpr::Binding(value) => ("binding", json!(value.as_str())),
         PropExpr::Token(value) => (
             "token",

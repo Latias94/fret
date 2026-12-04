@@ -96,7 +96,7 @@ impl Expansion<'_> {
                 }
                 "use" => {
                     let child = scope.child(scope.group.clone());
-                    self.expand_use(scope, child, node, &mut Vec::new(), 2, Some(key))?;
+                    self.expand_use(scope, Box::new(child), node, &mut Vec::new(), 2, Some(key))?;
                 }
                 _ => self.measure_projections(scope, &node.children, key)?,
             }

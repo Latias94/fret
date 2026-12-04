@@ -187,6 +187,7 @@ version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-render",
+ "fret-syntax",
  "rustc-hash",
  "serde",
  "slotmap",
@@ -214,6 +215,10 @@ dependencies = [
  "serde",
  "smallvec",
 ]
+
+[[package]]
+name = "fret-syntax"
+version = "0.2.0"
 
 [[package]]
 name = "fret-test"

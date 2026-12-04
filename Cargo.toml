@@ -52,6 +52,7 @@ ttf-noto-sans = "0.1"
 wgpu = "30.0.2"
 winit = "0.30"
 
+fret-syntax = { version = "0.2.0", path = "crates/fret-syntax" }
 fret-render = { version = "0.2.0", path = "crates/fret-render" }
 fret-core = { version = "0.2.0", path = "crates/fret-core" }
 fret-cpu = { version = "0.2.0", path = "crates/fret-cpu" }

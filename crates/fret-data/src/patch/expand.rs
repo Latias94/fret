@@ -1578,6 +1578,7 @@ impl Expansion<'_> {
         Ok(out)
     }
 
+    #[inline(never)]
     fn template_body(
         &mut self,
         frame: &Scope<'_>,
@@ -1587,17 +1588,17 @@ impl Expansion<'_> {
         probe: Option<&str>,
     ) -> Checked<()> {
         let consumers = self.consumers(frame, nodes)?;
-        let arguments = Scope {
+        let arguments = Box::new(Scope {
             locals: &consumers,
             ..frame.child(frame.group.clone())
-        };
+        });
         let locals = self.instance_locals(&arguments, nodes)?;
-        let mut body = Scope {
+        let mut body = Box::new(Scope {
             locals: &locals.values,
             local_instance: frame.instance.filter(|_| !locals.values.is_empty()),
             slot_sites: Some(nodes),
             ..arguments.child(frame.group.clone())
-        };
+        });
         body.inherit_root_properties(frame);
         body.theme = self.theme_scope(&body, None, nodes)?;
         if depth == 1 {
@@ -1910,26 +1911,38 @@ impl Expansion<'_> {
         {
             return self.expand_body(scope, nodes, out, depth);
         }
+        self.expand_with_context(scope, nodes, out, depth)
+    }
+
+    #[inline(never)]
+    fn expand_with_context(
+        &mut self,
+        scope: &Scope<'_>,
+        nodes: &[Node],
+        out: &mut Vec<Desired>,
+        depth: usize,
+    ) -> Checked<()> {
         let consumers = self.consumers(scope, nodes)?;
-        let local = Scope {
+        let local = Box::new(Scope {
             locals: &consumers,
             ..scope.child(scope.group.clone())
-        };
+        });
         let values = self.providers(&local, nodes)?;
         let context = Context {
             outer: local.context,
             values: &values,
         };
-        let mut lexical = Scope {
+        let mut lexical = Box::new(Scope {
             context: Some(&context),
             skip_named_slots: scope.skip_named_slots,
             row_key: scope.row_key,
-            ..local
-        };
+            ..*local
+        });
         lexical.inherit_root_properties(scope);
         self.expand_body(&lexical, nodes, out, depth)
     }
 
+    #[inline(never)]
     fn expand_body(
         &mut self,
         scope: &Scope<'_>,
@@ -1941,11 +1954,13 @@ impl Expansion<'_> {
             && scope.instance.is_some()
             && scope.theme_links.is_none())
         .then(|| ThemeLinks::new(scope, nodes, scope.skip_named_slots));
-        let linked = links.as_ref().map(|links| Scope {
-            theme_links: Some(links),
-            ..scope.clone()
+        let linked = links.as_ref().map(|links| {
+            Box::new(Scope {
+                theme_links: Some(links),
+                ..scope.clone()
+            })
         });
-        let scope = linked.as_ref().unwrap_or(scope);
+        let scope = linked.as_deref().unwrap_or(scope);
         let mut ordinals = FxHashMap::<&str, usize>::default();
         let row_key = scope.row_key.filter(|_| {
             let mut candidates = nodes.iter().filter(|node| projected_content(node));
@@ -2018,7 +2033,7 @@ impl Expansion<'_> {
                 key: key.unwrap_or_else(|| tag.into()),
             };
             *ordinal += 1;
-            let mut child = scope.child(SmolStr::default());
+            let mut child = Box::new(scope.child(SmolStr::default()));
             if !flow {
                 if let Some(output) = &mut self.measuring_output {
                     *output = true;
@@ -2101,130 +2116,150 @@ impl Expansion<'_> {
                     continue;
                 }
                 _ => {
-                    let projected = scope.project_slot(node.name()?, node.flag("merge-props"));
-                    let is_projected = projected.is_some();
-                    let SlotContent {
-                        caller,
-                        children,
-                        slot,
-                        relays,
-                    } = projected.unwrap_or(SlotContent {
-                        caller: scope,
-                        children,
-                        slot: Some(node),
-                        relays: SmallVec::new(),
-                    });
-                    for relay in relays {
-                        child.group = format_smolstr!(
-                            "{}/relay:{:?}",
-                            child.group,
-                            relay.key().unwrap_or(node.name()?)
-                        );
-                    }
-                    let values = slot_arguments(node)
-                        .filter_map(|entry| Some((use_argument(entry)?, entry)))
-                        .map(|(name, entry)| Ok((slot_alias(slot, name), self.bind(scope, entry)?)))
-                        .collect::<Checked<SmallVec<[_; 2]>>>()?;
-                    child.outer = Some(caller);
-                    child.theme = caller.theme.clone();
-                    child.theme_links = None;
-                    child.instance = self.instance(scope, node, None).or(scope.instance);
-                    child.local_instance = caller.local_instance;
-                    child.slots = caller.slots;
-                    child.component = caller.component;
-                    child.part_forwards = caller.part_forwards;
-                    child.component_file = caller.component_file;
-                    child.component_invocation = caller.component_invocation;
-                    child.context = if is_projected {
-                        scope.slot_context
-                    } else {
-                        scope.context
-                    };
-                    child.slot_context = caller.slot_context;
-                    if values.is_empty() {
-                        child.link_scope = caller.link_scope;
-                    }
-                    child.skip_named_slots = slot.is_none();
-                    child.locals = &values;
-                    child.theme = self.theme_scope(&child, slot, children)?;
-                    child.inherit_root_properties(scope);
-                    let mut merged = SmallVec::<[Forwarded<'_>; 8]>::new();
-                    let mut handlers = SmallVec::<[_; 4]>::new();
-                    let merge = is_projected && node.flag("merge-props");
-                    if merge {
-                        if !self.program.source.native {
-                            let sites = children.iter().filter(|child| {
-                                projected_content(child) && !(slot.is_none() && child.slot_input())
-                            });
-                            let mut sites = sites.peekable();
-                            let root = sites.next();
-                            let span = slot.or(root).map_or(node.span, |root| root.span);
-                            span.ensure(
-                                root.is_some_and(|root| !is_flow(&root.tag) || root.tag == "use")
-                                    && sites.peek().is_none(),
-                                "a `merge-props` slot requires exactly one projected element",
-                            )?;
-                        }
-                        let owner = DeclaringScope {
-                            scope,
-                            inherited_binding: false,
-                        };
-                        merged.extend(scope.merged.iter().copied());
-                        merged.extend(node.entries.iter().filter_map(|entry| {
-                            let field = use_argument(entry)?;
-                            Some((field, entry, owner))
-                        }));
-                        handlers.push((node, scope));
-                        handlers.extend_from_slice(scope.handlers);
-                        child.merged = &merged;
-                        child.handlers = &handlers;
-                    }
-                    let start = out.len();
-                    if node.flag("@slot-anchor") {
-                        node.span.ensure(
-                            scope.anchor_wrapper,
-                            "controller does not enable its trigger wrapper",
-                        )?;
-                        if let Some(output) = &mut self.measuring_output {
-                            *output = true;
-                            continue;
-                        }
-                        let wrapper = Node {
-                            tag: "box".into(),
-                            entries: node
-                                .entries
-                                .iter()
-                                .filter(|entry| matches!(entry.field(), "id" | "part"))
-                                .cloned()
-                                .collect(),
-                            children: Vec::new(),
-                            span: node.span,
-                            exported: false,
-                            has_block: false,
-                        };
-                        let mut retained =
-                            self.element(scope, &Scope::default(), &wrapper, identity, depth)?;
-                        self.expand(&child, children, &mut retained.children, depth + 1)?;
-                        out.push(retained);
-                        continue;
-                    }
-                    self.expand(&child, children, out, depth + 1)?;
-                    if merge && self.measuring_output.is_none() {
-                        slot.or_else(|| {
-                            children
-                                .iter()
-                                .find(|node| projected_content(node) && !node.slot_input())
-                        })
-                        .map_or(node.span, |root| root.span)
-                        .ensure(
-                            out.len() - start == 1,
-                            "a `merge-props` slot requires exactly one projected element",
-                        )?;
-                    }
+                    self.expand_slot(scope, child, node, children, identity, out, depth)?;
                     continue;
                 }
             };
             self.expand(&child, children, out, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn expand_slot(
+        &mut self,
+        scope: &Scope<'_>,
+        child: Box<Scope<'_>>,
+        node: &Node,
+        children: &[Node],
+        identity: Identity,
+        out: &mut Vec<Desired>,
+        depth: usize,
+    ) -> Checked<()> {
+        let projected = scope.project_slot(node.name()?, node.flag("merge-props"));
+        let is_projected = projected.is_some();
+        let SlotContent {
+            caller,
+            children,
+            slot,
+            relays,
+        } = projected.unwrap_or(SlotContent {
+            caller: scope,
+            children,
+            slot: Some(node),
+            relays: SmallVec::new(),
+        });
+        let mut group = child.group.clone();
+        for relay in relays {
+            group = format_smolstr!("{group}/relay:{:?}", relay.key().unwrap_or(node.name()?));
+        }
+        let values = slot_arguments(node)
+            .filter_map(|entry| Some((use_argument(entry)?, entry)))
+            .map(|(name, entry)| Ok((slot_alias(slot, name), self.bind(scope, entry)?)))
+            .collect::<Checked<Vec<_>>>()?;
+        let slot_instance = self.instance(scope, node, None).or(scope.instance);
+        let mut next = Box::new(Scope {
+            group,
+            outer: Some(caller),
+            theme: caller.theme.clone(),
+            theme_links: None,
+            instance: slot_instance,
+            local_instance: caller.local_instance,
+            slots: caller.slots,
+            component: caller.component,
+            part_forwards: caller.part_forwards,
+            component_file: caller.component_file,
+            component_invocation: caller.component_invocation,
+            context: if is_projected {
+                scope.slot_context
+            } else {
+                scope.context
+            },
+            slot_context: caller.slot_context,
+            link_scope: if values.is_empty() {
+                caller.link_scope
+            } else {
+                child.link_scope
+            },
+            skip_named_slots: slot.is_none(),
+            locals: &values,
+            ..*child
+        });
+        next.theme = self.theme_scope(&next, slot, children)?;
+        next.inherit_root_properties(scope);
+        let mut merged = Vec::<Forwarded<'_>>::new();
+        let mut handlers = Vec::new();
+        let merge = is_projected && node.flag("merge-props");
+        if merge {
+            if !self.program.source.native {
+                let sites = children.iter().filter(|child| {
+                    projected_content(child) && !(slot.is_none() && child.slot_input())
+                });
+                let mut sites = sites.peekable();
+                let root = sites.next();
+                let span = slot.or(root).map_or(node.span, |root| root.span);
+                span.ensure(
+                    root.is_some_and(|root| !is_flow(&root.tag) || root.tag == "use")
+                        && sites.peek().is_none(),
+                    "a `merge-props` slot requires exactly one projected element",
+                )?;
+            }
+            let owner = DeclaringScope {
+                scope,
+                inherited_binding: false,
+            };
+            merged.extend(scope.merged.iter().copied());
+            merged.extend(node.entries.iter().filter_map(|entry| {
+                let field = use_argument(entry)?;
+                Some((field, entry, owner))
+            }));
+            handlers.push((node, scope));
+            handlers.extend_from_slice(scope.handlers);
+            next.merged = &merged;
+            next.handlers = &handlers;
+        }
+        let start = out.len();
+        if node.flag("@slot-anchor") {
+            node.span.ensure(
+                scope.anchor_wrapper,
+                "controller does not enable its trigger wrapper",
+            )?;
+            if let Some(output) = &mut self.measuring_output {
+                *output = true;
+                return Ok(());
+            }
+            let wrapper = Node {
+                tag: "box".into(),
+                entries: node
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry.field(), "id" | "part"))
+                    .cloned()
+                    .collect(),
+                children: Vec::new(),
+                span: node.span,
+                exported: false,
+                has_block: false,
+            };
+            let empty_component = Box::new(Scope::default());
+            let mut retained = self.element(scope, &empty_component, &wrapper, identity, depth)?;
+            self.expand(&next, children, &mut retained.children, depth + 1)?;
+            out.push(retained);
+            return Ok(());
+        }
+        self.expand(&next, children, out, depth + 1)?;
+        if merge && self.measuring_output.is_none() {
+            slot.or_else(|| {
+                children
+                    .iter()
+                    .find(|node| projected_content(node) && !node.slot_input())
+            })
+            .map_or(node.span, |root| root.span)
+            .ensure(
+                out.len() - start == 1,
+                "a `merge-props` slot requires exactly one projected element",
+            )?;
         }
         Ok(())
     }
@@ -2244,10 +2279,31 @@ impl Expansion<'_> {
         Ok(value)
     }
 
+    #[inline(never)]
+    fn bind_default_param(
+        &mut self,
+        values: &[(&str, Expr)],
+        parameters: &[(&str, ParameterSupply)],
+        theme: &ThemeScope,
+        param: &Node,
+    ) -> Checked<Expr> {
+        let scope = Box::new(Scope {
+            locals: values,
+            parameters,
+            theme: theme.clone(),
+            ..Scope::default()
+        });
+        let entry = param.arg(1).or_else(|| param.prop("default"));
+        let value =
+            entry.map_or_else(|| Ok(Expr::literal(Null)), |entry| self.bind(&scope, entry))?;
+        Ok(parameter_value(Some(param), value))
+    }
+
+    #[inline(never)]
     fn expand_use(
         &mut self,
         caller: &Scope<'_>,
-        frame: Scope<'_>,
+        frame: Box<Scope<'_>>,
         call: &Node,
         out: &mut Vec<Desired>,
         depth: usize,
@@ -2276,16 +2332,16 @@ impl Expansion<'_> {
         } else {
             template.iter().any(forwards_rest)
         };
-        let mut arguments = SmallVec::<[Forwarded<'_>; 4]>::new();
-        let mut forwarded = SmallVec::<[Forwarded<'_>; 4]>::new();
-        let mut caller_classes = SmallVec::<[_; 4]>::new();
+        let mut arguments = Vec::<Forwarded<'_>>::new();
+        let mut forwarded = Vec::<Forwarded<'_>>::new();
+        let mut caller_classes = Vec::new();
         let authored = DeclaringScope {
             scope: caller,
             inherited_binding: false,
         };
         let pass_rest = forwards_rest(call);
         let native = self.program.source.native;
-        let mut command_context = SmallVec::<[_; 4]>::new();
+        let mut command_context = Vec::new();
         if native {
             command_context.extend(
                 call.entries
@@ -2338,9 +2394,9 @@ impl Expansion<'_> {
             call.span.ensure(rest, "template has no Props receiver")?;
         }
         caller_classes.extend_from_slice(caller.caller_classes);
-        let mut values = SmallVec::<[_; 4]>::new();
-        let mut bound_parameters = SmallVec::<[_; 4]>::new();
-        let mut parameters = SmallVec::<[_; 4]>::new();
+        let mut values = Vec::new();
+        let mut bound_parameters = Vec::new();
+        let mut parameters = Vec::new();
         for (name, entry, declaring_scope) in arguments {
             let param = params().find(|param| param.name().ok() == Some(name));
             let mut binding =
@@ -2396,19 +2452,11 @@ impl Expansion<'_> {
                     invalid(call.span, format!("missing required argument `{name}`")).into(),
                 );
             }
-            let scope = Scope {
-                locals: &values,
-                parameters: &parameters,
-                theme: frame.theme.clone(),
-                ..Scope::default()
-            };
-            let entry = param.arg(1).or_else(|| param.prop("default"));
-            let value =
-                entry.map_or_else(|| Ok(Expr::literal(Null)), |entry| self.bind(&scope, entry))?;
-            values.push((name, parameter_value(Some(param), value)));
+            let value = self.bind_default_param(&values, &parameters, &frame.theme, param)?;
+            values.push((name, value));
             parameters.push((name, ParameterSupply::Omitted));
         }
-        let mut handlers = SmallVec::<[_; 4]>::new();
+        let mut handlers = Vec::new();
         if call
             .children
             .iter()
@@ -2417,7 +2465,7 @@ impl Expansion<'_> {
             handlers.push((call, caller));
         }
         handlers.extend_from_slice(caller.handlers);
-        let mut pack_handlers = SmallVec::<[_; 4]>::new();
+        let mut pack_handlers = Vec::new();
         pack_handlers.extend(
             call.children
                 .iter()
@@ -2430,9 +2478,9 @@ impl Expansion<'_> {
         if !pack_handlers.is_empty() {
             call.span.ensure(rest, "template has no Props receiver")?;
         }
-        let mut part_forwards = SmallVec::<[_; 2]>::new();
+        let mut part_forwards = Vec::new();
         let invocation = self.new_link_scope();
-        let mut instance_styles = SmallVec::<[_; 2]>::new();
+        let mut instance_styles = Vec::new();
         instance_styles.extend(caller.instance_styles.iter().map(|style| InstanceStyle {
             root: style.root && caller.at_component_root,
             ..*style
@@ -2472,7 +2520,10 @@ impl Expansion<'_> {
                 );
             }
         }
-        let frame = Scope {
+        let call_instance = self
+            .instance(caller, call, owner.as_deref())
+            .or(caller.instance);
+        let next = Box::new(Scope {
             locals: &values,
             outer: None,
             slots: Some((caller, &call.children)),
@@ -2492,12 +2543,10 @@ impl Expansion<'_> {
             component_invocation: invocation,
             at_component_root: true,
             instance_styles: &instance_styles,
-            instance: self
-                .instance(caller, call, owner.as_deref())
-                .or(caller.instance),
-            ..frame
-        };
-        self.template_body(&frame, template, out, depth, probe)
+            instance: call_instance,
+            ..*frame
+        });
+        self.template_body(&next, template, out, depth, probe)
     }
     fn rows(
         &mut self,

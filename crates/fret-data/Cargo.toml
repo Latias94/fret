@@ -23,7 +23,7 @@ complex-scripts = ["fret-core/complex-scripts"]
 [dependencies]
 fret-core = { workspace = true }
 fret-render = { workspace = true }
-fret-syntax = { version = "0.2.0", path = "../fret-syntax" }
+fret-syntax = { workspace = true }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { version = "1", optional = true }

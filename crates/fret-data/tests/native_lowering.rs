@@ -251,3 +251,44 @@ fn known_action_payload_mismatches_fail_before_mount() {
         );
     }
 }
+
+#[test]
+fn native_merge_slot_collects_default_properties_and_extracts_static_assets() {
+    let source = r#"
+@fret(1)
+template Wrapper {
+    box {
+        slot trigger(merge: true) {
+            height: 32px
+            button { label: "Fallback" }
+        }
+    }
+}
+template Main {
+    box {
+        font: "ui.ttf"
+        image: "mark.png"
+        sprite { texture: "panel.png" }
+        custom { @material("hud_glow.wgsl") }
+        Wrapper {
+            slot trigger {
+                button { label: "Custom" }
+            }
+        }
+    }
+}
+"#;
+    let blueprint = parse_native_blueprint(source).expect("native parse");
+    let manifest = blueprint.extract_manifest().expect("manifest");
+    let assets: Vec<_> = manifest
+        .assets
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(assets, ["ui.ttf", "mark.png", "panel.png", "hud_glow.wgsl"]);
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).expect("mount");
+    assert_eq!(tree.children(mounted.root()).len(), 1);
+}

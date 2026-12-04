@@ -100,9 +100,17 @@ impl Lower {
         for item in items(node) {
             match item.kind() {
                 K::Property => {
-                    for entry in self.property(&item)? {
-                        let mut entry = entry;
+                    for mut entry in self.property(&item)? {
                         let tag = entry.name.take().unwrap_or_default();
+                        if crate::schema::property_kind("", &tag, &[])
+                            == Some(crate::schema::PropType::Asset)
+                            && let PropExpr::Literal(UiValue::Str(uri)) = &entry.value
+                        {
+                            entry.value = PropExpr::Asset(
+                                AssetRef::new(uri)
+                                    .map_err(|error| self.error(&item, error.to_string()))?,
+                            );
+                        }
                         properties.push(self.node(&item, tag, vec![entry], Vec::new()));
                     }
                 }

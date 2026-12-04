@@ -202,6 +202,15 @@ impl Lower {
                             }
                             _ => {}
                         }
+                        if crate::schema::property_kind(tag, entry.field(), &[])
+                            == Some(crate::schema::PropType::Asset)
+                            && let PropExpr::Literal(UiValue::Str(uri)) = &entry.value
+                        {
+                            entry.value = PropExpr::Asset(
+                                AssetRef::new(uri)
+                                    .map_err(|error| self.error(&item, error.to_string()))?,
+                            );
+                        }
                         entries.push(entry);
                     }
                 }
@@ -415,7 +424,14 @@ impl Lower {
                 {
                     self.literal(&material, Some("material"), 0_i64)
                 } else {
-                    self.value(&material, Some("material"))?
+                    let mut entry = self.value(&material, Some("material"))?;
+                    if let PropExpr::Literal(UiValue::Str(uri)) = &entry.value {
+                        entry.value = PropExpr::Asset(
+                            AssetRef::new(uri)
+                                .map_err(|error| self.error(&material, error.to_string()))?,
+                        );
+                    }
+                    entry
                 };
                 entries.push(entry);
                 if let Some(field) = child(&payload, K::DirectiveField) {
@@ -673,7 +689,19 @@ impl Lower {
         if !entries.iter().any(|entry| entry.field() == "id") {
             self.branch_key(node, &mut entries, |_| true)?;
         }
-        let body = self.body(&items_of(node), false)?;
+        let merge_props = entries.iter().any(|entry| {
+            entry.field() == "merge-props"
+                && matches!(entry.value, PropExpr::Literal(UiValue::Bool(true)))
+        });
+        let mut body_items = Vec::new();
+        for item in items_of(node) {
+            if !call && merge_props && item.kind() == K::Property {
+                entries.extend(self.property(&item)?);
+            } else {
+                body_items.push(item);
+            }
+        }
+        let body = self.body(&body_items, false)?;
         let mut slot = self.node(node, "slot", entries, body);
         slot.has_block |= slot.flag("@slot-relay");
         Ok(slot)

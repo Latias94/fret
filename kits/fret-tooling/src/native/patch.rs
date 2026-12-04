@@ -319,3 +319,65 @@ pub struct NativePatchPlan {
 /// Compiler hook called once with the complete, strictly parsed candidate snapshot.
 pub type NativeSemanticValidator<'a> =
     dyn FnMut(&BTreeMap<String, String>) -> Result<(), String> + 'a;
+
+/// Compiles a complete candidate snapshot through `fret-data`'s Native loader and compiler.
+pub fn validate_native_patch_compile(
+    snapshot: &NativePatchSnapshot,
+    candidate: &BTreeMap<String, String>,
+    custom_tags: &[fret_data::patch::CustomTagSpec],
+) -> Result<(), String> {
+    use fret_data::asset::{
+        AssetBytes, LoadOutcome, MemoryAssetProvider, PackageRoots, load_native_blueprint,
+    };
+
+    let mut roots = PackageRoots::new();
+    for package in snapshot.context.package_uris.keys() {
+        let _ = roots.insert(package);
+    }
+    for uri in std::iter::once(snapshot.entry.as_str()).chain(candidate.keys().map(String::as_str))
+    {
+        if let Some(package) = uri
+            .strip_prefix('@')
+            .and_then(|rest| rest.split_once('/'))
+            .and_then(|(scope, tail)| {
+                let name = tail.split('/').next()?;
+                (!scope.is_empty() && !name.is_empty()).then(|| format!("@{scope}/{name}"))
+            })
+        {
+            let _ = roots.insert(&package);
+        }
+    }
+    let entry = roots
+        .resolve(&snapshot.entry)
+        .map_err(|error| error.to_string())?;
+    let mut provider = MemoryAssetProvider::new(roots);
+    for (uri, text) in candidate {
+        provider
+            .insert(
+                uri,
+                AssetBytes::Shared(std::sync::Arc::from(text.as_bytes())),
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    match load_native_blueprint(&mut provider, &entry).map_err(|error| error.to_string())? {
+        LoadOutcome::Ready(blueprint) => blueprint
+            .compile(custom_tags)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        LoadOutcome::Pending { uris, .. } => {
+            Err(format!("candidate has unresolved imports: {uris:?}"))
+        }
+    }
+}
+
+/// Plans a Native patch batch and approves it through `fret-data`'s real Native compiler.
+pub fn plan_native_patch_checked(
+    snapshot: &NativePatchSnapshot,
+    batch: &NativePatchBatch,
+    custom_tags: &[fret_data::patch::CustomTagSpec],
+) -> Result<NativePatchPlan, NativePatchError> {
+    let mut validate = |candidate: &BTreeMap<String, String>| {
+        validate_native_patch_compile(snapshot, candidate, custom_tags)
+    };
+    plan_native_patch(snapshot, batch, Some(&mut validate))
+}

@@ -113,7 +113,9 @@ pub(super) fn value(
         {
             (text.to_string(), None)
         }
-        PropExpr::Expression(text) | PropExpr::Binding(text) => (quoted(text), None),
+        PropExpr::Expression(text) | PropExpr::NativeExpression(text) | PropExpr::Binding(text) => {
+            (quoted(text), None)
+        }
         PropExpr::Asset(asset) => (quoted(asset.as_str()), None),
         PropExpr::Localize(key) => (quoted(key), Some("t")),
         PropExpr::Token(token) if token.strip_prefix('$').is_some_and(valid_name) => {

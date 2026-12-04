@@ -637,4 +637,48 @@ fn structural_replacements_preserve_unchanged_runs_and_reject_duplicate_slots() 
         Err(NativePatchError::Conflict(_))
     ));
 }
+
+#[test]
+fn checked_patch_runs_real_fret_data_native_compiler() {
+    use fret_tooling::native::patch::plan_native_patch_checked;
+
+    let doc = r#"@fret(1)
+template Dialog {
+    box &panel {
+        width: 120px
+    }
+}
+"#;
+    let snap = snapshot(doc);
+    let valid_batch = batch(
+        &snap,
+        vec![NativePatchOp::SetProperty {
+            target: panel(),
+            slot: PatchPropertySlot::Bare {
+                property: "width".into(),
+            },
+            expect: present("width: 120px", Some(BindingMode::Fixed)),
+            replacement: "width: 240px".into(),
+        }],
+    );
+    let plan = plan_native_patch_checked(&snap, &valid_batch, &[]).expect("valid compile check");
+    assert!(plan.approval.is_some());
+    assert!(plan.drafts[&snap.entry].text().contains("width: 240px"));
+
+    let invalid_batch = batch(
+        &snap,
+        vec![NativePatchOp::SetProperty {
+            target: panel(),
+            slot: PatchPropertySlot::Bare {
+                property: "width".into(),
+            },
+            expect: present("width: 120px", Some(BindingMode::Fixed)),
+            replacement: "width: $(missing_token)".into(),
+        }],
+    );
+    assert!(matches!(
+        plan_native_patch_checked(&snap, &invalid_batch, &[]),
+        Err(NativePatchError::Conflict(_))
+    ));
+}
 use std::collections::BTreeMap;
