@@ -1,0 +1,693 @@
+use crate::{
+    Diagnostic, DiagnosticCode as D, GreenElement, GreenNode, GreenToken, ParseLimits,
+    SyntaxKind as K, TextRange,
+    lexer::{self, LexToken},
+};
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+mod directive;
+mod expr;
+mod items;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Module,
+    Expr,
+    Selector,
+    Path,
+    Type,
+    Body,
+    Top,
+    Interpolation,
+    Directive(crate::DirectiveOwner, bool),
+}
+impl Entry {
+    pub(crate) fn root_kind(self) -> K {
+        if self == Self::Module {
+            K::Module
+        } else {
+            K::Fragment
+        }
+    }
+}
+pub(crate) struct Parser<'a> {
+    source: &'a str,
+    tokens: VecDeque<LexToken>,
+    children: Vec<GreenElement>,
+    diagnostics: Vec<Diagnostic>,
+    limits: ParseLimits,
+    soft: bool,
+    depth: usize,
+    previous: u32,
+    balanced: HashSet<u32>,
+    angles: HashSet<u32>,
+    inferred: bool,
+    eof: u32,
+    parser_errors: usize,
+}
+impl<'a> Parser<'a> {
+    pub(crate) fn run(
+        source: &'a str,
+        mut lexed: lexer::Lexed,
+        limits: ParseLimits,
+        entry: Entry,
+    ) -> (Arc<GreenNode>, Vec<Diagnostic>) {
+        let end = source.len() as u32;
+        let eof = lexed.truncation.unwrap_or(end);
+        lexed.tokens.pop();
+        if eof < end {
+            lexed.tokens.pop();
+        }
+        let (balanced, angles) = balanced_openers(&lexed.tokens, limits.depth());
+        let mut p = Self {
+            source,
+            tokens: lexed.tokens.into(),
+            children: Vec::new(),
+            diagnostics: lexed.diagnostics,
+            limits,
+            soft: false,
+            depth: 0,
+            previous: 0,
+            balanced,
+            angles,
+            inferred: false,
+            eof,
+            parser_errors: 0,
+        };
+        match entry {
+            Entry::Module => p.module(),
+            Entry::Expr => p.expr(1),
+            Entry::Selector => p.selector(false),
+            Entry::Path => p.path(),
+            Entry::Type => p.type_expr(),
+            Entry::Body => p.body_item("body"),
+            Entry::Top => p.top(),
+            Entry::Interpolation => p.mode(true, |p| {
+                let braced = p.kind() == K::InterpOpen;
+                p.interpolation(braced);
+            }),
+            Entry::Directive(owner, standalone) => {
+                p.typed_directive(owner, standalone);
+            }
+        }
+        p.newlines();
+        if p.kind() != K::Eof {
+            p.error(D::UnexpectedToken, "unexpected trailing input");
+        }
+        if p.kind() != K::Eof {
+            let m = p.mark();
+            while p.kind() != K::Eof {
+                p.bump();
+            }
+            p.finish(m, K::ErrorNode);
+        }
+        p.mark();
+        let tail = p.tokens.front().map_or(p.eof, |t| t.range.start);
+        if tail < end {
+            let mark = p.children.len();
+            p.push(LexToken {
+                kind: K::ErrorToken,
+                range: TextRange::new(tail, end),
+            });
+            p.finish(mark, K::ErrorNode);
+        }
+        p.push(LexToken {
+            kind: K::Eof,
+            range: TextRange::new(end, end),
+        });
+        let root = GreenNode::new(entry.root_kind(), p.children);
+        (root, p.diagnostics)
+    }
+    fn text(&self, t: LexToken) -> &'a str {
+        &self.source[t.range.start as usize..t.range.end as usize]
+    }
+    fn hard(&self, t: LexToken) -> bool {
+        t.kind == K::Newline
+            || t.kind == K::BareCr
+            || (t.kind == K::BlockComment && self.text(t).contains('\n'))
+    }
+    fn visible(&self, t: LexToken) -> bool {
+        !t.kind.is_trivia() || (!self.soft && self.hard(t))
+    }
+    fn exhausted(&self) -> bool {
+        self.parser_errors >= self.limits.max_errors.max(1)
+    }
+    fn peek(&self, n: usize) -> LexToken {
+        debug_assert!(n <= 1);
+        let offset = if self.exhausted() {
+            self.tokens.front().map_or(self.eof, |t| t.range.start)
+        } else {
+            if let Some(token) = self
+                .tokens
+                .iter()
+                .copied()
+                .filter(|&t| self.visible(t))
+                .nth(n)
+            {
+                return token;
+            }
+            self.eof
+        };
+        LexToken {
+            kind: K::Eof,
+            range: TextRange::new(offset, offset),
+        }
+    }
+    fn kind(&self) -> K {
+        let t = self.peek(0);
+        if self.hard(t) && t.kind.is_trivia() {
+            K::Newline
+        } else {
+            t.kind
+        }
+    }
+    fn next(&self) -> K {
+        let t = self.peek(1);
+        if self.hard(t) && t.kind.is_trivia() {
+            K::Newline
+        } else {
+            t.kind
+        }
+    }
+    fn word(&self) -> &'a str {
+        self.text(self.peek(0))
+    }
+    fn at(&self, w: &str) -> bool {
+        self.kind() == K::Ident && self.word() == w
+    }
+    fn adjacent(&self) -> bool {
+        self.previous == self.peek(0).range.start
+    }
+    fn adjacent_next(&self) -> bool {
+        self.peek(0).range.end == self.peek(1).range.start
+    }
+    fn push(&mut self, t: LexToken) {
+        self.children.push(GreenElement::Token(GreenToken {
+            kind: t.kind,
+            width: t.range.len(),
+        }));
+    }
+    fn bump(&mut self) -> LexToken {
+        let target = self.peek(0);
+        if target.kind == K::Eof {
+            return target;
+        }
+        while let Some(t) = self.tokens.pop_front() {
+            self.push(t);
+            if t == target {
+                break;
+            }
+        }
+        self.previous = target.range.end;
+        target
+    }
+    fn eat(&mut self, k: K) -> bool {
+        if self.kind() == k {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn eat_word(&mut self, w: &str) -> bool {
+        if self.at(w) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+    fn missing(&mut self, code: D, msg: &str) {
+        self.error(code, msg);
+        self.missing_token();
+    }
+    fn missing_token(&mut self) {
+        self.children.push(GreenElement::Token(GreenToken {
+            kind: K::Missing,
+            width: 0,
+        }));
+    }
+    fn inferred_closer(&mut self, closer: K) {
+        let offset = self.previous;
+        let inferred = self.inferred;
+        self.inferred = true;
+        self.error_at(
+            D::UnexpectedToken,
+            TextRange::new(offset, offset),
+            &format!("expected {closer:?}"),
+        );
+        self.inferred = inferred;
+        self.missing_token();
+    }
+    fn expect(&mut self, k: K) -> bool {
+        if self.eat(k) {
+            true
+        } else {
+            self.missing(
+                if k == K::Colon {
+                    D::MissingColon
+                } else {
+                    D::UnexpectedToken
+                },
+                &format!("expected {k:?}"),
+            );
+            false
+        }
+    }
+    fn expect_word(&mut self, w: &str) -> bool {
+        if self.eat_word(w) {
+            true
+        } else {
+            self.missing(D::UnexpectedToken, &format!("expected {w}"));
+            false
+        }
+    }
+    fn choice(&mut self, words: &[&str]) -> &'a str {
+        let w = self.word();
+        if self.kind() == K::Ident && words.contains(&w) {
+            self.bump();
+        } else {
+            self.missing(D::UnexpectedToken, "unexpected contextual keyword");
+        }
+        w
+    }
+    fn error(&mut self, code: D, msg: &str) {
+        self.error_at(code, self.peek(0).range, msg);
+    }
+    fn error_at(&mut self, code: D, range: TextRange, msg: &str) {
+        if self.exhausted() {
+            return;
+        }
+        self.parser_errors += 1;
+        if self.diagnostics.len() < self.limits.max_errors.max(1) {
+            let mut diagnostic = Diagnostic::new(code, range, msg);
+            diagnostic.inferred = self.inferred;
+            self.diagnostics.push(diagnostic);
+        }
+    }
+    fn mark(&mut self) -> usize {
+        while !self.exhausted() && self.tokens.front().is_some_and(|&t| !self.visible(t)) {
+            let t = self.tokens.pop_front().unwrap();
+            self.push(t);
+        }
+        self.children.len()
+    }
+    fn finish(&mut self, mark: usize, kind: K) {
+        let children = self.children.split_off(mark);
+        // Pratt can construct a left spine without recursive calls. Bound the
+        // actual green height too, so equality, destruction and red traversal
+        // remain safe on adversarial chains of nested expressions.
+        if children.iter().any(|element| matches!(element, GreenElement::Node(node) if node.height() as usize >= self.limits.depth().max(1))) {
+            self.error(D::DepthLimitExceeded, "CST depth limit exceeded");
+            let mut tokens = Vec::new();
+            let mut pending: Vec<_> = children.into_iter().rev().collect();
+            while let Some(element) = pending.pop() {
+                match element {
+                    GreenElement::Node(node) => pending.extend(node.children().iter().rev().cloned()),
+                    GreenElement::Token(_) => tokens.push(element),
+                }
+            }
+            self.children.push(GreenElement::Node(GreenNode::new(K::ErrorNode, tokens)));
+        } else {
+            self.children.push(GreenElement::Node(GreenNode::new(kind, children)));
+        }
+    }
+    fn node(&mut self, kind: K, f: impl FnOnce(&mut Self)) {
+        let m = self.mark();
+        if self.depth >= self.limits.depth() {
+            self.missing(D::DepthLimitExceeded, "syntax depth limit exceeded");
+            if !matches!(
+                self.kind(),
+                K::Eof | K::Newline | K::RBrace | K::RParen | K::RBracket
+            ) {
+                self.bump();
+            }
+            self.finish(m, K::ErrorNode);
+            return;
+        }
+        self.depth += 1;
+        f(self);
+        self.depth -= 1;
+        self.finish(m, kind);
+    }
+    fn mode(&mut self, soft: bool, f: impl FnOnce(&mut Self)) {
+        let old = self.soft;
+        self.soft = soft;
+        f(self);
+        self.soft = old;
+    }
+    fn newlines(&mut self) {
+        while self.eat(K::Newline) {}
+    }
+    fn declaration_boundary(&self) -> bool {
+        let mut tokens = self.tokens.iter().copied();
+        let mut hard = false;
+        let Some(head) = tokens.find(|&token| {
+            hard |= self.hard(token);
+            !token.kind.is_trivia()
+        }) else {
+            return false;
+        };
+        if !hard {
+            return false;
+        }
+        let next = tokens.find(|&token| !token.kind.is_trivia() || self.hard(token));
+        let next_kind = next.map(|token| token.kind);
+        match (head.kind, self.text(head), next_kind) {
+            (K::At, _, Some(K::Ident)) => true,
+            (K::Ident, "style", Some(K::LParen | K::LBrace | K::Ident)) => true,
+            (K::Ident, "import", Some(K::String | K::Raw)) => true,
+            (K::Ident, "keymap", Some(K::LBrace | K::Ident)) => true,
+            (K::Ident, "export", Some(K::Ident)) => next.is_some_and(|token| {
+                matches!(
+                    self.text(token),
+                    "template" | "theme" | "style" | "recipe" | "keyframes"
+                )
+            }),
+            (
+                K::Ident,
+                "template" | "theme" | "recipe" | "keyframes" | "extern" | "param" | "state"
+                | "computed" | "action" | "layer",
+                Some(K::Ident),
+            ) => true,
+            _ => false,
+        }
+    }
+    fn leaf_end(&mut self) {
+        if !matches!(self.kind(), K::RBrace | K::Eof)
+            && !self.eat(K::Semicolon)
+            && !self.eat(K::Newline)
+        {
+            self.missing(D::UnexpectedToken, "expected leaf end");
+            self.recover_line();
+        }
+    }
+    fn block_end(&mut self) {
+        self.eat(K::Semicolon);
+    }
+    fn recover_line(&mut self) {
+        let m = self.mark();
+        while !matches!(self.kind(), K::Newline | K::Semicolon | K::RBrace | K::Eof) {
+            self.bump();
+        }
+        if self.children.len() > m {
+            self.finish(m, K::ErrorNode);
+        }
+        if !self.eat(K::Semicolon) {
+            self.eat(K::Newline);
+        }
+    }
+    fn progress(&mut self, before: usize) {
+        if self.tokens.len() == before && self.kind() != K::Eof {
+            let m = self.mark();
+            self.bump();
+            self.finish(m, K::ErrorNode);
+        }
+    }
+    fn list(&mut self, close: K, optional: bool, mut f: impl FnMut(&mut Self)) {
+        if optional && self.kind() == close {
+            return;
+        }
+        loop {
+            let before = self.tokens.len();
+            f(self);
+            if !self.eat(K::Comma) || self.kind() == close {
+                break;
+            }
+            if self.tokens.len() == before || self.kind() == K::Eof {
+                break;
+            }
+        }
+    }
+    fn type_arguments(&mut self, mut argument: impl FnMut(&mut Self)) {
+        let offset = self.peek(0).range.start;
+        self.bump();
+        let recover = !self.angles.contains(&offset);
+        self.mode(true, |p| {
+            loop {
+                if recover && p.declaration_boundary() {
+                    p.inferred_closer(K::Gt);
+                    return;
+                }
+                argument(p);
+                if recover && p.declaration_boundary() {
+                    p.inferred_closer(K::Gt);
+                    return;
+                }
+                if !p.eat(K::Comma) || matches!(p.kind(), K::Gt | K::Eof) {
+                    break;
+                }
+            }
+            p.expect(K::Gt);
+        });
+    }
+    fn delimited(&mut self, open: K, close: K, f: impl FnOnce(&mut Self)) {
+        let offset = self.peek(0).range.start;
+        if self.expect(open) {
+            // An unclosed group can recover at a physical declaration boundary.
+            // Closed groups retain their normal soft-line grammar.
+            let inferred = self.inferred;
+            let recover = !self.balanced.contains(&offset);
+            self.inferred |= recover;
+            self.mode(!recover, |p| {
+                f(p);
+                p.expect(close);
+            });
+            self.inferred = inferred;
+        }
+    }
+    fn args(&mut self, open: K, close: K, optional: bool, f: impl FnMut(&mut Self)) {
+        self.delimited(open, close, |p| p.list(close, optional, f));
+    }
+    fn block(&mut self, mut f: impl FnMut(&mut Self)) {
+        if !self.expect(K::LBrace) {
+            return;
+        }
+        if self.depth >= self.limits.depth() {
+            self.error(D::DepthLimitExceeded, "block depth limit exceeded");
+            let m = self.mark();
+            let mut braces = 1usize;
+            while !self.exhausted() && self.kind() != K::Eof && braces != 0 {
+                match self.bump().kind {
+                    K::LBrace => braces += 1,
+                    K::RBrace => braces -= 1,
+                    _ => {}
+                }
+            }
+            self.finish(m, K::ErrorNode);
+            return;
+        }
+        self.depth += 1;
+        self.mode(false, |p| {
+            p.newlines();
+            while !matches!(p.kind(), K::RBrace | K::Eof) {
+                let before = p.tokens.len();
+                f(p);
+                p.progress(before);
+                p.newlines();
+            }
+            p.expect(K::RBrace);
+        });
+        self.depth -= 1;
+    }
+    fn ident(&mut self, valid: fn(&str) -> bool) -> &'a str {
+        let t = self.peek(0);
+        let s = self.text(t);
+        if t.kind == K::Ident && valid(s) {
+            self.bump();
+        } else {
+            self.missing(D::InvalidIdentifier, "expected identifier");
+            if t.kind == K::Ident {
+                self.bump();
+            }
+        }
+        s
+    }
+    fn name(&mut self) {
+        self.node(K::Name, |p| {
+            p.ident(id);
+            while p.eat(K::ColonColon) {
+                p.ident(id);
+            }
+        });
+    }
+    fn key(&mut self) -> &'a str {
+        let mut start = self.peek(0).range.start;
+        let m = self.mark();
+        if self.kind() != K::Ident {
+            self.missing(D::InvalidIdentifier, "expected surface key");
+            self.finish(m, K::SurfaceKey);
+            return "";
+        }
+        self.ident(key_head);
+        while self.kind() == K::Minus && self.adjacent() {
+            self.bump();
+            let t = self.peek(0);
+            if !self.adjacent() || !matches!(t.kind, K::Ident | K::NumCandidate) {
+                self.missing(D::InvalidIdentifier, "expected adjacent key segment");
+                break;
+            }
+            if t.kind == K::NumCandidate
+                && let Some(i) = self.text(t).find(['.', '-'])
+            {
+                self.tokens.pop_front();
+                let split = t.range.start + i as u32;
+                let tail = &self.source[split as usize..t.range.end as usize];
+                let lexed = lexer::lex(tail, self.limits);
+                for part in lexed.tokens.into_iter().rev().filter(|t| t.kind != K::Eof) {
+                    self.tokens.push_front(LexToken {
+                        kind: part.kind,
+                        range: TextRange::new(split + part.range.start, split + part.range.end),
+                    });
+                }
+                self.tokens.push_front(LexToken {
+                    kind: K::NumCandidate,
+                    range: TextRange::new(t.range.start, split),
+                });
+            }
+            let t = self.bump();
+            if !segment(self.text(t)) {
+                self.error_at(D::InvalidIdentifier, t.range, "invalid surface key segment");
+            }
+        }
+        let end = self.previous;
+        start = start.min(end);
+        self.finish(m, K::SurfaceKey);
+        &self.source[start as usize..end as usize]
+    }
+    fn string(&mut self) -> &'a str {
+        if matches!(self.kind(), K::String | K::Raw) {
+            let t = self.bump();
+            self.text(t)
+        } else {
+            self.missing(D::UnexpectedToken, "expected string");
+            ""
+        }
+    }
+    fn numeric(&mut self, mode: Num) -> &'a str {
+        if self.kind() != K::NumCandidate {
+            self.missing(D::InvalidNumberSuffix, "expected numeric candidate");
+            return "";
+        }
+        let t = self.bump();
+        let s = self.text(t);
+        let n = lexer::number_prefix(s);
+        let suffix = &s[n..];
+        let uint = |s: &str| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+        };
+        let unit = matches!(
+            suffix,
+            "px" | "rem"
+                | "vw"
+                | "vh"
+                | "vmin"
+                | "vmax"
+                | "%"
+                | "fr"
+                | "ms"
+                | "s"
+                | "deg"
+                | "rad"
+                | "turn"
+                | "x"
+                | "u64"
+        ) && (suffix != "u64" || uint(&s[..n]));
+        let valid = match mode {
+            Num::Uint => uint(s),
+            Num::Number => n == s.len(),
+            Num::Unit => unit,
+            Num::Any => unit || n == s.len(),
+        };
+        if !valid {
+            self.error_at(D::InvalidNumberSuffix, t.range, "invalid numeric spelling");
+        }
+        s
+    }
+    fn reference(&mut self) {
+        self.node(K::Ref, |p| {
+            p.expect(K::Amp);
+            p.ident(value);
+        });
+    }
+    fn path(&mut self) {
+        self.node(K::TokenPath, |p| {
+            p.key();
+            loop {
+                if p.eat(K::Dot) {
+                    p.key();
+                } else if p.kind() == K::LBracket {
+                    p.delimited(K::LBracket, K::RBracket, |p| {
+                        p.string();
+                    });
+                } else {
+                    break;
+                }
+            }
+        });
+    }
+}
+#[derive(Clone, Copy)]
+enum Num {
+    Any,
+    Uint,
+    Number,
+    Unit,
+}
+fn value(s: &str) -> bool {
+    let mut parts = s.split('_');
+    parts.next().is_some_and(key_head) && parts.all(segment)
+}
+fn type_name(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+fn id(s: &str) -> bool {
+    value(s) || type_name(s)
+}
+fn key_head(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_lowercase) && segment(s)
+}
+fn segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+// Delimiter pairing is a single forward pass. A mismatched closer abandons
+// intervening frames, allowing an enclosing declaration block to recover.
+fn balanced_openers(tokens: &[LexToken], depth: usize) -> (HashSet<u32>, HashSet<u32>) {
+    let mut stack = Vec::with_capacity(depth);
+    let mut angle_stack = VecDeque::with_capacity(depth);
+    let mut balanced = HashSet::new();
+    let mut angles = HashSet::new();
+    for token in tokens {
+        if let Some(close) = token.kind.closer() {
+            stack.push((close, token.range.start));
+        } else if token.kind.is_closer() {
+            while let Some((close, offset)) = stack.pop() {
+                if close == token.kind {
+                    balanced.insert(offset);
+                    break;
+                }
+            }
+        }
+        match token.kind {
+            K::Lt if depth != 0 => {
+                if angle_stack.len() == depth {
+                    angle_stack.pop_front();
+                }
+                angle_stack.push_back(token.range.start);
+            }
+            K::Gt => {
+                if let Some(offset) = angle_stack.pop_back() {
+                    angles.insert(offset);
+                }
+            }
+            K::Ident | K::String | K::Raw | K::Comma | K::ColonColon | K::Question => {}
+            kind if kind.is_trivia() => {}
+            _ => angle_stack.clear(),
+        }
+    }
+    (balanced, angles)
+}
