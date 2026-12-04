@@ -47,6 +47,11 @@ Design a hostless, background-safe automation driver shared identically across `
   - Linux X11/Wayland CI verification.
 - **Reproducible cross-framework benchmark suite (`benches/fret-bench`)**:
   - Publish reproducible apples-to-apples comparisons against `egui` (both with and without AccessKit) and `bevy_ui` across retained tree heap, steady-frame allocs, 10k virtual list scroll, 1,000-wire canvas, and stripped release binary size.
+  - **External GUI Bench suite integration & parity**: Implement a Fret harness matching the headless 144Hz `GUI Bench` methodology ([Benchmarking GUI Frameworks](https://blog.zortax.de/posts/benchmarking-gui-frameworks) and [GUI Bench results dashboard](https://huacnlee.github.io/gui-bench/)) to benchmark Fret directly beside Rust GUI frameworks, Slint, Qt, NSH, and Tauri across:
+    1. Cold startup to first rendered content frame.
+    2. Idle resource footprint (RAM, VRAM, CPU time / wakeups after 3s idle).
+    3. End-to-end input-to-visual response latency (hover, click/sort/filter/menu, keyboard input, page navigation) under scaling non-virtualized element counts.
+    4. Smoothness and frame pacing at 144Hz (trackpad/wheel fling scrolling, live 640x480 -> 1200x800 resize settle, and 10Hz continuous background metric updates).
 
 ---
 
