@@ -162,6 +162,7 @@ pub(super) fn shape_runs(
     layout: &TextLayout,
     origin: Rect,
     map: Option<&DisplayMap>,
+    editor_vertical: Option<[f32; 2]>,
 ) -> Vec<SemanticTextRun> {
     let scale = layout.scale();
     let mut words = value
@@ -174,11 +175,13 @@ pub(super) fn shape_runs(
     for (index, line) in layout.lines().enumerate() {
         let m = line.metrics();
         let x = m.inline_min_coord + m.offset;
+        let [top, bottom] =
+            editor_vertical.unwrap_or([m.content_block_min_coord, m.content_block_max_coord]);
         let bounds = Rect::new(
             origin.x + x / scale,
-            origin.y + m.content_block_min_coord / scale,
+            origin.y + top / scale,
             0.0,
-            (m.content_block_max_coord - m.content_block_min_coord) / scale,
+            (bottom - top) / scale,
         );
         let mut spans = LineRuns::new(index, byte, bounds, direction(layout.is_rtl()));
         let mut pen = x;

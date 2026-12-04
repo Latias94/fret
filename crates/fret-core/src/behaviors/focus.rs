@@ -508,12 +508,15 @@ impl UiTree {
     }
 
     pub(crate) fn set_seat_device(&mut self, seat: SeatId, device: ActiveInputDevice) -> bool {
+        let editor = self
+            .focused_for_seat(seat)
+            .is_some_and(|id| self.is_text_input(id));
         let focus = self.focus.seats.get_mut(seat);
         if !crate::value::update(&mut focus.device, device) {
             return false;
         }
         let was_visible = focus.visible;
-        let visible = device.focus_visible();
+        let visible = editor || device.focus_visible();
         focus.visible = visible;
         focus.engaged = false;
         focus.manifold = None;
@@ -546,6 +549,30 @@ impl UiTree {
     }
 
     fn focus_in_with_forwarding(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        id: Option<NodeId>,
+        cause: FocusCause,
+        forward: bool,
+    ) -> bool {
+        if self.routing_trace().is_some() {
+            let accepted = self.apply_focus_in(root, seat, id, cause, forward);
+            let block = (!accepted)
+                .then(|| {
+                    self.focus_trap(root, seat)
+                        .filter(|&scope| id.is_some_and(|id| !self.is_within(id, scope)))
+                        .map(|scope| (crate::RoutingReason::ModalTrap, scope))
+                        .or_else(|| id.map(|id| (crate::RoutingReason::Ineligible, id)))
+                })
+                .flatten();
+            self.trace_focus(root, seat, id, cause, block);
+            return accepted;
+        }
+        self.apply_focus_in(root, seat, id, cause, forward)
+    }
+
+    fn apply_focus_in(
         &mut self,
         root: NodeId,
         seat: SeatId,
@@ -586,12 +613,13 @@ impl UiTree {
         };
         let primary = seat == SeatId::PRIMARY;
         let live_root = self.kind(root).is_some();
+        let editor = id.is_some_and(|id| self.is_text_input(id));
         let focus = self.focus.seats.get_mut(seat);
         let old = std::mem::replace(&mut focus.target, id);
         focus.surface = live_root.then_some(root);
         focus.cause = cause;
         let was_visible = focus.visible;
-        let visible = cause != FocusCause::Pointer && focus.device.focus_visible();
+        let visible = editor || cause != FocusCause::Pointer && focus.device.focus_visible();
         focus.visible = visible;
         let source = if matches!(cause, FocusCause::Pointer | FocusCause::Navigated) {
             focus.device.source()
@@ -1218,6 +1246,10 @@ impl UiTree {
         let mut changed = false;
         let mut node = id;
         let mut transform = TransformSpace::IDENTITY;
+        let margin = self.styles.scroll_margins.get(id).map(|&edges| {
+            let bounds = self.bounds(id).unwrap_or(local_rect);
+            self.resolve_hit_slop(id, edges, bounds)
+        });
         while let Some(parent) = self.route_parent(node).filter(|_| node != boundary) {
             if let Some(local) = self
                 .bounds(node)
@@ -1230,12 +1262,33 @@ impl UiTree {
             {
                 let axes = self.styles.flags[parent].scroll_axes();
                 let bounds = self.bounds(parent).unwrap_or_default();
-                let view = rect_axes(
-                    self.child_clip_shape(parent, bounds)
-                        .map_or(bounds, |shape| shape.resolve(None).bounds),
-                );
+                let view = self
+                    .child_clip_shape(parent, bounds)
+                    .map_or(bounds, |shape| shape.resolve(None).bounds);
+                let view = self
+                    .styles
+                    .scroll_paddings
+                    .get(parent)
+                    .map_or(view, |&edges| {
+                        let padding = self.resolve_hit_slop(parent, edges, view);
+                        Rect::new(
+                            view.x + padding.left,
+                            view.y + padding.top,
+                            (view.width - padding.left - padding.right).max(0.0),
+                            (view.height - padding.top - padding.bottom).max(0.0),
+                        )
+                    });
+                let projected = margin.map_or(projected, |margin| {
+                    Rect::new(
+                        projected.x - margin.left,
+                        projected.y - margin.top,
+                        projected.width + margin.left + margin.right,
+                        projected.height + margin.top + margin.bottom,
+                    )
+                });
                 let scroll = self.scroll_offset(parent).map(|offset| -offset);
                 let item = rect_axes(projected.translated(scroll));
+                let view = rect_axes(view);
                 let delta = std::array::from_fn(|axis| {
                     if !axes[axis] {
                         return 0.0;

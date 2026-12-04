@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use super::{
     PaintNode, PaintOverlay, icon_paint_bounds, overlay_bounds, paint_opacity, paints_backdrop,
-    paints_quad, quad_outset,
+    paints_quad,
 };
 use crate::{NodeId, NodeKind, UiTree, spatial::TransformSpace};
 
@@ -16,19 +16,36 @@ const INLINE_SIBLINGS: usize = 8;
 type ClipSpace = (Option<Rect>, TransformSpace);
 type SpatialPaint<'a> = (bool, Option<&'a dyn PaintOverlay>);
 
+#[derive(Debug, Default, Clone, Copy)]
+struct Footprint {
+    clipped: Option<Rect>,
+    escaped_ring: Option<Rect>,
+}
+
+impl Footprint {
+    fn include(&mut self, other: Self) {
+        self.clipped = union(self.clipped, other.clipped);
+        self.escaped_ring = union(self.escaped_ring, other.escaped_ring);
+    }
+
+    fn visible_in(self, clip: Option<Rect>) -> Option<Rect> {
+        union(visible_in(self.clipped, clip), self.escaped_ring)
+    }
+}
+
 #[derive(Debug)]
 struct PendingFootprint {
     index: usize,
     bounds: Rect,
     world: TransformSpace,
     child_world: TransformSpace,
-    children: Option<Rect>,
+    children: Footprint,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Footprints {
     // Reuse branch results across nested opacity groups within this extraction.
-    subtrees: FxHashMap<usize, Option<Rect>>,
+    subtrees: FxHashMap<usize, Footprint>,
     pending: SmallVec<[PendingFootprint; 8]>,
     siblings: SmallVec<[Rect; INLINE_SIBLINGS]>,
     edges: Vec<(f32, bool, usize)>,
@@ -53,7 +70,7 @@ impl Footprints {
         // Self-paint precedes the child clip and scroll. Each command participates separately.
         for rect in self_paint(tree, node, bounds, world)
             .into_iter()
-            .filter_map(|rect| visible_in(rect, clip))
+            .filter_map(|paint| paint.visible_in(clip))
         {
             if self.insert(rect) {
                 return true;
@@ -69,7 +86,7 @@ impl Footprints {
         while index < children.end {
             let footprint = self.subtree(tree, order, index, (bounds, child_world), spatial);
             index = order[index].end;
-            if let Some(rect) = visible_in(footprint, child_clip)
+            if let Some(rect) = footprint.visible_in(child_clip)
                 && self.insert(rect)
             {
                 return true;
@@ -98,7 +115,7 @@ impl Footprints {
         mut index: usize,
         parent: (Rect, TransformSpace),
         spatial: SpatialPaint<'_>,
-    ) -> Option<Rect> {
+    ) -> Footprint {
         loop {
             let node = order[index];
             let (parent_bounds, parent_world) = self
@@ -117,7 +134,13 @@ impl Footprints {
                     parent_world
                 };
                 if index + 1 == node.end {
-                    node_footprint(tree, node.id, (bounds, world), None, spatial)
+                    node_footprint(
+                        tree,
+                        node.id,
+                        (bounds, world),
+                        Footprint::default(),
+                        spatial,
+                    )
                 } else {
                     self.pending.push(PendingFootprint {
                         index,
@@ -128,13 +151,13 @@ impl Footprints {
                         } else {
                             world
                         },
-                        children: None,
+                        children: Footprint::default(),
                     });
                     index += 1;
                     continue;
                 }
             } else {
-                None
+                Footprint::default()
             };
             index = node.end;
 
@@ -142,7 +165,7 @@ impl Footprints {
                 let Some(parent) = self.pending.last_mut() else {
                     return footprint;
                 };
-                parent.children = union(parent.children, footprint);
+                parent.children.include(footprint);
                 let node = order[parent.index];
                 if node.end != index {
                     break;
@@ -165,43 +188,54 @@ fn node_footprint(
     tree: &UiTree,
     id: NodeId,
     (bounds, world): (Rect, TransformSpace),
-    mut children: Option<Rect>,
+    mut footprint: Footprint,
     (has_transforms, overlay): SpatialPaint<'_>,
-) -> Option<Rect> {
-    if let Some(rect) = children
+) -> Footprint {
+    if let Some(rect) = footprint.clipped
         && let Some(shape) = tree.child_clip_shape(id, bounds)
         && (!has_transforms || tree.screen_snap(id).is_none())
     {
         let contour = shape.resolve(tree.space_snap(id, world));
-        children = world
+        footprint.clipped = world
             .contour_bounds(contour)
             .and_then(|clip| rect.intersection(clip));
     }
-    let footprint = self_paint(tree, id, bounds, world)
-        .into_iter()
-        .chain([overlay_bounds(overlay, id, bounds).and_then(|rect| world.bounds(rect))])
-        .fold(children, union)?;
-    let footprint = if let Some(path) = tree.styles.clip_paths.get(id) {
-        let polygon = path.resolve(bounds)?;
-        footprint.intersection(world.contour_bounds(polygon.contour())?)?
-    } else {
-        footprint
-    };
-    has_area(footprint).then_some(footprint)
+    for paint in self_paint(tree, id, bounds, world) {
+        footprint.include(paint);
+    }
+    footprint.clipped = union(
+        footprint.clipped,
+        overlay_bounds(overlay, id, bounds).and_then(|rect| world.bounds(rect)),
+    );
+    if let Some(path) = tree.styles.clip_paths.get(id) {
+        let Some(polygon) = path.resolve(bounds) else {
+            return Footprint::default();
+        };
+        footprint.clipped = world
+            .contour_bounds(polygon.contour())
+            .and_then(|clip| visible_in(footprint.clipped, Some(clip)));
+    }
+    footprint
 }
 
-fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) -> [Option<Rect>; 3] {
+fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) -> [Footprint; 3] {
     if !has_area(bounds) {
-        return [None; 3];
+        return [Footprint::default(); 3];
     }
     let style = super::PaintStyle::new(tree, id);
     let pixel_snap = tree.space_snap(id, world);
     let snap = |rect: Rect| pixel_snap.map_or(rect, |snap| snap.rect(rect));
-    let project = |rect| world.bounds(rect);
+    let project = |rect| world.bounds(rect).filter(|&rect| has_area(rect));
     let quad = if paints_quad(&style) {
-        project(snap(bounds).outset(Default::default(), quad_outset(&style)))
+        let (shadow, ring) = style.quad_outsets();
+        let bounds = snap(bounds);
+        Footprint {
+            clipped: project(bounds.outset(Default::default(), shadow)),
+            escaped_ring: ring
+                .and_then(|outset| project(bounds.outset(Default::default(), outset))),
+        }
     } else {
-        None
+        Footprint::default()
     };
     // Text uses its layout box. The renderer accounts for rasterized glyph extents.
     let texture = |direct, rect| {
@@ -239,7 +273,11 @@ fn self_paint(tree: &UiTree, id: NodeId, bounds: Rect, world: TransformSpace) ->
     } else {
         None
     };
-    [quad, content, backdrop].map(|rect| rect.filter(|&rect| has_area(rect)))
+    let clipped = |rect: Option<Rect>| Footprint {
+        clipped: rect.filter(|&rect| has_area(rect)),
+        escaped_ring: None,
+    };
+    [quad, clipped(content), clipped(backdrop)]
 }
 
 fn visible_in(rect: Option<Rect>, clip: Option<Rect>) -> Option<Rect> {

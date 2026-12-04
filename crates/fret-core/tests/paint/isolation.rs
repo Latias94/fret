@@ -232,6 +232,121 @@ fn non_finite_decoration_does_not_cull_a_visible_shadow() {
 }
 
 #[test]
+fn signed_ring_outset_controls_quad_culling() {
+    let mut tree = UiTree::new();
+    let clip = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.clip_children = true),
+    );
+    tree.node_mut(clip)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 40.0, 40.0))
+        .unwrap();
+    let child = child_box(
+        &mut tree,
+        clip,
+        Rect::new(44.0, 8.0, 16.0, 16.0),
+        Color::TRANSPARENT,
+    );
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut list = DrawList::new();
+    for (offset, emitted) in [(-6.0, false), (-2.0, true)] {
+        tree.node_mut(child)
+            .unwrap()
+            .edit_style(|style| {
+                style.decoration = Some(QuadDecoration {
+                    ring_width: 8.0,
+                    ring_offset: offset,
+                    ring_color: Color::BLACK,
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+        extract_draw_list(&tree, clip, &mut text, &mut cache, 1.0, &mut list);
+        assert_eq!(
+            list.commands()
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCmd::SdfQuad { .. })),
+            emitted,
+            "ring offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn escaped_ring_crosses_a_nested_clip_for_group_opacity() {
+    let mut tree = UiTree::new();
+    let group = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.opacity = 0.5),
+    );
+    tree.node_mut(group)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 100.0, 80.0))
+        .unwrap();
+    let clip = child_box(
+        &mut tree,
+        group,
+        Rect::new(0.0, 0.0, 40.0, 40.0),
+        Color::TRANSPARENT,
+    );
+    tree.node_mut(clip)
+        .unwrap()
+        .edit_style(|style| style.clip_children = true)
+        .unwrap();
+    let ring = child_box(
+        &mut tree,
+        clip,
+        Rect::new(24.0, 8.0, 16.0, 16.0),
+        Color::TRANSPARENT,
+    );
+    child_box(
+        &mut tree,
+        group,
+        Rect::new(44.0, 8.0, 16.0, 16.0),
+        Color::WHITE,
+    );
+
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut list = DrawList::new();
+    for (offset, opacity, isolated) in [(-2.0, 1.0, true), (-8.0, 0.5, false)] {
+        tree.node_mut(ring)
+            .unwrap()
+            .edit_style(|style| {
+                style.decoration = Some(QuadDecoration {
+                    ring_width: 8.0,
+                    ring_offset: offset,
+                    ring_color: Color::BLACK,
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+        extract_draw_list(&tree, group, &mut text, &mut cache, 1.0, &mut list);
+        let commands = list.commands();
+        assert_eq!(
+            matches!(
+                commands.first(),
+                Some(DrawCmd::PushLayer { opacity: 0.5, .. })
+            ),
+            isolated,
+            "{commands:?}"
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    DrawCmd::SdfQuad { opacity, .. } => Some(*opacity),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [opacity, opacity]
+        );
+    }
+}
+
+#[test]
 fn auto_isolates_overlapping_children_and_folds_opacity_when_they_only_touch() {
     let mut tree = UiTree::new();
     let root = tree.spawn(

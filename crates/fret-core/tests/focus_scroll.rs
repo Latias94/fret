@@ -11,6 +11,47 @@ fn scroll_style() -> NodeStyle {
         .with(|style| (style.overflow_x, style.overflow_y) = (Overflow::Scroll, Overflow::Scroll))
 }
 
+#[test]
+fn focus_reveal_respects_scroll_padding_and_target_margin() {
+    use fret_core::UiValue;
+
+    let mut tree = UiTree::new();
+    let root = boxed(
+        &mut tree,
+        None,
+        scroll_style(),
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+    );
+    let top = boxed(
+        &mut tree,
+        Some(root),
+        focus_style(),
+        Rect::new(0.0, 45.0, 20.0, 10.0),
+    );
+    let bottom = boxed(
+        &mut tree,
+        Some(root),
+        focus_style(),
+        Rect::new(0.0, 115.0, 20.0, 10.0),
+    );
+    let mut viewport = tree.node_mut(root).unwrap();
+    assert!(viewport.apply_property("scroll-padding-top", &UiValue::F64(16.0)));
+    assert!(viewport.apply_property("scroll-padding-bottom", &UiValue::F64(12.0)));
+    for (id, property) in [(top, "scroll-margin-top"), (bottom, "scroll-margin-bottom")] {
+        assert!(
+            tree.node_mut(id)
+                .unwrap()
+                .apply_property(property, &UiValue::F64(4.0))
+        );
+    }
+    assert!(tree.set_focus_in(root, bottom));
+    assert_eq!(tree.scroll_offset(root)[1], 41.0);
+    assert_eq!(tree.visual_bounds(bottom).unwrap().y, 74.0);
+    assert!(tree.set_focus_in(root, top));
+    assert_eq!(tree.scroll_offset(root)[1], 25.0);
+    assert_eq!(tree.visual_bounds(top).unwrap().y, 20.0);
+}
+
 fn focus_style() -> NodeStyle {
     NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All)
 }

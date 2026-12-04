@@ -30,6 +30,46 @@ fn actions(tree: &mut UiTree) -> Vec<(NodeId, ActionId)> {
 }
 
 #[test]
+fn window_blur_releases_pointer_lock_and_capture_and_clears_modifiers() {
+    use fret_core::input::PointerCapture;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let owner = child(&mut tree, root, Rect::new(0.0, 0.0, 40.0, 40.0));
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    tree.set_click_action(owner, Some(ActionId(22)));
+    tree.set_input_modifiers(Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Default::default()
+    });
+    assert!(tree.capture_pointer(PointerCapture {
+        id: pointer,
+        button,
+        target: owner,
+        pointer_lock: true,
+        cancel_on_escape: true,
+    }));
+    let response = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
+    assert_eq!(response.pointer_lock, Some(false));
+    assert!(tree.pointer_capture(pointer).is_none());
+    assert_eq!(tree.input_modifiers(), Modifiers::default());
+    assert!(!tree.window_has_focus(root));
+    let _ = tree.dispatch(root, InputEvent::WindowFocus(true), Default::default());
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Up(button).at(pointer, [10.0, 10.0]),
+        Default::default(),
+    );
+    assert!(tree.pending_actions().is_empty());
+    for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+        let _ = tree.dispatch(root, phase.at(pointer, [10.0, 10.0]), Default::default());
+    }
+    assert_eq!(actions(&mut tree), [(owner, ActionId(22))]);
+}
+
+#[test]
 fn capture_runs_outer_first_then_intercepts_pointer_key_and_wheel_before_the_target() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());

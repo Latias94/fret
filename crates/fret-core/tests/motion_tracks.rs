@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use fret_core::{
     ActionId, ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, UiAction, UiTree,
     behaviors::{
-        Animation, AnimationFill, AnimationMarker, Curve, KeyframeTrack, Layer, LayerKind,
-        MarkerEvent, MotionProperty, TransitionSpec,
+        Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
+        KeyframeTrack, Layer, LayerKind, MarkerEvent, MotionProperty, TransitionSpec,
     },
 };
 
@@ -338,6 +338,283 @@ fn a_completed_forward_fill_survives_until_the_next_underlying_edit() {
     assert_eq!(opacity(&tree, node), 0.75);
     tree.node_mut(node).unwrap().set_opacity(0.875).unwrap();
     assert_eq!(opacity(&tree, node), 0.875);
+}
+
+#[test]
+fn delayed_exit_honors_backwards_fill_without_starting_early() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let start = ActionId(1);
+    tree.set_event_actions(node, &[(fret_core::EventKind::AnimationStart, start)]);
+    tree.set_exit_animation(
+        node,
+        Some(Arc::new(Animation {
+            delay: 0.5,
+            fill: AnimationFill::Backwards,
+            ..timeline(MotionProperty::Opacity, 0.25, 0.75)
+        })),
+    );
+
+    assert!(tree.start_exit(node));
+    assert_eq!(opacity(&tree, node), 0.25);
+    let _ = tree.tick_animations(0.25);
+    assert_eq!(opacity(&tree, node), 0.25);
+    assert!(tree.pending_actions().is_empty());
+    let _ = tree.tick_animations(0.25);
+    assert_eq!(opacity(&tree, node), 0.25);
+    assert!(
+        matches!(tree.drain_actions().collect::<Vec<_>>().as_slice(), [
+        UiAction::Trigger { action, .. }
+    ] if *action == start)
+    );
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(opacity(&tree, node), 0.5);
+    assert!(tree.animation_running(node));
+    let _ = tree.tick_animations(0.5);
+    assert!(!tree.animation_running(node));
+}
+
+#[test]
+fn delayed_exit_freezes_the_interrupted_pose_until_its_own_clock_starts() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.set_animation(node, Some(timeline(MotionProperty::Opacity, 0.0, 1.0)));
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(opacity(&tree, node), 0.5);
+    tree.set_exit_animation(
+        node,
+        Some(Arc::new(Animation {
+            delay: 0.5,
+            ..timeline(MotionProperty::Opacity, 1.0, 0.0)
+        })),
+    );
+
+    assert!(tree.start_exit(node));
+    assert_eq!(opacity(&tree, node), 0.5);
+    for dt in [0.25, 0.25] {
+        let _ = tree.tick_animations(dt);
+        assert_eq!(opacity(&tree, node), 0.5);
+    }
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(opacity(&tree, node), 0.25);
+}
+
+#[test]
+fn zero_duration_snaps_at_the_delay_boundary() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let (start, marker, end) = (ActionId(1), ActionId(2), ActionId(3));
+    tree.set_event_actions(
+        node,
+        &[
+            (fret_core::EventKind::AnimationStart, start),
+            (fret_core::EventKind::AnimationEnd, end),
+        ],
+    );
+    tree.set_animation(
+        node,
+        Some(Animation {
+            duration: 0.0,
+            delay: 0.5,
+            fill: AnimationFill::Both,
+            markers: vec![AnimationMarker {
+                offset: 0.0,
+                event: MarkerEvent::Emit(marker),
+            }],
+            ..timeline(MotionProperty::Opacity, 0.25, 0.75)
+        }),
+    );
+    assert_eq!(opacity(&tree, node), 0.25);
+    let _ = tree.tick_animations(0.25);
+    assert_eq!(opacity(&tree, node), 0.25);
+    assert!(tree.pending_actions().is_empty());
+    let _ = tree.tick_animations(0.25);
+    assert_eq!(opacity(&tree, node), 0.75);
+    assert!(
+        tree.drain_actions()
+            .map(|event| match event {
+                UiAction::Trigger { action, .. } => action,
+                unexpected => panic!("unexpected event {unexpected:?}"),
+            })
+            .eq([start, marker, end])
+    );
+    assert!(!tree.has_active_animations());
+}
+
+#[test]
+fn authored_reverse_directions_sample_delay_turns_and_finite_fill() {
+    for (direction, turns, expected) in [
+        (
+            AnimationDirection::Reverse,
+            2,
+            [0.75, 0.625, 0.75, 0.625, 0.25],
+        ),
+        (
+            AnimationDirection::AlternateReverse,
+            2,
+            [0.75, 0.625, 0.25, 0.375, 0.75],
+        ),
+        (
+            AnimationDirection::AlternateReverse,
+            3,
+            [0.75, 0.625, 0.25, 0.375, 0.25],
+        ),
+    ] {
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+        tree.set_animation(
+            node,
+            Some(Animation {
+                delay: 0.5,
+                fill: AnimationFill::Both,
+                iterations: AnimationIterations::Count(NonZeroU32::new(turns).unwrap()),
+                direction,
+                ..timeline(MotionProperty::Opacity, 0.25, 0.75)
+            }),
+        );
+        assert_eq!(opacity(&tree, node), expected[0]);
+        for (dt, sample) in [0.5, 0.25, 0.75, 0.25, turns as f32 - 1.25]
+            .into_iter()
+            .zip([
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+                expected[4],
+            ])
+        {
+            let _ = tree.tick_animations(dt);
+            assert_eq!(opacity(&tree, node), sample, "{direction:?}, {turns}");
+        }
+        assert!(!tree.has_active_animations());
+    }
+}
+
+#[test]
+fn placed_reverse_entrance_holds_its_initial_pose_until_its_delay_elapses() {
+    use fret_core::{
+        EventKind,
+        behaviors::PlacementTarget,
+        layout::{LayoutPass, ViewportMetrics},
+    };
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let popup = tree
+        .spawn_child(root, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.park_layer(popup).unwrap();
+    tree.set_event_actions(popup, &[(EventKind::AnimationStart, ActionId(1))]);
+    tree.defer_animation(
+        popup,
+        Animation {
+            delay: 0.5,
+            direction: AnimationDirection::Reverse,
+            fill: AnimationFill::Forwards,
+            ..timeline(MotionProperty::Opacity, 0.25, 0.75)
+        },
+        ChangeSource::Programmatic,
+        SeatId::PRIMARY,
+    );
+    tree.open_layer(
+        root,
+        Layer::new(popup, LayerKind::Popover).with(|layer| {
+            layer.placement_target = Some(PlacementTarget::ViewportCenter);
+        }),
+    )
+    .unwrap();
+
+    let _ = tree.tick_animations(0.75);
+    assert!(tree.pending_actions().is_empty());
+    tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 200.0])));
+    assert_eq!(opacity(&tree, popup), 0.75);
+    let _ = tree.tick_animations(0.25);
+    assert_eq!(opacity(&tree, popup), 0.75);
+    assert!(tree.pending_actions().is_empty());
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(opacity(&tree, popup), 0.625);
+    assert!(matches!(
+        tree.drain_actions().next(),
+        Some(UiAction::Trigger {
+            action: ActionId(1),
+            ..
+        })
+    ));
+    let _ = tree.tick_animations(0.75);
+    assert_eq!(opacity(&tree, popup), 0.25);
+}
+
+#[test]
+fn alternate_reverse_markers_keep_time_and_source_order_at_turns() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(NodeKind::Box, NodeStyle::default());
+    set_track(
+        &mut tree,
+        node,
+        "markers",
+        Some(Animation {
+            direction: AnimationDirection::AlternateReverse,
+            iterations: AnimationIterations::Count(NonZeroU32::new(2).unwrap()),
+            markers: [(0.0, 1), (0.25, 2), (0.75, 3), (0.75, 4), (1.0, 5)]
+                .into_iter()
+                .map(|(offset, action)| AnimationMarker {
+                    offset,
+                    event: MarkerEvent::Emit(ActionId(action)),
+                })
+                .collect(),
+            ..Animation::default()
+        }),
+    );
+    let assert_actions = |tree: &mut UiTree, expected: &[u32]| {
+        assert!(
+            tree.drain_actions()
+                .map(|event| match event {
+                    UiAction::Trigger {
+                        action,
+                        seat: SeatId(2),
+                        ..
+                    } => action,
+                    unexpected => panic!("unexpected event {unexpected:?}"),
+                })
+                .eq(expected.iter().copied().map(ActionId))
+        );
+    };
+    assert_actions(&mut tree, &[5]);
+    let _ = tree.tick_animations(1.0);
+    assert_actions(&mut tree, &[3, 4, 2, 1]);
+    let _ = tree.tick_animations(1.0);
+    assert_actions(&mut tree, &[2, 3, 4, 5]);
+}
+
+#[test]
+fn reverse_exit_blends_from_live_and_reopen_rewinds_without_completion() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let popup = tree
+        .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let layer = Layer::new(popup, LayerKind::Popover);
+    tree.open_layer(surface, layer).unwrap();
+    tree.node_mut(popup).unwrap().set_opacity(0.75).unwrap();
+    tree.set_event_actions(popup, &[(fret_core::EventKind::AnimationEnd, ActionId(1))]);
+    tree.set_exit_animation(
+        popup,
+        Some(Arc::new(Animation {
+            direction: AnimationDirection::Reverse,
+            ..timeline(MotionProperty::Opacity, 0.0, 1.0)
+        })),
+    );
+
+    assert!(tree.start_exit(popup));
+    assert_eq!(opacity(&tree, popup), 0.75);
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(opacity(&tree, popup), 0.375);
+    tree.cancel_exit(popup);
+    assert_eq!(opacity(&tree, popup), 0.375);
+    let _ = tree.tick_animations(0.5);
+    assert_eq!(opacity(&tree, popup), 0.75);
+    assert!(tree.layers().contains(popup));
+    assert!(tree.pending_actions().is_empty());
 }
 
 #[test]

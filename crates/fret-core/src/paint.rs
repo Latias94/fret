@@ -728,6 +728,16 @@ impl<'a> PaintStyle<'a> {
             backdrop_blur: styles.backdrop_blurs.get(id).copied().unwrap_or_default(),
         }
     }
+
+    fn quad_outsets(&self) -> (f32, Option<f32>) {
+        self.decoration.map_or((0.0, None), |decoration| {
+            quad_outsets(
+                [decoration.ring_width, decoration.ring_offset],
+                decoration.ring_color.a,
+                &decoration.shadows,
+            )
+        })
+    }
 }
 
 fn paints_quad(style: &PaintStyle<'_>) -> bool {
@@ -748,31 +758,20 @@ fn paints_backdrop(tree: &UiTree, id: NodeId, radius: f32) -> bool {
 }
 
 fn quad_outset(style: &PaintStyle<'_>) -> f32 {
-    let Some(decoration) = style.decoration else {
-        return 0.0;
-    };
-    let (shadow, ring) = quad_outsets(
-        [decoration.ring_width, decoration.ring_offset],
-        decoration.ring_color.a,
-        &decoration.shadows,
-    );
-    shadow.max(ring)
+    let (shadow, ring) = style.quad_outsets();
+    shadow.max(ring.unwrap_or(0.0))
 }
 
-fn quad_outsets(ring: [f32; 2], ring_alpha: f32, shadows: &[BoxShadow]) -> (f32, f32) {
+fn quad_outsets(ring: [f32; 2], ring_alpha: f32, shadows: &[BoxShadow]) -> (f32, Option<f32>) {
     let finite = |value: f32| {
         if (12.0 * value).is_finite() {
-            value.max(0.0)
+            value
         } else {
             0.0
         }
     };
     let [width, offset] = ring.map(finite);
-    let ring = if ring_alpha > 0.0 && width > 0.0 {
-        offset + width
-    } else {
-        0.0
-    };
+    let ring = (ring_alpha > 0.0 && width > 0.0).then_some((offset + width).max(0.0));
     let shadow = shadows
         .iter()
         .take(fret_render::MAX_BOX_SHADOWS)
