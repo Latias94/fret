@@ -311,7 +311,8 @@ accessors! {
         value.ok_or_else(|| invalid(span, message));
     pub(crate) fn source_span(file_id: u32, start: usize, len: usize) -> SourceSpan = SourceSpan { file_id, start, len };
     pub fn parse_blueprint(source: &str) -> Parsed<UiBlueprint> = parse_blueprint_with_file_id(source, 0);
-    pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlueprint> = parse_blueprint_document(source, file_id, None);
+    pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlueprint> =
+        crate::parse_native_blueprint_with_file_id(source, file_id);
 }
 
 pub(crate) fn parse_blueprint_document(

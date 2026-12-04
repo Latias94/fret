@@ -377,7 +377,7 @@ pub fn load_blueprint_with_sources(
     uri: &AssetUri,
     sources: &mut SourceStore,
 ) -> Result<LoadOutcome, BlueprintError> {
-    load(provider, uri, sources, None, None)
+    load_native_blueprint_with_sources(provider, uri, sources)
 }
 
 /// Loads an untrusted blueprint, authorizing the entry URI and each import before fetching.
@@ -396,7 +396,7 @@ pub fn load_blueprint_with_sources_and_policy(
     sources: &mut SourceStore,
     policy: &SandboxPolicy,
 ) -> Result<LoadOutcome, BlueprintError> {
-    load(provider, uri, sources, Some(policy), None)
+    load_native_blueprint_with_sources_and_policy(provider, uri, sources, policy)
 }
 
 fn load(
