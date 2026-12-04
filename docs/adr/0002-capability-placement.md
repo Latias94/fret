@@ -30,7 +30,12 @@ Place shared capabilities at the layer that owns their state:
 Use [companion kits](../../kits/README.md) for opt-in capabilities with narrower
 application or dependency needs. Civil-date logic belongs in a companion kit;
 `jiff` with default features disabled is the selected dependency for that role.
-Applications and external projects own domain engines and stylized rendering and
+Game-specific spatial math, cross-frame temporal state machines, and multimodal
+input disambiguation belong in an optional game kit (`kits/fret-game`, gating
+`fret-canvas` behind an optional feature) projecting hostless `InputRoutePolicy`
+and paint-only state, while purely compositional game screens stay in source
+registries (`@fret-ui/game`). Applications and external projects own domain
+engines, streaming world maps, scripting VMs, and stylized rendering and
 integrate through registered tags, host slots, or custom materials as appropriate.
 
 Admit additions against an identified responsibility, a portability check, and

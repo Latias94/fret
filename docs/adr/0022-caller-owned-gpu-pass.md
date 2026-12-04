@@ -21,12 +21,16 @@ pass. Record in paint order, including caller draws at `RenderSlot` positions in
 root pass. The caller can also supply offscreen targets or register external texture
 views. Recorded texture leases hold resources through GPU completion.
 
-`BUILTIN_WGSL_MANIFEST` explicitly enumerates built-in shaders. Admit modules for
-universal renderer primitives and create optional pipelines on first use. Standard
-UI shaders share the quad prelude. `VelloResolve` uses its own layout and pipeline
-cache key. Application-specific effects enter through registered materials. The
-[core contracts](../contracts.md) define prepare and record, resource leases, and
-the material ABI.
+`BUILTIN_WGSL_MANIFEST` explicitly enumerates built-in shaders modularized by
+responsibility (without arbitrary file-count caps; build-time `.wesl` compiling
+to standard WGSL is permitted). Admit modules for universal renderer primitives
+(including HDR/WCG targets with glare-safe blur and hybrid `EDT-SDF` glyph
+tiers) and create optional pipelines on first use. Standard UI shaders share
+the quad prelude. `VelloResolve` uses its own layout and pipeline cache key.
+Application-specific effects enter through registered materials, and non-`wgpu`
+engines consume the same pass-and-atlas model through stateless render packets.
+The [core contracts](../contracts.md) define prepare and record, resource
+leases, and the material ABI.
 
 ## Consequences & Trade-offs
 

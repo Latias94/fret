@@ -21,6 +21,10 @@ Provide a snapshot and cursor-based updates for accessibility consumers. Publish
 geometry, semantic changes, and removals from the retained tree. A container
 move updates its geometry while leaving unchanged descendant data intact. A
 lagging consumer takes a fresh snapshot and resumes incremental consumption.
+Large virtualized collections project only a viewport-bounded window with stable
+logical `(ContainerSlot, LogicalItemKey)` identities, overscan sentinels, and a
+pinned offscreen focused item—never unbounded skeleton stubs—paced through an
+external-`dt` multi-lane throttle scheduler.
 
 The host owns native accessibility adapters. It maps the projection into native
 updates and can flush it independently of rendering. See

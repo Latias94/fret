@@ -15,6 +15,10 @@
 The retained text editor owns the draft, selection, and composition state. The
 shared shaped layout and one surface-snapped text origin determine glyph
 placement, caret and selection geometry, and pointer-to-text hit testing.
+Structured inline rich text (`RichSpan` styled runs and shaped glossary hit-rects)
+and dynamic inline sprites (`parley::InlineBox` over `U+FFFC` with optical
+cap-height alignment and clean localized semantic projection) share this same
+shaping pipeline without introducing an HTML parser or PUA icon fonts.
 
 Resolve editing operations against Unicode text boundaries and shaped positions.
 Derive IME range geometry from the same layout, translating between native

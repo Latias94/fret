@@ -13,9 +13,10 @@
 ## Decision Outcome
 
 Distribute templates, styles, themes, and supporting assets as `.fret` source packages
-under canonical package identities. Official App, Studio, and icon packages use the
-same source model and provider interfaces as external packages. Embedded delivery
-and filesystem overrides resolve through those interfaces.
+under canonical package identities. Official App, Studio, Game (whitebox-first
+tactical archetypes reskinned via tokens and materials), and icon packages use
+the same source model and provider interfaces as external packages. Embedded
+delivery and filesystem overrides resolve through those interfaces.
 
 Registry manifests declare package identity, license, entry, files and checksums, and
 any dependencies or required kits. Verify package files and imports before installing.

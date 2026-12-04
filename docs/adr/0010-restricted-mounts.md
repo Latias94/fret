@@ -23,8 +23,13 @@ and the resolved module against their respective budgets.
 
 Commit the validated candidate as a single update to the live mount. Rejection
 returns diagnostics and preserves the prior source, retained tree, and store
-state. [Core Contracts](../contracts.md) defines the observable policy and
-validation rules.
+state. At runtime, isolate restricted mounts with `MountId`-scoped modality
+(preventing a sandboxed mount from hijacking host focus or Escape), per-mount
+`SandboxRenderQuota` budgets (bounding pixel flux, offscreen/blur passes, and
+glyph-atlas eviction), and a `Sensitivity::Secret` side-channel boundary (zero
+sibling layout displacement or snapshot/clipboard/atlas leakage).
+[Core Contracts](../contracts.md) defines the observable policy and validation
+rules.
 
 ## Consequences & Trade-offs
 
