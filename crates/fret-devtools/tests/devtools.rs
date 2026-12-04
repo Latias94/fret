@@ -955,8 +955,12 @@ fn picked_pointers_keep_their_paired_releases_across_panel_close() {
             point
         }
     ));
-    assert!(send(&mut scene, InputEvent::PointerCancel { id }));
     assert!(!send(&mut scene, InputEvent::PointerCancel { id }));
+    assert!(!send(&mut scene, InputEvent::PointerCancel { id }));
+    assert!(!send(
+        &mut scene,
+        InputEvent::PointerUp { id, button, point }
+    ));
     let id = PointerId::Touch(2);
     assert!(send(
         &mut scene,

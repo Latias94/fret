@@ -298,13 +298,12 @@ impl DevTools {
     pub fn set_picking(
         &mut self,
         tree: &mut UiTree,
-        store: &DataStore,
+        store: &mut DataStore,
         picking: bool,
     ) -> Result<(), DevToolsError> {
         let session = self.session.as_mut().ok_or(DevToolsError::Closed)?;
         session.check_owner(tree, store)?;
-        session.set_picking(tree, picking);
-        Ok(())
+        session.set_picking(tree, store, picking)
     }
 
     /// Intercepts pick input before normal dispatch. A picked press consumes its matching release.
@@ -316,26 +315,32 @@ impl DevTools {
         surface: NodeId,
         event: &InputEvent,
     ) -> Result<bool, DevToolsError> {
-        let origin = tree.surface_origin(surface);
-        if let InputEvent::PointerDown {
-            id,
-            button: PointerButton::Primary,
-            ..
-        }
-        | InputEvent::PointerUp {
-            id,
-            button: PointerButton::Primary,
-            ..
-        }
-        | InputEvent::PointerCancel { id } = *event
-            && let Some(index) = self
+        if !self.picked_pointers.is_empty()
+            && let InputEvent::PointerDown {
+                id,
+                button: PointerButton::Primary,
+                ..
+            }
+            | InputEvent::PointerUp {
+                id,
+                button: PointerButton::Primary,
+                ..
+            }
+            | InputEvent::PointerCancel { id } = *event
+        {
+            let pick = (tree.surface_origin(surface), store.id(), id);
+            if let Some(index) = self
                 .picked_pointers
                 .iter()
-                .position(|&pick| pick == (origin, store.id(), id))
-        {
-            self.picked_pointers.swap_remove(index);
-            if !matches!(event, InputEvent::PointerDown { .. }) {
-                return Ok(true);
+                .position(|&pending| pending == pick)
+            {
+                self.picked_pointers.swap_remove(index);
+                if matches!(event, InputEvent::PointerUp { .. }) {
+                    return Ok(true);
+                }
+                if matches!(event, InputEvent::PointerCancel { .. }) {
+                    return Ok(false);
+                }
             }
         }
         let Some(session) = &mut self.session else {
@@ -356,12 +361,13 @@ impl DevTools {
                     .filter(|&node| is_subject(tree, surface, node));
                 session.select(tree, store, mounts, hit)?;
                 session.set_view(tree, store, DevToolsView::Elements);
-                session.set_picking(tree, false);
-                self.picked_pointers.push((origin, store.id(), id));
+                session.set_picking(tree, store, false)?;
+                self.picked_pointers
+                    .push((tree.surface_origin(surface), store.id(), id));
                 true
             }
             InputEvent::WindowFocus(false) => {
-                session.set_picking(tree, false);
+                session.set_picking(tree, store, false)?;
                 false
             }
             _ if session.picking
@@ -369,7 +375,7 @@ impl DevTools {
                     || matches!(event, InputEvent::KeyDown { stroke, repeat: false }
                     if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut())) =>
             {
-                session.set_picking(tree, false);
+                session.set_picking(tree, store, false)?;
                 true
             }
             _ => false,
@@ -398,7 +404,7 @@ impl DevTools {
 
     pub fn event_tap(&mut self) -> Option<&mut EventTap> {
         let session = self.session.as_mut()?;
-        session.sample.is_some().then_some(&mut session.events)
+        (!session.picking).then_some(&mut session.events)
     }
 
     pub fn event_log(&self) -> Option<&EventTap> {
@@ -407,7 +413,7 @@ impl DevTools {
 
     pub fn perf_tap(&mut self) -> Option<&mut PerfHistory> {
         let session = self.session.as_mut()?;
-        session.sample.is_some().then_some(&mut session.perf)
+        (!session.picking).then_some(&mut session.perf)
     }
 
     pub fn perf_history(&self) -> Option<&PerfHistory> {
@@ -493,12 +499,12 @@ impl DevTools {
     pub fn wants_batch_trace(&self) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|session| session.sample.is_some() && session.overlays.toggles.batches)
+            .is_some_and(|session| !session.picking && session.overlays.toggles.batches)
     }
 
     pub fn record_batches(&mut self, batches: impl IntoIterator<Item = BatchTrace>) {
         if let Some(session) = &mut self.session
-            && session.sample.is_some()
+            && !session.picking
         {
             session.overlays.set_batches(batches);
         }
@@ -508,7 +514,7 @@ impl DevTools {
         let Some(session) = self
             .session
             .as_ref()
-            .filter(|session| session.check_owner(tree, store).is_ok())
+            .filter(|session| !session.picking && session.check_owner(tree, store).is_ok())
         else {
             return Vec::new();
         };
@@ -535,7 +541,9 @@ impl DevTools {
     /// The caller emits the recorded commands in the panel surface's logical coordinates.
     pub fn paint_perf(&self, tree: &UiTree, store: &DataStore, painter: &mut Painter2D) -> usize {
         let Some(session) = self.session.as_ref().filter(|session| {
-            session.view == DevToolsView::Perf && session.check_owner(tree, store).is_ok()
+            !session.picking
+                && session.view == DevToolsView::Perf
+                && session.check_owner(tree, store).is_ok()
         }) else {
             return 0;
         };
@@ -584,6 +592,9 @@ impl DevTools {
             return Ok(());
         };
         session.check_owner(tree, store)?;
+        if session.picking {
+            return Ok(());
+        }
         session.redact_store_draft(tree, store);
         if session
             .selected
@@ -592,6 +603,9 @@ impl DevTools {
             session.select(tree, store, mounts, None)?;
         }
         session.refresh_preview(tree, store, mounts)?;
+        if session.view == DevToolsView::Elements {
+            session.panel.flush(tree, store)?;
+        }
         let model = match session.view {
             DevToolsView::Elements => session.project_elements(tree, store, mounts)?,
             DevToolsView::Cascade => session.project_cascade(tree, store, mounts),
@@ -603,7 +617,7 @@ impl DevTools {
             ),
         };
         let _ = store.set(session.panel.ports.model(session.view), model);
-        session.panel.mount.flush(tree, store)?;
+        session.panel.flush(tree, store)?;
         Ok(())
     }
 
@@ -678,7 +692,7 @@ impl DevTools {
             .and_then(UiValue::as_str)
             .unwrap_or_default();
         match store.action_interner().resolve(*action) {
-            Some(actions::PICK) => session.set_picking(tree, true),
+            Some(actions::PICK) => session.set_picking(tree, store, !session.picking)?,
             Some(actions::VIEW) => {
                 if let Some(view) = DevToolsView::named(text) {
                     session.set_view(tree, store, view);
@@ -819,15 +833,40 @@ impl Session {
         }
         if self.selected != node {
             self.clear_preview(tree, store, mounts)?;
-            self.elements.select(self.selected, node);
+            if !self.picking {
+                self.elements.select(self.selected, node);
+            }
             self.selected = node;
         }
         Ok(())
     }
 
-    fn set_picking(&mut self, tree: &mut UiTree, picking: bool) {
+    fn set_picking(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        picking: bool,
+    ) -> Result<(), DevToolsError> {
+        if self.picking == picking {
+            return Ok(());
+        }
         self.picking = picking;
+        if let Some(mut observed) = self.observed() {
+            observed.paused = picking;
+            if picking {
+                observed.hierarchy_candidates.clear();
+                observed.recent_invalidations.clear();
+            } else {
+                observed.hierarchy_revision = observed.hierarchy_revision.wrapping_add(1);
+            }
+        }
         tree.set_control_hidden(self.panel.mount.root(), picking);
+        if picking {
+            let _ = store.set(self.panel.ports.model(self.view), UiValue::Null);
+            self.overlays.set_batches(std::iter::empty());
+            self.panel.flush(tree, store)?;
+        }
+        Ok(())
     }
 
     fn set_view(&mut self, tree: &mut UiTree, store: &mut DataStore, view: DevToolsView) {
@@ -930,9 +969,16 @@ impl Session {
         store: &mut DataStore,
         mounts: &[&mut MountedBlueprint],
     ) -> Result<UiValue, DevToolsError> {
-        let revision = self
-            .observed()
-            .map_or(0, |observed| observed.hierarchy_revision);
+        let revision = self.observed().map_or(0, |mut observed| {
+            let candidates = std::mem::take(&mut observed.hierarchy_candidates);
+            if candidates
+                .into_iter()
+                .any(|node| is_subject(tree, self.surface, node))
+            {
+                observed.hierarchy_revision = observed.hierarchy_revision.wrapping_add(1);
+            }
+            observed.hierarchy_revision
+        });
         let query = store
             .public_value(self.panel.ports.element_query)
             .and_then(UiValue::as_str)
@@ -972,4 +1018,103 @@ fn valid_rect(rect: Rect) -> bool {
         && [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]
             .into_iter()
             .all(f32::is_finite)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fret_core::NodeKind;
+    use fret_core::semantics::{SemanticsNode, SemanticsNumeric};
+    use fret_data::parse_blueprint;
+
+    #[test]
+    fn numeric_details_churn_does_not_invalidate_the_inspected_hierarchy() {
+        let source = r#"
+            template Panel {
+                state view "elements"
+                state elements #null type=any
+                state element_query ""
+                state cascade #null type=any
+                state store_model #null type=any
+                state store_query ""
+                state store_draft ""
+                state events #null type=any
+                state perf #null type=any
+                devtools_panel {
+                    box part=elements {
+                        host_slot id=rows part=element-rows scroll-axis=vertical width=180 height=80
+                        box part=accessibility-details {
+                            if "{elements.accessibility.numeric != null}" { box id=numeric; }
+                        }
+                    }
+                    box part=cascade
+                    box part=store
+                    box part=events
+                    box part=perf { box part=perf-plot; }
+                }
+            }
+            template Row {
+                state label ""
+                state depth 0
+                state branch #false
+                state expanded #false
+                state selected #false
+                devtools_element height=20 { text "{label}" part=item; }
+            }
+        "#;
+        let module = parse_blueprint(source)
+            .unwrap()
+            .compile(DevToolsParts::TAGS)
+            .unwrap();
+        let skin = DevToolsSkin::new(module, "Panel", "Row", 20.0, 4);
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let surface = tree.spawn(NodeKind::Box, Default::default());
+        let plain = tree
+            .spawn_child(surface, NodeKind::Box, Default::default())
+            .unwrap();
+        let slider = tree
+            .spawn_child(surface, NodeKind::Box, Default::default())
+            .unwrap();
+        tree.node_mut(slider)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::default().with(|semantics| {
+                semantics.numeric = Some(SemanticsNumeric {
+                    value: 1.0,
+                    min: 0.0,
+                    max: 2.0,
+                    step: 1.0,
+                });
+            })))
+            .unwrap();
+        let mut tools = DevTools::default();
+        tools
+            .open(&mut tree, &mut store, surface, surface, &skin)
+            .unwrap();
+        let panel = tools.root().unwrap();
+        let revision = |tools: &DevTools| {
+            tools
+                .session
+                .as_ref()
+                .unwrap()
+                .observed()
+                .unwrap()
+                .hierarchy_revision
+        };
+        tools.sync(&mut tree, &mut store, &mut []).unwrap();
+        let baseline = revision(&tools);
+        for (selected, numeric) in [(slider, true), (plain, false)] {
+            tools
+                .select(&mut tree, &mut store, &mut [], Some(selected))
+                .unwrap();
+            tools.sync(&mut tree, &mut store, &mut []).unwrap();
+            assert_eq!(tree.find_by_key(panel, "numeric").is_some(), numeric);
+            tools.sync(&mut tree, &mut store, &mut []).unwrap();
+            assert_eq!(revision(&tools), baseline);
+        }
+        tree.spawn_child(surface, NodeKind::Box, Default::default())
+            .unwrap();
+        tools.sync(&mut tree, &mut store, &mut []).unwrap();
+        assert_ne!(revision(&tools), baseline);
+    }
 }

@@ -1,0 +1,35 @@
+import "pagination.fret"
+
+layer "reset" "base" "components" "overrides"
+
+layer "components" {
+    style ".app-carousel" { min-width 0; flex-direction column; gap $space.sm; }
+    style ".app-carousel-slide" { min-width 0; flex-direction column; }
+    style ".app-carousel-caption" { color $text.primary; font-family $font.ui; font-size $font.size-md; }
+}
+
+export template Carousel {
+    param slides #null
+    param page required=#true
+    param label "Carousel"
+    param previous_label "Previous slide"
+    param next_label "Next slide"
+    param disabled #false
+
+    computed page_count "{len(slides) ?? 0}"
+    computed current_page "{page_count > 0 ? clamp(round(page ?? 1), 1, page_count) : 0}"
+
+    box id=carousel part=root class=app-carousel role=group aria-label="{label}" ...rest {
+        for item=slide in="{slides}" key=id id=slides {
+            if "{index + 1 == current_page}" id=active-slide {
+                box id=slide part=slide class=app-carousel-slide role=group aria-label="{slide.label}" {
+                    slot content id=slot-slide slide="{slide}" {
+                        text id=slide-label class=app-carousel-caption value="{slide.label}"
+                    }
+                }
+            }
+        }
+        use Pagination id=carousel-pagination page="{page}" normalized_page="{current_page}" page_count="{page_count}" label="{label}" \
+            previous_label="{previous_label}" next_label="{next_label}" disabled="{disabled}"
+    }
+}

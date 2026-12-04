@@ -1,25 +1,10 @@
 import "inspector_section.fret"
+import "outliner_row.fret"
 import "@fret-ui/icons/index.fret" as=icons
 
 layer studio-outliner {
     style ".outline-frame" { width "100%"; height "100%"; min-width 0; min-height 0; flex-direction column; bg $surface.panel; }
     style ".outline-stack" { width "100%"; min-height 0; height 0; flex-grow 1; flex-direction column; clip-children #true; }
-    style ".outline-row" {
-        width "100%"; height $density.row; flex-shrink 0; align-items center;
-        padding-start $space.sm; padding-end $space.xs; bg $surface.panel;
-    }
-    style ".outline-row:hover" { bg $surface.hover; }
-    style ".outline-row:selected" { bg $accent.subtle; }
-    style ".outline-row:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; }
-    style ".outline-row[data-active='true']" { ring-width 1; ring-offset -1; ring-color $border.focus; }
-    style ".outline-row[data-drop-zone='inside']" { ring-width 2; ring-offset -2; ring-color $border.focus; }
-    style ".outline-row[data-drop-zone='before']" { border-top-width 1; border-color $border.focus; }
-    style ".outline-row[data-drop-zone='after']" { border-bottom-width 1; border-color $border.focus; }
-    style ".outline-disclosure" { width 16; height $density.row; flex-shrink 0; align-items center; justify-content center; }
-    style ".outline-disclosure-trigger" { width 16; height 16; align-items center; justify-content center; }
-    style ".outline-disclosure-trigger:rtl" { rotation 3.141593; }
-    style ".outline-disclosure-trigger:open" { rotation 1.570796; }
-    style ".outline-label" { width 0; flex-grow 1; min-width 0; color $text.primary; font-family $font.ui; font-size $font.size-sm; wrap #false; text-overflow ellipsis; text-box-trim "cap-alphabetic"; vertical-align center; }
     style ".outline-search" { height $density.input; flex-shrink 0; margin $space.sm; }
     style ".outline-input" { min-width 0; bg $surface.input; color $text.primary; border-width 1; border-color $border.control; radius $radius.xs; padding-x $space.sm; font-size $font.size-sm; text-box-trim "cap-alphabetic"; vertical-align center; }
     style ".outline-input:focus-visible" { border-color $border.focus; ring-width 1; ring-color $border.focus; }
@@ -27,7 +12,7 @@ layer studio-outliner {
     style ".outline-command:hover" { color $text.primary; bg $surface.hover; }
     style ".outline-command:checked" { color $accent.primary; bg $accent.subtle; }
     style ".outline-command:focus-visible" { ring-width 1; ring-color $border.focus; }
-    style ".outline-sticky" { position absolute; inset-start 0; inset-top 0; width "100%"; bg $surface.section; z-index 1; opacity 0; border-bottom-width 1; border-color $border.subtle; pointer-filter ignore-tree; }
+    style ".outline-sticky" { position absolute; inset-start 0; inset-top 0; width "100%"; height $density.row; padding-end $space.xs; bg $surface.section; z-index 1; opacity 0; border-bottom-width 1; border-color $border.subtle; pointer-filter ignore-tree; color $text.primary; font-family $font.ui; font-size $font.size-sm; wrap #false; text-overflow ellipsis; text-box-trim "cap-alphabetic"; vertical-align center; }
 }
 
 export template WorkbenchOutliner {
@@ -50,7 +35,7 @@ export template WorkbenchOutliner {
             scroll_view id=rows width="100%" height="100%" min-height=0 focusable=#false flex-direction=column scroll-axis=vertical overscroll-behavior=contain {
                 host_slot id=outline-content part=content width="100%" flex-direction=column
             }
-            text id=outline-sticky class="outline-row outline-sticky outline-label" pointer-filter=ignore-tree
+            text id=outline-sticky class=outline-sticky
         }
     }
 }
@@ -60,23 +45,17 @@ export template WorkbenchOutlinerRow {
     state row_key ""
     state label ""
 
-    box id=outline-row part=item class=outline-row {
-        box id=outline-indent part=indent height=$density.row flex-shrink=0 pointer-filter=ignore-tree
-        box id=outline-fold class=outline-disclosure {
-            box part=trigger class=outline-disclosure-trigger aria-label="Expand or collapse" {
-                use "icons::Icon" path=$icons::icon.chevron-right id=outline-disclosure-glyph size=12 color=$text.secondary pointer-filter=ignore-tree
+    use OutlinerRow id=outline-row label="{label}" compact=#true {
+        slot accessories {
+            button id=outline-eye class=outline-command aria-label="Toggle visibility" on-click="editor.outliner_eye" arg="{row_key}" {
+                use "icons::Icon" path="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" size=12 color=$text.secondary pointer-filter=ignore-tree
             }
-        }
-        text id=outline-label class=outline-label value="{label}" pointer-filter=ignore-tree
-        text_input id=outline-rename part=input class="outline-label outline-input" height=$density.input aria-label="Object name"
-        button id=outline-eye class=outline-command aria-label="Toggle visibility" on-click="editor.outliner_eye" arg="{row_key}" {
-            use "icons::Icon" path="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" size=12 color=$text.secondary pointer-filter=ignore-tree
-        }
-        button id=outline-lock class=outline-command aria-label="Toggle object lock" on-click="editor.outliner_lock" arg="{row_key}" {
-            use "icons::Icon" path="M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5Z" size=12 color=$text.secondary pointer-filter=ignore-tree
-        }
-        button id=outline-layer class=outline-command aria-label="Change object layer" on-click="editor.outliner_layer" arg="{row_key}" {
-            use "icons::Icon" path=$icons::icon.layers size=12 color=$text.secondary pointer-filter=ignore-tree
+            button id=outline-lock class=outline-command aria-label="Toggle object lock" on-click="editor.outliner_lock" arg="{row_key}" {
+                use "icons::Icon" path="M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5Z" size=12 color=$text.secondary pointer-filter=ignore-tree
+            }
+            button id=outline-layer class=outline-command aria-label="Change object layer" on-click="editor.outliner_layer" arg="{row_key}" {
+                use "icons::Icon" path=$icons::icon.layers size=12 color=$text.secondary pointer-filter=ignore-tree
+            }
         }
     }
 }

@@ -6,7 +6,7 @@ use fret_core::{
     EditMode, EditPhase, NodeId, SeatId, SurfaceOrigin, TransactionId, UiTree,
     input::ContextSlotValue, value::VectorChannel,
 };
-use fret_data::{FieldKind, UiValue};
+use fret_data::{FieldKind, UiValue, patch::MountedBlueprint};
 use fret_render::Color;
 use smol_str::SmolStr;
 
@@ -15,6 +15,7 @@ use crate::{
     FieldWidgetKind, FieldWidgetRegistry, GroupId, InspectorTargets, InspectorView, SchemaId,
     SectionFolds, SectionView, TargetEdit, TargetId, TargetRef, TransactionSink, WriteRejection,
     collections::{MapDrafts, payload_kind},
+    color::{ColorEdit, ColorEditKind},
     transaction::rejection,
     view::{FieldSnapshot, Sample, component},
 };
@@ -24,6 +25,27 @@ pub enum InspectorPin {
     #[default]
     FollowSelection,
     Pinned(TargetId),
+}
+
+/// One open color picker bound to a specific inspector row, mount, and surface.
+#[derive(Debug)]
+pub struct ColorEditTarget {
+    path: SmolStr,
+    generation: (u64, u64),
+    mount: NodeId,
+    source: NodeId,
+    surface: SurfaceOrigin,
+    floor: TransactionId,
+}
+
+impl ColorEditTarget {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn owns(&self, origin: EditOrigin) -> bool {
+        self.source == origin.source && self.surface == origin.surface && self.floor.0 < origin.tx.0
+    }
 }
 
 /// Owns pane-local state, including drafts. Refresh from the host after applying a receipt,
@@ -62,6 +84,7 @@ struct DraftSession {
     generation: (u64, u64),
     owner: Option<EditOrigin>,
     origin: Option<EditOrigin>,
+    rgb_only: bool,
     draft: FieldDraft,
 }
 
@@ -309,6 +332,113 @@ impl InspectorController {
         self.write_field(path, None, UiValue::Color(picker.linear()), sink)
     }
 
+    pub fn capture_color_target(
+        &self,
+        path: &str,
+        tree: &UiTree,
+        mount: &MountedBlueprint,
+        picker: NodeId,
+    ) -> Option<ColorEditTarget> {
+        let field = self.writable_field(path).ok()?;
+        (matches!(
+            payload_kind(&field.meta.kind),
+            FieldKind::Color | FieldKind::Rgb
+        ) && mount.tree_id() == tree.id()
+            && mount.is_live_node(picker)
+            && tree.kind(picker).is_some())
+        .then(|| ColorEditTarget {
+            path: path.into(),
+            generation: self.row_generation(path),
+            mount: mount.root(),
+            source: picker,
+            surface: tree.surface_origin(tree.interaction_root(picker)),
+            floor: TransactionId::allocate(),
+        })
+    }
+
+    pub fn color_target_is_current(
+        &self,
+        target: &ColorEditTarget,
+        tree: &UiTree,
+        mount: &MountedBlueprint,
+    ) -> bool {
+        target.generation == self.row_generation(target.path())
+            && mount.tree_id() == tree.id()
+            && target.mount == mount.root()
+            && mount.is_live_node(target.source)
+            && tree.kind(target.source).is_some()
+            && target.surface == tree.surface_origin(tree.interaction_root(target.source))
+    }
+
+    /// Retires the target and its preview before closing or replacing the picker.
+    pub fn retire_color_target(&mut self, target: ColorEditTarget) {
+        self.cancel_color_draft(&target);
+    }
+
+    fn cancel_color_draft(&mut self, target: &ColorEditTarget) {
+        let key = (target.path.clone(), None);
+        if self.drafts.get(&key).is_some_and(|draft| {
+            draft.generation == target.generation
+                && draft.origin.is_some_and(|origin| target.owns(origin))
+        }) {
+            self.drafts.remove(&key);
+        }
+    }
+
+    /// Previews locally, then submits one edit against the baseline captured on Begin.
+    /// A session completion without its matching Begin never writes to the document.
+    pub fn route_color_edit(
+        &mut self,
+        target: &ColorEditTarget,
+        tree: &UiTree,
+        mount: &MountedBlueprint,
+        edit: ColorEdit,
+        sink: &mut dyn TransactionSink,
+    ) -> Result<Option<EditReceipt>, WriteRejection> {
+        if !self.color_target_is_current(target, tree, mount) {
+            self.cancel_color_draft(target);
+            return Ok(None);
+        }
+        if edit.tx.0 <= target.floor.0 {
+            return Ok(None);
+        }
+        let path = target.path();
+        let key = (target.path.clone(), None);
+        let active = self.drafts.get(&key).and_then(|draft| draft.owner);
+        let owner = EditOrigin {
+            source: target.source,
+            surface: target.surface,
+            seat: SeatId::PRIMARY,
+            tx: edit.tx,
+        };
+        let value = UiValue::Color(edit.after);
+        let result = match (edit.kind, edit.phase) {
+            (ColorEditKind::OneShot, EditPhase::Commit) if active.is_none() => {
+                self.write_field(path, None, value, sink).map(Some)
+            }
+            (ColorEditKind::Session | ColorEditKind::Eyedropper, EditPhase::Begin)
+                if active.is_none() =>
+            {
+                self.writable_field(path)?;
+                let mut draft = self.new_draft(path, Some(owner), EditMode::Absolute(value));
+                draft.rgb_only = edit.kind == ColorEditKind::Eyedropper;
+                self.drafts.insert(key.clone(), draft);
+                Ok(None)
+            }
+            (ColorEditKind::Session | ColorEditKind::Eyedropper, phase)
+                if active == Some(owner)
+                    && self.drafts[&key].rgb_only == (edit.kind == ColorEditKind::Eyedropper) =>
+            {
+                self.route_field_edit((path, None), owner, phase, &EditMode::Absolute(value), sink)
+            }
+            _ => return Ok(None),
+        };
+        if result.is_err() {
+            self.drafts.remove(&key);
+        }
+        result
+    }
+
     pub fn commit_field_draft(
         &mut self,
         path: &str,
@@ -395,6 +525,7 @@ impl InspectorController {
             generation: self.row_generation(path),
             owner,
             origin: owner,
+            rgb_only: false,
             draft: FieldDraft { mode, issue: None },
         }
     }
@@ -431,7 +562,13 @@ impl InspectorController {
                         if baseline.value.as_ref() != Some(current) {
                             return Err(edit_conflict());
                         }
-                        value.clone()
+                        if draft.rgb_only && matches!(kind, FieldKind::Color) {
+                            let alpha = current.as_color().ok_or_else(invalid_value)?.a;
+                            let rgb = value.as_color().ok_or_else(invalid_value)?;
+                            UiValue::Color(fret_render::Color { a: alpha, ..rgb })
+                        } else {
+                            value.clone()
+                        }
                     }
                     mode @ EditMode::RelativeDelta(_) => {
                         let base = baseline.value.as_ref().ok_or_else(invalid_value)?;

@@ -1,4 +1,5 @@
 import "property_row.fret"
+import "color_picker_popover.fret"
 
 layer studio-hdr-picker {
     style ".studio-hdr-popup" {
@@ -62,9 +63,12 @@ export template WorkbenchColorPicker {
     param material
     param read_only #false
     param mixed #false
+    param row #null
+    param sample_scope #null
 
     state popup_open #false
     state picker_view #null
+    state picker_swatches #null
     state hex ""
     state exposure ""
     state red ""
@@ -73,10 +77,10 @@ export template WorkbenchColorPicker {
     state opacity ""
 
     box id=color-picker width="100%" min-width=0 {
-        slot trigger id=swatch-trigger merge-props=#true aria-expanded="{popup_open}" on-click=editor.inspector_color_show {
+        slot trigger id=swatch-trigger merge-props=#true aria-expanded="{popup_open}" on-click=editor.inspector_color_show arg="{row}" {
             button id=tint-swatch part=trigger class=studio-hdr-swatch disabled="{read_only}" \
                 aria-label="{mixed ? 'Choose color for mixed selection' : label}" tooltip="{label}" \
-                aria-expanded="{popup_open}" on-click=editor.inspector_color_show {
+                aria-expanded="{popup_open}" on-click=editor.inspector_color_show arg="{row}" {
                 if "{mixed}" id=mixed {
                     text "—" class=studio-hdr-caption pointer-filter=ignore-tree
                 }
@@ -85,7 +89,7 @@ export template WorkbenchColorPicker {
                 }
             }
         }
-        hdr_color_picker id=color-picker-panel class=studio-hdr-popup picker-view="{picker_view}" \
+        hdr_color_picker id=color-picker-panel class=studio-hdr-popup picker-view="{picker_view}" picker-swatches="{picker_swatches}" \
             role=dialog aria-label="{label}" layer=popover anchor="#tint-swatch" placement=below-end placement-size="fit-available-main fit-available-cross" \
             bind:open="{popup_open}" dismiss-on-escape=#true dismiss-on-backdrop=#true hide-when-detached=#true on-dismiss=editor.inspector_color_dismissed {
             box id=color-picker-content class=studio-hdr-content focusable=#false scroll-axis=vertical overscroll-behavior=contain {
@@ -146,6 +150,8 @@ export template WorkbenchColorPicker {
                 if "{picker_view.invalid_part != null && picker_view.invalid_part != ''}" id=color-error {
                     text class=studio-hdr-error value="{picker_view.invalid_part == 'hex' ? 'Enter an sRGB hex color.' : 'Enter a finite value in range.'}"
                 }
+                use ColorPickerPalette id=palette picker_view="{picker_view}" swatches="{picker_swatches}" \
+                    sample_scope="{sample_scope}" disabled="{read_only}"
             }
         }
     }

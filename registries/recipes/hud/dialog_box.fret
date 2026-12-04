@@ -1,0 +1,59 @@
+import "cue_profiles.fret"
+
+style ".hud-dialog" {
+    min-width 0
+    max-width 560
+    padding 12
+    flex-direction column
+    gap 8
+    bg "#171c24"
+    border-width 1
+    border-color "#68798a"
+}
+style ".hud-dialog-speaker" { color "#ade8d9"; font-size 13; font-weight 700; }
+style ".hud-dialog-line" { color "#f3f6fa"; font-size 15; }
+style ".hud-dialog-actions" { flex-wrap wrap; gap 4; }
+style ".hud-dialog-action" {
+    min-height 32
+    padding 6
+    bg "#25323e"
+    border-width 1
+    border-color "#68798a"
+    color "#f3f6fa"
+    cursor pointer
+}
+style ".hud-dialog-action:hover" { border-color "#f3f6fa"; }
+style ".hud-dialog-action:focus-visible" { ring-width 2; ring-color "#ade8d9"; }
+style ".hud-dialog-action:disabled" { opacity 0.55; cursor auto; }
+
+export template DialogBox {
+    param speaker ""
+    param line ""
+    param reveal_progress 1
+    param choices #null
+    param label "Dialogue"
+    param advance_label "Continue"
+    param cancel_label "Cancel"
+    param on_choose #null
+    param on_advance #null
+    param on_cancel #null
+    param cue #null
+
+    box id=dialog-box part=root class=hud-dialog role=group aria-label="{label}" on-cancel="{on_cancel}" ...rest {
+        text id=dialog-speaker part=speaker class=hud-dialog-speaker value="{speaker}" when="{speaker != ''}"
+        box id=dialog-announcement part=announcement position=absolute width=0 height=0 pointer-filter=ignore-tree role=status aria-live=polite \
+            aria-label="{speaker}{speaker == '' ? '' : ': '}{line}"
+        text id=dialog-line part=line class=hud-dialog-line value="{line}" \
+            visible-ratio="{$env.reduced-motion ? 1 : clamp(reveal_progress, 0, 1)}"
+        box id=dialog-actions class=hud-dialog-actions {
+            for item=choice in="{choices}" key=id id=choices {
+                button id=dialog-choice part=choice class="hud-dialog-action {cue ?? ''}" label="{choice.label}" \
+                    disabled="{choice.disabled == true}" on-click="{on_choose}" arg="{choice.id}"
+            }
+            button id=dialog-advance part=advance class="hud-dialog-action {cue ?? ''}" label="{advance_label}" \
+                on-click="{on_advance}" when="{on_advance != null}"
+            button id=dialog-cancel part=cancel class=hud-dialog-action label="{cancel_label}" \
+                on-click="{on_cancel}" when="{on_cancel != null}"
+        }
+    }
+}

@@ -125,19 +125,54 @@ template AppMenuItem {
     }
 }
 
-export template Submenu {
+template AppSubmenuFrame {
     param item
-    param selected #null
-    param on_select #null
     menu id=menu-submenu-entry part=entry disabled="{item.disabled == true}" ...rest {
         box id=menu-submenu part=trigger class=app-menu-option aria-label="{item.label}" aria-keyshortcuts="{item.shortcut}" {
             slot trigger { use AppMenuCaption item="{item}" submenu=#true; }
         }
-        box id=menu-submenu-panel part=content class="app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored" \
-            aria-label="{item.label}" {
+        scroll_view id=menu-submenu-panel part=content class="app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored" \
+            scroll-axis=vertical focusable=#false max-height="{max(1, $env.vh - 2 * $space.sm)}" aria-label="{item.label}" {
+            slot items
+        }
+    }
+}
+
+template AppMenuLeaves {
+    param items
+    param selected
+    param on_select
+    for item=child in="{items}" key=id id=menu-submenu-items {
+        if "{len(child.items) > 0}" id=unsupported-submenu {
+            box id=menu-unsupported-branch part=item class=app-menu-option item-key="{child.id}" aria-label="{child.label}" disabled=#true {
+                use AppMenuCaption item="{child}"
+            }
+        }
+        else {
+            use AppMenuItem id=submenu-option item="{child}" selected="{selected}" on_select="{on_select}"
+        }
+    }
+}
+
+export template Submenu {
+    param item
+    param selected #null
+    param on_select #null
+    use AppSubmenuFrame item="{item}" ...rest {
+        slot trigger { slot trigger { use AppMenuCaption item="{item}" submenu=#true; } }
+        slot items {
             slot items {
                 for item=child in="{item.items}" key=id id=menu-submenu-items {
-                    use AppMenuItem id=submenu-option item="{child}" selected="{selected}" on_select="{on_select}"
+                    if "{len(child.items) > 0}" id=menu-nested-submenu {
+                        use AppSubmenuFrame id=submenu item="{child}" {
+                            slot items {
+                                use AppMenuLeaves items="{child.items}" selected="{selected}" on_select="{on_select}"
+                            }
+                        }
+                    }
+                    else {
+                        use AppMenuItem id=submenu-option item="{child}" selected="{selected}" on_select="{on_select}"
+                    }
                 }
             }
         }

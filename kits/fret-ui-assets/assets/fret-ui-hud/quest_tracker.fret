@@ -1,0 +1,87 @@
+import "cue_profiles.fret"
+
+style ".hud-quest-tracker" {
+    min-width 0
+    max-width 360
+    padding 10
+    flex-direction column
+    gap 8
+    bg "#171c24"
+    border-width 1
+    border-color "#68798a"
+}
+style ".hud-quest-heading" { color "#ade8d9"; font-size 13; font-weight 700; }
+style ".hud-quest" { flex-direction column; gap 4; }
+style ".hud-quest-header" { flex-wrap wrap; align-items center; gap 4; }
+style ".hud-quest-action" {
+    min-height 30
+    padding 6
+    align-items center
+    gap 4
+    bg "#25323e"
+    border-width 1
+    border-color "#68798a"
+    color "#f3f6fa"
+    cursor pointer
+}
+style ".hud-quest-action:hover" { border-color "#f3f6fa"; }
+style ".hud-quest-action:focus-visible" { ring-width 2; ring-color "#ade8d9"; }
+style ".hud-quest-action:selected" { border-color "#ade8d9"; }
+style ".hud-quest-objectives" { flex-direction column; gap 4; padding-start 12; }
+style ".hud-quest-objective" { flex-direction column; gap 4; }
+style ".hud-quest-objective-heading" { flex-wrap wrap; align-items baseline; gap 6; }
+style ".hud-quest-copy" { color "#f3f6fa"; font-size 13; }
+style ".hud-quest-progress" { height 3; bg "#394857"; }
+style ".hud-quest-fill" { width "100%"; height 3; origin-x 0; bg "#ade8d9"; }
+
+export template QuestTracker {
+    param quests #null
+    param label "Quests"
+    param track_label "Track"
+    param tracked_label "Tracked"
+    param on_toggle #null
+    param on_track #null
+    param completion_announcement ""
+    param cue #null
+
+    box id=quest-tracker part=root class=hud-quest-tracker role=group aria-label="{label}" ...rest {
+        box id=quest-announcement part=announcement position=absolute width=0 height=0 pointer-filter=ignore-tree role=status aria-live=polite \
+            aria-label="{completion_announcement}"
+        text id=quest-heading part=heading class=hud-quest-heading value="{label}"
+        for item=quest in="{quests}" key=id id=quests {
+            box id=quest part=quest class=hud-quest role=group aria-label="{quest.label}" {
+                box id=quest-header class=hud-quest-header {
+                    button id=quest-toggle part=toggle class=hud-quest-action aria-label="{quest.label}" \
+                        aria-expanded="{quest.collapsed != true}" on-click="{on_toggle}" arg="{quest.id}" {
+                        icon "m9 6 6 6-6 6" id=quest-chevron width=12 height=12 stroke-width=1.5 color="#ade8d9" \
+                            rotation="{quest.collapsed == true ? 0 : 1.5707963268}" pointer-filter=ignore-tree
+                        text id=quest-title class=hud-quest-copy value="{quest.label}" pointer-filter=ignore-tree
+                    }
+                    button id=quest-track part=track class="hud-quest-action {cue ?? ''}" aria-label="{track_label}: {quest.label}" \
+                        label="{quest.tracked == true ? tracked_label : track_label}" selected="{quest.tracked == true}" \
+                        on-click="{on_track}" arg="{quest.id}" when="{on_track != null}"
+                }
+                if "{quest.collapsed != true}" id=quest-expanded {
+                    box id=quest-objectives part=objectives class=hud-quest-objectives role=list {
+                        for item=objective in="{quest.objectives}" key=id id=objectives {
+                            box id=quest-objective part=objective class=hud-quest-objective role=listitem {
+                                box id=objective-heading class=hud-quest-objective-heading {
+                                    text id=objective-label class=hud-quest-copy value="{objective.label}"
+                                    text id=objective-status class=hud-quest-heading min-width=1 \
+                                        value="{objective.completed == true ? 'Complete' : ''}"
+                                }
+                                if "{objective.completed != true && objective.progress != null}" id=objective-in-progress {
+                                    box id=objective-progress part=progress class=hud-quest-progress role=progressbar \
+                                        aria-label="{objective.label}" \
+                                        aria-valuenow="{clamp(objective.progress, 0, 1) * 100}" {
+                                        box id=objective-fill class=hud-quest-fill scale-x="{clamp(objective.progress, 0, 1)}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

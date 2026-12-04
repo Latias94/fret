@@ -16,7 +16,7 @@ mod widgets;
 
 pub use collections::{DraftId, ListEdit, MapKeyDraft};
 pub use fret_base::WriteRejection;
-pub use inspector::{InspectorController, InspectorPin};
+pub use inspector::{ColorEditTarget, InspectorController, InspectorPin};
 pub use skin::{InspectorAction, InspectorParts, InspectorSkinError};
 pub use transaction::{
     DocumentEdit, DocumentId, EditHistory, EditReceipt, EditValue, HistoryEntry, HistorySink,
