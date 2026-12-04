@@ -1,12 +1,13 @@
 //! Paint-order backdrop captures and a linear, separable blur using the external texture shader.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytemuck::{Pod, Zeroable};
 use fret_render::{BlendMode, MaterialId};
 use rustc_hash::FxHashMap;
 use wgpu::{LoadOp, TextureUsages as Usage};
 
+use super::admission::AttachmentBudget;
 use super::layers::{LayerPass, PixelRegion, RecordTarget, attachment_extent, attachment_texture};
 use super::pipeline::{LayerBlendPipelines, pipeline};
 use super::record::screen_projection;
@@ -37,6 +38,7 @@ impl PassTargetKey {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BackdropDraw {
     pub(super) sample_bounds: Bounds,
+    pub(super) scope: u32,
     sigma: f32,
     reductions: u32,
     saturation: f32,
@@ -52,6 +54,7 @@ impl BackdropDraw {
         }
         let padding = (3.0 * sigma.ceil() + 2.0) * (1 << reductions) as f32 / scale;
         Self {
+            scope: 0,
             sample_bounds: Bounds {
                 min: bounds.min.map(|value| value - padding),
                 max: bounds.max.map(|value| value + padding),
@@ -67,8 +70,19 @@ impl BackdropDraw {
     }
 
     fn capture(self, target: RecordTarget, scale: f32) -> CaptureKey {
+        CaptureKey {
+            region: self.capture_region(target.pixels, scale),
+            format: target.key.color_format(),
+            decode_srgb: target.encoding() == 2,
+            sigma: self.sigma,
+            reductions: self.reductions,
+            saturation: self.saturation,
+        }
+    }
+
+    fn capture_region(self, pixels: PixelRegion, scale: f32) -> PixelRegion {
         let stride = 1 << self.reductions;
-        let PixelRegion { origin, size } = target.pixels;
+        let PixelRegion { origin, size } = pixels;
         let offset = std::array::from_fn(|i| {
             let min = (self.sample_bounds.min[i] * scale).floor() as u32;
             (min / stride * stride)
@@ -79,18 +93,50 @@ impl BackdropDraw {
             let max = (self.sample_bounds.max[i] * scale).ceil() as u32;
             max.saturating_sub(origin[i]).clamp(offset[i] + 1, size[i]) - offset[i]
         });
-        CaptureKey {
-            region: PixelRegion {
-                origin: offset,
-                size,
-            },
-            format: target.key.color_format(),
-            decode_srgb: target.encoding() == 2,
-            sigma: self.sigma,
-            reductions: self.reductions,
-            saturation: self.saturation,
+        PixelRegion {
+            origin: offset,
+            size,
         }
     }
+
+    pub(super) fn reserve(
+        self,
+        budget: &mut AttachmentBudget,
+        retained: Option<&BackdropState>,
+        id: usize,
+        pixels: PixelRegion,
+        scale: f32,
+    ) -> Result<(), RenderError> {
+        let size = self.capture_region(pixels, scale).size;
+        super::GpuAdmissionResource::AttachmentDimension
+            .check(u64::from(size[0].max(size[1])), budget.max_dimension)?;
+        let mut extent = capture_extent(size, retained, id, budget.max_dimension);
+        budget.reserve([extent.width, extent.height], 1)?;
+        for _ in 0..self.reductions {
+            extent = reduced_extent(extent);
+            budget.reserve([extent.width, extent.height], 1)?;
+        }
+        budget.reserve([extent.width, extent.height], 2)
+    }
+}
+
+fn capture_extent(
+    size: [u32; 2],
+    retained: Option<&BackdropState>,
+    id: usize,
+    limit: u32,
+) -> wgpu::Extent3d {
+    let previous = retained
+        .and_then(|state| state.captures.get(id))
+        .and_then(Option::as_ref)
+        .map(|capture| capture.sharp.size());
+    bucket_extent(size, previous, limit)
+}
+
+fn reduced_extent(mut extent: wgpu::Extent3d) -> wgpu::Extent3d {
+    extent.width = extent.width.div_ceil(2);
+    extent.height = extent.height.div_ceil(2);
+    extent
 }
 
 #[cfg(test)]
@@ -229,8 +275,7 @@ impl Capture {
         let mut passes: Vec<FilterPass> = Vec::with_capacity(key.reductions as usize + 2);
         for index in 0..key.reductions + 2 {
             if index < key.reductions {
-                extent.width = extent.width.div_ceil(2);
-                extent.height = extent.height.div_ceil(2);
+                extent = reduced_extent(extent);
             }
             let view = attachment_texture(
                 renderer,
@@ -328,6 +373,8 @@ pub(super) struct BackdropState {
     captures: Vec<Option<Capture>>,
     active_count: usize,
     prepass_pins: Vec<Arc<()>>,
+    recycled_pins: Arc<Mutex<Vec<Arc<()>>>>,
+    parents: Vec<(LayerPass, usize)>,
     prepared_region: Option<([u32; 2], [u32; 4])>,
 }
 
@@ -478,15 +525,11 @@ impl BackdropState {
         source: (&wgpu::Texture, &wgpu::Queue),
         id: usize,
         draw: BackdropDraw,
-        (target, scale): (RecordTarget, f32),
+        (target, scale, max_dimension): (RecordTarget, f32, u32),
     ) {
         let key = draw.capture(target, scale);
+        let bucket = capture_extent(key.region.size, Some(self), id, max_dimension);
         let slot = &mut self.captures[id];
-        let bucket = bucket_extent(
-            key.region.size,
-            slot.as_ref().map(|capture| capture.sharp.size()),
-            renderer.device.limits().max_texture_dimension_2d,
-        );
         if slot.as_ref().is_none_or(|slot| {
             slot.sharp.format() != key.format
                 || slot.sharp.size() != bucket
@@ -983,6 +1026,15 @@ impl WgpuUiRenderer {
             ..RecordTarget::root(state, frame, size, projection)
         };
         let backdrop = state.backdrop.as_mut().expect("backdrop state");
+        {
+            let mut recycled = backdrop
+                .recycled_pins
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if recycled.capacity() > backdrop.prepass_pins.capacity() {
+                std::mem::swap(&mut *recycled, &mut backdrop.prepass_pins);
+            }
+        }
         let (view, load) = if backdrop.reads_root {
             let (view, load) =
                 self.capture_root_scene(encoder, &mut backdrop.scratch, target, source)?;
@@ -991,16 +1043,27 @@ impl WgpuUiRenderer {
             backdrop.scratch = None;
             (None, LoadOp::Clear(wgpu::Color::TRANSPARENT))
         };
+        let mut parents = std::mem::take(&mut backdrop.parents);
         let result = self.record_captures(
             state,
             encoder,
             LayerPass::new(target, view, load, 0..state.resources.len()),
+            &mut parents,
         );
         let backdrop = state.backdrop.as_mut().expect("backdrop state");
-        let pins = std::mem::take(&mut backdrop.prepass_pins);
-        if !pins.is_empty() {
+        parents.clear();
+        backdrop.parents = parents;
+        if !backdrop.prepass_pins.is_empty() {
+            let mut pins = std::mem::take(&mut backdrop.prepass_pins);
+            let recycled = Arc::clone(&backdrop.recycled_pins);
             // A partial capture can still have encoded filters that use these parameters.
-            encoder.on_submitted_work_done(move || drop(pins));
+            encoder.on_submitted_work_done(move || {
+                pins.clear();
+                let mut recycled = recycled.lock().unwrap_or_else(PoisonError::into_inner);
+                if pins.capacity() > recycled.capacity() {
+                    *recycled = pins;
+                }
+            });
         }
         let incomplete = result.is_err();
         backdrop

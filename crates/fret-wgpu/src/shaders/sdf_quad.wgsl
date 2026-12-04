@@ -55,6 +55,12 @@ fn sdf_coverage(distance: f32, aa: f32) -> f32 {
     return clamp(0.5 - distance / aa, 0.0, 1.0);
 }
 
+// Keep the correlated ring and box weights exactly representable in binary16
+// isolated attachments, matching the CPU rasterizer's coverage precision.
+fn ring_coverage(coverage: f32) -> f32 {
+    return floor(coverage * 1024.0 + 0.5) / 1024.0;
+}
+
 fn inner_contour_coverage(p: vec2<f32>, half_size: vec2<f32>, radii: FretRadii,
                           elliptical: bool, pixel_to_local: mat2x2<f32>) -> f32 {
     if elliptical {
@@ -275,7 +281,7 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
     let contour = fret_round_contour(p, half_size, radii, pixel_to_local);
     let distance = contour.x;
     let aa = contour.y;
-    let coverage = sdf_coverage(distance, aa);
+    var coverage = sdf_coverage(distance, aa);
     var inner_size = half_size;
     var inner_p = p;
     var inner_radii = FretRadii(radii, radii);
@@ -303,7 +309,13 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
                                                         elliptical, pixel_to_local), coverage);
         }
     }
-    var border_coverage = coverage - inner_coverage;
+    if has_ring {
+        coverage = ring_coverage(coverage);
+        inner_coverage = ring_coverage(inner_coverage);
+    }
+    var inner_weight = inner_coverage;
+    var box_weight = coverage;
+    var dash = 1.0;
     var padding_box = false;
     var ring = vec4<f32>(0.0);
     var outer = vec4<f32>(0.0);
@@ -319,16 +331,23 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
         if kind != 0u {
             fill = gradient_fill(base + 2u, kind, stop_count, (packed >> 12u) & 3u, p, size);
         }
-        if dashed && border_coverage > 0.0 {
+        if dashed && coverage > inner_coverage {
             let pixel = 1.0 / max(fret_globals.scale_factor, 0.00001);
-            border_coverage *= dash_coverage(p, size, radii, widths, pixel, aa);
+            dash = dash_coverage(p, size, radii, widths, pixel, aa);
         }
         if has_ring && !fret_outside_clip(input, fret_viewport_clip()) {
             let offset = bitcast<f32>(header.y);
             let width = bitcast<f32>(header.x);
-            let far_edge = sdf_coverage(distance - (offset + width), aa);
-            let near_edge = sdf_coverage(distance - offset, aa);
-            ring = fret_float_word(base) * (far_edge - near_edge);
+            let far_edge = ring_coverage(sdf_coverage(distance - (offset + width), aa));
+            let near_edge = ring_coverage(sdf_coverage(distance - offset, aa));
+            let ring_color = fret_float_word(base);
+            ring = ring_color * (far_edge - near_edge);
+            // Subtract the ring's overlap with each contour before partitioning into
+            // fill and border bands. Coincident AA edges share the same samples.
+            let inner_overlap = min(inner_coverage, far_edge) - min(inner_coverage, near_edge);
+            let box_overlap = min(coverage, far_edge) - min(coverage, near_edge);
+            inner_weight -= ring_color.a * inner_overlap;
+            box_weight -= ring_color.a * box_overlap;
         }
         let shadow_count = (packed >> 2u) & 15u;
         let inset_mask = (packed >> 16u) & 255u;
@@ -352,10 +371,11 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
             }
         }
     }
-    let inner_fill = src_over(inset, fill) * inner_coverage;
+    let band = max(box_weight - inner_weight, 0.0);
+    let border_coverage = band * dash;
+    let inner_fill = src_over(inset, fill) * inner_weight;
     var color = inner_fill + border * border_coverage;
     if !padding_box {
-        let band = coverage - inner_coverage;
         color = inner_fill + src_over(border, fill) * border_coverage + fill * (band - border_coverage);
     }
     color += outer * max(1.0 - color.a - ring.a, 0.0);

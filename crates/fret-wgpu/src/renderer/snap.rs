@@ -188,3 +188,109 @@ fn w2a_screen_plane_suppresses_depth_only() {
     );
     assert_eq!(mul(ortho_projection(100.0, 50.0), local)[3][2], 20.0);
 }
+
+#[cfg(test)]
+#[test]
+fn glyph_scale_animation_preserves_resting_gpu_raster_size_and_snapping() {
+    use fret_render::{GlyphKey, PositionedGlyph, Rect};
+
+    for (dpr, subpixel_x) in [(1.0, 1), (1.25, 1), (1.5, 2), (2.0, 2)] {
+        let glyph = PositionedGlyph {
+            key: GlyphKey {
+                size_px_q4: (23.25 * dpr * 16.0) as u16,
+                ..GlyphKey::default()
+            },
+            x: 12.25,
+            y: 32.25,
+        };
+        let placement = glyph_raster(dpr, IDENTITY, false)
+            .placement(glyph, 0.0)
+            .unwrap();
+        assert_eq!(placement.variant.glyph, glyph.key, "DPR {dpr}");
+        assert_eq!(placement.variant.subpixel_x, subpixel_x, "DPR {dpr}");
+        assert_eq!(placement.variant.hint_mode, dpr < 2.0, "DPR {dpr}");
+        let bounds = placement.bounds(Rect::new(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(bounds.y, (glyph.y * dpr).round() / dpr, "DPR {dpr}");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn glyph_scale_animation_keeps_all_buckets_on_one_atlas_page() {
+    use fret_render::{FontScope, FontSource, GlyphKey, PositionedGlyph};
+
+    use super::{TextureSamplerDesc, texture_layout};
+    use crate::atlas::{GlyphAtlas, GlyphAtlasBudget};
+
+    const FRAMES: u32 = 60;
+    const DPR: f32 = 1.25;
+    let font = ttf_noto_sans::REGULAR;
+    let charmap = swash::FontRef::from_index(font, 0).unwrap().charmap();
+    let glyphs =
+        [('A', 8.0), ('B', 40.0), ('C', 72.0), ('D', 104.0)].map(|(ch, x)| PositionedGlyph {
+            key: GlyphKey {
+                font_id: 0,
+                glyph_id: charmap.map(ch),
+                size_px_q4: 40 * 16,
+            },
+            x,
+            y: 40.0,
+        });
+    let source = FontSource {
+        data: font,
+        index: 0,
+        normalized_coords: &[],
+        embolden: false,
+        skew_degrees: None,
+    };
+    let (_, device, queue) = super::noop_device();
+    let layout = texture_layout(&device);
+    let sampler = TextureSamplerDesc::LINEAR.create(&device);
+    let mut atlas = GlyphAtlas::new(&layout, &sampler);
+    atlas.set_budget(GlyphAtlasBudget {
+        max_pages: 1,
+        max_bytes: 256 * 256,
+    });
+    let revision = atlas.revision();
+    let scope = FontScope::new(1, 0);
+    let mut pins = Vec::new();
+    let mut prepare_frame = |atlas: &mut GlyphAtlas, frame, source| {
+        let zoom = 1.0 + 0.5 * frame as f32 / (FRAMES - 1) as f32;
+        let mut transform = IDENTITY;
+        transform[0][0] = zoom;
+        transform[1][1] = zoom;
+        let raster = glyph_raster(DPR, transform, false);
+        atlas.begin_frame();
+        pins.clear();
+        for glyph in glyphs {
+            let tile = atlas
+                .tile(
+                    &device,
+                    (scope, glyph, 0.0),
+                    raster,
+                    &|_| source,
+                    &mut pins,
+                    |_| true,
+                )
+                .unwrap_or_else(|err| panic!("animation frame {frame}: {err}"));
+            assert!(tile.is_some(), "missing glyph in frame {frame}");
+        }
+        assert_eq!(atlas.page_count(), 1, "frame {frame}");
+        assert_eq!(atlas.revision(), revision, "frame {frame}");
+        atlas.flush(&queue)
+    };
+    let mut rasterizations = 0;
+    let mut upload_frames = 0;
+    for frame in 0..FRAMES {
+        upload_frames += u32::from(prepare_frame(&mut atlas, frame, Some(source)) != 0);
+        rasterizations += atlas.rasterizations;
+    }
+    assert_eq!(rasterizations, 3 * glyphs.len() as u32);
+    assert_eq!(upload_frames, 3);
+
+    // Revisit each bucket with no font data to detect page recycling.
+    for frame in [0, FRAMES / 2, FRAMES - 1] {
+        assert_eq!(prepare_frame(&mut atlas, frame, None), 0, "frame {frame}");
+        assert_eq!(atlas.rasterizations, 0, "frame {frame}");
+    }
+}

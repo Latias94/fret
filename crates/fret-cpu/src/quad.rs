@@ -129,7 +129,8 @@ impl<'a> Quad<'a> {
         }
 
         let outset = shadows.iter().fold(
-            ring.as_ref().map_or(0.0, |ring| ring.offset + ring.width),
+            ring.as_ref()
+                .map_or(0.0, |ring| (ring.offset + ring.width).max(0.0)),
             |margin, shadow| margin.max(shadow.outer_outset()),
         );
         quad.paint_bounds = bounds.outset(BorderWidths::default(), outset);
@@ -203,14 +204,28 @@ impl<'a> Quad<'a> {
 impl QuadStyle<'_> {
     fn paint(&self, point: [f32; 2], footprint: Footprint, fill: Pixel, clip: f32) -> Pixel {
         let edge = self.outer.edge(point, footprint);
-        let ring = self.ring.as_ref().map_or(CLEAR, |ring| ring.paint(edge));
+        let mut ring = CLEAR;
+        let mut edges = [0.0; 2];
+        let mut ring_alpha = 0.0;
+        if let Some(style) = &self.ring {
+            edges = [style.offset, style.offset + style.width]
+                .map(|offset| ring_coverage(edge.coverage(offset)));
+            ring_alpha = style.color[3];
+            ring = scale(style.color, edges[1] - edges[0]);
+        }
+        let ring_overlap =
+            |coverage: f32| (edges[1].min(coverage) - edges[0].min(coverage)) * ring_alpha;
         // The caller bounds focus rings to the surface. Their coverage skips ancestor clips.
         if clip <= 0.0 {
             return ring;
         }
-        let coverage = edge.coverage(0.0);
+        let coverage = if self.ring.is_some() {
+            ring_coverage(edge.coverage(0.0))
+        } else {
+            edge.coverage(0.0)
+        };
         let mut color = if coverage > 0.0 {
-            self.paint_box(point, footprint, fill, edge, coverage)
+            self.paint_box(point, footprint, fill, edge, coverage, ring_overlap)
         } else {
             CLEAR
         };
@@ -229,6 +244,7 @@ impl QuadStyle<'_> {
         fill: Pixel,
         edge: Edge,
         coverage: f32,
+        ring_overlap: impl Fn(f32) -> f32,
     ) -> Pixel {
         let fill = self.gradient.as_ref().map_or(fill, |gradient| {
             gradient.sample(point, self.outer.half.map(|half| 2.0 * half))
@@ -237,7 +253,13 @@ impl QuadStyle<'_> {
             PaddingBox::Borderless => (self.outer, point, coverage),
             PaddingBox::Inset { shape, shift } => {
                 let point = [point[0] + shift[0], point[1] + shift[1]];
-                let weight = shape.edge(point, footprint).coverage(0.0).min(coverage);
+                let weight = shape.edge(point, footprint).coverage(0.0);
+                let weight = if self.ring.is_some() {
+                    ring_coverage(weight)
+                } else {
+                    weight
+                };
+                let weight = weight.min(coverage);
                 (shape, point, weight)
             }
             PaddingBox::Empty => (self.outer, point, 0.0),
@@ -253,8 +275,11 @@ impl QuadStyle<'_> {
         } else {
             CLEAR
         };
-        let inner_fill = scale(src_over(inset, fill), inner_coverage);
-        let band = coverage - inner_coverage;
+        // Split the rounded contour into disjoint samples. Remove covered samples from
+        // each band before placing the ring on top to preserve alpha at shared AA edges.
+        let inner_weight = inner_coverage - ring_overlap(inner_coverage);
+        let inner_fill = scale(src_over(inset, fill), inner_weight);
+        let band = (coverage - ring_overlap(coverage) - inner_weight).max(0.0);
         if band == 0.0 {
             return inner_fill;
         }
@@ -271,10 +296,16 @@ impl QuadStyle<'_> {
     }
 }
 
+// A ten-bit coverage lattice is exactly representable in the GPU's half-float
+// isolation attachment, including the complementary coverage of the box.
+fn ring_coverage(coverage: f32) -> f32 {
+    (coverage * 1024.0 + 0.5).floor() / 1024.0
+}
+
 impl Ring {
     fn new(data: QuadDecorationView<'_>, snap: Option<PixelSnap>) -> Option<Self> {
         let mut width = finite_length(data.ring_width).max(0.0);
-        let mut offset = finite_length(data.ring_offset).max(0.0);
+        let mut offset = finite_length(data.ring_offset);
         let color = premultiply(data.ring_color);
         if width == 0.0 || color[3] <= 0.0 {
             return None;
@@ -299,13 +330,6 @@ impl Ring {
             offset,
             color,
         })
-    }
-
-    fn paint(&self, edge: Edge) -> Pixel {
-        scale(
-            self.color,
-            edge.coverage(self.offset + self.width) - edge.coverage(self.offset),
-        )
     }
 }
 

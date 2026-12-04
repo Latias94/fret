@@ -9,9 +9,9 @@ use super::instances::{
 };
 use super::snap::{glyph_raster, material_scissor, screen_snap, visible_projected_bounds};
 use super::{
-    BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, IDENTITY, LayerState, Matrix,
-    Pipeline, PreparedPass, RenderError, RenderSlotEntry, ResourceRevisions, WgpuUiRenderer,
-    affine_xy, mul, quad_style, transformed_bounds,
+    BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, GpuAdmissionResource,
+    IDENTITY, LayerState, Matrix, Pipeline, PreparedPass, RenderError, RenderSlotEntry,
+    ResourceRevisions, WgpuUiRenderer, affine_xy, mul, quad_style, transformed_bounds,
 };
 
 impl WgpuUiRenderer {
@@ -22,10 +22,11 @@ impl WgpuUiRenderer {
         (pass, previous_layers): (&mut PreparedPass, Option<&LayerState>),
         revisions: &mut ResourceRevisions,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
-        pins: &mut Vec<Arc<()>>,
+        mut pins: Option<&mut Vec<Arc<()>>>,
     ) -> Result<FrameStats, RenderError> {
         let (width, height) = pass.signature.logical_size;
         let scale = pass.signature.scale;
+        let limits = pass.signature.admission;
         let mut stats = FrameStats::default();
         geometry.batcher.begin();
         geometry.instances.clear();
@@ -46,10 +47,15 @@ impl WgpuUiRenderer {
         let mut clip = surface_clip;
         let world_space = pass.signature.world_space;
         let screen_scale = (!world_space).then_some(scale);
-        let snap_screen = pass.signature.snap_screen;
         let mut raster = glyph_raster(scale, IDENTITY, world_space);
-        let screen_snap = |matrix| snap_screen.then(|| screen_snap(scale, matrix)).flatten();
-        let mut snap = screen_snap(IDENTITY);
+        // Root offscreen passes retain analytical subpixel coordinates. Isolated
+        // screen-space attachments share the screen overlay pixel grid.
+        let scope_snap = |matrix, scope| {
+            (pass.signature.snap_screen || (!world_space && scope != 0))
+                .then(|| screen_snap(scale, matrix))
+                .flatten()
+        };
+        let mut snap = scope_snap(IDENTITY, 0);
         for cmd in list.commands() {
             let hidden = geometry.layers.is_hidden();
             // Hidden scopes still validate clip and transform nesting.
@@ -170,7 +176,11 @@ impl WgpuUiRenderer {
                         if let Some(visible) =
                             geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
                         {
-                            let draw = BackdropDraw::new(visible, radius, scale, saturation);
+                            let physical_radius = f64::from(radius) * f64::from(scale);
+                            GpuAdmissionResource::BlurRadius
+                                .check(physical_radius.ceil() as u64, limits.max_blur_radius)?;
+                            let mut draw = BackdropDraw::new(visible, radius, scale, saturation);
+                            draw.scope = geometry.layers.scope();
                             let key = BatchKey::quad(
                                 Pipeline::Backdrop(geometry.backdrops.len() as u32),
                                 transform,
@@ -252,6 +262,15 @@ impl WgpuUiRenderer {
                     stroke_width,
                     tint_color_glyphs,
                 } => {
+                    let Some(pins) = pins.as_deref_mut() else {
+                        // A glyph might overhang its pen. Its visible bounds cannot
+                        // exceed the current clip, regardless of the font resolver.
+                        if !clip.rect.is_empty() && geometry.layers.scope() != 0 {
+                            geometry.emit_pending_layer_composites();
+                            geometry.layers.include(clip.rect);
+                        }
+                        continue;
+                    };
                     let color = color.to_array();
                     let clipped_bounds = |geometry: &Geometry, bounds| {
                         geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
@@ -429,6 +448,8 @@ impl WgpuUiRenderer {
                             .resolve_clip(shape, snap)
                             .ok_or(RenderError::InvalidDrawPayload)?;
                         clip = geometry.clip_shape(clip, contour, transform, screen_scale);
+                        GpuAdmissionResource::ClipPaths
+                            .check(u64::from(clip.path_depth), limits.max_clip_paths)?;
                     }
                     stats.clip_changes += 1;
                 }
@@ -453,7 +474,7 @@ impl WgpuUiRenderer {
                         let world = mul(geometry.transforms[transform], *local);
                         transform = geometry.intern_transform(world);
                         raster = glyph_raster(scale, world, world_space);
-                        snap = screen_snap(world);
+                        snap = scope_snap(world, geometry.layers.scope());
                     }
                 }
                 DrawCmd::PopTransform => {
@@ -471,7 +492,7 @@ impl WgpuUiRenderer {
                     if !hidden {
                         let world = geometry.transforms[transform];
                         raster = glyph_raster(scale, world, world_space);
-                        snap = screen_snap(world);
+                        snap = scope_snap(world, geometry.layers.scope());
                     }
                 }
                 DrawCmd::PushLayer {
@@ -481,9 +502,13 @@ impl WgpuUiRenderer {
                     color_matrix,
                 } => {
                     geometry.push_layer(opacity, blend_mode, bounds, clip, transform, color_matrix);
+                    snap = scope_snap(geometry.transforms[transform], geometry.layers.scope());
+                    GpuAdmissionResource::NestingDepth
+                        .check(u64::from(geometry.layers.depth()), limits.max_nesting_depth)?;
                 }
                 DrawCmd::PopLayer => {
                     geometry.pop_layer()?;
+                    snap = scope_snap(geometry.transforms[transform], geometry.layers.scope());
                 }
                 DrawCmd::RenderSlot { id, bounds } => {
                     geometry.push_render_slot(id, bounds, clip, transform, world_space)?;
