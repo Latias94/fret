@@ -186,22 +186,38 @@ pub(super) fn try_to_string(value: &impl Serialize) -> Result<String, Error> {
     value.serialize(Json::VALUE)
 }
 
+pub(crate) fn executable_to_string(value: &impl Serialize) -> Result<String, Error> {
+    value.serialize(Json {
+        exact_integers: true,
+        ..Json::VALUE
+    })
+}
+
 pub(super) fn set_key(value: &impl Serialize) -> Result<String, Error> {
     value.serialize(Json::KEY)
 }
 
+#[derive(Clone, Copy)]
 struct Json {
     raw_string: bool,
+    exact_integers: bool,
 }
 
 impl Json {
-    const VALUE: Self = Self { raw_string: false };
-    const KEY: Self = Self { raw_string: true };
+    const VALUE: Self = Self {
+        raw_string: false,
+        exact_integers: false,
+    };
+    const KEY: Self = Self {
+        raw_string: true,
+        exact_integers: false,
+    };
 }
 
 macro_rules! integer_methods {
     ($($method:ident: $kind:ty),+ $(,)?) => {
         $(fn $method(self, value: $kind) -> Result<Self::Ok, Self::Error> {
+            if self.exact_integers { return Ok(value.to_string()); }
             let canonical = number(value as f64);
             if canonical.parse() != Ok(value) {
                 return Err(Error("integer changes under JCS canonicalization".into()));
@@ -215,9 +231,9 @@ impl serde::Serializer for Json {
     type Ok = String;
     type Error = Error;
     type SerializeSeq = Array;
-    type SerializeTuple = ser::Impossible<String, Error>;
+    type SerializeTuple = Array;
     type SerializeTupleStruct = ser::Impossible<String, Error>;
-    type SerializeTupleVariant = ser::Impossible<String, Error>;
+    type SerializeTupleVariant = TupleVariant;
     type SerializeMap = Object;
     type SerializeStruct = Object;
     type SerializeStructVariant = ser::Impossible<String, Error>;
@@ -283,7 +299,7 @@ impl serde::Serializer for Json {
     }
 
     fn serialize_seq(self, _: Option<usize>) -> Result<Array, Error> {
-        Ok(Array("[".into()))
+        Ok(Array("[".into(), self))
     }
 
     fn serialize_struct(self, _: &'static str, len: usize) -> Result<Object, Error> {
@@ -294,6 +310,7 @@ impl serde::Serializer for Json {
         Ok(Object {
             fields: Vec::with_capacity(len.unwrap_or_default()),
             key: None,
+            serializer: self,
         })
     }
 
@@ -309,14 +326,20 @@ impl serde::Serializer for Json {
         self,
         _: &'static str,
         _: u32,
-        _: &'static str,
-        _: &T,
+        variant: &'static str,
+        value: &T,
     ) -> Result<String, Error> {
-        Err(Error::unsupported())
+        if !self.exact_integers {
+            return Err(Error::unsupported());
+        }
+        Ok(variant_object(variant, value.serialize(self)?))
     }
 
     fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Error> {
-        Err(Error::unsupported())
+        if !self.exact_integers {
+            return Err(Error::unsupported());
+        }
+        self.serialize_seq(None)
     }
 
     fn serialize_tuple_struct(
@@ -331,10 +354,13 @@ impl serde::Serializer for Json {
         self,
         _: &'static str,
         _: u32,
-        _: &'static str,
-        _: usize,
+        variant: &'static str,
+        len: usize,
     ) -> Result<Self::SerializeTupleVariant, Error> {
-        Err(Error::unsupported())
+        if !self.exact_integers {
+            return Err(Error::unsupported());
+        }
+        Ok(TupleVariant(variant, self.serialize_seq(Some(len))?))
     }
 
     fn serialize_struct_variant(
@@ -370,7 +396,16 @@ impl de::Error for Error {
     }
 }
 
-struct Array(String);
+fn variant_object(variant: &str, value: String) -> String {
+    let mut output = String::from("{");
+    quote(variant, &mut output);
+    output.push(':');
+    output.push_str(&value);
+    output.push('}');
+    output
+}
+
+struct Array(String, Json);
 
 impl ser::SerializeSeq for Array {
     type Ok = String;
@@ -380,7 +415,7 @@ impl ser::SerializeSeq for Array {
         if self.0.len() > 1 {
             self.0.push(',');
         }
-        self.0.push_str(&value.serialize(Json::VALUE)?);
+        self.0.push_str(&value.serialize(self.1)?);
         Ok(())
     }
 
@@ -390,9 +425,38 @@ impl ser::SerializeSeq for Array {
     }
 }
 
+impl ser::SerializeTuple for Array {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<String, Error> {
+        ser::SerializeSeq::end(self)
+    }
+}
+
+struct TupleVariant(&'static str, Array);
+
+impl ser::SerializeTupleVariant for TupleVariant {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        ser::SerializeSeq::serialize_element(&mut self.1, value)
+    }
+
+    fn end(self) -> Result<String, Error> {
+        Ok(variant_object(self.0, ser::SerializeSeq::end(self.1)?))
+    }
+}
+
 struct Object {
     fields: Vec<(String, String)>,
     key: Option<String>,
+    serializer: Json,
 }
 
 impl ser::SerializeMap for Object {
@@ -406,7 +470,7 @@ impl ser::SerializeMap for Object {
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
         let key = self.key.take().ok_or_else(Error::unsupported)?;
-        self.fields.push((key, value.serialize(Json::VALUE)?));
+        self.fields.push((key, value.serialize(self.serializer)?));
         Ok(())
     }
 
@@ -438,7 +502,7 @@ impl ser::SerializeStruct for Object {
         value: &T,
     ) -> Result<(), Error> {
         self.fields
-            .push((key.into(), value.serialize(Json::VALUE)?));
+            .push((key.into(), value.serialize(self.serializer)?));
         Ok(())
     }
 

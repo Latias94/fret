@@ -454,6 +454,15 @@ fn valid_wire(kind: &str, nullable: bool, value: &WireValue, d: &TagDescriptor) 
             !tagged
                 && matches!(value, Object(fields) if fields.values().all(|value| valid_wire(element, false, value, d)))
         }
+        _ if kind.starts_with("Consensus<") && kind.ends_with('>') => match value {
+            String(case) => matches!(case.as_str(), "SameNull" | "Mixed"),
+            Object(fields) if fields.len() == 1 => {
+                fields.get("Same").is_some_and(|value| {
+                    !matches!(value, Null) && valid_wire(&kind[10..kind.len() - 1], false, value, d)
+                }) || matches!(fields.get("Unavailable"), Some(String(_)))
+            }
+            _ => false,
+        },
         _ => {
             if let Some(record) = d.types.iter().find(|entry| entry.id == kind) {
                 return matches!(value, Object(fields) if !tagged && record_accepts(record, fields, d));
@@ -1211,18 +1220,15 @@ impl DescriptorCatalog {
             "runtime part contract mismatch",
         )?;
         require(
-            actual.ports.len() == projected.ports.len()
-                && actual
-                    .ports
-                    .iter()
-                    .zip(&projected.ports)
-                    .all(|(actual, projected)| {
-                        actual.property == projected.property
-                            && actual.default == projected.default
-                            && actual.request == projected.request
-                            && actual.phase == projected.phase
-                            && actual.commit == projected.commit
-                    }),
+            projected.ports.iter().all(|projected| {
+                actual.ports.iter().any(|actual| {
+                    actual.property == projected.property
+                        && actual.default == projected.default
+                        && actual.request == projected.request
+                        && actual.phase == projected.phase
+                        && actual.commit == projected.commit
+                })
+            }),
             "runtime port contract mismatch",
         )?;
         for port in &actual.ports {
@@ -1232,15 +1238,38 @@ impl DescriptorCatalog {
                     .iter()
                     .position(|prop| prop.key == port.property)
             };
-            let compatible = property(&actual).zip(property(&projected)).is_some_and(
-                |(actual_id, projected_id)| {
-                    let actual = &actual.properties[actual_id];
-                    let projected = &projected.properties[projected_id];
-                    actual.kind == projected.kind
-                        && actual.nullable == projected.nullable
-                        && actual.modes == projected.modes
-                },
-            );
+            let compatible = property(&actual)
+                .zip(property(&projected))
+                .is_some_and(|(a, p)| {
+                    let authored = &actual.properties[a];
+                    let runtime = &projected.properties[p];
+                    if runtime.port.is_some() {
+                        return authored.kind == runtime.kind
+                            && authored.nullable == runtime.nullable
+                            && authored.modes == runtime.modes;
+                    }
+                    // A descriptor can expose an ordinary runtime property as a read-only input.
+                    let wire_kind =
+                        if authored.kind.starts_with("Action<") || authored.kind == "Action" {
+                            "String"
+                        } else if actual
+                            .types
+                            .iter()
+                            .any(|ty| ty.id == authored.kind && ty.codec == "record")
+                        {
+                            "Object"
+                        } else {
+                            &authored.kind
+                        };
+                    port.phase == PortPhase::Value
+                        && port.default.is_none()
+                        && port.request.is_none()
+                        && port.commit.is_empty()
+                        && !authored.modes.contains(&BindingMode::Write)
+                        && authored.modes.is_subset(&runtime.modes)
+                        && (!authored.nullable || runtime.nullable)
+                        && (runtime.kind == wire_kind || runtime.kind == "Value")
+                });
             require(compatible, "runtime port property contract mismatch")?;
         }
         self.validate_behavior(package, registration.tag, &actual.digest())

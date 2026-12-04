@@ -33,12 +33,14 @@ pub use native::{
     parse_native_blueprint, parse_native_blueprint_document, parse_native_blueprint_with_file_id,
 };
 pub use patch::{
-    GuardedRowAction, InstanceId, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
+    GuardedRowAction, GuardedVirtualDrop, InstanceId, SlotId, SlotToken, VirtualRowPool,
+    VirtualRowPoolError,
 };
 pub use reflect::{FieldKind, FieldMeta, FieldRejection, UiReflect, UiSchema};
 pub use sandbox::{
-    ActionPermission, BlueprintDraft, NodeAddress, PatchOp, SandboxLimit, SandboxLimits,
-    SandboxPolicy, SandboxTags, ValidationIssue, ValidationKind,
+    ActionPermission, BlueprintDraft, GpuAdmissionLimits, GpuAdmissionResource, GpuSurfaceBounds,
+    NodeAddress, PatchOp, SandboxLimit, SandboxLimits, SandboxPolicy, SandboxTags, ValidationIssue,
+    ValidationKind,
 };
 pub use store::{DataSnapshot, DataStore};
 pub use value::{

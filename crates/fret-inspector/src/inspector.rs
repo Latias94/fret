@@ -509,6 +509,36 @@ impl InspectorController {
         Ok(None)
     }
 
+    /// Settles an explicit channel request against the latest accepted snapshot. A receipt
+    /// advances that snapshot before the next request is handled, even within one action drain.
+    pub(crate) fn apply_channel_request(
+        &mut self,
+        path: &SmolStr,
+        channel: VectorChannel,
+        value: UiValue,
+        sink: &mut dyn TransactionSink,
+    ) -> Result<EditReceipt, WriteRejection> {
+        let draft = self.new_draft(path, None, EditMode::Absolute(value));
+        let receipt = sink.apply(self.field_edit(path, Some(channel), &draft)?)?;
+        if let Some(field) = self.fields.get_mut(path) {
+            let accepted: HashMap<_, _> = receipt
+                .applied
+                .changes
+                .iter()
+                .filter_map(|change| match &change.after {
+                    EditValue::Field(value) => Some((change.target, value)),
+                    _ => None,
+                })
+                .collect();
+            for sample in &mut field.samples {
+                if let Some(value) = accepted.get(&sample.id) {
+                    sample.value = Ok((*value).clone());
+                }
+            }
+        }
+        Ok(receipt)
+    }
+
     fn new_draft(&self, path: &str, owner: Option<EditOrigin>, mode: EditMode) -> DraftSession {
         let baseline = self
             .fields
@@ -725,13 +755,9 @@ fn row_generation(
     list_revisions: &BTreeMap<SmolStr, u64>,
     path: &str,
 ) -> (u64, u64) {
-    let structure = list_revisions
-        .iter()
-        .filter(|(list, _)| {
-            path.strip_prefix(list.as_str())
-                .is_some_and(|tail| tail.starts_with('['))
-        })
-        .map(|(_, &revision)| revision)
+    let structure = path
+        .match_indices('[')
+        .filter_map(|(index, _)| list_revisions.get(&path[..index]).copied())
         .max()
         .unwrap_or(0);
     (generation, structure)

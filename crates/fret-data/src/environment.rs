@@ -52,10 +52,11 @@ pub struct SurfaceEnvironment {
     pub reduced_motion: Option<bool>,
     /// Accessible text size multiplier, independent of DPI and UI zoom.
     pub font_scale: f32,
+    pub hdr_headroom: f32,
     pub breakpoints: Breakpoints,
 }
 
-pub(crate) const NAMES: [&str; 14] = [
+pub(crate) const NAMES: [&str; 15] = [
     "$env.vw",
     "$env.vh",
     "$env.bp",
@@ -70,6 +71,7 @@ pub(crate) const NAMES: [&str; 14] = [
     "$env.high-contrast",
     "$env.reduced-transparency",
     "$env.font-scale",
+    "$env.hdr-headroom",
 ];
 pub(crate) const METRIC_COUNT: usize = 10;
 
@@ -93,6 +95,7 @@ impl SurfaceEnvironment {
             reduced_transparency: false,
             reduced_motion: None,
             font_scale: 1.0,
+            hdr_headroom: 1.0,
             breakpoints: Breakpoints::default(),
         }
     }
@@ -139,7 +142,7 @@ impl SurfaceEnvironment {
         ]
     }
 
-    pub(crate) fn preferences(self) -> [UiValue; 4] {
+    pub(crate) fn preferences(self) -> [UiValue; 5] {
         let scheme = match self.color_scheme {
             Some(ColorScheme::Light) => UiValue::Str(Arc::clone(&COLOR_SCHEMES[0])),
             Some(ColorScheme::Dark) => UiValue::Str(Arc::clone(&COLOR_SCHEMES[1])),
@@ -150,6 +153,13 @@ impl SurfaceEnvironment {
             UiValue::Bool(self.high_contrast),
             UiValue::Bool(self.reduced_transparency),
             UiValue::F64(f64::from(self.font_scale)),
+            UiValue::F64(
+                if self.hdr_headroom.is_finite() && self.hdr_headroom > 0.0 {
+                    f64::from(self.hdr_headroom)
+                } else {
+                    1.0
+                },
+            ),
         ]
     }
 }

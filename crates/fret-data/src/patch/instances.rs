@@ -1,4 +1,4 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
@@ -101,12 +101,17 @@ impl Instances {
 pub(super) struct AuthoredSites {
     indices: FxHashMap<usize, usize>,
     keys: Vec<SmolStr>,
+    structural: FxHashSet<usize>,
 }
 
 impl AuthoredSites {
     pub fn key(&self, node: &BlueprintNode) -> Option<&SmolStr> {
         let index = self.indices.get(&std::ptr::from_ref(node).addr())?;
         self.keys.get(*index)
+    }
+
+    pub fn is_structurally_keyed(&self, node: &BlueprintNode) -> bool {
+        self.structural.contains(&std::ptr::from_ref(node).addr())
     }
 
     fn visit(&mut self, program: &CompiledModule, nodes: &[BlueprintNode], parent: &str) {
@@ -120,6 +125,10 @@ impl AuthoredSites {
             }
         }
         let mut ordinals = FxHashMap::default();
+        let mut derived_keys = FxHashMap::default();
+        for key in nodes.iter().filter_map(|node| node.text("@derived-key")) {
+            *derived_keys.entry(key).or_insert(0_usize) += 1;
+        }
         for node in nodes
             .iter()
             .filter(|node| !matches!(node.tag.as_str(), "param" | "state" | "on" | "tokens"))
@@ -127,16 +136,15 @@ impl AuthoredSites {
             let reference = matches!(node.tag.as_str(), "use" | "slot")
                 .then(|| node.name().ok())
                 .flatten();
+            let address = std::ptr::from_ref(node).addr();
             let key = if let Some(key) = node.key() {
+                self.structural.insert(address);
                 format_smolstr!("{parent}/{:?}:{reference:?}:id={key:?}", node.tag)
-            } else if let Some(key) = node.text("@derived-key").filter(|key| {
-                nodes
-                    .iter()
-                    .filter(|peer| peer.text("@derived-key") == Some(key))
-                    .take(2)
-                    .count()
-                    == 1
-            }) {
+            } else if let Some(key) = node
+                .text("@derived-key")
+                .filter(|key| derived_keys.get(key) == Some(&1))
+            {
+                self.structural.insert(address);
                 format_smolstr!("{parent}/{key}")
             } else if node.tag == "for"
                 && let Some((path, field)) = program
@@ -154,8 +162,7 @@ impl AuthoredSites {
             };
             // The immutable module owns these AST nodes. Their addresses only locate the index
             // in this compilation. Reconciliation uses the authored key across revisions.
-            self.indices
-                .insert(std::ptr::from_ref(node).addr(), self.keys.len());
+            self.indices.insert(address, self.keys.len());
             self.keys.push(key.clone());
             self.visit(program, &node.children, &key);
         }
@@ -166,7 +173,7 @@ impl AuthoredSites {
             nodes.iter().any(|node| {
                 matches!(
                     node.tag.as_str(),
-                    "state" | "computed" | "out" | "provide" | "tokens" | "on"
+                    "state" | "computed" | "out" | "provide" | "tokens" | "on" | "@choreography"
                 ) || node.prop("theme").is_some()
                     || program.source.native
                         && node.text("@handle").is_some()

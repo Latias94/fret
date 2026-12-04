@@ -1,8 +1,9 @@
 use super::super::{
-    EvalError, NativeExprOptions, ScanCost, UiValue, ValueKind,
+    EvalError, EvalFault, NativeExprOptions, ScanCost, UiValue, ValueKind,
     ops::{self, ExprOp, ExprOp::*},
 };
 use fret_core::{ClipPath, layout::Length};
+use fret_render::Color;
 use fret_render::{MAX_CLIP_POLYGON_VERTICES, MAX_GRADIENT_STOPS};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -18,11 +19,20 @@ pub(in crate::expr) enum Intrinsic {
     Minmax,
     Polygon(usize),
     Gradient { linear: bool, stops: usize },
+    Color(ColorSpace, usize),
     TextEffect { name: &'static str, count: usize },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::expr) enum ColorSpace {
+    Linear,
+    P3,
+    Lab,
+    Lch { radians: bool },
+}
+
 impl Intrinsic {
-    pub(super) fn named(
+    pub(in crate::expr) fn named(
         name: &str,
         count: usize,
         profile: NativeExprOptions<'_>,
@@ -47,6 +57,12 @@ impl Intrinsic {
                 linear: false,
                 stops: count,
             },
+            "oklab" if (3..=4).contains(&count) => Self::Color(ColorSpace::Lab, count),
+            "oklch" if (3..=4).contains(&count) => {
+                Self::Color(ColorSpace::Lch { radians: false }, count)
+            }
+            "display_p3" if (3..=4).contains(&count) => Self::Color(ColorSpace::P3, count),
+            "linear_rgba" if count == 4 => Self::Color(ColorSpace::Linear, count),
             "wave" => Self::TextEffect {
                 name: "wave",
                 count: 3,
@@ -74,7 +90,10 @@ impl Intrinsic {
         match self {
             Self::Checked(op) => op.arity(),
             Self::FilterContains { .. } => 3,
-            Self::List(count) | Self::Polygon(count) | Self::TextEffect { count, .. } => *count,
+            Self::List(count)
+            | Self::Polygon(count)
+            | Self::TextEffect { count, .. }
+            | Self::Color(_, count) => *count,
             Self::Record(names) => names.len(),
             Self::Repeat | Self::Minmax => 2,
             Self::Gradient { linear, stops } => stops + usize::from(*linear),
@@ -83,13 +102,14 @@ impl Intrinsic {
 
     pub(in crate::expr) fn result_kind(&self, operands: &[Option<ValueKind>]) -> Option<ValueKind> {
         match self {
-            Self::Checked(Min | Max) if operands.contains(&Some(ValueKind::Length)) => {
+            Self::Checked(Min | Max | Clamp) if operands.contains(&Some(ValueKind::Length)) => {
                 Some(ValueKind::Length)
             }
             Self::Checked(op) => op.result_kind(operands),
             Self::FilterContains { .. } => Some(ValueKind::List),
             Self::List(_) => Some(ValueKind::List),
             Self::Record(_) => Some(ValueKind::Object),
+            Self::Color(..) => Some(ValueKind::Color),
             _ => Some(ValueKind::Str),
         }
     }
@@ -134,12 +154,18 @@ impl Intrinsic {
                 if op.inexact_unsigned_operand(args) {
                     return Err(EvalError::InexactUnsigned);
                 }
-                if let Some(value) = length_compare(op, args) {
+                if let (Clamp, [UiValue::Length(lower), _, UiValue::Length(upper)]) = (op, args)
+                    && length_bounds_inverted(*lower, *upper)
+                {
+                    return Err(EvalError::Arithmetic(EvalFault::InvertedClamp));
+                }
+                if let Some(value) = length_compare(op, args).or_else(|| length_calc(op, args)) {
                     return Ok(value);
                 }
                 let value = op.evaluate(args);
                 if value == Null {
-                    return Err(EvalError::InvalidNativeOperand);
+                    return Err(arithmetic_fault(op, args)
+                        .map_or(EvalError::InvalidNativeOperand, EvalError::Arithmetic));
                 }
                 value
             }
@@ -147,6 +173,9 @@ impl Intrinsic {
             Self::Record(names) => Object(Arc::new(
                 names.iter().cloned().zip(args.iter().cloned()).collect(),
             )),
+            Self::Color(space, _) => {
+                UiValue::Color(space.convert(args).ok_or(EvalError::InvalidNativeOperand)?)
+            }
             _ => self
                 .encode_constructor(args)
                 .map(|text| Str(text.into()))
@@ -185,6 +214,148 @@ impl Intrinsic {
             _ => None,
         }
     }
+}
+
+impl ColorSpace {
+    fn convert(self, args: &[UiValue]) -> Option<Color> {
+        let [a, b, c, alpha @ ..] = args else {
+            return None;
+        };
+        let alpha = match alpha {
+            [] => 1.0,
+            [alpha] => scalar(alpha)?,
+            _ => return None,
+        };
+        if !(0.0..=1.0).contains(&alpha) {
+            return None;
+        }
+        let [a, b, c] = [ops::number(a)?, ops::number(b)?, ops::number(c)?];
+        let rgb = match self {
+            Self::Linear => [a, b, c],
+            Self::Lab => ops::from_oklab([a, b, c]),
+            Self::Lch { radians } => {
+                let hue = if radians { c } else { c.to_radians() };
+                ops::from_oklab([a, b * hue.cos(), b * hue.sin()])
+            }
+            Self::P3 => {
+                let [r, g, b] = [a, b, c].map(|v| {
+                    let magnitude = v.abs();
+                    v.signum()
+                        * if magnitude <= 0.04045 {
+                            magnitude / 12.92
+                        } else {
+                            ((magnitude + 0.055) / 1.055).powf(2.4)
+                        }
+                });
+                [
+                    1.224940176 * r - 0.224940176 * g,
+                    -0.042056955 * r + 1.042056955 * g,
+                    -0.019637555 * r - 0.078636046 * g + 1.098273601 * b,
+                ]
+            }
+        };
+        let [r, g, b] = rgb.map(|channel| channel as f32);
+        [r, g, b]
+            .iter()
+            .all(|channel| channel.is_finite())
+            .then_some(Color::from_linear(r, g, b, alpha))
+    }
+}
+
+fn length_calc(op: &ExprOp, args: &[UiValue]) -> Option<UiValue> {
+    let is_length = |value: &UiValue| matches!(value, UiValue::Length(_)) || is_calc(value);
+    if !args.iter().any(is_length) {
+        return None;
+    }
+    let component = |value: &UiValue| match value {
+        UiValue::Length(length) => encode_length(*length),
+        UiValue::Str(text) => text
+            .strip_prefix("calc(")?
+            .strip_suffix(')')
+            .map(|s| format!("({s})")),
+        value => ops::number(value).map(|n| n.to_string()),
+    };
+    let value = match (op, args) {
+        (Add | Sub, [left, right]) if is_length(left) && is_length(right) => {
+            if matches!((left, right), (UiValue::Length(a), UiValue::Length(b)) if discriminant(a) == discriminant(b))
+            {
+                return None;
+            }
+            let sign = if matches!(op, Add) { '+' } else { '-' };
+            format!("{} {sign} {}", component(left)?, component(right)?)
+        }
+        (Mul | Div, [left, right])
+            if is_length(left) != is_length(right)
+                && (matches!(op, Mul) || is_length(left) && ops::number(right)? != 0.0)
+                && (left.as_str().is_some() || right.as_str().is_some()) =>
+        {
+            let sign = if matches!(op, Mul) { '*' } else { '/' };
+            format!("{} {sign} {}", component(left)?, component(right)?)
+        }
+        (Min | Max | Clamp, _) if args.iter().all(is_length) => {
+            let function = match op {
+                Min => "min",
+                Max => "max",
+                _ => "clamp",
+            };
+            let args = args.iter().map(component).collect::<Option<Vec<_>>>()?;
+            format!("{function}({})", args.join(", "))
+        }
+        _ => return None,
+    };
+    Some(UiValue::Str(format!("calc({value})").into()))
+}
+
+fn is_calc(value: &UiValue) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| text.starts_with("calc(") && text.ends_with(')'))
+}
+
+fn length_bounds_inverted(lower: Length, upper: Length) -> bool {
+    discriminant(&lower) == discriminant(&upper)
+        && ops::dimension(lower)
+            .zip(ops::dimension(upper))
+            .is_some_and(|((lower, _), (upper, _))| lower > upper)
+}
+
+fn arithmetic_fault(op: &ExprOp, args: &[UiValue]) -> Option<EvalFault> {
+    let magnitude = |value: &UiValue| match value {
+        UiValue::Length(length) => ops::dimension(*length).map(|(value, _)| value),
+        UiValue::U64(value) => Some(*value as f64),
+        value => ops::number(value),
+    };
+    if let (Div | Rem, [left, right]) = (op, args)
+        && (is_calc(left) || magnitude(left).is_some())
+        && magnitude(right) == Some(0.0)
+    {
+        return Some(EvalFault::ZeroDivisor);
+    }
+    if args.iter().any(|arg| magnitude(arg).is_none()) {
+        return None;
+    }
+    if let (Clamp, [_, lower, upper]) = (op, args) {
+        let inverted = match (lower, upper) {
+            (UiValue::Length(lower), UiValue::Length(upper)) => {
+                length_bounds_inverted(*lower, *upper)
+            }
+            _ => Gt.evaluate(&[lower.clone(), upper.clone()]) == UiValue::Bool(true),
+        };
+        return inverted.then_some(EvalFault::InvertedClamp);
+    }
+    if matches!(op, Add | Sub | Mul | Div | Rem | Neg | Abs | Lerp) {
+        return Some(
+            if args
+                .iter()
+                .all(|arg| matches!(arg, UiValue::I64(_) | UiValue::U64(_)))
+            {
+                EvalFault::IntegerOverflow
+            } else {
+                EvalFault::NonFinite
+            },
+        );
+    }
+    None
 }
 
 fn length_compare(op: &ExprOp, args: &[UiValue]) -> Option<UiValue> {
@@ -369,21 +540,15 @@ fn gradient(mut text: String, stops: &[UiValue]) -> Option<String> {
             _ => return None,
         };
         let channels = color.to_array();
-        if !channels
-            .into_iter()
-            .all(|channel| (0.0..=1.0).contains(&channel))
-        {
+        if !channels.into_iter().all(f32::is_finite) {
             return None;
         }
-        let [r, g, b] = [color.r, color.g, color.b].map(|linear| {
-            let srgb = if linear <= 0.0031308 {
-                12.92 * linear
-            } else {
-                1.055 * linear.powf(1.0 / 2.4) - 0.055
-            };
-            srgb.clamp(0.0, 1.0) * 255.0
-        });
-        write!(text, "rgb({r} {g} {b} / {})", color.a).ok()?;
+        write!(
+            text,
+            "linear-rgba({} {} {} / {})",
+            color.r, color.g, color.b, color.a
+        )
+        .ok()?;
         if let Some(offset) = offset {
             if !(previous_offset..=1.0).contains(&offset) {
                 return None;

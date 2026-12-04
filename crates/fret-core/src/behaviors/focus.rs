@@ -778,7 +778,7 @@ impl UiTree {
                 && self.is_available(root) && self.interaction_mount_live(id) && self.ancestors(id).all(|node| {
                 reachable |= node == root || self.layers.surface(node) == Some(root);
                 scoped |= scope == Some(node);
-                self.eligibility(node).allows(intent)
+                self.eligibility(node).allows(intent) && self.portal_is_live(node)
             }) && reachable && scoped
         };
         fn pointer_layer_allows(&self, root: NodeId, id: NodeId) -> bool = {
@@ -789,12 +789,13 @@ impl UiTree {
                 && self.pointer_scope(root).is_none_or(|scope| self.is_within(id, scope))
         };
         pub(crate) fn pointer_scope(&self, root: NodeId) -> Option<NodeId> = {
-            let blocking = self.interactive_layers(root).rfind(|layer| self.layer_mount(layer.root).is_none()
+            let blocking = self.interactive_layers(root).rfind(|layer| self.layer_local_extent(layer.root).is_none()
                 && (layer.kind.traps_focus() || self.scope_traps_pointer(layer.root)));
             let scope = self.focused().filter(|&id| {
                 (self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
                     && self.is_available(id) && blocking.is_none_or(|layer| self.layer_contains_hit(layer, id))
                     && self.mount_scope(id).is_none()
+                    && self.portal_modal_panel(self.routed_root(id)).is_none()
             }).and_then(|id| self.scopes(id).find(|&(scope, rule)| rule.trap_pointer
                 && (self.is_within(scope, root) || self.layers.surface(self.routed_root(scope)) == Some(root)))).map(|(id, _)| id);
             scope.or_else(|| blocking.filter(|layer| self.scope_traps_pointer(layer.root)).map(|layer| layer.root))
@@ -829,6 +830,9 @@ impl UiTree {
                 .filter(|&id| layer.is_none_or(|scope| self.is_within(id, scope)) || self.top_popover(root, Some(id)).is_some())
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
                 .and_then(|id| self.scopes(id).find(|&(scope, rule)| rule.trap
+                    && self.layers.layer(self.routed_root(scope)).is_none_or(|owner| {
+                        self.portal_modal_panel(owner.root).is_none() || self.layer_matches_mount(owner, target)
+                    })
                     && self.mount_scope(scope).is_none_or(|owner| target.and_then(|node| self.mount_scope(node)) == Some(owner))
                     && (self.is_within(scope, root) || self.layers.surface(self.routed_root(scope)) == Some(root))))
                 .map(|(id, _)| id).or(layer)

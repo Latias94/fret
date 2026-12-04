@@ -4,8 +4,12 @@
 //! Timeline blocks use `keyframes pulse { at 0.0 { opacity 0; }; }`. Cues can be declared in
 //! styles or inline with `cue-click="audio/click.ogg" haptic=light`. `#null` clears a cue or animation.
 
+mod admission;
+pub use admission::GpuAdmissionBudget;
 mod analysis;
 mod attachments;
+#[path = "../motion/choreography/mount.rs"]
+pub(crate) mod choreography;
 mod configuration;
 pub use attachments::DecoratorAttachment;
 pub(crate) mod events;
@@ -15,6 +19,8 @@ mod instances;
 mod keymap;
 mod manifest;
 mod parts;
+mod portable;
+mod portal;
 mod reconcile;
 mod row_pool;
 mod semantics;
@@ -31,16 +37,25 @@ pub(crate) use crate::schema::is_text_tag;
 pub use analysis::StaticAnalysis;
 pub(crate) use expand::extract_manifest;
 pub use instances::InstanceId;
+pub use portable::{CompiledIr, DebugMap, FretbError};
 pub use reconcile::{
     CascadeDeclarationTrace, CascadePropertyTrace, MountedBlueprint, SubtreeBindings,
     mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
 };
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
-pub use row_pool::{GuardedRowAction, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError};
+pub use row_pool::{
+    GuardedRowAction, GuardedVirtualDrop, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
+};
+pub use row_pool::{VirtualFieldSource, VirtualWriteScope};
 pub use style::Selector;
 pub(crate) use style::{coerce_kind, valid_compositing_binding, valid_edge_length};
 pub use virtual_adapter::{
     VirtualAdapterError, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowLease, VirtualRowSize,
+};
+
+pub use virtual_adapter::window::{
+    VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualCell, VirtualItemKey, VirtualKeyOracle,
+    VirtualReadingAnchor, VirtualRegion, VirtualRevision, VirtualWindowItem, VirtualWindowSnapshot,
 };
 
 pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
@@ -72,6 +87,10 @@ use crate::schema::{
 use crate::store::{BindingExpr, Extern};
 use crate::value::{PathId, PathInterner, UiValue, ValueKind};
 
+pub(crate) mod rich_text;
+mod submit;
+pub use submit::{SubmitGrant, SubmitReceipt, SubmitReceiptError};
+
 type ThemeStack = SmallVec<[SmolStr; 4]>;
 
 data_records! {
@@ -95,6 +114,8 @@ data_records! {
         native_action_signatures: FxHashMap<SmolStr, crate::action_wire::NativeActionSignature>,
         attached_styles: style::AttachedStyles,
         manifest: manifest::ManifestGraph,
+        portable_expressions: bool,
+        choreography: choreography::Compiled,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
     [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Code, Target, Text, Localize, Native }
@@ -131,6 +152,30 @@ data_records! {
         /// Parents whose authored children changed order.
         pub reordered: Vec<NodeId>,
     }
+    [Clone, Copy, PartialEq, Eq] pub enum ReloadResetReason {
+        ContainerShift, OwnerBoundaryReset, RouteChanged,
+    }
+    [Clone, Copy, PartialEq, Eq] pub enum ReloadDecision {
+        Preserve, Reset(ReloadResetReason), Remove,
+    }
+    [Clone, PartialEq, Eq] pub struct ReloadSurvivor {
+        pub previous: NodeId, pub current: Option<NodeId>, pub site: Span,
+        pub current_site: Option<Span>, pub evidence: ReloadEvidence,
+        pub decision: ReloadDecision, pub resources: ReloadResources,
+    }
+    [Clone, PartialEq, Eq] pub struct ReloadEvidence {
+        pub key: Option<SmolStr>, pub handle: Option<SmolStr>,
+        pub instance: Option<InstanceId>, pub ordinal: Option<usize>,
+    }
+    [Clone, Copy, PartialEq, Eq] pub struct ReloadResources {
+        pub retained_state: ReloadDecision, pub editor: ReloadDecision,
+        pub ime: ReloadDecision, pub focus: ReloadDecision,
+        pub capture: ReloadDecision, pub host_children: ReloadDecision,
+        pub presence: ReloadDecision, pub event_route: ReloadDecision,
+    }
+    [Default, Clone, PartialEq, Eq] pub struct PatchImpactReport {
+        pub survivors: Vec<ReloadSurvivor>, pub entering: Vec<NodeId>,
+    }
     /// A Rust child attached directly to a blueprint container without a host slot.
     [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
     [] struct Desired {
@@ -139,12 +184,14 @@ data_records! {
         link_scope: usize, public_key: Option<SmolStr>, has_links: bool,
         visual: Option<semantics::VisualLink>,
         attachment_endpoint: Option<Box<attachments::Endpoint>>,
+        portal_endpoint: Option<Box<portal::Endpoint>>,
         handlers: Option<Box<[events::Handler]>>, instance: Option<InstanceId>,
         virtual_viewport: Option<virtual_adapter::ViewportOwner>,
         virtual_row: Option<Box<virtual_adapter::VirtualRow>>,
+        choreography_site: Option<choreography::Site>,
     }
     [] struct MountedNode {
-        identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
+        identity: Identity, owner: Option<InstanceId>, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
         style: NodeStyleState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
         event: EventConfig, button_container: bool, presence: Option<PresenceProperties>,

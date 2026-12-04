@@ -274,9 +274,23 @@ pub struct CommandContext {
     pub(in crate::input) global_shortcuts: bool,
     opener: Option<Arc<CommandContext>>,
     opening: Option<LayerOpening>,
+    #[serde(skip)]
+    domain_hit: Option<(crate::behaviors::DomainHit, u64)>,
 }
 
 impl CommandContext {
+    pub(crate) fn set_domain_hit(&mut self, tree: &UiTree, hit: crate::behaviors::DomainHit) {
+        self.domain_hit = Some((hit, tree.input_seat_generation(self.seat)));
+    }
+
+    /// A domain hit carried by the captured command's opening route.
+    pub fn domain_hit(&self) -> Option<&crate::behaviors::DomainHit> {
+        self.domain_hit
+            .as_ref()
+            .map(|(hit, _)| hit)
+            .or_else(|| self.opener()?.domain_hit())
+    }
+
     pub(crate) fn for_layer_opening(mut self, root: NodeId, generation: u64) -> Self {
         self.opening = Some(LayerOpening { root, generation });
         self
@@ -403,11 +417,21 @@ impl CommandContext {
                 .first()
                 .is_some_and(|stamp| stamp.node == self.target)
             && self.scope.iter().all(|stamp| stamp.is_live(tree))
-            && self
-                .layer
-                .is_none_or(|layer| tree.layer_surface(layer) == Some(self.surface))
+            && self.layer.is_none_or(|layer| {
+                tree.layer_surface(layer) == Some(self.surface)
+                    && tree.portal_is_live(layer)
+                    && tree
+                        .portal_domain_hit(layer)
+                        .is_none_or(|hit| self.opener().and_then(Self::domain_hit) == Some(hit))
+            })
             && self.opening.is_none_or(|opening| {
                 tree.layer_open_generation(opening.root) == Some(opening.generation)
+                    && tree
+                        .portal_domain_hit(opening.root)
+                        .is_none_or(|hit| self.domain_hit() == Some(hit))
+            })
+            && self.domain_hit.as_ref().is_none_or(|(hit, generation)| {
+                *generation == tree.input_seat_generation(self.seat) && hit.is_live(tree)
             })
             && self.tags.len() == self.tag_sources.len()
             && self
@@ -457,6 +481,15 @@ impl CommandRegistry {
 }
 
 impl UiTree {
+    pub(crate) fn command_scope_owner(&self, node: NodeId) -> Option<NodeId> {
+        std::iter::successors(Some(node), |&node| self.parent(node)).find(|&node| {
+            self.commands()
+                .scopes
+                .get(node)
+                .is_some_and(|scope| scope.owner.is_some())
+        })
+    }
+
     pub(crate) fn invalidate_command_scope(&mut self, node: NodeId) {
         if self.kind(node).is_some() {
             self.input
@@ -813,6 +846,7 @@ impl UiTree {
             layer,
             opener,
             opening: None,
+            domain_hit: None,
             focus: focus.map(|focus| (focus, self.semantics_id(focus))),
             global_shortcuts: self.global_shortcuts_allowed(surface, Some(target)),
         }

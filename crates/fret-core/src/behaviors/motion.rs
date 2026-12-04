@@ -41,16 +41,20 @@ mod material {
             if self.material.is_none() {
                 self.capture_material_base(tree, id);
                 if self.material.is_none()
-                    && self
-                        .timelines
+                    && (self
+                        .manual
                         .iter()
-                        .filter_map(|slot| slot.timeline.as_ref())
-                        .chain(self.exit.as_ref())
-                        .any(|timeline| {
-                            timeline.animation.tracks.iter().any(|track| {
-                                matches!(track.property, MotionProperty::MaterialParam(_))
-                            })
-                        })
+                        .any(|(property, _)| matches!(property, MotionProperty::MaterialParam(_)))
+                        || self
+                            .timelines
+                            .iter()
+                            .filter_map(|slot| slot.timeline.as_ref())
+                            .chain(self.exit.as_ref())
+                            .any(|timeline| {
+                                timeline.animation.tracks.iter().any(|track| {
+                                    matches!(track.property, MotionProperty::MaterialParam(_))
+                                })
+                            }))
                 {
                     tree.prepare_material_payload(id);
                     self.material = Some(Box::new(MaterialPlayback {
@@ -163,6 +167,7 @@ records! {
     #[derive(Default)]
     struct AnimationPlayer {
         timelines: SmallVec<[AnimationSlot; 1]>, exit: Option<Timeline>, marker_next: usize,
+        manual: SmallVec<[(MotionProperty, Sample); 4]>,
         animation: ComposedAnimation, sampled: Option<()>,
         base_shadow_absent: [bool; 2], material: Option<Box<MaterialPlayback>>,
     }
@@ -176,11 +181,13 @@ records! {
         transitions: SmallVec<[TransitionTrack; 2]>, player: Option<Box<AnimationPlayer>>,
         exit: Option<Arc<Animation>>, exit_phase: Option<ExitPhase>,
         exit_transition: bool, transitions_suspended: bool,
+        frozen: bool,
     }
     #[derive(Default)]
     pub(crate) struct MotionState {
         reduced: bool, preference_revision: u64, nodes: FxHashMap<NodeId, NodeMotion>, active: BTreeSet<NodeId>,
         frame_epoch: Option<u64>,
+        elapsed: Duration,
         pub(crate) transition_epochs: FxHashMap<NodeId, u64>,
         marker_after: Option<NodeId>, starting: BTreeSet<NodeId>,
         pub(crate) text_effect_time: Duration,
@@ -453,6 +460,22 @@ fn angle_radians(text: &str) -> Option<f32> {
 }
 
 impl MotionProperty {
+    /// Encodes an authored value in the same sample space as retained motion.
+    pub fn encode_sample(self, value: &UiValue) -> Option<[f32; 4]> {
+        self.value(value)
+    }
+
+    /// Returns the neutral retained sample for an unset channel.
+    pub fn default_sample(self) -> [f32; 4] {
+        self.transform(&mut Transform2d::default())
+            .map(|channel| channel.read())
+            .or_else(|| {
+                self.style(&mut NodeStyle::default())
+                    .map(|channel| channel.read())
+            })
+            .unwrap_or_default()
+    }
+
     fn clamp(self, mut value: Sample) -> Sample {
         if self == Self::Opacity {
             value[0] = finite(value[0]).clamp(0.0, 1.0);
@@ -929,7 +952,10 @@ impl AnimationPlayer {
             timeline.samples(&mut compose);
         }
         if let Some(exit) = self.exit.as_ref().filter(|exit| exit.rate >= 0.0) {
-            exit.samples(compose);
+            exit.samples(&mut compose);
+        }
+        for &(property, value) in &self.manual {
+            compose(property, value);
         }
 
         let mut changed = false;
@@ -1006,7 +1032,7 @@ impl AnimationPlayer {
     }
 
     fn empty(&self) -> bool {
-        self.timelines.is_empty() && self.exit.is_none()
+        self.timelines.is_empty() && self.exit.is_none() && self.manual.is_empty()
     }
 }
 
@@ -1178,6 +1204,7 @@ impl NodeMotion {
             && self.exit_phase.is_none()
             && !self.exit_transition
             && !self.transitions_suspended
+            && !self.frozen
     }
 
     fn update_player(&mut self, tree: &mut UiTree, id: NodeId) -> bool {
@@ -1195,6 +1222,8 @@ impl NodeMotion {
 impl UiTree {
     accessors! {
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
+        /// Monotonic time accumulated from the caller's accepted animation ticks.
+        pub fn motion_time(&self) -> Duration = self.motion.elapsed;
         /// Elapsed seconds sampled by text effects. Time advances while visible effects are active.
         pub fn text_effect_time(&self) -> f32 = self.motion.text_effect_time.as_secs_f32();
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
@@ -1208,8 +1237,8 @@ impl UiTree {
             || self.focus_surface(SeatId::PRIMARY).is_some_and(|root| self.text_selection_scroll_active(root))
             || self.motion.flips.running() || !self.motion.starting.is_empty() || self.motion.active.iter().any(|id| {
             let node = &self.motion.nodes[id];
-            node.exit_phase.is_some() || node.transitions_need_tick()
-                || node.player.as_ref().is_some_and(|player| player.needs_tick(self.motion.reduced))
+            !node.frozen && (node.exit_phase.is_some() || node.transitions_need_tick()
+                || node.player.as_ref().is_some_and(|player| player.needs_tick(self.motion.reduced)))
         });
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
             if update(&mut self.motion.reduced, reduced) {
@@ -1601,6 +1630,86 @@ impl UiTree {
         )
     }
 
+    /// Samples the currently composed channel, including ordinary authored motion.
+    pub fn motion_sample(&mut self, id: NodeId, property: MotionProperty) -> Option<[f32; 4]> {
+        self.kind(id)?;
+        self.read_motion(id, property)
+    }
+
+    /// Writes or releases a caller-sampled override of one canonical motion channel.
+    pub fn set_motion_sample(
+        &mut self,
+        id: NodeId,
+        property: MotionProperty,
+        sample: Option<[f32; 4]>,
+    ) {
+        if self.kind(id).is_none()
+            || sample.is_some_and(|sample| sample.iter().any(|x| !x.is_finite()))
+        {
+            return;
+        }
+        self.with_node_motion(id, |tree, node| {
+            let mut changed = false;
+            if let Some(sample) = sample {
+                let player = node.player.get_or_insert_with(Box::default);
+                property.channels(sample, |lane, sample| {
+                    if let Some((_, previous)) = player
+                        .manual
+                        .iter_mut()
+                        .find(|(property, _)| *property == lane)
+                    {
+                        changed |= update(previous, sample);
+                    } else {
+                        player.manual.push((lane, sample));
+                        changed = true;
+                    }
+                });
+            } else if let Some(player) = &mut node.player {
+                property.channels([0.0; 4], |lane, _| {
+                    let before = player.manual.len();
+                    player.manual.retain(|(property, _)| *property != lane);
+                    changed |= before != player.manual.len();
+                });
+            }
+            if changed {
+                node.update_player(tree, id);
+            }
+        });
+    }
+
+    /// Leaves the current native animation samples in place for a visually retiring node.
+    pub fn freeze_motion_samples(&mut self, id: NodeId) {
+        self.with_node_motion(id, |_, node| node.frozen = true);
+    }
+
+    /// Captures the input or programmatic origin at a motion commit.
+    pub fn motion_origin(&self) -> (ChangeSource, SeatId) {
+        self.cue_origin()
+    }
+
+    /// Queues a sampled timeline marker in the usual cue or action channel.
+    pub fn emit_motion_marker(
+        &mut self,
+        id: NodeId,
+        origin: (ChangeSource, SeatId),
+        marker: &MarkerEvent,
+    ) -> bool {
+        match marker {
+            MarkerEvent::Cue(cue) => self.try_emit_cue_spec(
+                id,
+                crate::input::CueTrigger::AnimationMarker,
+                origin.0,
+                origin.1,
+                self.center(id),
+                cue,
+            ),
+            MarkerEvent::Emit(action) => {
+                self.emit_trigger(id, *action, None, origin.0, origin.1);
+                true
+            }
+        }
+    }
+
     fn with_node_motion<T>(
         &mut self,
         id: NodeId,
@@ -1756,6 +1865,15 @@ impl UiTree {
                     .as_ref()
                     .is_some_and(|player| player.has_timeline())
         })
+    }
+
+    /// Whether a structural removal can retain this branch for paint.
+    #[doc(hidden)]
+    pub fn can_retain_exit(&self, id: NodeId) -> bool {
+        self.motion
+            .nodes
+            .get(&id)
+            .is_some_and(|node| node.exit.is_some() || node.exit_transition)
     }
 
     /// Registers the finite exit timeline without starting it.
@@ -1961,6 +2079,9 @@ impl UiTree {
     pub fn tick_animations(&mut self, delta_seconds: f32) -> bool {
         self.end_input_frame();
         let (dt, reduced) = (finite(delta_seconds).max(0.0), self.reduced_motion());
+        if let Ok(delta) = Duration::try_from_secs_f32(dt) {
+            self.motion.elapsed = self.motion.elapsed.saturating_add(delta);
+        }
         let mut busy = self.reap_mount_interaction_scopes();
         while let Some(id) = self.motion.starting.pop_first() {
             self.set_pseudo_state(id, PseudoState::STARTING, false);
@@ -1979,6 +2100,9 @@ impl UiTree {
         let mut budget = MarkerBudget::default();
         let mut tick_node = |id| {
             let node = nodes.get_mut(&id).expect("active motion");
+            if node.frozen {
+                return true;
+            }
             let waiting_for_styles = node.exit_phase == Some(ExitPhase::AwaitingStyles)
                 && !reduced
                 && !node.transitions_suspended;

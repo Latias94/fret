@@ -191,7 +191,9 @@ impl SurfaceFrame<'_> {
         } else {
             self.tree.tick_animations(input.delta_seconds)
         };
+        let motion_busy = self.store.advance_choreography(self.tree) || motion_busy;
         let overlay = layout(input, self.tree, self.text);
+        self.store.sync_material_paint(self.tree);
         self.tree.reconcile_active_pointer_hover();
         let repainted = input.force_extract
             || self.tree.has_dirty_surface_visuals(input.root)

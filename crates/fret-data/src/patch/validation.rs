@@ -706,7 +706,7 @@ impl<'a> SourceValidation<'a> {
             }
         }
         match node.tag.as_str() {
-            "tokens" => return Ok(()),
+            "tokens" | "@choreography" => return Ok(()),
             "use" => {
                 let index = self.callee(node)?;
                 self.check_call(node, index)?;
@@ -2342,6 +2342,76 @@ fn missing_part(tag: &'static str, span: Span, part: &PartSpec, actual: usize) -
         },
     }
     .into())
+}
+
+/// Hit, layout and selector inputs can govern a descendant's route even if that
+/// descendant itself reads no private values.
+pub(super) fn validate_effect_ownership(
+    module: &CompiledModule,
+    store: &crate::DataStore,
+    roots: &[Desired],
+) -> Parsed<()> {
+    use super::PropertyValue;
+    use crate::motion::Effect;
+
+    fn visit(module: &CompiledModule, store: &crate::DataStore, roots: &[Desired]) -> Parsed<bool> {
+        let mut effects = false;
+        for item in roots {
+            let node = &item.node;
+            let properties = || node.props.iter().chain(&node.rules.props);
+            let descendant_effects = visit(module, store, &item.children)?;
+            let local_effects = item.handlers.is_some()
+                || !node.event.actions.is_empty()
+                || properties().any(|property| {
+                    matches!(
+                        property.1,
+                        PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
+                    )
+                });
+            if descendant_effects || local_effects {
+                validate_private_geometry(module, store, node, properties())?;
+            }
+            effects |= descendant_effects || local_effects;
+        }
+        Ok(effects)
+    }
+
+    visit(module, store, roots).map(|_| ())
+}
+
+pub(super) fn validate_private_geometry<'a>(
+    module: &CompiledModule,
+    store: &crate::DataStore,
+    node: &MountedNode,
+    properties: impl Iterator<Item = &'a super::Property>,
+) -> Parsed<()> {
+    use crate::schema::PropertyEffect;
+
+    for super::Property(name, value, span) in properties {
+        let super::PropertyValue::Bound(binding) = value else {
+            continue;
+        };
+        if binding
+            .dependencies()
+            .any(|path| store.is_diagnostic_redacted(path))
+            && crate::schema::native_property_effects(&node.tag, name, module.custom_tags())
+                .is_some_and(|effects| {
+                    [
+                        PropertyEffect::Hit,
+                        PropertyEffect::Layout,
+                        PropertyEffect::Match,
+                    ]
+                    .iter()
+                    .any(|effect| effects.contains(effect))
+                })
+        {
+            return fail(
+                span.unwrap_or(node.span),
+                "secret expression controls observable layout, picking or selector state",
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn validate_candidate_parts(module: &CompiledModule, roots: &[Desired]) -> Parsed<()> {

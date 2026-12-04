@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use fret_canvas::{BezierCurve, GradientRamp};
 use fret_core::{
@@ -20,6 +20,9 @@ use fret_inspector::{
 };
 use fret_render::Color;
 
+#[path = "inspector/native.rs"]
+mod native;
+
 const DOCUMENT: DocumentId = DocumentId(5);
 const A: TargetId = TargetId(1);
 const B: TargetId = TargetId(2);
@@ -27,12 +30,12 @@ const B: TargetId = TargetId(2);
 const SKIN: &str = r#"
 @fret(1)
 
-action fret_inspector_fold(Value) @host-action("fret.inspector.fold")
-action fret_inspector_optional(Value) @host-action("fret.inspector.optional")
-action fret_inspector_list_add(Value) @host-action("fret.inspector.list_add")
-action fret_inspector_list_remove(Value) @host-action("fret.inspector.list_remove")
-action fret_inspector_list_up(Value) @host-action("fret.inspector.list_up")
-action fret_inspector_map_remove(Value) @host-action("fret.inspector.map_remove")
+action fret_inspector_fold(Value) = "fret.inspector.fold"
+action fret_inspector_optional(Value) = "fret.inspector.optional"
+action fret_inspector_list_add(Value) = "fret.inspector.list_add"
+action fret_inspector_list_remove(Value) = "fret.inspector.list_remove"
+action fret_inspector_list_up(Value) = "fret.inspector.list_up"
+action fret_inspector_map_remove(Value) = "fret.inspector.map_remove"
 style (.paper) {
     gap: 3px
 }
@@ -40,9 +43,11 @@ template Ledger {
     state query: String = ""
     state rows: Value = null
     reflection_inspector &ledger {
+        key: "ledger"
         class: "paper"
         flex-direction: "column"
         box &heading {
+            key: "heading"
             text_input &sieve @part(filter) {
                 value <=> query using change
                 aria-label: "Find in ledger"
@@ -57,8 +62,7 @@ template Ledger {
                     if (line.role == "section") {
                         button {
                             label: line.label
-                            on-click: "fret.inspector.fold"
-                            arg: line.id
+                            on click => emit fret_inspector_fold(line.id)
                             height: 24px
                         }
                     }
@@ -70,9 +74,9 @@ template Ledger {
                         }
                         if (line.label == "1") {
                             button &delete_one {
+                                key: "delete_one"
                                 value: "Delete entry"
-                                on-click: "fret.inspector.map_remove"
-                                arg: line.id
+                                on click => emit fret_inspector_map_remove(line.id)
                             }
                         }
                     }
@@ -83,8 +87,9 @@ template Ledger {
                             height: 24px
                         }
                     }
-                    if (line.optional == true) {
+                    if (line.optional == true && line.path == "maybe") {
                         button &presence {
+                            key: "presence"
                             value: "Toggle presence"
                             on click => {
                                 emit fret_inspector_optional(line.id)
@@ -93,23 +98,23 @@ template Ledger {
                     }
                     if (line.kind == "list" && line.path == "items") {
                         button &add_sample {
+                            key: "add_sample"
                             value: "Add item"
-                            on-click: "fret.inspector.list_add"
-                            arg: line.id
+                            on click => emit fret_inspector_list_add(line.id)
                         }
                     }
                     if (line.list_item == true && line.path == "items[0]") {
                         button &remove_first {
+                            key: "remove_first"
                             value: "Remove first"
-                            on-click: "fret.inspector.list_remove"
-                            arg: line.id
+                            on click => emit fret_inspector_list_remove(line.id)
                         }
                     }
                     if (line.list_item == true && line.path == "items[2]") {
                         button &move_third {
+                            key: "move_third"
                             value: "Move third up"
-                            on-click: "fret.inspector.list_up"
-                            arg: line.id
+                            on click => emit fret_inspector_list_up(line.id)
                         }
                     }
                     if (line.error != "" && line.error != null) {
@@ -144,6 +149,7 @@ struct Entry {
     rejects_title: bool,
     rejects_item: bool,
     weight_locked: bool,
+    tint_locked: bool,
 }
 
 impl Entry {
@@ -158,6 +164,7 @@ impl Entry {
                 ),
                 ("keys", object([("1", "one".into()), ("2", "two".into())])),
                 ("offset", UiValue::Vec2([4.0, 8.0])),
+                ("maybe_offset", UiValue::Null),
                 ("position", UiValue::Vec3([1.0, 2.0, 3.0])),
                 ("rotation", UiValue::Vec4([1.0, 2.0, 3.0, 4.0])),
                 (
@@ -178,6 +185,7 @@ impl Entry {
             rejects_title: false,
             rejects_item: false,
             weight_locked: false,
+            tint_locked: false,
         }
     }
 }
@@ -190,6 +198,7 @@ impl UiReflect for Entry {
             "items" => "Samples", FieldKind::List(Box::new(FieldKind::Int { min: None, max: None })), category = "Data";
             "keys" => "Indices", FieldKind::Map { key: Box::new(FieldKind::Int { min: None, max: None }), value: Box::new(FieldKind::String) }, category = "Data";
             "offset" => "UV", FieldKind::Vec2 { drag_speed: 1.0 }, category = "Values";
+            "maybe_offset" => "Optional UV", FieldKind::Optional(Box::new(FieldKind::Vec2 { drag_speed: 1.0 })), category = "Values";
             "position" => "Position", FieldKind::Vec3 { drag_speed: 1.0 }, category = "Values";
             "rotation" => "Rotation", FieldKind::Vec4 { drag_speed: 1.0 }, category = "Values";
             "tint" => "Tint", FieldKind::Color, category = "Values";
@@ -267,7 +276,8 @@ impl UiReflect for Entry {
     }
 
     fn read_only_reason(&self, path: &str) -> Option<fret_data::reflect::SmolStr> {
-        (self.weight_locked && path == "weight").then(|| "Locked by permissions".into())
+        ((self.weight_locked && path == "weight") || (self.tint_locked && path == "tint"))
+            .then(|| "Locked by permissions".into())
     }
 
     fn set_field_override(&mut self, path: &str, value: Option<UiValue>) -> bool {
@@ -328,6 +338,13 @@ fn target(target: TargetId) -> TargetRef {
     }
 }
 
+fn compile_legacy_skin(skin: &str) -> Arc<fret_data::patch::CompiledModule> {
+    let mut source = parse_blueprint(skin).unwrap();
+    // Exercise the KDL controller's heterogeneous flat-row port through legacy document IR.
+    source.native = false;
+    source.compile(&[InspectorParts::TAG_SPEC]).unwrap()
+}
+
 struct Harness {
     inspector: InspectorController,
     tree: UiTree,
@@ -340,10 +357,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let (mut tree, mut store) = (UiTree::new(), DataStore::new());
-        let module = parse_blueprint(SKIN)
-            .unwrap()
-            .compile(&[InspectorParts::TAG_SPEC])
-            .unwrap();
+        let module = compile_legacy_skin(SKIN);
         let mount = module
             .mount(&mut tree, &mut store, "Ledger", Default::default())
             .unwrap();
@@ -520,13 +534,12 @@ fn authored_skin_filters_and_remounts_with_its_own_layout_and_accessible_editors
     let skin = SKIN
         .replace("template Ledger", "template Cabinet")
         .replace("&ledger", "&cabinet")
+        .replace("key: \"ledger\"", "key: \"cabinet\"")
         .replace("&heading", "&toolbar")
+        .replace("key: \"heading\"", "key: \"toolbar\"")
         .replace("class: \"paper\"", "class: \"clay\"");
     ui.mount.unmount(&mut ui.tree, &mut ui.store);
-    let module = parse_blueprint(&skin)
-        .unwrap()
-        .compile(&[InspectorParts::TAG_SPEC])
-        .unwrap();
+    let module = compile_legacy_skin(&skin);
     ui.mount = module
         .mount(&mut ui.tree, &mut ui.store, "Cabinet", Default::default())
         .unwrap();
@@ -826,10 +839,7 @@ fn consensus_keeps_null_distinct_and_reports_per_axis_keyframes_and_inheritance(
     let mut ui = Harness::new();
     ui.inspector.set_selection(DOCUMENT, [A, B]);
     ui.refresh();
-    assert_eq!(
-        view_field(&ui, "maybe").value,
-        Consensus::Same(UiValue::Null)
-    );
+    assert_eq!(view_field(&ui, "maybe").value, Consensus::SameNull);
     let b = ui.entries.0.get_mut(&target(B)).unwrap();
     b.values.insert("maybe", "some".into());
     b.values.insert("offset", UiValue::Vec2([4.0, 9.0]));

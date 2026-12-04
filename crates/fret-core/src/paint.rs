@@ -397,23 +397,32 @@ fn extract(
         let local_scrim = preview_root
             .is_none()
             .then(|| {
-                let mount = tree.layer_mount(id)?;
+                let mount = tree.layer_local_extent(id)?;
                 let modal = tree.active_modal_for(root, id)?;
                 (modal.root == id && (modal.scrim_color.a > 0.0 || modal.backdrop_blur > 0.0))
                     .then_some((modal, mount))
             })
             .flatten();
-        if let Some((layer, bounds)) = scrim
+        if let Some((layer, bounds, panel_clip)) = scrim
             .filter(|layer| layer.root == id)
-            .and_then(|layer| Some((layer, tree.placement_viewport(root)?)))
+            .and_then(|layer| Some((layer, tree.placement_viewport(root)?, None)))
             .or_else(|| {
                 let (layer, mount) = local_scrim?;
+                if tree.portal_modal_panel(id).is_some() {
+                    let (visible, world, clip) = tree.portal_modal_area(id)?;
+                    return Some((layer, visible, Some((world, clip))));
+                }
                 let bounds = tree
                     .mount_interaction_bounds(mount)?
                     .intersection(tree.placement_viewport(root)?)?;
-                Some((layer, bounds))
+                Some((layer, bounds, None))
             })
         {
+            if let Some((world, clip)) = panel_clip {
+                out.push_transform(world.matrix());
+                out.push(PushClip(ClipShape::Box(clip)));
+                out.push(PopTransform);
+            }
             if layer.backdrop_blur.is_finite() && layer.backdrop_blur > 0.0 {
                 out.push(DrawCmd::BackdropBlur {
                     bounds,
@@ -432,9 +441,45 @@ fn extract(
                     opacity: 1.0,
                 });
             }
+            if panel_clip.is_some() {
+                out.push(PopClip);
+            }
             if let Some(damage) = damage.as_mut() {
                 damage.mark(PaintKey::Scrim(id), out);
             }
+        }
+        if preview_root.is_none() && tree.portal_host(id).is_some() {
+            let Some((world, panel_clip)) =
+                tree.portal_space(id).filter(|_| tree.portal_is_live(id))
+            else {
+                index = end;
+                continue;
+            };
+            let Some(viewport) = tree.placement_viewport(root) else {
+                index = end;
+                continue;
+            };
+            out.push(PushClip(ClipShape::Box(ClipBox::rect(viewport))));
+            out.push_transform(world.matrix());
+            if let Some(clip) = panel_clip {
+                out.push(PushClip(ClipShape::Box(clip)));
+            }
+            scopes.push(PaintScope {
+                end,
+                pops: [false, true, false, false, false, false],
+                parent: ctx,
+                overlay: None,
+            });
+            scopes.push(PaintScope {
+                end,
+                pops: [false, panel_clip.is_some(), false, false, false, true],
+                parent: ctx,
+                overlay: None,
+            });
+            ctx.world = world;
+            ctx.clip = Some(ctx.clip.map_or(viewport, |clip| {
+                clip.intersection(viewport).unwrap_or_default()
+            }));
         }
         let flags = styles.flags[id];
         let opacity = ctx.opacity * paint_opacity(flags.opacity);
@@ -455,6 +500,7 @@ fn extract(
         let layout_origin = Some([bounds.x, bounds.y]);
         let color_matrix = has_color_matrices.then(|| tree.color_matrix(id)).flatten();
         if plain_geometry
+            && ctx.world == TransformSpace::IDENTITY
             && !clips
             && path.is_none()
             && ctx.clip.is_none()
@@ -956,7 +1002,12 @@ fn paint_node(
         NodeKind::Custom {
             material,
             vertex_count,
-        } if material.0 != 0 => {
+        } if material.0 != 0
+            && tree
+                .material_paint_leases
+                .get(id)
+                .is_none_or(|lease| lease.permits(material)) =>
+        {
             let payload = tree
                 .material_parameters
                 .get(id)

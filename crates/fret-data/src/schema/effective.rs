@@ -91,10 +91,11 @@ pub(super) fn common_properties(tag: &str) -> impl Iterator<Item = PropSpec> + '
     GENERAL_PROPS.iter().copied().filter(move |property| {
         !is_legacy_property(property.name)
             && canonical_property(tag, property.name) == property.name
+            && !(tag == "rich_text" && property.name == "value")
     })
 }
 
-pub(super) fn property_effects(
+pub(crate) fn property_effects(
     tag: &str,
     name: &str,
 ) -> (&'static [PropertyEffect], &'static [StyleGroup]) {

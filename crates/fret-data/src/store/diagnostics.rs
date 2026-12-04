@@ -250,6 +250,12 @@ impl DataStore {
             .and_then(|slot| slot.computed.as_deref())
             .into_iter()
             .flat_map(|computed| computed.expr.dependencies())
+            .chain(
+                self.slot(path)
+                    .and_then(|slot| slot.state_default.as_deref())
+                    .into_iter()
+                    .flat_map(|expr| expr.dependencies()),
+            )
             .chain(self.state.projection_parent(path))
     }
 

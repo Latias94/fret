@@ -3,6 +3,7 @@
 mod body;
 mod material;
 mod output_cycles;
+mod portal;
 mod styles;
 pub(crate) mod types;
 
@@ -411,7 +412,7 @@ impl Lower {
             _ => alias.clone(),
         };
         let mut entries = vec![self.literal(node, None, name.as_str())];
-        if tag == "extern" && alias != name {
+        if matches!(tag.as_str(), "extern" | "action") && alias != name {
             entries[0].annotation = Some(alias.clone());
         }
         let ty = child(node, K::TypeExpr);

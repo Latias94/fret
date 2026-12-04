@@ -146,6 +146,33 @@ impl Selector {
             .any(|arm| arm.arm_potentially_matches(tag, node))
     }
 
+    pub(in crate::patch) fn admits_visual(
+        &self,
+        tag: &str,
+        node: &NodeStyleState,
+        dynamic_classes: bool,
+    ) -> bool {
+        if self.native_endpoint().is_some_and(|(component, name)| {
+            !node
+                .endpoints
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|endpoint| endpoint.component == component && endpoint.name == name)
+        }) {
+            return false;
+        }
+        let selector = &self.positive;
+        (selector.tag.is_empty() || selector.tag == tag)
+            && selector.parts.iter().all(|(id, name)| {
+                if *id {
+                    node.selector_id.as_ref() == Some(name)
+                } else {
+                    dynamic_classes || node.classes.contains(name)
+                }
+            })
+    }
+
     fn arm_potentially_matches(&self, tag: &str, node: &NodeStyleState) -> bool {
         if let Some(native) = &self.native
             && (native.endpoint.as_ref().is_some_and(|(component, name)| {

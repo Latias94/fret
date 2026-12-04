@@ -111,9 +111,15 @@ impl UiTree {
         } else {
             self.active_modal(root)
         };
+        let panel_modal = if INSPECT {
+            None
+        } else {
+            self.portal_modal_at(root, point)
+        };
         let scoped_shield = |target| {
             self.interactive_layers(root).rfind(|layer| {
                 self.layer_mount(layer.root).is_some()
+                    && self.portal_modal_panel(layer.root).is_none()
                     && self.layer_matches_mount(*layer, Some(target))
                     && layer.kind.traps_focus()
                     && skipped_menu
@@ -123,6 +129,16 @@ impl UiTree {
         let mut shield = None;
         let mut menu_group = None;
         for layer in self.surface_layers(root).rev() {
+            if !self.portal_is_live(layer.root)
+                || self.portal_host(layer.root).is_some_and(|_| {
+                    !self.portal_contains_point(layer.root, point)
+                        || !INSPECT
+                            && modal
+                                .is_some_and(|modal| !self.layer_contains_hit(modal, layer.root))
+                })
+            {
+                continue;
+            }
             if !INSPECT
                 && (!layer.occlude
                     || !self.eligibility(layer.root).is_focus_eligible()
@@ -141,16 +157,18 @@ impl UiTree {
             {
                 continue;
             }
-            let mount = self.layer_mount(layer.root);
+            let extent = self.layer_local_extent(layer.root);
             if !INSPECT
-                && mount.is_some()
-                && (!self.interaction_mount_live(layer.root)
-                    || !self.layer_applies_at(layer.root, point)
-                    || modal.is_some_and(|modal| !self.layer_contains_hit(modal, layer.root)))
+                && (panel_modal.is_some_and(|panel| !self.layer_contains_hit(panel, layer.root))
+                    || extent.is_some()
+                        && (!self.interaction_mount_live(layer.root)
+                            || !self.layer_mount_applies_at(layer.root, point)
+                            || modal
+                                .is_some_and(|modal| !self.layer_contains_hit(modal, layer.root))))
             {
                 continue;
             }
-            if !INSPECT && mount.is_none() && layer.kind.traps_focus() {
+            if !INSPECT && extent.is_none() && layer.kind.traps_focus() {
                 shield.get_or_insert(layer.root);
                 menu_group = self.layers().menu_group(layer.root);
             }
@@ -169,7 +187,10 @@ impl UiTree {
                 }
                 return (
                     Some(target),
-                    shield.or(modal.map(|layer| layer.root)).or(scope),
+                    shield
+                        .or(modal.map(|layer| layer.root))
+                        .or(scope)
+                        .or(panel_modal.map(|layer| layer.root)),
                 );
             }
             if shield.is_some() && menu_group.is_none() {
@@ -178,6 +199,9 @@ impl UiTree {
         }
         if shield.is_some() {
             return (None, shield);
+        }
+        if let Some(panel) = panel_modal {
+            return (None, Some(panel.root));
         }
         let target = hit(root);
         if !INSPECT
@@ -223,9 +247,12 @@ impl UiTree {
         let mut nearest: Option<(NodeId, f64)> = None;
         let root_bounds = self.bounds(root)?;
         let has_clip_paths = !self.styles.clip_paths.is_empty();
-        let world = self
+        let local = self
             .space_for_bounds(root, root_bounds)
             .unwrap_or(TransformSpace::IDENTITY);
+        let world = self
+            .portal_space(root)
+            .map_or(local, |(panel, _)| panel.compose(local));
         pending.push(Visit::Branch(root, root_bounds, world));
         let child_branch = |child, origin, space: TransformSpace| {
             let bounds = self.local_bounds(child)?.translated(origin);

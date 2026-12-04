@@ -166,6 +166,10 @@ pub(super) struct VisualLink {
 }
 
 impl VisualLink {
+    pub(super) fn source(&self) -> &str {
+        &self.source
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
         use fret_core::PseudoState as P;
         let mut terms = text.split_ascii_whitespace();

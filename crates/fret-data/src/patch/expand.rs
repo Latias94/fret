@@ -279,15 +279,33 @@ impl CompiledModule {
         } else {
             Arc::default()
         };
+        Self::lower_linked(
+            source,
+            authored_source,
+            custom_tags,
+            sandbox,
+            Self {
+                native_types,
+                ..Self::default()
+            },
+        )
+    }
+
+    pub(super) fn lower_linked(
+        source: Arc<UiBlueprint>,
+        authored_source: Option<Arc<UiBlueprint>>,
+        custom_tags: &[CustomTagSpec],
+        sandbox: Option<Sandbox>,
+        seed: Self,
+    ) -> Checked<Self> {
         let keyframes = motion::keyframes(&source, sandbox.as_ref())?;
         let layers = layer_order(&source)?;
         let mut program = Self {
             source: source.clone(),
             authored_source,
-            native_types,
             sandbox,
             custom_tags: custom_tags.to_vec(),
-            ..Self::default()
+            ..seed
         };
         program.index_declarations(&source, true)?;
         if source.native {
@@ -366,6 +384,7 @@ impl CompiledModule {
                     let contract = Extern {
                         kind,
                         read_only: matches!(access, Some(Literal(Bool(true)))),
+                        secret: source.native && node.prop("@secret").is_some(),
                         codec: source
                             .native
                             .then(|| node.text("@codec"))
@@ -438,6 +457,7 @@ impl CompiledModule {
         }
         program.compile_virtual_sites()?;
         program.sites = super::instances::AuthoredSites::compile(&program);
+        program.choreography = super::choreography::Compiled::link(&program, &keyframes)?;
         super::validation::validate_source(&program, &source)?;
         program
             .manifest
@@ -445,7 +465,7 @@ impl CompiledModule {
         Ok(program)
     }
 
-    fn expression_key(entry: &Entry) -> Option<(ExprMode, &SmolStr)> {
+    pub(super) fn expression_key(entry: &Entry) -> Option<(ExprMode, &SmolStr)> {
         Some(match &entry.value {
             Expression(text) if entry.field().starts_with("bind:") => (ExprMode::Target, text),
             Expression(text) => (ExprMode::Code, text),
@@ -550,12 +570,25 @@ impl CompiledModule {
     }
 
     fn compile_entry(&mut self, entry: &Entry, scope: &CompileScope<'_>) -> Checked<()> {
+        self.compile_entry_for(entry, scope, false)
+    }
+
+    fn compile_entry_for(
+        &mut self,
+        entry: &Entry,
+        scope: &CompileScope<'_>,
+        rich_consumer: bool,
+    ) -> Checked<()> {
         if let Token(name) = &entry.value {
             self.check_limit(SandboxLimit::ExprOps, 1, entry.span)?;
             self.symbols.intern(name);
         } else if let Some((mode, text)) = Self::expression_key(entry) {
             let key = (mode, text.clone(), entry.span);
             if !self.expressions.contains_key(&key) {
+                entry.span.ensure(
+                    !self.portable_expressions,
+                    "missing verified expression program",
+                )?;
                 let source = &self.source;
                 let local = &self.local;
                 let path_kinds = &self.path_kinds;
@@ -589,6 +622,7 @@ impl CompiledModule {
                         path_kinds.get(name).copied()
                     })
                 };
+                let mut prompt_actions = FxHashMap::default();
                 let expr = if matches!(mode, ExprMode::Code | ExprMode::Target | ExprMode::Text)
                     && let Some(name) = text
                         .strip_prefix('{')
@@ -640,6 +674,23 @@ impl CompiledModule {
                     entry
                         .compile_with_native_options(
                             |path| {
+                                if let Some(name) = path.strip_prefix("@prompt-action:") {
+                                    if let Some(action) =
+                                        source.declarations("action").find(|action| {
+                                            action.span.file_id == file
+                                                && action.arg(0).is_some_and(|id| {
+                                                    id.annotation.as_deref().or_else(|| id.as_str())
+                                                        == Some(name)
+                                                })
+                                        })
+                                    {
+                                        let id = self.symbols.intern(path);
+                                        prompt_actions
+                                            .insert(id, action.name().expect("indexed action"));
+                                        return Ok(PathAccess::whole(id));
+                                    }
+                                    return Err(crate::expr::PathAccessError::InvalidPath);
+                                }
                                 if matches!(mode, ExprMode::Native)
                                     && (path.starts_with('@')
                                         || path.starts_with('&')
@@ -668,10 +719,28 @@ impl CompiledModule {
                         )?
                         .expect("expression syntax")
                 };
+                let expr = if prompt_actions.is_empty() {
+                    expr
+                } else {
+                    expr.substitute(&mut |path| {
+                        prompt_actions
+                            .get(&path)
+                            .map_or(Expr::Direct(path), |action| {
+                                Expr::literal(UiValue::from(*action))
+                            })
+                    })
+                };
                 if self.sandbox.is_some() {
                     self.check_limit(SandboxLimit::ExprOps, expr.op_count(&mut |_| 1), entry.span)?;
                 }
-                self.expressions.insert(key, expr);
+                self.expressions.insert(key.clone(), expr);
+            }
+            if !rich_consumer {
+                let mut rich = false;
+                self.expressions[&key].visit_localizations(|call| rich |= call.inline_count != 0);
+                entry
+                    .span
+                    .ensure(!rich, "inline localization requires a rich_text consumer")?;
             }
         }
         Ok(())
@@ -901,6 +970,12 @@ impl CompiledModule {
         depth: usize,
     ) -> Checked<()> {
         self.check_limit(SandboxLimit::Depth, depth, node.span)?;
+        if node.tag == "@choreography" {
+            let entry = node.prop("observe").expect("lowered observation");
+            self.compile_entry(entry, scope)?;
+            body.entry(self, source, entry, &scope.locals, None)?;
+            return Ok(body.choreography_assets(source, node)?);
+        }
         if node.tag == "tokens" && scope.template_depth.is_some() {
             for token in &node.children {
                 inline_token(source, token)?;
@@ -961,7 +1036,11 @@ impl CompiledModule {
         };
         self.anchors |= scope.template_depth.is_some() && node.prop("anchor").is_some();
         for entry in &*node.entries {
-            self.compile_entry(entry, scope)?;
+            self.compile_entry_for(
+                entry,
+                scope,
+                source.native && node.tag == "rich_text" && entry.field() == "value",
+            )?;
         }
         body.node_entries(
             self,
@@ -1232,6 +1311,7 @@ pub(super) struct Scope<'a> {
     slot_context: Option<&'a Context<'a>>,
     slot_sites: Option<&'a [Node]>,
     row: Option<RowScope<'a>>,
+    virtual_viewport_site: Option<(Span, bool)>,
     slots: Option<(&'a Self, &'a [Node])>,
     forwarded: &'a [Forwarded<'a>],
     command_context: &'a [Forwarded<'a>],
@@ -1457,8 +1537,10 @@ pub(super) struct Expansion<'a> {
     pub(super) virtual_adapters: Option<&'a super::virtual_adapter::VirtualAdapters>,
     pub(super) instances: Instances,
     pub(super) previous_instances: Option<&'a Instances>,
+    pub(super) root_owner: Option<InstanceId>,
     pub(super) root_theme: ThemeScope,
     pub(super) state_defaults: StateDefaults,
+    pub(super) choreography: Vec<super::choreography::Observation>,
 }
 impl Expansion<'_> {
     fn instance(
@@ -2090,8 +2172,7 @@ impl Expansion<'_> {
                     || invalid(span, error.to_string()).into(),
                     |sandbox| SandboxLimit::ForItems.issue(sandbox.policy.limits.max_for_items, span),
                 ),
-                crate::expr::EvalError::StringLimit => SandboxLimit::StringBytes.issue(max_bytes, span),
-                _ => invalid(span, error.to_string()).into(),
+                _ => crate::store::eval_issue(error, max_bytes, span),
             })
         };
         pub(super) fn install(&mut self, previous: &Definitions, writes: &FxHashSet<SmolStr>) -> Checked<Definitions> = {
@@ -2159,8 +2240,12 @@ impl Expansion<'_> {
             }
             Ok(next)
         };
-        fn read(&mut self, scope: &Scope<'_>, entry: &Entry) -> Checked<UiValue> = {
+        pub(super) fn read(&mut self, scope: &Scope<'_>, entry: &Entry) -> Checked<UiValue> = {
             let expr = self.bind(scope, entry)?;
+            if self.program.source.native {
+                entry.span.ensure(expr.dependencies().all(|path| !self.store.is_diagnostic_redacted(path)),
+                    "secret expression cannot control public topology or effects")?;
+            }
             self.watched.extend(expr.dependencies());
             self.evaluate(&expr, entry.span)
         };
@@ -2319,6 +2404,15 @@ impl Expansion<'_> {
             }
             if self.measuring_output == Some(true) {
                 break;
+            }
+            if node.tag == "@choreography" && self.measuring_output.is_none() {
+                let entry = node.prop("observe").expect("lowered observation");
+                let value = self.read(scope, entry)?;
+                self.choreography.push(super::choreography::Observation {
+                    instance: scope.instance.expect("compiled choreography instance"),
+                    declaration: node.span,
+                    value,
+                });
             }
             if !projected_content(node) || scope.skip_named_slots && node.slot_input() {
                 continue;
@@ -3043,6 +3137,14 @@ impl Expansion<'_> {
             Null => return Ok(()),
             _ => return Err(invalid(input.span, "`for` requires a list value").into()),
         };
+        if self.program.source.native
+            && let Some(max) = super::virtual_adapter::virtual_budget(node, "@bounded-max")?
+        {
+            input.span.ensure(
+                rows.len() <= max as usize,
+                "loop exceeds its @bounded maximum",
+            )?;
+        }
         self.program
             .check_limit(SandboxLimit::ForItems, rows.len(), input.span)?;
         let mut seen = FxHashSet::default();
@@ -3556,6 +3658,28 @@ impl Expansion<'_> {
             }
         }
         rules.finish();
+        if program.source.native
+            && props
+                .iter()
+                .chain(&rules.props)
+                .any(|Property(_, value, _)| {
+                    matches!(
+                        value,
+                        PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
+                    )
+                })
+        {
+            for Property(_, value, span) in props.iter().chain(&rules.props) {
+                if let PropertyValue::Bound(binding) = value {
+                    span.unwrap_or(node.span).ensure(
+                        binding
+                            .dependencies()
+                            .all(|path| !self.store.is_diagnostic_redacted(path)),
+                        "secret expression cannot influence a public cue or haptic",
+                    )?;
+                }
+            }
+        }
         let outputs = self.native_outputs(scope, node, spec);
         let mut controller_outputs = Vec::new();
         for (path, output, default) in outputs
@@ -3585,6 +3709,31 @@ impl Expansion<'_> {
         }
         let event = EventConfig::read(self.program, self.store, &props, max_string_bytes, true)?;
         let handlers = self.element_handlers(scope, component, node, &props)?;
+        if program.source.native && (handlers.is_some() || !event.actions.is_empty()) {
+            for Property(name, value, span) in props.iter().chain(&rules.props) {
+                if !matches!(
+                    name.as_str(),
+                    "disabled"
+                        | "enabled"
+                        | "visible"
+                        | "visibility"
+                        | "display"
+                        | "open"
+                        | "inert"
+                        | "pointer-events"
+                ) {
+                    continue;
+                }
+                if let PropertyValue::Bound(binding) = value {
+                    span.unwrap_or(node.span).ensure(
+                        binding
+                            .dependencies()
+                            .all(|path| !self.store.is_diagnostic_redacted(path)),
+                        "secret expression cannot control public action eligibility",
+                    )?;
+                }
+            }
+        }
         let presence = spec
             .and_then(|tag| {
                 let port = tag
@@ -3633,7 +3782,7 @@ impl Expansion<'_> {
             self.check_edge_bindings(rules.props.iter().chain(&props))?;
         }
         writes.sort_by(|(left, _), (right, _)| left.cmp(right));
-        let seeds = if max_string_bytes.is_some() {
+        let seeds = if max_string_bytes.is_some() || program.source.native {
             self.settle_theme_tokens()?;
             rules
                 .props
@@ -3641,15 +3790,34 @@ impl Expansion<'_> {
                 .chain(&props)
                 .map(|Property(name, value, span)| match value {
                     PropertyValue::Bound(expr) if !super::configuration::event_property(name) => {
-                        self.store
-                            .evaluate_binding(expr, max_string_bytes.unwrap_or(usize::MAX))
-                            .map(Some)
-                            .map_err(|_| {
-                                SandboxLimit::StringBytes.issue(
-                                    max_string_bytes.unwrap_or(usize::MAX),
-                                    span.unwrap_or_default(),
-                                )
-                            })
+                        let max = max_string_bytes.unwrap_or(usize::MAX);
+                        match self.store.evaluate_binding(expr, max) {
+                            Ok(value) => Ok(Some(value)),
+                            Err(crate::expr::EvalError::Arithmetic(fault))
+                                if program.source.native
+                                    && presentation_fault_fallback(&node.tag, name) =>
+                            {
+                                if expr
+                                    .dependencies()
+                                    .all(|path| !self.store.is_diagnostic_redacted(path))
+                                {
+                                    self.store.record_presentation_fault(fault);
+                                }
+                                Ok(None)
+                            }
+                            Err(crate::expr::EvalError::InvalidNativeOperand)
+                                if sandbox.is_none()
+                                    && (name == "class"
+                                        || presentation_fault_fallback(&node.tag, name)) =>
+                            {
+                                Ok(None)
+                            }
+                            Err(error) => Err(crate::store::eval_issue(
+                                error,
+                                max,
+                                span.unwrap_or_default(),
+                            )),
+                        }
                     }
                     _ => Ok(None),
                 })
@@ -3657,6 +3825,32 @@ impl Expansion<'_> {
         } else {
             Vec::new()
         };
+        if let Some(layout) = program.native_types.material_layout(&node.tag)
+            && let Some((index, Property(_, property, span))) = rules
+                .props
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| rules.applies(*index))
+                .chain(
+                    props
+                        .iter()
+                        .enumerate()
+                        .map(|(index, prop)| (rules.props.len() + index, prop)),
+                )
+                .rfind(|(_, Property(name, ..))| name == "material")
+        {
+            let value = seeds.get(index).and_then(Option::as_ref);
+            let evaluated;
+            let value = if let Some(value) = value {
+                value
+            } else {
+                evaluated = property.evaluate(self.store, max_string_bytes);
+                &evaluated
+            };
+            self.store
+                .resolve_material(value, property.path(), layout)
+                .map_err(|error| invalid(span.unwrap_or(node.span), error.to_string()))?;
+        }
         let has_links = visual.is_some()
             || props.iter().chain(&rules.props).any(|Property(name, ..)| {
                 name == "anchor"
@@ -3715,6 +3909,16 @@ impl Expansion<'_> {
                 }
             }
         }
+        let viewport_scope;
+        let scope = if let Some(owner) = &virtual_viewport {
+            viewport_scope = Scope {
+                virtual_viewport_site: Some((node.span, owner.is_adapter())),
+                ..scope.clone()
+            };
+            &viewport_scope
+        } else {
+            scope
+        };
         let children = if child_values.is_empty() {
             self.children(scope, &node.children, depth + 1)?
         } else {
@@ -3742,11 +3946,29 @@ impl Expansion<'_> {
                 &mut controller_outputs,
             )?;
         }
+        let portal_opener = if node.flag("@portal-opener") {
+            node.prop("anchor")
+                .map(|entry| self.read(scope, entry))
+                .transpose()?
+        } else {
+            None
+        };
+        let mut portal_endpoint =
+            super::portal::Endpoint::read(program, node, scope.link_scope, portal_opener)?;
+        if let Some(endpoint) = &mut portal_endpoint {
+            endpoint.inherit_scopes(
+                std::iter::successors(scope.outer, |scope| scope.outer)
+                    .map(|scope| scope.link_scope),
+            );
+        }
         Ok(Desired {
+            choreography_site: program.choreography.site(program, node, scope.instance),
+            portal_endpoint,
             attachment_endpoint: (!endpoint.handles.is_empty() || endpoint.attachment.is_some())
                 .then(|| Box::new(endpoint)),
             node: MountedNode {
                 identity,
+                owner: scope.instance.filter(|&id| Some(id) != self.root_owner),
                 tag: node.tag.clone(),
                 span: node.span,
                 props,
@@ -4062,6 +4284,9 @@ impl Expansion<'_> {
             )?;
         }
         if self.program.source.native {
+            for handler in &handlers {
+                handler.validate_public_effects(self.store)?;
+            }
             handlers.retain_mut(|handler| self.handler_available(handler));
         }
         Ok((!handlers.is_empty()).then(|| handlers.into_boxed_slice()))
@@ -4151,7 +4376,12 @@ impl Expansion<'_> {
                     }
                     return Ok(PropertyValue::Bound(expr.into()));
                 }
-                self.evaluate(&expr, entry.span)?
+                match self.evaluate(&expr, entry.span) {
+                    Err(issue) if self.program.source.native && presentation_fault_fallback(tag, name)
+                        && matches!(issue.kind, crate::ValidationKind::Arithmetic(_)) =>
+                        return Ok(PropertyValue::Bound(expr.into())),
+                    result => result?,
+                }
             };
             if (tag, name) == ("render-slot", "id") {
                 validate_render_slot_id(&value, entry.span)?;
@@ -4176,6 +4406,15 @@ impl Expansion<'_> {
             Ok(PropertyValue::Literal(value))
         };
     }
+}
+
+pub(super) fn presentation_fault_fallback(tag: &str, name: &str) -> bool {
+    use crate::schema::PropertyEffect::{A11y, Hit, Layout, Paint};
+    let (effects, _) = crate::schema::effective::property_effects(tag, name);
+    !effects.is_empty()
+        && effects
+            .iter()
+            .all(|effect| matches!(effect, A11y | Hit | Layout | Paint))
 }
 
 impl<'a> Expansion<'a> {
@@ -4209,8 +4448,10 @@ impl<'a> Expansion<'a> {
             virtual_adapters: None,
             instances: Instances::default(),
             previous_instances: None,
+            root_owner: None,
             root_theme: ThemeScope::default(),
             state_defaults: StateDefaults::New,
+            choreography: Vec::new(),
         }
     }
 }
@@ -4269,7 +4510,8 @@ fn attachment_from(scope: &Scope<'_>, node: &Node) -> Option<super::attachments:
 }
 
 pub(super) fn native_node_metadata(field: &str) -> bool {
-    field.starts_with("@export-part:")
+    super::portal::metadata(field)
+        || field.starts_with("@export-part:")
         || field.starts_with("@fact:")
         || matches!(
             field,
@@ -4317,6 +4559,7 @@ pub(super) fn projected_content(node: &Node) -> bool {
             | "consume"
             | "on"
             | "tokens"
+            | "@choreography"
             | "style"
     )
 }

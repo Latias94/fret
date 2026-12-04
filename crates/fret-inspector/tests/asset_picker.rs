@@ -387,6 +387,18 @@ fn independent_skin_quick_pick_preserves_missing_reference_and_rejected_draft() 
     assert_eq!(ui.model("reference").as_str(), Some("archive/lost.mesh"));
     assert_eq!(ui.model("label").as_str(), Some("archive/lost.mesh"));
     assert_eq!(ui.model("options").as_list().unwrap().len(), 2);
+    let chair_option = ui
+        .model("options")
+        .as_list()
+        .unwrap()
+        .iter()
+        .filter_map(UiValue::as_object)
+        .find(|option| option["reference"].as_str() == Some("models/chair"))
+        .unwrap();
+    assert_eq!(
+        chair_option["label"].as_str(),
+        Some("Chair - Mesh - models/chair")
+    );
     assert_eq!(ui.view().visible_keys().len(), 3);
     ui.focus(input);
     ui.send(InputEvent::ImePreedit {

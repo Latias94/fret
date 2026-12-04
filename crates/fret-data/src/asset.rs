@@ -1,5 +1,6 @@
 //! Logical asset names and synchronous provider polling for `.fret` imports.
 
+pub mod material;
 mod native;
 mod package;
 mod provider;

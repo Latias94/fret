@@ -28,6 +28,8 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 
+pub(crate) mod choreography;
+
 pub(crate) type Keyframes = FxHashMap<SmolStr, KeyframeDefinition>;
 
 #[derive(Debug)]
@@ -56,11 +58,12 @@ impl PartialEq for AuthoredTrack {
 #[derive(Debug, Clone)]
 struct AuthoredMarker {
     offset: f32,
+    span: SourceSpan,
     event: AuthoredMarkerEvent,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum AuthoredMarkerEvent {
+pub(crate) enum AuthoredMarkerEvent {
     Cue(CueSpec),
     Emit(Arc<str>),
 }
@@ -114,6 +117,18 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
+    pub(crate) fn affects_opacity(&self) -> bool {
+        self.animation
+            .tracks
+            .iter()
+            .any(|track| track.property() == MotionProperty::Opacity)
+            || self
+                .tokens
+                .iter()
+                .flat_map(|tracks| tracks.iter())
+                .any(|track| track.property == MotionProperty::Opacity)
+    }
+
     fn new(mut animation: Animation, keyframes: &KeyframeDefinition) -> Result<Self> {
         let uses_tokens = keyframes
             .tracks
@@ -272,7 +287,11 @@ pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Chec
                             *name = Arc::from(sandbox.action(name, span)?.as_str());
                         }
                     }
-                    markers.push(AuthoredMarker { offset, event });
+                    markers.push(AuthoredMarker {
+                        offset,
+                        span,
+                        event,
+                    });
                     continue;
                 }
                 let prop = property(&node.tag, node.span)?;
@@ -518,7 +537,7 @@ accessors! {
         .ok_or_else(|| invalid(span, format!("unsupported motion property `{name}`")));
     fn number(entry: &Entry) -> Option<f32> = numeric(entry, false);
     fn unit_interval(entry: &Entry) -> Option<f32> = number(entry).filter(|value| (0.0..=1.0).contains(value));
-    fn keyframe_value(property: MotionProperty, value: UiValue, span: SourceSpan) -> Result<UiValue> = {
+    pub(crate) fn keyframe_value(property: MotionProperty, value: UiValue, span: SourceSpan) -> Result<UiValue> = {
         if let MotionProperty::MaterialParam(param) = property {
             return need(param.authored_value(&value), span, "expected a finite material parameter of the declared type");
         }

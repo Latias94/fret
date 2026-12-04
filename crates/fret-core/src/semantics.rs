@@ -1076,14 +1076,29 @@ impl UiTree {
             }
         }
         if let Some(text) = kind.text_content() {
+            let rich_text = matches!(text, crate::text::TextContent::Rich(_));
             let text = || match text {
                 crate::text::TextContent::Plain(text) => SmolStr::new(text),
-                crate::text::TextContent::Rich(rich) => rich.text.clone(),
+                crate::text::TextContent::Rich(rich) => {
+                    self.inline_text_alt.get(id).cloned().unwrap_or_else(|| {
+                        if rich.text.contains('\u{fffc}') {
+                            rich.text.replace('\u{fffc}', "").into()
+                        } else {
+                            rich.text.clone()
+                        }
+                    })
+                }
             };
             if input {
                 node.value = Some(text());
             } else {
                 node.label.get_or_insert_with(text);
+                if rich_text
+                    && let Some(label) = &mut node.label
+                    && label.contains('\u{fffc}')
+                {
+                    *label = label.replace('\u{fffc}', "").into();
+                }
             }
         }
         Some(node)

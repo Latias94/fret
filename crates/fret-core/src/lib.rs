@@ -38,7 +38,7 @@ pub use input::{
     WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
-pub use resource::{ResourceStatus, TextureResolution, TextureResource};
+pub use resource::{MaterialPaintLease, ResourceStatus, TextureResolution, TextureResource};
 pub use state::AttrChannel;
 pub use surface::{UiScalePolicy, UiScaleSnap};
 pub use text::{ImePurpose, ImeQuery, Utf16Range};

@@ -41,6 +41,24 @@ macro_rules! instructions {
         pub(super) static BINARY: &[(&str, ExprOp, usize)] = &[$($(($token, ExprOp::$binary, $power),)+)+];
         pub(super) static PREFIX: &[(&str, ExprOp)] = &[$(($prefix, ExprOp::$unary)),+];
         impl ExprOp {
+            pub(super) fn portable_name(&self) -> Option<&'static str> {
+                match self {
+                    $($(Self::$binary => Some(stringify!($binary)),)+)+
+                    $(Self::$call => Some(stringify!($call)),)+
+                    $(Self::$unary => Some(stringify!($unary)),)+
+                    _ => None,
+                }
+            }
+
+            pub(super) fn portable_opcode(name: &str) -> Option<&'static Self> {
+                match name {
+                    $($(stringify!($binary) => Some(&Self::$binary),)+)+
+                    $(stringify!($call) => Some(&Self::$call),)+
+                    $(stringify!($unary) => Some(&Self::$unary),)+
+                    _ => None,
+                }
+            }
+
             pub(super) fn paths(&self) -> &[PathId] {
                 match self {
                     Path(path) => slice::from_ref(path),
@@ -442,7 +460,7 @@ fn to_oklab([red, green, blue]: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-fn from_oklab([lightness, green_red, blue_yellow]: [f64; 3]) -> [f64; 3] {
+pub(super) fn from_oklab([lightness, green_red, blue_yellow]: [f64; 3]) -> [f64; 3] {
     let long = (lightness + 0.3963377774 * green_red + 0.2158037573 * blue_yellow).powi(3);
     let medium = (lightness - 0.1055613458 * green_red - 0.0638541728 * blue_yellow).powi(3);
     let short = (lightness - 0.0894841775 * green_red - 1.2914855480 * blue_yellow).powi(3);

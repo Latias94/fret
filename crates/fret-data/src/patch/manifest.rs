@@ -236,6 +236,13 @@ impl ManifestGraph {
 }
 
 impl ManifestBody {
+    pub(super) fn choreography_assets(&mut self, source: &UiBlueprint, node: &Node) -> Parsed<()> {
+        for entry in crate::motion::choreography::cue_dependencies(source, node) {
+            self.sites.push(SiteEntry::Asset(entry?));
+        }
+        Ok(())
+    }
+
     pub(super) fn signature(&mut self, template: &[Node], forwards_rest: bool) -> Parsed<()> {
         for node in template.iter().filter(|node| node.tag == "param") {
             self.parameters.push(Parameter {

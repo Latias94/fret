@@ -1793,6 +1793,7 @@ fn layout_surface(
         && !layout.has_pending(scope)
         && tree.root_direction == previous.direction
     {
+        tree.reap_portals();
         tree.reconcile_active_pointer_hover();
         return;
     }

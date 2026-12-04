@@ -54,6 +54,21 @@ fn with_default(kind: &str, default: &str) -> String {
     SCRUBBER.replace(r#""properties": ["#, &format!(r#""properties": [{{"key":"test","type":"{kind}","nullable":false,"effects":[],"modes":["fixed"],"forward":false,"default":{default}}},"#))
 }
 
+#[test]
+fn consensus_defaults_use_the_linked_variant_shape() {
+    for default in [
+        r#"{"Same":2.5}"#,
+        r#""SameNull""#,
+        r#""Mixed""#,
+        r#"{"Unavailable":"missing"}"#,
+    ] {
+        assert!(load(&with_default("Consensus<Number>", default)).is_ok());
+    }
+    for default in [r#"{"Same":null}"#, r#"{"Unavailable":42}"#, "null"] {
+        assert!(load(&with_default("Consensus<Number>", default)).is_err());
+    }
+}
+
 const MATERIAL_TAG: CustomTagSpec =
     CustomTagSpec::new("reflected_material", &[]).with_authoring_descriptor(material_descriptor);
 
@@ -128,6 +143,7 @@ fn reflected_material_uniforms_pack_the_same_layout_after_pending_and_reactive_e
         paint::{PaintCache, extract_draw_list},
         text::TextLayoutCache,
     };
+    use fret_data::asset::material::{MaterialLayoutDigest, MaterialRegistryError};
     use fret_render::{DrawCmd, DrawList, MaterialId};
 
     let source = r#"@fret(1)
@@ -184,9 +200,59 @@ template Main {
     assert!(payload(&tree).is_none());
     assert!(store.set(amount, 1.25.into()));
     mount.flush(&mut tree, &mut store).unwrap();
+    let id = MaterialId(7);
     assert!(store.set(shader, 7_u64.into()));
     mount.flush(&mut tree, &mut store).unwrap();
+    assert!(payload(&tree).is_none());
+    let unknown = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap_err();
+    assert!(unknown.to_string().contains("material ID is unregistered"));
+    let wrong_layout = MaterialLayoutDigest::from_uniforms(&[]).unwrap();
+    let wrong = store
+        .material_registry_mut()
+        .register(id, wrong_layout)
+        .unwrap();
+    assert!(store.set_registered_material(shader, id, wrong).unwrap());
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(payload(&tree).is_none());
+    let mismatch = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap_err();
+    assert!(
+        mismatch
+            .to_string()
+            .contains("reflection layout does not match")
+    );
+    let layout =
+        MaterialLayoutDigest::from_uniforms(&material_descriptor().material_uniforms).unwrap();
+    let generation = store
+        .material_registry_mut()
+        .register(id, layout.clone())
+        .unwrap();
+    assert_eq!(
+        store.set_registered_material(shader, id, wrong),
+        Err(MaterialRegistryError::GenerationMismatch)
+    );
+    assert!(
+        store
+            .set_registered_material(shader, id, generation)
+            .unwrap()
+    );
+    mount.flush(&mut tree, &mut store).unwrap();
     let packed = payload(&tree).unwrap();
+    let mut ready_mount = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap();
+    let ready_node = tree.find_by_key(ready_mount.root(), "surface").unwrap();
+    assert!(matches!(
+        tree.kind(ready_node),
+        Some(NodeKind::Custom {
+            material: MaterialId(7),
+            ..
+        })
+    ));
+    ready_mount.unmount(&mut tree, &mut store);
     let word = |offset| packed[offset..offset + 4].try_into().unwrap();
     assert_eq!(u32::from_le_bytes(word(60)), u32::MAX);
     for (offset, expected) in [
@@ -214,6 +280,52 @@ template Main {
     let updated = payload(&tree).unwrap();
     assert_eq!(&updated[..4], &6.25_f32.to_le_bytes());
     assert_eq!(&updated[4..], &packed[4..]);
+
+    let draw_revision = store.material_registry().revision();
+    let replacement = store.material_registry_mut().register(id, layout).unwrap();
+    assert_ne!(store.material_registry().revision(), draw_revision);
+    assert!(payload(&tree).is_none());
+    let stale = program
+        .mount(&mut tree, &mut store, "Main", Default::default())
+        .unwrap_err();
+    assert!(stale.to_string().contains("generation is missing or stale"));
+    assert!(
+        store
+            .set_registered_material(shader, id, replacement)
+            .unwrap()
+    );
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(payload(&tree), Some(updated));
+
+    let frame_input = fret_data::frame::SurfaceFrameInput::new(
+        mount.root(),
+        ViewportMetrics::new([60.0, 60.0]),
+        1.0,
+        0.0,
+    );
+    let mut draw = |tree: &mut UiTree, store: &mut DataStore| {
+        let result = fret_data::frame::SurfaceFrame {
+            tree,
+            store,
+            text: &mut text,
+            paint_cache: &mut paint,
+            draw_list: &mut list,
+        }
+        .finish(frame_input, |input, tree, text| {
+            input.layout(tree, text);
+            None
+        });
+        let has_material = list
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, DrawCmd::CustomMaterial { .. }));
+        (result.repainted, has_material)
+    };
+    assert_eq!(draw(&mut tree, &mut store), (true, true));
+    assert_eq!(draw(&mut tree, &mut store), (false, true));
+    assert!(store.material_registry_mut().retire(id, replacement));
+    assert_eq!(draw(&mut tree, &mut store), (true, false));
+    assert_eq!(draw(&mut tree, &mut store), (false, false));
 
     for (before, after, diagnostic) in [
         (

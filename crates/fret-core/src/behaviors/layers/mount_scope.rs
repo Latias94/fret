@@ -28,6 +28,11 @@ pub(super) struct MountScope {
 }
 
 impl UiTree {
+    pub(crate) fn layer_local_extent(&self, root: NodeId) -> Option<NodeId> {
+        self.portal_modal_panel(root)
+            .or_else(|| self.layer_mount(root))
+    }
+
     /// Installs limits on a restricted mount root. The root identity is scoped to this tree.
     /// A reduced limit must accommodate existing reservations.
     #[doc(hidden)]
@@ -206,6 +211,13 @@ impl UiTree {
     }
 
     pub(crate) fn layer_matches_mount(&self, layer: Layer, target: Option<NodeId>) -> bool {
+        if let Some(panel) = self.portal_modal_panel(layer.root) {
+            return target.is_some_and(|node| {
+                self.surface_ancestors(node)
+                    .any(|ancestor| ancestor == panel)
+                    || self.layer_contains_hit(layer, node)
+            });
+        }
         self.layer_mount(layer.root)
             .is_none_or(|owner| target.and_then(|node| self.mount_scope(node)) == Some(owner))
     }
@@ -221,14 +233,44 @@ impl UiTree {
 
     /// Reports whether a layer can participate in interaction at this surface-local point.
     pub fn layer_applies_at(&self, root: NodeId, point: [f32; 2]) -> bool {
+        if self.portal_modal_panel(root).is_some() {
+            if !self
+                .portal_modal_area(root)
+                .is_some_and(|(visible, world, clip)| {
+                    visible.contains(point[0], point[1])
+                        && world.unproject(point).is_some_and(|point| {
+                            clip.resolve(self.space_snap(root, world)).contains(point)
+                        })
+                })
+            {
+                return false;
+            }
+        } else if !self.portal_contains_point(root, point) {
+            return false;
+        }
+        self.layer_mount_applies_at(root, point)
+    }
+
+    pub(crate) fn layer_mount_applies_at(&self, root: NodeId, point: [f32; 2]) -> bool {
         self.layer_mount(root).is_none_or(|owner| {
             self.mount_interaction_bounds(owner)
                 .is_some_and(|bounds| bounds.contains(point[0], point[1]))
         })
     }
 
+    pub(crate) fn portal_modal_at(&self, surface: NodeId, point: [f32; 2]) -> Option<Layer> {
+        if self.layers.portals.is_empty() {
+            return None;
+        }
+        self.interactive_layers(surface).rfind(|layer| {
+            self.portal_modal_panel(layer.root).is_some()
+                && self.layer_applies_with_global_scope(surface, *layer)
+                && self.layer_applies_at(layer.root, point)
+        })
+    }
+
     pub(crate) fn layer_applies_with_global_scope(&self, surface: NodeId, layer: Layer) -> bool {
-        self.layer_mount(layer.root).is_none()
+        self.layer_local_extent(layer.root).is_none()
             || self
                 .active_modal(surface)
                 .is_none_or(|global| self.layer_contains_hit(global, layer.root))
@@ -245,7 +287,8 @@ impl UiTree {
         }
         let backdrop = self.dismissal_layers(surface).rev().find_map(|layer| {
             let owner = self.layer_mount(layer.root)?;
-            if layer.kind == LayerKind::Persistent
+            if self.portal_modal_panel(layer.root).is_some()
+                || layer.kind == LayerKind::Persistent
                 || !(layer.kind.traps_focus()
                     || layer.dismiss_on_backdrop
                     || layer.dismiss_on_wheel)
@@ -268,7 +311,7 @@ impl UiTree {
         self.interactive_layers(surface)
             .rfind(|layer| {
                 layer.kind == LayerKind::Modal
-                    && self.layer_mount(layer.root).is_some()
+                    && self.layer_local_extent(layer.root).is_some()
                     && self.layer_matches_mount(*layer, Some(target))
                     && global.is_none_or(|global| self.layer_contains_hit(global, layer.root))
             })

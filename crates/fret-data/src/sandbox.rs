@@ -19,12 +19,12 @@ use fret_syntax::ParseLimits;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use std::{fmt, ops::BitOr, sync::Arc};
+use std::{fmt, num::NonZeroU32, ops::BitOr, sync::Arc};
 
 data_records! {
     [Clone, Copy, PartialEq, Eq] pub enum SandboxLimit {
         Nodes, Depth, ForItems, Bindings, Computed, ExprOps, StringBytes, PatchOpsPerBatch, EventOps,
-        StyleRules, Keyframes, AttributeOwners, Overlays, Timers,
+        StyleRules, RulesPerBucket, VisualSubscribers, Keyframes, AttributeOwners, Overlays, Timers,
     }
     /// Bounds source nodes and entries, expanded visits, expression work, and individual strings.
     [Clone, Copy, PartialEq, Eq] pub struct SandboxLimits {
@@ -33,6 +33,10 @@ data_records! {
         pub max_event_ops: usize,
         /// Total authored style rules across the base sheet, themes, and cascade layers.
         pub max_style_rules: usize,
+        /// Distinct Native rule candidates per cascade index bucket.
+        pub max_rules_per_bucket: usize,
+        /// Outgoing Native visual projection edges per source node.
+        pub max_visual_subscribers: usize,
         /// Total authored `at` stops across all keyframe timelines.
         pub max_keyframes: usize,
         /// Maximum number of nodes with private style fact contributions.
@@ -41,10 +45,37 @@ data_records! {
         pub max_overlays: usize,
         /// Simultaneous scheduled interaction timers.
         pub max_timers: usize,
+        /// Per-mount GPU compositing ceilings for restricted Native content.
+        pub gpu: GpuAdmissionLimits,
+    }
+    [Clone, Copy, PartialEq, Eq] pub struct GpuAdmissionLimits {
+        pub max_isolated_layers: u32,
+        pub max_nesting_depth: u32,
+        pub max_backdrop_blurs: u32,
+        /// Maximum effective radius in physical pixels, before downsampling.
+        pub max_blur_radius: u32,
+        pub max_clip_paths: u32,
+        /// Maximum aggregate offscreen samples in units of 1,000,000 samples.
+        pub max_offscreen_megapixels: u32,
+    }
+    /// Host-proved upper bound for the candidate surface's compositing attachments.
+    [Clone, Copy, PartialEq] pub struct GpuSurfaceBounds {
+        /// Maximum allocated width and height, including renderer bucket rounding,
+        /// retained textures, and the full-size scene copy.
+        pub attachment_extent: [u32; 2],
+        /// Upper bound on the renderer's physical pixels per logical pixel.
+        pub max_scale: f32,
+        /// Upper bound on samples per pixel, including temporary attachments.
+        pub max_samples_per_pixel: NonZeroU32,
+    }
+    [Clone, Copy, PartialEq, Eq] pub enum GpuAdmissionResource {
+        IsolatedLayers, NestingDepth, BackdropBlurs, BlurRadius, ClipPaths, OffscreenSamples,
     }
     #[non_exhaustive]
     [Clone, PartialEq, Eq] pub enum ValidationKind {
         Limit(SandboxLimit), Namespace, Tag, ReadPath, WritePath, Action, Asset, Address, StaleDraft, Unmounted, MissingNode, Blueprint,
+        Arithmetic(crate::expr::EvalFault),
+        GpuLimit(GpuAdmissionResource), GpuBoundsUnproved,
         ControlAttachment(Box<crate::schema::ControlAttachError>),
     }
     [Clone, PartialEq, Eq] pub struct ValidationIssue {
@@ -55,6 +86,9 @@ data_records! {
     /// Capabilities apply to a single mount.
     [Clone, Default] pub struct SandboxPolicy {
         pub limits: SandboxLimits, pub allowed_tags: SandboxTags, parse_limits: ParseLimits, allowed_namespaces: FxHashSet<MountId>,
+        /// Required when the candidate needs offscreen attachments. The host must
+        /// re-admit before presenting outside these bounds.
+        pub gpu_surface: Option<GpuSurfaceBounds>,
         readable_host_paths: Grants, writable_host_paths: Grants,
         allowed_actions: Grants, action_prompts: Grants<SmolStr>,
         /// Canonical local and package-qualified assets granted to this mount.
@@ -91,7 +125,7 @@ impl fmt::Display for ValidationIssue {
 impl std::error::Error for ValidationIssue {}
 
 accessors! {
-    fn issue(kind: ValidationKind, span: Span, message: impl Into<String>) -> ValidationIssue =
+    pub(crate) fn issue(kind: ValidationKind, span: Span, message: impl Into<String>) -> ValidationIssue =
         ValidationIssue { kind, span, message: message.into() };
 }
 impl SandboxLimit {
@@ -121,8 +155,9 @@ impl Default for SandboxLimits {
         fn default() -> Self = Self {
             max_nodes: 4096, max_depth: 64, max_for_items: 512, max_bindings: 4096,
             max_computed: 128, max_expr_ops: 128, max_string_bytes: 16 * 1024, max_patch_ops_per_batch: 128, max_event_ops: 32,
-            max_style_rules: 256, max_keyframes: 256, max_attribute_owners: 4096,
-            max_overlays: 16, max_timers: 32,
+            max_style_rules: 256, max_rules_per_bucket: 256, max_visual_subscribers: 64,
+            max_keyframes: 256, max_attribute_owners: 4096,
+            max_overlays: 16, max_timers: 32, gpu: GpuAdmissionLimits::default(),
         };
     }
 }
@@ -136,11 +171,41 @@ impl SandboxLimits {
                 SandboxLimit::StringBytes => self.max_string_bytes, SandboxLimit::PatchOpsPerBatch => self.max_patch_ops_per_batch,
                 SandboxLimit::EventOps => self.max_event_ops,
                 SandboxLimit::StyleRules => self.max_style_rules, SandboxLimit::Keyframes => self.max_keyframes,
+                SandboxLimit::RulesPerBucket => self.max_rules_per_bucket,
+                SandboxLimit::VisualSubscribers => self.max_visual_subscribers,
                 SandboxLimit::AttributeOwners => self.max_attribute_owners,
                 SandboxLimit::Overlays => self.max_overlays, SandboxLimit::Timers => self.max_timers,
             };
             (count <= limit).then_some(()).ok_or_else(|| kind.issue(limit, span))
         };
+    }
+}
+
+impl Default for GpuAdmissionLimits {
+    fn default() -> Self {
+        Self {
+            max_isolated_layers: 128,
+            max_nesting_depth: 32,
+            max_backdrop_blurs: 64,
+            max_blur_radius: 512,
+            max_clip_paths: 64,
+            max_offscreen_megapixels: 64,
+        }
+    }
+}
+
+impl GpuAdmissionLimits {
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            max_isolated_layers: self.max_isolated_layers.min(other.max_isolated_layers),
+            max_nesting_depth: self.max_nesting_depth.min(other.max_nesting_depth),
+            max_backdrop_blurs: self.max_backdrop_blurs.min(other.max_backdrop_blurs),
+            max_blur_radius: self.max_blur_radius.min(other.max_blur_radius),
+            max_clip_paths: self.max_clip_paths.min(other.max_clip_paths),
+            max_offscreen_megapixels: self
+                .max_offscreen_megapixels
+                .min(other.max_offscreen_megapixels),
+        }
     }
 }
 
@@ -439,8 +504,12 @@ impl Sandbox {
             .prefixes
             .extend(policy.action_prompts.prefixes.clone());
         next.parse_limits = intersect_parse_limits(next.parse_limits, policy.parse_limits);
+        if let Some(bounds) = policy.gpu_surface {
+            next.gpu_surface = Some(bounds);
+        }
         let previous = &mut next.limits;
         let current = policy.limits;
+        previous.gpu = previous.gpu.intersect(current.gpu);
         previous.max_overlays = previous.max_overlays.min(current.max_overlays);
         previous.max_timers = previous.max_timers.min(current.max_timers);
         previous.max_nodes = previous.max_nodes.min(current.max_nodes);
@@ -451,6 +520,12 @@ impl Sandbox {
         previous.max_expr_ops = previous.max_expr_ops.min(current.max_expr_ops);
         previous.max_event_ops = previous.max_event_ops.min(current.max_event_ops);
         previous.max_style_rules = previous.max_style_rules.min(current.max_style_rules);
+        previous.max_rules_per_bucket = previous
+            .max_rules_per_bucket
+            .min(current.max_rules_per_bucket);
+        previous.max_visual_subscribers = previous
+            .max_visual_subscribers
+            .min(current.max_visual_subscribers);
         previous.max_keyframes = previous.max_keyframes.min(current.max_keyframes);
         previous.max_string_bytes = previous.max_string_bytes.min(current.max_string_bytes);
         previous.max_patch_ops_per_batch = previous
@@ -466,7 +541,7 @@ impl Sandbox {
     }
 
     accessors! {
-        fn new(policy: &SandboxPolicy, namespace: Option<&MountId>) -> Checked<Option<Self>> = {
+        pub(crate) fn new(policy: &SandboxPolicy, namespace: Option<&MountId>) -> Checked<Option<Self>> = {
             if policy.trusted { return Ok(None); }
             let namespace = namespace.filter(|id| {
                 id.0.split_once('.').is_some_and(|(kind, name)| {

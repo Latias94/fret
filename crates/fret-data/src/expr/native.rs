@@ -21,7 +21,7 @@ pub use pattern::{
     NativeEnumCase, NativeMatchDomain, NativePattern, NativePatternCase, NativePatternSelection,
 };
 
-pub(super) use intrinsic::Intrinsic;
+pub(super) use intrinsic::{ColorSpace, Intrinsic};
 
 const MAX_DEPTH: usize = 128;
 const MAX_MATCH_ARMS: usize = 1024;
@@ -70,6 +70,7 @@ pub struct NativeCatalogSignature {
     pub key: SmolStr,
     pub attr: Option<SmolStr>,
     pub has_base_message: bool,
+    /// Named message arguments. A non-null Object argument declares an inline prompt slot.
     pub arguments: Arc<[(SmolStr, NativeValueType)]>,
 }
 
@@ -589,8 +590,10 @@ pub(crate) fn native_query_path(node: &SyntaxNode) -> Parsed<Option<SmolStr>> {
                     || crate::environment::NAMES.contains(&name.as_str())
             }
             "input" => {
-                matches!(tail, [device] if device == "device")
-                    || matches!(tail, [role, device] if !role.is_empty() && !role.contains('.') && device == "device" && name.ends_with(".device") && !name.contains('['))
+                let profile =
+                    |property: &str| matches!(property, "device" | "glyph-family" | "engaged");
+                matches!(tail, [property] if profile(property))
+                    || matches!(tail, [role, property] if !role.is_empty() && !role.contains('.') && profile(property) && !name.contains('['))
             }
             _ => true,
         };
@@ -799,6 +802,8 @@ where
             && let (Some(left), Some(right)) = (self.result_type(&left), self.result_type(&right))
             && (left.nullable
                 || right.nullable
+                || matches!(op, Add | Sub | Rem)
+                    && (left.kind == ValueKind::Length) != (right.kind == ValueKind::Length)
                 || op
                     .result_kind(&[Some(left.kind), Some(right.kind)])
                     .is_none())
@@ -941,6 +946,9 @@ where
         if name == "t" {
             return self.localize(node, &args, depth);
         }
+        if name == "input_prompt" {
+            return self.input_prompt(node, &args, depth);
+        }
         if matches!(
             name.as_str(),
             "provided" | "connected" | "local_route" | "has_slot" | "slot_has_output"
@@ -975,9 +983,41 @@ where
         if args.is_empty() && name == "transparent" {
             return Ok(CompiledExpr::literal(UiValue::Color(Color::TRANSPARENT)));
         }
-        let call = Intrinsic::named(&name, args.len(), self.options)
+        let mut call = Intrinsic::named(&name, args.len(), self.options)
             .map_err(|message| error(node, message))?;
-        let mut ops = self.list(args.into_iter(), depth)?;
+        if let Intrinsic::Color(intrinsic::ColorSpace::Lch { radians }, _) = &mut call {
+            let hue = &args[2];
+            *radians = hue.text().trim_end().ends_with("deg")
+                || hue.text().trim_end().ends_with("rad")
+                || hue.text().trim_end().ends_with("turn");
+        }
+        let mut ops = Ops::new();
+        let mut types = smallvec::SmallVec::<[_; 4]>::new();
+        for arg in args {
+            let expr = self.lower(&arg, depth)?;
+            types.push(self.result_type(&expr));
+            ops.push(expr.into_operand());
+        }
+        if matches!(call, Intrinsic::Checked(Min | Max | Clamp))
+            && types
+                .iter()
+                .flatten()
+                .any(|ty| ty.kind == ValueKind::Length)
+            && types
+                .iter()
+                .flatten()
+                .any(|ty| ty.kind != ValueKind::Length || ty.nullable)
+        {
+            return Err(error(node, "invalid Native length operands"));
+        }
+        if matches!(call, Intrinsic::Color(..))
+            && types
+                .iter()
+                .flatten()
+                .any(|ty| !matches!(ty.kind, ValueKind::I64 | ValueKind::F64) || ty.nullable)
+        {
+            return Err(error(node, "Native color channels require finite numbers"));
+        }
         ops.push(NativeCall(call));
         Ok(CompiledExpr::stack(ops))
     }
@@ -1018,6 +1058,7 @@ where
         let mut attr = None;
         let mut domain = None;
         let mut values = None;
+        let mut inline = None;
         let mut fallback = None;
         for arg in args {
             if arg.kind() != K::RecordField {
@@ -1037,15 +1078,51 @@ where
                     }
                     values = Some(self.record(&value, depth)?);
                 }
+                "inline" if inline.is_none() => {
+                    if value.kind() != K::RecordExpr {
+                        return Err(error(&value, "localization inline values must be a record"));
+                    }
+                    inline = Some(self.record(&value, depth)?);
+                }
                 "fallback" if fallback.is_none() => fallback = Some(literal_string(&value)?),
-                "attr" | "domain" | "args" | "fallback" => {
+                "attr" | "domain" | "args" | "inline" | "fallback" => {
                     return Err(error(arg, "duplicate Native localization field"));
                 }
                 _ => return Err(error(arg, "unknown Native localization field")),
             }
         }
         let key = key.ok_or_else(|| error(node, "missing Native localization key"))?;
-        let (names, mut operands) = values.unwrap_or_default();
+        let (scalar_names, scalar_operands) = values.unwrap_or_default();
+        let (mut inline_names, mut inline_operands) = inline.unwrap_or_default();
+        if inline_operands
+            .iter()
+            .any(|operand| !is_input_prompt(operand))
+        {
+            return Err(error(
+                node,
+                "inline localization values must be input prompts",
+            ));
+        }
+        let mut names = ArgNames::new();
+        let mut operands = Ops::new();
+        for (name, operand) in scalar_names.into_iter().zip(scalar_operands) {
+            if inline_names.contains(&name) {
+                return Err(error(
+                    node,
+                    "duplicate scalar and inline localization argument",
+                ));
+            }
+            if is_input_prompt(&operand) {
+                inline_names.push(name);
+                inline_operands.push(operand);
+            } else {
+                names.push(name);
+                operands.push(operand);
+            }
+        }
+        let inline_count = inline_names.len();
+        names.extend(inline_names);
+        operands.extend(inline_operands);
         if let Some(localization) = self.options.localization {
             domain = domain.or_else(|| localization.default_domain.clone());
             self.verify_catalog(
@@ -1065,6 +1142,7 @@ where
             args: Box::new(LocalizeArgs {
                 program: Program::pack(operands, names, true),
                 domain,
+                inline_count,
                 native_range: Some((
                     (error(node, MALFORMED).offset as u32).saturating_sub(self.prefix_bytes),
                     range.end.saturating_sub(self.prefix_bytes),
@@ -1072,6 +1150,54 @@ where
                 ..LocalizeArgs::default()
             }),
         })
+    }
+
+    fn input_prompt(
+        &mut self,
+        node: &SyntaxNode,
+        args: &[SyntaxNode],
+        depth: usize,
+    ) -> Parsed<CompiledExpr> {
+        let mut action = None;
+        let mut role = None;
+        let mut alt = None;
+        for arg in args {
+            if arg.kind() != K::RecordField && action.is_none() {
+                if arg.kind() != K::NameExpr {
+                    return Err(error(arg, "input prompt requires an action reference"));
+                }
+                let name = canonical_name(arg)?;
+                action = Some(self.read(arg, &format!("@prompt-action:{name}"))?);
+            } else if arg.kind() == K::RecordField {
+                let value = expression(arg)?;
+                match ident(arg)?.text() {
+                    "seat" if role.is_none() && value.kind() == K::NameExpr => {
+                        role = Some(canonical_name(&value)?)
+                    }
+                    "alt" if alt.is_none() => alt = Some(self.lower(&value, depth)?),
+                    _ => return Err(error(arg, "invalid input prompt argument")),
+                }
+            } else {
+                return Err(error(arg, "duplicate input prompt action"));
+            }
+        }
+        let action = action.ok_or_else(|| error(node, "missing input prompt action"))?;
+        let prefix = role.map_or_else(|| "$input".into(), |role| format!("$input.{role}"));
+        let family = self.read(node, &format!("{prefix}.glyph-family"))?;
+        let engaged = self.read(node, &format!("{prefix}.engaged"))?;
+        let fields = Arc::from([
+            "@prompt".into(),
+            "family".into(),
+            "engaged".into(),
+            "alt".into(),
+        ]);
+        Ok(CompiledExpr::stack(smallvec![
+            action.into_operand(),
+            family.into_operand(),
+            engaged.into_operand(),
+            alt.map_or(Literal(Null), CompiledExpr::into_operand),
+            NativeCall(Intrinsic::Record(fields))
+        ]))
     }
 
     fn verify_catalog(
@@ -1125,8 +1251,10 @@ where
                         "Native localization argument names do not match the pinned catalog",
                     )
                 })?;
+            let prompt = is_input_prompt(operand);
+            let expected_prompt = *expected == NativeValueType::new(ValueKind::Object, false);
             let actual = self.result_type(&CompiledExpr::stack(smallvec![operand.clone()]));
-            if !actual.is_some_and(|actual| expected.accepts(actual)) {
+            if prompt != expected_prompt || !actual.is_some_and(|actual| expected.accepts(actual)) {
                 return Err(error(
                     node,
                     "Native localization argument type does not match the pinned catalog",
@@ -1187,6 +1315,14 @@ where
             Match(Arc::new(MatchTable { program }))
         ]))
     }
+}
+
+fn is_input_prompt(operand: &ExprOp) -> bool {
+    let Nested(expr) = operand else { return false };
+    let CompiledExpr::StackOps(code) = expr.as_ref() else {
+        return false;
+    };
+    matches!(code.0.ops.last(), Some(NativeCall(Intrinsic::Record(fields))) if fields.first().is_some_and(|name| name == "@prompt"))
 }
 
 fn exact_number(node: &SyntaxNode, expr: &CompiledExpr) -> Parsed<CompiledExpr> {

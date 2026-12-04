@@ -270,6 +270,9 @@ impl<'de> de::Deserializer<'de> for JsonValue {
     ) -> Result<V::Value, Error> {
         match self {
             Self::String(value) => visitor.visit_enum(value.into_deserializer()),
+            Self::Object(fields) if fields.len() == 1 => {
+                visitor.visit_enum(JsonVariant(fields.into_iter().next().expect("one field")))
+            }
             _ => Err(Error("expected JSON enum name".into())),
         }
     }
@@ -277,6 +280,44 @@ impl<'de> de::Deserializer<'de> for JsonValue {
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf unit
         unit_struct newtype_struct seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+struct JsonVariant((String, JsonValue));
+
+impl<'de> de::EnumAccess<'de> for JsonVariant {
+    type Error = Error;
+    type Variant = JsonValue;
+
+    fn variant_seed<S: de::DeserializeSeed<'de>>(
+        self,
+        seed: S,
+    ) -> Result<(S::Value, Self::Variant), Error> {
+        Ok((seed.deserialize(self.0.0.into_deserializer())?, self.0.1))
+    }
+}
+
+impl<'de> de::VariantAccess<'de> for JsonValue {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<(), Error> {
+        Err(Error("expected a unit variant name".into()))
+    }
+
+    fn newtype_variant_seed<S: de::DeserializeSeed<'de>>(self, seed: S) -> Result<S::Value, Error> {
+        seed.deserialize(self)
+    }
+
+    fn tuple_variant<V: de::Visitor<'de>>(self, _: usize, visitor: V) -> Result<V::Value, Error> {
+        de::Deserializer::deserialize_seq(self, visitor)
+    }
+
+    fn struct_variant<V: de::Visitor<'de>>(
+        self,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        de::Deserializer::deserialize_map(self, visitor)
     }
 }
 

@@ -12,7 +12,8 @@ pub use focus::{
 };
 pub use focus::{LogicalFocusRestore, LogicalFocusRow};
 pub use layers::{
-    DismissAttempt, DismissReason, Layer, LayerKind, LayerStack, MountTimer, OutsidePressPolicy,
+    DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, Layer, LayerKind, LayerStack,
+    MountTimer, OutsidePressPolicy, PortalClip, PortalHost, PortalModal,
 };
 pub use motion::{
     Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,

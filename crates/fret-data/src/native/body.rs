@@ -16,6 +16,11 @@ impl Lower {
                 K::ForNode => output.push(self.iteration(item)?),
                 K::Slot => output.push(self.slot(item, call)?),
                 K::On => output.push(self.event(item)?),
+                K::Choreo => output.push(crate::motion::choreography::syntax::lower(
+                    item,
+                    self.file_id,
+                    |node, name| self.value(node, name),
+                )?),
                 K::InlineStyle => self.style(item, None, &mut output)?,
                 K::Provide | K::Consume => output.push(self.context(item)?),
                 K::StandaloneBlock if directive_key(item).as_deref() == Some("tokens") => {
@@ -385,6 +390,7 @@ impl Lower {
                     entries.push(self.literal(node, Some("@attach-route"), compact(&value)));
                 }
             }
+            "portal-host" | "portal" => self.portal_directive(node, &payload, &key, entries)?,
             "anchor-to" => {
                 let expr = need(
                     expressions(&payload).next(),
@@ -540,6 +546,17 @@ impl Lower {
         for branch in children(node, K::DirectiveAttachment).filter(test) {
             match directive_key(&branch).as_deref() {
                 Some("anchor") => self.push_source_anchor(&branch, entries)?,
+                Some("bounded") => {
+                    let payload = self.get(&branch, K::DirectivePayload)?;
+                    let field = self.get(&payload, K::DirectiveField)?;
+                    let max = self.field_token(&field)?.text().parse::<u32>().ok();
+                    let max = need(max, self.at(&field), "invalid bounded loop maximum")?;
+                    entries.push(self.literal(
+                        &field,
+                        Some("@bounded-max"),
+                        UiValue::U64(max.into()),
+                    ));
+                }
                 Some("key") => {
                     let payload = self.get(&branch, K::DirectivePayload)?;
                     let label = need(

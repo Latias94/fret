@@ -348,6 +348,7 @@ impl<'a, R: FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>> Parser<'
                 domain,
                 context,
                 has_plural,
+                inline_count: 0,
                 native_range: None,
             }),
             fallback: None,

@@ -2,7 +2,7 @@ mod gpu;
 mod selector;
 mod text_effect;
 
-use std::{ops::Range, sync::Arc};
+use std::{cell::RefCell, ops::Range, sync::Arc};
 
 use fret_core::behaviors::MaterialParam;
 use fret_core::layout::{InlineEdgePrecedence, Length, Overflow};
@@ -30,6 +30,7 @@ use crate::motion::{
     Effect, Effects, Keyframes, TRANSFORM_PROPERTIES, animation_delay, authored_spatial_scalar,
     authored_transform_number,
 };
+use crate::sandbox::{Checked, SandboxLimit};
 use crate::schema::{edge_targets, property_kind, replacement_for};
 use crate::store::{BindingExpr, DataStore, MountToken};
 use crate::value::{PathId, UiValue, ValueKind, is_system_token};
@@ -375,9 +376,7 @@ data_records! {
     }
     [Default] pub(super) struct Theme { pub(super) sheet: StyleSheet, pub(super) tokens: FxHashMap<SmolStr, Entry>, }
     [Default] pub(super) struct StyleSheet {
-        pub(super) rules: Vec<Rule>, ids: FxHashMap<SmolStr, Vec<usize>>, classes: FxHashMap<SmolStr, Vec<usize>>,
-        tags: FxHashMap<SmolStr, Vec<usize>>, parts: FxHashMap<SmolStr, Vec<usize>>, endpoints: FxHashMap<SmolStr, Vec<usize>>,
-        attrs: FxHashMap<SmolStr, Vec<usize>>, universal: Vec<usize>, multi_index: bool,
+        pub(super) rules: Vec<Rule>, index: RuleIndex,
     }
 }
 
@@ -589,26 +588,179 @@ impl AttachedStyles {
 
 type MatchedRule<'a> = (usize, &'a Rule, Arc<Selector>);
 
-impl StyleSheet {
-    fn push(&mut self, rule: Rule) {
-        let index = self.rules.len();
+type RuleBuckets = FxHashMap<SmolStr, Vec<usize>>;
+
+#[derive(Debug, Default)]
+struct RuleIndex {
+    ids: RuleBuckets,
+    classes: RuleBuckets,
+    tags: RuleBuckets,
+    parts: RuleBuckets,
+    endpoints: RuleBuckets,
+    attrs: RuleBuckets,
+    universal: Vec<usize>,
+    multi_index: bool,
+}
+
+impl RuleIndex {
+    fn push(
+        &mut self,
+        index: usize,
+        rule: &Rule,
+        check: impl Fn(usize) -> Checked<()>,
+    ) -> Checked<()> {
+        let push = |bucket: &mut Vec<usize>| -> Checked<bool> {
+            if bucket.last() == Some(&index) {
+                return Ok(false);
+            }
+            let count = bucket
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| invalid(rule.span, "cascade bucket count overflow"))?;
+            check(count)?;
+            bucket.push(index);
+            Ok(true)
+        };
         let mut inserted = false;
         for key in rule.selector.index_keys() {
-            let bucket = match key {
-                IndexKey::Id(name) => self.ids.entry(name.clone()).or_default(),
-                IndexKey::Class(name) => self.classes.entry(name.clone()).or_default(),
-                IndexKey::Tag(name) => self.tags.entry(name.clone()).or_default(),
-                IndexKey::Part(name) => self.parts.entry(name.clone()).or_default(),
-                IndexKey::Endpoint(name) => self.endpoints.entry(name.clone()).or_default(),
-                IndexKey::Attribute(name) => self.attrs.entry(name.clone()).or_default(),
-                IndexKey::Universal => &mut self.universal,
+            let keyed = match key {
+                IndexKey::Id(name) => Some((&mut self.ids, name)),
+                IndexKey::Class(name) => Some((&mut self.classes, name)),
+                IndexKey::Tag(name) => Some((&mut self.tags, name)),
+                IndexKey::Part(name) => Some((&mut self.parts, name)),
+                IndexKey::Endpoint(name) => Some((&mut self.endpoints, name)),
+                IndexKey::Attribute(name) => Some((&mut self.attrs, name)),
+                IndexKey::Universal => None,
             };
-            if bucket.last() != Some(&index) {
-                bucket.push(index);
+            let added = if let Some((buckets, name)) = keyed {
+                if let Some(bucket) = buckets.get_mut(name) {
+                    push(bucket)?
+                } else {
+                    check(1)?;
+                    buckets.insert(name.clone(), vec![index]);
+                    true
+                }
+            } else {
+                push(&mut self.universal)?
+            };
+            if added {
                 self.multi_index |= std::mem::replace(&mut inserted, true);
             }
         }
+        Ok(())
+    }
+
+    fn visit(&self, tag: &str, node: &NodeStyleState, mut visit: impl FnMut(&[usize])) {
+        let mut keyed = |bucket: Option<&Vec<usize>>| {
+            if let Some(bucket) = bucket {
+                visit(bucket);
+            }
+        };
+        keyed(node.selector_id.as_ref().and_then(|key| self.ids.get(key)));
+        keyed(node.part.as_ref().and_then(|key| self.parts.get(key)));
+        for endpoint in node.endpoints.as_deref().unwrap_or_default() {
+            keyed(self.endpoints.get(&endpoint.name));
+        }
+        keyed(self.tags.get(tag));
+        keyed(Some(&self.universal));
+        for class in &node.classes {
+            keyed(self.classes.get(class));
+        }
+        for (name, _) in &node.attrs {
+            keyed(self.attrs.get(name));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CandidateWord {
+    generation: u32,
+    bits: u32,
+}
+
+#[derive(Default)]
+struct CandidateScratch {
+    generation: u32,
+    words: Vec<CandidateWord>,
+}
+
+impl CandidateScratch {
+    fn begin(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.words.fill(CandidateWord::default());
+            self.generation = 1;
+        }
+    }
+
+    fn insert(&mut self, index: usize) -> bool {
+        let width = u32::BITS as usize;
+        let word_index = index / width;
+        if word_index >= self.words.len() {
+            self.words.resize(word_index + 1, CandidateWord::default());
+        }
+        let word = &mut self.words[word_index];
+        if word.generation != self.generation {
+            *word = CandidateWord {
+                generation: self.generation,
+                bits: 0,
+            };
+        }
+        let bit = 1 << (index % width);
+        let first_visit = word.bits & bit == 0;
+        word.bits |= bit;
+        first_visit
+    }
+}
+
+thread_local! {
+    // Independent queries can share a compiled module across threads.
+    static CANDIDATE_SCRATCH: RefCell<CandidateScratch> = const { RefCell::new(CandidateScratch {
+        generation: 0,
+        words: Vec::new(),
+    }) };
+}
+
+#[cfg(test)]
+#[test]
+fn warmed_candidate_visits_reuse_scratch_across_nodes_and_sheets() {
+    let source = r#"
+@fret(1)
+style (.one, .two) { opacity: 0.25 }
+theme alternate {
+    style (.one, .two) { opacity: 0.75 }
+}
+template Main { box }
+"#;
+    let program = crate::parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    let themes = [SmolStr::new_static("alternate")];
+    let mut state = NodeStyleState::default();
+    state.add_classes("one two");
+    let query = || {
+        let matches = program.matching_style_rules("box", 0, &state, &themes);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].0, 0);
+        assert_eq!(matches[1].0, 1);
+    };
+    query();
+    let allocation = allocation_counter::measure(|| {
+        for _ in 0..32 {
+            query();
+        }
+    });
+    assert_eq!(allocation.count_total, 0);
+}
+
+impl StyleSheet {
+    fn push(&mut self, rule: Rule) -> Checked<()> {
+        if !rule.selector.is_native() {
+            self.index.push(self.rules.len(), &rule, |_| Ok(()))?;
+        }
         self.rules.push(rule);
+        Ok(())
     }
 
     pub(super) fn matching<'a>(
@@ -619,33 +771,39 @@ impl StyleSheet {
         order_offset: usize,
         out: &mut SmallVec<[MatchedRule<'a>; 8]>,
     ) {
-        let mut seen = FxHashSet::default();
-        let mut visit = |ids: Option<&Vec<usize>>| {
-            out.extend(ids.into_iter().flatten().filter_map(|&index| {
-                let rule = &self.rules[index];
-                if self.multi_index && !seen.insert(index) {
-                    return None;
-                }
-                let selector = select(rule)?;
-                selector.potentially_matches(tag, node).then_some((
-                    order_offset + index,
-                    rule,
-                    selector,
-                ))
-            }));
+        let mut collect = |mut scratch: Option<&mut CandidateScratch>| {
+            self.index.visit(tag, node, |bucket| {
+                out.extend(bucket.iter().filter_map(|&index| {
+                    if scratch
+                        .as_deref_mut()
+                        .is_some_and(|seen| !seen.insert(index))
+                    {
+                        return None;
+                    }
+                    let rule = &self.rules[index];
+                    let selector = select(rule)?;
+                    selector.potentially_matches(tag, node).then_some((
+                        order_offset + index,
+                        rule,
+                        selector,
+                    ))
+                }));
+            });
         };
-        visit(node.selector_id.as_ref().and_then(|key| self.ids.get(key)));
-        visit(node.part.as_ref().and_then(|key| self.parts.get(key)));
-        for endpoint in node.endpoints.as_deref().unwrap_or_default() {
-            visit(self.endpoints.get(&endpoint.name));
-        }
-        visit(self.tags.get(tag));
-        visit(Some(&self.universal));
-        for class in &node.classes {
-            visit(self.classes.get(class));
-        }
-        for (name, _) in &node.attrs {
-            visit(self.attrs.get(name));
+        // Several memberships can name the same public endpoint bucket.
+        if self.index.multi_index || node.endpoints.as_deref().is_some_and(|ids| ids.len() > 1) {
+            let mut collect_unique = |scratch: &mut CandidateScratch| {
+                scratch.begin();
+                collect(Some(scratch));
+            };
+            if CANDIDATE_SCRATCH
+                .try_with(|scratch| collect_unique(&mut scratch.borrow_mut()))
+                .is_err()
+            {
+                collect_unique(&mut CandidateScratch::default());
+            }
+        } else {
+            collect(None);
         }
     }
 
@@ -657,9 +815,12 @@ impl StyleSheet {
         );
     }
 
-    pub(super) fn bind_endpoints(&mut self, program: &CompiledModule) -> Result<()> {
-        for rule in &mut self.rules {
+    pub(super) fn bind_endpoints(&mut self, program: &CompiledModule) -> Checked<()> {
+        for (index, rule) in self.rules.iter_mut().enumerate() {
             rule.bind_endpoints(program, None, "")?;
+            self.index.push(index, rule, |count| {
+                program.check_limit(SandboxLimit::RulesPerBucket, count, rule.span)
+            })?;
         }
         Ok(())
     }
@@ -670,6 +831,52 @@ impl StyleSheet {
 }
 
 impl CompiledModule {
+    pub(super) fn admission_style_rules<'a>(
+        &'a self,
+        node: &'a super::MountedNode,
+        themes: &'a [SmolStr],
+    ) -> impl Iterator<Item = &'a Rule> + 'a {
+        let state = &node.style;
+        let names = themes
+            .iter()
+            .map(SmolStr::as_str)
+            .chain(state.theme.names());
+        let dynamic_classes = node.props.iter().any(|Property(name, value, _)| {
+            matches!(value, PropertyValue::Bound(_))
+                && (matches!(name.as_str(), "class" | "@caller-class")
+                    || name.starts_with("class:"))
+        });
+        self.base
+            .sheet
+            .rules
+            .iter()
+            .map(|rule| (false, rule))
+            .chain(self.rules(names).map(|rule| (true, rule)))
+            .filter_map(move |(named, rule)| {
+                rule.selector
+                    .arms()
+                    .any(|arm| {
+                        arm.admits_visual(&node.tag, state, dynamic_classes)
+                            && (rule.arm_visible_in(self, node.span.file_id, named, arm)
+                                || arm.native_endpoint().is_some_and(|(component, name)| {
+                                    state.endpoints.as_deref().unwrap_or_default().iter().any(
+                                        |endpoint| {
+                                            endpoint.component == component
+                                                && endpoint.name == name
+                                                && rule.arm_visible_in(
+                                                    self,
+                                                    endpoint.scope_file,
+                                                    named,
+                                                    arm,
+                                                )
+                                        },
+                                    )
+                                }))
+                    })
+                    .then_some(rule)
+            })
+    }
+
     pub(super) fn matching_style_rules(
         &self,
         tag: &str,
@@ -812,7 +1019,7 @@ impl Theme {
                 .collect(),
             class: SourceClass::Shared,
             order: None,
-        });
+        })?;
         Ok(())
     }
 
@@ -1101,8 +1308,7 @@ type Resolved = (UiValue, Option<BindingExpr>);
 impl PropertyValue {
     accessors! {
         pub(super) fn path(&self) -> Option<PathId> = match self {
-            Self::Bound(BindingExpr::Direct(path)) => Some(*path),
-            Self::Bound(BindingExpr::Expr(expr)) => expr.source_path(),
+            Self::Bound(expr) => expr.source_path(),
             _ => None,
         };
         pub(super) fn evaluate(&self, store: &mut DataStore, limit: Option<usize>) -> UiValue =
@@ -1112,11 +1318,15 @@ impl PropertyValue {
             Self::Bound(expr) => store.evaluate_binding(expr, limit.unwrap_or(usize::MAX)),
             Self::Declaration(..) => Ok(Null),
         };
-        fn resolve(&self, store: &mut DataStore, defer: bool, seed: Option<UiValue>, inputs: (usize, NodeMetrics)) -> Resolved = match self {
+        fn resolve(&self, store: &mut DataStore, defer: bool, seed: Option<UiValue>, inputs: (usize, NodeMetrics), target: (TreeId, NodeId, &str)) -> Resolved = match self {
             Self::Literal(value) => (value.clone(), defer.then(|| Expr::literal(value.clone()).into())),
             Self::Bound(expr) => {
                 let seed = seed.filter(|_| expr.self_metrics() == 0 || inputs.1 == NodeMetrics::default());
-                let value = seed.unwrap_or_else(|| store.evaluate_node_binding(expr, inputs).unwrap_or(Null));
+                let value = seed.unwrap_or_else(|| match store.evaluate_node_binding(expr, inputs) {
+                    Ok(value) => value,
+                    Err(crate::expr::EvalError::Arithmetic(_)) => store.last_good_binding(target, expr).cloned().unwrap_or(Null),
+                    Err(_) => Null,
+                });
                 (value, Some(expr.clone()))
             }
             Self::Declaration(..) => unreachable!("motion declarations have no property value"),
@@ -1391,7 +1601,7 @@ pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {
         "placeholder" | "test-id" | "aria-live" | "vertical-align" => value.as_str().is_some(),
         "pointer-filter" | "scroll-axis" | "box-shadow" | "gradient" | "shadow-blur"
         | "inset-shadow-blur" | "blend-mode" | "clip-path" => {
-            NodeStyle::default().apply_property(name, value)
+            apply_node_style_property(&mut NodeStyle::default(), name, value)
         }
         "font-features"
         | "font-style"
@@ -1517,6 +1727,100 @@ pub(super) fn patch_style_binding(
     })
 }
 
+fn native_gradient(value: &UiValue) -> Option<fret_render::Gradient> {
+    use fret_render::{Color, Gradient, GradientColorSpace, GradientStop, MAX_GRADIENT_STOPS};
+    let text = value.as_str()?.strip_suffix(')')?;
+    let (angle, body) = if let Some(body) = text.strip_prefix("linear-gradient(") {
+        let (angle, body) = body.split_once("rad, ")?;
+        let angle = angle.parse::<f32>().ok().filter(|v| v.is_finite())?;
+        (Some(angle), body)
+    } else {
+        (None, text.strip_prefix("radial-gradient(")?)
+    };
+    let mut stops = SmallVec::<[GradientStop; 4]>::new();
+    let mut previous = 0.0;
+    for stop in body.split(", ") {
+        let (channels, offset) = stop.strip_prefix("linear-rgba(")?.split_once(')')?;
+        let mut parts = channels.split_whitespace();
+        let parse = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite());
+        let (r, g, b) = (
+            parse(parts.next()?)?,
+            parse(parts.next()?)?,
+            parse(parts.next()?)?,
+        );
+        if parts.next()? != "/" {
+            return None;
+        }
+        let a = parse(parts.next()?).filter(|a| (0.0..=1.0).contains(a))?;
+        if parts.next().is_some() || stops.len() == MAX_GRADIENT_STOPS {
+            return None;
+        }
+        let offset = if offset.is_empty() {
+            f32::NAN
+        } else {
+            previous = parse(offset.strip_prefix(' ')?)?
+                .clamp(0.0, 1.0)
+                .max(previous);
+            if parse(offset.trim())? != previous {
+                return None;
+            }
+            previous
+        };
+        stops.push(GradientStop {
+            color: Color::from_linear(r, g, b, a),
+            offset,
+        });
+    }
+    let last = stops.len().checked_sub(1)?;
+    if last == 0 {
+        return None;
+    }
+    if stops[0].offset.is_nan() {
+        stops[0].offset = 0.0;
+    }
+    if stops[last].offset.is_nan() {
+        stops[last].offset = 1.0;
+    }
+    let mut start = 0;
+    while start < last {
+        let end = (start + 1..=last).find(|&i| !stops[i].offset.is_nan())?;
+        let first = stops[start].offset;
+        let increment = (stops[end].offset - first) / (end - start) as f32;
+        for (index, stop) in stops[start + 1..end].iter_mut().enumerate() {
+            stop.offset = first + increment * (index + 1) as f32;
+        }
+        start = end;
+    }
+    let color_space = GradientColorSpace::Linear;
+    Some(if let Some(angle) = angle {
+        Gradient::Linear {
+            angle,
+            stops,
+            color_space,
+        }
+    } else {
+        Gradient::Radial {
+            center: [0.5; 2],
+            radius: [0.5; 2],
+            stops,
+            color_space,
+        }
+    })
+}
+
+fn apply_node_style_property(style: &mut NodeStyle, name: &str, value: &UiValue) -> bool {
+    if name == "gradient"
+        && let Some(gradient) = native_gradient(value)
+    {
+        style
+            .decoration
+            .get_or_insert_with(Default::default)
+            .gradient = Some(gradient);
+        return true;
+    }
+    style.apply_property(name, value)
+}
+
 fn transform_origin(value: &UiValue) -> Option<[f32; 2]> {
     if let Some(point) = value.as_vec2() {
         return point.into_iter().all(f32::is_finite).then_some(point);
@@ -1588,12 +1892,15 @@ pub(super) fn patch_quad_shorthand(
         .iter()
         .filter(|(other, _)| quad_shorthand_overrides(name, other))
         .peekable();
-    if name != "box-shadow" && overrides.peek().is_none() {
+    if name != "box-shadow"
+        && overrides.peek().is_none()
+        && !(name == "gradient" && native_gradient(value).is_some())
+    {
         return None;
     }
 
     let mut resolved = NodeStyle::default();
-    if !resolved.apply_property(name, value) {
+    if !apply_node_style_property(&mut resolved, name, value) {
         return Some(false);
     }
     for (other, value) in overrides {
@@ -1727,7 +2034,7 @@ fn refresh_node_with_origin(
             ordinary.retain(|(key, _, _)| *key != name);
             ordinary.push((name, prop, seed));
         } else if let Some((group, targets)) = edge_targets(name) {
-            let incoming = prop.resolve(store, false, seed, inputs);
+            let incoming = prop.resolve(store, false, seed, inputs, (tree.id(), id, name));
             let order = match group {
                 "padding" => Some(&mut edge_order[0]),
                 "margin" => Some(&mut edge_order[1]),
@@ -1767,6 +2074,15 @@ fn refresh_node_with_origin(
         .iter()
         .position(|(name, _, _)| *name == "material")
         .map(|index| ordinary.remove(index));
+    let material_layout = material
+        .as_ref()
+        .and_then(|_| program.native_types.material_layout(tag));
+    store
+        .mount_changes_mut(mount)
+        .set_material_layout(id, material_layout);
+    if material_layout.is_none() {
+        let _ = tree.set_material_paint_lease(id, None);
+    }
     let mut quad_properties = SmallVec::<[_; 4]>::new();
     ordinary.retain_mut(|(name, prop, seed)| {
         if overlapping_quad_property(name) {
@@ -1789,6 +2105,7 @@ fn refresh_node_with_origin(
             }
         }
     }
+    let mut material_paint_lease = None;
     let resolved = material
         .into_iter()
         .chain(ordinary.into_iter().rev())
@@ -1803,13 +2120,31 @@ fn refresh_node_with_origin(
             {
                 return (name, (value.clone(), Some(expr.clone())));
             }
-            let (mut value, expr) = prop.resolve(store, name == "value" && editing, seed, inputs);
+            let (mut value, expr) = prop.resolve(
+                store,
+                name == "value" && editing,
+                seed,
+                inputs,
+                (tree.id(), id, name),
+            );
             if expr.is_some() && !valid_compositing_binding(name, &value, tag == "render-slot") {
                 value = store
                     .mount_changes(mount)
                     .and_then(|active| active.prop(id, name))
                     .cloned()
                     .unwrap_or(Null);
+            }
+            if name == "material"
+                && !frozen
+                && let Some(layout) = material_layout
+            {
+                let lease = store
+                    .resolve_material(&value, prop.path(), layout)
+                    .unwrap_or_default();
+                if lease.is_none() {
+                    value = I64(0);
+                }
+                material_paint_lease = Some(lease);
             }
             (name, (value, expr))
         });
@@ -1820,7 +2155,7 @@ fn refresh_node_with_origin(
             value = typed;
         }
         let _ = kind.apply_property(name, &value);
-        let _ = style.apply_property(name, &value);
+        let _ = apply_node_style_property(&mut style, name, &value);
         let _ = apply_text_property(&mut text, name, &value);
         if let Some(expr) = expr {
             bindings.push((name.into(), expr, Some(value.clone())));
@@ -1830,6 +2165,15 @@ fn refresh_node_with_origin(
             proposed_part = Some(std::mem::replace(&mut value, current));
         }
         values.push((name.into(), value));
+    }
+    if let Some(lease) = material_paint_lease {
+        let _ = tree.set_material_paint_lease(id, lease);
+    }
+    if tag == "rich_text" {
+        super::rich_text::apply(tree, id, find_prop(&values, "value").unwrap_or(&Null));
+        if let Some(current) = tree.kind(id) {
+            kind = current.clone();
+        }
     }
     if let (NodeKind::Icon(icon), Some(NodeKind::Icon(previous))) = (&mut kind, tree.kind(id)) {
         icon.reuse_mask(previous);

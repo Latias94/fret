@@ -4,10 +4,10 @@ use fret_core::{PseudoState, behaviors::MaterialParam, semantics::SemanticsRole}
 
 pub(crate) mod canonical_json;
 mod descriptor;
-mod effective;
+pub(crate) mod effective;
 mod manifest;
 pub(crate) mod material;
-mod sha256;
+pub(crate) mod sha256;
 pub use canonical_json::{DescriptorNumber, WireValue};
 pub use descriptor::*;
 pub use effective::*;
@@ -452,6 +452,9 @@ pub const BUILTIN_TAGS: &[TagSpec] = &[
     TagSpec::new("text", &[])
         .with_sandbox_tag(SandboxTags::TEXT)
         .with_properties(&[PropSpec::new("selectable", Bool)]),
+    TagSpec::new("rich_text", &[])
+        .with_sandbox_tag(SandboxTags::TEXT)
+        .with_properties(&[PropSpec::new("value", Any)]),
     TagSpec::new("text_input", &[])
         .with_sandbox_tag(SandboxTags::TEXT)
         .with_properties(TEXT_INPUT_PROPS)
@@ -661,7 +664,7 @@ pub(crate) fn replacement_for(name: &str) -> Option<&'static str> {
 pub(crate) fn is_text_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "text" | "button" | "text_input" | "text-input" | "text_area" | "text-area"
+        "text" | "rich_text" | "button" | "text_input" | "text-input" | "text_area" | "text-area"
     )
 }
 

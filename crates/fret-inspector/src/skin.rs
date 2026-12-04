@@ -16,7 +16,7 @@ use crate::{
     WriteRejection, collections::payload_kind, inspector::EditOrigin,
 };
 
-const TAG: &str = "reflection_inspector";
+pub(crate) const TAG: &str = "reflection_inspector";
 const PARTS: &[PartSpec] = &[
     PartSpec::required("filter").with_max_count(1),
     PartSpec::required("sections").with_max_count(1),
@@ -41,7 +41,7 @@ pub struct InspectorParts {
 pub enum InspectorSkinError {
     #[error("the inspector attachment belongs to a different mount, tree, or data store")]
     ForeignMount,
-    #[error("the inspector skin must expose a writable local `{0}` port")]
+    #[error("the inspector skin must expose a valid `{0}` port")]
     Port(&'static str),
     #[error("the inspector skin must expose a `{0}` part")]
     Part(&'static str),
@@ -75,7 +75,7 @@ struct RowRoute {
 }
 
 impl InspectorParts {
-    /// Register with the `.fret` compiler alongside any controls used in the skin.
+    /// Register with the legacy skin compiler. Native skins use [`crate::NativeInspectorParts`].
     pub const TAG_SPEC: CustomTagSpec = CustomTagSpec::new(TAG, &[]).with_parts(PARTS);
 
     pub fn attach(
@@ -87,6 +87,7 @@ impl InspectorParts {
         if mount.tree_id() != tree.id()
             || !mount.is_live_node(root)
             || mount.tag(root) != Some(TAG)
+            || mount.has_controller_output(root, "rows")
             || tree.kind(root).is_none()
         {
             return Err(InspectorSkinError::ForeignMount);
@@ -359,6 +360,7 @@ impl InspectorParts {
             || mount.tree_id() != tree.id()
             || !mount.is_live_node(self.root)
             || mount.tag(self.root) != Some(TAG)
+            || mount.has_controller_output(self.root, "rows")
         {
             return false;
         }
@@ -413,11 +415,11 @@ impl InspectorParts {
     }
 }
 
-fn within(tree: &UiTree, root: NodeId, node: NodeId) -> bool {
+pub(crate) fn within(tree: &UiTree, root: NodeId, node: NodeId) -> bool {
     std::iter::successors(Some(node), |node| tree.parent(*node)).any(|node| node == root)
 }
 
-fn find_part(
+pub(crate) fn find_part(
     tree: &UiTree,
     mount: &MountedBlueprint,
     root: NodeId,
@@ -589,7 +591,14 @@ impl Projection<'_> {
             ],
         );
         for channel in &field.channels {
-            let value = display_value(&channel.value, channel.draft.as_ref());
+            // Legacy skins treated absent optional vector components as unavailable.
+            let consensus = match (&channel.value, &field.presence) {
+                (Consensus::Unavailable(_), _) | (_, None | Some(Consensus::Same(true))) => {
+                    &channel.value
+                }
+                _ => &Consensus::Unavailable(crate::ReasonId("channel.unavailable".into())),
+            };
+            let value = display_value(consensus, channel.draft.as_ref());
             let (code, message) = issue(
                 channel
                     .draft
@@ -609,10 +618,10 @@ impl Projection<'_> {
                     ("path", path.into()),
                     ("label", channel.label.into()),
                     ("depth", (depth + 1).into()),
-                    ("state", state(&channel.value, |_| "same").into()),
+                    ("state", state(consensus, |_| "same").into()),
                     ("value", value.clone()),
                     ("editor", display_text(&value)),
-                    ("reason", reason(&channel.value)),
+                    ("reason", reason(consensus)),
                     ("read_only", field.read_only.into()),
                     ("error_code", code),
                     ("error", message),
@@ -679,6 +688,7 @@ fn reason<T>(value: &Consensus<T>) -> UiValue {
 fn state<T>(value: &Consensus<T>, same: impl FnOnce(&T) -> &'static str) -> &'static str {
     match value {
         Consensus::Same(value) => same(value),
+        Consensus::SameNull => "same",
         Consensus::Mixed => "mixed",
         Consensus::Unavailable(_) => "unavailable",
     }

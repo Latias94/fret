@@ -2,6 +2,7 @@ use std::{hash::Hash, iter::successors, sync::Arc};
 
 use fret_core::{
     NodeId, TreeError, TreeId, UiAction, UiTree,
+    input::SurfaceOrigin,
     layout::{Display, FlexDirection, RootSizing},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -9,11 +10,282 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use thiserror::Error;
 
+use super::virtual_adapter::{
+    VirtualAdapterError, VirtualItemKey, VirtualOccupancy, VirtualRowLease, VirtualWindowItem,
+};
 use super::{CompiledModule, EnvironmentScope, MountOptions, MountedBlueprint};
 use crate::{
     BlueprintError, DataStore, PathId, UiValue,
+    expr::PathAccess,
     store::{StoreId, next_id},
 };
+
+/// A host-owned writable field or vector channel. The provider assigns each base path to a
+/// single business key for its lifetime and uses a fresh path and generation when rebinding it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VirtualFieldSource {
+    pub(super) field: SmolStr,
+    pub(super) target: PathAccess<PathId>,
+    generation: u64,
+    store: StoreId,
+}
+
+impl VirtualFieldSource {
+    pub fn new(
+        store: &DataStore,
+        field: impl Into<SmolStr>,
+        target: PathAccess<PathId>,
+        generation: u64,
+    ) -> Result<Self, VirtualAdapterError> {
+        let field = field.into();
+        let source = Self {
+            field,
+            target,
+            generation,
+            store: store.id(),
+        };
+        let path = target.base;
+        if generation == 0
+            || !source
+                .field
+                .split('.')
+                .all(crate::blueprint::namespace_segment)
+            || store.row_source_path(path) != path
+            || store.resolve_path(path).is_none()
+            || !store.is_initialized(path)
+            || source.value(store).is_none()
+        {
+            return Err(VirtualAdapterError::InvalidWriteSource);
+        }
+        Ok(source)
+    }
+
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn target(&self) -> PathAccess<PathId> {
+        self.target
+    }
+
+    pub(in crate::patch) fn value(&self, store: &DataStore) -> Option<UiValue> {
+        (self.store == store.id() && store.is_host_source(self.target.base)).then_some(())?;
+        let base = store.public_value(self.target.base)?;
+        self.target
+            .channel
+            .map_or_else(|| Some(base.clone()), |channel| channel.project(base))
+    }
+
+    fn matches_path(&self, store: &DataStore, path: PathId) -> bool {
+        self.value(store).is_some()
+            && match store.vector_projection(path) {
+                Some((base, channel)) => {
+                    base == self.target.base
+                        && self
+                            .target
+                            .channel
+                            .is_none_or(|expected| expected == channel)
+                }
+                None => path == self.target.base && self.target.channel.is_none(),
+            }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct VirtualWriteTargets {
+    owners: FxHashMap<(StoreId, PathId), FieldOwner>,
+}
+
+struct FieldOwner {
+    coordinate: (usize, Option<usize>),
+    channels: u8,
+}
+
+impl VirtualWriteTargets {
+    pub(super) fn admit(&mut self, item: &VirtualWindowItem) -> Result<(), VirtualAdapterError> {
+        let mut names = FxHashSet::default();
+        for field in &item.fields {
+            let coordinate = (item.row, item.column);
+            let owner = self
+                .owners
+                .entry((field.store, field.target.base))
+                .or_insert(FieldOwner {
+                    coordinate,
+                    channels: 0,
+                });
+            let mask = field
+                .target
+                .channel
+                .map_or(0b1111, |channel| 1 << channel.index());
+            if owner.coordinate != coordinate
+                || owner.channels & mask != 0
+                || !names.insert(&field.field)
+            {
+                return Err(VirtualAdapterError::InvalidWriteSource);
+            }
+            owner.channels |= mask;
+        }
+        Ok(())
+    }
+}
+
+/// Captures a deferred write's business key, live occupant, source generation, and path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualWriteScope {
+    lease: VirtualRowLease,
+    key: VirtualItemKey,
+    source: VirtualFieldSource,
+    node: NodeId,
+    binding_generation: u64,
+    path: PathId,
+}
+
+/// A terminal drag action captured for deferred delivery against both endpoints.
+#[derive(Debug)]
+pub struct GuardedVirtualDrop {
+    action: UiAction,
+    source: VirtualDropEndpoint,
+    target: VirtualDropEndpoint,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VirtualDropEndpoint {
+    identity: u64,
+    occupant: Option<VirtualRowLease>,
+}
+
+impl VirtualDropEndpoint {
+    fn capture(
+        (mount, tree): (&MountedBlueprint, &UiTree),
+        surface: SurfaceOrigin,
+        node: NodeId,
+    ) -> Option<Self> {
+        (tree.id() == surface.tree
+            && tree.id() == mount.tree_id()
+            && mount.is_live_node(node)
+            && tree.kind(node).is_some()
+            && tree.is_available(node)
+            && tree.interaction_root(node) == surface.root)
+            .then(|| Self {
+                identity: tree.semantics_id(node),
+                occupant: mount.virtual_row_lease_for_node(tree, node),
+            })
+    }
+}
+
+impl GuardedVirtualDrop {
+    /// Captures a `DragEnd` from the input drain. Either endpoint may be in a virtual row.
+    pub fn capture(
+        action: UiAction,
+        source_owner: (&MountedBlueprint, &UiTree),
+        target_owner: (&MountedBlueprint, &UiTree),
+    ) -> Option<Self> {
+        let (source, target) = Self::endpoints(&action, source_owner, target_owner)?;
+        (source.occupant.is_some() || target.occupant.is_some()).then_some(Self {
+            action,
+            source,
+            target,
+        })
+    }
+
+    /// Releases the action if both logical occupants still own their endpoints.
+    pub fn into_valid_action(
+        self,
+        source_owner: (&MountedBlueprint, &UiTree),
+        target_owner: (&MountedBlueprint, &UiTree),
+    ) -> Option<UiAction> {
+        let (source, target) = Self::endpoints(&self.action, source_owner, target_owner)?;
+        (self.source == source && self.target == target).then_some(self.action)
+    }
+
+    fn endpoints(
+        action: &UiAction,
+        source_owner: (&MountedBlueprint, &UiTree),
+        target_owner: (&MountedBlueprint, &UiTree),
+    ) -> Option<(VirtualDropEndpoint, VirtualDropEndpoint)> {
+        let UiAction::DragEnd {
+            source,
+            destination,
+            surface,
+            ..
+        } = action
+        else {
+            return None;
+        };
+        let source = VirtualDropEndpoint::capture(source_owner, *surface, *source)?;
+        let target =
+            VirtualDropEndpoint::capture(target_owner, destination.surface, destination.target)?;
+        (target.identity == destination.target_identity).then_some((source, target))
+    }
+}
+
+impl VirtualWriteScope {
+    pub fn key(&self) -> &VirtualItemKey {
+        &self.key
+    }
+
+    pub fn source(&self) -> &VirtualFieldSource {
+        &self.source
+    }
+
+    pub fn lease(&self) -> VirtualRowLease {
+        self.lease
+    }
+
+    pub fn path(&self) -> PathId {
+        self.path
+    }
+
+    pub(super) fn matches_action(&self, store: &DataStore, action: &UiAction) -> bool {
+        let UiAction::SetPath {
+            source,
+            path,
+            channel,
+            ..
+        } = action
+        else {
+            return false;
+        };
+        if *source != self.node {
+            return false;
+        }
+        match store.vector_projection(self.path) {
+            Some((base, projected)) => {
+                (*path == base && *channel == Some(projected))
+                    || (*path == self.path && channel.is_none())
+            }
+            None => *path == self.path && channel.is_none(),
+        }
+    }
+}
+
+impl VirtualOccupancy {
+    pub(super) fn write_scope(
+        &self,
+        store: &DataStore,
+        node: NodeId,
+        binding_generation: u64,
+        path: PathId,
+    ) -> Option<VirtualWriteScope> {
+        let source = self
+            .row
+            .fields
+            .iter()
+            .find(|field| field.matches_path(store, path))?;
+        Some(VirtualWriteScope {
+            lease: self.lease,
+            key: self.row.key.clone(),
+            source: source.clone(),
+            node,
+            binding_generation,
+            path,
+        })
+    }
+}
 
 /// Identifies a physical slot within a particular pool lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

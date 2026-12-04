@@ -1,5 +1,6 @@
 mod cascade;
 
+use super::admission::{self, GpuAdmissionBudget};
 pub use cascade::{CascadeDeclarationTrace, CascadePropertyTrace};
 
 use std::sync::{Arc, Weak};
@@ -98,10 +99,22 @@ data_records! {
     [Default] struct SessionResets {
         nodes: FxHashSet<NodeId>, focus: SmallVec<[(SeatId, NodeId); 1]>, reload: bool,
         style_spans: Option<FxHashMap<Span, Span>>, reversing: SmallVec<[NodeId; 4]>,
+        reasons: FxHashMap<NodeId, super::ReloadResetReason>,
+        changed_routes: FxHashSet<NodeId>,
+        choreography: Option<super::choreography::Plan>,
     }
 }
 
 impl MountedNode {
+    fn transparent_reload_container(&self) -> bool {
+        self.identity.ordinal.is_some()
+            && self.tag == "box"
+            && self.presence.is_none()
+            && self.style.part.is_none()
+            && !self.host_container
+            && !self.button_container
+    }
+
     accessors! {
         fn session_compatibility(&self, next: &Self, ancestor_reset: bool, positional: bool, resets: &SessionResets) -> SessionCompatibility = {
             use SessionCompatibility::*;
@@ -111,7 +124,7 @@ impl MountedNode {
                 let span = resets.style_spans.as_ref().and_then(|spans| spans.get(&self.span)).copied().unwrap_or(self.span);
                 self.identity == next.identity && span == next.span
             };
-            if same && !ancestor_reset && self.tag == next.tag && self.writes == next.writes && self.text_edit == next.text_edit {
+            if same && !ancestor_reset && self.tag == next.tag && self.owner == next.owner && self.writes == next.writes && self.text_edit == next.text_edit {
                 Preserve
             } else {
                 Reset
@@ -158,8 +171,28 @@ data_records! { [Default] pub(crate) struct MountChanges {
     selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool, live_binding_parts: Box<[&'static str]>,
     subtree_bindings: FxHashMap<NodeId, SubtreeBindings>,
     presence_changed: SmallVec<[NodeId; 4]>, presence: FxHashMap<NodeId, super::PresenceProperties>,
+    material_layouts: FxHashMap<NodeId, crate::asset::material::MaterialLayoutDigest>,
 } }
 impl MountChanges {
+    pub(super) fn set_material_layout(
+        &mut self,
+        id: NodeId,
+        layout: Option<&crate::asset::material::MaterialLayoutDigest>,
+    ) {
+        if let Some(layout) = layout {
+            self.material_layouts.insert(id, layout.clone());
+        } else {
+            self.material_layouts.remove(&id);
+        }
+    }
+
+    pub(crate) fn material_layout(
+        &self,
+        id: NodeId,
+    ) -> Option<&crate::asset::material::MaterialLayoutDigest> {
+        self.material_layouts.get(&id)
+    }
+
     pub(super) fn set_presence(&mut self, id: NodeId, presence: Option<super::PresenceProperties>) {
         if let Some(presence) = presence {
             self.presence.insert(id, presence);
@@ -219,6 +252,9 @@ impl MountChanges {
     ) -> Option<bool> {
         if let Some(changed) = patch_texture_resource_binding(tree, id, prop, value) {
             return Some(changed);
+        }
+        if prop == "value" && matches!(tree.kind(id), Some(NodeKind::RichText(_))) {
+            return Some(super::rich_text::apply(tree, id, value));
         }
         patch_style_binding(tree, id, self.props(id), prop, value)
     }
@@ -313,6 +349,7 @@ impl MountChanges {
         fn remove(&mut self, id: NodeId, host_container: bool) -> () = {
             self.values.remove(&id);
             self.presence.remove(&id);
+            self.material_layouts.remove(&id);
             self.proposed_parts.remove(&id);
             self.parts_changed.remove(&id);
             self.reordered.remove(&id);
@@ -354,10 +391,15 @@ data_records! {
         virtual_adapters: VirtualAdapters,
         virtual_viewports: FxHashMap<NodeId, (NodeId, ViewportOwner)>,
         virtual_rows: FxHashMap<NodeId, VirtualOccupancy>,
+        virtual_write_generations: SparseSecondaryMap<NodeId, u64>,
         virtual_dirty: bool,
+        reload_impact: Option<super::PatchImpactReport>,
         attachment_handles: FxHashMap<super::attachments::Handle, NodeId>,
         attachment_requests: Vec<(NodeId, super::attachments::Attachment)>,
         decorators: Vec<super::DecoratorAttachment>,
+        portals: super::portal::Runtime,
+        gpu_live: GpuAdmissionBudget,
+        gpu_retained: GpuAdmissionBudget,
     }
 }
 
@@ -374,7 +416,102 @@ impl Drop for MountedBlueprint {
 type PresenceSettlement<'a> =
     dyn FnMut(&mut UiTree, &mut DataStore, &MountedBlueprint, &[NodeId]) + 'a;
 
+#[derive(Default)]
+struct InitialMount {
+    environment: Option<crate::SurfaceEnvironment>,
+    input: Option<(SeatId, Vec<(SmolStr, SeatId)>)>,
+}
+
+enum ApplyMode {
+    Update,
+    Reset,
+    Mount(InitialMount),
+}
+
 impl MountedBlueprint {
+    /// Retires an attachment granted by the host, independently of any source reload.
+    pub fn revoke_host_attachment(
+        &self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        slot: NodeId,
+        child: NodeId,
+    ) -> Result<bool> {
+        self.check_owner(tree, store)?;
+        self.ensure_mounted(store)?;
+        if !self.is_live_node(slot)
+            || self.tag(slot) != Some("host_slot")
+            || self.nodes.contains_key(child)
+            || tree.parent(child) != Some(slot)
+        {
+            return Ok(false);
+        }
+        self.retire_virtual_children(tree, store, &[child]);
+        Ok(tree.remove_subtree(child))
+    }
+
+    /// The last successful source reload's correspondence and session decisions.
+    pub fn reload_impact(&self) -> Option<&super::PatchImpactReport> {
+        self.reload_impact.as_ref()
+    }
+
+    fn publish_reload_impact(
+        &mut self,
+        previous: FxHashMap<NodeId, (Span, super::ReloadEvidence)>,
+        resets: &FxHashMap<NodeId, super::ReloadResetReason>,
+        changed_routes: &FxHashSet<NodeId>,
+    ) {
+        use super::{PatchImpactReport, ReloadDecision, ReloadResources, ReloadSurvivor};
+        let mut entering: Vec<_> = self
+            .live_nodes()
+            .filter(|node| !previous.contains_key(node))
+            .collect();
+        entering.sort_unstable();
+        let mut survivors: Vec<_> = previous
+            .into_iter()
+            .map(|(id, (site, evidence))| {
+                let current = self.is_live_node(id).then_some(id);
+                let decision = if current.is_none() {
+                    ReloadDecision::Remove
+                } else {
+                    resets
+                        .get(&id)
+                        .copied()
+                        .map_or(ReloadDecision::Preserve, ReloadDecision::Reset)
+                };
+                ReloadSurvivor {
+                    previous: id,
+                    current,
+                    site,
+                    current_site: current.map(|node| self.nodes[node].span),
+                    evidence,
+                    decision,
+                    resources: ReloadResources {
+                        retained_state: decision,
+                        editor: decision,
+                        ime: decision,
+                        focus: decision,
+                        capture: decision,
+                        host_children: decision,
+                        presence: decision,
+                        event_route: if decision == ReloadDecision::Preserve
+                            && changed_routes.contains(&id)
+                        {
+                            ReloadDecision::Reset(super::ReloadResetReason::RouteChanged)
+                        } else {
+                            decision
+                        },
+                    },
+                }
+            })
+            .collect();
+        survivors.sort_unstable_by_key(|entry| entry.previous);
+        self.reload_impact = Some(PatchImpactReport {
+            survivors,
+            entering,
+        });
+    }
+
     pub(super) fn bind_visuals(&mut self, tree: &mut UiTree) {
         if let Some(links) = &mut self.links {
             links.bind_visuals(tree);
@@ -495,6 +632,8 @@ impl MountedBlueprint {
         pub(crate) fn sandbox(&self) -> Option<&Sandbox> = self.program.sandbox.as_ref();
         pub fn source_span(&self, id: NodeId) -> Option<Span> = Some(self.nodes.get(id)?.span);
         pub fn decorator_attachments(&self) -> &[super::DecoratorAttachment] = &self.decorators;
+        /// Provides or clears the host-registered domain hit named by a portal opener.
+        pub fn set_portal_domain_hit(&mut self, name: impl Into<SmolStr>, hit: Option<fret_core::behaviors::DomainHit>) -> () = self.portals.set_domain_hit(name.into(), hit);
         /// Whether this node has a lexical subscriber path for the controller output.
         pub fn has_controller_output(&self, id: NodeId, name: &str) -> bool =
             self.controller_output_path(id, name).is_some();
@@ -672,6 +811,21 @@ impl MountedBlueprint {
             UiValue::Object(Arc::new([("value".into(), value.clone())].into())),
         )
     }
+
+    /// Publishes a controller sample after checking the descriptor's linked value type.
+    pub fn publish_typed_controller_output(
+        &self,
+        store: &mut DataStore,
+        id: NodeId,
+        name: &str,
+        value: &UiValue,
+    ) -> bool {
+        self.nodes.get(id).is_some_and(|node| {
+            self.program
+                .native_types
+                .accepts_controller_output(node.span, name, value)
+        }) && self.publish_controller_output(store, id, name, value)
+    }
     pub(super) fn pool_defaults(&self, store: &mut DataStore) -> Option<Box<[(PathId, UiValue)]>> {
         store.pool_defaults(self.token)
     }
@@ -688,13 +842,7 @@ impl MountedBlueprint {
     pub fn hard_reset_state(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<()> {
         self.check_owner(tree, store)?;
         self.ensure_mounted(store)?;
-        self.ensure_root(tree)?;
-        for id in self.live_nodes().chain(std::iter::once(self.root)) {
-            tree.cancel_node_edits(id);
-        }
-        store.cancel_mount_edits(tree, |id| id == self.root || self.nodes.contains_key(id));
-        self.record_session_reset(store);
-        self.apply(tree, store, None, None, true, None)
+        self.apply(tree, store, None, None, ApplyMode::Reset, None)
             .map(|_| ())
             .map_err(|error| self.source().attach_error_source(error.into()))
     }
@@ -774,7 +922,7 @@ impl MountedBlueprint {
     pub fn set_virtual_adapter(
         &mut self,
         id: impl Into<SmolStr>,
-        snapshot: VirtualAdapterSnapshot,
+        snapshot: impl Into<VirtualAdapterSnapshot>,
     ) -> std::result::Result<(), VirtualAdapterError> {
         self.virtual_adapters.insert(id, snapshot)?;
         self.virtual_dirty = true;
@@ -808,6 +956,106 @@ impl MountedBlueprint {
         self.virtual_row_lease(tree, lease.0) == Some(lease)
     }
 
+    /// Captures the current occupant owning an endpoint, such as an editor or drop target.
+    pub fn virtual_row_lease_for_node(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+    ) -> Option<VirtualRowLease> {
+        (tree.id() == self.tree && self.is_live_node(node)).then_some(())?;
+        let root = std::iter::successors(Some(node), |&node| tree.parent(node))
+            .find(|node| self.virtual_rows.contains_key(node))?;
+        self.virtual_row_lease(tree, root)
+    }
+
+    /// Returns the published partition of a mounted cell root.
+    pub fn virtual_cell_region(&self, tree: &UiTree, root: NodeId) -> Option<super::VirtualRegion> {
+        self.virtual_row_lease(tree, root)?;
+        self.virtual_rows.get(&root)?.row.region
+    }
+
+    /// Returns the business key of the current occupant of a retained row or cell root.
+    pub fn virtual_item_key(&self, tree: &UiTree, root: NodeId) -> Option<&super::VirtualItemKey> {
+        self.virtual_row_lease(tree, root)?;
+        Some(&self.virtual_rows.get(&root)?.row.key)
+    }
+
+    /// Stamps a deferred write from a live source inside a virtual row or cell.
+    pub fn virtual_write_scope(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        source: NodeId,
+        path: PathId,
+    ) -> Option<super::VirtualWriteScope> {
+        if store.id() != self.store
+            || tree.id() != self.tree
+            || !self.is_live_node(source)
+            || !self
+                .nodes
+                .get(source)?
+                .writes
+                .iter()
+                .any(|(_, binding)| binding.path == path)
+        {
+            return None;
+        }
+        let lease = self.virtual_row_lease_for_node(tree, source)?;
+        self.virtual_rows.get(&lease.0)?.write_scope(
+            store,
+            source,
+            *self.virtual_write_generations.get(source)?,
+            path,
+        )
+    }
+
+    pub fn accepts_virtual_write_scope(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        source: NodeId,
+        scope: &super::VirtualWriteScope,
+    ) -> bool {
+        self.virtual_write_scope(tree, store, source, scope.path())
+            .as_ref()
+            == Some(scope)
+    }
+
+    /// Captures a host write when draining it, before the source can be rebound.
+    /// Accepts either a raw tree action or a canonical action returned by `DataStore`.
+    pub fn virtual_write_scope_for_action(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        action: &fret_core::UiAction,
+    ) -> Option<super::VirtualWriteScope> {
+        (action.surface().tree == self.tree).then_some(())?;
+        let fret_core::UiAction::SetPath { source, .. } = action else {
+            return None;
+        };
+        self.nodes
+            .get(*source)?
+            .writes
+            .iter()
+            .find_map(|(_, binding)| {
+                self.virtual_write_scope(tree, store, *source, binding.path)
+                    .filter(|scope| scope.matches_action(store, action))
+            })
+    }
+
+    /// Checks a captured action before handing it to the host for deferred application.
+    pub fn accepts_virtual_write_action(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        action: &fret_core::UiAction,
+        scope: &super::VirtualWriteScope,
+    ) -> bool {
+        self.virtual_write_scope_for_action(tree, store, action)
+            .as_ref()
+            == Some(scope)
+    }
+
     /// Delivers changed presence ports before ordinary bindings can replace a closing layer's paint.
     pub fn flush_with_presence(
         &mut self,
@@ -821,7 +1069,22 @@ impl MountedBlueprint {
         }
         self.ensure_root(tree)?;
         let themes = self.next_theme_stack(&self.program, store, &self.theme_overrides);
-        let stats = self.apply(tree, store, None, themes, false, Some(&mut settle))?;
+        let stats = self.apply(
+            tree,
+            store,
+            None,
+            themes,
+            ApplyMode::Update,
+            Some(&mut settle),
+        )?;
+        if store.choreography.contains(self.tree, self.token) {
+            let mut choreography = store.choreography.take(self.tree, self.token);
+            choreography.advance(tree, store.action_interner_mut());
+            for id in choreography.take_released() {
+                self.forget_node(tree, store, id);
+            }
+            store.choreography.put(self.tree, self.token, choreography);
+        }
         self.reap_exits(tree, store);
         Ok(stats)
     }
@@ -854,7 +1117,7 @@ impl MountedBlueprint {
             changed.sort_unstable();
             changed.dedup();
             for &id in &changed {
-                if self.layers.contains_key(&id)
+                if (self.portals.is_portal(id) || self.layers.contains_key(&id))
                     && self
                         .presence_value(store, id)
                         .and_then(|value| value.as_bool())
@@ -1181,7 +1444,8 @@ impl MountedBlueprint {
                 focus_changes.push(id);
                 scope_changed |= FocusConfig::apply_scope(tree, id, values, previous);
             }
-            if self.layers.contains_key(&id)
+            if self.portals.is_portal(id)
+                || self.layers.contains_key(&id)
                 || store
                     .mount_changes(self.token)
                     .and_then(|c| c.prop(id, "layer"))
@@ -1211,7 +1475,7 @@ impl MountedBlueprint {
                 FocusConfig::default().apply(tree, id, &previous);
             }
         }
-        if self.layers.is_empty() && layer_changes.is_empty() {
+        if self.layers.is_empty() && layer_changes.is_empty() && self.portals.is_empty() {
             return revealed;
         }
         let surface = tree.interaction_root(self.root);
@@ -1220,9 +1484,16 @@ impl MountedBlueprint {
         }
         layer_changes.sort_unstable();
         layer_changes.dedup();
+        revealed |= self.portals.release_removed(tree, &self.exit_paint);
         for id in layer_changes {
             revealed |= self.refresh_layer(tree, store, surface, id, opened_popovers);
         }
+        revealed |= self.portals.sync(
+            tree,
+            surface,
+            self.root,
+            store.mount_presentation_seat(self.token),
+        );
         revealed
     }
 
@@ -1237,6 +1508,19 @@ impl MountedBlueprint {
         let values = store
             .mount_changes(self.token)
             .and_then(|changes| changes.values.get(&id));
+        if self.portals.is_portal(id) {
+            if self.layers.remove(&id).is_some() {
+                self.retiring_layers.remove(&id);
+                tree.unregister_layer(id);
+            }
+            if let Some(values) = values {
+                let presence = store
+                    .mount_changes(self.token)
+                    .and_then(|changes| changes.presence_property(id));
+                self.portals.configure(tree, surface, id, values, presence);
+            }
+            return false;
+        }
         let request = values.and_then(|values| {
             LayerRequest::read(
                 tree,
@@ -1460,7 +1744,7 @@ impl MountedBlueprint {
             self.ensure_mounted(store)?;
             let overrides: Box<[_]> = names.into_iter().collect();
             if let Some(themes) = self.next_theme_stack(&self.program, store, &overrides) {
-                self.apply(tree, store, None, Some(themes), false, None)?;
+                self.apply(tree, store, None, Some(themes), ApplyMode::Update, None)?;
             }
             self.theme_overrides = overrides;
             Ok(())
@@ -1472,7 +1756,10 @@ impl MountedBlueprint {
             if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() || tree.kind(id).is_none() { return false; }
             let Some(node) = self.nodes.get_mut(id) else { return false };
             let prop = canonical_property(&node.tag, property);
-            if prop == "visual-from" { return false; }
+            if prop == "visual-from" || prop == "material" && self.program.native_types.material_layout(&node.tag).is_some() { return false; }
+            if self.program.source.native && self.program.sandbox.is_some()
+                && value.as_ref().is_some_and(|value| !admission::override_fits(prop, value))
+            { return false; }
             let position = node.active.iter().position(|Property(name, ..)| name == prop);
             match (position, value.map(PropertyValue::Literal)) {
                 (Some(i), Some(value)) if node.active[i].1 != value => node.active[i].1 = value,
@@ -1515,8 +1802,10 @@ impl MountedBlueprint {
         };
         fn apply(&mut self, tree: &mut UiTree, store: &mut DataStore,
             replacement: Option<(Arc<CompiledModule>, &FxHashSet<SmolStr>)>, themes: Option<ThemeStack>,
-            reset_state: bool, mut presence: Option<&mut PresenceSettlement<'_>>) -> Checked<FlushStats> = {
+            mode: ApplyMode, mut presence: Option<&mut PresenceSettlement<'_>>) -> Checked<FlushStats> = {
             self.ensure_root(tree)?;
+            let reset_state = matches!(mode, ApplyMode::Reset);
+            let initial = match mode { ApplyMode::Mount(initial) => Some(initial), _ => None };
             let current_program = Arc::clone(&self.program);
             let program = replacement.as_ref().map_or(&current_program, |(program, _)| program);
             let interaction_limits = replacement.is_some().then(|| program.sandbox.as_ref())
@@ -1525,29 +1814,33 @@ impl MountedBlueprint {
                 tree.check_mount_interaction_limits(self.root, limits.max_overlays, limits.max_timers)
                     .map_err(mount_limit_issue)?;
             }
-            if replacement.is_some() {
+            if replacement.is_some() && initial.is_none() {
                 program.validate_input_roles(&self.template, |role| store.has_input_role(self.token, role))?;
-            }
-            if program.symbols.entries().any(|(_, _, name)| name == crate::value::INPUT_DEVICE_PATH || name == crate::value::REDUCED_MOTION_PATH || name.starts_with("$input.")) {
-                store.register_mount_input(tree, self.token, self.surface, SeatId::PRIMARY, &[]);
-            }
-            if replacement.is_some() && program.uses_surface_environment() {
-                store.register_surface_environment(tree, self.surface);
             }
             let style_spans = replacement.as_ref().and_then(|(next, writes)| {
                 writes.is_empty().then(|| style_patch(&self.program.source, &next.source)).flatten()
             });
+            let prior = replacement.is_some().then(|| self.nodes.iter()
+                .filter(|(id, _)| self.is_live_node(*id)).map(|(id, node)| (id, (node.span, super::ReloadEvidence {
+                    key: tree.key(id).map(SmolStr::new),
+                    handle: node.style.selector_id.clone(),
+                    instance: node.owner,
+                    ordinal: node.identity.ordinal,
+                }))).collect());
             if !self.nodes.is_empty() && program.sandbox.is_none()
                 && self.program.sandbox.is_none() && !program.style_links() && !self.program.style_links()
+                && program.choreography.is_empty() && self.program.choreography.is_empty()
                 && !self.virtual_dirty
                 && !store.mount_changes(self.token).is_some_and(|changes| changes.structural_dirty)
             {
                 let theme_only = themes.is_some() && replacement.is_none() && program.sites.is_none()
                     && !store.has_structural_reads(self.token) && store.mount_sources_mut(self.token).scoped_tokens.is_empty();
-                if presence.is_none() && !program.source.native && !self.program.source.native
+                if presence.is_none() && program.source.native == self.program.source.native
                     && (style_spans.is_some() || theme_only)
                 {
-                    return self.apply_styles(tree, store, replacement.map(|(program, _)| program), themes, style_spans);
+                    let stats = self.apply_styles(tree, store, replacement.map(|(program, _)| program), themes, style_spans)?;
+                    if let Some(prior) = prior { self.publish_reload_impact(prior, &FxHashMap::default(), &FxHashSet::default()); }
+                    return Ok(stats);
                 }
             }
             let namespace = &self.namespace;
@@ -1560,7 +1853,18 @@ impl MountedBlueprint {
                 || !sources.scoped_tokens.is_empty()
                 || program.rules(names).next().is_some();
             let completed_deferred = self.deferred_presence.iter().any(|&id| !tree.pseudo_state(id).contains(PseudoState::EXITING));
-            let prepared = store.transaction(self.token, |store| {
+            let prepared = store.prepare_mount(self.token, |store| {
+                if let Some(initial) = &initial {
+                    if let Some(environment) = initial.environment {
+                        store.set_surface_environment(tree, self.surface, environment);
+                    }
+                    if let Some((seat, roles)) = &initial.input {
+                        store.register_mount_input(tree, self.token, self.surface, *seat, roles);
+                    }
+                }
+                stage_projections(program, tree, store, self.token, self.surface);
+                let initial_themes = initial.as_ref().and_then(|_| self.next_theme_stack(program, store, &[]));
+                let next_themes = initial_themes.as_deref().unwrap_or(next_themes);
                 store.sync_mount_input(tree);
                 store.sync_localizer();
                 let tokens = (themes.is_some() || replacement.is_some())
@@ -1597,48 +1901,94 @@ impl MountedBlueprint {
                     }
                 }
                 let keymap = replacement.is_some().then(|| program.build_keymap(expansion.store)).transpose()?;
+                let mut retained = self.retained_gpu(tree);
                 let desired = if rebuild {
                     let template = program.template(&self.template, Span::default())?;
                     let mut root = Scope::default();
                     if program.sites.is_some() {
                         let instance = self.root_instance();
                         root.instance = Some(instance);
+                        expansion.root_owner = root.instance;
                         expansion.instances.set_owner(instance, &self.template);
                         expansion.previous_instances = Some(&self.instances);
                     }
                     let nodes = expansion.root_children(root, template, &self.template)?;
                     super::validation::validate_candidate_parts(program, &nodes)?;
+                    cascade::validate_visual_subscribers(program, &nodes, semantics::VisualLink::source)?;
+                    if program.source.native {
+                        super::validation::validate_effect_ownership(program, expansion.store, &nodes)?;
+                        super::portal::validate_candidate(&nodes)?;
+                    }
                     self.preflight_virtual_owners(tree)?;
+                    let player = expansion.store.choreography.take(self.tree, self.token);
+                    let choreography = player.prepare(tree, &mut expansion, self.root, &self.nodes, &nodes, replacement.is_some());
+                    expansion.store.choreography.put(self.tree, self.token, player);
+                    let choreography = choreography?;
+                    let may_retain = self.nodes.keys().any(|id| self.is_live_node(id) && tree.can_retain_exit(id))
+                        || choreography.as_ref().is_some_and(|plan| !plan.retiring_roots.is_empty());
+                    if may_retain { retained = retained.combine(self.gpu_live, Span::default())?; }
                     let retired_tokens: Vec<_> = sources.scoped_tokens
                         .difference(&expansion.scoped_tokens)
                         .copied()
                         .collect();
                     derived += expansion.finish_theme_tokens(&retired_tokens)?;
+                    let (gpu, overlays) = admission::preflight_gpu(program, &nodes, next_themes, retained)?;
+                    if let Some(sandbox) = &program.sandbox && program.source.native {
+                        self.preflight_overlays(tree, sandbox.policy.limits.max_overlays, overlays)?;
+                    }
+                    let total = gpu.combine(retained, Span::default())?;
+                    admission::check_surface(program, total, tree, expansion.store, self.surface)?;
+                    expansion.store.check_gpu_reservation(self.token, tree, self.surface, total)?;
                     for &id in &retired_tokens { expansion.store.reset_source(id); }
                     sources.scoped_tokens = expansion.scoped_tokens;
                     Some((
                         nodes, expansion.watched, expansion.watched_rows,
-                        expansion.has_links, expansion.instances, expansion.root_theme, retired_tokens,
+                        expansion.has_links, expansion.instances, expansion.root_theme, retired_tokens, gpu, choreography,
                     ))
-                } else { None };
+                } else {
+                    let total = self.gpu_live.combine(retained, Span::default())?;
+                    admission::check_surface(program, total, tree, expansion.store, self.surface)?;
+                    expansion.store.check_gpu_reservation(self.token, tree, self.surface, total)?;
+                    None
+                };
                 if let Some(defs) = definitions { sources.definitions = defs; }
                 if let Some(tokens) = tokens { sources.tokens = tokens; }
-                Ok((desired, derived, keymap))
+                Ok((desired, derived, keymap, initial_themes, retained))
             });
             *store.mount_sources_mut(self.token) = sources;
-            let (desired, derived, keymap) = prepared?;
+            let ((desired, derived, keymap, initial_themes, retained), notifications) = prepared?;
+            Ok(store.publish_mount(self.token, self.tree, notifications, |store| {
+            if reset_state {
+                for id in self.live_nodes().chain(std::iter::once(self.root)) {
+                    tree.cancel_node_edits(id);
+                }
+                store.cancel_mount_edits(tree, |id| id == self.root || self.nodes.contains_key(id));
+                self.record_session_reset(store);
+            }
+            if initial.is_some() {
+                self.root = tree.spawn(NodeKind::Box, NodeStyle::default().with(|style| {
+                    style.pointer_filter = fret_core::PointerFilter::IgnoreSelf;
+                }));
+                if self.surface == NodeId::default() {
+                    self.surface = self.root;
+                    store.publish_mount_surface(self.tree, self.token, self.root);
+                }
+                tree.set_command_scope_owner(self.root, Arc::downgrade(&self.lifetime));
+            }
             if let Some(limits) = interaction_limits {
                 tree.set_mount_interaction_limits(self.root, Arc::downgrade(&self.lifetime), limits.max_overlays, limits.max_timers)
-                    .map_err(mount_limit_issue)?;
+                    .expect("prepared mount interaction limits");
             }
             self.refresh_retired_layers(tree, store);
             let (mut presence_stats, reversing) = presence.as_deref_mut().map_or_else(Default::default, |settle| self.settle_presence(tree, store, settle));
-            if let Some(themes) = themes { self.themes = themes; }
+            if let Some(themes) = initial_themes.or(themes) { self.themes = themes; }
             store.sync_tree_language(tree);
-            let Some((desired, watched, watched_rows, has_links, instances, root_theme, retired_tokens)) = desired else {
+            let Some((desired, watched, watched_rows, has_links, instances, root_theme, retired_tokens, gpu, choreography)) = desired else {
                 if let Some(settle) = presence && !reversing.is_empty() { settle(tree, store, self, &reversing); }
                 presence_stats.accumulate(self.flush_changes(tree, store, derived));
-                return Ok(presence_stats);
+                self.gpu_retained = retained;
+                store.publish_gpu_reservation(self.token, tree.interaction_root(self.surface), self.gpu_admission_budget());
+                return presence_stats;
             };
             store.watch(self.token, watched);
             store.watch_rows(self.token, watched_rows);
@@ -1661,10 +2011,11 @@ impl MountedBlueprint {
                 self.dormant_children.remove(&id);
                 self.virtual_viewports.remove(&id);
                 self.virtual_rows.remove(&id);
+                self.virtual_write_generations.remove(id);
                 false
             });
             let mut resets = SessionResets {
-                reload: replacement.is_some() && style_spans.is_none(), style_spans, reversing: reversing.clone(), ..Default::default()
+                reload: replacement.is_some() && style_spans.is_none(), style_spans, reversing: reversing.clone(), choreography, ..Default::default()
             };
             if has_links { self.links.get_or_insert_with(Box::default); }
             if let Some(links) = &mut self.links {
@@ -1673,7 +2024,8 @@ impl MountedBlueprint {
             let candidate = Arc::clone(program);
             self.attachment_handles.clear();
             self.attachment_requests.clear();
-            self.reconcile(tree, store, self.root, (&candidate, desired), (false, false), &mut resets)?;
+            self.portals.begin_rebuild();
+            self.reconcile(tree, store, self.root, (&candidate, desired), (false, false), &mut resets);
             let previous_decorators = std::mem::take(&mut self.decorators);
             self.decorators.extend(self.attachment_requests.drain(..).filter_map(|(decorator, attachment)| {
                 Some(super::DecoratorAttachment {
@@ -1708,7 +2060,7 @@ impl MountedBlueprint {
             if let Some(links) = &mut self.links {
                 links.finish(tree, store.mount_changes_mut(self.token));
             }
-            if let Some((program, _)) = replacement { self.program = program; }
+            if let Some((program, _)) = &replacement { self.program = Arc::clone(program); }
             if let Some(settle) = presence && !reversing.is_empty() { settle(tree, store, self, &reversing); }
             presence_stats.accumulate(self.flush_changes(tree, store, derived));
             for (seat, id) in resets.focus {
@@ -1717,12 +2069,25 @@ impl MountedBlueprint {
             }
             let changes = store.mount_changes_mut(self.token);
             if changes.track_changes {
-                for id in resets.nodes {
+                for &id in &resets.nodes {
                     if changes.pending.get(&id) != Some(&Change::Spawned) { changes.sessions_reset.insert(id); }
                 }
             }
+            if let Some(prior) = prior { self.publish_reload_impact(prior, &resets.reasons, &resets.changed_routes); }
             self.refresh_selectors(tree, store);
-            Ok(presence_stats)
+            if let Some(plan) = resets.choreography {
+                let mut choreography = store.choreography.take(self.tree, self.token);
+                choreography.commit(tree, store.action_interner_mut(), self.root, plan);
+                for id in choreography.take_released() {
+                    self.forget_node(tree, store, id);
+                }
+                store.choreography.put(self.tree, self.token, choreography);
+            }
+            self.gpu_live = gpu;
+            self.gpu_retained = if self.has_retained_paint(tree) { retained } else { GpuAdmissionBudget::default() };
+            store.publish_gpu_reservation(self.token, tree.interaction_root(self.surface), self.gpu_admission_budget());
+            presence_stats
+            }))
         };
     }
     fn apply_styles(
@@ -1736,7 +2101,8 @@ impl MountedBlueprint {
         let program = replacement.as_ref().unwrap_or(&self.program);
         let next_themes = themes.as_deref().unwrap_or(&self.themes);
         let mut sources = std::mem::take(store.mount_sources_mut(self.token));
-        let result = store.transaction(self.token, |store| {
+        let result = store.prepare_mount(self.token, |store| {
+            stage_projections(program, tree, store, self.token, self.surface);
             store.sync_mount_input(tree);
             store.sync_localizer();
             let tokens =
@@ -1774,6 +2140,14 @@ impl MountedBlueprint {
                     Some((tree, id)),
                 )?;
                 rules.keep_attached(&node.rules, &node.tag, &next, Some((tree, id)));
+                if program.source.native {
+                    super::validation::validate_private_geometry(
+                        program,
+                        expansion.store,
+                        node,
+                        rules.props.iter(),
+                    )?;
+                }
                 if node.style != next
                     || node.rules != rules
                     || node
@@ -1806,75 +2180,136 @@ impl MountedBlueprint {
             Ok((changed, derived))
         });
         *store.mount_sources_mut(self.token) = sources;
-        let (changed, derived) = result?;
-        if let Some(program) = replacement {
-            let changes = store.mount_changes_mut(self.token);
-            changes.selector_attrs = Arc::clone(&program.selector_attrs);
-            changes.rtl_rules = program.rtl_rules;
-            self.program = program;
-        }
-        if let Some(themes) = themes {
-            self.themes = themes;
-        }
-        store.sync_tree_language(tree);
-        if let Some(spans) = spans.as_ref() {
-            for (id, node) in &mut self.nodes {
-                if let Some(&span) = spans.get(&node.span) {
-                    node.span = span;
-                    if (!self.program.source.native || tree.authored_semantics(id).is_some())
-                        && let Ok(mut node) = tree.node_mut(id)
-                    {
-                        node.set_source_span(span);
+        let ((changed, derived), notifications) = result?;
+        Ok(
+            store.publish_mount(self.token, self.tree, notifications, |store| {
+                if let Some(program) = replacement {
+                    let changes = store.mount_changes_mut(self.token);
+                    changes.selector_attrs = Arc::clone(&program.selector_attrs);
+                    changes.rtl_rules = program.rtl_rules;
+                    self.program = program;
+                }
+                if let Some(themes) = themes {
+                    self.themes = themes;
+                }
+                store.sync_tree_language(tree);
+                if let Some(spans) = spans.as_ref() {
+                    for (id, node) in &mut self.nodes {
+                        if let Some(&span) = spans.get(&node.span) {
+                            node.span = span;
+                            if (!self.program.source.native
+                                || tree.authored_semantics(id).is_some())
+                                && let Ok(mut node) = tree.node_mut(id)
+                            {
+                                node.set_source_span(span);
+                            }
+                        }
+                        for property in &mut node.props {
+                            if let Some(span) = property.2.as_ref().and_then(|span| spans.get(span))
+                            {
+                                property.2 = Some(*span);
+                            }
+                            if let PropertyValue::Declaration(entries, _) = &mut property.1
+                                && entries.iter().any(|entry| spans.contains_key(&entry.span))
+                            {
+                                *entries = entries
+                                    .iter()
+                                    .cloned()
+                                    .map(|mut entry| {
+                                        entry.span =
+                                            spans.get(&entry.span).copied().unwrap_or(entry.span);
+                                        entry
+                                    })
+                                    .collect();
+                            }
+                        }
                     }
                 }
-                for property in &mut node.props {
-                    if let Some(span) = property.2.as_ref().and_then(|span| spans.get(span)) {
-                        property.2 = Some(*span);
+                for (id, state, rules) in changed {
+                    let node = &mut self.nodes[id];
+                    let changed = node.rules != rules;
+                    if node.style.part != state.part {
+                        let changes = store.mount_changes_mut(self.token);
+                        changes.part_changed(id);
+                        changes.proposed_parts.remove(&id);
+                        changes.publish_binding(
+                            id,
+                            "part",
+                            &state.part.as_deref().map_or(UiValue::Null, UiValue::from),
+                            false,
+                        );
                     }
-                    if let PropertyValue::Declaration(entries, _) = &mut property.1
-                        && entries.iter().any(|entry| spans.contains_key(&entry.span))
-                    {
-                        *entries = entries
-                            .iter()
-                            .cloned()
-                            .map(|mut entry| {
-                                entry.span = spans.get(&entry.span).copied().unwrap_or(entry.span);
-                                entry
-                            })
-                            .collect();
+                    node.style = state;
+                    node.rules = rules;
+                    if changed {
+                        refresh_node(
+                            tree,
+                            store,
+                            id,
+                            node,
+                            (self.token, &self.program),
+                            false,
+                            &mut [],
+                        );
                     }
                 }
-            }
+                self.flush_changes(tree, store, derived)
+            }),
+        )
+    }
+
+    /// The latest per-mount paint reservation for restricted Native content.
+    pub fn gpu_admission_budget(&self) -> GpuAdmissionBudget {
+        // Both parts have been checked together before publication.
+        self.gpu_live
+            .combine(self.gpu_retained, Span::default())
+            .expect("admitted paint reservation")
+    }
+
+    fn has_retained_paint(&self, tree: &UiTree) -> bool {
+        !self.exit_paint.is_empty()
+            || !self.retiring_layers.is_empty()
+            || !self.deferred_presence.is_empty()
+            || tree.layers().paint_order().any(|layer| {
+                self.nodes.contains_key(layer.root)
+                    && tree.pseudo_state(layer.root).contains(PseudoState::EXITING)
+            })
+    }
+
+    fn retained_gpu(&self, tree: &UiTree) -> GpuAdmissionBudget {
+        if self.has_retained_paint(tree) {
+            self.gpu_retained
+        } else {
+            GpuAdmissionBudget::default()
         }
-        for (id, state, rules) in changed {
-            let node = &mut self.nodes[id];
-            let changed = node.rules != rules;
-            if node.style.part != state.part {
-                let changes = store.mount_changes_mut(self.token);
-                changes.part_changed(id);
-                changes.proposed_parts.remove(&id);
-                changes.publish_binding(
-                    id,
-                    "part",
-                    &state.part.as_deref().map_or(UiValue::Null, UiValue::from),
-                    false,
-                );
-            }
-            node.style = state;
-            node.rules = rules;
-            if changed {
-                refresh_node(
-                    tree,
-                    store,
-                    id,
-                    node,
-                    (self.token, &self.program),
-                    false,
-                    &mut [],
-                );
-            }
+    }
+
+    fn preflight_overlays(&self, tree: &UiTree, limit: usize, candidate: usize) -> Checked<()> {
+        if candidate == 0 || self.root == NodeId::default() {
+            return Ok(());
         }
-        Ok(self.flush_changes(tree, store, derived))
+        // Credit active authored slots against candidate demand. The core limit
+        // check accounts for all other reservations by their recorded mount.
+        let authored = if self.program.sandbox.is_some() {
+            tree.layers()
+                .paint_order()
+                .filter(|layer| {
+                    let root = layer.root;
+                    self.is_live_node(root)
+                        && tree.same_interaction_mount(root, self.root)
+                        && !tree.pseudo_state(root).contains(PseudoState::EXITING)
+                        && (matches!(self.layers.get(&root), Some(Some(LayerRequest::Open(..))))
+                            || self.portals.is_portal(root))
+                })
+                .count()
+        } else {
+            0
+        };
+        let extra = candidate.saturating_sub(authored);
+        let over_limit = || crate::SandboxLimit::Overlays.issue(limit, Span::default());
+        let headroom = limit.checked_sub(extra).ok_or_else(over_limit)?;
+        tree.check_mount_interaction_limits(self.root, headroom, usize::MAX)
+            .map_err(|_| over_limit())
     }
 
     fn preflight_virtual_owners(&self, tree: &UiTree) -> Result<()> {
@@ -1910,6 +2345,94 @@ impl MountedBlueprint {
         Ok(())
     }
 
+    fn match_shifted_containers(
+        &self,
+        tree: &UiTree,
+        old: &[NodeId],
+        next: &[Desired],
+    ) -> Vec<Option<usize>> {
+        use super::Identity;
+
+        type Witness = (Identity, SmolStr, Option<InstanceId>);
+        fn record(
+            entries: &mut FxHashMap<Witness, Option<usize>>,
+            node: &MountedNode,
+            owner: Option<InstanceId>,
+            index: usize,
+        ) {
+            entries
+                .entry((node.identity.clone(), node.tag.clone(), owner))
+                .and_modify(|previous| {
+                    if *previous != Some(index) {
+                        *previous = None;
+                    }
+                })
+                .or_insert(Some(index));
+        }
+
+        let mut before = FxHashMap::default();
+        for (index, &id) in old.iter().enumerate() {
+            if !self.nodes[id].transparent_reload_container() || self.exit_paint.contains(&id) {
+                continue;
+            }
+            let owner = self.nodes[id].owner;
+            let mut pending = SmallVec::<[NodeId; 8]>::from_slice(tree.children(id));
+            while let Some(child) = pending.pop() {
+                let Some(node) = self.nodes.get(child) else {
+                    continue;
+                };
+                if node.owner != owner || self.exit_paint.contains(&child) {
+                    continue;
+                }
+                if node.identity.ordinal.is_none() {
+                    record(&mut before, node, owner, index);
+                } else if node.transparent_reload_container() {
+                    pending.extend_from_slice(tree.children(child));
+                }
+            }
+        }
+
+        let mut after = FxHashMap::default();
+        for (index, item) in next.iter().enumerate() {
+            if !item.node.transparent_reload_container() {
+                continue;
+            }
+            let owner = item.node.owner;
+            let mut pending = SmallVec::<[&Desired; 8]>::from_iter(&item.children);
+            while let Some(child) = pending.pop() {
+                if child.node.owner != owner {
+                    continue;
+                }
+                if child.node.identity.ordinal.is_none() {
+                    record(&mut after, &child.node, owner, index);
+                } else if child.node.transparent_reload_container() {
+                    pending.extend(&child.children);
+                }
+            }
+        }
+
+        let mut candidates = vec![None; next.len()];
+        let mut reverse = vec![None; old.len()];
+        let mut conflicts = FxHashSet::default();
+        for (witness, next_index) in after {
+            if let (Some(next_index), Some(Some(old_index))) = (next_index, before.get(&witness)) {
+                let old_index = *old_index;
+                let previous = candidates[next_index].replace(old_index);
+                let following = reverse[old_index].replace(next_index);
+                if previous.is_some_and(|other| other != old_index) {
+                    conflicts.insert(next_index);
+                }
+                if let Some(other) = following.filter(|other| *other != next_index) {
+                    conflicts.extend([other, next_index]);
+                }
+            }
+        }
+        for index in conflicts {
+            candidates[index] = None;
+        }
+        candidates
+    }
+
     fn reconcile(
         &mut self,
         tree: &mut UiTree,
@@ -1918,11 +2441,11 @@ impl MountedBlueprint {
         (program, desired): (&Arc<CompiledModule>, Vec<Desired>),
         (ancestor_reset, virtual_subtree): (bool, bool),
         resets: &mut SessionResets,
-    ) -> std::result::Result<(), PatchError> {
-        tree.kind(parent).ok_or(PatchError::MissingNode(parent))?;
+    ) {
+        debug_assert!(tree.kind(parent).is_some());
         let children = tree.children(parent);
         if children.is_empty() && desired.is_empty() {
-            return Ok(());
+            return;
         }
         let mut old: SmallVec<[NodeId; 16]> = children
             .iter()
@@ -1930,6 +2453,17 @@ impl MountedBlueprint {
             .filter(|id| self.nodes.contains_key(*id))
             .collect();
         let has_external = old.len() != children.len();
+        let mut held = SmallVec::<[NodeId; 4]>::new();
+        old.retain(|&mut id| {
+            let retiring = store.choreography.holds(self.tree, self.token, id);
+            if retiring {
+                held.push(id);
+            }
+            !retiring
+        });
+        let shifted = (program.source.native && resets.reload && !ancestor_reset)
+            .then(|| self.match_shifted_containers(tree, &old, &desired));
+        let reserved: FxHashSet<_> = shifted.iter().flatten().flatten().copied().collect();
         let prefix = old
             .iter()
             .zip(&desired)
@@ -1950,11 +2484,11 @@ impl MountedBlueprint {
                 .collect();
             for (index, &id) in old.iter().enumerate().rev() {
                 if let Some(occupancy) = self.virtual_rows.get(&id)
-                    && occupancy.row.fixed
+                    && occupancy.row.reusable
                     && !wanted.contains(occupancy.row.as_ref())
                 {
                     recycled
-                        .entry(occupancy.row.slot_class())
+                        .entry((occupancy.row.slot_class(), self.nodes[id].tag.clone()))
                         .or_default()
                         .push(index);
                 }
@@ -1963,23 +2497,39 @@ impl MountedBlueprint {
         let mut next = SmallVec::<[NodeId; 16]>::with_capacity(desired.len());
         for (index, mut item) in desired.into_iter().enumerate() {
             let mut node = item.node;
-            let mut previous = (index < prefix)
-                .then_some(index)
-                .or_else(|| keys.remove(&node.identity))
+            let witnessed_container = shifted.as_ref().and_then(|shifted| shifted[index]);
+            let mut previous = witnessed_container
+                .or_else(|| {
+                    (index < prefix)
+                        .then_some(index)
+                        .or_else(|| keys.remove(&node.identity))
+                        .filter(|old_index| !reserved.contains(old_index))
+                })
                 .filter(|&i| {
-                    self.nodes
-                        .get(old[i])
-                        .is_some_and(|old| old.tag != "host_slot" || node.tag == "host_slot")
+                    self.nodes.get(old[i]).is_some_and(|old| {
+                        (old.tag != "host_slot" || node.tag == "host_slot")
+                            && (!program.source.native
+                                || !resets.reload
+                                || old
+                                    .style
+                                    .selector_id
+                                    .as_ref()
+                                    .zip(node.style.selector_id.as_ref())
+                                    .is_none_or(|(previous, current)| previous == current))
+                    })
                 });
             let mut recycled_slot = false;
             if previous.is_none()
                 && let Some(row) = &item.virtual_row
-                && row.fixed
-                && let Some(slots) = recycled.get_mut(&row.slot_class())
+                && row.reusable
+                && let Some(slots) = recycled.get_mut(&(row.slot_class(), node.tag.clone()))
             {
-                previous = slots
-                    .pop()
-                    .filter(|&slot| self.nodes[old[slot]].tag == node.tag);
+                while let Some(slot) = slots.pop() {
+                    if old[slot] != NodeId::default() {
+                        previous = Some(slot);
+                        break;
+                    }
+                }
                 recycled_slot = previous.is_some();
             }
             let spawned = previous.is_none();
@@ -1990,15 +2540,25 @@ impl MountedBlueprint {
                 if resumed {
                     tree.cancel_exit(id);
                 }
-                if recycled_slot {
+                let prior_occupant = self.virtual_rows.get(&id).map(|old| old.row.as_ref());
+                let next_occupant = item.virtual_row.as_deref();
+                let row_rebound = recycled_slot || prior_occupant != next_occupant;
+                let row_source_changed = prior_occupant
+                    .zip(next_occupant)
+                    .is_some_and(|(old, row)| old.fields != row.fields);
+                if row_rebound || row_source_changed {
                     self.retire_virtual_children(tree, store, &[id]);
+                }
+                if row_rebound {
                     tree.rotate_semantic_ids(id);
                     if let Some(key) = item.public_key.as_ref() {
                         tree.node_mut(id)
-                            .and_then(|mut node| node.set_key(key.clone()))?;
+                            .and_then(|mut node| node.set_key(key.clone()))
+                            .expect("recycled child is live");
                     }
                 }
-                reset = recycled_slot
+                reset = row_source_changed
+                    || row_rebound
                     || self.nodes[id].session_compatibility(
                         &node,
                         ancestor_reset,
@@ -2007,6 +2567,28 @@ impl MountedBlueprint {
                     ) == SessionCompatibility::Reset
                     || resumed;
                 if reset {
+                    if resets.reload {
+                        let old = &self.nodes[id];
+                        let owner_unproved = old.identity.ordinal.is_some()
+                            && !item.children.is_empty()
+                            && witnessed_container.is_none();
+                        let reason = if ancestor_reset
+                            || row_rebound
+                            || old.tag != node.tag
+                            || old.owner != node.owner
+                            || owner_unproved
+                        {
+                            super::ReloadResetReason::OwnerBoundaryReset
+                        } else if old.writes != node.writes
+                            || old.text_edit != node.text_edit
+                            || resumed
+                        {
+                            super::ReloadResetReason::RouteChanged
+                        } else {
+                            super::ReloadResetReason::ContainerShift
+                        };
+                        resets.reasons.insert(id, reason);
+                    }
                     let focused: SmallVec<[_; 1]> = tree
                         .focused_seats()
                         .filter(|&(_, focus)| focus == id)
@@ -2028,18 +2610,28 @@ impl MountedBlueprint {
                 store
                     .mount_changes_mut(self.token)
                     .record(id, Change::Spawned);
-                tree.append_child(parent, id)?;
+                tree.append_child(parent, id)
+                    .expect("fresh child and live parent");
                 if let Some(key) = item.public_key.as_ref() {
                     tree.node_mut(id)
-                        .and_then(|mut node| node.set_key(key.clone()))?;
+                        .and_then(|mut node| node.set_key(key.clone()))
+                        .expect("spawned child is live");
                 }
                 id
             };
+            if self.portals.register(id, item.portal_endpoint.take()) {
+                store
+                    .mount_changes_mut(self.token)
+                    .configuration
+                    .insert(id, false);
+            }
             if let Some(row) = item.virtual_row.take() {
                 let lease = self
                     .virtual_rows
                     .get(&id)
-                    .filter(|occupancy| occupancy.row == row)
+                    .filter(|occupancy| {
+                        !reset && occupancy.row == row && occupancy.row.fields == row.fields
+                    })
                     .map_or_else(
                         || VirtualRowLease(id, next_id()),
                         |occupancy| occupancy.lease,
@@ -2063,6 +2655,18 @@ impl MountedBlueprint {
                     self.remove(tree, store, root);
                 }
                 resets.nodes.insert(id);
+                if resets.reload {
+                    resets
+                        .reasons
+                        .insert(id, super::ReloadResetReason::OwnerBoundaryReset);
+                }
+            }
+            if let Some((plan, site)) = resets
+                .choreography
+                .as_mut()
+                .zip(item.choreography_site.as_ref())
+            {
+                plan.bind(site, id);
             }
             let was_exiting = self.exit_paint.remove(&id);
             if was_exiting {
@@ -2082,6 +2686,14 @@ impl MountedBlueprint {
                     .extend(endpoint.handles.into_iter().map(|handle| (handle, id)));
                 self.attachment_requests
                     .extend(endpoint.attachment.map(|attachment| (id, attachment)));
+            }
+            let virtual_subtree = virtual_subtree || self.virtual_rows.contains_key(&id);
+            if virtual_subtree && !node.writes.is_empty() {
+                if reset || !self.virtual_write_generations.contains_key(id) {
+                    self.virtual_write_generations.insert(id, next_id());
+                }
+            } else {
+                self.virtual_write_generations.remove(id);
             }
             let old = self.nodes.insert(id, node);
             let node = &mut self.nodes[id];
@@ -2106,7 +2718,7 @@ impl MountedBlueprint {
                 node,
                 old.as_ref(),
                 store.mount_changes_mut(self.token),
-            )?;
+            );
             sync_event(tree, id, &node.event, old.as_ref().map(|old| &old.event));
             let authored_route_changed = store.install_events(
                 tree,
@@ -2117,6 +2729,9 @@ impl MountedBlueprint {
                 reset,
             );
             if authored_route_changed || old.as_ref().is_some_and(|old| old.event != node.event) {
+                if resets.reload && old.is_some() {
+                    resets.changed_routes.insert(id);
+                }
                 store.mount_changes_mut(self.token).changed(id);
             }
             let changed = old.is_none_or(|old| {
@@ -2168,7 +2783,8 @@ impl MountedBlueprint {
                 let mut semantics = tree.authored_semantics(id).cloned().unwrap_or_default();
                 semantics.role = fret_core::semantics::SemanticsRole::Button;
                 tree.node_mut(id)
-                    .and_then(|mut node| node.set_semantics(Some(semantics)))?;
+                    .and_then(|mut node| node.set_semantics(Some(semantics)))
+                    .expect("reconciled button is live");
             }
             if self.layers.contains_key(&id)
                 || self.drag_rules.contains_key(&id)
@@ -2207,15 +2823,20 @@ impl MountedBlueprint {
             {
                 self.deferred_presence.insert(id);
             } else {
-                let virtual_subtree = virtual_subtree || self.virtual_rows.contains_key(&id);
                 self.reconcile(
                     tree,
                     store,
                     id,
                     (program, children),
-                    (reset, virtual_subtree),
+                    (
+                        reset
+                            && !(program.source.native
+                                && resets.reasons.get(&id)
+                                    == Some(&super::ReloadResetReason::ContainerShift)),
+                        virtual_subtree,
+                    ),
                     resets,
-                )?;
+                );
             }
             next.push(id);
         }
@@ -2226,16 +2847,25 @@ impl MountedBlueprint {
             {
                 self.retire_virtual_children(tree, store, &[id]);
                 self.remove(tree, store, id);
+            } else if resets
+                .choreography
+                .as_ref()
+                .is_some_and(|plan| plan.retiring_roots.contains(&id))
+            {
+                super::choreography::freeze(tree, id);
+                self.retire_exit_subtree(tree, store, id, true);
+                next.push(id);
             } else if self.exiting.contains(&id) {
                 next.push(id);
             } else if tree.start_branch_exit(id) {
                 self.exiting.insert(id);
-                self.retire_exit_subtree(tree, store, id);
+                self.retire_exit_subtree(tree, store, id, false);
                 next.push(id);
             } else {
                 self.remove_completed_exit(tree, store, id);
             }
         }
+        next.extend(held);
         if has_external {
             let authored = |id| self.nodes.contains_key(id);
             let children = tree.children(parent).iter().copied();
@@ -2263,9 +2893,9 @@ impl MountedBlueprint {
                     changes.reordered.insert(parent);
                 }
             }
-            tree.reorder_children(parent, &next)?;
+            tree.reorder_children(parent, &next)
+                .expect("reconcile orders existing children exactly once");
         }
-        Ok(())
     }
 
     fn retire_virtual_children(&self, tree: &mut UiTree, store: &mut DataStore, roots: &[NodeId]) {
@@ -2283,14 +2913,23 @@ impl MountedBlueprint {
         store.cancel_mount_edits(tree, |id| retiring.contains(&id));
     }
 
-    fn retire_exit_subtree(&mut self, tree: &mut UiTree, store: &mut DataStore, root: NodeId) {
+    fn retire_exit_subtree(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        root: NodeId,
+        choreographed: bool,
+    ) {
         let mut pending: SmallVec<[NodeId; 16]> = smallvec![root];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(tree.children(id));
             let Some(node) = self.nodes.get_mut(id) else {
                 continue;
             };
-            if id == root && node.sync_selector_states(tree, id, tree.pseudo_state(id)) {
+            if !choreographed
+                && id == root
+                && node.sync_selector_states(tree, id, tree.pseudo_state(id))
+            {
                 refresh_node(
                     tree,
                     store,
@@ -2319,48 +2958,55 @@ impl MountedBlueprint {
             changes.proposed_parts.remove(&id);
             changes.semantics.remove(&id);
             store.unsubscribe_node(tree.id(), id);
-            if id == root {
+            if !choreographed && id == root {
                 store.retain_exit_handlers(tree, id, &self.lifetime);
             } else {
                 store.retire_node_events(tree, id);
             }
-            node.event
-                .actions
-                .retain(|(event, _)| id == root && super::events::is_exit_completion(event));
+            node.event.actions.retain(|(event, _)| {
+                !choreographed && id == root && super::events::is_exit_completion(event)
+            });
             tree.set_event_actions(id, &node.event.actions);
             tree.set_write_bindings(id, &[]);
         }
-        tree.finish_exit_transition(root);
+        if !choreographed {
+            tree.finish_exit_transition(root);
+        }
     }
 
     fn remove(&mut self, tree: &mut UiTree, store: &mut DataStore, root: NodeId) {
         let mut nodes: SmallVec<[NodeId; 16]> = smallvec![root];
         while let Some(id) = nodes.pop() {
             nodes.extend_from_slice(tree.children(id));
-            self.layers.remove(&id);
-            self.retiring_layers.remove(&id);
-            self.drag_rules.remove(&id);
-            self.focus_rules.remove(&id);
-            self.key_contexts.remove(&id);
-            self.exiting.remove(&id);
-            self.exit_paint.remove(&id);
-            self.deferred_presence.remove(&id);
-            self.dormant_children.remove(&id);
-            self.virtual_viewports.remove(&id);
-            self.virtual_rows.remove(&id);
-            self.node_instances.remove(id);
-            if let Some(links) = &mut self.links {
-                links.unregister(tree, id);
-            }
-            if let Some(node) = self.nodes.remove(id) {
-                store
-                    .mount_changes_mut(self.token)
-                    .remove(id, node.host_container);
-            }
-            store.unsubscribe_node(tree.id(), id);
-            store.events.remove(&(tree.id(), id));
+            self.forget_node(tree, store, id);
         }
         let _ = tree.remove_subtree(root);
+    }
+
+    fn forget_node(&mut self, tree: &mut UiTree, store: &mut DataStore, id: NodeId) {
+        self.layers.remove(&id);
+        self.retiring_layers.remove(&id);
+        self.drag_rules.remove(&id);
+        self.focus_rules.remove(&id);
+        self.key_contexts.remove(&id);
+        self.exiting.remove(&id);
+        self.exit_paint.remove(&id);
+        self.deferred_presence.remove(&id);
+        self.dormant_children.remove(&id);
+        self.virtual_viewports.remove(&id);
+        self.virtual_rows.remove(&id);
+        self.virtual_write_generations.remove(id);
+        self.node_instances.remove(id);
+        if let Some(links) = &mut self.links {
+            links.unregister(tree, id);
+        }
+        if let Some(node) = self.nodes.remove(id) {
+            store
+                .mount_changes_mut(self.token)
+                .remove(id, node.host_container);
+        }
+        store.unsubscribe_node(tree.id(), id);
+        store.events.remove(&(tree.id(), id));
     }
 }
 
@@ -2398,6 +3044,10 @@ accessors! {
     };
     fn mount_compiled(tree: &mut UiTree, store: &mut DataStore, program: Arc<CompiledModule>,
         template: &str, options: MountOptions, virtual_adapters: VirtualAdapters) -> Checked<MountedBlueprint> = {
+        if program.portable_expressions && let Some(sandbox) = &program.sandbox {
+            Span::default().ensure(options.namespace.as_ref() == Some(&sandbox.namespace), "compiled IR mount namespace does not match its grant")?;
+            sandbox.validate_module(&program, store, template)?;
+        }
         if !program.is_entry_template(template) {
             return Err(invalid(Span::default(), format!("unknown template `{template}`")).into());
         }
@@ -2421,22 +3071,18 @@ accessors! {
         changes.track_changes = options.track_changes;
         changes.live_binding_parts = program.custom_tags.iter().flat_map(|tag| tag.parts())
             .filter_map(|part| part.live_bindings.then_some(part.name)).collect();
-        let root = tree.spawn(NodeKind::Box, NodeStyle::default().with(|style| {
-            style.pointer_filter = fret_core::PointerFilter::IgnoreSelf;
-        }));
-        let surface = match options.environment {
-            super::EnvironmentScope::Surface => root,
-            super::EnvironmentScope::Shared(surface) => surface,
-            super::EnvironmentScope::Initial(environment) => {
-                store.set_surface_environment(tree, root, environment);
-                root
-            }
+        let (surface, environment) = match options.environment {
+            super::EnvironmentScope::Surface => (NodeId::default(), None),
+            super::EnvironmentScope::Shared(surface) => (surface, None),
+            super::EnvironmentScope::Initial(environment) => (NodeId::default(), Some(environment)),
         };
-        if options.presentation_seat != SeatId::PRIMARY || !options.input_roles.is_empty() {
-            store.register_mount_input(tree, token, surface, options.presentation_seat, &options.input_roles);
-        }
+        let initial = InitialMount {
+            environment,
+            input: (options.presentation_seat != SeatId::PRIMARY || !options.input_roles.is_empty())
+                .then_some((options.presentation_seat, options.input_roles)),
+        };
         let mut mounted = MountedBlueprint {
-            tree: tree.id(), store: store.id(), root, surface, template: template.into(), namespace,
+            tree: tree.id(), store: store.id(), root: NodeId::default(), surface, template: template.into(), namespace,
             program: Arc::clone(&program),
             nodes: SparseSecondaryMap::new(), token, themes: ThemeStack::new(), theme_overrides: Box::default(), links: None, dropped_mounts,
             layers: FxHashMap::default(), layer_surface: None, rtl: tree.root_direction().is_rtl(), exiting: FxHashSet::default(), retiring_layers: FxHashSet::default(), exit_paint: FxHashSet::default(), deferred_presence: FxHashSet::default(), focus_rules: FxHashMap::default(), drag_rules: FxHashMap::default(),
@@ -2447,16 +3093,19 @@ accessors! {
             virtual_adapters,
             virtual_viewports: FxHashMap::default(),
             virtual_rows: FxHashMap::default(),
+            virtual_write_generations: SparseSecondaryMap::new(),
             virtual_dirty: false,
+            reload_impact: None,
             attachment_handles: FxHashMap::default(),
             attachment_requests: Vec::new(),
             decorators: Vec::new(),
+            portals: super::portal::Runtime::default(),
+            gpu_live: GpuAdmissionBudget::default(),
+            gpu_retained: GpuAdmissionBudget::default(),
             lifetime: Arc::new(()),
         };
-        let themes = mounted.next_theme_stack(&program, store, &[]);
-        tree.set_command_scope_owner(root, Arc::downgrade(&mounted.lifetime));
-        if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), themes, false, None) {
-            mounted.unmount(tree, store);
+        if let Err(error) = mounted.apply(tree, store, Some((program, &FxHashSet::default())), None, ApplyMode::Mount(initial), None) {
+            store.remove_mount(token);
             return Err(error);
         }
         Ok(mounted)
@@ -2471,8 +3120,27 @@ accessors! {
         program.check_entry_context(&mounted.template)?;
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, &mounted.template)?; }
         let themes = mounted.next_theme_stack(&program, store, &mounted.theme_overrides);
-        mounted.apply(tree, store, Some((program, writes)), themes, false, None).map(|_| ())
+        mounted.apply(tree, store, Some((program, writes)), themes, ApplyMode::Update, None).map(|_| ())
     };
+}
+
+fn stage_projections(
+    program: &CompiledModule,
+    tree: &UiTree,
+    store: &mut DataStore,
+    token: MountToken,
+    surface: NodeId,
+) {
+    if program.symbols.entries().any(|(_, _, name)| {
+        name == crate::value::INPUT_DEVICE_PATH
+            || name == crate::value::REDUCED_MOTION_PATH
+            || name.starts_with("$input.")
+    }) {
+        store.register_mount_input(tree, token, surface, SeatId::PRIMARY, &[]);
+    }
+    if program.uses_surface_environment() {
+        store.register_surface_environment(tree, surface);
+    }
 }
 
 fn seed_tag_semantics(
@@ -2482,9 +3150,9 @@ fn seed_tag_semantics(
     node: &MountedNode,
     previous: Option<&MountedNode>,
     changes: &mut MountChanges,
-) -> std::result::Result<(), fret_core::TreeError> {
+) {
     if previous.is_some_and(|previous| previous.tag == node.tag) {
-        return Ok(());
+        return;
     }
     let defaults = program.tag_semantics(&node.tag);
     if defaults.is_none()
@@ -2492,20 +3160,21 @@ fn seed_tag_semantics(
             .and_then(|old| program.tag_semantics(&old.tag))
             .is_none()
     {
-        return Ok(());
+        return;
     }
     let mut semantics = defaults.map_or_else(SemanticsNode::default, |make| make());
     semantics.source_span = Some(node.span);
     if node.event.confirmation {
         semantics.flags.insert(SemanticsFlags::CONFIRM_REQUIRED);
     }
-    tree.node_mut(id)?.set_semantics(Some(semantics))?;
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_semantics(Some(semantics)))
+        .expect("reconciled node is live");
     for field in SemanticProperty::ALL {
         if changes.prop(id, field.name()).is_some() {
             changes.mark_semantics(id, field);
         }
     }
-    Ok(())
 }
 
 fn sync_event(tree: &mut UiTree, id: NodeId, event: &EventConfig, old: Option<&EventConfig>) {

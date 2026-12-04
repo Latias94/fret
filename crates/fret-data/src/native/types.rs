@@ -45,6 +45,8 @@ pub(crate) struct TypeGraph {
     facts: FxHashMap<(u32, SmolStr), (FactId, TypeId)>,
     domains: FxHashMap<(SourceSpan, SmolStr), NativeMatchDomain>,
     patterns: FxHashMap<SourceSpan, NativePattern>,
+    material_layouts: FxHashMap<SmolStr, crate::asset::material::MaterialLayoutDigest>,
+    controller_outputs: FxHashMap<(SourceSpan, SmolStr), TypeId>,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +78,24 @@ impl LinkedType {
 }
 
 impl TypeGraph {
+    pub(crate) fn accepts_controller_output(
+        &self,
+        span: SourceSpan,
+        name: &str,
+        value: &UiValue,
+    ) -> bool {
+        self.controller_outputs
+            .get(&(span, name.into()))
+            .is_some_and(|&ty| self.accepts(ty, value, 0))
+    }
+
+    pub(crate) fn material_layout(
+        &self,
+        tag: &str,
+    ) -> Option<&crate::asset::material::MaterialLayoutDigest> {
+        self.material_layouts.get(tag)
+    }
+
     pub(crate) fn event_codec(&self, span: SourceSpan) -> Option<crate::action_wire::NativeCodec> {
         self.event_codecs.get(&span).copied()
     }
@@ -102,6 +122,10 @@ impl TypeGraph {
 
     pub(crate) fn pattern(&self, span: SourceSpan) -> Option<&NativePattern> {
         self.patterns.get(&span)
+    }
+
+    pub(crate) fn choreography_domain(&self, span: SourceSpan) -> Option<NativeMatchDomain> {
+        self.domain(*self.declarations.get(&span)?)
     }
 
     pub(crate) fn match_domain(
@@ -356,7 +380,8 @@ impl TypeGraph {
                 Members::Enum(_) => self.accepts_variant(id, values.iter(), values.len(), next),
             },
             (Type::Consensus(_), UiValue::Object(values)) => {
-                self.accepts_variant(id, values.iter(), values.len(), next)
+                values.get("Same") != Some(&UiValue::Null)
+                    && self.accepts_variant(id, values.iter(), values.len(), next)
             }
             (Type::Nominal(_) | Type::Consensus(_), UiValue::Str(name)) => {
                 self.case(id, name) == Some(None)
@@ -404,11 +429,63 @@ struct Linker {
     tag_parts: FxHashMap<SmolStr, Vec<String>>,
     tag_uniforms: FxHashMap<SmolStr, Vec<crate::schema::UniformDescriptor>>,
     tag_arguments: FxHashMap<SmolStr, TagArguments>,
+    adapters: FxHashMap<SmolStr, crate::schema::AdapterDescriptor>,
+    cells: FxHashMap<TypeId, TypeId>,
+    cell_region: Option<TypeId>,
     tag_outputs: FxHashMap<SmolStr, Vec<crate::schema::OutputDescriptor>>,
     exported_tokens: FxHashMap<(u32, SmolStr), TypeId>,
 }
 
 impl Linker {
+    fn virtual_region(&mut self) -> TypeId {
+        if let Some(region) = self.cell_region {
+            return region;
+        }
+        use crate::patch::VirtualRegion::{Body, ColumnHeader, Corner, RowHeader};
+        let index = self.graph.nominal.len();
+        self.graph.nominal.push((
+            "VirtualRegion".into(),
+            Members::Enum(
+                [Corner, ColumnHeader, RowHeader, Body]
+                    .into_iter()
+                    .map(|region| (region.name().into(), None))
+                    .collect(),
+            ),
+        ));
+        let region = self.intern(Type::Nominal(index));
+        self.cell_region = Some(region);
+        region
+    }
+
+    fn virtual_cell(&mut self, value: TypeId) -> TypeId {
+        if let Some(&cell) = self.cells.get(&value) {
+            return cell;
+        }
+        let region = self.virtual_region();
+        let key = self.intern(Type::RowKey);
+        let index_ty = self.intern(Type::Scalar("Int".into(), ValueKind::I64));
+        let index = self.graph.nominal.len();
+        self.graph.nominal.push((
+            "VirtualCell".into(),
+            Members::Struct(
+                [
+                    ("row_key", key),
+                    ("col_key", key),
+                    ("row_index", index_ty),
+                    ("col_index", index_ty),
+                    ("region", region),
+                    ("value", value),
+                ]
+                .into_iter()
+                .map(|(name, ty)| (name.into(), ty, true))
+                .collect(),
+            ),
+        ));
+        let cell = self.intern(Type::Nominal(index));
+        self.cells.insert(value, cell);
+        cell
+    }
+
     fn intern(&mut self, ty: Type) -> TypeId {
         *self.interned.entry(ty).or_insert_with_key(|ty| {
             let id = TypeId(self.graph.types.len());
@@ -509,10 +586,19 @@ impl Linker {
                         _ => Type::Action(Some(arg)),
                     }
                 }
+                ("VirtualCell", [arg]) => {
+                    let value = self.read_syntax(scope, arg)?;
+                    let cell = self.virtual_cell(value);
+                    self.graph.types[cell.0].clone()
+                }
+                ("VirtualRegion", []) => {
+                    let region = self.virtual_region();
+                    self.graph.types[region.0].clone()
+                }
                 ("Value" | "Any", []) => Type::Value,
                 ("RowKey", []) => Type::RowKey,
                 ("Action", []) => Type::Action(None),
-                ("List" | "Map" | "Consensus" | "Action", _) => {
+                ("List" | "Map" | "Consensus" | "Action" | "VirtualCell", _) => {
                     return Err(invalid(
                         scope,
                         format!("invalid type arguments for `{name}`"),
@@ -574,6 +660,57 @@ fn scalar(name: &str) -> Option<ValueKind> {
         "Object" => ValueKind::Object,
         _ => return None,
     })
+}
+
+pub(crate) fn portable_link(source: &UiBlueprint) -> Parsed<Arc<TypeGraph>> {
+    let mut linker = Linker::default();
+    for node in &source.declarations {
+        if !matches!(
+            node.tag.as_str(),
+            "extern" | "state" | "computed" | "action"
+        ) {
+            continue;
+        }
+        let Some(entry) = node.prop("@type") else {
+            node.span
+                .ensure(node.tag == "action", "IR declaration is missing its type")?;
+            continue;
+        };
+        let spelling = entry.require_text("invalid IR type")?;
+        let nullable = spelling.ends_with('?');
+        let name = spelling.trim_end_matches('?');
+        let kind = need(scalar(name), entry.span, "unsupported portable type")?;
+        let mut id = linker.intern(Type::Scalar(name.into(), kind));
+        if nullable {
+            id = linker.intern(Type::Nullable(id));
+        }
+        let (storage, _) = linker.graph.storage(id);
+        if node.tag == "extern" {
+            node.span.ensure(
+                node.arg(1).and_then(Entry::as_str) == Some(storage)
+                    && node.prop("@nullable").is_some() == nullable,
+                "IR extern metadata does not match its type",
+            )?;
+        } else if matches!(node.tag.as_str(), "state" | "computed") {
+            let expected = if nullable {
+                format!("{storage}?")
+            } else {
+                storage.to_owned()
+            };
+            node.span.ensure(
+                node.text("type") == Some(&expected),
+                "IR state metadata does not match its type",
+            )?;
+        }
+        if let Some(codec) = node.text("@codec") {
+            node.span.ensure(
+                crate::action_wire::NativeCodec::named(codec).is_some(),
+                "unknown IR declaration codec",
+            )?;
+        }
+        linker.graph.declarations.insert(node.span, id);
+    }
+    Ok(Arc::new(linker.graph))
 }
 
 fn verify_acyclic(graph: &TypeGraph, span: SourceSpan) -> Parsed<()> {
@@ -859,9 +996,31 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
         let authored = tag.authoring_descriptor();
         let explicit = authored.is_some();
         let descriptor = authored.unwrap_or_else(|| tag.descriptor("fret", 1, tag.tag));
+        let layout = explicit
+            .then(|| {
+                crate::asset::material::MaterialLayoutDigest::from_uniforms(
+                    &descriptor.material_uniforms,
+                )
+                .map_err(|error| invalid(SourceSpan::default(), error.to_string()))
+            })
+            .transpose()?;
         if !descriptor.material_uniforms.is_empty() {
             crate::schema::validate_descriptor(&descriptor)
                 .map_err(|error| invalid(SourceSpan::default(), error.to_string()))?;
+        }
+        if !descriptor.adapters.is_empty() {
+            let span = SourceSpan::default();
+            crate::schema::validate_descriptor(&descriptor)
+                .map_err(|error| invalid(span, error.to_string()))?;
+            for adapter in &descriptor.adapters {
+                span.ensure(
+                    linker
+                        .adapters
+                        .insert(adapter.id.as_str().into(), adapter.clone())
+                        .is_none(),
+                    "duplicate virtual adapter descriptor ID",
+                )?;
+            }
         }
         let outputs: Vec<_> = descriptor
             .outputs
@@ -878,6 +1037,12 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
             .into_iter()
             .filter(|spelling| tag.matches_name(spelling))
         {
+            if let Some(layout) = &layout {
+                linker
+                    .graph
+                    .material_layouts
+                    .insert(spelling.into(), layout.clone());
+            }
             if explicit {
                 linker
                     .tag_arguments
@@ -1003,11 +1168,20 @@ fn literal(span: SourceSpan, name: Option<&str>, value: impl Into<UiValue>) -> E
     }
 }
 
+fn value_branches(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
+    let conditional = node.kind() == K::TernaryExpr;
+    expressions(node)
+        .skip(1)
+        .filter(move |_| conditional)
+        .chain(children(node, K::ValueArm).filter_map(|arm| expressions(&arm).next()))
+}
+
 type Locals = FxHashMap<SmolStr, TypeId>;
 
 struct TagArguments {
     positional: Option<SmolStr>,
     aliases: FxHashMap<SmolStr, SmolStr>,
+    readonly_ports: FxHashMap<SmolStr, String>,
 }
 
 impl From<&crate::schema::TagDescriptor> for TagArguments {
@@ -1022,6 +1196,22 @@ impl From<&crate::schema::TagDescriptor> for TagArguments {
                         .aliases
                         .iter()
                         .map(|alias| (alias.as_str().into(), property.key.as_str().into()))
+                })
+                .collect(),
+            readonly_ports: descriptor
+                .ports
+                .iter()
+                .filter(|port| {
+                    port.phase == crate::schema::PortPhase::Value && port.request.is_none()
+                })
+                .filter_map(|port| {
+                    let property = descriptor.effective_property(&port.property)?;
+                    let kind = if property.nullable {
+                        format!("{}?", property.kind)
+                    } else {
+                        property.kind.clone()
+                    };
+                    Some((port.property.as_str().into(), kind))
                 })
                 .collect(),
         }
@@ -1174,7 +1364,14 @@ impl Linker {
             } else {
                 let mut outputs = Locals::default();
                 for output in self.tag_outputs.get(&node.tag).cloned().unwrap_or_default() {
-                    outputs.insert(output.key.into(), self.read(node.span, &output.kind)?);
+                    let ty = self.read(node.span, &output.kind)?;
+                    let key = SmolStr::from(output.key);
+                    if output.owner == crate::schema::OutputOwner::Controller {
+                        self.graph
+                            .controller_outputs
+                            .insert((node.span, key.clone()), ty);
+                    }
+                    outputs.insert(key, ty);
                 }
                 outputs
             };
@@ -1266,6 +1463,19 @@ impl Linker {
         control: Option<&str>,
     ) -> Parsed<()> {
         let node_tag = node.tag.clone();
+        if node_tag == "@choreography" {
+            let entry = need(
+                node.prop("observe"),
+                node.span,
+                "missing choreography observation",
+            )?;
+            let ty = need(
+                self.infer_entry(entry, scope),
+                entry.span,
+                "expected a finite enum observation",
+            )?;
+            self.graph.declarations.insert(node.span, ty);
+        }
         let child_control = if self.tag_parts.contains_key(&node_tag) {
             Some(node_tag.as_str())
         } else {
@@ -1367,6 +1577,8 @@ impl Linker {
                     kind => kind,
                 };
                 Some(self.read(entry.span, kind)?)
+            } else if node.tag == "@choreography" && field == "observe" {
+                declared
             } else if node.tag == "emit" && field == "arg" {
                 emit_payload
             } else if let Some(fact) = field.strip_prefix("@fact:") {
@@ -1385,6 +1597,17 @@ impl Linker {
                 )
             } else if node.tag.starts_with('$') && entry.name.is_none() && position == 0 {
                 declared
+            } else if let Some(kind) = self
+                .tag_arguments
+                .get(&node.tag)
+                .and_then(|arguments| arguments.readonly_ports.get(parameter_name(field)))
+                .cloned()
+            {
+                entry.span.ensure(
+                    !field.starts_with("bind:"),
+                    "descriptor input port is read-only",
+                )?;
+                Some(self.read(entry.span, &kind)?)
             } else if let Some(callee) = callee {
                 if entry.name.is_some() && entry.annotation.as_deref() != Some("@native-pack:") {
                     callee.get(parameter_name(field)).copied()
@@ -1495,6 +1718,26 @@ impl Linker {
             if let Some(name) = node.text("@index") {
                 let int = self.intern(Type::Scalar("Int".into(), ValueKind::I64));
                 locals.insert(name.into(), int);
+            }
+        }
+        if let Some(id) = node.text("@virtual-adapter")
+            && let Some(adapter) = self.adapters.get(id).cloned()
+            && let Some(payload) = adapter.row_type.as_deref().or(adapter.cell_type.as_deref())
+        {
+            let ty = self.read(node.span, payload)?;
+            self.graph.declarations.insert(node.span, ty);
+            if node.tag == "virtual-for" {
+                let item = need(node.text("item"), node.span, "missing virtual item binding")?;
+                let ty = if adapter.dimensions == 2 {
+                    self.virtual_cell(ty)
+                } else {
+                    ty
+                };
+                locals.insert(item.into(), ty);
+                if let Some(index) = node.text("@index") {
+                    let int = self.intern(Type::Scalar("Int".into(), ValueKind::I64));
+                    locals.insert(index.into(), int);
+                }
             }
         }
         if node.tag == "slot" && node.prop("merge-props").is_none() {
@@ -1667,6 +1910,13 @@ impl Linker {
                 })
             }
             K::ParenExpr => self.infer_expr(span, &expressions(expr).next()?, scope),
+            K::TernaryExpr | K::MatchExpr => {
+                let mut results = value_branches(expr);
+                let first = self.infer_expr(span, &results.next()?, scope)?;
+                results
+                    .all(|result| self.infer_expr(span, &result, scope) == Some(first))
+                    .then_some(first)
+            }
             K::LiteralExpr | K::PrefixExpr => {
                 let value = crate::expr::native_leaf_literal(expr).ok()??;
                 self.infer_entry(&literal(span, None, value), scope)
@@ -1698,6 +1948,15 @@ impl Linker {
 
     fn check_entry(&mut self, entry: &mut Entry, expected: TypeId, scope: &Locals) -> Parsed<()> {
         if let Some(value) = entry.literal() {
+            if let Type::Action(Some(payload)) = self.graph.types[self.graph.nonnull(expected).0]
+                && let Some(name) = value.as_str()
+                && let Some(declared) = self.action_signatures.get(name)
+            {
+                entry.span.ensure(
+                    *declared == Some(payload),
+                    "action signature does not match its declared type",
+                )?;
+            }
             return entry.span.ensure(
                 self.graph.accepts(expected, &value, 0),
                 "value does not match its declared type",
@@ -1755,6 +2014,12 @@ impl Linker {
             )?;
         }
         match expr.kind() {
+            K::TernaryExpr | K::MatchExpr if self.graph.has_cases(expected) => {
+                for result in value_branches(expr) {
+                    self.check_expr(span, &result, expected, scope, edits)?;
+                }
+                Ok(None)
+            }
             K::ListExpr => {
                 let Type::List(item) = self.graph.types[base.0] else {
                     span.ensure(
@@ -1869,6 +2134,12 @@ impl Linker {
                     }
                     (Some(ty), [value], K::CallExpr) => {
                         let payload = self.check_expr(span, value, ty, scope, edits)?;
+                        span.ensure(
+                            case != "Same"
+                                || !matches!(self.graph.types[base.0], Type::Consensus(_))
+                                || payload != Some(UiValue::Null),
+                            "Consensus::Same requires a non-null payload",
+                        )?;
                         if let Some(payload) = payload {
                             Ok(Some(UiValue::Object(
                                 std::collections::BTreeMap::from([(case.into(), payload)]).into(),

@@ -31,6 +31,7 @@ pub(crate) struct ValueSlots<'a> {
     values: &'a [UiValue],
     interner: Option<&'a PathInterner>,
     staged: Option<&'a FxHashMap<PathId, UiValue>>,
+    slots: Option<&'a [crate::store::PathState]>,
 }
 
 impl<'a> ValueSlots<'a> {
@@ -39,14 +40,20 @@ impl<'a> ValueSlots<'a> {
             values,
             interner: None,
             staged: None,
+            slots: None,
         }
     }
 
-    pub(crate) fn interned(interner: &'a PathInterner, values: &'a [UiValue]) -> Self {
+    pub(crate) fn interned(
+        interner: &'a PathInterner,
+        values: &'a [UiValue],
+        slots: &'a [crate::store::PathState],
+    ) -> Self {
         Self {
             values,
             interner: Some(interner),
             staged: None,
+            slots: Some(slots),
         }
     }
 
@@ -64,6 +71,20 @@ impl<'a> ValueSlots<'a> {
     pub(crate) fn with_staged(mut self, staged: &'a FxHashMap<PathId, UiValue>) -> Self {
         self.staged = Some(staged);
         self
+    }
+
+    pub(crate) fn read(self, path: PathId) -> Result<&'a UiValue, crate::expr::EvalError> {
+        if let Some(value) = self.staged.and_then(|staged| staged.get(&path)) {
+            return Ok(value);
+        }
+        if let Some(fault) = self
+            .interner
+            .and_then(|interner| interner.index(path))
+            .and_then(|index| self.slots?.get(index)?.fault)
+        {
+            return Err(crate::expr::EvalError::Arithmetic(fault));
+        }
+        Ok(value_at(self, path))
     }
 }
 

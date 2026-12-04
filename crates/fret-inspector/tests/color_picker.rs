@@ -107,6 +107,8 @@ impl Skin {
                 &mut response,
             )
             .unwrap();
+        self.store
+            .resolve_authored_events(&mut self.tree, |_, _, _| false);
         let actions: Vec<_> = self.tree.drain_actions().collect();
         for action in actions {
             if !self

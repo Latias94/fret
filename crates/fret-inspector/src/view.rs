@@ -15,10 +15,11 @@ pub struct GroupId(pub SmolStr);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReasonId(pub SmolStr);
 
-/// Agreement over every selected target. A present `Null` is a value with its own consensus.
+/// Agreement over every selected target. Uniform null is represented by `SameNull`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Consensus<T> {
     Same(T),
+    SameNull,
     Mixed,
     Unavailable(ReasonId),
 }
@@ -42,6 +43,15 @@ impl<T: PartialEq> Consensus<T> {
             Self::Mixed
         } else {
             Self::Same(first)
+        }
+    }
+}
+
+impl Consensus<UiValue> {
+    fn reflect(values: impl IntoIterator<Item = Result<UiValue, ReasonId>>) -> Self {
+        match Self::agree(values) {
+            Self::Same(UiValue::Null) => Self::SameNull,
+            consensus => consensus,
         }
     }
 }
@@ -219,16 +229,21 @@ impl FieldSnapshot {
                 .samples
                 .iter()
                 .find_map(|sample| sample.read_only.clone()),
-            value: self.consensus(Clone::clone),
+            value: Consensus::reflect(self.samples.iter().map(|sample| sample.value.clone())),
             channels: payload_kind(&self.meta.kind)
                 .channels()
                 .iter()
                 .map(|meta| ChannelView {
                     channel: meta.channel,
                     label: meta.label,
-                    value: Consensus::agree(self.samples.iter().map(|sample| {
-                        component(sample.value.as_ref().map_err(Clone::clone)?, meta.channel)
-                            .ok_or_else(|| ReasonId("channel.unavailable".into()))
+                    value: Consensus::reflect(self.samples.iter().map(|sample| {
+                        let value = sample.value.as_ref().map_err(Clone::clone)?;
+                        if *value == UiValue::Null {
+                            Ok(UiValue::Null)
+                        } else {
+                            component(value, meta.channel)
+                                .ok_or_else(|| ReasonId("channel.unavailable".into()))
+                        }
                     })),
                     draft: draft(Some(meta.channel)),
                 })

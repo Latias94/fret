@@ -3,7 +3,7 @@
 use crate::{
     i18n::{L10nRequest, Localizer},
     macros::{accessors, data_records},
-    value::{PathId, UiValue, ValueKey, ValueKind, ValueSlots, value_at},
+    value::{PathId, UiValue, ValueKey, ValueKind, ValueSlots},
 };
 use CompiledExpr::{Direct, Format, Localize, StackOps};
 use UiValue::{Bool, F64, I64, Null, Str, U64};
@@ -25,6 +25,7 @@ mod native;
 mod ops;
 mod parser;
 mod path;
+pub(crate) mod wire;
 
 pub use native::{
     NativeCatalogSignature, NativeEnumCase, NativeExprOptions, NativeLocalization,
@@ -125,6 +126,7 @@ pub struct LocalizeArgs {
     domain: Option<SmolStr>,
     context: Option<SmolStr>,
     has_plural: bool,
+    inline_count: usize,
     native_range: Option<(u32, u32)>,
 }
 
@@ -137,6 +139,7 @@ pub struct LocalizationCall<'a> {
     pub names: &'a [SmolStr],
     pub has_context: bool,
     pub has_plural: bool,
+    pub inline_count: usize,
     /// Absolute UTF-8 byte offsets (start, exclusive end) for a Native call.
     pub native_range: Option<(u32, u32)>,
 }
@@ -264,6 +267,32 @@ impl CompiledExpr {
             None,
             usize::MAX,
         )
+        .map_err(|error| match error {
+            EvalError::Arithmetic(_) => EvalError::InvalidNativeOperand,
+            error => error,
+        })
+    }
+
+    /// Evaluates a Native expression while preserving nulls and domain faults.
+    /// Resource limits and invalid runtime operands remain errors outside recovery.
+    pub fn evaluate_outcome(
+        &self,
+        values: &[UiValue],
+        localizer: Option<&dyn Localizer>,
+        scratch: &mut EvalScratch,
+    ) -> Result<EvalOutcome, EvalError> {
+        match self.evaluate_limited(
+            ValueSlots::dense(values),
+            localizer,
+            scratch,
+            None,
+            usize::MAX,
+        ) {
+            Ok(Null) => Ok(EvalOutcome::Null),
+            Ok(value) => Ok(EvalOutcome::Value(value)),
+            Err(EvalError::Arithmetic(fault)) => Ok(EvalOutcome::Fault(fault)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Compiles one expression using declaration-aware paths.
@@ -381,6 +410,7 @@ impl CompiledExpr {
                     names: &args.program.names,
                     has_context: args.context.is_some(),
                     has_plural: args.has_plural,
+                    inline_count: args.inline_count,
                     native_range: args.native_range,
                 });
                 &args.program.ops
@@ -470,7 +500,7 @@ impl CompiledExpr {
         .map(|ty| ty.kind)
     }
 
-    fn infer_type(
+    pub(crate) fn infer_type(
         &self,
         declared_type: &mut impl FnMut(PathId) -> Option<NativeValueType>,
         native: bool,
@@ -712,6 +742,7 @@ impl CompiledExpr {
                     domain: args.domain.clone(),
                     context: args.context.clone(),
                     has_plural: args.has_plural,
+                    inline_count: args.inline_count,
                     native_range: args.native_range,
                 }),
                 fallback: fallback.clone(),
@@ -811,6 +842,8 @@ impl ScanCost {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EvalError {
+    #[error("{0}")]
+    Arithmetic(EvalFault),
     #[error("expression exceeded the string byte limit")]
     StringLimit,
     #[error("unsigned operand cannot be represented exactly as binary64")]
@@ -819,6 +852,25 @@ pub enum EvalError {
     InvalidNativeOperand,
     #[error("expression exceeded the Native list scan limit")]
     ListScanLimit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EvalOutcome {
+    Value(UiValue),
+    Null,
+    Fault(EvalFault),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EvalFault {
+    #[error("division or remainder by zero")]
+    ZeroDivisor,
+    #[error("integer arithmetic overflow")]
+    IntegerOverflow,
+    #[error("nonfinite arithmetic result")]
+    NonFinite,
+    #[error("inverted clamp bounds")]
+    InvertedClamp,
 }
 
 impl From<fmt::Error> for EvalError {
@@ -850,7 +902,7 @@ impl EvalScratch {
         let text_base = self.text.len();
         let end = append_end.unwrap_or(text_base.saturating_add(inputs.max_bytes));
         match expr {
-            Direct(path) => return Ok(value_at(inputs.values, *path).clone()),
+            Direct(path) => return Ok(inputs.values.read(*path)?.clone()),
             StackOps(code) => {
                 let stack_base = self.stack.len();
                 self.run(&code.0.ops, inputs)?;
@@ -877,31 +929,52 @@ impl EvalScratch {
                     }
                     self.localized.clear();
                     let (values, extra) = values.split_at(args.program.names.len());
+                    let scalar_count = args.program.names.len() - args.inline_count;
                     let request = L10nRequest {
                         key,
                         attr: attr.as_deref(),
                         domain: args.domain.as_deref(),
                         context: args.context.as_deref(),
                         plural: extra.first(),
-                        names: &args.program.names,
-                        values,
+                        names: &args.program.names[..scalar_count],
+                        values: &values[..scalar_count],
                     };
-                    let translated = request.plural.is_none_or(|value| number(value).is_some())
-                        && host.format(&request, &mut self.localized);
-                    self.stack.truncate(stack_base);
-                    let result = translated.then(|| {
-                        BoundedText {
-                            text: &mut self.text,
-                            end,
+                    if args.inline_count != 0 {
+                        let names = &args.program.names[scalar_count..];
+                        let mut parts = Vec::new();
+                        let rich = if host.format_inline(&request, names, &mut parts) {
+                            crate::patch::rich_text::localized(
+                                host,
+                                names,
+                                &values[scalar_count..],
+                                parts,
+                                inputs.max_bytes,
+                            )?
+                        } else {
+                            None
+                        };
+                        self.stack.truncate(stack_base);
+                        if let Some(rich) = rich {
+                            return Ok(rich);
                         }
-                        .write_str(&self.localized)
-                    });
-                    if self.localized.len() > inputs.max_bytes {
-                        self.localized = String::new();
-                    }
-                    if let Some(result) = result {
-                        result?;
-                        return Ok(self.finish_text(text_base, append_end, inputs.previous));
+                    } else {
+                        let translated = request.plural.is_none_or(|value| number(value).is_some())
+                            && host.format(&request, &mut self.localized);
+                        self.stack.truncate(stack_base);
+                        let result = translated.then(|| {
+                            BoundedText {
+                                text: &mut self.text,
+                                end,
+                            }
+                            .write_str(&self.localized)
+                        });
+                        if self.localized.len() > inputs.max_bytes {
+                            self.localized = String::new();
+                        }
+                        if let Some(result) = result {
+                            result?;
+                            return Ok(self.finish_text(text_base, append_end, inputs.previous));
+                        }
                     }
                 }
                 let value = explicit
@@ -948,7 +1021,7 @@ impl EvalScratch {
         append_end: Option<usize>,
     ) -> Result<Cow<'source, UiValue>, EvalError> {
         Ok(match op {
-            Path(path) => Cow::Borrowed(value_at(inputs.values, *path)),
+            Path(path) => Cow::Borrowed(inputs.values.read(*path)?),
             Metric(metric) => Cow::Owned(metric.value(inputs.metrics)),
             Literal(value) => Cow::Borrowed(value),
             Nested(expr) => Cow::Owned(self.eval(expr, inputs, append_end)?),
@@ -1042,7 +1115,7 @@ impl EvalScratch {
                             cursor += 1;
                             value.into_owned()
                         }
-                        Err(EvalError::InvalidNativeOperand | EvalError::InexactUnsigned) => {
+                        Err(EvalError::Arithmetic(_)) => {
                             self.stack.truncate(stack_base);
                             self.text.truncate(text_base);
                             self.payloads.truncate(payload_base);
@@ -1053,7 +1126,7 @@ impl EvalScratch {
                     }
                 }
                 MatchPayload(depth, _) => self.payload(*depth)?,
-                Path(path) => value_at(inputs.values, *path).clone(),
+                Path(path) => inputs.values.read(*path)?.clone(),
                 Metric(metric) => metric.value(inputs.metrics),
                 Literal(value) => value.clone(),
                 Nested(expr) => self.eval(expr, inputs, None)?,

@@ -26,6 +26,12 @@ fn styled<'a>(
 }
 
 fn editors_and_slots(coverage: &mut Coverage) {
+    coverage.record(Property::Tag("rich_text", "value"));
+    let scene = Fixture::new("@fret(1)\ntemplate Main { rich_text(\"Readable\"); }");
+    assert!(
+        matches!(scene.tree.kind(scene.node()), Some(NodeKind::RichText(text)) if text.text == "Readable")
+    );
+
     coverage.record(Property::Tag("text", "selectable"));
     let scene = Fixture::new(
         r#"@fret(1)

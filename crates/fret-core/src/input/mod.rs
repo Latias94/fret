@@ -1253,6 +1253,7 @@ impl UiTree {
         hover: HoverTracking,
     ) -> InputResponse {
         self.reap_mount_interaction_scopes();
+        self.reap_portals();
         self.with_input_origin(root, event.seat(), |tree| {
             if tree.input.routing_trace.is_some()
                 && let Some(kind) = RoutingEvent::of(&event)

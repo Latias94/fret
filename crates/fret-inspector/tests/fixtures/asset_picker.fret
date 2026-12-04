@@ -10,15 +10,16 @@ style (.cabinet) {
 style (.entry:selected) {
     bg: $(highlight)
 }
-action cabinet_choose() @host-action("cabinet.choose")
-action cabinet_unlink() @host-action("cabinet.unlink")
+action cabinet_choose(String) = "cabinet.choose"
+action cabinet_unlink() = "cabinet.unlink"
 template ReferenceCabinet {
-    state inventory: Value = null
+    state inventory: Value = {label: "", options: [], can_clear: false}
     box {
         width: 420px
         height: 250px
         gap: 12px
         asset_picker &cabinet {
+            key: "cabinet"
             model: inventory
             flex-direction: "column"
             width: 240px
@@ -32,10 +33,11 @@ template ReferenceCabinet {
             }
             combobox &lookup @part(search) {
                 value: ""
-                on-change: "cabinet.choose"
+                on change(asset) => emit cabinet_choose(asset)
                 width: 240px
                 height: 28px
                 text_input &phrase @part(input) {
+                    key: "phrase"
                     width: 240px
                     height: 28px
                     aria-label: "Search inventory"
@@ -61,21 +63,23 @@ template ReferenceCabinet {
                 height: 108px
                 aria-label: "Compatible inventory"
                 scroll_view &viewport {
+                    key: "viewport"
                     width: 240px
                     height: 108px
                     scroll-axis: "vertical"
-                    host_slot &cards @part(content)
+                    host_slot &cards @part(content) { key: "cards" }
                 }
             }
             button &unlink @part(clear) {
                 value: "Unlink"
-                on-click: "cabinet.unlink"
+                on click => emit cabinet_unlink()
                 width: 70px
                 height: 26px
                 disabled: !inventory.can_clear
             }
         }
         box &parcel {
+            key: "parcel"
             width: 80px
             height: 28px
             aria-label: "Dragged asset"

@@ -1,14 +1,25 @@
 # Fret Inspector
 
-`InspectorController` reads a selection through `InspectorTargets`. The caller refreshes it after a
-selection change, document close, or external write. Author a `.fret` template with your own layout
-and styles. Register `InspectorParts::TAG_SPEC` with the compiler, mount the template, then attach
-its `reflection_inspector` node with `InspectorParts::attach`. Call `publish` after refreshing or
-handling input. Use `DataStore::drain_actions_intercepting` to deliver the panel's `UiAction`s to
-`handle_action` before local edits reach the store. Consume `Handled`, `Applied`, and `Rejected`,
-and return `false` for `InspectorAction::Forward` to keep the regular dispatch path.
+`InspectorController` reads reflected fields through `InspectorTargets`. Native skins register
+`NativeInspectorParts::TAG_SPEC` and attach with `NativeInspectorParts::attach`. Bind `model` to
+an `InspectorModel` encoded with `to_value`. Call `publish` after the mounted input changes, a
+document closes, or the host accepts a write. The `rows` output exposes `List<InspectorRow>`. Use
+`&inspector.rows` in a keyed loop and iterate `row.channels` by `channel.id` inside it. Vector and
+color components appear in schema order. Each channel has `label`, `value: Consensus<Number>`,
+`driven`, `editable`, and `read_only_reason`.
 
-## Inspector skin contract
+Bind `edit-request` to a declared `Action<InspectorEditRequest>` to enable edits. A skin can emit
+that action with `{ channel: channel.id, value: number }` from a descendant of `sections`. Forward
+the resulting action to `NativeInspectorParts::handle_action` with the document transaction sink.
+A read-only skin can omit `edit-request`.
+
+## Legacy inspector skin contract
+
+Legacy skins register `InspectorParts::TAG_SPEC` with the compiler, then use
+`InspectorParts::attach`. Call `publish` after refreshing or handling input. Use
+`DataStore::drain_actions_intercepting` to deliver the panel's `UiAction`s to `handle_action`
+before local edits reach the store. Consume `Handled`, `Applied`, and `Rejected`. Return `false`
+for `InspectorAction::Forward` to keep the regular dispatch path.
 
 - The controller's template declares the local sources `state query ""` and `state rows #null`.
 - `part=filter` is a text input with `bind:value="{query}"`.

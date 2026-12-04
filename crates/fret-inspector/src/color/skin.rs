@@ -9,7 +9,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, PathId, PathOrigin, UiValue, ValueKind,
-    patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
+    patch::{CustomPropSpec, CustomTagSpec, EventRoute, MountDelta, MountedBlueprint},
     schema::{ControlPortSpec, PartSpec, PortKind, PortPhase, PropSpec, PropType},
     store::StoreId,
 };
@@ -82,9 +82,10 @@ const fn optional(name: &'static str) -> PartSpec {
 /// Keep these parts focusable for arrow, Home, and End input, and let decorative children pass
 /// pointer hits through. The plane's vertical axis grows upward. Other tracks grow left to right.
 /// Text parts use `text_input` and `commit=enter`, each with a separate local string `bind:value`.
-/// Button parts use `on-click` with any action ID. The optional `picker-swatches` local object
-/// contains `saved` and `recent` lists of `{ id, color, display, label }`. Use the raw linear
-/// `color` as the button `arg`, and `display` only for painting. A Base `popover` can use the same
+/// Button parts use click handlers with a caller-selected action ID. The optional
+/// `picker-swatches` local object contains `saved` and `recent` lists of
+/// `{ id, color, display, label }`. Emit the raw linear `color` as the swatch action payload
+/// and use `display` for painting. A Base `popover` can use the same
 /// parts with mount-local `picker_view` and `picker_swatches` states instead of custom props.
 #[derive(Debug)]
 pub struct ColorPickerParts {
@@ -557,8 +558,9 @@ impl ColorPickerController {
         Ok(true)
     }
 
-    /// Routes exact part actions before `DataStore::route_action`. Returns whether this picker
-    /// owns the action. Click buttons use the ID authored on the source instead of a fixed name.
+    /// Routes part actions before `DataStore::route_action`. Returns whether this picker owns
+    /// the action. Resolve Native handlers with [`DataStore::resolve_authored_events`] before
+    /// draining the tree's actions. The source part selects the picker command.
     pub fn handle_action(
         &mut self,
         tree: &mut UiTree,
@@ -638,9 +640,12 @@ impl ColorPickerController {
                 let Some(command) = mount.part(*source).and_then(Command::named) else {
                     return Ok(false);
                 };
-                if !self.parts.owns(tree, mount, *source)
-                    || mount.event_action(*source, &EventKind::Click) != Some(*action)
-                {
+                let click = match mount.event_route(tree, *source, &EventKind::Click) {
+                    Some(EventRoute::Legacy(id)) => id == *action,
+                    Some(EventRoute::Authored(_)) => true,
+                    None => false,
+                };
+                if !click || !self.parts.owns(tree, mount, *source) {
                     return Ok(false);
                 }
                 if self.open

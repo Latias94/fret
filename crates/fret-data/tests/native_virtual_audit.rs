@@ -176,6 +176,31 @@ fn two_axis_virtual_link_requires_a_declared_cell_type() {
     }
 }
 
+#[test]
+fn grid_item_links_as_a_typed_cell_with_a_region_enum() {
+    let source = GRID.replace(
+        "text(\"cell\");",
+        "Cell(item: cell, partition: cell.region);",
+    ) + r#"
+template Cell {
+    param item: VirtualCell<Int>
+    param partition: VirtualRegion
+    text(f"{item.value}:{partition}");
+}
+"#;
+    parse_native_blueprint(&source)
+        .unwrap()
+        .compile(CELL_TAGS)
+        .unwrap();
+    let wrong = source.replace("VirtualCell<Int>", "VirtualCell<String>");
+    assert!(
+        parse_native_blueprint(&wrong)
+            .unwrap()
+            .compile(CELL_TAGS)
+            .is_err()
+    );
+}
+
 fn snapshot(revision: u64, visible: Range<usize>) -> VirtualAdapterSnapshot {
     snapshot_for(1, revision, visible)
 }
@@ -422,4 +447,47 @@ fn table_handover_is_atomic_and_empty_authored_owners_mask_the_adapter() {
     assert!(tree.children(viewport).is_empty());
     assert!(mounted.virtual_viewport_snapshot(viewport).is_none());
     assert!(!mounted.is_host_container(viewport));
+}
+
+#[test]
+fn authored_table_owners_gate_the_virtual_loop_itself() {
+    let source = TABLE.replace(
+        "key: \"viewport\"",
+        r#"key: "viewport"
+        for item @virtual(adapter: "data-table", capacity: 3) { text(item); }"#,
+    ) + "\ntemplate Main { DataTable(rows: supplied_rows); }";
+    let program = parse_native_blueprint(&source)
+        .unwrap()
+        .compile(TABLE_TAGS)
+        .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("host.rows");
+    assert!(store.set(rows, UiValue::List(Arc::from([]))));
+    let mut mounted = program
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let viewport = tree.find_by_key(mounted.root(), "viewport").unwrap();
+    assert!(tree.children(viewport).is_empty());
+
+    mounted
+        .set_virtual_adapter("data-table", snapshot(1, 0..1))
+        .unwrap();
+    assert!(store.set(rows, UiValue::Null));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let [virtual_row] = tree.children(viewport) else {
+        panic!("expected the adapter's row");
+    };
+    assert_eq!(tree.kind(*virtual_row), Some(&NodeKind::Text("A".into())));
+    let lease = mounted.virtual_row_lease(&tree, *virtual_row).unwrap();
+    assert!(store.set(rows, eager_rows()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    let [authored_row] = tree.children(viewport) else {
+        panic!("expected the authored row");
+    };
+    assert_eq!(
+        tree.kind(*authored_row),
+        Some(&NodeKind::Text("Eager".into()))
+    );
+    assert!(!mounted.accepts_virtual_row_lease(&tree, lease));
 }

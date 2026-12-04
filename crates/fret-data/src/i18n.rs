@@ -39,6 +39,34 @@ pub trait Localizer: Send + Sync {
 
     /// Formats into an empty, reusable buffer. Returns `false` to use the fallback.
     fn format(&self, req: &L10nRequest<'_>, out: &mut String) -> bool;
+
+    /// Formats an inline-aware message in translator-selected order.
+    fn format_inline(
+        &self,
+        _req: &L10nRequest<'_>,
+        _names: &[SmolStr],
+        _out: &mut Vec<LocalizedPart>,
+    ) -> bool {
+        false
+    }
+
+    /// Resolves a prompt from the input profile captured for this evaluation.
+    fn input_prompt(&self, _action: &str, _family: &str, _engaged: bool) -> Option<InputPrompt> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalizedPart {
+    Text(SmolStr),
+    Inline(SmolStr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputPrompt {
+    pub width: f32,
+    pub height: f32,
+    pub alt: SmolStr,
 }
 
 /// Resolves a BCP 47 language tag to its document direction. An explicit script wins.

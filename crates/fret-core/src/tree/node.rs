@@ -92,6 +92,33 @@ impl NodeMut<'_> {
         Ok(())
     }
 
+    /// Supplies text read in place of an inline-rich string's object placeholders.
+    pub fn set_inline_text_alt(
+        &mut self,
+        alt: Option<smol_str::SmolStr>,
+    ) -> Result<bool, TreeError> {
+        let alt = alt.map(|alt| {
+            if alt.contains('\u{fffc}') {
+                alt.replace('\u{fffc}', "").into()
+            } else {
+                alt
+            }
+        });
+        if self.tree.inline_text_alt.get(self.id) == alt.as_ref() {
+            return Ok(false);
+        }
+        match alt {
+            Some(alt) => {
+                self.tree.inline_text_alt.insert(self.id, alt);
+            }
+            None => {
+                self.tree.inline_text_alt.remove(self.id);
+            }
+        }
+        self.tree.mark_semantics(self.id);
+        Ok(true)
+    }
+
     pub fn set_cursor(&mut self, cursor: Option<CursorIcon>) -> Result<(), TreeError> {
         self.tree.set_cursor(self.id, cursor);
         Ok(())

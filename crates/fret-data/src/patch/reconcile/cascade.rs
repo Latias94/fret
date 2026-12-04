@@ -4,16 +4,69 @@ use fret_core::behaviors::MotionProperty;
 use fret_core::semantics::SemanticsFlags;
 use fret_core::{NodeId, PseudoState, UiTree};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
 use super::MountedBlueprint;
-use crate::blueprint::{BlueprintEntry, SourceSpan};
+use crate::blueprint::{BlueprintEntry, SourceSpan, invalid};
 use crate::motion::Effect;
+use crate::patch::semantics::VisualLink;
 use crate::patch::style::{shorthand_overrides, valid_edge_length};
-use crate::patch::{MountedNode, Property, PropertyValue};
+use crate::patch::{CompiledModule, Desired, MountedNode, Property, PropertyValue};
+use crate::sandbox::{Checked, SandboxLimit};
 use crate::schema::edge_targets;
 use crate::store::{BindingExpr, DataStore};
 use crate::value::{PathId, PathOrigin};
+
+/// Checks the expanded links of a restricted Native candidate before publication.
+pub(super) fn validate_visual_subscribers(
+    program: &CompiledModule,
+    roots: &[Desired],
+    source_name: fn(&VisualLink) -> &str,
+) -> Checked<()> {
+    if !program.source.native || program.sandbox.is_none() {
+        return Ok(());
+    }
+
+    // LinkIndex resolves a name only when it has one member in the same scope.
+    let mut sources = FxHashMap::<_, Option<(&Desired, usize)>>::default();
+    let mut targets = Vec::new();
+    let mut levels = SmallVec::<[_; 16]>::new();
+    levels.push(roots.iter());
+    while let Some(level) = levels.last_mut() {
+        let Some(candidate) = level.next() else {
+            levels.pop();
+            continue;
+        };
+        if let Some(name) = candidate.node.style.selector_id.as_deref() {
+            sources
+                .entry((candidate.link_scope, name))
+                .and_modify(|source| *source = None)
+                .or_insert(Some((candidate, 0)));
+        }
+        if let Some(link) = &candidate.visual {
+            targets.push((candidate, source_name(link)));
+        }
+        if !candidate.children.is_empty() {
+            levels.push(candidate.children.iter());
+        }
+    }
+
+    for (target, name) in targets {
+        let Some(Some((source, count))) = sources.get_mut(&(target.link_scope, name)) else {
+            continue;
+        };
+        if std::ptr::eq(*source, target) {
+            continue;
+        }
+        let span = target.node.span;
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| invalid(span, "visual subscriber count overflow"))?;
+        program.check_limit(SandboxLimit::VisualSubscribers, *count, span)?;
+    }
+    Ok(())
+}
 
 /// One property or motion track, with candidate declarations in ascending cascade order.
 #[derive(Debug, Clone, PartialEq, Eq)]
