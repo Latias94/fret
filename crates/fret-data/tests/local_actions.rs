@@ -49,6 +49,7 @@ fn hierarchical_instances_migrate_by_typed_ancestry_and_retire_on_destroy() {
         template Child {
             state draft: String = "new"
             text &draft {
+                key: "draft"
                 value: draft
             }
         }
@@ -157,12 +158,13 @@ fn a_slot_reused_for_a_different_row_does_not_resurrect_instance_state() {
 
         template Shell {
             box {
-                slot body @branch("body")
+                slot body @key("body")
             }
         }
         template Draft {
             state draft: Int = 1
             text &draft {
+                key: "draft"
                 value: draft
             }
         }
@@ -205,15 +207,16 @@ fn a_slot_reused_for_a_different_row_does_not_resurrect_instance_state() {
 const EVENTS: &str = r#"
     @fret(1)
 
-    extern host_left: Int @host-path("host.left")
-    extern host_right: Int @host-path("host.right")
-    extern host_action: String? @host-path("host.action")
+    extern host_left: Int = "host.left"
+    extern host_right: Int = "host.right"
+    extern host_action: String? = "host.action"
     template Form {
-        param left: Int @inout(required: true)
-        param right: Int @inout(required: true)
-        param save: Action? = null
+        param inout! left: Int
+        param inout! right: Int
+        param save: String? = null
         state clicks: Int = 0
         button &save {
+            key: "save"
             value: "Save"
             on click => {
                 set clicks = clicks + 1
@@ -411,12 +414,13 @@ fn projected_writes_validate_the_staged_row_before_publishing() {
     let source = r#"
         @fret(1)
 
-        action save(Value) @host-action("save")
+        action save(Value) = "save"
         state count: Int = 0
         state rows: List<Value> = seed
         template Main {
             for row in (rows) key (row.id) {
                 button &save {
+                    key: "save"
                     value: "Save"
                     on click => {
                         set count = count + 1
@@ -496,6 +500,7 @@ fn authored_events_read_queued_controls_and_recompute_staged_dependencies_in_ord
         computed derived: Int = twice + 1
         template Main {
             button &add {
+                key: "add"
                 on click => {
                     emit before(derived)
                     set base = base + 1
@@ -574,16 +579,19 @@ fn flat_keys_and_vector_channels_share_a_manifest_and_merge_only_the_edited_axis
     let source = r#"
         @fret(1)
 
-        extern model_pos: Vec3 @host-path("model.pos")
-        extern model_pos_x: Int @host-path("model.pos.x")
+        extern model_pos: Vec3 = "model.pos"
+        extern model_pos_x: Int = "model.pos.x"
         template Main {
             text &flat {
+                key: "flat"
                 value: model_pos_x
             }
             text &channel {
+                key: "channel"
                 value: model_pos[0]
             }
             text_input &edit {
+                key: "edit"
                 value <=> model_pos.y
             }
         }
@@ -687,12 +695,13 @@ fn vector_write_intent_uses_the_base_permission_and_rejects_a_followup_host_read
     let source = r#"
         @fret(1)
 
-        action save() @host-action("save")
-        extern host_position: Vec3 @host-path("host.position")
-        extern host_position_x: Int @host-path("host.position.x")
+        action save() = "save"
+        extern host_position: Vec3 = "host.position"
+        extern host_position_x: Int = "host.position.x"
         template Edit {
-            param position: Vec3 @inout(required: true)
+            param inout! position: Vec3
             button &edit {
+                key: "edit"
                 on click => {
                     emit write_intent(position[0], 7)
                     emit save()
@@ -760,45 +769,55 @@ fn trigger_payload_distinguishes_omission_explicit_null_and_null_target() {
 
         action save(Value?)
         action save_without_payload()
-        extern host_payload: String? @host-path("host.payload")
-        extern host_action: String? @host-path("host.action")
+        extern host_payload: String? = "host.payload"
+        extern host_action: String? = "host.action"
         template Main {
             button &absent {
+                key: "absent"
                 on click => emit save_without_payload()
             }
             button &literal {
+                key: "literal"
                 on click => emit save(null)
             }
             button &dynamic {
+                key: "dynamic"
                 on click => emit save(host_payload)
             }
             button &value {
+                key: "value"
                 on click => emit save(18446744073709551615u64)
             }
             button &no_target {
+                key: "no_target"
                 on click => emit (host_action)(null)
             }
             button &emit_absent {
+                key: "emit_absent"
                 on click => {
                     emit save_without_payload()
                 }
             }
             button &emit_literal {
+                key: "emit_literal"
                 on click => {
                     emit save(null)
                 }
             }
             button &emit_dynamic {
+                key: "emit_dynamic"
                 on click => {
                     emit save(host_payload)
                 }
             }
             button &emit_value {
+                key: "emit_value"
                 on click => {
                     emit save(18446744073709551615u64)
                 }
             }
             button &emit_no_target {
+                key: "emit_no_target"
                 on click => {
                     emit (host_action)(null)
                 }
@@ -839,18 +858,22 @@ fn event_input_reads_originating_seat_while_presentation_roles_remain_scoped() {
     let source = r#"
         @fret(1)
 
-        action save(Value) @host-action("save")
+        action save(Value) = "save"
         template Main {
             text &primary {
+                key: "primary"
                 value: $(input.device)
             }
             text &player {
+                key: "player"
                 value: $(input.player.device)
             }
             button &shorthand {
+                key: "shorthand"
                 on click => emit save($(input.device))
             }
             button &block {
+                key: "block"
                 on click => {
                     emit save($(input.device))
                 }
@@ -939,6 +962,7 @@ fn input_surface_transfer_reuses_nodes_and_refreshes_derived_conditions() {
         computed gamepad: Value = $(input.device) == "gamepad"
         template Main {
             text &device {
+                key: "device"
                 value: $(input.device)
             }
             if (gamepad) {
@@ -1005,12 +1029,13 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
         r#"
         @fret(1)
 
-        action save(Value) @host-action("save")
+        action save(Value) = "save"
         template Main {
             text {
                 value: $(input.player.device)
             }
             button &save {
+                key: "save"
                 on click => emit save($(input.player.device))
             }
         }
@@ -1093,9 +1118,12 @@ template Main {
             .mount(&mut tree, &mut store, "Main", MountOptions::default())
             .is_err()
     );
-    let mut mount = compiled(r#"@fret(1); template Main { text { value: "live" } }"#)
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
+    let mut mount = compiled(
+        r#"@fret(1)
+template Main { text { value: "live" } }"#,
+    )
+    .mount(&mut tree, &mut store, "Main", MountOptions::default())
+    .unwrap();
     let live = tree.children(mount.root())[0];
     assert!(
         patch_blueprint(
@@ -1157,6 +1185,7 @@ fn failed_shorthand_argument_suppresses_dispatch_but_explicit_null_dispatches() 
             action save(Value?)
             template Main {
                 button &save {
+                    key: "save"
                     on click => emit save(argument)
                 }
             }

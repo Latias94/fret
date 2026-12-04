@@ -7,27 +7,19 @@ impl Lower {
         for item in items {
             match item.kind() {
                 K::Node => output.push(self.retained(item)?),
-                K::Param if has_token(item, K::Ellipsis) => {}
-                K::State | K::Computed | K::Param => output.push(self.value_declaration(item)?),
+                K::Forward => {}
+                K::State | K::Computed | K::Param | K::Out | K::Let | K::Event => {
+                    output.push(self.value_declaration(item)?)
+                }
                 K::IfNode => self.branches(item, false, &mut output)?,
                 K::MatchNode => output.push(self.node_match(item)?),
                 K::ForNode => output.push(self.iteration(item)?),
                 K::Slot => output.push(self.slot(item, call)?),
                 K::On => output.push(self.event(item)?),
-                K::InlineStyle => output.push(self.style(item, None, &[], true)?),
+                K::InlineStyle => self.style(item, None, &mut output)?,
                 K::Provide | K::Consume => output.push(self.context(item)?),
                 K::StandaloneBlock if directive_key(item).as_deref() == Some("tokens") => {
                     output.push(self.token_block(item)?)
-                }
-                K::StandaloneBlock if directive_key(item).as_deref() == Some("when") => {
-                    let payload = self.get(item, K::DirectivePayload)?;
-                    let test = need(
-                        expressions(&payload).next(),
-                        self.at(&payload),
-                        "missing guard",
-                    )?;
-                    let nested = self.body(&items_of(item), call)?;
-                    output.push(self.node(item, "if", vec![self.value(&test, None)?], nested));
                 }
                 _ => return Err(self.error(item, "declaration is not supported here")),
             }
@@ -73,7 +65,20 @@ impl Lower {
                 self.at(node),
                 "missing bound value",
             )?;
-            self.value(&value, Some(name))
+            let mut entry = self.value(&value, Some(name))?;
+            if has_token(node, K::BindForward) {
+                let policy = tokens(node)
+                    .skip_while(|token| token.text() != "using")
+                    .nth(1);
+                entry.annotation = Some(
+                    format!(
+                        "@forward:absent:{}",
+                        policy.as_ref().map_or("", |token| token.text())
+                    )
+                    .into(),
+                );
+            }
+            Ok(entry)
         }
     }
 
@@ -88,19 +93,20 @@ impl Lower {
         Ok(path)
     }
 
-    fn rest(&self, syntax: &SyntaxNode) -> Parsed<Entry> {
-        let name = self.ident(syntax, 0)?;
-        self.at(syntax)
-            .ensure(self.pack.as_ref() == Some(&name), "unknown Props pack")?;
-        Ok(self.literal(syntax, None, "...rest"))
-    }
-
     fn retained(&mut self, node: &SyntaxNode) -> Parsed<Node> {
         let authored = compact(&self.get(node, K::Name)?);
-        let call =
-            authored.contains("::") || authored.starts_with(|ch: char| ch.is_ascii_uppercase());
+        let call = self.templates.contains(authored.as_str());
+        let layout = match authored.as_str() {
+            "row" => Some(("flex-direction", UiValue::from("row"))),
+            "col" => Some(("flex-direction", UiValue::from("column"))),
+            "grid" => Some(("display", UiValue::from("grid"))),
+            "spacer" => Some(("flex-grow", UiValue::F64(1.0))),
+            _ => None,
+        };
         let tag = if call {
             "use"
+        } else if layout.is_some() {
+            "box"
         } else if authored == "render_slot" {
             "render-slot"
         } else {
@@ -113,7 +119,11 @@ impl Lower {
         }
         if let Some(reference) = child(node, K::Ref) {
             let name = self.ident(&reference, 0)?;
-            let field = if tag == "render-slot" { "key" } else { "id" };
+            let field = if tag == "render-slot" {
+                "id"
+            } else {
+                "@handle"
+            };
             entries.push(self.literal(&reference, Some(field), name.as_str()));
         }
         if let Some(actuals) = child(node, K::Actuals) {
@@ -123,63 +133,47 @@ impl Lower {
                     entries.push(self.binding(&binding, &name)?);
                 } else {
                     let field = match tag {
-                        "text" | "button" => "value",
-                        "icon" => "path",
-                        _ => {
-                            return Err(self.error(
-                                &actual,
-                                "positional argument requires a native shorthand",
-                            ));
-                        }
+                        "text" | "button" | "rich_text" => Some("value"),
+                        "icon" => Some("path"),
+                        _ => None,
                     };
                     let expr = need(
                         expressions(&actual).next(),
                         self.at(&actual),
                         "missing argument",
                     )?;
-                    entries.push(self.value(&expr, Some(field))?);
+                    entries.push(self.value(&expr, field)?);
                 }
             }
         }
         for attachment in children(node, K::DirectiveAttachment) {
             self.node_directive(&attachment, &mut entries, &mut nested)?;
         }
-        for pack in children(node, K::Pack) {
-            if !has_token(&pack, K::LBrace) {
-                entries.push(self.rest(&pack)?);
-                continue;
-            }
-            self.at(&pack)
-                .ensure(call, "inline Props pack is only allowed at a template call")?;
-            for item in pack.children() {
-                match item.kind() {
-                    K::Property => {
-                        for mut entry in self.property(&item)? {
-                            let field = crate::blueprint::parameter_name(entry.field());
-                            self.at(&item).ensure(
-                                !matches!(field, "id" | "key" | "part" | "visual-from" | "anchor"),
-                                "Props cannot grant ownership or author identity",
-                            )?;
-                            entry.annotation = Some(
-                                format!(
-                                    "@native-pack:{}",
-                                    entry.annotation.as_deref().unwrap_or_default()
-                                )
-                                .into(),
-                            );
-                            entries.push(entry);
-                        }
-                    }
-                    K::On => {
-                        let mut handler = self.event(&item)?;
-                        let mut entries = handler.entries.to_vec();
-                        entries.push(self.literal(&item, Some("@pack-event"), true));
-                        handler.entries = entries.into();
-                        nested.push(handler);
-                    }
-                    _ => return Err(self.error(&item, "unsupported Props declaration")),
-                }
-            }
+        for part in children(node, K::ExportPart) {
+            let mut names = children(&part, K::SurfaceKey);
+            let public = compact(&need(
+                names.next(),
+                self.at(&part),
+                "missing public part name",
+            )?);
+            let target = names
+                .next()
+                .map_or_else(|| public.clone(), |name| compact(&name));
+            let mut entry = self.literal(&part, Some(&format!("@export-part:{public}")), target);
+            entry.annotation = Some(child(&part, K::DirectiveField).map_or_else(
+                || "auto".into(),
+                |field| {
+                    children(&field, K::SurfaceKey)
+                        .map(|key| compact(&key))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                        .into()
+                },
+            ));
+            entries.push(entry);
+        }
+        if child(node, K::RootSpread).is_some() {
+            entries.push(self.literal(node, None, "...rest"));
         }
         for item in items(node) {
             match item.kind() {
@@ -231,12 +225,30 @@ impl Lower {
                         }
                     }
                 }
-                K::PackSpread if !call => entries.push(self.rest(&item)?),
-                K::StandaloneBlock
-                    if matches!(directive_key(&item).as_deref(), Some("a11y" | "focus")) =>
-                {
+                K::RootBlock => {
+                    let mut values = Vec::new();
                     for prop in children(&item, K::Property) {
-                        entries.extend(self.property(&prop)?);
+                        for mut entry in self.property(&prop)? {
+                            entry.span.ensure(
+                                !entry.field().starts_with("bind:"),
+                                "root overrides require one-way properties",
+                            )?;
+                            entry.annotation = Some("@native-pack:".into());
+                            values.push(entry);
+                        }
+                    }
+                    nested.push(self.node(&item, "@root", values, Vec::new()));
+                }
+                K::StandaloneBlock if directive_key(&item).as_deref() == Some("focus") => {
+                    for field in children(&item, K::FocusEntry) {
+                        let name = compact(&self.get(&field, K::SurfaceKey)?);
+                        if let Some(reference) = child(&field, K::Ref) {
+                            entries.push(self.literal(
+                                &field,
+                                Some(&format!("focus-{name}")),
+                                format!("#{}", self.ident(&reference, 0)?),
+                            ));
+                        }
                     }
                 }
                 K::StandaloneLeaf
@@ -249,6 +261,13 @@ impl Lower {
                 }
                 _ => nested.extend(self.body(&[item], call)?),
             }
+        }
+        if let Some((field, value)) = layout
+            && !entries
+                .iter()
+                .any(|entry| crate::schema::canonical_property(tag, entry.field()) == field)
+        {
+            entries.push(self.literal(node, Some(field), value));
         }
         let mut bindings = FxHashSet::default();
         for entry in &entries {
@@ -287,21 +306,20 @@ impl Lower {
         let key = directive_key(node).unwrap_or_default();
         let payload = self.get(node, K::DirectivePayload)?;
         match key.as_str() {
-            "anchor" => {}
-            "export-part" => {
-                let mut names = children(&payload, K::SurfaceKey);
-                let public = need(names.next(), self.at(node), "missing public part name")?;
-                let private = names
-                    .next()
-                    .map_or_else(|| compact(&public), |name| compact(&name));
-                let cardinality = self.get(&payload, K::DirectiveField)?;
-                let mut endpoint = self.literal(
-                    node,
-                    Some(&format!("@export-part:{}", compact(&public))),
-                    private,
-                );
-                endpoint.annotation = Some(self.ident(&cardinality, 1)?);
-                entries.push(endpoint);
+            "anchor" => self.push_source_anchor(node, entries)?,
+            "fact" => {
+                let name = compact(&self.get(&payload, K::SurfaceKey)?);
+                let name = format!("@fact:{name}");
+                self.at(node).ensure(
+                    !entries.iter().any(|entry| entry.field() == name),
+                    "duplicate style fact contribution",
+                )?;
+                let value = need(
+                    expressions(&payload).next(),
+                    self.at(node),
+                    "missing style fact value",
+                )?;
+                entries.push(self.value(&value, Some(&name))?);
             }
             "part" => {
                 if let Some(name) = child(&payload, K::SurfaceKey) {
@@ -324,16 +342,16 @@ impl Lower {
             }
             "container" => {
                 let field = self.get(&payload, K::DirectiveField)?;
-                let axis = compact(&self.get(&field, K::SurfaceKey)?);
+                let axis = self.field_token(&field)?;
                 self.at(&field).ensure(
-                    matches!(axis.as_str(), "inline" | "block"),
+                    matches!(axis.text(), "inline" | "block"),
                     "expected inline or block container axis",
                 )?;
-                entries.push(self.literal(&field, Some("@container-axis"), axis));
+                entries.push(self.literal(&field, Some("@container-axis"), axis.text()));
             }
             "virtual" => {
                 for field in children(&payload, K::DirectiveField) {
-                    let name = self.ident(&field, 0)?;
+                    let name = self.field_name(&field)?;
                     if name == "adapter" {
                         let value = need(
                             strings(&field).next(),
@@ -354,36 +372,6 @@ impl Lower {
                         entries.push(self.value(&value, Some("@virtual-when"))?);
                     }
                 }
-            }
-            "forward" => {
-                let property = compact(&self.get(&payload, K::SurfaceKey)?);
-                let target = tokens(&payload)
-                    .skip_while(|token| token.kind() != K::Comma)
-                    .nth(1)
-                    .ok_or_else(|| self.error(node, "missing forwarded parameter"))?;
-                let mut omitted = "absent";
-                let mut policy = None;
-                for field in children(&payload, K::DirectiveField) {
-                    match self.ident(&field, 0)?.as_str() {
-                        "omitted"
-                            if strings(&field)
-                                .next()
-                                .is_some_and(|value| value.text() == "\"default\"") =>
-                        {
-                            omitted = "default"
-                        }
-                        "using" => policy = Some(self.ident(&field, 1)?),
-                        _ => {}
-                    }
-                }
-                let mut entry = self.entry(
-                    node,
-                    Some(&property),
-                    PropExpr::NativeExpression(target.text().into()),
-                );
-                entry.annotation =
-                    Some(format!("@forward:{omitted}:{}", policy.as_deref().unwrap_or("")).into());
-                entries.push(entry);
             }
             "class" => {
                 let class = compact(&self.get(&payload, K::SurfaceKey)?);
@@ -503,6 +491,15 @@ impl Lower {
         self.branch_key(node, &mut entries, |directive| {
             else_at.is_none_or(|at| directive.range().start < at)
         })?;
+        let anchor = entries
+            .iter()
+            .find(|entry| entry.field() == "@site-key")
+            .and_then(Entry::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("if:{}", compact(&test)));
+        if !entries.iter().any(|entry| entry.field() == "@site-key") {
+            entries.push(self.literal(node, Some("@derived-key"), format!("{anchor}:then")));
+        }
         let body = self.body(&first, false)?;
         out.push(self.node(
             node,
@@ -518,6 +515,9 @@ impl Lower {
             }
             let mut entries = Vec::new();
             self.branch_key(node, &mut entries, |directive| directive.range().start > at)?;
+            if !entries.iter().any(|entry| entry.field() == "@site-key") {
+                entries.push(self.literal(node, Some("@derived-key"), format!("{anchor}:else")));
+            }
             let body = self.body(&second, false)?;
             out.push(self.node(node, "else", entries, body));
         }
@@ -530,45 +530,48 @@ impl Lower {
         entries: &mut Vec<Entry>,
         test: impl Fn(&SyntaxNode) -> bool,
     ) -> Parsed<()> {
-        if let Some(branch) = children(node, K::DirectiveAttachment)
-            .filter(test)
-            .find(|directive| directive_key(directive).as_deref() == Some("branch"))
-        {
-            let payload = self.get(&branch, K::DirectivePayload)?;
-            let label = need(
-                strings(&payload).next(),
-                self.at(&branch),
-                "missing branch label",
-            )?;
-            entries.push(self.literal(&branch, Some("id"), self.string(&label)?));
+        for branch in children(node, K::DirectiveAttachment).filter(test) {
+            match directive_key(&branch).as_deref() {
+                Some("anchor") => self.push_source_anchor(&branch, entries)?,
+                Some("key") => {
+                    let payload = self.get(&branch, K::DirectivePayload)?;
+                    let label = need(
+                        strings(&payload).next(),
+                        self.at(&branch),
+                        "missing structural key",
+                    )?;
+                    entries.push(self.literal(&branch, Some("@site-key"), self.string(&label)?));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
 
     fn node_match(&mut self, node: &SyntaxNode) -> Parsed<Node> {
-        use std::fmt::Write as _;
-
         let scrutinee = need(
             expressions(node).next(),
             self.at(node),
             "missing match scrutinee",
         )?;
-        let mut program = format!("match ({}) {{", scrutinee.text());
         let mut arms = Vec::new();
-        for (index, arm) in children(node, K::NodeArm).enumerate() {
+        for arm in children(node, K::NodeArm) {
             let pattern = self.get(&arm, K::Pattern)?;
-            write!(&mut program, "{} => {index},", pattern.text()).expect("format into String");
-            let mut entries = vec![self.literal(&pattern, None, true)];
+            let mut entries = vec![self.literal(&pattern, Some("@pattern"), pattern.text().trim())];
             self.branch_key(&arm, &mut entries, |_| true)?;
-            if !entries.iter().any(|entry| entry.field() == "id") {
-                entries.push(self.literal(&pattern, Some("id"), format!("arm-{index}")));
-            }
             let body = self.body(&items_of(&arm), false)?;
-            arms.push(self.node(&arm, "if", entries, body));
+            arms.push(self.node(&arm, "match-arm", entries, body));
         }
-        program.push('}');
-        let select = self.entry(node, None, PropExpr::NativeExpression(program.into()));
-        Ok(self.node(node, "match", vec![select], arms))
+        let mut entries = vec![self.value(&scrutinee, None)?];
+        self.branch_key(node, &mut entries, |_| true)?;
+        if !entries.iter().any(|entry| entry.field() == "@site-key") {
+            entries.push(self.literal(
+                node,
+                Some("@derived-key"),
+                format!("match:{}", compact(&scrutinee)),
+            ));
+        }
+        Ok(self.node(node, "match", entries, arms))
     }
 
     fn iteration(&mut self, node: &SyntaxNode) -> Parsed<Node> {
@@ -591,6 +594,9 @@ impl Lower {
             self.literal(node, Some("item"), item.as_str()),
             self.literal(&key, Some("key"), field),
         ];
+        if has_token(node, K::Comma) {
+            entries.push(self.literal(node, Some("@index"), self.ident(node, 2)?.as_str()));
+        }
         self.branch_key(node, &mut entries, |_| true)?;
         let nested = self.body(&items_of(node), false)?;
         Ok(self.node(node, "for", entries, nested))
@@ -607,7 +613,7 @@ impl Lower {
         let payload = self.get(&directive, K::DirectivePayload)?;
         let mut entries = vec![self.literal(node, Some("item"), item.as_str())];
         for field in children(&payload, K::DirectiveField) {
-            match self.ident(&field, 0)?.as_str() {
+            match self.field_name(&field)?.as_str() {
                 "adapter" => {
                     let id = need(
                         strings(&field).next(),
@@ -617,14 +623,15 @@ impl Lower {
                     entries.push(self.literal(&field, Some("@virtual-adapter"), self.string(&id)?));
                 }
                 name @ ("capacity" | "overscan") => {
-                    let value = tokens(&field)
-                        .find(|token| token.kind() == K::NumCandidate)
-                        .and_then(|token| token.text().parse::<u64>().ok());
+                    let value = self.field_token(&field)?.text().parse::<u64>().ok();
                     let value = need(value, self.at(&field), "invalid virtual loop budget")?;
                     entries.push(self.literal(&field, Some(name), UiValue::U64(value)));
                 }
                 _ => return Err(self.error(&field, "unsupported virtual loop field")),
             }
+        }
+        if has_token(node, K::Comma) {
+            entries.push(self.literal(node, Some("@index"), self.ident(node, 2)?.as_str()));
         }
         self.branch_key(node, &mut entries, |_| true)?;
         let nested = self.body(&items_of(node), false)?;
@@ -651,43 +658,51 @@ impl Lower {
                 continue;
             }
             match name.as_str() {
-                "merge" => entries.push(self.literal(
-                    &arg,
-                    Some("merge-props"),
-                    self.ident(&arg, 1)? == "true",
-                )),
+                "merge" => entries.push(
+                    self.literal(
+                        &arg,
+                        Some("merge-props"),
+                        expressions(&arg)
+                            .next()
+                            .is_some_and(|expr| compact(&expr) == "true"),
+                    ),
+                ),
                 "part" => entries.push(self.literal(
                     &arg,
                     Some("part"),
-                    compact(&self.get(&arg, K::SurfaceKey)?),
+                    if let Some(value) = strings(&arg).next() {
+                        self.string(&value)?
+                    } else {
+                        self.ident(&arg, 1)?.into()
+                    },
                 )),
                 "anchor" => entries.push(self.literal(
                     &arg,
                     Some("@slot-anchor"),
                     self.ident(&arg, 1)? == "true",
                 )),
-                "handle" => entries.push(self.literal(
-                    &arg,
-                    Some("id"),
-                    self.ident(&self.get(&arg, K::Ref)?, 0)?.as_str(),
-                )),
+                "handle" => {
+                    entries.push(self.literal(&arg, Some("@handle"), self.ident(&arg, 1)?.as_str()))
+                }
                 "relay" if call => entries.push(self.literal(
                     &arg,
                     Some("@slot-relay"),
                     self.ident(&arg, 1)? == "true",
                 )),
                 _ => {
-                    let value = need(
-                        expressions(&arg).next(),
-                        self.at(&arg),
-                        "missing slot export expression",
-                    )?;
-                    entries.push(self.value(&value, Some(&name))?);
+                    let entry = if let Some(value) = expressions(&arg).next() {
+                        self.value(&value, Some(&name))?
+                    } else {
+                        self.entry(&arg, Some(&name), PropExpr::NativeExpression(name.clone()))
+                    };
+                    entries.push(entry);
                 }
             }
         }
-        if !entries.iter().any(|entry| entry.field() == "id") {
-            self.branch_key(node, &mut entries, |_| true)?;
+        self.branch_key(node, &mut entries, |_| true)?;
+        if !entries.iter().any(|entry| entry.field() == "@site-key") {
+            let name = entries[0].as_str().unwrap_or_default();
+            entries.push(self.literal(node, Some("@derived-key"), format!("slot:{name}")));
         }
         let merge_props = entries.iter().any(|entry| {
             entry.field() == "merge-props"
@@ -728,11 +743,21 @@ impl Lower {
             }
             "provide"
         } else {
-            entries.push(self.literal(node, Some("as"), self.ident(node, 2)?.as_str()));
+            entries.push(
+                self.literal(
+                    node,
+                    Some("as"),
+                    tokens(node)
+                        .skip_while(|token| token.text() != "as")
+                        .nth(1)
+                        .ok_or_else(|| self.error(node, "missing consume bindable"))?
+                        .text(),
+                ),
+            );
             if let Some(value) = expressions(node).next() {
                 entries.push(self.value(&value, Some("default"))?);
             }
-            if directive(node, "inout").is_some() {
+            if tokens(node).any(|token| token.text() == "inout") {
                 entries.push(self.literal(node, Some("inout"), true));
             }
             "consume"
@@ -741,20 +766,29 @@ impl Lower {
     }
 
     fn event(&self, node: &SyntaxNode) -> Parsed<Node> {
-        let event = compact(&self.get(node, K::SurfaceKey)?);
+        let event = compact(&self.get(node, K::EventKey)?);
         let owner = child(node, K::Handler).unwrap_or_else(|| node.clone());
         let operations = items(&owner)
             .map(|op| self.operation(&op))
             .collect::<Parsed<_>>()?;
-        Ok(self.node(
-            node,
-            "on",
-            vec![self.literal(node, None, event)],
-            operations,
-        ))
+        let mut entries = vec![self.literal(node, None, event)];
+        if let Some(binder) = tokens(node)
+            .skip_while(|token| token.kind() != K::LParen)
+            .nth(1)
+            .filter(|token| token.kind() == K::Ident)
+            && tokens(node)
+                .find(|token| matches!(token.kind(), K::LParen | K::Arrow))
+                .is_some_and(|token| token.kind() == K::LParen)
+        {
+            entries.push(self.literal(node, Some("@event-binder"), binder.text()));
+        }
+        Ok(self.node(node, "on", entries, operations))
     }
 
     pub(super) fn operation(&self, node: &SyntaxNode) -> Parsed<Node> {
+        if node.kind() == K::Let {
+            return self.value_declaration(node);
+        }
         let mut values = expressions(node);
         let required = |value| need(value, self.at(node), "missing event operand");
         let (tag, entries) = match node.kind() {
@@ -771,15 +805,7 @@ impl Lower {
             }
             K::EmitOp => {
                 let target = child(node, K::Name);
-                if target
-                    .as_ref()
-                    .is_some_and(|name| compact(name) == "write_intent")
-                {
-                    let path = required(values.next())?;
-                    self.at(&path).ensure(
-                        matches!(path.kind(), K::NameExpr | K::PostfixField | K::PostfixIndex),
-                        "expected a writable host path",
-                    )?;
+                if let Some(path) = child(node, K::Writable) {
                     let value = required(values.next())?;
                     self.at(node)
                         .ensure(values.next().is_none(), "write_intent takes two operands")?;

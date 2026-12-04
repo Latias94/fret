@@ -4,6 +4,7 @@ mod native;
 mod package;
 mod provider;
 mod resource;
+mod visibility;
 
 pub use native::{
     AssetLoader, load_native_blueprint, load_native_blueprint_with_policy,
@@ -13,6 +14,7 @@ pub use package::{PackageRootError, PackageRoots};
 pub use provider::{CompositeAssetProvider, MemoryAssetProvider};
 pub use resource::{ResourceStatus, TextureResolution};
 pub(crate) use resource::{binding_path, binding_uri, texture_id, texture_resolution};
+pub(crate) use visibility::native_visibility;
 
 use crate::SandboxPolicy;
 use crate::blueprint::{
@@ -48,6 +50,8 @@ data_records! {
     [Clone, PartialEq, Eq] pub struct NativeImport {
         pub directive: SourceSpan,
         pub alias: Option<SmolStr>,
+        /// Whether the declaring module republishes this target's public closure.
+        pub exported: bool,
         /// File ID of the exact target projection in this load.
         pub target: u32,
     }
@@ -476,6 +480,7 @@ struct Document {
 struct Import {
     target: Result<AssetUri, String>,
     alias: Option<SmolStr>,
+    exported: bool,
     span: SourceSpan,
     theme: Option<SourceSpan>,
 }
@@ -533,6 +538,7 @@ impl Document {
                 Ok(Import {
                     target,
                     alias: import.text("as").map(SmolStr::new),
+                    exported: theme.is_none() && import.exported,
                     span: import.span,
                     theme,
                 })
@@ -663,6 +669,7 @@ impl Load<'_> {
                 projection.imports.push(NativeImport {
                     directive: span,
                     alias: import.alias.clone(),
+                    exported: import.exported,
                     target,
                 });
             }

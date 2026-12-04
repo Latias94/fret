@@ -49,6 +49,7 @@ style (.wide) {
 }
 template Main {
     box &identified @part(face) @theme(apply: "accent") {
+        key: "identified"
         class: "static"
         background: $(ink)
     }
@@ -56,7 +57,7 @@ template Main {
         key: "keyed"
     }
     if (show == true) {
-        box &conditional
+        box &conditional { key: "conditional" }
     }
 }
     "#,
@@ -174,14 +175,17 @@ fn semantics(coverage: &mut Coverage) {
             secret: true
         }
         template Main {
-            text_input &field
+            text_input &field { key: "field" }
             text &caption {
+                key: "caption"
                 value: "Caption"
             }
             text &hint {
+                key: "hint"
                 value: "Hint"
             }
             text_input &private {
+                key: "private"
                 class: "private"
                 value: "hidden"
             }
@@ -223,7 +227,8 @@ fn semantics(coverage: &mut Coverage) {
 
     coverage.general(&["aria-hidden"]);
     let mut scene = Fixture::new(
-        r#"@fret(1); style (button) { aria-hidden: true } template Main { button &entry }"#,
+        r#"@fret(1)
+style (button) { aria-hidden: true } template Main { button &entry { key: "entry" } }"#,
     );
     let button = scene.node();
     let root = scene.root();
@@ -244,6 +249,7 @@ style (button) {
 }
 template Main {
     button &entry {
+        key: "entry"
         aria-hidden: false
     }
 }
@@ -279,8 +285,10 @@ fn input_state(coverage: &mut Coverage) {
     }
 
     coverage.general(&["commit"]);
-    let mut scene =
-        Fixture::new(r#"@fret(1); template Main { text_input { value <=> draft using enter } }"#);
+    let mut scene = Fixture::new(
+        r#"@fret(1)
+template Main { text_input { value <=> draft using enter } }"#,
+    );
     scene.set("draft", "First");
     assert!(scene.tree.set_focus_in(scene.root(), scene.node()));
     let _ = scene.dispatch(InputEvent::TextCommit("!".into()));
@@ -334,7 +342,7 @@ fn commands_and_cues(coverage: &mut Coverage) {
         r#"
         @fret(1)
 
-        action save(Value) @host-action("save")
+        action save(Value) = "save"
         style (button) {
             @cue(click, "sound/confirm.ogg", haptic: "light", param: 0.5)
         }
@@ -413,8 +421,10 @@ fn assert_trigger(scene: &mut Fixture, name: &str, argument: Option<&str>) {
 fn asset_properties(coverage: &mut Coverage) {
     for name in ["font", "image"] {
         coverage.general(&[name]);
-        let source =
-            format!(r#"@fret(1); template Main {{ box {{ {name}: "assets/probe.bin"; }} }}"#);
+        let source = format!(
+            r#"@fret(1)
+template Main {{ box {{ {name}: "assets/probe.bin"; }} }}"#
+        );
         let manifest = parse_blueprint(&source)
             .unwrap()
             .extract_manifest()
@@ -430,8 +440,10 @@ fn asset_properties(coverage: &mut Coverage) {
     ] {
         coverage.general(&[name]);
         for tag in ["box", consumer] {
-            let source =
-                format!(r#"@fret(1); template Main {{ {tag} {{ {name}: "assets/probe.bin"; }} }}"#);
+            let source = format!(
+                r#"@fret(1)
+template Main {{ {tag} {{ {name}: "assets/probe.bin"; }} }}"#
+            );
             let error = parse_blueprint(&source)
                 .unwrap()
                 .compile(&[])
@@ -454,7 +466,7 @@ fn controller_ports(coverage: &mut Coverage) {
         let input = store.path("input");
         assert!(store.set(input, first.clone()));
         let mut scene = Fixture::mount(
-            &format!("@fret(1); template Main {{ probe {{ {name}: input; }} }}"),
+            &format!("@fret(1)\ntemplate Main {{ probe {{ {name}: input; }} }}"),
             store,
             &[TagSpec::new("probe", &[])],
             MountOptions {
@@ -557,6 +569,7 @@ fn motion(coverage: &mut Coverage) {
                     height: 20px
                 }
                 box &child {
+                    key: "child"
                     class: "moving"
                     width: 20px
                     height: 20px

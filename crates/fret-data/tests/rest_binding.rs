@@ -18,21 +18,19 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
             extern a: String
             extern b: String
             template Field {{
-                param default_value: String @inout(required: true)
-                param ...rest: Props
-                text_input &input @forward(value, default_value, using: blur) {{ ...rest }}
+                param inout value: String
+                text_input &input {{ value <=>? value; }}
             }}
             template Inner {{
-                param default_value: String @inout(required: true)
-                param ...rest: Props
-                Field &field(default_value <=> default_value) ...rest
+                param inout value: String
+                Field &field(value <=>? value)
             }}
             template Outer {{
-                param ...rest: Props
-                Inner &inner(default_value <=> a) ...rest
+                param inout value: String? = null
+                Inner &inner(value <=>? (value ?? a) using enter)
             }}
             template Main {{
-                Outer &outer ...{{ {forwarded} }}
+                Outer &outer({forwarded})
             }}
             "#
         ))
@@ -151,14 +149,14 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
         parse_blueprint(&format!(
             r#"
             @fret(1)
-            extern name: String @host-path("document.name")
-            extern preview: String @host-path("document.preview")
+            extern name: String = "document.name"
+            extern preview: String = "document.preview"
             template Field {{
-                param value: String = "Default" @inout()
-                text_input &input @forward(value, value, omitted: "default", using: enter)
+                param inout value: String = "Default"
+                text_input &input {{ default-value: "Default"; value <=>? value using enter; }}
             }}
             template Wrapper {{
-                param value: String @inout()
+                param inout value: String
                 {inner}
             }}
             template Main {{ Wrapper &wrapper({arguments}) }}
@@ -172,7 +170,7 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
     assert!(store.set(name, "Original".into()));
     assert!(store.set(preview, "Preview".into()));
     let writable = "value <=> name";
-    let forwarded = "Field &field @forward(value, value)";
+    let forwarded = "Field &field(value <=>? value)";
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
@@ -257,13 +255,13 @@ fn typed_float_parameters_preserve_writable_vector_channels() {
             r#"
 @fret(1)
 
-extern point: Vec3 @host-path("point")
+extern point: Vec3 = "point"
 template Field {{
-    param value: Number @inout(required: true)
+    param inout! value: Number
     text_input {{ value <=> value }}
 }}
 template Wrapper {{
-    param value: Number @inout(required: true)
+    param inout! value: Number
     Field(value <=> value)
 }}
 template Main {{

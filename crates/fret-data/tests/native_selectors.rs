@@ -55,7 +55,7 @@ fn native_blueprint(body: &str, styles: impl IntoIterator<Item = BlueprintNode>)
 #[test]
 fn selector_cst_lowers_without_retaining_the_green_node() {
     let parse = fret_syntax::parse(
-        "@fret(1)\n// 猫\nstyle (.button:is(.ready, button):not(:disabled, [variant=r#\"busy\"#])) {}\n",
+        "@fret(1)\n// 猫\nstyle (.button:is(.ready, :hover):not(:disabled, [variant=r#\"busy\"#])) {}\n",
     );
     assert!(parse.is_ok(), "{:?}", parse.diagnostics());
     let cst = parse
@@ -92,7 +92,7 @@ fn invalid_fragments_cannot_cross_node_boundaries() {
 #[test]
 fn predicate_count_does_not_increase_priority() {
     let blueprint = native_blueprint(
-        "@fret(1); template Main { box { class: \"target armed\" } }",
+        "@fret(1)\ntemplate Main { box { class: \"target armed\" } }",
         [
             style(
                 &[".target.armed:not(:disabled)"],
@@ -101,7 +101,7 @@ fn predicate_count_does_not_increase_priority() {
                 UiValue::F64(0.2),
             ),
             style(
-                &[".target:is(box, .another)"],
+                &[".target:is(.armed, .another)"],
                 None,
                 "opacity",
                 UiValue::F64(0.8),
@@ -120,7 +120,7 @@ fn selector_list_uses_the_highest_currently_matching_tier() {
     let red = Color::from_hex("#ff0000").unwrap();
     let blue = Color::from_hex("#0000ff").unwrap();
     let blueprint = native_blueprint(
-        "@fret(1); template Main { box { class: \"base refined\" } }",
+        "@fret(1)\ntemplate Main { box { class: \"base refined\" } }",
         [
             style(&[".base.refined"], None, "bg", UiValue::Color(blue)),
             style(&[".base", ".base:hover"], None, "bg", UiValue::Color(red)),
@@ -140,23 +140,19 @@ fn selector_list_uses_the_highest_currently_matching_tier() {
 }
 
 #[test]
-fn layers_and_typed_axis_predicates_select_by_local_facts() {
-    let mut recipe = style(
-        &[".target", "box.target"],
-        Some("overrides"),
-        "opacity",
-        UiValue::F64(0.8),
-    );
-    let mut entries = recipe.entries.to_vec();
-    entries.push(entry(Some("@axis:variant"), "small"));
-    recipe.entries = entries.into();
-    let blueprint = native_blueprint(
-        "@fret(1); template Main { box { class: \"target\"; variant: \"small\" }; box { class: \"target\"; variant: \"large\" } }",
-        [
-            recipe,
-            style(&[".target"], Some("base"), "opacity", UiValue::F64(0.2)),
-        ],
-    );
+fn layers_and_typed_predicates_select_by_local_facts() {
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+@style-facts { size: "small" | "large" }
+style layer overrides (.target[size="small"], box.target[size="small"]) { opacity: 0.8 }
+style layer base (.target) { opacity: 0.2 }
+template Main {
+    box @fact(size, "small") { class: "target" }
+    box @fact(size, "large") { class: "target" }
+}
+"#,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mounted = mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
@@ -166,9 +162,23 @@ fn layers_and_typed_axis_predicates_select_by_local_facts() {
 }
 
 #[test]
+fn duplicate_local_fact_points_at_the_second_attachment() {
+    let source = r#"@fret(1)
+@style-facts { tone: String }
+template Main { box @fact(tone, "light") @fact(tone, "dark"); }
+"#;
+    let error = parse_blueprint(source).unwrap_err();
+    assert_eq!(error.message, "duplicate style fact contribution");
+    assert_eq!(
+        error.span.start,
+        source.find("@fact(tone, \"dark\")").unwrap()
+    );
+}
+
+#[test]
 fn native_attribute_equality_preserves_type_and_false_presence() {
     let blueprint = native_blueprint(
-        "@fret(1); template Main { box { class: \"target\"; dirty: false }; box { class: \"target\" } }",
+        "@fret(1)\ntemplate Main { box { class: \"target\"; dirty: false }; box { class: \"target\" } }",
         [
             style(&[".target"], None, "opacity", 0.2),
             style(&[".target[dirty]"], None, "opacity", 0.4),
@@ -215,7 +225,7 @@ fn shared_styles_reject_unindexed_unbound_and_feedback_selectors() {
         ),
     ] {
         let blueprint = native_blueprint(
-            "@fret(1); template Main { box { class: \"target\" } }",
+            "@fret(1)\ntemplate Main { box { class: \"target\" } }",
             [style(&[selector], layer, property, UiValue::F64(0.5))],
         );
         let error = blueprint.compile(&[]).unwrap_err();

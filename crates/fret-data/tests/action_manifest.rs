@@ -19,14 +19,15 @@ fn traces_arguments_and_default_results_in_hidden_branches() {
     let source = r#"
 @fret(1)
 
-action declared() @host-action("Declared")
+action declared() = "Declared"
 template Leaf {
+    param on_open: Action<Value>?
     button {
         on click => emit (on_open)()
     }
 }
 template Form {
-    param seed: Action<Value> = null
+    param seed: Action<Value>? = null
     param on_save: Action<Value> = seed ?? "ui.fallback"
     param label: String = "data.default"
     Leaf(on_open: on_save)
@@ -150,12 +151,13 @@ fn slot_exports_use_the_projecting_call_and_slot_content_keeps_caller_values() {
 @fret(1)
 
 template Leaf {
+    param on_open: Action<Value>?
     button {
         on click => emit (on_open)()
     }
 }
 template Shell {
-    param on_open: Action<Value> = null
+    param on_open: Action<Value>? = null
     slot footer(handler: on_open)
     slot default(handler: "ui.default_slot")
     slot fallback(handler: "ui.slot_fallback") {
@@ -165,11 +167,11 @@ template Shell {
     }
 }
 template Wrapper {
-    param on_open: Action<Value> = null
+    param on_open: Action<Value>? = null
     param handler: Action<Value> = "data.shadowed"
     Shell(on_open: "ui.projected") {
-        slot footer {
-            Leaf(on_open: handler)
+        slot footer(handler: projected) {
+            Leaf(on_open: projected)
             button {
                 on click => emit (on_open)()
             }
@@ -216,7 +218,7 @@ template Main {
 }
 
 #[test]
-fn nested_slots_and_forwarded_event_properties_trace_to_action_sinks() {
+fn nested_slots_and_typed_action_arguments_trace_to_action_sinks() {
     let source = r#"
         @fret(1)
 
@@ -231,8 +233,8 @@ fn nested_slots_and_forwarded_event_properties_trace_to_action_sinks() {
             }
         }
         template Forward {
-            param ...rest: Props
-            button ...rest
+            param callback: Action<Value>
+            button { on click => emit (callback)() }
         }
         template Data {
             param on_click: Action<Value>
@@ -243,7 +245,7 @@ fn nested_slots_and_forwarded_event_properties_trace_to_action_sinks() {
         template Main {
             Wrapper() {
                 slot outer {
-                    Forward ...{ on-click: handler }
+                    Forward(callback: handler)
                 }
             }
             Data(on_click: "data.unused")
@@ -263,9 +265,9 @@ fn hidden_static_action_requires_a_grant_and_dynamic_source_remains_a_read() {
     let source = r#"
 @fret(1)
 
-extern host_action: String? @host-path("host.action")
+extern host_action: String? = "host.action"
 template Form {
-    param on_save: Action<Value> = null
+    param on_save: String? = null
     button {
         on click => {
             emit (host_action ?? on_save)()
@@ -293,7 +295,7 @@ template Main {
             &policy,
         )
         .unwrap_err();
-    assert_eq!(errors[0].kind, ValidationKind::Action);
+    assert_eq!(errors[0].kind, ValidationKind::Action, "{errors:?}");
     let span = errors[0].span;
     assert_eq!(&source[span.start..span.start + span.len], r#""save""#);
     assert!(tree.is_empty());
@@ -308,8 +310,8 @@ fn compiled_document_includes_default_invocations_and_globals() {
     let source = r#"
         @fret(1)
 
-        action other_open() @host-action("other.open")
-        extern host_caption: String @host-path("host.caption")
+        action other_open() = "other.open"
+        extern host_caption: String = "host.caption"
         template Control {
             param action_name: Action<Value> = "control.default"
             button {

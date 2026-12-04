@@ -101,7 +101,8 @@ impl Expansion<'_> {
             scope.rows,
             scope.group,
         );
-        for index in window {
+        let native = program.source.native;
+        for (window_index, index) in window.enumerate() {
             self.visit(node.span)?;
             let key = snapshot
                 .key_at(index)
@@ -118,9 +119,12 @@ impl Expansion<'_> {
                 chain.push(ValueKey::U64(snapshot.generation()));
                 chain.push(key.clone());
             }
-            let locals = [("index", Expr::literal(UiValue::I64(index as i64)))];
+            let locals = loop_index(native, node).map(|binder| {
+                let value = if native { window_index } else { index };
+                (binder, Expr::literal(UiValue::I64(value as i64)))
+            });
             let mut child = Scope {
-                locals: &locals,
+                locals: locals.as_slice(),
                 rows: chain,
                 row_key: Some(key),
                 row: Some(RowScope {

@@ -53,7 +53,7 @@ impl<'a> DeclaredType<'a> {
 
 type Locals<'a> = SmallVec<[(&'a str, Option<DeclaredType<'a>>); 8]>;
 
-fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
+fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node, native: bool) -> Parsed<()> {
     let (_, item, key) = node.loop_inputs()?;
     let name = node
         .prop("item-type")
@@ -114,14 +114,20 @@ fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
         }
     }
     locals.push((item, declared));
-    locals.push((
-        "index",
-        Some(DeclaredType {
-            name: "int",
-            kind: ValueKind::I64,
-            row: None,
-        }),
-    ));
+    if let Some(index) = if native {
+        node.text("@index")
+    } else {
+        Some("index")
+    } {
+        locals.push((
+            index,
+            Some(DeclaredType {
+                name: "int",
+                kind: ValueKind::I64,
+                row: None,
+            }),
+        ));
+    }
     Ok(())
 }
 
@@ -170,17 +176,28 @@ struct Signature<'a> {
     slots: FxHashMap<&'a str, bool>,
     merges: Vec<&'a Node>,
     rest: SmallVec<[&'a Node; 2]>,
+    events: FxHashSet<&'a str>,
 }
 
 impl<'a> Signature<'a> {
     fn read(nodes: &'a [Node]) -> Parsed<Self> {
         let mut signature = Self::default();
-        for node in nodes.iter().filter(|node| node.tag == "param") {
-            signature
-                .params
-                .insert(node.name()?, DeclaredType::read(node)?);
-            if node.flag("required") {
-                signature.required.push(node);
+        for node in nodes {
+            match node.tag.as_str() {
+                "param" => {
+                    signature
+                        .params
+                        .insert(node.name()?, DeclaredType::read(node)?);
+                    if node.flag("required") {
+                        signature.required.push(node);
+                    }
+                }
+                "event" => {
+                    let name = node.name()?;
+                    node.span
+                        .ensure(signature.events.insert(name), "duplicate template event")?;
+                }
+                _ => {}
             }
         }
         let mut pending: SmallVec<_> = nodes.iter().collect::<SmallVec<[&Node; 8]>>();
@@ -429,7 +446,7 @@ impl<'a> SourceValidation<'a> {
         for node in template.children.iter().filter(|node| {
             matches!(
                 node.tag.as_str(),
-                "param" | "state" | "computed" | "consume"
+                "param" | "state" | "computed" | "out" | "consume"
             )
         }) {
             let name = node.text("as").unwrap_or(node.name()?);
@@ -449,11 +466,20 @@ impl<'a> SourceValidation<'a> {
         }
         for node in &template.children {
             match node.tag.as_str() {
-                "param" => {}
-                "state" | "computed" => self.default(node, &locals)?,
+                "param" | "event" => {}
+                "state" | "computed" | "out" => self.default(node, &locals)?,
+                "let" if self.source.native => self.bind_let(node, &mut locals)?,
                 _ => self.visit(node, &mut locals)?,
             }
         }
+        Ok(())
+    }
+
+    fn bind_let(&self, node: &'a Node, locals: &mut Locals<'a>) -> Parsed<()> {
+        self.default(node, locals)?;
+        let value = node.require_arg(1)?;
+        let kind = DeclaredType::read(node)?.or_else(|| self.inferred_type(value, locals));
+        locals.push((node.name()?, kind));
         Ok(())
     }
 
@@ -588,7 +614,7 @@ impl<'a> SourceValidation<'a> {
             if node.flag("@slot-anchor") {
                 let part = node.text("part");
                 node.span.ensure(
-                    node.key().is_some() && !node.flag("merge-props"),
+                    node.authored_id().is_some() && !node.flag("merge-props"),
                     "anchor slot requires a unique wrapper handle and part",
                 )?;
                 node.span.ensure(
@@ -697,25 +723,34 @@ impl<'a> SourceValidation<'a> {
                     self.validate_part_call(index, node, &scope)?;
                 }
                 let exports = self.call_slot_exports(index, node, locals, &scope)?;
+                let mut implicit = false;
                 for child in &node.children {
-                    let (slot, content) = if child.slot_input() {
+                    if matches!(child.tag.as_str(), "on" | "@root" | "style") {
+                        self.visit(child, locals)?;
+                        continue;
+                    }
+                    let named = child.slot_input();
+                    let (slot, content) = if named {
                         (child.name()?, child.children.as_slice())
                     } else {
-                        ("default", std::slice::from_ref(child))
+                        if std::mem::replace(&mut implicit, true) {
+                            continue;
+                        }
+                        ("default", node.children.as_slice())
                     };
                     if let Some(exports) = exports.get(slot) {
-                        locals.extend(exports.iter().map(|&(name, kind)| {
-                            (
-                                super::expand::slot_alias(
-                                    child.slot_input().then_some(child),
-                                    name,
-                                ),
-                                kind,
-                            )
-                        }));
+                        locals.extend(self.projected_bindings(named.then_some(child), exports)?);
                     }
-                    for child in content {
-                        self.visit(child, locals)?;
+                    for child in content.iter().filter(|child| {
+                        named
+                            || !child.slot_input()
+                                && !matches!(child.tag.as_str(), "on" | "@root" | "style")
+                    }) {
+                        if self.source.native && child.tag == "let" {
+                            self.bind_let(child, locals)?;
+                        } else {
+                            self.visit(child, locals)?;
+                        }
                     }
                     locals.truncate(count);
                 }
@@ -732,7 +767,7 @@ impl<'a> SourceValidation<'a> {
                         format!("`for` requires a `list`, got `{}`", kind_name(actual)),
                     );
                 }
-                add_loop_locals(locals, node)?;
+                add_loop_locals(locals, node, self.source.native)?;
             }
             "set" | "write-intent" => self.validate_write(node, locals)?,
             "param" | "state" | "computed" => {
@@ -740,7 +775,7 @@ impl<'a> SourceValidation<'a> {
             }
             "on" | "emit" | "provide" | "consume" => {}
             "event-if" | "event-arm" if self.source.native => {}
-            "style" if self.source.native => return Ok(()),
+            "style" | "@root" if self.source.native => return Ok(()),
             _ if !is_flow(&node.tag) && (self.check_properties || node.tag == "render-slot") => {
                 self.element_properties(node, locals)?
             }
@@ -750,7 +785,11 @@ impl<'a> SourceValidation<'a> {
             _ => {}
         }
         for child in &node.children {
-            self.visit(child, locals)?;
+            if self.source.native && child.tag == "let" {
+                self.bind_let(child, locals)?;
+            } else {
+                self.visit(child, locals)?;
+            }
         }
         locals.truncate(count);
         Ok(())
@@ -758,6 +797,25 @@ impl<'a> SourceValidation<'a> {
 
     fn check_call(&self, call: &'a Node, index: usize) -> Parsed<()> {
         let signature = &self.signatures[&index];
+        if self.source.native {
+            let mut handlers = FxHashSet::default();
+            for handler in call
+                .children
+                .iter()
+                .filter(|node| node.tag == "on" && !node.flag("@pack-event"))
+            {
+                let name = handler.name()?;
+                if !signature.events.contains(name) {
+                    return fail(handler.span, format!("unknown template event `{name}`"));
+                }
+                if !handlers.insert(name) {
+                    return fail(
+                        handler.span,
+                        format!("duplicate template event handler `{name}`"),
+                    );
+                }
+            }
+        }
         if self.source.native
             && call
                 .entries
@@ -803,6 +861,15 @@ impl<'a> SourceValidation<'a> {
                     return fail(call.span, format!("missing required argument `{name}`"));
                 }
             }
+        }
+        if self.source.native
+            && !signature.slots.contains_key("default")
+            && let Some(child) = call
+                .children
+                .iter()
+                .find(|node| projected_content(node) && !node.slot_input() && node.tag != "@root")
+        {
+            return fail(child.span, "template does not declare a default slot");
         }
         let mut passed = FxHashSet::default();
         for slot in call.children.iter().filter(|node| node.slot_input()) {
@@ -1099,7 +1166,7 @@ impl<'a> SourceValidation<'a> {
                         property_kind(&node.tag, canonical, self.module.custom_tags())
                     {
                         self.check_property(&node.tag, canonical, kind, entry, locals)?;
-                    } else if !self.selector_argument(node, canonical) {
+                    } else {
                         return fail(entry.span, format!("unknown Props property `{field}`"));
                     }
                 }
@@ -1142,9 +1209,6 @@ impl<'a> SourceValidation<'a> {
                 continue;
             }
             let Some(kind) = property_kind(tag, name, self.module.custom_tags()) else {
-                if self.selector_argument(node, name) || entry.field() == "haptic" {
-                    continue;
-                }
                 return fail(
                     entry.span,
                     format!("unknown property `{}` on `{tag}`", entry.field()),
@@ -1230,8 +1294,19 @@ impl<'a> SourceValidation<'a> {
         entry: &Entry,
         locals: &Locals<'a>,
     ) -> Parsed<()> {
-        let mut accepted = name == "class";
         let parameter = parameter_name(name);
+        if self.source.native {
+            let Some(expected) = self.signatures[&index].params.get(parameter) else {
+                return fail(entry.span, format!("unknown argument `{name}`"));
+            };
+            if let Some(expected) = expected {
+                self.check_type(entry, locals, *expected, true, || {
+                    format!("argument `{name}`")
+                })?;
+            }
+            return Ok(());
+        }
+        let mut accepted = name == "class";
         let mut pending: SmallVec<[usize; 4]> = smallvec::smallvec![index];
         let mut seen = FxHashSet::default();
         while let Some(index) = pending.pop() {
@@ -1281,8 +1356,6 @@ impl<'a> SourceValidation<'a> {
                             locals,
                         )?;
                     }
-                } else if self.selector_argument(node, name) {
-                    accepted = true;
                 }
             }
         }
@@ -1292,17 +1365,10 @@ impl<'a> SourceValidation<'a> {
         Ok(())
     }
 
-    fn selector_argument(&self, node: &Node, name: &str) -> bool {
-        self.module.has_visible_selector_attribute(
-            node.span.file_id,
-            &node.tag,
-            canonical_property(&node.tag, name),
-        )
-    }
-
     fn call_locals(&self, index: usize, call: &'a Node, caller: &Locals<'a>) -> Parsed<Locals<'a>> {
         let signature = &self.signatures[&index];
-        let implicit = signature.params.is_empty() && signature.rest.is_empty();
+        let implicit =
+            !self.source.native && signature.params.is_empty() && signature.rest.is_empty();
         let mut locals = Locals::new();
         for (_, entry, ()) in call_properties(call, (), &[], None) {
             if let Some(name) = use_argument(entry).map(parameter_name)
@@ -1327,9 +1393,12 @@ impl<'a> SourceValidation<'a> {
         }
         for state in declarations
             .iter()
-            .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
+            .filter(|node| matches!(node.tag.as_str(), "state" | "computed" | "out" | "consume"))
         {
-            locals.push((state.name()?, DeclaredType::read(state)?));
+            locals.push((
+                state.text("as").unwrap_or(state.name()?),
+                DeclaredType::read(state)?,
+            ));
         }
         Ok(locals)
     }
@@ -1363,6 +1432,37 @@ impl<'a> SourceValidation<'a> {
         exports
     }
 
+    fn projected_bindings(
+        &self,
+        slot: Option<&'a Node>,
+        exports: &Locals<'a>,
+    ) -> Parsed<Locals<'a>> {
+        let Some(slot) = slot else {
+            return Ok(exports.clone());
+        };
+        for entry in slot.entries.iter() {
+            if let Some(name) = entry.field().strip_prefix("@slot-import:")
+                && !exports.iter().any(|(export, _)| *export == name)
+            {
+                return fail(
+                    entry.span,
+                    format!("unknown export `{name}` on slot `{}`", slot.name()?),
+                );
+            }
+        }
+        let mut aliases = FxHashSet::default();
+        exports
+            .iter()
+            .map(|(name, kind)| {
+                let alias = super::expand::slot_alias(Some(slot), name);
+                if !aliases.insert(alias) {
+                    return fail(slot.span, format!("duplicate slot binding `{alias}`"));
+                }
+                Ok((alias, *kind))
+            })
+            .collect()
+    }
+
     fn call_slot_exports(
         &self,
         index: usize,
@@ -1390,7 +1490,12 @@ impl<'a> SourceValidation<'a> {
         exports: &mut FxHashMap<&'a str, Locals<'a>>,
     ) -> Parsed<()> {
         let mut branch_taken = false;
+        let block_start = locals.len();
         for node in nodes {
+            if self.source.native && node.tag == "let" {
+                self.bind_let(node, locals)?;
+                continue;
+            }
             if scope.skips(node) || !self.visible_branch(node, scope, &mut branch_taken) {
                 continue;
             }
@@ -1401,14 +1506,14 @@ impl<'a> SourceValidation<'a> {
                         let bindings =
                             self.call_slot_exports(self.callee(node)?, node, locals, scope)?;
                         for (name, bindings) in bindings {
-                            if let Some((projected, skip_named_slots)) =
-                                slot_content(node, name, false)
+                            if let Some((projected, owner)) =
+                                super::expand::projected_slot(&node.children, name, false)
                             {
-                                locals.extend(bindings);
+                                locals.extend(self.projected_bindings(owner, &bindings)?);
                                 self.collect_slot_exports(
                                     projected,
                                     &PartScope {
-                                        skip_named_slots,
+                                        skip_named_slots: owner.is_none(),
                                         ..*scope
                                     },
                                     locals,
@@ -1420,7 +1525,7 @@ impl<'a> SourceValidation<'a> {
                     }
                     continue;
                 }
-                "for" => add_loop_locals(locals, node)?,
+                "for" => add_loop_locals(locals, node, self.source.native)?,
                 "slot" => {
                     let bindings = self.slot_exports(node, locals);
                     let name = node.name()?;
@@ -1440,6 +1545,7 @@ impl<'a> SourceValidation<'a> {
             self.collect_slot_exports(&node.children, &scope.children(), locals, exports)?;
             locals.truncate(count);
         }
+        locals.truncate(block_start);
         Ok(())
     }
 

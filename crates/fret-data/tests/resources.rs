@@ -244,7 +244,8 @@ export template Card { cards::Card() }"#[..]),
 import "plugin+media.v2-1://kit/card/./overlay.fret"
 export template Card { sprite { texture: "../sprites/hero.png"; fallback-texture: "rt://fallback" } }"#[..],
         ),
-        (overlay, &br#"@fret(1); export style (sprite) { width: 20px }"#[..]),
+        (overlay, &br#"@fret(1)
+export style (sprite) { width: 20px }"#[..]),
     ] {
         provider
             .assets
@@ -287,7 +288,7 @@ export template Card { sprite { texture: "../sprites/hero.png"; fallback-texture
             &policy,
         )
         .unwrap_err();
-    assert_eq!(errors[0].kind, ValidationKind::Asset);
+    assert_eq!(errors[0].kind, ValidationKind::Asset, "{errors:?}");
     assert!(errors[0].message.contains(fallback));
     assert!(tree.is_empty());
     policy.allow_scheme("rt");
@@ -307,7 +308,8 @@ export template Card { sprite { texture: "../sprites/hero.png"; fallback-texture
 fn a_sandboxed_patch_cannot_add_scheme_permissions() {
     let mut draft = BlueprintDraft::new(
         parse_blueprint(
-            r#"@fret(1); template Main { sprite &icon { texture: "asset://ui/icon.png" } }"#,
+            r#"@fret(1)
+template Main { sprite { key: "icon"; texture: "asset://ui/icon.png" } }"#,
         )
         .unwrap(),
     );
@@ -320,9 +322,11 @@ fn a_sandboxed_patch_cannot_add_scheme_permissions() {
         .mount(&mut tree, &mut store, "Main", Some(mount_id), &policy)
         .unwrap();
     let id = tree.children(mounted.root())[0];
-    let replacement =
-        parse_blueprint(r#"@fret(1); template Main { sprite { texture: "rt://preview" } }"#)
-            .unwrap();
+    let replacement = parse_blueprint(
+        r#"@fret(1)
+template Main { sprite { texture: "rt://preview" } }"#,
+    )
+    .unwrap();
     policy.allow_scheme("rt");
     let errors = draft
         .apply(
@@ -530,7 +534,7 @@ fn cascade_and_reload_distinguish_declared_resources_from_direct_bindings() {
             texture: "asset://hero"
         }
         template Main {
-            sprite &thumbnail
+            sprite { key: "thumbnail" }
         }
     "#;
     let mut tree = UiTree::new();
@@ -587,7 +591,8 @@ fn cascade_and_reload_distinguish_declared_resources_from_direct_bindings() {
         &mut store,
         &mut mounted,
         parse_blueprint(
-            r#"@fret(1); template Main { sprite &thumbnail { texture: "rt://next" } }"#,
+            r#"@fret(1)
+template Main { sprite { key: "thumbnail"; texture: "rt://next" } }"#,
         )
         .unwrap(),
     )

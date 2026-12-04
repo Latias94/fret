@@ -25,9 +25,9 @@ fn dropping_the_blueprint_handle_retires_shortcuts_before_tree_cleanup() {
     let source = r#"
         @fret(1)
 
-        action editor_rename() @host-action("editor.rename")
-        action editor_rename_many() @host-action("editor.rename_many")
-        action editor_unregistered() @host-action("editor.unregistered")
+        action editor_rename() = "editor.rename"
+        action editor_rename_many() = "editor.rename_many"
+        action editor_unregistered() = "editor.unregistered"
         keymap Outliner {
             @shortcut("F2", editor_rename)
             @shortcut("F2 F3 F4", editor_rename_many)
@@ -126,7 +126,7 @@ fn authored_slots_bind_hot_reload_and_retire_with_their_mount() {
     let source = r#"
         @fret(1)
 
-        action inspect() @host-action("inspect")
+        action inspect() = "inspect"
         keymap {
             @shortcut("F2", inspect, route: "hover-then-focus")
         }

@@ -46,7 +46,7 @@ pub(in crate::patch) fn selector_variants(selector: &str) -> Option<Vec<(String,
             .map(|(name, value)| {
                 let value = value.and_then(|value| match value {
                     AttributeValue::Legacy(text) => Some(text.to_string()),
-                    AttributeValue::Native(_) => None,
+                    AttributeValue::Native(_) | AttributeValue::Label(_) => None,
                 });
                 (name.to_string(), value)
             })
@@ -76,8 +76,9 @@ pub(super) fn selector_state(
     state.classes.clear();
     state.class_bits = 0;
     state.attrs.clear();
+    state.facts = None;
     state.caller_class = None;
-    for Property(name, value, _) in props {
+    for Property(name, value, source) in props {
         let evaluate = |store: &mut DataStore| {
             if let Some((tree, id)) = node
                 && let PropertyValue::Bound(expr) = value
@@ -93,6 +94,17 @@ pub(super) fn selector_state(
             }
             value.evaluate(store, limit)
         };
+        if let Some(name) = name.strip_prefix("@fact:") {
+            if let Some((id, ty)) =
+                source.and_then(|span| program.native_types.fact(span.file_id, name))
+            {
+                let value = evaluate(store);
+                if program.native_types.check_fact_selector(ty, &value, false) {
+                    Arc::make_mut(state.facts.get_or_insert_with(Arc::default)).insert(id, value);
+                }
+            }
+            continue;
+        }
         match name.as_str() {
             "class" | "@caller-class" => {
                 if let UiValue::Str(text) = evaluate(store) {
@@ -358,6 +370,7 @@ data_records! {
         pub(super) selector_text: SmolStr, pub(super) layer_name: Option<SmolStr>,
         pub(super) span: SourceSpan,
         pub(super) properties: Vec<(Node, Option<Effect>)>,
+        pub(super) tokens: Vec<Node>,
         class: SourceClass, order: Option<(usize, usize)>,
     }
     [Default] pub(super) struct Theme { pub(super) sheet: StyleSheet, pub(super) tokens: FxHashMap<SmolStr, Entry>, }
@@ -369,23 +382,51 @@ data_records! {
 }
 
 impl Rule {
-    fn bind_endpoints(&mut self, program: &CompiledModule, callee: Option<&str>) -> Result<()> {
+    fn bind_endpoints(
+        &mut self,
+        program: &CompiledModule,
+        callee: Option<&str>,
+        owner_tag: &str,
+    ) -> Result<()> {
+        let part_owner = |component: &str| {
+            if component.is_empty() {
+                return callee.map(SmolStr::new);
+            }
+            if let Some(handle) = component.strip_prefix('&') {
+                return program.handle_template(self.file, handle);
+            }
+            Some(program.template_name(self.file, component))
+        };
         Arc::get_mut(&mut self.selector)
             .expect("selectors are uniquely owned during compilation")
             .bind_endpoints(
                 &|component, part| {
-                    let component = program.template_name(self.file, component);
-                    (callee.is_none_or(|callee| callee == component)
-                        && program.native_parts.contains(&component, part))
-                    .then_some(component)
+                    let owner = part_owner(component)?;
+                    (callee.is_none_or(|callee| callee == owner)
+                        && program.native_parts.contains(&owner, part))
+                    .then(|| {
+                        if component.starts_with('&') {
+                            component.into()
+                        } else {
+                            owner
+                        }
+                    })
                 },
                 self.span,
             )?;
+        Arc::get_mut(&mut self.selector)
+            .expect("unique selector")
+            .bind_facts(program, self.span, owner_tag)?;
         for (component, part) in self.selector.arms().filter_map(Selector::native_endpoint) {
+            let owner = if component.starts_with('&') {
+                part_owner(component).expect("linked endpoint")
+            } else {
+                component.into()
+            };
             for (property, effect) in &self.properties {
                 program.native_parts.validate_style(
                     &program.source,
-                    component,
+                    &owner,
                     part,
                     property,
                     effect.as_ref(),
@@ -491,7 +532,7 @@ impl AttachedStyles {
                     .prop("layer")
                     .map(|entry| entry.require_text("expected a Native layer name"))
                     .transpose()?;
-                let layer = native_layer(layer_name.unwrap_or("unlayered"), block.span)?;
+                let layer = native_layer(layer_name.unwrap_or("components"), block.span)?;
                 let properties = rule_properties(
                     &program.source,
                     block,
@@ -509,6 +550,12 @@ impl AttachedStyles {
                     layer_name: layer_name.map(SmolStr::new),
                     span: block.span,
                     properties,
+                    tokens: block
+                        .children
+                        .iter()
+                        .filter(|node| node.tag == "tokens")
+                        .cloned()
+                        .collect(),
                     class: if instance {
                         SourceClass::Instance
                     } else {
@@ -516,7 +563,11 @@ impl AttachedStyles {
                     },
                     order: Some((files[&block.span.file_id], block.span.start)),
                 };
-                rule.bind_endpoints(program, callee.as_deref())?;
+                rule.bind_endpoints(
+                    program,
+                    callee.as_deref(),
+                    if instance { "" } else { &owner.tag },
+                )?;
                 rules.insert(block.span, rule);
             }
             pending.extend(owner.children.iter().filter(|child| child.tag != "style"));
@@ -608,22 +659,9 @@ impl StyleSheet {
 
     pub(super) fn bind_endpoints(&mut self, program: &CompiledModule) -> Result<()> {
         for rule in &mut self.rules {
-            rule.bind_endpoints(program, None)?;
+            rule.bind_endpoints(program, None, "")?;
         }
         Ok(())
-    }
-
-    pub(super) fn has_selector_attribute(
-        &self,
-        tag: &str,
-        name: &str,
-        visible: impl Fn(&Rule) -> bool,
-    ) -> bool {
-        self.rules.iter().any(|rule| {
-            visible(rule)
-                && rule.selector.targets_tag(tag)
-                && rule.selector.attributes().any(|(attr, _)| attr == name)
-        })
     }
 
     pub(super) fn uses_rtl(&self) -> bool {
@@ -686,17 +724,6 @@ impl CompiledModule {
         });
         rules
     }
-
-    pub(super) fn has_visible_selector_attribute(&self, file: u32, tag: &str, name: &str) -> bool {
-        self.base
-            .sheet
-            .has_selector_attribute(tag, name, |rule| rule.visible_in(self, file, false))
-            || self.themes.values().any(|theme| {
-                theme
-                    .sheet
-                    .has_selector_attribute(tag, name, |rule| rule.visible_in(self, file, true))
-            })
-    }
 }
 
 impl Theme {
@@ -739,7 +766,7 @@ impl Theme {
         (mut layer, mut layer_name): (usize, Option<&'a str>),
     ) -> Result<()> {
         let (selector, selector_text) = if source.native {
-            layer = NATIVE_LAYERS.len() - 1;
+            layer = native_layer("components", node.span)?;
             if let Some(name) = layer_name {
                 layer = native_layer(name, node.span)?;
             }
@@ -777,6 +804,12 @@ impl Theme {
             layer_name: layer_name.map(SmolStr::new),
             span: node.span,
             properties,
+            tokens: node
+                .children
+                .iter()
+                .filter(|node| node.tag == "tokens")
+                .cloned()
+                .collect(),
             class: SourceClass::Shared,
             order: None,
         });
@@ -821,6 +854,9 @@ fn rule_properties(
         .find(|spec| spec.matches_name(tag));
     let mut properties = Vec::new();
     for node in &node.children {
+        if source.native && node.tag == "tokens" {
+            continue;
+        }
         let names = if source.native && node.tag == "padding-inline" {
             &["padding-start", "padding-end"][..]
         } else {
@@ -854,7 +890,7 @@ fn rule_properties(
 
 pub(super) type LayerOrder = FxHashMap<SmolStr, usize>;
 
-const NATIVE_LAYERS: [&str; 5] = ["reset", "base", "components", "overrides", "unlayered"];
+const NATIVE_LAYERS: [&str; 4] = ["reset", "base", "components", "overrides"];
 
 fn native_layer(name: &str, span: SourceSpan) -> Result<usize> {
     NATIVE_LAYERS
@@ -912,46 +948,31 @@ pub(super) fn layer_order(source: &UiBlueprint) -> Result<LayerOrder> {
 }
 
 fn native_selector_list(node: &Node, shared: bool) -> Result<(Selector, SmolStr)> {
-    let mut axes = FxHashMap::default();
-    for entry in node.entries.iter() {
-        if let Some(name) = entry
-            .name
-            .as_deref()
-            .and_then(|name| name.strip_prefix("@axis:"))
-        {
-            let crate::PropExpr::Literal(value) = &entry.value else {
-                return fail(entry.span, "expected a literal recipe axis value");
-            };
-            entry.span.ensure(
-                axes.insert(name, value).is_none(),
-                "duplicate recipe axis predicate",
-            )?;
-        }
-    }
     let mut selectors = node.args().map(|entry| -> Result<_> {
         let text = entry.require_text("expected Native selector text")?;
-        let mut selector = Selector::from_native_fragment(text, entry.span)?;
-        if shared {
-            selector.admit_native_shared(entry.span)?;
-        }
-        for (name, value) in &axes {
-            selector.add_axis(name, (*value).clone());
-        }
-        Ok((selector, text))
+        Ok((Selector::from_native_fragment(text, entry.span)?, text))
     });
-    let Some((mut selector, first)) = selectors.next().transpose()? else {
-        return if shared {
-            fail(node.span, "expected a shared Native selector")
-        } else {
-            Ok((Selector::native_inline(), SmolStr::default()))
-        };
+    let (mut selector, mut text) = match selectors.next().transpose()? {
+        Some((selector, text)) => (selector, text.to_owned()),
+        None if !shared => (Selector::native_inline(), String::new()),
+        None => return fail(node.span, "expected a shared Native selector"),
     };
-    let mut text = first.to_owned();
     for alternative in selectors {
         let (alternative, authored) = alternative?;
         selector.add_alternative(alternative);
         text.push_str(", ");
         text.push_str(authored);
+    }
+    if shared {
+        selector.admit_native_shared(node.span)?;
+    }
+    for predicate in node
+        .entries
+        .iter()
+        .filter(|entry| entry.field() == "@predicates")
+    {
+        let source = predicate.require_text("expected a nested style predicate")?;
+        selector.and_native(Selector::from_native_fragment(source, predicate.span)?);
     }
     Ok((selector, text.into()))
 }
@@ -1674,9 +1695,16 @@ fn refresh_node_with_origin(
     let max_bytes = node.max_string_bytes.unwrap_or(usize::MAX);
     let inputs = (max_bytes, store.layout_sample(tree.id(), id));
     let mut ordinary = SmallVec::<[_; 8]>::new();
+    let mut fact_bindings = SmallVec::<[_; 0]>::new();
     for (index, Property(name, prop, _)) in node.properties() {
         let name = name.as_str();
         let seed = seeds.get_mut(index).and_then(Option::take);
+        if name.starts_with("@fact:") {
+            if let PropertyValue::Bound(expr) = prop {
+                fact_bindings.push((name.into(), expr.clone(), seed));
+            }
+            continue;
+        }
         if let PropertyValue::Declaration(_, effect) = prop {
             effects.apply(effect, |name| store.action_interner_mut().intern(name));
         } else if name == "border-width" {
@@ -1719,6 +1747,7 @@ fn refresh_node_with_origin(
         }
     }
     let mut bindings = SmallVec::<[_; 2]>::new();
+    bindings.extend(fact_bindings);
     let mut values = ActiveProps::new();
     let mut proposed_part = None;
     let material = ordinary

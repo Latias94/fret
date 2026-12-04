@@ -26,9 +26,11 @@ fn parameter_names_with_underscores_are_distinct_from_subtraction() {
             param row: Int = 42
             param template: Int = 12
             text &name {
+                key: "name"
                 value: row_template
             }
             box &spaced {
+                key: "spaced"
                 width: row - template
             }
         }
@@ -36,6 +38,7 @@ fn parameter_names_with_underscores_are_distinct_from_subtraction() {
             param row: Int = 44
             param template: Int = 12
             box &unspaced {
+                key: "unspaced"
                 width: row-template
             }
         }
@@ -70,14 +73,40 @@ fn placement_metrics_are_not_writable_routes() {
 }
 
 #[test]
+fn caller_handlers_link_to_the_templates_declared_events() {
+    let source = r#"@fret(1)
+action acknowledge()
+template Child {
+    event confirm()
+    button("Confirm")
+}
+template Main { Child { on confirm => emit acknowledge() } }
+"#;
+    parse_blueprint(source).unwrap().compile(&[]).unwrap();
+    for (source, diagnostic) in [
+        (
+            source.replace("on confirm", "on click"),
+            "unknown template event `click`",
+        ),
+        (
+            source.replace("event confirm()", "event confirm(); event confirm()"),
+            "duplicate template event",
+        ),
+    ] {
+        let error = parse_blueprint(&source).unwrap().compile(&[]).unwrap_err();
+        assert!(error.message.contains(diagnostic), "{error}");
+    }
+}
+
+#[test]
 fn wrappers_accumulate_classes_and_forward_ordered_handlers() {
     let (mut tree, mut store, mut mount) = mount(
         r#"
         @fret(1)
 
-        action leaf() @host-action("leaf")
-        action middle() @host-action("middle")
-        action outer() @host-action("outer")
+        action leaf() = "leaf"
+        action middle() = "middle"
+        action outer() = "outer"
         state variant: String = "outer"
         style (.outer.middle.leaf) {
             width: 93px
@@ -86,25 +115,32 @@ fn wrappers_accumulate_classes_and_forward_ordered_handlers() {
             width: 94px
         }
         template Leaf {
-            param ...rest: Props
-            button {
+            event activate()
+            param variant: String
+            forward root: Props<Paint>
+            button ...root {
                 value: "Run"
-                class: "leaf"
-                ...rest
+                class: f"leaf {variant}"
+                on click => {
+                    emit leaf()
+                    emit self::activate()
+                }
             }
         }
         template Wrapper {
-            param ...rest: Props
-            Leaf ...{ class: "middle" } ...rest
+            event activate()
+            param variant: String
+            Leaf(variant: variant) {
+                root { class: "middle" }
+                on activate => {
+                    emit middle()
+                    emit self::activate()
+                }
+            }
         }
         template Main {
-            Wrapper ...{
-                class: variant
-                on click => {
-                    emit leaf()
-                    emit middle()
-                    emit outer()
-                }
+            Wrapper(variant: variant) {
+                on activate => emit outer()
             }
         }
         "#,
@@ -139,17 +175,17 @@ fn forwarded_event_block_keeps_all_effects_atomic() {
         @fret(1)
 
         action checked(List<u64>)
-        action last() @host-action("last")
-        action snapshot(Value) @host-action("snapshot")
-        extern score: Int @host-path("score")
+        action last() = "last"
+        action snapshot(Value) = "snapshot"
+        extern score: Int = "score"
         extern incoming: List<Value>
         template Button {
-            param ...rest: Props
-            button("Run") { ...rest }
+            event activate()
+            button("Run") { on click => emit self::activate() }
         }
         template Main {
-            Button ...{
-                on click => {
+            Button {
+                on activate => {
                     emit snapshot(score)
                     emit write_intent(score, 7)
                     emit checked(incoming)
@@ -228,7 +264,7 @@ fn manifest_traces_context_aliases_through_projected_slots_and_wrapper_calls() {
             Edit()
         }
         template Compound {
-            param target: Value
+            param inout! target: Value
             provide "shared" <=> target
             box {
                 provide "shared" <=> unrelated
@@ -236,7 +272,7 @@ fn manifest_traces_context_aliases_through_projected_slots_and_wrapper_calls() {
             }
         }
         template Main {
-            Compound(target: score) {
+            Compound(target <=> score) {
                 slot actions {
                     Wrapper()
                 }
@@ -314,9 +350,9 @@ fn writable_context_aliases_keep_vector_component_access() {
     let source = r#"
         @fret(1)
 
-        extern position: Vec2 @host-path("position")
+        extern position: Vec2 = "position"
         template Edit {
-            consume "shared" as point: Vec2 @inout()
+            consume inout "shared" as point: Vec2
             button {
                 value: "Set"
                 on click => {
@@ -386,39 +422,44 @@ fn writable_context_aliases_keep_vector_component_access() {
 }
 
 #[test]
-fn slot_merge_applies_bound_style_and_appends_click_observers_to_the_button() {
+fn slot_exports_drive_projected_style_and_click_handlers() {
     let (mut tree, mut store, mut mount) = mount(
         r#"
         @fret(1)
 
-        action child() @host-action("child")
-        action projected_call() @host-action("projected_call")
-        action slot_block() @host-action("slot_block")
-        action slot_inline() @host-action("slot_inline")
+        action child() = "child"
+        action projected_call() = "projected_call"
+        action slot_block() = "slot_block"
+        action slot_inline() = "slot_inline"
         state size: Int = 18
         template Trigger {
-            slot default(merge: true) {
-                role: "button"
-                aria-label: "Open dialog"
-                width: size
-                on click => {
-                    emit slot_inline()
-                    emit slot_block()
-                }
-            }
+            slot default(width: size)
         }
         template Button {
+            event activate()
+            param width: Int
             button {
                 value: "Open"
+                role: "button"
+                aria-label: "Open dialog"
+                width: width
                 on click => {
                     emit child()
-                    emit projected_call()
+                    emit self::activate()
                 }
             }
         }
         template Main {
-            Trigger() {
-                Button()
+            Trigger {
+                slot default(width: control_width) {
+                    Button(width: control_width) {
+                        on activate => {
+                            emit projected_call()
+                            emit slot_inline()
+                            emit slot_block()
+                        }
+                    }
+                }
             }
         }
         "#,
@@ -450,53 +491,52 @@ fn slot_merge_applies_bound_style_and_appends_click_observers_to_the_button() {
 }
 
 #[test]
-fn merging_a_slot_keeps_the_child_and_its_winning_write_binding() {
+fn projected_editors_keep_their_supplied_or_default_write_routes() {
     let (mut tree, mut store, mut mount) = mount(
         r#"
 @fret(1)
 
 state wrapper: String = "default"
 state caller: String = "provided"
-style (.control.custom[data-source="slot"]) {
+@style-facts { source: String }
+style (.control.custom[source="slot"]) {
     width: 74px
 }
 template Field {
-    slot trigger(merge: true, part: trigger) {
+    slot trigger {
+        text { value: "Fallback" }
+    }
+}
+template Editor {
+    param inout value: String? = null
+    param extra_class: String = ""
+    param height: Int = 20
+    text_input @fact(source, "slot") {
         role: "textbox"
         aria-label: "Field label"
-        data-source: "slot"
-        class: "control"
-        value <=> wrapper
-        height: 20px
-        text {
-            value: "Fallback"
-        }
+        class: f"control {extra_class}"
+        value <=>? (value ?? wrapper)
+        height: height
     }
 }
 template Main {
-    Field() {
+    Field {
         slot trigger {
-            text_input {
-                class: "custom"
-                value <=> caller
-                height: 30px
-            }
+            Editor(value <=> caller, extra_class: "custom", height: 30)
         }
     }
-    Field() {
+    Field
+    Field {
+        slot trigger {}
+    }
+    Field {
         slot trigger {
+            Editor
         }
     }
-    Field() {
+    Field {
         slot trigger {
-            text_input
-        }
-    }
-    Field() {
-        slot trigger {
-            text_input {
-                value: "literal"
-            }
+            Editor(value: "literal")
         }
     }
 }
@@ -611,14 +651,14 @@ fn malformed_template_calls_report_the_authored_location() {
             "slot missing",
         ),
         (
-            r#"Field(label: "ok") { button("first"); button("second") }"#,
-            "exactly one native root",
-            "Field",
+            r#"Field(label: "ok", label: "duplicate")"#,
+            "duplicate canonical binding",
+            "duplicate",
         ),
         (
-            r#"Field(label: "ok") { if (show) { button("first") } }"#,
-            "exactly one native root",
-            "Field",
+            r#"Field(label: "ok", typo: 9)"#,
+            "unknown argument `typo`",
+            "9",
         ),
         (
             "NeedsContext",
@@ -632,7 +672,7 @@ fn malformed_template_calls_report_the_authored_location() {
 
 template Field {{
     param label: Value
-    slot default(merge: true)
+    slot default
 }}
 template NeedsContext {{
     consume "missing" as missing: Value
@@ -649,7 +689,9 @@ template Main {{
             .and_then(|document| mount_blueprint(&mut tree, &mut store, document, "Main", None))
             .unwrap_err();
         assert!(error.message.contains(message), "{error:?}");
-        assert!(source[error.span.start..error.span.start + error.span.len].starts_with(located));
+        let span = error.span;
+        let lexeme = &source[span.start..span.start + span.len];
+        assert!(lexeme.contains(located), "{body}: {lexeme:?} at {span:?}");
         assert!(tree.is_empty());
     }
 }

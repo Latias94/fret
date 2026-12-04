@@ -87,7 +87,7 @@ fn nested_import_layers_follow_explicit_order_and_reload_in_place() {
                 r#"
             @fret(1)
 
-            import "leaf.fret"
+            export import "leaf.fret"
             layer base {
                 export style (.target.target) {
                     width: 12px
@@ -140,7 +140,7 @@ fn nested_import_layers_follow_explicit_order_and_reload_in_place() {
     let reordered = provider.sources[1]
         .1
         .unwrap()
-        .replace("layer base {", "layer unlayered {");
+        .replace("layer base {", "layer overrides {");
     provider.sources[1].1 = Some(&reordered);
     patch_blueprint(
         &mut tree,
@@ -243,11 +243,17 @@ fn polls_imports_tracks_revisions_and_detects_cycles() {
     let mut provider = Provider::new([
         (
             "ui/root.fret",
-            Some(r#"@fret(1); import "lib.fret" as lib"#),
+            Some(
+                r#"@fret(1)
+import "lib.fret" as lib"#,
+            ),
         ),
         (
             "ui/lib.fret",
-            Some(r#"@fret(1); import "card.fret" as sub"#),
+            Some(
+                r#"@fret(1)
+import "card.fret" as sub"#,
+            ),
         ),
         ("ui/card.fret", None),
     ]);
@@ -289,7 +295,10 @@ export template Card { box { class: "card"; } }
     assert_eq!(import.prop("as").unwrap().as_str(), Some("lib"));
     let token = ui.canonical_token(style.span.file_id, "$accent");
     assert_eq!(token, "$lib::sub::accent");
-    provider.sources[2].1 = Some(r#"@fret(1); import "sub/../root.fret" as cycle"#);
+    provider.sources[2].1 = Some(
+        r#"@fret(1)
+import "sub/../root.fret" as cycle"#,
+    );
     let error = load_blueprint(&mut provider, &root).unwrap_err();
     assert_eq!(error.span.file_id, 2);
     assert_eq!(
@@ -392,7 +401,7 @@ fn serde_deserialization_validates_canonical_asset_uris() {
 fn aliased_diamond_fetches_one_canonical_snapshot_and_projects_entry_spans() {
     let shared_value = "Shared card text retained by both aliased templates";
     let shared_entry = format!("{shared_value:?}");
-    let shared = format!("@fret(1); export template Card {{ text({shared_entry}); }}");
+    let shared = format!("@fret(1)\nexport template Card {{ text({shared_entry}); }}");
     let mut provider = Provider::new([
         (
             "@ui/root.fret",
@@ -408,11 +417,17 @@ import "right.fret" as right
         ),
         (
             "@ui/parts/left.fret",
-            Some(r#"@fret(1); import "../shared.fret" as common"#),
+            Some(
+                r#"@fret(1)
+import "../shared.fret" as common"#,
+            ),
         ),
         (
             "@ui/right.fret",
-            Some(r#"@fret(1); import "shared.fret" as common"#),
+            Some(
+                r#"@fret(1)
+import "shared.fret" as common"#,
+            ),
         ),
         ("@ui/shared.fret", Some(shared.as_str())),
     ]);
@@ -533,7 +548,7 @@ fn import_namespace_limit_stops_an_exponentially_aliased_graph() {
             "@fret(1)\nimport \"file{next}.fret\" as left\nimport \"./file{next}.fret\" as right\n"
         );
     }
-    sources[8].1 = "@fret(1); export template Leaf {}".into();
+    sources[8].1 = "@fret(1)\nexport template Leaf {}".into();
     sources[0].1.push_str("import \"extra.fret\" as extra\n");
     sources.push(("extra.fret".into(), "@fret(1)".into()));
     let mut provider = Provider::from_sources(&sources);
@@ -554,8 +569,10 @@ fn relative_import_escape_is_rejected_before_fetch() {
     for uri in ["root.fret", "@ui/root.fret"] {
         let root = AssetUri::new(uri).unwrap();
         for source in [
-            r#"@fret(1); import "../outside.fret""#,
-            r#"@fret(1); theme dark { import "../outside.fret" }"#,
+            r#"@fret(1)
+import "../outside.fret""#,
+            r#"@fret(1)
+theme dark { import "../outside.fret" }"#,
         ] {
             let mut provider = Provider::new([(uri, Some(source))]);
             let error = load_blueprint(&mut provider, &root).unwrap_err();
@@ -571,7 +588,10 @@ fn malformed_imported_document_keeps_canonical_uri_diagnostics() {
     let mut provider = Provider::new([
         (
             "@ui/views/root.fret",
-            Some(r#"@fret(1); import "../lib/broken.fret" as lib"#),
+            Some(
+                r#"@fret(1)
+import "../lib/broken.fret" as lib"#,
+            ),
         ),
         ("@ui/lib/broken.fret", Some("@fret(1)\ntemplat Card {}")),
     ]);
@@ -666,7 +686,13 @@ import "last.fret"
             ),
         ),
         ("first.fret", None),
-        ("sub/shared.fret", Some(r#"@fret(1); import "nested.fret""#)),
+        (
+            "sub/shared.fret",
+            Some(
+                r#"@fret(1)
+import "nested.fret""#,
+            ),
+        ),
         ("sub/nested.fret", None),
         ("last.fret", None),
     ]);
@@ -707,7 +733,7 @@ import "last.fret"
     );
 
     provider.sources[1].1 = Some("@fret(1)");
-    provider.sources[3].1 = Some("@fret(1); export template Nested {}");
+    provider.sources[3].1 = Some("@fret(1)\nexport template Nested {}");
     provider.sources[4].1 = Some("@fret(1)");
     let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.dependencies.len(), 7);
@@ -733,7 +759,10 @@ fn retry_discovers_imports_after_a_pending_root_becomes_ready() {
             if uris == std::slice::from_ref(&root) && dependencies.is_empty()
     ));
 
-    provider.sources[0].1 = Some(r#"@fret(1); import "parts/leaf.fret""#);
+    provider.sources[0].1 = Some(
+        r#"@fret(1)
+import "parts/leaf.fret""#,
+    );
     assert!(matches!(
         load_blueprint(&mut provider, &root).unwrap(),
         LoadOutcome::Pending { uris, dependencies }
@@ -741,7 +770,10 @@ fn retry_discovers_imports_after_a_pending_root_becomes_ready() {
                 && dependencies.len() == 1 && dependencies[0].uri == root
     ));
 
-    provider.sources[1].1 = Some(r#"@fret(1); template Main { }"#);
+    provider.sources[1].1 = Some(
+        r#"@fret(1)
+template Main { }"#,
+    );
     let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.dependencies.len(), 2);
     assert!(loaded.declarations("template").next().is_some());
@@ -824,7 +856,10 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
     ];
     assert_eq!(provider.fetched, fetched);
     provider.fetched.clear();
-    provider.sources[3].1 = Some(r#"@fret(1); @tokens { tone: #0000ff; fade: 0.5 }"#);
+    provider.sources[3].1 = Some(
+        r#"@fret(1)
+@tokens { tone: #0000ff; fade: 0.5 }"#,
+    );
     let source = ready(&mut provider, &root);
     assert_eq!(provider.fetched, fetched);
     assert_eq!(source.declarations("template").count(), 3);
@@ -882,11 +917,17 @@ fn theme_imports_detect_cycles_by_canonical_uri_across_scopes() {
     let mut provider = Provider::new([
         (
             "@ui/root.fret",
-            Some(r#"@fret(1); import "views/panel.fret" as ui"#),
+            Some(
+                r#"@fret(1)
+import "views/panel.fret" as ui"#,
+            ),
         ),
         (
             "@ui/views/panel.fret",
-            Some(r#"@fret(1); theme dark { import "../root.fret" as outer }"#),
+            Some(
+                r#"@fret(1)
+theme dark { import "../root.fret" as outer }"#,
+            ),
         ),
     ]);
     let root = AssetUri::new("@ui/root.fret").unwrap();
@@ -908,7 +949,13 @@ fn distinct_theme_projections_share_the_import_limit() {
     }
     let mut provider = Provider::new([
         ("root.fret", Some(source.as_str())),
-        ("palette.fret", Some(r#"@fret(1); @tokens { size: 8 }"#)),
+        (
+            "palette.fret",
+            Some(
+                r#"@fret(1)
+@tokens { size: 8 }"#,
+            ),
+        ),
     ]);
     let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.declarations("tokens").count(), 1);
@@ -923,7 +970,13 @@ fn distinct_theme_projections_share_the_import_limit() {
     source.push_str(r#"theme extra { import "palette.fret" }"#);
     let mut provider = Provider::new([
         ("root.fret", Some(source.as_str())),
-        ("palette.fret", Some(r#"@fret(1); @tokens { size: 8 }"#)),
+        (
+            "palette.fret",
+            Some(
+                r#"@fret(1)
+@tokens { size: 8 }"#,
+            ),
+        ),
     ]);
     let error = load_blueprint(&mut provider, &root).unwrap_err();
     assert!(error.message.contains("import projection"));
@@ -992,7 +1045,7 @@ fn manifest_resolves_aliased_local_reads_and_named_assets_in_source_context() {
     let panel = r#"
 @fret(1)
 
-extern player_hp: Int @host-path("player.hp")
+extern player_hp: Int = "player.hp"
 state counter: Int = 1
 computed total: Value = counter + player_hp
 @tokens {
@@ -1021,7 +1074,10 @@ export template Card {
     let mut provider = Provider::new([
         (
             "ui/root.fret",
-            Some(r#"@fret(1); import "panels/panel.fret" as widgets"#),
+            Some(
+                r#"@fret(1)
+import "panels/panel.fret" as widgets"#,
+            ),
         ),
         ("ui/panels/panel.fret", Some(panel)),
     ]);
@@ -1152,7 +1208,8 @@ fn draft_updates_root_definitions_and_style_in_an_aliased_file() {
         .mount(&mut tree, &mut store, "Main", None, &policy)
         .unwrap();
     let style = fret_data::blueprint::parse_blueprint_with_file_id(
-        r#"@fret(1); style (text) { width: 22px }"#,
+        r#"@fret(1)
+style (text) { width: 22px }"#,
         1,
     )
     .unwrap()
@@ -1190,8 +1247,10 @@ fn draft_updates_root_definitions_and_style_in_an_aliased_file() {
 #[test]
 fn imported_externs_cannot_widen_or_retype_root_contracts() {
     for peer in [
-        r#"@fret(1); extern score: Int @host-path("score")"#,
-        r#"@fret(1); extern score: Bool @host-path("score") @read-only()"#,
+        r#"@fret(1)
+extern score: Int = "score""#,
+        r#"@fret(1)
+extern readonly score: Bool = "score""#,
     ] {
         let mut provider = Provider::new([
             (
@@ -1201,7 +1260,7 @@ fn imported_externs_cannot_widen_or_retype_root_contracts() {
 @fret(1)
 
 import "peer.fret" as peer
-extern score: Int @host-path("score") @read-only()
+extern readonly score: Int = "score"
 template Main {
     text {
         value: score

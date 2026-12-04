@@ -15,7 +15,10 @@ use super::{
 /// Scopes with registered `@org/pkg` roots resolve only to registered packages in that
 /// scope. Other package-qualified paths use their first segment as a legacy `@kit` root.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct PackageRoots(BTreeSet<SmolStr>);
+pub struct PackageRoots {
+    roots: BTreeSet<SmolStr>,
+    libraries: BTreeSet<SmolStr>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -28,14 +31,17 @@ pub enum PackageRootError {
 
 impl PackageRoots {
     pub const fn new() -> Self {
-        Self(BTreeSet::new())
+        Self {
+            roots: BTreeSet::new(),
+            libraries: BTreeSet::new(),
+        }
     }
 
     /// Registers a package root. Registering the same root again is idempotent.
     pub fn insert(&mut self, package: &str) -> Result<(), PackageRootError> {
         let scope = package_scope(package)?;
         let overlap = match scope {
-            Some(scope) => self.0.get(scope),
+            Some(scope) => self.roots.get(scope),
             None => self.scoped_package(package),
         };
         if let Some(existing) = overlap {
@@ -44,12 +50,24 @@ impl PackageRoots {
                 existing: existing.clone(),
             });
         }
-        self.0.insert(package.into());
+        self.roots.insert(package.into());
         Ok(())
     }
 
+    /// Registers a package root whose manifest declares `role = "library"`.
+    pub fn insert_library(&mut self, package: &str) -> Result<(), PackageRootError> {
+        self.insert(package)?;
+        self.libraries.insert(package.into());
+        Ok(())
+    }
+
+    /// Whether this registered root has the library role.
+    pub fn is_library(&self, package: &str) -> bool {
+        self.libraries.contains(package)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(SmolStr::as_str)
+        self.roots.iter().map(SmolStr::as_str)
     }
 
     /// Normalizes an asset name and determines its package and package-relative path.
@@ -85,7 +103,7 @@ impl PackageRoots {
             if self.scoped_package(scope).is_some() {
                 let (package, _) = rest.split_once('/').ok_or(InvalidAssetUri)?;
                 package_end += 1 + package.len();
-                if !self.0.contains(&path[..package_end]) {
+                if !self.roots.contains(&path[..package_end]) {
                     return Err(InvalidAssetUri);
                 }
             }
@@ -95,7 +113,7 @@ impl PackageRoots {
 
     fn scoped_package(&self, scope: &str) -> Option<&SmolStr> {
         let prefix = format_smolstr!("{scope}/");
-        self.0
+        self.roots
             .range::<str, _>((Included(prefix.as_str()), Unbounded))
             .next()
             .filter(|package| package.starts_with(prefix.as_str()))

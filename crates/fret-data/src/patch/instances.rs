@@ -14,6 +14,7 @@ pub(super) struct Definition {
     pub entry: BlueprintEntry,
     pub computed: bool,
     pub kind: Option<LocalKind>,
+    pub linked: Option<crate::native::types::LinkedType>,
 }
 
 /// Identifies one live template or projected slot instance. IDs are never reused.
@@ -128,6 +129,15 @@ impl AuthoredSites {
                 .flatten();
             let key = if let Some(key) = node.key() {
                 format_smolstr!("{parent}/{:?}:{reference:?}:id={key:?}", node.tag)
+            } else if let Some(key) = node.text("@derived-key").filter(|key| {
+                nodes
+                    .iter()
+                    .filter(|peer| peer.text("@derived-key") == Some(key))
+                    .take(2)
+                    .count()
+                    == 1
+            }) {
+                format_smolstr!("{parent}/{key}")
             } else if node.tag == "for"
                 && let Some((path, field)) = program
                     .for_source(node)
@@ -156,7 +166,7 @@ impl AuthoredSites {
             nodes.iter().any(|node| {
                 matches!(
                     node.tag.as_str(),
-                    "state" | "computed" | "provide" | "tokens" | "on"
+                    "state" | "computed" | "out" | "provide" | "tokens" | "on"
                 ) || node.prop("theme").is_some()
                     || needs_sites(&node.children)
             })

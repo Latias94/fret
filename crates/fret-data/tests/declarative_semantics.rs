@@ -89,7 +89,7 @@ fn aria_hidden_and_host_semantics_hide_independently() {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let source =
-            |property| format!("@fret(1); template Main {{ button &target {{ {property} }} }}");
+            |property| format!("@fret(1)\ntemplate Main {{ button &target {{ {property} }} }}");
         let hidden = source("aria-hidden: true");
         let mut mounted = mount(&hidden, &mut tree, &mut store);
         let root = mounted.root();
@@ -152,6 +152,7 @@ fn aria_hidden_selector_recovers_when_disabled_binding_clears() {
         r#"
         @fret(1)
 
+        @style-facts { mode: String }
         style (button:disabled) {
             aria-hidden: true
         }
@@ -162,9 +163,7 @@ fn aria_hidden_selector_recovers_when_disabled_binding_clears() {
             button {
                 disabled: disabled
             }
-            button {
-                mode: disabled ? "closed" : "open"
-            }
+            button @fact(mode, disabled ? "closed" : "open")
         }
         "#,
         &mut tree,
@@ -201,9 +200,9 @@ fn enum_validation_agrees_between_static_analysis_and_mount() {
         ("cursor", false),
     ] {
         let source = if inline {
-            format!("@fret(1); template Main {{ button {{ {property}: true }} }}")
+            format!("@fret(1)\ntemplate Main {{ button {{ {property}: true }} }}")
         } else {
-            format!("@fret(1); style (button) {{ {property}: true }} template Main {{ button; }}")
+            format!("@fret(1)\nstyle (button) {{ {property}: true }} template Main {{ button; }}")
         };
         let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
         let errors = module.analyze().errors;
@@ -490,7 +489,7 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
         r#"
         @fret(1)
 
-        action menu_open() @host-action("menu.open")
+        action menu_open() = "menu.open"
         template Main {
             button &opener {
                 label: "Context"
@@ -499,6 +498,7 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
                 on context-menu => emit menu_open()
             }
             box &menu @anchor-to(&opener) {
+                key: "menu"
                 layer: "menu"
                 placement: "context-menu"
                 open: show_menu
@@ -506,6 +506,7 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
                 height: 32px
             }
             box &dialog {
+                key: "dialog"
                 layer: "modal"
                 placement: "viewport-center"
                 open: false
@@ -552,7 +553,7 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
     let source = r#"
         @fret(1)
 
-        action menu_open() @host-action("menu.open")
+        action menu_open() = "menu.open"
         template Main {
             button &opener {
                 label: "Context"
@@ -561,6 +562,7 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
                 on context-menu => emit menu_open()
             }
             box &menu @anchor-to(&opener) {
+                key: "menu"
                 layer: "menu"
                 placement: "context-menu"
                 open: false
@@ -568,6 +570,7 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
                 height: 32px
             }
             box &dialog {
+                key: "dialog"
                 layer: "modal"
                 placement: "viewport-center"
                 open: true
@@ -900,7 +903,11 @@ fn custom_tag_defaults_restore_on_reload_and_retire_on_retag() {
         .unwrap();
         assert_eq!(tree.children(root), [gauge]);
     };
-    patch(&mut tree, r#"@fret(1); template Main { meter &gauge }"#);
+    patch(
+        &mut tree,
+        r#"@fret(1)
+template Main { meter &gauge }"#,
+    );
     assert_eq!(tree.kind(gauge), Some(&meter_kind()));
     assert_eq!(
         tree.style(gauge).unwrap().focus_mode,
@@ -913,7 +920,8 @@ fn custom_tag_defaults_restore_on_reload_and_retire_on_retag() {
 
     patch(
         &mut tree,
-        r#"@fret(1); template Main { box &gauge { aria-label: "Plain box" } }"#,
+        r#"@fret(1)
+template Main { box &gauge { aria-label: "Plain box" } }"#,
     );
     assert_eq!(tree.kind(gauge), Some(&NodeKind::Box));
     assert!(tree.style(gauge).unwrap().focus_mode == fret_core::FocusMode::None);
@@ -985,6 +993,7 @@ fn links_stay_within_each_mount_template_instance_and_keyed_row() {
             }
         }
         template Field {
+            param show: Bool
             box &field {
                 box {
                     text_input &entry {
@@ -1017,7 +1026,7 @@ fn links_stay_within_each_mount_template_instance_and_keyed_row() {
                 }
             }
             Field &right(show: false)
-            for row in (rows) key (row.self) @branch("rows") {
+            for row in (rows) key (row.self) @key("rows") {
                 box &row {
                     text_input &entry {
                         labelled-by: "#row_caption"
@@ -1042,7 +1051,8 @@ fn links_stay_within_each_mount_template_instance_and_keyed_row() {
     let [first_entry, first_caption] = children(&tree, first);
     let [second_entry] = children(&tree, second);
     let other = mount(
-        r##"@fret(1); template Main { button { labelled-by: "#caption" } }"##,
+        r##"@fret(1)
+template Main { button { labelled-by: "#caption" } }"##,
         &mut tree,
         &mut store,
     );
@@ -1098,7 +1108,7 @@ fn links_follow_bindings_target_lifetimes_and_source_reload() {
             text &second {
                 value: "Second"
             }
-            if (show_hint == true) @branch("hint-branch") {
+            if (show_hint == true) @key("hint-branch") {
                 text &hint {
                     value: "Hint"
                 }
@@ -1160,7 +1170,8 @@ fn links_follow_bindings_target_lifetimes_and_source_reload() {
     assert_eq!(links(&tree), (None, Some(new_hint)));
 
     let replacement = parse_blueprint(
-        r#"@fret(1); template Main { text_input &entry; text &hint { value: "New hint" } }"#,
+        r#"@fret(1)
+template Main { text_input &entry; text &hint { value: "New hint" } }"#,
     )
     .unwrap();
     patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).unwrap();
@@ -1235,7 +1246,11 @@ fn reactive_role_name_and_invalid_state_update_semantics_and_cascade() {
         .and_then(|mut node| node.set_semantics(Some(runtime)))
         .unwrap();
     tree.set_pseudo_state(entry, PseudoState::INVALID, true);
-    let replacement = parse_blueprint(r#"@fret(1); template Main { text_input &entry }"#).unwrap();
+    let replacement = parse_blueprint(
+        r#"@fret(1)
+template Main { text_input &entry }"#,
+    )
+    .unwrap();
     patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).unwrap();
     let semantics = tree.authored_semantics(entry).unwrap();
     assert_eq!(semantics.role, SemanticsRole::Auto);
@@ -1369,10 +1384,12 @@ fn authored_value_text_and_error_message_update_and_clear_with_bindings_and_patc
 
         template Main {
             box &meter {
+                key: "meter"
                 role: "meter"
                 aria-valuetext: value_description
             }
             text_input &field {
+                key: "field"
                 aria-errormessage: "#hint"
                 aria-required: true
             }
@@ -1406,7 +1423,8 @@ fn authored_value_text_and_error_message_update_and_clear_with_bindings_and_patc
         &mut store,
         &mut mounted,
         parse_blueprint(
-            r#"@fret(1); template Main { box &meter { role: "meter" } text_input &field }"#,
+            r#"@fret(1)
+template Main { box { key: "meter"; role: "meter" } text_input { key: "field" } }"#,
         )
         .unwrap(),
     )

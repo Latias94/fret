@@ -93,7 +93,7 @@ fn visual_from_rejects_stylesheets_and_bound_inline_values() {
     assert!(store.set(source, "#anchor selected".into()));
     for value in ["source", "f\"#anchor selected\""] {
         let authored =
-            format!("@fret(1); template Main {{ box &anchor; box {{ visual-from: {value} }} }}");
+            format!("@fret(1)\ntemplate Main {{ box &anchor; box {{ visual-from: {value} }} }}");
         let error = mount_blueprint(
             &mut tree,
             &mut store,
@@ -199,7 +199,8 @@ fn projection_b3_selection_flush_layout_and_extraction_allocate_nothing_after_wa
 
 #[test]
 fn sibling_loops_keep_distinct_instances_when_spans_collide_and_sources_move() {
-    let draft = r#"@fret(1); template Draft { state note: Int = 0; text &note { value: note } }"#;
+    let draft = r#"@fret(1)
+template Draft { state note: Int = 0; text &note { value: note } }"#;
     let left = "for row in (left) key (row.self) { Draft &draft() }";
     let right = "for row in (right) key (row.self) { Draft &draft() }";
     let document = |first, second| {
@@ -240,8 +241,11 @@ fn sibling_loops_keep_distinct_instances_when_spans_collide_and_sources_move() {
 
 #[test]
 fn token_only_root_mounts_without_visual_nodes() {
-    let source =
-        parse_blueprint(r#"@fret(1); template Main { @tokens { tint: #112233 } }"#).unwrap();
+    let source = parse_blueprint(
+        r#"@fret(1)
+template Main { @tokens { tint: #112233 } }"#,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
@@ -256,6 +260,7 @@ fn static_nodes_have_no_local_instance_and_projected_nodes_use_the_callers_state
 
         template Shell {
             box &shell {
+                key: "shell"
                 slot default
             }
         }
@@ -263,6 +268,7 @@ fn static_nodes_have_no_local_instance_and_projected_nodes_use_the_callers_state
             state name: String = "Draft"
             Shell() {
                 text &label {
+                    key: "label"
                     value: name
                 }
             }
@@ -403,7 +409,7 @@ fn reload_refreshes_changed_defaults_only_while_they_are_untouched() {
     let source = r#"
         @fret(1)
 
-        extern seed: Int @host-path("seed")
+        extern seed: Int = "seed"
         state heading: Value = seed + 1
         state preserved: Int = 7
         template Item {
@@ -536,7 +542,7 @@ fn hard_reset_reinitializes_only_the_selected_mount_and_cancels_its_edit() {
     let source = r#"
         @fret(1)
 
-        extern seed: Int @host-path("seed")
+        extern seed: Int = "seed"
         state count: Value = count ?? 0
         state step: Value = count + seed
         state ordered: Value = later ?? 1

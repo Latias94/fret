@@ -89,15 +89,17 @@ fn hydration_preserves_destination_privacy_and_notifies_mount_readers() {
     let source = r#"
         @fret(1)
 
-        extern limit: Int @host-path("limit") @read-only()
+        extern readonly limit: Int = "limit"
         state count: Int = 0
         computed doubled: Value = count * 2
         template Main {
             text &count {
+                key: "count";
                 value: doubled
             }
             if (visible) {
                 text &label {
+                    key: "label";
                     value: label
                 }
             }
@@ -232,8 +234,10 @@ fn pooled_visual_links_follow_the_new_key_after_recycling() {
         template Row {
             state selected: Bool = false
             box &source {
+                key: "source";
                 selected: selected
                 text &decoration @visual-from(&source, selected, hover) {
+                    key: "decoration";
                     value: "Mark"
                 }
             }
@@ -281,8 +285,9 @@ fn invalid_first_row_leaves_the_unassigned_slot_without_visual_links() {
         template Row {
             state selected: Bool = true
             box &source {
+                key: "source";
                 selected: selected
-                box &decoration @visual-from(&source, selected)
+                box &decoration @visual-from(&source, selected) { key: "decoration"; }
             }
         }
         "#,
@@ -314,7 +319,8 @@ fn invalid_first_row_leaves_the_unassigned_slot_without_visual_links() {
 #[test]
 fn recycled_row_sources_are_excluded_from_capture_and_hydration() {
     let module = parse_blueprint(
-        r#"@fret(1); template Row { state title: String = ""; text { value: title } }"#,
+        r#"@fret(1)
+template Row { state title: String = ""; text { value: title } }"#,
     )
     .unwrap()
     .compile(&[])

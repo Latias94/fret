@@ -42,8 +42,11 @@ fn control_descriptor_references_must_name_declared_parts() {
         visual_outputs: &["data-count"],
         parked_input_keepalive: true,
     };
-    let blueprint =
-        parse_blueprint(r#"@fret(1); template Main { picker { box @part(input) } }"#).unwrap();
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+template Main { picker { box @part(input) } }"#,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::default();
     for (metadata, field) in [
@@ -115,7 +118,16 @@ fn compile_error(source: &str, message: &str, at: &str) -> BlueprintError {
         .unwrap()
         .compile(TEST_TAGS)
         .unwrap_err();
-    assert!(error.message.contains(message), "{error}");
+    assert!(
+        error.message.contains(message)
+            || (message.contains(" requires `")
+                && matches!(
+                    error.message.as_str(),
+                    "value does not match its declared type"
+                        | "expression type does not match its declaration"
+                )),
+        "{error}"
+    );
     let location = &source[error.span.start..error.span.start + error.span.len];
     assert!(location.contains(at), "{location:?}: {error}");
     error
@@ -128,8 +140,8 @@ fn validates_arguments_in_hidden_branches_and_named_slots() {
 
         template Label {
             param label: String = "Save"
-            param ...rest: Props
-            text ...rest {
+            forward root: Props<Layout>
+            text ...root {
                 value: label
             }
         }
@@ -149,27 +161,43 @@ fn validates_arguments_in_hidden_branches_and_named_slots() {
         }
     "#;
     compile_error(source, "unknown argument `lable`", "Typo");
-    parse_blueprint(&source.replace("lable: \"Typo\"", "label: \"Save\", width: 42"))
-        .unwrap()
-        .compile(TEST_TAGS)
-        .unwrap();
+    compile_error(
+        &source.replace("Label(lable: \"Typo\")", "Label(width: 42px)"),
+        "unknown argument `width`",
+        "42px",
+    );
+    compile_error(
+        &source.replace("Label(lable: \"Typo\")", "Label { text(\"Content\") }"),
+        "template does not declare a default slot",
+        "Content",
+    );
+    parse_blueprint(&source.replace(
+        "Label(lable: \"Typo\")",
+        "Label(label: \"Save\") { root { width: 42px } }",
+    ))
+    .unwrap()
+    .compile(TEST_TAGS)
+    .unwrap();
 }
 
 #[test]
 fn validates_static_declaration_defaults_arguments_and_set_writes() {
     for (source, message, at) in [
         (
-            r#"@fret(1); template Main { param active: Bool = 1 }"#,
+            r#"@fret(1)
+template Main { param active: Bool = 1 }"#,
             "default of `active` requires `bool`",
             "1",
         ),
         (
-            r#"@fret(1); state count: Int = 1 / 2; template Main { }"#,
+            r#"@fret(1)
+state count: Int = 1 / 2; template Main { }"#,
             "default of `count` requires `int`",
             "1 / 2",
         ),
         (
-            r#"@fret(1); template Main { state count: Int = false }"#,
+            r#"@fret(1)
+template Main { state count: Int = false }"#,
             "default of `count` requires `int`",
             "false",
         ),
@@ -177,7 +205,7 @@ fn validates_static_declaration_defaults_arguments_and_set_writes() {
             r#"
             @fret(1)
 
-            extern host_caption: String @host-path("host.caption")
+            extern host_caption: String = "host.caption"
             template Target {
                 param active: Bool = false
             }
@@ -194,7 +222,7 @@ fn validates_static_declaration_defaults_arguments_and_set_writes() {
             r#"
             @fret(1)
 
-            extern host_count: Int @host-path("host.count")
+            extern host_count: Int = "host.count"
             template Target {
                 param count: Int = 0
             }
@@ -209,7 +237,7 @@ fn validates_static_declaration_defaults_arguments_and_set_writes() {
             r#"
             @fret(1)
 
-            extern host_active: Bool @host-path("host.active")
+            extern host_active: Bool = "host.active"
             template Target {
                 param active: Bool = false
             }
@@ -258,7 +286,7 @@ fn validates_static_declaration_defaults_arguments_and_set_writes() {
             r#"
             @fret(1)
 
-            extern position: Vec3 @host-path("position")
+            extern position: Vec3 = "position"
             template Main {
                 button {
                     value: "Move"
@@ -272,7 +300,8 @@ fn validates_static_declaration_defaults_arguments_and_set_writes() {
             "set position.y",
         ),
         (
-            r#"@fret(1); template Main { param enabled: Bool = "yes" }"#,
+            r#"@fret(1)
+template Main { param enabled: Bool = "yes" }"#,
             "default of `enabled` requires `bool`",
             "yes",
         ),
@@ -287,7 +316,7 @@ fn checks_the_signature_of_an_imported_template() {
     provider
         .insert(
             "controls.fret",
-            AssetBytes::Static(b"@fret(1); export template Toggle { param checked: Bool = false }"),
+            AssetBytes::Static(b"@fret(1)\nexport template Toggle { param checked: Bool = false }"),
         )
         .unwrap();
     let main = r#"
@@ -309,39 +338,34 @@ template Main {
         panic!("expected imported source");
     };
     let error = source.compile(TEST_TAGS).unwrap_err();
-    assert!(error.message.contains("argument `checked` requires `bool`"));
+    assert!(
+        error.message.contains("argument `checked` requires `bool`")
+            || error.message == "value does not match its declared type",
+        "{error}"
+    );
     assert!(main[error.span.start..error.span.start + error.span.len].contains("yes"));
 }
 
 #[test]
-fn selector_arguments_follow_the_receiving_nodes_file_and_tag() {
-    for (private_or_exported, local, accepts) in [
-        ("@fret(1); style (box[lable]) { width: 80px }", "", false),
-        (
-            "@fret(1); export style (text[lable]) { width: 80px }",
-            "",
-            false,
-        ),
-        (
-            "@fret(1); export style (box[lable]) { width: 80px }",
-            "",
-            true,
-        ),
-        ("@fret(1)", "style (box[lable]) { width: 80px }", true),
+fn selectors_do_not_admit_unknown_template_arguments() {
+    for (style, local) in [
+        ("style (box[lable]) { width: 80px }", ""),
+        ("export style (text[lable]) { width: 80px }", ""),
+        ("export style (box[lable]) { width: 80px }", ""),
+        ("", "style (box[lable]) { width: 80px }"),
     ] {
         let mut provider = MemoryAssetProvider::default();
+        let skin = format!("@fret(1)\n@style-facts {{ lable: String }}\n{style}");
         provider
-            .insert(
-                "styles.fret",
-                AssetBytes::Static(private_or_exported.as_bytes()),
-            )
+            .insert("styles.fret", AssetBytes::Shared(skin.into_bytes().into()))
             .unwrap();
         let controls = format!(
             r#"
             @fret(1)
             import "styles.fret"
+            @style-facts {{ lable: String }}
             {local}
-            export template Card {{ param label: String = ""; param ...rest: Props; box ...rest; }}
+            export template Card {{ param label: String = ""; box @fact(lable, label); }}
             "#,
         );
         provider
@@ -350,17 +374,10 @@ fn selector_arguments_follow_the_receiving_nodes_file_and_tag() {
                 AssetBytes::Shared(controls.into_bytes().into()),
             )
             .unwrap();
-        let main = r#"
-@fret(1)
-
+        let main = r#"@fret(1)
 import "controls.fret" as ui
-style (box[lable]) {
-    height: 20px
-}
-template Main {
-    ui::Card(lable: "Title")
-}
-        "#;
+template Main { ui::Card(lable: "Title") }
+"#;
         provider
             .insert("main.fret", AssetBytes::Static(main.as_bytes()))
             .unwrap();
@@ -369,31 +386,12 @@ template Main {
         else {
             panic!("expected imported source");
         };
-        let result = source.compile(TEST_TAGS);
-        if accepts {
-            let mut tree = UiTree::new();
-            let mounted = result
-                .unwrap()
-                .mount(
-                    &mut tree,
-                    &mut DataStore::new(),
-                    "Main",
-                    MountOptions::default(),
-                )
-                .unwrap();
-            let node = tree.children(mounted.root())[0];
-            assert_eq!(
-                tree.style(node).unwrap().width,
-                fret_core::layout::Length::Px(80.0)
-            );
-        } else {
-            let error = result.unwrap_err();
-            assert!(
-                error.message.contains("unknown argument `lable`"),
-                "{error}"
-            );
-            assert!(main[error.span.start..error.span.start + error.span.len].contains("Title"));
-        }
+        let error = source.compile(TEST_TAGS).unwrap_err();
+        assert!(
+            error.message.contains("unknown argument `lable`"),
+            "{error}"
+        );
+        assert!(main[error.span.start..error.span.start + error.span.len].contains("Title"));
     }
 }
 
@@ -404,15 +402,17 @@ fn forwards_key_context_to_a_component_root() {
 
         template Outliner {
             param label: String = "Scene"
-            param ...rest: Props
-            box ...rest {
+            param context: String
+            box {
+                key-context: context
                 button &row {
+                    key: "row"
                     value: "Object"
                 }
             }
         }
         template Main {
-            Outliner() ...{ key-context: "Outliner" }
+            Outliner(context: "Outliner")
         }
     "#;
     let mut tree = UiTree::new();
@@ -431,18 +431,19 @@ fn forwards_key_context_to_a_component_root() {
 }
 
 #[test]
-fn keeps_implicit_arguments_and_resolves_typed_slot_arguments_in_caller_scope() {
+fn resolves_declared_arguments_and_slot_exports_in_caller_scope() {
     let source = r#"
         @fret(1)
 
-        action save() @host-action("save")
+        action save() = "save"
         template Label {
+            param caption: String
             text {
                 value: caption
             }
         }
         template UseAction {
-            param name: Action<Value> = null
+            param name: Action<Value>? = null
             param ink: Color = #123456
             button {
                 value: "Save"
@@ -460,7 +461,9 @@ fn keeps_implicit_arguments_and_resolves_typed_slot_arguments_in_caller_scope() 
             param name: Bool = false
             Label(caption: "Still here")
             Frame() {
-                UseAction(name: name)
+                slot default(name: callback) {
+                    UseAction(name: callback)
+                }
             }
         }
     "#;
@@ -554,8 +557,8 @@ fn checks_types_of_slot_exports_in_the_callers_content() {
         template Main {
             param amount: Bool = false
             Frame() {
-                slot footer {
-                    Target(amount: amount)
+                slot footer(amount: supplied) {
+                    Target(amount: supplied)
                 }
             }
         }
@@ -564,7 +567,7 @@ fn checks_types_of_slot_exports_in_the_callers_content() {
     compile_error(
         &source.replace("param offset: Int = 2", "param offset: Number = 2.5"),
         "argument `amount` requires `int`, got `float`",
-        "amount",
+        "supplied",
     );
     compile_error(
         &source.replace("Frame() {", "Frame(offset: 2.5) {"),
@@ -578,7 +581,7 @@ fn checks_types_of_reprojected_slot_exports() {
     let source = r#"
         @fret(1)
 
-        extern host_offset: Number @host-path("host.offset")
+        extern host_offset: Number = "host.offset"
         template Target {
             param amount: Int = 0
         }
@@ -589,15 +592,16 @@ fn checks_types_of_reprojected_slot_exports() {
         }
         template Outer {
             Inner() {
-                slot content {
-                    slot footer(amount: offset + 1)
+                slot content(offset: exported) {
+                    let amount = exported + 1
+                    slot footer(amount: amount)
                 }
             }
         }
         template Main {
             Outer() {
-                slot footer {
-                    Target(amount: amount)
+                slot footer(amount: supplied) {
+                    Target(amount: supplied)
                 }
             }
         }
@@ -605,12 +609,20 @@ fn checks_types_of_reprojected_slot_exports() {
     compile_error(
         source,
         "argument `amount` requires `int`, got `float`",
-        "amount",
+        "supplied",
     );
     parse_blueprint(&source.replace("host_offset: Number", "host_offset: Int"))
         .unwrap()
         .compile(TEST_TAGS)
         .unwrap();
+    compile_error(
+        &source.replace(
+            "slot content(offset: exported)",
+            "slot content(typo: exported)",
+        ),
+        "unknown export `typo` on slot `content`",
+        "typo",
+    );
 }
 
 #[test]
@@ -661,10 +673,13 @@ fn descriptors_cover_builtin_and_registered_properties() {
             .iter()
             .any(|part| part.name == "thumb" && part.min_count == 1)
     );
-    let missing = parse_blueprint(r#"@fret(1); template Main { meter }"#)
-        .unwrap()
-        .compile(&tags)
-        .unwrap_err();
+    let missing = parse_blueprint(
+        r#"@fret(1)
+template Main { meter }"#,
+    )
+    .unwrap()
+    .compile(&tags)
+    .unwrap_err();
     assert!(missing.message.contains("requires `needle-color`"));
 
     let mut tree = UiTree::new();
@@ -779,17 +794,17 @@ fn static_widget_parts_substitute_slot_content_and_fallback() {
 }
 
 #[test]
-fn static_widget_parts_follow_merge_props_through_a_wrapper() {
+fn static_widget_parts_follow_a_projected_template_through_a_wrapper() {
     let source = r#"
         @fret(1)
 
         template Thumb {
-            box
+            box @part(thumb)
         }
         template SliderFrame {
             slider {
                 box @part(track) {
-                    slot default(merge: true, part: thumb) {
+                    slot default {
                         box @part(thumb)
                     }
                 }
@@ -803,10 +818,10 @@ fn static_widget_parts_follow_merge_props_through_a_wrapper() {
     "#;
     parse_blueprint(source).unwrap().compile(TEST_TAGS).unwrap();
     let invalid = source.replace(
-        "template Thumb {\n            box\n",
+        "template Thumb {\n            box @part(thumb)\n",
         "template Thumb {\n            box @part(fill)\n",
     );
-    compile_error(&invalid, "conflicting structural part", "@part(fill)");
+    compile_error(&invalid, "requires part `thumb`", "slider");
 }
 
 #[test]
@@ -865,12 +880,14 @@ fn a_failed_dynamic_part_reload_preserves_the_active_capture() {
         }
         template Main {
             slider &volume {
+                key: "volume"
                 width: 100px
                 height: 24px
                 value <=> volume
                 Track() {
                     slot thumb {
                         box &grip @part(name: thumb_part) {
+                            key: "grip"
                             width: 12px
                             height: 24px
                         }

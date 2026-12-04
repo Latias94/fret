@@ -108,6 +108,7 @@ impl BlueprintEntry {
         mut resolve: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
         declared_type: impl FnMut(&str) -> Option<NativeValueType>,
         options: NativeExprOptions<'_>,
+        match_domain: impl FnMut(&fret_syntax::SyntaxNode) -> Option<crate::expr::NativeMatchDomain>,
     ) -> Parsed<Option<Expr>> {
         let expr = match &self.value {
             Literal(_) | Asset(_) => return Ok(None),
@@ -123,9 +124,13 @@ impl BlueprintEntry {
                     .map_err(|error| invalid(self.span, error.to_string()));
             }
             Expression(code) => Expr::compile_expr_with_access(code, resolve),
-            NativeExpression(code) => {
-                Expr::compile_native_document_expr(code, resolve, declared_type, options)
-            }
+            NativeExpression(code) => Expr::compile_native_expr_with_match_domains(
+                code,
+                resolve,
+                declared_type,
+                options,
+                match_domain,
+            ),
             Binding(code) => Expr::compile_template_with_access(code, resolve),
             Token(token) => {
                 return resolve(token)
@@ -166,8 +171,8 @@ impl BlueprintNode {
         pub(crate) fn args(&self) -> impl Iterator<Item = &BlueprintEntry> =
             self.entries.iter().filter(|entry| entry.name.is_none());
         pub(crate) fn text(&self, name: &str) -> Option<&str> = self.prop(name)?.as_str();
-        pub(crate) fn authored_id(&self) -> Option<&str> = (self.tag != "render-slot").then(|| self.text("id")).flatten();
-        pub(crate) fn key(&self) -> Option<&str> = self.authored_id().or_else(|| self.text("key").filter(|_| self.tag != "for"));
+        pub(crate) fn authored_id(&self) -> Option<&str> = (self.tag != "render-slot").then(|| self.text("@handle").or_else(|| self.text("id"))).flatten();
+        pub(crate) fn key(&self) -> Option<&str> = self.text("@site-key").or_else(|| self.text("key").filter(|_| self.tag != "for")).or_else(|| self.authored_id());
         pub(crate) fn require_arg(&self, index: usize) -> Parsed<&BlueprintEntry> = self.arg(index)
             .ok_or_else(|| invalid(self.span, format!("missing argument {}", index + 1)));
         pub(crate) fn name(&self) -> Parsed<&str> = match self.arg(0) {
@@ -186,7 +191,7 @@ impl BlueprintNode {
             need(inputs(), self.span, LOOP_INPUTS)
         };
         pub(crate) fn validate_host_slot(&self) -> Parsed<()> = self.span.ensure(
-            self.tag != "host_slot" || self.text("id").is_some_and(|id| !id.is_empty()), "`host_slot` requires a literal `id`");
+            self.tag != "host_slot" || self.text("key").or_else(|| self.text("id")).is_some_and(|id| !id.is_empty()), "`host_slot` requires a literal key");
     }
 }
 impl UiBlueprint {

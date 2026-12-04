@@ -5,7 +5,7 @@ use fret_data::{DataStore, UiAction, UiValue, parse_native_blueprint};
 
 fn emission_source(ty: &str, payload: &str) -> String {
     format!(
-        "@fret(1)\naction save({ty})\ntemplate Main {{ button &run {{ on click => emit save({payload}); }} }}"
+        "@fret(1)\naction save({ty})\ntemplate Main {{ button &run {{ key: \"run\"; on click => emit save({payload}); }} }}"
     )
 }
 
@@ -22,7 +22,7 @@ fn static_action_payload_checks_elements_and_nullable_map_entries() {
         ),
         ("Map<List<u64>?>", "{present: [-1]}"),
         ("Map<List<u64>?>", "{present: 3u64}"),
-        (r#"List<Enum<"open", "closed">>"#, r#"["pending"]"#),
+        (r#"List<"open" | "closed">"#, r#"["pending"]"#),
     ] {
         let error = parse_native_blueprint(&emission_source(ty, payload))
             .unwrap()
@@ -152,7 +152,7 @@ template Wrapper {
 template Main {
     Wrapper {
         slot body {
-            button &run { on click => { set edited = true; emit first(); } }
+            button &run { key: "run"; on click => { set edited = true; emit first(); } }
         }
     }
 }

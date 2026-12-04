@@ -2,9 +2,10 @@ use fret_core::{NodeId, UiTree, layout::Length};
 use fret_syntax::{SyntaxElement, SyntaxKind as Kind, SyntaxNode, TextRange, ast};
 use smol_str::SmolStr;
 
-use super::{AttributeValue, Compound, IndexKey, Selector, Tier, class_bit, pseudo};
+use super::{AttributeValue, Compound, IndexKey, Selector, Tier, class_bit, pseudo, runtime_attr};
 use crate::blueprint::{BlueprintError, SourceSpan};
-use crate::patch::canonical_property;
+use crate::patch::{CompiledModule, canonical_property};
+use crate::schema::property_kind;
 use crate::value::UiValue;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,14 +107,29 @@ impl Selector {
         lower.selector(&cst)
     }
 
-    pub(in crate::patch::style) fn add_axis(&mut self, name: &str, value: UiValue) {
-        if let Some(native) = &mut self.native {
-            native.tier = Tier::Refined;
-        }
-        let name = canonical_property(&self.positive.tag, name);
+    pub(in crate::patch::style) fn and_native(&mut self, mut predicate: Self) {
+        let Some(native) = &mut self.native else {
+            return;
+        };
+        let Some(pred) = predicate.native.take() else {
+            return;
+        };
+        native.tier = Tier::Refined;
+        self.positive.class_bits |= predicate.positive.class_bits;
+        self.positive.states |= predicate.positive.states;
+        self.positive.rtl |= predicate.positive.rtl;
+        self.positive
+            .parts
+            .extend(predicate.positive.parts.iter().cloned());
         self.positive
             .attrs
-            .push((name.into(), Some(AttributeValue::Native(value))));
+            .extend(predicate.positive.attrs.iter().cloned());
+        self.excluded.extend(predicate.excluded.iter().cloned());
+        native.included.extend(pred.included.iter().cloned());
+        predicate.native = Some(pred);
+        for alternative in &mut native.alternatives {
+            alternative.and_native(predicate.clone());
+        }
     }
 
     pub(in crate::patch::style) fn add_alternative(&mut self, alternative: Self) {
@@ -134,6 +150,71 @@ impl Selector {
                 span,
                 "shared Native selector requires a positive tag, class, handle, or endpoint",
             ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::patch::style) fn bind_facts(
+        &mut self,
+        program: &CompiledModule,
+        span: SourceSpan,
+        owner_tag: &str,
+    ) -> Result<(), BlueprintError> {
+        let tag = if self.positive.tag.is_empty() {
+            owner_tag.into()
+        } else {
+            self.positive.tag.clone()
+        };
+        let bind = |compound: &mut Compound| -> Result<(), BlueprintError> {
+            let tag = if compound.tag.is_empty() {
+                tag.as_str()
+            } else {
+                &compound.tag
+            };
+            let attrs = std::mem::take(&mut compound.attrs);
+            for (name, expected) in attrs {
+                if let Some((id, ty)) = program.native_types.fact(span.file_id, &name) {
+                    let valid = match &expected {
+                        Some(AttributeValue::Native(value)) => {
+                            program.native_types.check_fact_selector(ty, value, false)
+                        }
+                        Some(AttributeValue::Label(label)) => program
+                            .native_types
+                            .check_fact_selector(ty, &UiValue::from(label.as_str()), true),
+                        _ => true,
+                    };
+                    if !valid {
+                        return Err(BlueprintError::new(
+                            span,
+                            format!("selector value does not match style fact `{name}`"),
+                        ));
+                    }
+                    compound.facts.push((id, expected));
+                } else if runtime_attr(&name)
+                    || property_kind(tag, &name, &program.custom_tags).is_some()
+                {
+                    compound.attrs.push((name, expected));
+                } else {
+                    return Err(BlueprintError::new(
+                        span,
+                        format!("unknown selector attribute `{name}`"),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        if let Some(native) = &mut self.native {
+            bind(&mut self.positive)?;
+            for compound in self
+                .excluded
+                .iter_mut()
+                .chain(native.included.iter_mut().flatten())
+            {
+                bind(compound)?;
+            }
+            for alternative in &mut native.alternatives {
+                alternative.bind_facts(program, span, owner_tag)?;
+            }
         }
         Ok(())
     }
@@ -217,13 +298,18 @@ impl Lower {
                 }
                 Kind::PartTail => {
                     let name = self.key(&child)?;
-                    if atoms != 1 || positive.tag.is_empty() || endpoint.is_some() {
+                    if endpoint.is_some() || atoms > 1 {
                         return Err(self.error(
                             child.range(),
                             "a public part must directly follow its component name",
                         ));
                     }
-                    endpoint = Some((std::mem::take(&mut positive.tag), name));
+                    let mut component = std::mem::take(&mut positive.tag);
+                    if let Some((_, handle)) = positive.parts.iter().find(|(handle, _)| *handle) {
+                        component = format!("&{handle}").into();
+                        positive.parts.retain(|(handle, _)| !handle);
+                    }
+                    endpoint = Some((component, name));
                 }
                 Kind::PredFn => {
                     let function = ast::token(&child, Kind::Ident);
@@ -251,10 +337,10 @@ impl Lower {
                 _ => return Err(self.error(child.range(), "unexpected Native selector atom")),
             }
         }
-        if atoms == 0 {
+        if atoms == 0 && endpoint.is_none() {
             return Err(self.error(cst.range(), "expected a Native selector atom"));
         }
-        let tier = if atoms == 1 && (endpoint.is_some() || positive.index_key().is_some()) {
+        let tier = if atoms <= 1 && (endpoint.is_some() || positive.index_key().is_some()) {
             Tier::Base
         } else {
             Tier::Refined
@@ -349,21 +435,31 @@ impl Lower {
         if !tokens.any(|token| token.kind() == Kind::Eq) {
             return Ok(None);
         }
-        let value = tokens
+        let first = tokens
             .next()
             .ok_or_else(|| self.error(node.range(), "expected an attribute literal"))?;
+        let (sign, value) = if first.kind() == Kind::Minus {
+            (
+                "-",
+                tokens.next().ok_or_else(|| {
+                    self.error(node.range(), "expected a numeric attribute literal")
+                })?,
+            )
+        } else {
+            ("", first)
+        };
         let text = value.text();
         let literal = match value.kind() {
             Kind::Raw | Kind::String => crate::expr::decode_native_string(&value)
                 .ok()
                 .map(UiValue::from),
             Kind::Color => fret_render::Color::from_hex(text).map(UiValue::Color),
-            Kind::NumCandidate => number(text),
+            Kind::NumCandidate => number(&format!("{sign}{text}")),
             Kind::Ident => match text {
                 "true" => Some(UiValue::Bool(true)),
                 "false" => Some(UiValue::Bool(false)),
                 "null" => Some(UiValue::Null),
-                _ => None,
+                _ => return Ok(Some(AttributeValue::Label(text.into()))),
             },
             _ => None,
         };
@@ -377,9 +473,12 @@ fn number(text: &str) -> Option<UiValue> {
     if let Some(integer) = text.strip_suffix("u64") {
         return integer.parse().ok().map(UiValue::U64);
     }
-    if text.bytes().all(|byte| byte.is_ascii_digit()) {
-        let value = text.parse::<u64>().ok()?;
-        return Some(i64::try_from(value).map_or(UiValue::U64(value), UiValue::I64));
+    if text
+        .trim_start_matches('-')
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+    {
+        return text.parse().ok().map(UiValue::I64);
     }
     for (unit, make) in [
         ("px", Length::Px as fn(f32) -> Length),

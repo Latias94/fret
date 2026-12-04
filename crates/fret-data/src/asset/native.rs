@@ -1,10 +1,10 @@
 use std::{collections::hash_map::Entry, sync::Arc};
 
 use fret_syntax::ParseLimits;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::{SmolStr, format_smolstr};
 
-use super::{AssetProvider, AssetUri, LoadOutcome, NativeProjection, load};
+use super::{AssetProvider, AssetUri, LoadOutcome, load, visibility::Scopes};
 use crate::SandboxPolicy;
 use crate::blueprint::{
     BlueprintError, BlueprintNode, Diagnostic, SourceSnapshot, SourceSpan, SourceStore,
@@ -192,8 +192,8 @@ pub(super) fn parse(
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SymbolKind {
     Template,
+    Type,
     Theme,
-    Recipe,
     Keyframes,
     Token,
 }
@@ -202,8 +202,8 @@ impl SymbolKind {
     fn name(self) -> &'static str {
         match self {
             Self::Template => "template",
+            Self::Type => "type",
             Self::Theme => "theme",
-            Self::Recipe => "recipe",
             Self::Keyframes => "keyframes",
             Self::Token => "token",
         }
@@ -220,8 +220,8 @@ struct Symbol<'a> {
 fn symbols<'a>(node: &'a BlueprintNode, out: &mut Vec<Symbol<'a>>) -> Result<(), BlueprintError> {
     let kind = match node.tag.as_str() {
         "template" => SymbolKind::Template,
+        "@enum" | "@struct" => SymbolKind::Type,
         "theme" => SymbolKind::Theme,
-        "recipe" => SymbolKind::Recipe,
         "keyframes" => SymbolKind::Keyframes,
         "layer" => {
             for child in &node.children {
@@ -254,7 +254,8 @@ pub(super) fn validate_scopes(
     custom_tags: &[CustomTagSpec],
 ) -> Result<(), BlueprintError> {
     let dependencies = &blueprint.dependencies;
-    let projections: Vec<_> = dependencies.iter().map(|dep| dep.native.as_ref()).collect();
+    let scopes = Scopes(dependencies);
+    validate_library_layers(blueprint, &scopes)?;
     let mut by_file: Vec<_> = dependencies.iter().map(|_| Vec::new()).collect();
     let mut themes = Vec::new();
     for node in &blueprint.declarations {
@@ -274,31 +275,29 @@ pub(super) fn validate_scopes(
         }
     }
 
-    let mut visited = vec![false; dependencies.len()];
-    let mut stack = Vec::new();
     let mut visible = FxHashMap::<(SymbolKind, SmolStr), &Symbol<'_>>::default();
-    let file_scopes = by_file.iter().enumerate().map(|(file, symbols)| {
-        (
-            file,
-            projections[file].and_then(|item| item.activation),
-            symbols,
-        )
-    });
+    let mut aliases = FxHashMap::default();
+    let file_scopes = dependencies
+        .iter()
+        .zip(&by_file)
+        .map(|(dep, symbols)| (dep.file_id, scopes.activation(dep.file_id), symbols));
     let theme_scopes = themes
         .iter()
-        .map(|(theme, symbols)| (theme.file_id as usize, Some(*theme), symbols));
+        .map(|(theme, symbols)| (theme.file_id, Some(*theme), symbols));
     for (root, activation, local) in file_scopes.chain(theme_scopes) {
-        visited.fill(false);
         visible.clear();
-        let scope = dependencies[root].namespace.as_str();
-        stack.push(root);
-        while let Some(file) = stack.pop() {
-            if std::mem::replace(&mut visited[file], true) {
-                continue;
-            }
-            let namespace = dependencies[file].namespace.as_str();
+        aliases.clear();
+        let scope = blueprint.namespace(root);
+        let imports = scopes.files(root, activation, true);
+        let files = || std::iter::once(root).chain(imports.iter().copied());
+        for file in files() {
+            let namespace = blueprint.namespace(file);
             let suffix = relative_namespace(namespace, scope);
-            let symbols = if file == root { local } else { &by_file[file] };
+            let symbols = if file == root {
+                local
+            } else {
+                &by_file[file as usize]
+            };
             for symbol in symbols.iter().filter(|item| file == root || item.exported) {
                 let name = if suffix.is_empty() {
                     SmolStr::new(symbol.name)
@@ -307,6 +306,7 @@ pub(super) fn validate_scopes(
                 };
                 if symbol.kind == SymbolKind::Template
                     && (builtin_tag(&name).is_some()
+                        || matches!(name.as_str(), "row" | "col" | "grid" | "spacer")
                         || custom_tags.iter().any(|tag| tag.tag == name.as_str()))
                 {
                     return Err(blueprint.attach_error_source(invalid(
@@ -323,27 +323,44 @@ pub(super) fn validate_scopes(
                         } else {
                             format!("ambiguous imported {kind} `{name}`")
                         };
-                        let mut error =
-                            blueprint.attach_error_source(invalid(symbol.node.span, message));
-                        let previous = entry.get().node.span;
-                        if let Some(source) =
-                            blueprint.source_snapshots.get(previous.file_id as usize)
-                        {
-                            error.diagnostics.push(Diagnostic::new(
-                                Arc::clone(source),
-                                previous,
-                                format!("other declaration of {kind} `{name}`"),
-                                None,
-                            ));
-                        }
-                        return Err(error);
+                        return Err(conflict(
+                            blueprint,
+                            symbol.node.span,
+                            message,
+                            entry.get().node.span,
+                            format!("other declaration of {kind} `{name}`"),
+                        ));
                     }
                     Entry::Vacant(entry) => {
                         entry.insert(symbol);
                     }
                 }
             }
-            stack.extend(same_activation_targets(&projections, file, activation));
+        }
+        for file in files() {
+            for edge in scopes
+                .edges(file, activation, file == root)
+                .filter(|edge| edge.alias.is_some())
+            {
+                let name = relative_namespace(blueprint.namespace(edge.target), scope);
+                match aliases.entry(name) {
+                    Entry::Occupied(entry) => {
+                        let &(target, previous) = entry.get();
+                        if target != edge.target {
+                            return Err(conflict(
+                                blueprint,
+                                edge.directive,
+                                format!("ambiguous import alias `{name}`"),
+                                previous,
+                                format!("other import of alias `{name}`"),
+                            ));
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert((edge.target, edge.directive));
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -362,15 +379,98 @@ fn relative_namespace<'a>(namespace: &'a str, scope: &str) -> &'a str {
     }
 }
 
-fn same_activation_targets<'a>(
-    projections: &'a [Option<&NativeProjection>],
-    file: usize,
-    activation: Option<SourceSpan>,
-) -> impl Iterator<Item = usize> + 'a {
-    projections[file].into_iter().flat_map(move |projection| {
-        projection.imports.iter().rev().filter_map(move |edge| {
-            let target = edge.target as usize;
-            (projections[target]?.activation == activation).then_some(target)
+fn conflict(
+    blueprint: &UiBlueprint,
+    span: SourceSpan,
+    message: String,
+    previous: SourceSpan,
+    previous_message: String,
+) -> BlueprintError {
+    let mut error = blueprint.attach_error_source(invalid(span, message));
+    if let Some(source) = blueprint.source_snapshots.get(previous.file_id as usize) {
+        error.diagnostics.push(Diagnostic::new(
+            Arc::clone(source),
+            previous,
+            previous_message,
+            None,
+        ));
+    }
+    error
+}
+
+fn validate_library_layers(
+    blueprint: &UiBlueprint,
+    scopes: &Scopes<'_>,
+) -> Result<(), BlueprintError> {
+    let libraries: Vec<_> = blueprint
+        .dependencies
+        .iter()
+        .map(|file| {
+            file.uri
+                .package_id()
+                .is_some_and(|package| blueprint.package_roots.is_library(package))
         })
-    })
+        .collect();
+    if !libraries.contains(&true) {
+        return Ok(());
+    }
+
+    let mut public_overrides = vec![None; libraries.len()];
+    let error = |span| {
+        blueprint.attach_error_source(invalid(
+            span,
+            "library packages cannot export styles in the `overrides` layer",
+        ))
+    };
+    for node in &blueprint.declarations {
+        let owner = node.span.file_id as usize;
+        let is_theme = node.tag == "theme";
+        let theme_imports = (is_theme && node.exported).then(|| {
+            scopes
+                .files(node.span.file_id, Some(node.span), true)
+                .into_iter()
+                .collect::<FxHashSet<_>>()
+        });
+        let rules = if is_theme {
+            &node.children
+        } else {
+            std::slice::from_ref(node)
+        };
+        for rule in rules
+            .iter()
+            .filter(|rule| rule.tag == "style" && rule.text("layer") == Some("overrides"))
+        {
+            let definition = rule.span.file_id as usize;
+            let exposed = if is_theme {
+                node.exported
+                    && (definition == owner
+                        || rule.exported
+                            && theme_imports
+                                .as_ref()
+                                .is_some_and(|imports| imports.contains(&rule.span.file_id)))
+            } else {
+                rule.exported
+            };
+            if (libraries[definition] && rule.exported) || (libraries[owner] && exposed) {
+                return Err(error(rule.span));
+            }
+            if exposed {
+                public_overrides[owner].get_or_insert(rule.span);
+            }
+        }
+    }
+    for file in blueprint
+        .dependencies
+        .iter()
+        .filter(|file| libraries[file.file_id as usize])
+    {
+        let imports = scopes.files(file.file_id, scopes.activation(file.file_id), false);
+        if let Some(span) = imports
+            .into_iter()
+            .find_map(|id| public_overrides[id as usize])
+        {
+            return Err(error(span));
+        }
+    }
+    Ok(())
 }

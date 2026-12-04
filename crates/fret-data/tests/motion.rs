@@ -141,10 +141,10 @@ fn named_tracks_and_stagger_use_the_reactive_row_scope() {
             @animation(track: "slide", frames: "slide", duration: 200.0ms, curve: "linear", fill: "both")
         }
         template Main {
-            for row in (rows) key (row.self) {
+            for row, idx in (rows) key (row.self) {
                 box {
                     class: "stagger"
-                    animation-delay: f"{index * stagger}ms"
+                    animation-delay: f"{idx * stagger}ms"
                 }
             }
             box {
@@ -930,7 +930,7 @@ fn invalid_motion_declarations_cannot_partially_patch_a_mount() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = mount(
-        "@fret(1); template Main { box &stable }",
+        "@fret(1)\ntemplate Main { box &stable }",
         &mut tree,
         &mut store,
     );
@@ -938,38 +938,43 @@ fn invalid_motion_declarations_cannot_partially_patch_a_mount() {
     mounted.take_delta(&mut store);
     for (declaration, message) in [
         (
-            r#"@fret(1); style (box) { @transition(width, 180.0ms, "linear") }"#,
+            r#"@fret(1)
+style (box) { @transition(width, 180.0ms, "linear") }"#,
             "unsupported motion property",
         ),
         (
-            r#"@fret(1); style (box) { @transition(opacity, 180.0ms, "steps") }"#,
+            r#"@fret(1)
+style (box) { @transition(opacity, 180.0ms, "steps") }"#,
             "invalid motion curve",
         ),
         (
-            r#"@fret(1); style (box) { @animation(track: "missing", frames: "missing", duration: 1000ms, curve: "linear") }"#,
+            r#"@fret(1)
+style (box) { @animation(track: "missing", frames: "missing", duration: 1000ms, curve: "linear") }"#,
             "unknown keyframes",
         ),
         (
-            "@fret(1); keyframes pulse { 110.00000000000001% { opacity: 0 } }",
+            "@fret(1)\nkeyframes pulse { 110.00000000000001% { opacity: 0 } }",
             "keyframe offset must be from, to or 0%..100%",
         ),
         (
-            r#"@fret(1); style (box) { @cue(focus, "audio/focus.ogg", haptic: "strong") }"#,
+            r#"@fret(1)
+style (box) { @cue(focus, "audio/focus.ogg", haptic: "strong") }"#,
             "light, medium, or heavy",
         ),
         (
-            r#"@fret(1); style (box) { @cue(navigate, "audio/nav.ogg", param: 10000000000000000303786028427003666890752.0) }"#,
+            r#"@fret(1)
+style (box) { @cue(navigate, "audio/nav.ogg", param: 10000000000000000303786028427003666890752.0) }"#,
             "finite cue parameter",
         ),
         (
-            "@fret(1); keyframes marker { 35% { emit (action)() } }",
+            "@fret(1)\nkeyframes marker { 35% { emit (action)() } }",
             "literal action name",
         ),
         (
             r#"
 @fret(1)
 
-action allowed() @host-action("allowed")
+action allowed() = "allowed"
 keyframes marker {
     35% {
         emit ("undeclared")()
@@ -979,7 +984,8 @@ keyframes marker {
             "action is not declared",
         ),
         (
-            r#"@fret(1); keyframes marker { from { material-param-vec4-16: "1 2 3" } }"#,
+            r#"@fret(1)
+keyframes marker { from { material-param-vec4-16: "1 2 3" } }"#,
             "material parameter of the declared type",
         ),
     ] {
@@ -999,8 +1005,11 @@ keyframes marker {
         assert_eq!(mounted.take_delta(&mut store), Default::default());
     }
     assert!(
-        parse_blueprint(r#"@fret(1); style (box) { @transition(opacity, 180, "linear") }"#)
-            .is_err()
+        parse_blueprint(
+            r#"@fret(1)
+style (box) { @transition(opacity, 180, "linear") }"#
+        )
+        .is_err()
     );
 }
 
@@ -1012,7 +1021,8 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
     tree.set_cue_capacity(128);
     let mut store = DataStore::new();
     let mut mounted = mount(
-        r#"@fret(1); template Main { button &field { value: "Open" } }"#,
+        r#"@fret(1)
+template Main { button &field { value: "Open" } }"#,
         &mut tree,
         &mut store,
     );
@@ -1034,8 +1044,8 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
     };
     let _ = tree.dispatch(root, confirm.clone(), Default::default());
     assert_eq!(tree.drain_cues().len(), 1);
-    let replacement =
-        r#"@fret(1); template Main { button &field { value: "Open"; @cue(click, null) } }"#;
+    let replacement = r#"@fret(1)
+template Main { button &field { value: "Open"; @cue(click, null) } }"#;
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -1137,7 +1147,7 @@ fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
     let source = r#"
         @fret(1)
 
-        action ended() @host-action("ended")
+        action ended() = "ended"
         state visible: Bool = true
         keyframes leave {
             from {
@@ -1315,15 +1325,16 @@ fn exiting_overlay_keeps_projected_attributes_across_unrelated_structural_update
             opacity: 0.5
         }
         template Main {
-            box &source
-            box &overlay {
+            box &source { key: "source" }
+            box {
+                key: "overlay"
                 layer: "modal"
                 class: "overlay"
                 open: open
-                box &part @visual-from(&source, selected)
+                box @visual-from(&source, selected) { key: "part" }
             }
             if (show) {
-                box &unrelated
+                box { key: "unrelated" }
             }
         }
         "#,
@@ -1362,17 +1373,17 @@ fn exiting_overlay_keeps_projected_attributes_across_unrelated_structural_update
 fn synchronous_if_exit_delivers_each_authored_end_after_removal() {
     use fret_core::UiAction;
 
-    for (delay, reduced) in [("0ms", true), ("-100ms", false)] {
+    for (duration, reduced) in [("100ms", true), ("0ms", false)] {
         for handler in [
-            r#"on-animation-end: "ended""#,
             "on animation-end => emit ended()",
+            "on animation-end => { emit ended() }",
         ] {
             let source = format!(
                 r#"
                 @fret(1)
                 action ended()
                 keyframes leave {{ from {{ opacity: 1 }} to {{ opacity: 0 }} }}
-                style (.leave) {{ @animation(track: "leave", frames: "leave", duration: 100ms, curve: "linear", delay: {delay}, phase: "exit") }}
+                style (.leave) {{ @animation(track: "leave", frames: "leave", duration: {duration}, curve: "linear", phase: "exit") }}
                 template Main {{ if (present) {{ box {{ class: "leave"; {handler} }} }} }}
                 "#
             );
@@ -1407,7 +1418,7 @@ fn canceled_layer_exit_reconciles_the_current_open_port() {
             r#"
             @fret(1)
 
-            action ended() @host-action("ended")
+            action ended() = "ended"
             keyframes leave {
                 from {
                     opacity: 1
@@ -1420,7 +1431,8 @@ fn canceled_layer_exit_reconciles_the_current_open_port() {
                 @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
             }
             template Main {
-                box &overlay {
+                box {
+                    key: "overlay"
                     layer: "modal"
                     class: "overlay"
                     open: open
@@ -1472,7 +1484,7 @@ fn logically_deleted_exits_freeze_subscriptions_and_revoke_queued_descendant_han
         r#"
         @fret(1)
 
-        action clicked() @host-action("clicked")
+        action clicked() = "clicked"
         keyframes leave {
             from {
                 opacity: 1
@@ -1742,18 +1754,16 @@ fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_pa
 
 #[test]
 fn reopen_invalidates_resolved_and_unresolved_exit_completions() {
-    for direct in [true, false] {
+    for handler in [
+        "on animation-end => emit completed()",
+        "on animation-end => { emit completed() }",
+    ] {
         for resolve_first in [true, false] {
-            let handler = if direct {
-                r#"on-animation-end: "completed""#
-            } else {
-                "on animation-end => emit completed()"
-            };
             let source = format!(
                 r#"
 @fret(1)
 
-action completed() @host-action("completed")
+action completed() = "completed"
 state open: Bool = true
 keyframes leave {{
     from {{
@@ -1811,17 +1821,18 @@ template Main {{
 fn synchronous_modal_exits_restore_base_paint_and_emit_one_end_action() {
     use fret_core::UiAction;
 
-    for (delay, reduced) in [("0ms", true), ("-100ms", false)] {
+    for (duration, reduced) in [("100ms", true), ("0ms", false)] {
         let source = format!(
             r#"
             @fret(1)
+            action ended()
             state open: Bool = true
             keyframes leave {{ from {{ opacity: 0.8 }} to {{ opacity: 0 }} }}
-            style (.modal) {{ @animation(track: "leave", frames: "leave", duration: 100ms, curve: "linear", delay: {delay}, phase: "exit") }}
+            style (.modal) {{ @animation(track: "leave", frames: "leave", duration: {duration}, curve: "linear", phase: "exit") }}
             template Main {{
                 box &dialog {{
                     class: "modal"; layer: "modal"; open <=> open; opacity: 0.8
-                    on-animation-end: "ended"
+                    on animation-end => emit ended()
                 }}
             }}
             "#
@@ -1840,7 +1851,7 @@ fn synchronous_modal_exits_restore_base_paint_and_emit_one_end_action() {
         mounted.flush(&mut tree, &mut store).unwrap();
         assert!(
             !tree.layers().contains(dialog),
-            "delay={delay}, reduced={reduced}"
+            "duration={duration}, reduced={reduced}"
         );
         assert!(!tree.pseudo_state(dialog).contains(PseudoState::EXITING));
         assert_eq!(tree.style(dialog).unwrap().opacity, 0.8);
@@ -1864,7 +1875,7 @@ fn layout_transition_moves_visual_geometry_without_running_layout_again() {
     let source = r#"
         @fret(1)
 
-        action settled() @host-action("settled")
+        action settled() = "settled"
         template Main {
             box {
                 flex-direction: "row"
@@ -1988,17 +1999,17 @@ fn timeline_markers_follow_crossings_and_preserve_source_order_on_reverse_passes
     let mut tree = UiTree::new();
     tree.set_cue_capacity(16);
     let mut store = DataStore::new();
-    let mut document = parse_blueprint(
+    let document = parse_blueprint(
         r#"
         @fret(1)
 
-        action ended() @host-action("ended")
-        action far_edge() @host-action("far-edge")
-        action impact() @host-action("impact")
-        action late() @host-action("late")
-        action near_edge() @host-action("near-edge")
-        action release() @host-action("release")
-        action started() @host-action("started")
+        action ended() = "ended"
+        action far_edge() = "far-edge"
+        action impact() = "impact"
+        action late() = "late"
+        action near_edge() = "near-edge"
+        action release() = "release"
+        action started() = "started"
         keyframes timeline {
             to {
                 emit far_edge()
@@ -2021,26 +2032,19 @@ fn timeline_markers_follow_crossings_and_preserve_source_order_on_reverse_passes
         template Main {
             box {
                 class: "pulse"
-                on-animation-start: "started"
-                on-animation-end: "ended"
+                on animation-start => emit started()
+                on animation-end => emit ended()
             }
         }
     "#,
     )
     .unwrap();
-    let cue = document
-        .declarations
-        .iter_mut()
-        .filter(|node| node.tag == "keyframes")
-        .flat_map(|node| &mut node.children)
-        .flat_map(|frame| &mut frame.children)
-        .find(|node| node.tag == "cue-marker")
-        .unwrap();
-    cue.tag = "cue".into();
     let mounted = mount_blueprint(&mut tree, &mut store, document, "Main", None).unwrap();
     let id = tree.children(mounted.root())[0];
     let names = |tree: &mut UiTree, store: &mut DataStore| {
-        tree.drain_actions()
+        store
+            .drain_actions(tree)
+            .into_iter()
             .map(|action| {
                 let UiAction::Trigger {
                     source,
@@ -2097,9 +2101,9 @@ fn focus_animation_lifecycle_and_markers_retain_the_gamepad_seat() {
         r#"
         @fret(1)
 
-        action cancelled() @host-action("cancelled")
-        action crossed() @host-action("crossed")
-        action started() @host-action("started")
+        action cancelled() = "cancelled"
+        action crossed() = "crossed"
+        action started() = "started"
         keyframes timeline {
             12.5% {
                 emit crossed()
@@ -2192,10 +2196,10 @@ fn two_seats_change_the_same_buttons_animation_before_a_single_flush() {
         r#"
         @fret(1)
 
-        action cancelled() @host-action("cancelled")
-        action engaged() @host-action("engaged")
-        action focused() @host-action("focused")
-        action play() @host-action("play")
+        action cancelled() = "cancelled"
+        action engaged() = "engaged"
+        action focused() = "focused"
+        action play() = "play"
         keyframes focus {
             from {
                 emit focused()
@@ -2216,7 +2220,7 @@ fn two_seats_change_the_same_buttons_animation_before_a_single_flush() {
             button &play {
                 value: "Play"
                 on click => emit play()
-                on-animation-cancel: "cancelled"
+                on animation-cancel => emit cancelled()
             }
         }
     "#,
@@ -2281,7 +2285,8 @@ fn reloaded_timeline_resolves_new_declared_actions_before_reconciling_nodes() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = mount(
-        r#"@fret(1); action old() @host-action("old"); template Main { box &live { width: 32px } }"#,
+        r#"@fret(1)
+action old() = "old"; template Main { box &live { width: 32px } }"#,
         &mut tree,
         &mut store,
     );
@@ -2289,8 +2294,8 @@ fn reloaded_timeline_resolves_new_declared_actions_before_reconciling_nodes() {
     let candidate = r#"
         @fret(1)
 
-        action old() @host-action("old")
-        action ready() @host-action("ready")
+        action old() = "old"
+        action ready() = "ready"
         keyframes timeline {
             25% {
                 emit ready()
@@ -2349,8 +2354,8 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
         r#"
         @fret(1)
 
-        action placed() @host-action("placed")
-        action started() @host-action("started")
+        action placed() = "placed"
+        action started() = "started"
         keyframes entrance {
             from {
                 opacity: 0
@@ -2412,7 +2417,7 @@ fn popup_part_waits_for_placement_and_uses_the_opening_seat() {
         r#"
 @fret(1)
 
-action opened() @host-action("opened")
+action opened() = "opened"
 keyframes entrance {
     from {
         emit opened()
@@ -2463,7 +2468,7 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
         r#"
         @fret(1)
 
-        action strike() @host-action("strike")
+        action strike() = "strike"
         keyframes timeline {
             35% {
                 emit strike()
@@ -2541,7 +2546,8 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
     let cue = tree.drain_cues().next().unwrap();
     assert_eq!(cue.cue.0, "sounds/strike.ogg");
 
-    let style = parse_blueprint(r#"@fret(1); style (.anim) { @animation(track: "timeline", frames: "timeline", duration: 2000.0ms, curve: "linear") }"#)
+    let style = parse_blueprint(r#"@fret(1)
+style (.anim) { @animation(track: "timeline", frames: "timeline", duration: 2000.0ms, curve: "linear") }"#)
         .unwrap()
         .declarations
         .remove(0);
@@ -2797,14 +2803,17 @@ fn custom_presence_freezes_payload_and_rejects_structurally_invalid_close() {
             @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
         }
         template Main {
-            overlay &overlay {
+            overlay {
+                key: "overlay"
                 layer: "modal"
                 class: "overlay"
                 visible: visible
-                text &title {
+                text {
+                    key: "title"
                     value: title
                 }
-                button &focus {
+                button {
+                    key: "focus"
                     value: "Focus"
                 }
             }
@@ -3070,8 +3079,11 @@ fn plain_open_on_an_external_modal_is_not_presence() {
     let mut mount = mount_blueprint_with_tags(
         &mut tree,
         &mut store,
-        parse_blueprint(r#"@fret(1); template Main { external { layer: "modal"; open: open } }"#)
-            .unwrap(),
+        parse_blueprint(
+            r#"@fret(1)
+template Main { external { layer: "modal"; open: open } }"#,
+        )
+        .unwrap(),
         "Main",
         None,
         &[TAG],

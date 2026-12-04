@@ -29,6 +29,7 @@ pub(super) struct ManifestBody {
     row_templates: Vec<(u32, SmolStr)>,
     parameters: SmallVec<[Parameter; 4]>,
     state: FxHashMap<SmolStr, Span>,
+    native: bool,
     implicit_parameters: bool,
     forwards_rest: bool,
     rest_nodes: SmallVec<[usize; 4]>,
@@ -62,8 +63,21 @@ struct Call {
     callee: Option<usize>,
     reference: ManifestEntry,
     arguments: Vec<Property>,
+    slot_aliases: FxHashMap<SmolStr, Vec<(SmolStr, SmolStr)>>,
     rest: bool,
     scope: Option<usize>,
+}
+
+impl Call {
+    fn slot_export<'a>(&'a self, slot: &str, name: &'a str) -> Option<&'a str> {
+        let Some(aliases) = self.slot_aliases.get(slot) else {
+            return Some(name);
+        };
+        if let Some((export, _)) = aliases.iter().find(|(_, alias)| alias == name) {
+            return Some(export);
+        }
+        (!aliases.iter().any(|(export, _)| export == name)).then_some(name)
+    }
 }
 
 #[derive(Debug)]
@@ -89,8 +103,16 @@ struct Property {
 struct ValueSite {
     paths: SmallVec<[PathSite; 1]>,
     direct: bool,
+    forward: Option<ForwardedPaths>,
     action: Option<actions::Value>,
     asset: Option<ManifestEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ForwardedPaths {
+    primary: PathAccess<PathId>,
+    alternate: Option<PathAccess<PathId>>,
+    coalesces: bool,
 }
 
 impl ValueSite {
@@ -100,6 +122,12 @@ impl ValueSite {
 
     fn is_empty(&self) -> bool {
         self.paths.is_empty() && self.asset.is_none() && self.action.is_none()
+    }
+
+    fn path(&self, access: PathAccess<PathId>) -> Option<&PathSite> {
+        self.paths
+            .iter()
+            .find(|path| path.symbol == access.base && path.entry.channel == access.channel)
     }
 }
 
@@ -126,7 +154,10 @@ impl ManifestGraph {
         index: usize,
         template: Option<&str>,
     ) -> Parsed<()> {
-        let mut body = ManifestBody::default();
+        let mut body = ManifestBody {
+            native: source.native,
+            ..ManifestBody::default()
+        };
         if let Some(name) = template {
             body.template = Some(site(name, node.span));
         } else {
@@ -214,7 +245,7 @@ impl ManifestBody {
         }
         for node in template
             .iter()
-            .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
+            .filter(|node| matches!(node.tag.as_str(), "state" | "computed" | "out"))
         {
             self.state.insert(node.name()?.into(), node.span);
         }
@@ -262,7 +293,8 @@ impl ManifestBody {
     }
 
     fn receives(&self, name: &str) -> bool {
-        self.implicit_parameters || name == "class" || self.parameter(name).is_some()
+        !self.native && (self.implicit_parameters || name == "class")
+            || self.parameter(name).is_some()
     }
 
     pub(super) fn action(&mut self, name: &str, span: Span) {
@@ -299,6 +331,7 @@ impl ManifestBody {
             name.split_once(':').map(|(prefix, _)| prefix),
             Some("@slot" | "@slot_has_output" | "@provided" | "@connected" | "@local_route")
         ) || name == "$self.checked"
+            || source.native && name.starts_with('&')
         {
             return None;
         }
@@ -356,6 +389,28 @@ impl ManifestBody {
             _ => None,
         };
         let compiled = program.expression(entry);
+        let forward = compiled
+            .filter(|_| {
+                entry
+                    .annotation
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("@forward:"))
+            })
+            .and_then(|expression| {
+                if let Some((primary, alternate)) = expression.coalesce_parts() {
+                    Some(ForwardedPaths {
+                        primary: primary.path_access()?,
+                        alternate: alternate.path_access(),
+                        coalesces: true,
+                    })
+                } else {
+                    Some(ForwardedPaths {
+                        primary: expression.path_access()?,
+                        alternate: None,
+                        coalesces: false,
+                    })
+                }
+            });
         let direct = if let PropExpr::Token(name) = &entry.value {
             program.symbols.id(name).map(PathAccess::whole)
         } else {
@@ -382,6 +437,7 @@ impl ManifestBody {
         Ok(ValueSite {
             paths,
             direct: direct.is_some(),
+            forward,
             action,
             asset,
         })
@@ -468,10 +524,27 @@ impl ManifestBody {
             .collect::<Parsed<_>>()?;
         let index = self.calls.len();
         let rest = self.take_rest_marker(node);
+        let mut slot_aliases = FxHashMap::default();
+        for slot in node.children.iter().filter(|node| node.slot_input()) {
+            let aliases = slot
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    Some((
+                        SmolStr::new(entry.field().strip_prefix("@slot-import:")?),
+                        SmolStr::new(entry.as_str()?),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            if !aliases.is_empty() {
+                slot_aliases.insert(SmolStr::new(slot.name()?), aliases);
+            }
+        }
         self.calls.push(Call {
             callee: program.templates.get(callee).and_then(Template::index),
             reference,
             arguments,
+            slot_aliases,
             rest,
             scope: self.action_scopes.active_frame(),
         });

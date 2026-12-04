@@ -40,23 +40,27 @@ fn authored_grid_supports_placement_and_implicit_tracks() {
                 justify-items: "end"
                 align-content: "start"
                 box &span {
+                    key: "span";
                     grid-column: "2 / span 2"
                     grid-row: 2
                     height: 10px
                 }
                 box &range {
+                    key: "range";
                     grid-column: "1 / 2"
                     grid-row: "1 / 3"
                     justify-self: "start"
                     width: 10px
                 }
                 box &implicit {
+                    key: "implicit";
                     grid-column: "4"
                     grid-row: "3"
                     width: 10px
                     height: 8px
                 }
                 box &auto {
+                    key: "auto";
                     grid-column: "span 2"
                     grid-row: "auto"
                     height: 5px
@@ -87,6 +91,7 @@ template Main {{
         width: 100px
         grid-template-columns: "repeat({mode}, minmax(25px, 1fr))"
         box &tile {{
+            key: "tile";
             height: 10px
         }}
     }}
@@ -109,21 +114,25 @@ fn composite_lengths_use_the_parent_basis_and_live_viewport_units() {
                 width: 200px
                 height: 120px
                 box &basis {
+                    key: "basis";
                     flex-basis: "clamp(30px, calc((25% + 1rem) * 2 / 2), 75px)"
                     flex-shrink: 0
                     height: 10px
                 }
                 box &ratio {
+                    key: "ratio";
                     width: 64px
                     aspect-ratio: "16 / 9"
                     align-self: "start"
                 }
                 box &insets {
+                    key: "insets";
                     position: "absolute"
                     inset-x: "calc(max(2px, 2vw) + 1vmin)"
                     inset-y: "min(2vh, 1vmax)"
                 }
                 box &bad {
+                    key: "bad";
                     width: "max(10px, calc(1px / 0))"
                     height: 10px
                 }
@@ -164,23 +173,27 @@ fn self_metrics_are_local_and_react_once_per_independent_layout() {
                 height: 200px
                 flex-direction: "column"
                 box &cycle {
+                    key: "cycle";
                     width: 50px
                     height: (requested ?? 100) - $(self.height)
                     flex-shrink: 0
                 }
                 box &panel {
+                    key: "panel";
                     width: 80px
                     height: 50px
                     reveal-width: 0.5
                     reveal-height: 0.5
                     padding: 2px
                     box &panel_content {
+                        key: "panel_content";
                         width: 76px
                         height: 46px
                         flex-shrink: 0
                     }
                 }
                 text &measured {
+                    key: "measured";
                     width: 70px
                     height: 25px
                     value: f"{$(self.width)} x {$(self.content-height)}"
@@ -238,20 +251,24 @@ fn min_content_max_content_and_viewport_settings_are_authored() {
 
         template Main {
             box &scroller {
+                key: "scroller";
                 width: 200px
                 height: 80px
                 scroll-axis: "vertical"
                 scroll-mode: "reserve"
                 overflow-anchor: "none"
                 box &min {
+                    key: "min";
                     width: "min-content"
                     height: 12px
                 }
                 box &max {
+                    key: "max";
                     width: "max-content"
                     height: 12px
                 }
                 viewport &view {
+                    key: "view";
                     width: 100px
                     height: 50px
                     stretch-shrink: 2
@@ -289,6 +306,7 @@ fn layout_feedback_reaches_bindings_that_read_later_metrics() {
 
 template Main {
     text &sample {
+        key: "sample";
         width: 100px
         height: $(self.width)
         value: $(self.height)
@@ -320,7 +338,7 @@ fn layout_bound_class_uses_settled_metrics_without_rearming_its_cycle() {
             box {
                 width: 100px
                 flex-direction: "column"
-                box &sample @class(wide, $(self.width) > 50)
+                box &sample @class(wide, $(self.width) > 50) { key: "sample"; }
             }
         }
         "#,

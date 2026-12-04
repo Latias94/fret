@@ -57,8 +57,9 @@ fn snapshot_for(generation: u64, revision: u64, visible: Range<usize>) -> Virtua
 const LOOP: &str = r#"@fret(1)
 template Main {
     box &viewport {
-        for row @virtual(adapter: "rows", capacity: 3, overscan: 1) {
-            text(f"{index}: {row}");
+        key: "viewport"
+        for row, idx @virtual(adapter: "rows", capacity: 3, overscan: 1) {
+            text(f"{idx}: {row}");
         }
     }
 }
@@ -110,7 +111,8 @@ fn virtual_loop_uses_the_bounded_snapshot_and_keeps_surviving_keys() {
     mounted.flush(&mut tree, &mut store).unwrap();
     let next = tree.children(viewport);
     assert_eq!(next, &[first[1], first[2], first[0]]);
-    assert_eq!(tree.kind(next[2]), Some(&NodeKind::Text("3: D".into())));
+    assert_eq!(tree.kind(next[0]), Some(&NodeKind::Text("0: B".into())));
+    assert_eq!(tree.kind(next[2]), Some(&NodeKind::Text("2: D".into())));
     assert!(!mounted.accepts_virtual_row_lease(&tree, first_lease));
     assert!(mounted.accepts_virtual_row_lease(&tree, surviving_lease));
     assert!(
@@ -138,14 +140,11 @@ fn virtual_loop_checks_descriptor_budget_topology_and_global_keys() {
             "descriptor budget",
         ),
         (
-            LOOP.replace(
-                "text(f\"{index}: {row}\");",
-                "if (index == 0) { text(row); }",
-            ),
+            LOOP.replace("text(f\"{idx}: {row}\");", "if (idx == 0) { text(row); }"),
             "fixed virtual row cannot change topology",
         ),
         (
-            LOOP.replace("text(f\"{index}: {row}\");", "Row;")
+            LOOP.replace("text(f\"{idx}: {row}\");", "Row;")
                 + "\ntemplate Row { if (true) { text(\"row\"); } }\n",
             "fixed virtual row cannot change topology",
         ),
@@ -172,10 +171,12 @@ fn virtual_loop_checks_descriptor_budget_topology_and_global_keys() {
 }
 
 const TABLE: &str = r#"@fret(1)
-extern supplied_rows: List<TableRow>? @host-path("host.rows") @read-only()
+struct TableRow { id: RowKey; label: String }
+extern readonly supplied_rows: List<TableRow>? = "host.rows"
 template DataTable {
     param rows: List<TableRow>? = null
     data_table &viewport @virtual(adapter: "data-table", when: rows == null && !has_slot("row")) {
+        key: "viewport"
         slot row {
             for row in (rows) key (row.id) { text &entry { value: row.label; } }
         }

@@ -62,6 +62,11 @@ impl Handler {
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Operation {
+    Let {
+        path: PathId,
+        value: CompiledExpr,
+        span: SourceSpan,
+    },
     Set {
         target: PathAccess<PathId>,
         value: CompiledExpr,
@@ -110,20 +115,23 @@ impl Operation {
     fn writes(&self) -> bool {
         match self {
             Self::Set { .. } => true,
-            Self::Emit { .. } => false,
+            Self::Emit { .. } | Self::Let { .. } => false,
             Self::If { yes, no, .. } => yes.iter().chain(no).any(Self::writes),
         }
     }
 
     fn span(&self) -> SourceSpan {
         match self {
-            Self::Set { span, .. } | Self::Emit { span, .. } | Self::If { span, .. } => *span,
+            Self::Let { span, .. }
+            | Self::Set { span, .. }
+            | Self::Emit { span, .. }
+            | Self::If { span, .. } => *span,
         }
     }
 
     fn visit_reads<'a>(&'a self, reads: &mut SmallVec<[&'a CompiledExpr; 8]>) {
         match self {
-            Self::Set { value, .. } => reads.push(value),
+            Self::Set { value, .. } | Self::Let { value, .. } => reads.push(value),
             Self::Emit { action, arg, .. } => {
                 reads.push(action);
                 reads.extend(arg.as_deref());
@@ -369,6 +377,7 @@ impl Prepared {
         mount: MountToken,
     ) -> Checked<Self> {
         let mut locals = StagedWrites::default();
+        let mut captures = SmallVec::<[_; 4]>::new();
         let mut hosts = StagedWrites::default();
         let mut actions = SmallVec::new();
         let mut host_writes = FxHashSet::default();
@@ -440,6 +449,11 @@ impl Prepared {
                 Ok::<_, crate::ValidationIssue>(value)
             };
             match op {
+                Operation::Let { path, value, span } => {
+                    let value = evaluate(value, *span)?;
+                    locals.capture(*path, value);
+                    captures.push(*path);
+                }
                 Operation::Set {
                     target,
                     value,
@@ -539,6 +553,7 @@ impl Prepared {
                 }
             }
         }
+        locals.discard_captures(&captures);
         blocks
             .iter()
             .flatten()

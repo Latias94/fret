@@ -138,9 +138,10 @@ impl DroppedMounts {
 }
 
 data_records! {
-    [Clone, Copy, PartialEq, Eq] pub(crate) struct Extern {
+    [Clone, PartialEq, Eq] pub(crate) struct Extern {
         pub kind: ValueKind, pub read_only: bool,
         pub codec: Option<crate::action_wire::NativeCodec>, pub nullable: bool,
+        pub linked: Option<crate::native::types::LinkedType>,
     }
     /// Work performed during one call to [`DataStore::flush`].
     [Default, Clone, Copy, PartialEq, Eq] pub struct FlushStats {
@@ -154,7 +155,7 @@ data_records! {
     [PartialEq] pub(crate) struct Computed { pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan, pub authored: bool }
     [Clone, Default] struct PathState {
         computed: Option<Arc<Computed>>, revision: u64, rank: u32, origin: PathOrigin,
-        initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>, local_kind: Option<LocalKind>,
+        initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>, local_kind: Option<LocalKind>, local_type: Option<crate::native::types::LinkedType>,
         state_default: Option<Arc<Expr>>, state_edited: bool, input_generation: u64,
     }
     [] struct Binding {
@@ -219,6 +220,18 @@ struct RowProjection {
 
 #[derive(Debug, Default)]
 pub(crate) struct StagedWrites(FxHashMap<PathId, UiValue>);
+
+impl StagedWrites {
+    pub(crate) fn capture(&mut self, path: PathId, value: UiValue) {
+        self.0.insert(path, value);
+    }
+
+    pub(crate) fn discard_captures(&mut self, paths: &[PathId]) {
+        for path in paths {
+            self.0.remove(path);
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct RejectedWrite;
@@ -1201,7 +1214,7 @@ impl DataStore {
             self.slot(path).is_some_and(|slot| slot.origin == Local && slot.computed.is_none());
         fn writable_slot(&self, path: PathId) -> bool = self.slot(path).is_some_and(|slot|
             matches!(slot.origin, Host | Local) && slot.computed.is_none() && slot.secret.is_none()
-                && !slot.extern_refs.is_some_and(|(contract, _)| contract.read_only));
+                && !slot.extern_refs.as_ref().is_some_and(|(contract, _)| contract.read_only));
         pub(crate) fn is_writable(&self, path: PathId) -> bool =
             self.writable_slot(path)
                 && self.state.projections.get(&path).is_none_or(|row| {
@@ -1259,9 +1272,14 @@ impl DataStore {
             let Some(index) = self.state.interner.index(path) else { return; };
             if self.state.paths[index].local_kind != kind { self.touch(path); self.state.paths[index].local_kind = kind; }
         };
+        pub(crate) fn set_local_type(&mut self, path: PathId, ty: Option<crate::native::types::LinkedType>) -> () = {
+            let Some(index) = self.state.interner.index(path) else { return; };
+            if self.state.paths[index].local_type != ty { self.touch(path); self.state.paths[index].local_type = ty; }
+        };
         pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
-            self.accepts(path, ValueKind::from(value)) && value_is_finite(value)
-                && (*value == Null || self.extern_codec(path).is_none_or(|codec| codec.decode(value).is_some()));
+            value_is_finite(value) && if let Some(codec) = self.extern_codec(path) && *value != Null {
+                codec.decode(value).is_some_and(|decoded| self.accepts_value(path, &decoded))
+            } else { self.accepts_value(path, value) };
         pub(crate) fn path_kind(&self, path: PathId) -> Option<ValueKind> = {
             self.slot(path)?.declared_kind()
                 .or_else(|| self.public_value(path).map(ValueKind::from).filter(|kind| *kind != ValueKind::Null))
@@ -1274,11 +1292,12 @@ impl DataStore {
             } else {
                 None
             };
-            let valid = *value == Null || ValueKind::from(decoded.as_ref().unwrap_or(value)) == contract.kind;
+            let value = decoded.as_ref().unwrap_or(value);
+            let valid = *value == Null || contract.accepts_value(value);
             self.touch(path);
             let index = self.state.interner.index(path).expect("interned extern path");
             let slot = &mut self.state.paths[index];
-            let conflict = slot.extern_refs.is_some_and(|(active, _)| active != contract);
+            let conflict = slot.extern_refs.as_ref().is_some_and(|(active, _)| *active != contract);
             if !valid || conflict || slot.origin != Host || slot.computed.is_some() { return Err(StoreError::Extern(path)); }
             slot.extern_refs.get_or_insert((contract, 0)).1 += 1;
             if let Some(value) = decoded { self.write(path, value); }
@@ -1291,10 +1310,13 @@ impl DataStore {
             if let Some((_, refs)) = external { *refs -= 1; if *refs == 0 { *external = None; } }
         };
         fn accepts(&self, path: PathId, kind: ValueKind) -> bool = self.slot(path).is_some_and(|slot|
-            slot.extern_refs.is_none_or(|(contract, _)| contract.kind == kind || contract.nullable && kind == ValueKind::Null)
-                && slot.local_kind.is_none_or(|local| local.accepts(kind)));
+            slot.extern_refs.as_ref().is_none_or(|(contract, _)| contract.linked.as_ref().map_or_else(|| contract.kind == kind || contract.nullable && kind == ValueKind::Null, |linked| linked.accepts_kind(kind)))
+                && slot.local_type.as_ref().map_or_else(|| slot.local_kind.is_none_or(|local| local.accepts(kind)), |ty| ty.accepts_kind(kind)));
         fn extern_codec(&self, path: PathId) -> Option<crate::action_wire::NativeCodec> =
-            self.slot(path)?.extern_refs?.0.codec;
+            self.slot(path)?.extern_refs.as_ref()?.0.codec;
+        fn accepts_value(&self, path: PathId, value: &UiValue) -> bool = self.slot(path).is_some_and(|slot|
+            slot.extern_refs.as_ref().is_none_or(|(contract, _)| contract.accepts_value(value))
+                && slot.local_type.as_ref().map_or_else(|| slot.local_kind.is_none_or(|local| local.accepts(value.into())), |ty| ty.accepts(value)));
         /// Interns a fully qualified path and declares its origin.
         pub fn path_with_origin(&mut self, path: &str, origin: PathOrigin) -> PathId = {
             self.reap_dropped_mounts();
@@ -1823,7 +1845,7 @@ impl DataStore {
             let Some(decoded) = codec.decode(&value) else { return false; };
             decoded
         } else { value };
-        if !self.accepts(path, ValueKind::from(&value)) || path == PathId::LOCALE_REV
+        if !self.accepts_value(path, &value) || path == PathId::LOCALE_REV
             || self.state.paths[index].computed.is_some() || !value_is_finite(&value) { return false; }
         self.publish_source(path, index, value)
     }; }
@@ -2412,6 +2434,11 @@ impl DataStore {
                 let previous = Some(&state.values[idx]);
                 let value = state.eval(&computed.expr, &mut self.scratch, previous, computed.max_string_bytes);
                 match value {
+                    Ok(value) if state.paths[idx].local_type.as_ref().is_some_and(|ty| !ty.accepts(&value)) => {
+                        if validate.is_some_and(|paths| paths.contains(&path)) {
+                            return Err(crate::blueprint::invalid(computed.span, "computed value does not match its linked type").into());
+                        }
+                    }
                     Ok(value) if value_is_finite(&value) => {
                         self.state.paths[idx].initialized = true;
                         self.write(path, value);
@@ -2483,6 +2510,15 @@ impl DataStore {
                             .map_or_else(NodeMetrics::default, |sample| sample.metrics)
                     } else { NodeMetrics::default() };
                     let Ok(value) = self.state.eval_binding(&binding.expr, &mut self.scratch, binding.previous.as_ref(), (max_bytes, metrics)) else { return false };
+                    if binding.prop.starts_with("@fact:") {
+                        if binding.previous.as_ref().is_none_or(|previous| !values_equal(previous, &value)) {
+                            if let Some(mount) = self.mounts.get_mut(&binding.owner) {
+                                mount.changes.queue_configuration_from(binding.node, layout_feedback);
+                            }
+                            binding.previous = Some(value);
+                        }
+                        return false;
+                    }
                     let introduces_material = binding.prop == "material"
                         && !matches!(tree.kind(binding.node), Some(NodeKind::Custom { .. }));
                     let mount = self.mounts.get_mut(&binding.owner);
@@ -3364,6 +3400,15 @@ fn collect_row_fields(
     }));
 }
 
+impl Extern {
+    fn accepts_value(&self, value: &UiValue) -> bool {
+        self.linked.as_ref().map_or_else(
+            || self.kind == value.into() || self.nullable && *value == Null,
+            |linked| linked.accepts(value),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3419,8 +3464,7 @@ mod tests {
         let mut right = UiTree::new();
         let visible = store.path("visible");
         let source =
-            || parse_blueprint(r#"@fret(1); template Main { if (visible == true) { box } }"#)
-                .unwrap();
+            || parse_blueprint("@fret(1)\ntemplate Main { if (visible == true) { box } }").unwrap();
         let a = mount_blueprint(&mut left, &mut store, source(), "Main", None).unwrap();
         let b = mount_blueprint(&mut right, &mut store, source(), "Main", None).unwrap();
         assert!(store.trees.is_empty());

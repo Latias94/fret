@@ -26,7 +26,10 @@ mod ops;
 mod parser;
 mod path;
 
-pub use native::{NativeCatalogSignature, NativeExprOptions, NativeLocalization, NativeValueType};
+pub use native::{
+    NativeCatalogSignature, NativeEnumCase, NativeExprOptions, NativeLocalization,
+    NativeMatchDomain, NativePattern, NativePatternCase, NativePatternSelection, NativeValueType,
+};
 pub(crate) use native::{
     decode_native_string, native_leaf_literal, native_query_path,
     validate_native_expression_fragment,
@@ -113,7 +116,7 @@ data_records! {
         Localize { key: SmolStr, attr: Option<SmolStr>, args: Box<LocalizeArgs>, fallback: Option<SmolStr> },
     }
     /// Buffers retained across evaluations by the data store.
-    [Default] pub struct EvalScratch { text: String, localized: String, stack: SmallVec<[UiValue; 8]>, }
+    [Default] pub struct EvalScratch { text: String, localized: String, stack: SmallVec<[UiValue; 8]>, payloads: SmallVec<[UiValue; 4]>, }
 }
 /// Localization metadata and the program that supplies its arguments and fallback.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -291,6 +294,18 @@ impl CompiledExpr {
         }
     }
 
+    pub(crate) fn read_only(self) -> Self {
+        if self.path_access().is_some() {
+            StackOps(ExprCode(Program::pack(
+                smallvec![Nested(Arc::new(self))],
+                (),
+                false,
+            )))
+        } else {
+            self
+        }
+    }
+
     /// Returns the access encoded by a single path or resolved vector component.
     pub fn path_access(&self) -> Option<PathAccess<PathId>> {
         match self {
@@ -398,7 +413,8 @@ impl CompiledExpr {
             }
             let result = match op {
                 Path(path) => smallvec![ActionResult::Path(*path)],
-                Metric(_) => SmallVec::new(),
+                Metric(_) | MatchPayload(..) => SmallVec::new(),
+                Try(_) => continue,
                 Literal(Str(name)) => smallvec![ActionResult::Name(name)],
                 Literal(_) => SmallVec::new(),
                 Nested(expr) => expr.action_results(),
@@ -481,6 +497,8 @@ impl CompiledExpr {
             }
             let kind = match op {
                 Path(path) => declared_type(*path),
+                MatchPayload(_, ty) => Some(*ty),
+                Try(_) => continue,
                 Metric(metric) => Some(NativeValueType::new(
                     ValueKind::F64,
                     matches!(
@@ -557,6 +575,17 @@ impl CompiledExpr {
             JumpIfNotNull(3),
             fallback.into_operand()
         ])
+    }
+
+    pub(crate) fn coalesce_parts(&self) -> Option<(Self, Self)> {
+        let StackOps(code) = self else { return None };
+        let [primary, JumpIfNotNull(3), fallback] = code.0.ops.as_slice() else {
+            return None;
+        };
+        Some((
+            Self::stack(smallvec![primary.clone()]),
+            Self::stack(smallvec![fallback.clone()]),
+        ))
     }
 
     pub(crate) fn class_list(expressions: SmallVec<[Self; 4]>) -> Self {
@@ -642,9 +671,11 @@ impl CompiledExpr {
             sum.saturating_add(match op {
                 Path(path) => path_cost(*path),
                 Nested(expr) => expr.op_count(path_cost),
-                Match(table) => table.branches().fold(1usize, |cost, expr| {
-                    cost.saturating_add(expr.op_count(path_cost))
-                }),
+                Match(table) => table
+                    .branches()
+                    .fold(table.comparison_count().saturating_add(1), |cost, expr| {
+                        cost.saturating_add(expr.op_count(path_cost))
+                    }),
                 _ => 1,
             })
         })
@@ -708,7 +739,7 @@ impl CompiledExpr {
         pub(crate) fn evaluate_with_metrics(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
             scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, EvalError> = {
             let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, metrics, scan: Cell::default() }, None);
-            if value.is_err() { scratch.text.clear(); scratch.stack.clear(); }
+            if value.is_err() { scratch.text.clear(); scratch.stack.clear(); scratch.payloads.clear(); }
             let value = value?;
             if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(EvalError::StringLimit); }
             Ok(value)
@@ -717,7 +748,10 @@ impl CompiledExpr {
 }
 
 fn is_equality(op: &ExprOp) -> bool {
-    matches!(op, Eq | Ne | NativeCall(native::Intrinsic::Checked(Eq | Ne)))
+    matches!(
+        op,
+        Eq | Ne | NativeCall(native::Intrinsic::Checked(Eq | Ne))
+    )
 }
 
 fn selects(ops: &[ExprOp], path: PathId) -> bool {
@@ -908,6 +942,7 @@ impl EvalScratch {
             Metric(metric) => Cow::Owned(metric.value(inputs.metrics)),
             Literal(value) => Cow::Borrowed(value),
             Nested(expr) => Cow::Owned(self.eval(expr, inputs, append_end)?),
+            MatchPayload(depth, _) => Cow::Owned(self.payload(*depth)?),
             _ => return Err(EvalError::StringLimit),
         })
     }
@@ -955,6 +990,15 @@ impl EvalScratch {
         Ok(())
     }
 
+    fn payload(&self, depth: usize) -> Result<UiValue, EvalError> {
+        self.payloads
+            .iter()
+            .rev()
+            .nth(depth)
+            .cloned()
+            .ok_or(EvalError::InvalidNativeOperand)
+    }
+
     fn run(&mut self, ops: &[ExprOp], inputs: &EvalInputs<'_>) -> Result<(), EvalError> {
         let mut cursor = 0;
         while let Some(op) = ops.get(cursor) {
@@ -978,13 +1022,42 @@ impl EvalScratch {
                     cursor = *target;
                     continue;
                 }
+                Try(target) => {
+                    let stack_base = self.stack.len();
+                    let text_base = self.text.len();
+                    let payload_base = self.payloads.len();
+                    let primary = ops.get(cursor).ok_or(EvalError::InvalidNativeOperand)?;
+                    match self.operand(primary, inputs, None) {
+                        Ok(value) => {
+                            cursor += 1;
+                            value.into_owned()
+                        }
+                        Err(EvalError::InvalidNativeOperand | EvalError::InexactUnsigned) => {
+                            self.stack.truncate(stack_base);
+                            self.text.truncate(text_base);
+                            self.payloads.truncate(payload_base);
+                            cursor = *target;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                MatchPayload(depth, _) => self.payload(*depth)?,
                 Path(path) => value_at(inputs.values, *path).clone(),
                 Metric(metric) => metric.value(inputs.metrics),
                 Literal(value) => value.clone(),
                 Nested(expr) => self.eval(expr, inputs, None)?,
                 Match(table) => {
                     let scrutinee = self.stack.pop().ok_or(EvalError::InvalidNativeOperand)?;
-                    self.eval(table.select(&scrutinee)?, inputs, None)?
+                    let (branch, payload) = table.select(&scrutinee)?;
+                    if let Some(payload) = payload {
+                        self.payloads.push(payload.clone());
+                    }
+                    let result = self.eval(branch, inputs, None);
+                    if payload.is_some() {
+                        self.payloads.pop();
+                    }
+                    result?
                 }
                 RequireBool => match self.stack.pop() {
                     Some(value @ Bool(_)) => value,

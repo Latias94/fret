@@ -124,16 +124,17 @@ fn state_initializers_read_tokens_in_their_own_template() {
 }
 
 #[test]
-fn popup_rebinds_its_theme_when_a_forwarded_anchor_changes() {
+fn popup_rebinds_its_theme_when_an_anchor_parameter_changes() {
     let source = r#"
         @fret(1)
 
         @tokens {
             ink: #ffffff
         }
+        extern readonly select_second: Bool = "select_second"
         template Popup {
-            param ...rest: Props
-            box ...rest {
+            param opener: NodeRef
+            box @anchor-to(opener) {
                 layer: "popover"
                 open: true
                 box {
@@ -154,13 +155,13 @@ fn popup_rebinds_its_theme_when_a_forwarded_anchor_changes() {
             }
         }
         template Main {
-            Popup &popup @anchor-to(target)
+            Popup(opener: select_second ? &second : &first)
         }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let target = store.path("target");
-    assert!(store.set(target, "#first".into()));
+    let target = store.key::<bool>("select_second");
+    assert!(store.set_typed(target, false));
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
@@ -185,7 +186,7 @@ fn popup_rebinds_its_theme_when_a_forwarded_anchor_changes() {
         background(&tree, content),
         Color::from_srgb8(255, 0, 0, 255)
     );
-    assert!(store.set(target, "#second".into()));
+    assert!(store.set_typed(target, true));
     mount.flush(&mut tree, &mut store).unwrap();
     assert_eq!(anchor(&tree), Some(second));
     assert_eq!(
@@ -732,7 +733,7 @@ fn keyed_token_scopes_survive_reorder_and_release_removed_rows() {
             }
         }
         template Main {
-            for chip in (rows) key (chip.id) @branch("chips") {
+            for chip in (rows) key (chip.id) @key("chips") {
                 Chip &chip(tint: chip.tint)
             }
         }

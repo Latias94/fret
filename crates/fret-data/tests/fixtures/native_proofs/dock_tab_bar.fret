@@ -1,0 +1,85 @@
+@fret(1)
+export struct DockTab { id: RowKey; label: String; dirty: Bool = false; closable: Bool = false; disabled: Bool = false; }
+@style-facts { tab-dirty: Bool; tab-closable: Bool; }
+action dock_close(String) = "fret-ui-studio.dock.close"
+
+style (.studio-dock-tab-bar) { width: 100%; min-width: 0px; flex-shrink: 0; flex-direction: "column"; bg: $(surface.frame); }
+style (.studio-dock-line) {
+    height: $(density.chrome); min-width: 0px; flex-shrink: 0; align-items: "stretch"; gap: $(space.lg);
+    padding-start: $(space.sm); padding-end: $(space.lg); border-bottom-width: 1px; border-color: $(border.subtle);
+}
+style (.studio-dock-strip) { min-width: 0px; flex-grow: 1; align-items: "stretch"; gap: $(space.xs); }
+style (.studio-dock-tab) {
+    min-width: 0px; align-items: "center"; justify-content: "start"; gap: $(space.sm);
+    padding-start: $(space.lg); padding-end: $(space.lg); border-bottom-width: 2px;
+    border-color: alpha($(border.strong), 0); cursor: "pointer";
+    @transition(bg, 80ms, "ease-out"); @transition(border-color, 80ms, "ease-out");
+}
+style (.studio-dock-tab:hover) { bg: $(surface.hover); border-color: $(border.strong); }
+style (.studio-dock-tab:active) {
+    bg: $(surface.pressed); border-color: $(border.strong); @transition(bg, 0ms, "linear"); @transition(border-color, 0ms, "linear");
+}
+style (.studio-dock-tab:selected) { bg: $(surface.panel); border-color: $(accent.primary); }
+style (.studio-dock-tab:selected:hover) { bg: mix($(surface.raised), $(surface.hover), 0.6); border-color: $(accent.primary); }
+style (.studio-dock-tab:selected:active) { bg: $(surface.pressed); border-color: $(accent.primary); }
+style (.studio-dock-tab:focus-visible) { ring-width: 2px; ring-offset: 0px; ring-color: $(border.focus); }
+style (.studio-dock-tab:disabled) { bg: $(surface.base); border-color: alpha($(border.strong), 0); cursor: "auto"; }
+style (.studio-dock-tab:selected:disabled) { bg: $(surface.raised); border-color: $(border.default); }
+style (.studio-dock-label) {
+    min-width: 0px; font-family: $(font.ui); font-size: $(font.size-md); line-height: 20px; font-weight: 500;
+    color: $(text.primary); wrap: false; text-overflow: "ellipsis"; text-box-trim: "cap-alphabetic";
+}
+style (.studio-dock-label:disabled) { color: $(text.disabled); }
+style (.studio-dock-close) {
+    width: 18px; height: $(density.input); flex-shrink: 0; align-items: "center"; justify-content: "center";
+    radius: $(radius.sm); cursor: "pointer"; @transition(bg, 80ms, "ease-out");
+}
+style (.studio-dock-trailing) { width: 18px; height: $(density.input); flex-shrink: 0; align-items: "center"; justify-content: "center"; }
+style (.studio-dock-dot) { width: 6px; height: 6px; radius: $(radius.pill); bg: $(dirty.indicator); pointer-filter: "ignore-tree"; opacity: 0; }
+style (.studio-dock-dot[tab-dirty=true]) { opacity: 1; }
+style (.studio-dock-close) { color: $(text.secondary); font-size: $(font.size-md); text-box-trim: "cap-alphabetic"; }
+style (.studio-dock-close[tab-dirty=true]) { color: alpha($(text.secondary), 0); }
+style (.studio-dock-dot[tab-closable=true][data-visual-hover]) { opacity: 0; }
+style (.studio-dock-dot[tab-closable=true][data-visual-focus-within]) { opacity: 0; }
+style (.studio-dock-close:hover) { bg: $(surface.hover); color: $(text.primary); }
+style (.studio-dock-close:active) { bg: $(surface.pressed); color: $(text.primary); @transition(bg, 0ms, "linear"); }
+style (.studio-dock-close:focus-visible) { bg: $(surface.control); color: $(text.primary); ring-width: 2px; ring-offset: 0px; ring-color: $(border.focus); }
+style (.studio-dock-close:disabled) { color: $(text.disabled); cursor: "auto"; }
+style (.studio-dock-close[tab-dirty=true][data-visual-hover],
+       .studio-dock-close[tab-dirty=true][data-visual-focus-within]) { color: $(text.secondary); }
+
+export template DockTabBar {
+    param label: String = "Workspace"
+    param tabs: List<DockTab>? = null
+    param inout active: String? = null
+    param on_close: Action? = dock_close
+    forward root: Props<Layout, Paint, A11y>
+    tabs &tabs @part(tabs) ...root { key: "tabs";  value <=>? active;
+        class: "studio-dock-tab-bar"; selection-fallback: "recent";
+        on close(request) => emit on_close(request.key)
+        box &dock_line @part(bar) { key: "dock_line";
+            class: "studio-dock-line"
+            box &strip @part(strip) { key: "strip";
+                class: "studio-dock-strip"; aria-label: label;
+                for tab in (tabs) key (tab.id) {
+                    box &tab @part(tab) { key: "tab";
+                        class: "studio-dock-tab"; dirty: tab.dirty == true; item-key: tab.id; aria-label: tab.label;
+                        focusable: true; closable: tab.closable == true; disabled: tab.disabled == true;
+                        text &tab_label @part(label) { key: "tab_label";  class: "studio-dock-label"; value: tab.label; pointer-filter: "ignore-tree"; }
+                        box &trailing { key: "trailing";
+                            class: "studio-dock-trailing"
+                            box &dirty @fact(tab-dirty, tab.dirty == true) @fact(tab-closable, tab.closable == true) @part(dirty-indicator) @visual-from(&tab, hover, focus-within) { key: "dirty";
+                                class: "studio-dock-dot"; item-key: tab.id; position: "absolute"; inset-start: 6px; inset-top: 9px;
+                            }
+                            button &close @fact(tab-dirty, tab.dirty == true) @part(close) @visual-from(&tab, hover, focus-within) { key: "close";
+                                class: "studio-dock-close"; item-key: tab.id; label: "×"; aria-label: f"Close {tab.label}";
+                            }
+                        }
+                    }
+                }
+            }
+            slot tools
+        }
+        slot panels
+    }
+}

@@ -186,7 +186,11 @@ fn direct_text_retains_all_unsigned_digits() {
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
-        parse_blueprint(r#"@fret(1); template Main { text { value: count } }"#).unwrap(),
+        parse_blueprint(
+            r#"@fret(1)
+template Main { text { value: count } }"#,
+        )
+        .unwrap(),
         "Main",
         None,
     )

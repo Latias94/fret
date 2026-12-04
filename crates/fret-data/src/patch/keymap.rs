@@ -329,9 +329,9 @@ mod tests {
             @fret(1)
 
             keymap Editor {
-                @shortcut("Primary+K Alt+Left F4", "rename", allow_in_text_input: true)
-                @shortcut("Shift+F2", "inspect", route: "hover-then-focus")
-                @shortcut("Ctrl+Plus", "reset")
+                @shortcut("Primary+K Alt+Left F4", rename, allow-in-text-input: true)
+                @shortcut("Shift+F2", inspect, route: "hover-then-focus")
+                @shortcut("Ctrl+Plus", reset)
             }
         "#;
         let blueprint = parse_blueprint_with_file_id(source, 4).unwrap();
@@ -340,7 +340,7 @@ mod tests {
         assert_eq!(rename.command, "rename");
         let span = rename.command_span;
         assert_eq!(span.file_id, 4);
-        assert_eq!(&source[span.start..span.start + span.len], r#""rename""#);
+        assert_eq!(&source[span.start..span.start + span.len], "rename");
         assert_eq!(rename.args(), None);
         let rename = rename.into_binding(ActionId(19));
         assert_eq!(rename.action, ActionId(19));
@@ -373,20 +373,23 @@ mod tests {
     fn malformed_bindings_report_the_invalid_keymap_entry() {
         for (entry, message) in [
             (
-                r#"@shortcut("Primary+Primary+A", "rename")"#,
+                r#"@shortcut("Primary+Primary+A", rename)"#,
                 "invalid shortcut stroke",
             ),
-            (r#"@shortcut("K F0", "rename")"#, "invalid shortcut stroke"),
+            (r#"@shortcut("K F0", rename)"#, "invalid shortcut stroke"),
             (
-                r#"@shortcut("K", "rename", route: "hover")"#,
+                r#"@shortcut("K", rename, route: "hover")"#,
                 "keymap route must be",
             ),
             (
-                r#"@shortcut("K", "rename", allow_in_text_input: 1)"#,
+                r#"@shortcut("K", rename, allow-in-text-input: 1)"#,
                 "expected",
             ),
-            (r#"@shortcut("K", "rename", route: route)"#, "expected"),
-            (r#"@shortcut("K", "rename", unsupported: 0)"#, "expected"),
+            (r#"@shortcut("K", rename, route: route)"#, "expected"),
+            (
+                r#"@shortcut("K", rename, unsupported: 0)"#,
+                "unknown directive field",
+            ),
         ] {
             let source = format!("@fret(1)\nkeymap {{\n    {entry}\n}}");
             let error = match parse_blueprint_with_file_id(&source, 9) {

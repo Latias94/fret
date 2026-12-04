@@ -196,19 +196,22 @@ fn every_schema_property_reaches_its_consumer() {
 fn contextual_property_grammar_reports_invalid_forms() {
     for (source, diagnostic) in [
         (
-            r#"@fret(1); template Main { text { value: "Label"; selectable: enabled } }"#,
+            r#"@fret(1)
+template Main { text { value: "Label"; selectable: enabled } }"#,
             "`selectable` requires a literal boolean",
         ),
         (
-            r#"@fret(1); template Main { custom @material(7, params: {invalid: 1}) }"#,
+            r#"@fret(1)
+template Main { custom @material(7, params: {invalid: 1}) }"#,
             "invalid material field alias",
         ),
         (
-            r#"@fret(1); template Main { box { animation: "fade" } }"#,
+            r#"@fret(1)
+template Main { box { animation: "fade" } }"#,
             "motion declarations belong in style blocks",
         ),
         (
-            "@fret(1); style (box) { @transition(opacity, 100) } template Main { box }",
+            "@fret(1)\nstyle (box) { @transition(opacity, 100) } template Main { box }",
             "invalid numeric spelling",
         ),
     ] {
@@ -248,8 +251,8 @@ template Main {
         ("role", "tree-item"),
     ] {
         for source in [
-            format!("@fret(1); template Main {{ box {{ {name}: {value:?} }} }}"),
-            format!("@fret(1); style (box) {{ {name}: {value:?} }} template Main {{ box; }}"),
+            format!("@fret(1)\ntemplate Main {{ box {{ {name}: {value:?} }} }}"),
+            format!("@fret(1)\nstyle (box) {{ {name}: {value:?} }} template Main {{ box; }}"),
         ] {
             let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
             let error = module

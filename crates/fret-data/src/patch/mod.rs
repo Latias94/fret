@@ -74,7 +74,7 @@ type ThemeStack = SmallVec<[SmolStr; 4]>;
 data_records! {
     /// Validated, store-independent declarations and expressions shared by mounted trees.
     [Default] pub struct CompiledModule {
-        source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, symbols: PathInterner,
+        source: Arc<UiBlueprint>, authored_source: Option<Arc<UiBlueprint>>, sandbox: Option<Sandbox>, symbols: PathInterner,
         templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
         visible: Vec<FxHashSet<u32>>, named_templates: FxHashMap<(u32, SmolStr), SmolStr>,
         sites: Option<instances::AuthoredSites>,
@@ -86,6 +86,7 @@ data_records! {
         path_kinds: FxHashMap<SmolStr, ValueKind>,
         native_externs: FxHashMap<(u32, SmolStr), SmolStr>,
         native_parts: parts::PublicParts,
+        native_types: Arc<crate::native::types::TypeGraph>,
         virtual_sites: virtual_adapter::VirtualSites,
         native_action_signatures: FxHashMap<SmolStr, crate::action_wire::NativeActionSignature>,
         attached_styles: style::AttachedStyles,
@@ -130,7 +131,7 @@ data_records! {
     [] struct Desired {
         node: MountedNode, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
         conditional_children: bool,
-        link_scope: usize, explicit_id: bool, has_links: bool,
+        link_scope: usize, public_key: Option<SmolStr>, has_links: bool,
         visual: Option<semantics::VisualLink>,
         handlers: Option<Box<[events::Handler]>>, instance: Option<InstanceId>,
         virtual_viewport: Option<virtual_adapter::ViewportOwner>,
@@ -147,6 +148,7 @@ data_records! {
         pseudo: PseudoState, classes: SmallVec<[SmolStr; 2]>, class_bits: u64, attrs: SmallVec<[(SmolStr, UiValue); 2]>, rtl: bool,
         theme: theme_scope::ThemeScope, selector_id: Option<SmolStr>, part: Option<SmolStr>, caller_class: Option<Arc<str>>,
         endpoints: Option<Arc<[parts::Endpoint]>>,
+        facts: Option<Arc<FxHashMap<crate::native::types::FactId, UiValue>>>,
     }
     /// Configures instance-local state without mutating the compiled module.
     [Default] pub struct MountOptions {
@@ -451,5 +453,5 @@ type EventActions = SmallVec<[(EventKind, ActionId); 2]>;
 type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
 
 accessors! {
-    pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "else-if" | "else" | "for" | "virtual-for" | "match" | "slot" | "use");
+    pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "else-if" | "else" | "for" | "virtual-for" | "match" | "match-arm" | "slot" | "use");
 }

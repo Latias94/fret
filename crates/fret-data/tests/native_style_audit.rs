@@ -9,6 +9,88 @@ use fret_data::{DataStore, parse_native_blueprint};
 use fret_render::Color;
 
 #[test]
+fn source_anchors_survive_lowering_on_declarations_and_sites() {
+    let blueprint = parse_native_blueprint(
+        r#"@fret(1)
+state active: Bool = true @anchor("state")
+style (box) @anchor("rule") { opacity: 0.6; :hover { opacity: 0.8 } }
+template Main @anchor("template") {
+    if (active) @anchor("then") { box &label @anchor("box") { key: "public" } }
+    else @anchor("else") { box; }
+}
+"#,
+    )
+    .unwrap();
+    let template = blueprint.declarations("template").next().unwrap();
+    let [then, otherwise] = template.children.as_slice() else {
+        panic!("expected two lowered branches");
+    };
+    for (node, expected) in [
+        (template, "template"),
+        (blueprint.declarations("state").next().unwrap(), "state"),
+        (then, "then"),
+        (&then.children[0], "box"),
+        (otherwise, "else"),
+    ] {
+        assert_eq!(
+            node.prop("@anchor").and_then(|entry| entry.as_str()),
+            Some(expected)
+        );
+    }
+    let mut rules = blueprint.declarations("style");
+    assert_eq!(
+        rules.next().unwrap().prop("@anchor").unwrap().as_str(),
+        Some("rule")
+    );
+    assert!(rules.next().unwrap().prop("@anchor").is_none());
+    let leaf = &then.children[0];
+    assert_eq!(leaf.prop("key").unwrap().as_str(), Some("public"));
+    assert_eq!(leaf.prop("@handle").unwrap().as_str(), Some("label"));
+}
+
+#[test]
+fn style_runs_keep_inherited_token_blocks_and_source_order() {
+    let source = r#"@fret(1)
+@tokens { export tint: Color = #112233 }
+style (.card) {
+    color: $(theme::tint)
+    :hover {
+        @tokens { local: #445566 }
+        bg: $(local)
+    }
+    opacity: 0.7
+    @tokens { override theme::tint: #778899 }
+    :active { @tokens { unused: #ffffff } }
+}
+style (.unused) { @tokens { local: #000000 } }
+"#;
+    let blueprint = parse_native_blueprint(source).unwrap();
+    let [first, nested, last] = blueprint.declarations("style").collect::<Vec<_>>()[..] else {
+        panic!("expected three declaration runs");
+    };
+    assert_eq!(first.span.start, source.find("style (.card)").unwrap());
+    assert!(first.span.start < nested.span.start && nested.span.start < last.span.start);
+    for (rule, expected) in [
+        (first, &["tokens", "color"][..]),
+        (nested, &["tokens", "tokens", "bg"]),
+        (last, &["tokens", "opacity"]),
+    ] {
+        let tags: Vec<_> = rule.children.iter().map(|node| node.tag.as_str()).collect();
+        assert_eq!(tags, expected);
+        let override_token = &rule.children[0].children[0];
+        assert_eq!(override_token.tag, "$theme::tint");
+        assert!(matches!(
+            override_token.prop("@token-override").unwrap().value,
+            fret_data::PropExpr::Literal(fret_data::UiValue::Bool(true))
+        ));
+    }
+    assert_eq!(nested.children[1].children[0].tag, "$local");
+    let export = &blueprint.declarations("tokens").next().unwrap().children[0];
+    assert!(export.exported);
+    assert_eq!(export.prop("@type").unwrap().as_str(), Some("Color"));
+}
+
+#[test]
 fn attached_styles_share_the_cascade_and_keep_declaring_scope() {
     let blueprint = parse_native_blueprint(
         r#"@fret(1)
@@ -18,24 +100,26 @@ style layer overrides (.card) { bg: #112233; }
 template Card {
     @tokens { tone: 0.375; }
     box &card {
+        key: "card";
         class: "card";
         style layer components { opacity: $(tone); }
         style layer components (:hover) { opacity: 0.5; }
-        text &detail { value: "detail"; }
+        text { key: "detail"; value: "detail"; }
     }
 }
 template Wrapped { Card; }
 template Main {
-    box &instance {
+    box {
+        key: "instance";
         Wrapped {
             style layer components { opacity: $(tone); bg: #ffffff; }
             style layer components (Wrapped:hover) { opacity: 0.875; }
         }
     }
-    box &local_card { Card; }
-    box &local { style layer components { opacity: 0.5; } }
-    box &unlayered { style { opacity: 0.625; } }
-    box &fixed { class: "card"; style { opacity: 0.625; } opacity: 0.125; }
+    box { key: "local_card"; Card; }
+    box { key: "local"; style layer components { opacity: 0.5; } }
+    box { key: "default_layer"; style { opacity: 0.625; } }
+    box { key: "fixed"; class: "card"; style { opacity: 0.625; } opacity: 0.125; }
 }
 "#,
     )
@@ -49,7 +133,7 @@ template Main {
     let local_card = tree.find_by_key(root, "local_card").unwrap();
     let local_card = tree.find_by_key(local_card, "card").unwrap();
     let local = tree.find_by_key(root, "local").unwrap();
-    let unlayered = tree.find_by_key(root, "unlayered").unwrap();
+    let default_layer = tree.find_by_key(root, "default_layer").unwrap();
     let fixed = tree.find_by_key(root, "fixed").unwrap();
     assert_eq!(tree.style(card).unwrap().opacity, 0.75);
     assert_eq!(
@@ -58,7 +142,7 @@ template Main {
     );
     assert_eq!(tree.style(local).unwrap().opacity, 0.5);
     assert_eq!(tree.style(local_card).unwrap().opacity, 0.375);
-    assert_eq!(tree.style(unlayered).unwrap().opacity, 0.625);
+    assert_eq!(tree.style(default_layer).unwrap().opacity, 0.625);
     assert_eq!(tree.style(fixed).unwrap().opacity, 0.125);
     let opacity = mounted
         .cascade_trace(&tree, &store, card)
@@ -91,10 +175,10 @@ template Main {
 #[test]
 fn instance_styles_only_target_the_called_root_or_its_public_endpoint() {
     let source = r#"@fret(1)
-template Card { box { text &detail @part(private) @export-part(title = private, cardinality: one) { value: "detail"; } } }
+template Card { box { text &detail @part(private) export @part(title) { key: "detail"; value: "detail"; } } }
 template Main {
-    box &styled { Card { style (Card::part(title)) { opacity: 0.25; } } }
-    box &unstyled { Card; }
+    box { key: "styled"; Card { style (::part(title)) { opacity: 0.25; } } }
+    box { key: "unstyled"; Card; }
 }
 "#;
     let mut tree = UiTree::new();
@@ -113,7 +197,7 @@ template Main {
         assert_eq!(tree.style(detail).unwrap().opacity, opacity);
     }
     for target in ["text", "&detail", ".detail"] {
-        let source = source.replace("Card::part(title)", target);
+        let source = source.replace("::part(title)", target);
         let error = parse_native_blueprint(&source)
             .unwrap()
             .compile(&[])
@@ -143,16 +227,10 @@ const FORWARD_OWNER: CustomTagSpec = CustomTagSpec::new("forward_owner", &[]).wi
 fn endpoint_descriptor() -> TagDescriptor {
     let mut descriptor = ENDPOINT_OWNER.descriptor("audit", 1, "audit.endpoint_owner");
     descriptor.public_parts.push(PublicPartDescriptor {
-        key: "handle".into(),
+        key: "thumb".into(),
         part: "thumb".into(),
         cardinality: PublicCardinality::One,
-        style_groups: [
-            "hit".into(),
-            "layout".into(),
-            "motion".into(),
-            "paint".into(),
-        ]
-        .into(),
+        style_groups: ["motion".into(), "paint".into()].into(),
     });
     descriptor
 }
@@ -163,7 +241,7 @@ fn forward_descriptor() -> TagDescriptor {
         key: "primary".into(),
         part: "root".into(),
         cardinality: PublicCardinality::One,
-        style_groups: ["motion".into(), "paint".into()].into(),
+        style_groups: ["paint".into()].into(),
     });
     descriptor
 }
@@ -175,12 +253,12 @@ fn public_part_style_grants_narrow_at_each_forwarding_hop() {
         FORWARD_OWNER.with_authoring_descriptor(forward_descriptor),
     ];
     let source = r#"@fret(1)
-style (Leaf::part(handle)) { width: 18px; }
-style (Wrapper::part(primary), .fallback) { bg: #112233; @transition(bg, 80ms, "ease"); }
-keyframes shift { from { translate-x: 0px; } to { translate-x: 2px; } }
-template Leaf { endpoint_owner { box @part(thumb) @export-part(handle = thumb, cardinality: one); } }
-template Middle { Leaf @export-part(middle = handle, cardinality: one); }
-template Wrapper { forward_owner { Middle @export-part(primary = middle, cardinality: one); } }
+style (Leaf::part(thumb)) { @transition(opacity, 80ms, "ease"); }
+style (Wrapper::part(primary), .fallback) { bg: #112233; }
+keyframes fade { from { opacity: 0.3; } to { opacity: 0.5; } }
+template Leaf { endpoint_owner { box @part(thumb) export @part(thumb); } }
+template Middle { Leaf export @part(middle = thumb); }
+template Wrapper { forward_owner { Middle export @part(primary = middle, styles: [paint]); } }
 template Main { Wrapper; }
 "#;
     parse_native_blueprint(source)
@@ -189,7 +267,7 @@ template Main { Wrapper; }
         .unwrap();
     for rejected in [
         "width: 24px",
-        "@animation(track: \"shift\", frames: \"shift\", duration: 80ms, curve: \"ease\")",
+        "@animation(track: \"fade\", frames: \"fade\", duration: 80ms, curve: \"ease\")",
     ] {
         let source = source.replace("bg: #112233", rejected);
         let error = parse_native_blueprint(&source)
@@ -206,25 +284,26 @@ template Main { Wrapper; }
 }
 
 #[test]
-fn aliased_recipe_tokens_win_their_resolved_logical_edges_in_both_directions() {
+fn aliased_style_tokens_win_their_resolved_logical_edges_in_both_directions() {
     let mut assets = MemoryAssetProvider::default();
     for (path, source) in [
         (
             "main.fret",
             r#"@fret(1)
-import "recipe.fret" as ui
+import "sizes.fret" as ui
 @tokens { space.edge: 11px; space.lead: 13px; }
-style layer components (.pill[size="small"]) { padding-left: $(space.edge); }
-template Main { box &pill { class: "pill"; size: "small"; width: 64px; height: 32px; } }
+style layer components (.pill.small) { padding-left: $(space.edge); }
+template Main { box { key: "pill"; class: "pill small"; width: 64px; height: 32px; } }
 "#,
         ),
         (
-            "recipe.fret",
+            "sizes.fret",
             r#"@fret(1)
 @tokens { space.edge: 3px; space.lead: 5px; }
 layer components {
-    export recipe Sizes(size: ["small"]) {
-        ("small") { style (.pill) { padding-inline: $(space.edge); padding-start: $(space.lead); } }
+    export style (.pill.small) {
+        padding-inline: $(space.edge);
+        padding-start: $(space.lead);
     }
 }
 "#,

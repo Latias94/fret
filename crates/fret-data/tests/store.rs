@@ -536,6 +536,7 @@ fn retiring_a_local_channel_cancels_only_its_saved_edit() {
         template Main {
             if (visible) {
                 text_input &editor {
+                    key: "editor";
                     value <=> position.y
                 }
             }
@@ -928,8 +929,13 @@ template Main {
 fn dropped_anonymous_mounts_do_not_hide_later_paths_from_inspection() {
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
-    let document =
-        || parse_blueprint(r#"@fret(1); state local: Int = 4; template Main { box }"#).unwrap();
+    let document = || {
+        parse_blueprint(
+            r#"@fret(1)
+state local: Int = 4; template Main { box }"#,
+        )
+        .unwrap()
+    };
     for _ in 0..80 {
         let mount = mount_blueprint(&mut tree, &mut store, document(), "Main", None).unwrap();
         let name = mount.namespace().qualify("local");
@@ -958,7 +964,8 @@ fn rejected_mount_transaction_restores_live_names_and_recycles_only_its_paths() 
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
     let baseline = parse_blueprint(
-        r#"@fret(1); state count: Int = 4; template Main { text { value: count } }"#,
+        r#"@fret(1)
+state count: Int = 4; template Main { text { value: count } }"#,
     )
     .unwrap();
     let mut mount = mount_blueprint(&mut tree, &mut store, baseline, "Main", None).unwrap();
@@ -1156,8 +1163,8 @@ fn inspection_writes_use_live_extern_contracts() {
         r#"
         @fret(1)
 
-        extern count: Int @host-path("count")
-        extern locked: Bool @host-path("locked") @read-only()
+        extern count: Int = "count"
+        extern readonly locked: Bool = "locked"
         template Main {
             text {
                 value: f"{count} {locked}"
@@ -1207,6 +1214,7 @@ fn inspection_redacts_vector_aliases_and_transitive_computed_paths_before_flush(
         state position: Vec3 = initial
         template Main {
             text_input &editor {
+                key: "editor";
                 value <=> position.y
             }
         }

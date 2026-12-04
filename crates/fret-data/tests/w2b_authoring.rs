@@ -104,7 +104,7 @@ fn invalid_w2b_literals_report_the_property_and_source_span() {
         ("text_input", "caret-blink-ms", "4294967296"),
         ("text_input", "ime-purpose", "\"invalid\""),
     ] {
-        let source = format!("@fret(1); template Main {{ {tag} {{ {property}: {value} }} }}");
+        let source = format!("@fret(1)\ntemplate Main {{ {tag} {{ {property}: {value} }} }}");
         match parse_blueprint(&source).unwrap().compile(&[]) {
             Ok(module) => assert!(
                 module

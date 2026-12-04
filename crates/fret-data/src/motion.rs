@@ -408,7 +408,7 @@ impl Effect {
             let name = source.canonical_name(first.span.file_id, first.require_text("expected a name")?);
             let tracks = keyframes.get(name.as_ref()).ok_or_else(|| invalid(first.span, format!("unknown keyframes `{name}`")))?;
             let TransitionSpec { duration, curve } = timing(node)?;
-            node.span.ensure(duration > 0.0, "animation duration must be positive")?;
+            node.span.ensure(duration > 0.0 || source.native, "animation duration must be positive")?;
             let delay = node.prop("delay").map_or(Ok(0.0), |entry| entry.need(number(entry), "expected a finite delay in seconds or ms").map(|ms| ms / 1000.0))?;
             let fill = node.prop("fill").map_or(Ok(AnimationFill::None), |entry| Ok(match entry.as_str() {
                 Some("none") => AnimationFill::None, Some("forwards") => AnimationFill::Forwards,
@@ -421,6 +421,13 @@ impl Effect {
             }))?;
             let iterations = node.prop("iterations").map_or(Ok(AnimationIterations::Count(NonZeroU32::MIN)), parse_iterations)?;
             node.span.ensure(tag != "exit" || iterations != AnimationIterations::Infinite, "exit animations must be finite")?;
+            // The retained player requires a positive duration. Start a snap one
+            // duration into the timeline so it settles on its first update.
+            let (duration, delay) = if duration == 0.0 {
+                (f32::MIN_POSITIVE, delay - f32::MIN_POSITIVE)
+            } else {
+                (duration, delay)
+            };
             let timeline = Timeline::new(Animation {
                 duration, delay, curve, fill, iterations, direction,
                 essential: flag(node.prop("essential"))?, tracks: Vec::new(), markers: Vec::new(),

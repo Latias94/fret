@@ -46,22 +46,26 @@ fn focus_scope(coverage: &mut Coverage) {
 
         template Main {
             button &opener {
+                key: "opener"
                 value: "Outside"
                 width: 50px
                 height: 20px
             }
             box &scope {
+                key: "scope"
                 focus-scope: true
                 forward-focus: "#field"
                 width: 160px
                 height: 40px
                 button &clear {
+                    key: "clear"
                     value: "Clear"
                     clear-text: "#field"
                     width: 60px
                     height: 20px
                 }
                 text_input &field {
+                    key: "field"
                     value: "Draft"
                     width: 70px
                     height: 20px
@@ -92,14 +96,17 @@ fn focus_scope(coverage: &mut Coverage) {
 
         template Main {
             button &opener {
+                key: "opener"
                 value: "Outside"
                 width: 50px
                 height: 20px
             }
             box &scope {
+                key: "scope"
                 trap-pointer: true
                 return-focus: "#opener"
                 button &child {
+                    key: "child"
                     value: "Inside"
                     width: 50px
                     height: 20px
@@ -132,6 +139,7 @@ fn visual_parts(coverage: &mut Coverage) {
                 selected: true
             }
             text &target @visual-from(&source, selected) {
+                key: "target"
                 value: "Decorative"
             }
         }
@@ -163,6 +171,7 @@ fn navigation(coverage: &mut Coverage) {
 
 template Main {{
     button &from {{
+        key: "from"
         {name}: "#destination"
         position: "absolute"
         inset-left: 80px
@@ -171,6 +180,7 @@ template Main {{
         height: 20px
     }}
     button &destination {{
+        key: "destination"
         position: "absolute"
         inset-left: {left}
         inset-top: {top}
@@ -200,6 +210,7 @@ template Main {{
                 focus-scope: true
                 nav-trap: "horizontal"
                 button &inside {
+                    key: "inside"
                     width: 20px
                     height: 20px
                 }
@@ -211,6 +222,7 @@ template Main {{
                 height: 20px
             }
             button &below {
+                key: "below"
                 position: "absolute"
                 inset-top: 60px
                 width: 20px
@@ -277,14 +289,17 @@ fn layers(coverage: &mut Coverage) {
         }
         template Main {
             button &anchor {
+                key: "anchor"
                 width: 30px
                 height: 20px
             }
             box &popover {
+                key: "popover"
                 class: "popover"
                 open: show
             }
             box &top {
+                key: "top"
                 layer: "modal"
                 class: "top"
                 open: show
@@ -371,10 +386,10 @@ fn drag(coverage: &mut Coverage) {
         r##"
         @fret(1)
 
-        action cancelled() @host-action("cancelled")
-        action dropped() @host-action("dropped")
-        action ended() @host-action("ended")
-        action started() @host-action("started")
+        action cancelled() = "cancelled"
+        action dropped() = "dropped"
+        action ended() = "ended"
+        action started() = "started"
         template Main {
             box {
                 draggable: enabled
@@ -395,6 +410,7 @@ fn drag(coverage: &mut Coverage) {
                     height: 16px
                 }
                 box &target {
+                    key: "target"
                     position: "absolute"
                     inset-left: 60px
                     width: 100px

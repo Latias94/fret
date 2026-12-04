@@ -271,7 +271,7 @@ fn native_module_match_uses_declared_types_and_nullability() {
     let narrowed = r#"match (enabled ?? false) { true => "on", false => "off" }"#;
     for (declarations, params) in [
         ("extern enabled: Bool", ""),
-        (r#"extern enabled: Bool @host-path("view.enabled")"#, ""),
+        (r#"extern enabled: Bool = "view.enabled""#, ""),
         ("state enabled: Bool = true", ""),
         ("computed enabled: Bool = true", ""),
         ("", "param enabled: Bool"),

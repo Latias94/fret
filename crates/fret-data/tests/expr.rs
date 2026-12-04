@@ -410,7 +410,7 @@ fn static_param_validation_uses_arithmetic_and_branch_inference() {
             r#"
 @fret(1)
 
-extern count: Int @host-path("count")
+extern count: Int = "count"
 template Meter {{
     param value: Int = 0
     text {{
@@ -1004,6 +1004,9 @@ fn substituted_row_keys_select_only_two_bindings_with_dynamic_branches() {
         @fret(1)
 
         template Item {
+            param row_id: RowKey
+            param bright: Number
+            param dim: Number
             box {
                 opacity: selected == row_id ? bright : dim
             }

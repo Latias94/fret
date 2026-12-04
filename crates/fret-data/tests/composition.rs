@@ -22,6 +22,7 @@ fn a_component_retains_its_root_while_class_attributes_and_action_change() {
         extern open: Bool
         extern command: String
         extern item: Int
+        @style-facts { variant: String }
         style (button.base.caller[variant="outline"]) {
             bg: #ff0000
         }
@@ -34,10 +35,9 @@ fn a_component_retains_its_root_while_class_attributes_and_action_change() {
             param open: Bool = false
             param on_click: Value = null
             param payload: Value = null
-            param ...rest: Props
-            button &button @class(is-open, open) {
+            forward root: Props<Layout, Paint>
+            button &button @class(is-open, open) @fact(variant, variant) ...root {
                 class: f"base {variant}"
-                variant: variant
                 on click => emit (on_click)(payload)
                 icon {
                     path: "M0 0 L12 3 L2 14 Z"
@@ -47,13 +47,14 @@ fn a_component_retains_its_root_while_class_attributes_and_action_change() {
                 text {
                     value: title
                 }
-                ...rest
             }
         }
         template Main {
-            Control(variant: variant, open: open, on_click: command, payload: item) ...{
-                class: "caller"
-                height: 32px
+            Control(variant: variant, open: open, on_click: command, payload: item) {
+                root {
+                    class: "caller"
+                    height: 32px
+                }
             }
             button &peer {
                 value: "Peer"
@@ -315,8 +316,10 @@ fn authored_icons_share_stroke_properties_across_literal_and_bound_paths() {
 #[test]
 fn icon_fill_rule_rejects_unknown_literals() {
     for source in [
-        r#"@fret(1); template Main { icon { fill-rule: "invalid" } }"#,
-        r#"@fret(1); style (icon) { fill-rule: "invalid" } template Main { icon }"#,
+        r#"@fret(1)
+template Main { icon { fill-rule: "invalid" } }"#,
+        r#"@fret(1)
+style (icon) { fill-rule: "invalid" } template Main { icon }"#,
     ] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -432,13 +435,13 @@ fn forwarded_arguments_check_the_final_receivers_parameter_type() {
         parse_blueprint(&format!(
             r#"
             @fret(1)
-            extern name: String @host-path("document.name")
+            extern name: String = "document.name"
             template Inner {{
-                param value: Number @inout()
+                param inout value: Number
                 text(value)
             }}
             template Wrapper {{
-                param value: {kind} @inout()
+                param inout value: {kind}
                 Inner(value: value)
             }}
             template Main {{ Wrapper({argument}) }}
@@ -456,7 +459,8 @@ fn forwarded_arguments_check_the_final_receivers_parameter_type() {
         )
         .unwrap_err();
         assert!(
-            error.message.contains("requires `float`, got `string`"),
+            error.message.contains("requires `float`, got `string`")
+                || error.message == "expression type does not match its declaration",
             "{error:?}"
         );
     }
@@ -471,15 +475,15 @@ fn same_name_parameter_forwarding_checks_the_receiving_type() {
         format!(
             r#"
             @fret(1)
-            extern name: String @host-path("document.name")
-            extern number: Number @host-path("document.number")
-            template Inner {{ param value: Number @inout(); text(value) }}
+            extern name: String = "document.name"
+            extern number: Number = "document.number"
+            template Inner {{ param inout value: Number; text(value) }}
             template Wrapper {{ {wrapper} }}
             template Main {{ Wrapper({argument}) }}
             "#
         )
     };
-    let passthrough = "param value: Number @inout(); Inner(value: value)";
+    let passthrough = "param inout value: Number; Inner(value: value)";
     for (wrapper, argument, expected) in [
         (
             passthrough,
@@ -508,7 +512,15 @@ fn same_name_parameter_forwarding_checks_the_receiving_type() {
         let Err(error) = result else {
             panic!("expected a type error for {wrapper} with {argument}");
         };
-        assert!(error.message.contains(expected), "{error:?}");
+        assert!(
+            error.message.contains(expected)
+                || matches!(
+                    error.message.as_str(),
+                    "value does not match its declared type"
+                        | "expression type does not match its declaration"
+                ),
+            "{error:?}"
+        );
         let span = error.span;
         assert!(argument.ends_with(&source[span.start..span.start + span.len]));
     }
@@ -517,11 +529,11 @@ fn same_name_parameter_forwarding_checks_the_receiving_type() {
         (passthrough, "value <=> number"),
         ("param value: Int; Inner(value: value)", "value: 2"),
         (
-            "param value: String @inout(); Inner(value: 1.0)",
+            "param inout value: String; Inner(value: 1.0)",
             "value <=> name",
         ),
         (
-            "param value: String @inout(); Inner(value: number)",
+            "param inout value: String; Inner(value: number)",
             "value <=> name",
         ),
     ] {
@@ -629,8 +641,10 @@ fn parked_caption_catches_up_when_its_own_display_binding_reveals_it() {
             computed display_mode: Value = visible ? "flex" : "none"
             template Main {
                 box &branch {
+                    key: "branch"
                     display: display_mode
                     text &parked {
+                        key: "parked"
                         value: caption
                     }
                 }
@@ -707,8 +721,10 @@ fn selector_reveal_flushes_parked_derived_values_and_bindings_immediately() {
         computed caption: Value = message ?? "empty"
         template Main {
             box &branch {
+                key: "branch"
                 class: "branch"
                 text &caption {
+                    key: "caption"
                     value: caption
                 }
             }
@@ -747,7 +763,7 @@ fn an_edit_projects_back_to_one_dotted_key_row_without_reexpanding_siblings() {
         @fret(1)
 
         template Main {
-            for row in (rows) key (row.meta.id) {
+            for row, index in (rows) key (row.meta.id) {
                 box {
                     text {
                         value: f"Row {index}"

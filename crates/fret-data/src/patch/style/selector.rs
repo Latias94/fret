@@ -21,6 +21,7 @@ type Attribute = (SmolStr, Option<AttributeValue>);
 pub(super) enum AttributeValue {
     Legacy(SmolStr),
     Native(UiValue),
+    Label(SmolStr),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,6 +44,7 @@ pub(super) struct Compound {
     pub(super) parts: Vec<(bool, SmolStr)>,
     pub(super) part: Option<SmolStr>,
     pub(super) attrs: Vec<Attribute>,
+    facts: Vec<(crate::native::types::FactId, Option<AttributeValue>)>,
     class_bits: u64,
     rtl: bool,
     states: PseudoState,
@@ -113,14 +115,12 @@ impl Selector {
         })
     }
 
-    pub(super) fn targets_tag(&self, tag: &str) -> bool {
-        self.arms()
-            .any(|arm| arm.positive.tag.is_empty() || arm.positive.tag == tag)
-    }
-
     pub(super) fn uses_own_handle(&self) -> bool {
-        self.own_compounds()
-            .any(|compound| compound.parts.iter().any(|(id, _)| *id))
+        self.native_endpoint()
+            .is_some_and(|(component, _)| component.starts_with('&'))
+            || self
+                .own_compounds()
+                .any(|compound| compound.parts.iter().any(|(id, _)| *id))
     }
 
     pub(super) fn from_text(text: &str) -> Option<Self> {
@@ -442,6 +442,12 @@ impl Compound {
                 .attrs
                 .iter()
                 .all(|attr| runtime_attr(&attr.0) || self.authored_attr(node, attr))
+            && self.facts.iter().all(|(id, expected)| {
+                node.facts
+                    .as_ref()
+                    .and_then(|facts| facts.get(id))
+                    .is_some_and(|value| attr_matches(value, expected.as_ref(), true))
+            })
     }
 
     fn matches_state(&self, node: &NodeStyleState, runtime: RuntimeAttrs<'_>) -> bool {
@@ -456,6 +462,9 @@ impl Compound {
                         }
                         Some(AttributeValue::Native(value)) => {
                             native::runtime_matches(tree, id, name, value)
+                        }
+                        Some(AttributeValue::Label(label)) => {
+                            tree.state_attr_matches(id, name, Some(label))
                         }
                     })
             })
@@ -478,6 +487,11 @@ fn attr_matches(value: &UiValue, expected: Option<&AttributeValue>, native: bool
         None => native || *value != UiValue::Null,
         Some(AttributeValue::Legacy(expected)) => attribute_eq(value, expected),
         Some(AttributeValue::Native(expected)) => native::scalar_eq(value, expected),
+        Some(AttributeValue::Label(label)) => match value {
+            UiValue::Str(value) => value.as_ref() == label.as_str(),
+            UiValue::Object(fields) => fields.len() == 1 && fields.contains_key(label.as_str()),
+            _ => false,
+        },
     }
 }
 

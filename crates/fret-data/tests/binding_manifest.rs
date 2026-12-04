@@ -16,25 +16,24 @@ fn manifests(source: &str) -> [BlueprintManifest; 2] {
 }
 
 #[test]
-fn overridden_bindings_are_absent_from_manifest_permissions() {
+fn overridden_root_reads_are_absent_from_manifest_permissions() {
     let source = r#"
         @fret(1)
 
         template Field {
-            param ...rest: Props
-            text_input {
-                value <=> hidden.inner
-                ...rest
+            forward root: Props<Paint>
+            box ...root {
+                opacity: hidden.inner
             }
         }
         template Wrapper {
-            param ...rest: Props
-            Field ...rest
+            forward root: Props<Paint>
+            Field ...root
         }
         template Main {
-            Field ...{ value: "Literal" }
-            Wrapper ...{ value: model.label }
-            Wrapper ...{ value: "Literal" }
+            Field { root { opacity: 0.5 } }
+            Wrapper { root { opacity: model.label } }
+            Wrapper { root { opacity: 0.75 } }
         }
     "#;
     for manifest in manifests(source) {
@@ -67,10 +66,9 @@ fn forwarding_keeps_the_winners_scope_and_stops_at_the_component_boundary() {
         @fret(1)
 
         template Field {
-            param ...rest: Props
+            param inout! value: String
             text_input {
-                value: "Default"
-                ...rest
+                value <=> value
             }
             box {
                 text_input {
@@ -79,22 +77,19 @@ fn forwarding_keeps_the_winners_scope_and_stops_at_the_component_boundary() {
             }
         }
         template Wrapper {
-            param ...rest: Props
-            Field ...rest
+            param inout! value: String
+            Field(value <=> value)
         }
         template Main {
-            Wrapper ...{ value <=> model.caller }
+            Wrapper(value <=> model.caller)
         }
     "#;
     for manifest in manifests(source) {
-        assert_eq!(
-            names(&manifest.read_paths),
-            ["model.caller", "model.nested"]
-        );
-        assert_eq!(
-            names(&manifest.write_paths),
-            ["model.caller", "model.nested"]
-        );
+        for paths in [&manifest.read_paths, &manifest.write_paths] {
+            let mut names = names(paths);
+            names.sort_unstable();
+            assert_eq!(names, ["model.caller", "model.nested"]);
+        }
     }
 }
 
@@ -104,26 +99,28 @@ fn parameter_manifest_records_only_the_winning_argument_and_binding_direction() 
         @fret(1)
 
         template Field {
-            param value: String = "Default" @inout()
-            param ...rest: Props
-            text_input @forward(value, value, omitted: "default") { ...rest }
+            param inout value: String = "Default"
+            text_input {
+                default-value: "Default"
+                value <=>? value
+            }
         }
         template Wrapper {
-            param ...rest: Props
+            param inout value: String? = null
             state original: String = "Wrapper default"
-            Field(value <=> original) ...rest
+            Field(value <=>? (value ?? original))
         }
         template Passthrough {
-            param value: String @inout(required: true)
+            param inout! value: String
             Field(value <=> value)
         }
         template Override {
-            param value: String @inout()
+            param inout value: String
             Field(value: document.fixed)
         }
         template Main {
-            Wrapper ...{ value: "ok" }
-            Wrapper ...{ value <=> document.name using enter }
+            Wrapper(value: "ok")
+            Wrapper(value <=> document.name using enter)
             Field(value: document.preview)
             Passthrough(value <=> document.passed)
             Field(value: "ok")
@@ -131,8 +128,16 @@ fn parameter_manifest_records_only_the_winning_argument_and_binding_direction() 
         }
     "#;
     for manifest in manifests(source) {
-        let mut reads = names(&manifest.read_paths);
-        reads.sort_unstable();
+        let external_names = |paths: &[ManifestEntry]| {
+            let mut names: Vec<_> = paths
+                .iter()
+                .filter(|entry| !entry.instance_local)
+                .map(|entry| entry.name.clone())
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        let reads = external_names(&manifest.read_paths);
         assert_eq!(
             reads,
             [
@@ -143,8 +148,7 @@ fn parameter_manifest_records_only_the_winning_argument_and_binding_direction() 
                 "document.unused",
             ]
         );
-        let mut writes = names(&manifest.write_paths);
-        writes.sort_unstable();
+        let writes = external_names(&manifest.write_paths);
         assert_eq!(writes, ["document.name", "document.passed"]);
     }
 
@@ -190,15 +194,15 @@ fn caller_slots_record_the_write_source_even_in_a_hidden_branch() {
     let source = r#"
 @fret(1)
 
-extern name: String @host-path("model.name")
+extern name: String = "model.name"
 template Leaf {
-    param target: String = "" @inout()
+    param inout target: String = ""
     text_input {
         value <=> target
     }
 }
 template Shell {
-    param target: String = "" @inout()
+    param inout target: String = ""
     slot editor(field: target)
 }
 template Main {
@@ -254,13 +258,13 @@ fn template_state_keeps_its_origin_through_arguments_and_slot_exports() {
 @fret(1)
 
 template Leaf {
-    param target: String = "" @inout()
+    param inout target: String = ""
     text_input {
         value <=> target
     }
 }
 template Shell {
-    param source: String = "" @inout()
+    param inout source: String = ""
     slot editor(field: source)
 }
 template Owner {
@@ -311,10 +315,10 @@ fn distinct_channel_writes_keep_the_callers_canonical_base_path() {
     let source = r#"
         @fret(1)
 
-        extern model_position: Vec3 @host-path("model.position")
-        extern model_position_x: Number @host-path("model.position.x")
+        extern model_position: Vec3 = "model.position"
+        extern model_position_x: Number = "model.position.x"
         template Field {
-            param target: Vec3 @inout()
+            param inout target: Vec3
             text_input {
                 value <=> target[0]
             }
@@ -326,7 +330,7 @@ fn distinct_channel_writes_keep_the_callers_canonical_base_path() {
             }
         }
         template Main {
-            Field(target: model_position)
+            Field(target <=> model_position)
             text_input {
                 value <=> model_position_x
             }
@@ -354,5 +358,34 @@ fn distinct_channel_writes_keep_the_callers_canonical_base_path() {
                     .any(|path| { path.name == "model.position" && path.channel == Some(channel) })
             );
         }
+    }
+}
+
+#[test]
+fn output_references_keep_their_host_dependencies_without_requesting_a_host_handle() {
+    let source = r#"@fret(1)
+extern title: String = "model.title"
+template Child {
+    out caption: String = title
+}
+template Main {
+    Child &summary
+    text { value: &summary.caption }
+}
+"#;
+    for manifest in manifests(source) {
+        assert!(
+            manifest
+                .read_paths
+                .iter()
+                .any(|path| path.name == "model.title")
+        );
+        assert!(
+            manifest
+                .read_paths
+                .iter()
+                .all(|path| path.name != "&summary.caption")
+        );
+        assert!(manifest.write_paths.is_empty());
     }
 }

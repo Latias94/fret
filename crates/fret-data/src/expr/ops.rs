@@ -33,7 +33,8 @@ macro_rules! instructions {
         pub(super) enum ExprOp {
             Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
             LengthOr(bool), ClassList(usize), Coerce(ValueKind), Precision(u8), NativePrecision(u8), Truthy,
-            JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize),
+            JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize), Try(usize),
+            MatchPayload(usize, super::NativeValueType),
             Match(Arc<super::native::MatchTable>), RequireBool, NativeCall(super::native::Intrinsic),
             $($($binary,)+)+ $($call,)+ $($unary,)+
         }

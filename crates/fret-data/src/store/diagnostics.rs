@@ -79,7 +79,9 @@ impl InspectionWriteError {
 impl PathState {
     pub(super) fn declared_kind(&self) -> Option<ValueKind> {
         self.extern_refs
+            .as_ref()
             .map(|(contract, _)| contract.kind)
+            .filter(|kind| *kind != ValueKind::Null)
             .or_else(|| self.local_kind.map(|local| local.kind))
     }
 }

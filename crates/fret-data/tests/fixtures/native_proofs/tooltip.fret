@@ -1,0 +1,77 @@
+@fret(1)
+import "button.fret"
+import "overlay_motion.fret"
+import "@fret-ui/icons/index.fret" as icons
+
+layer components {
+    style (.app-tooltip) { align-items: "start"; pointer-filter: "ignore-self"; }
+    style (.app-tooltip.custom-trigger) { align-self: "start"; }
+    style (.app-tooltip-panel) { padding: $(space.sm); gap: 0px; pointer-filter: "ignore-tree"; }
+    style (.app-hover-card) { min-width: 0px; align-items: "start"; }
+    style (.app-hover-card-panel) { gap: $(space.sm); padding: $(space.md); }
+}
+
+export template Tooltip {
+    param trigger_label: String = "Help"
+    param message: String = ""
+    forward root: Props<Layout, Paint, A11y>
+    if (message != "") {
+        tooltip &tooltip @part(root) @class(custom-trigger, has_slot("trigger")) ...root { key: "tooltip";
+            class: "app-tooltip"; trigger-wrapper: has_slot("trigger");
+            if (has_slot("trigger")) {
+                slot trigger(anchor: true, part: trigger, handle: tooltip_anchor, tooltip_text: message)
+            } else {
+                TooltipTrigger(label: trigger_label)
+            }
+            text &tooltip_panel @part(content) { key: "tooltip_panel";
+                class: "app-overlay-surface app-overlay-description app-tooltip-panel"
+                max-width: min(272px, $(env.vw) - 2 * $(space.lg))
+                value: message
+            }
+        }
+    } else {
+        box &tooltip @part(root) @class(custom-trigger, has_slot("trigger")) ...root { key: "tooltip";
+            class: "app-tooltip";
+            slot trigger(tooltip_text: message) {
+                TooltipTrigger(label: trigger_label)
+            }
+        }
+    }
+}
+
+template TooltipTrigger {
+    param label: String
+    box &tooltip_trigger @part(trigger) { key: "tooltip_trigger";
+        class: "app-button app-button-text"; focusable: true; labelled-by: &tooltip_label;
+        icons::Icon(path: $(icons::icon.info), size: 14px) { root {
+            color: $(text.muted); pointer-filter: "ignore-tree";
+        } }
+        text &tooltip_label @part(label) { key: "tooltip_label";
+            class: "app-button-text"; value: label; pointer-filter: "ignore-tree";
+        }
+    }
+}
+
+export template HoverCard {
+    param trigger_label: String = "Preview"
+    param title: String = "Details"
+    param description: String = ""
+    param delay: Duration = 400ms
+    forward root: Props<Layout, Paint, A11y>
+    hover_card &hover_card ...root { key: "hover_card";
+        class: "app-hover-card"; delay: delay;
+        slot trigger {
+            Button(part: "trigger", variant: "outline", size: "sm", label: trigger_label)
+        }
+        box &hover_card_panel @part(content) { key: "hover_card_panel";
+            class: "app-overlay-surface app-overlay-motion app-overlay-motion-anchored app-hover-card-panel"
+            width: min(272px, $(env.vw) - 2 * $(space.lg))
+            labelled-by: &hover_card_title; described-by: &hover_card_description;
+            text &hover_card_title @part(title) { key: "hover_card_title";  class: "app-overlay-title"; value: title; }
+            if (description != "") {
+                text &hover_card_description @part(description) { key: "hover_card_description";  class: "app-overlay-description"; value: description; }
+            }
+            slot default
+        }
+    }
+}

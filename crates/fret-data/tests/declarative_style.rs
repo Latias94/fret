@@ -392,8 +392,8 @@ fn retired_authored_names_report_their_canonical_replacement() {
         ("border-top-left-radius", "radius-top-left"),
     ] {
         for source in [
-            format!("@fret(1); template Main {{ box {{ {property}: null }} }}"),
-            format!("@fret(1); style (.unused) {{ {property}: null }} template Main {{ box; }}"),
+            format!("@fret(1)\ntemplate Main {{ box {{ {property}: null }} }}"),
+            format!("@fret(1)\nstyle (.unused) {{ {property}: null }} template Main {{ box; }}"),
         ] {
             let source = parse_blueprint(&source).unwrap();
             let error = mount_blueprint(

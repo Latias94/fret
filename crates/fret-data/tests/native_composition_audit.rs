@@ -4,18 +4,18 @@ use fret_data::schema::{PartPlacement, PartSpec, PropSpec, PropType, TagDescript
 use fret_data::{DataStore, UiValue, parse_native_blueprint};
 
 #[test]
-fn pack_key_survives_a_wrapper_parameter_of_the_same_name() {
+fn root_override_survives_a_wrapper_parameter_of_the_same_name() {
     let source = r#"@fret(1)
 template Leaf {
-    param ...rest: Props
-    box &face { ...rest; }
+    forward root: Props<Paint>
+    box &face ...root { key: "face" }
 }
 template Wrapper {
     param opacity: Number = 0.25
-    param ...rest: Props
-    Leaf ...rest
+    forward root: Props<Paint>
+    Leaf ...root
 }
-template Main { Wrapper(opacity: 0.125) ...{ opacity: 0.75; } }
+template Main { Wrapper(opacity: 0.125) { root { opacity: 0.75; } } }
 "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -35,24 +35,24 @@ template Main { Wrapper(opacity: 0.125) ...{ opacity: 0.75; } }
 }
 
 #[test]
-fn packs_reject_missing_and_duplicate_receivers_and_duplicate_bindings() {
+fn root_grants_reject_missing_and_duplicate_receivers_and_duplicate_bindings() {
     for (body, issue) in [
-        ("box { ...rest; ...rest; }", "exactly one receiver"),
+        ("box ...root; box ...root;", "exactly one receiver"),
         (
-            "if (flag) { box { ...rest; } } else { box; }",
+            "if (flag) { box ...root; } else { box; }",
             "exactly one receiver",
         ),
         (
-            "if (flag) { box { ...rest; } box { ...rest; } } else { box { ...rest; } }",
+            "if (flag) { box ...root; box ...root; } else { box ...root; }",
             "exactly one receiver",
         ),
         (
-            "match (flag) { true => { box { ...rest; } }; false => { box; } }",
+            "match (flag) { true => { box ...root; }; false => { box; } }",
             "exactly one receiver",
         ),
     ] {
         let source = format!(
-            "@fret(1)\nextern flag: Bool\ntemplate Main {{\nparam ...rest: Props\n{body}\n}}"
+            "@fret(1)\nextern flag: Bool\ntemplate Main {{\nforward root: Props<Paint>\n{body}\n}}"
         );
         let error = parse_native_blueprint(&source)
             .and_then(|source| source.compile(&[]))
@@ -60,8 +60,8 @@ fn packs_reject_missing_and_duplicate_receivers_and_duplicate_bindings() {
         assert!(error.message.contains(issue), "{error:?}");
     }
     let source = r#"@fret(1)
-template Leaf { param ...rest: Props; box { ...rest; } }
-template Main { Leaf ...{ opacity: 0.25; opacity: 0.75; } }
+template Leaf { forward root: Props<Paint>; box ...root; }
+template Main { Leaf { root { opacity: 0.25; opacity: 0.75; } } }
 "#;
     let error = parse_native_blueprint(source)
         .and_then(|source| source.compile(&[]))
@@ -75,9 +75,9 @@ fn slot_output_tracks_selected_topology_and_independent_supply() {
 state shown: Bool = false
 template Receiver {
     box {
-        text &supply { value: f"{has_slot(\"body\")}"; }
-        text &output { value: f"{slot_has_output(\"body\")}"; }
-        text &other { value: f"{slot_has_output(\"other\")}"; }
+        text &supply { key: "supply"; value: f"{has_slot(\"body\")}"; }
+        text &output { key: "output"; value: f"{slot_has_output(\"body\")}"; }
+        text &other { key: "other"; value: f"{slot_has_output(\"other\")}"; }
         slot body { text("fallback"); }
         slot other
     }
@@ -160,48 +160,42 @@ template Main { if (slot_has_output("body")) { slot body { text("cycle"); } } }
 }
 
 #[test]
-fn merge_checks_roots_through_template_branches() {
-    for invalid in ["", "box; box;"] {
-        let source = format!(
-            r#"@fret(1)
-extern flag: Bool
-template Projected {{ if (flag) {{ box; }} else {{ {invalid} }} }}
-template Receiver {{ slot body(merge: true); }}
-template Main {{ Receiver {{ slot body {{ Projected; }} }} }}
-"#
-        );
-        let error = parse_native_blueprint(&source)
-            .and_then(|source| source.compile(&[]))
-            .unwrap_err();
-        assert!(
-            error.message.contains("exactly one native root"),
-            "{error:?}"
-        );
-    }
+fn fragment_slots_project_zero_or_many_roots_from_template_branches() {
+    let source = r#"@fret(1)
+state flag: Bool = false
+template Projected { if (flag) { box; box; } }
+template Receiver { slot body; }
+template Main { Receiver { slot body { Projected; } } }
+"#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_native_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    assert!(tree.children(mounted.root()).is_empty());
+    let flag = store
+        .find_path(&mounted.namespace().qualify("flag"))
+        .unwrap();
+    assert!(store.set(flag, true.into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(mounted.root()).len(), 2);
 }
 
 #[test]
-fn merge_rejects_structural_part_and_observer_writer_conflicts_before_mount() {
-    for (projection, root, diagnostic) in [
+fn retired_merge_options_and_duplicate_event_writers_fail_before_mount() {
+    for (body, diagnostic) in [
+        ("slot content(merge: true, part: trigger);", "anchor: true"),
         (
-            "slot body(merge: true, part: trigger);",
-            "button @part(content);",
-            "conflicting structural part",
-        ),
-        (
-            "slot body(merge: true) { on click => set count = 1; }",
-            "button { on click => set count = 2; }",
+            "button { on click => set count = 1; on click => set count = 2; }",
             "duplicate event writer",
         ),
     ] {
-        let source = format!(
-            r#"@fret(1)
-state count: Int = 0
-template Receiver {{ {projection} }}
-template Button {{ {root} }}
-template Main {{ Receiver {{ slot body {{ Button; }} }} }}
-"#
-        );
+        let source = format!("@fret(1)\nstate count: Int = 0\ntemplate Main {{ {body} }}");
         let error = parse_native_blueprint(&source)
             .and_then(|source| source.compile(&[]))
             .unwrap_err();
@@ -219,11 +213,12 @@ fn anchor_requires_an_admitted_trigger_wrapper_and_keeps_the_callers_handler() {
 action activate()
 template Receiver {
     anchor_owner &owner {
+        key: "owner"
         trigger-wrapper: true;
-        slot trigger(anchor: true, part: trigger, handle: &anchor)
+        slot trigger(anchor: true, part: trigger, handle: anchor)
     }
 }
-template Main { Receiver { slot trigger { button &face { on click => emit activate(); } } } }
+template Main { Receiver { slot trigger { button &face { key: "face"; on click => emit activate(); } } } }
 "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -235,7 +230,8 @@ template Main { Receiver { slot trigger { button &face { on click => emit activa
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
     let owner = tree.find_by_key(mounted.root(), "owner").unwrap();
-    let anchor = tree.find_by_key(owner, "anchor").unwrap();
+    let anchor = tree.children(owner)[0];
+    assert_eq!(tree.key(anchor), None);
     let face = tree.find_by_key(anchor, "face").unwrap();
     assert_eq!(tree.children(owner), &[anchor]);
     assert_eq!(tree.children(anchor), &[face]);
@@ -269,7 +265,8 @@ template Main { Receiver { slot trigger { button &face { on click => emit activa
     let mut mounted = program
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
-    let anchor = tree.find_by_key(mounted.root(), "anchor").unwrap();
+    let owner = tree.find_by_key(mounted.root(), "owner").unwrap();
+    let anchor = tree.children(owner)[0];
     let wrap = store
         .find_path(&mounted.namespace().qualify("wrap"))
         .unwrap();
@@ -289,10 +286,10 @@ fn relay_keeps_supply_scope_and_its_labeled_retained_hop() {
     let source = |label, supplied| {
         format!(
             r#"@fret(1)
-template Leaf {{ box &owner {{ slot body(message: "exported") @branch("projection") {{ text &fallback {{ value: "fallback"; }} }} }} }}
+template Leaf {{ box &owner {{ key: "owner"; slot body(message: "exported") @key("projection") {{ text &fallback {{ key: "fallback"; value: "fallback"; }} }} }} }}
 template Wrapper {{
-    text &output {{ value: f"{{slot_has_output("body")}}"; }}
-    Leaf {{ slot body(relay: true) @branch("{label}") }}
+    text &output {{ key: "output"; value: f"{{slot_has_output("body")}}"; }}
+    Leaf {{ slot body(relay: true) @key("{label}") }}
 }}
 template Main {{
     state lexical: String = "caller"
@@ -303,8 +300,7 @@ template Main {{
     };
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let supplied =
-        r#"slot body(message: renamed) { text &content { value: f"{lexical} {renamed}"; } }"#;
+    let supplied = r#"slot body(message: renamed) { text &content { key: "content"; value: f"{lexical} {renamed}"; } }"#;
     let mut mounted = mount_blueprint(
         &mut tree,
         &mut store,
@@ -377,13 +373,13 @@ fn narrow_props() -> TagDescriptor {
 }
 
 #[test]
-fn props_checks_narrowed_terminal_grants_and_event_writers_across_wrappers() {
+fn root_grants_check_narrowed_terminal_properties_across_wrappers() {
     let source = r#"@fret(1)
 state opacity: Number = 0.75
 action finish()
-template Leaf { param ...rest: Props; pack_sink &face { ...rest; } }
-template Wrapper { param ...rest: Props; Leaf ...rest }
-template Main { Wrapper ...{ opacity: 0.75; } }
+template Leaf { forward root: Props<Paint>; pack_sink &face ...root; }
+template Wrapper { forward root: Props<Paint>; Leaf ...root }
+template Main { Wrapper { root { opacity: 0.75; } } }
 "#;
     let tags = [PACK_SINK.with_authoring_descriptor(narrow_props)];
     let compile = |source| parse_native_blueprint(source).and_then(|source| source.compile(&tags));
@@ -397,33 +393,9 @@ template Main { Wrapper ...{ opacity: 0.75; } }
         "{error}"
     );
 
-    let events = source
-        .replace(
-            "pack_sink &face { ...rest; }",
-            "box { button &face { ...rest; } }",
-        )
-        .replace("opacity: 0.75; }", "on click => emit finish(); }");
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let mounted = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_native_blueprint(&events).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap();
-    let face = tree.find_by_key(mounted.root(), "face").unwrap();
-    assert!(tree.trigger(face, &EventKind::Click, ChangeSource::Programmatic));
-    assert_eq!(store.drain_actions(&mut tree).len(), 1);
-    let duplicate = events.replace(
-        "button &face { ...rest; }",
-        "button &face { ...rest; on click => emit finish(); }",
-    );
-    let error = parse_native_blueprint(&duplicate)
-        .and_then(|source| source.compile(&[]))
-        .unwrap_err();
-    assert!(error.message.contains("duplicate event writer"), "{error}");
+    let event = source.replace("opacity: 0.75;", "on-click: \"finish\";");
+    let error = compile(&event).unwrap_err();
+    assert!(error.message.contains("Props grants"), "{error}");
 }
 
 #[test]
@@ -432,7 +404,7 @@ fn component_call_context_reconciles_null_mask_and_missing_on_the_same_owner() {
         format!(
             r#"@fret(1)
 state value: String? = null
-template Last {{ box &owner {{ button &child; }} }}
+template Last {{ box &owner {{ key: "owner"; button &child {{ key: "child" }} }} }}
 template Wrapper {{ Last; }}
 template Main {{ Wrapper {{ {context} }} }}
 "#
@@ -473,8 +445,10 @@ template Main {{ Wrapper {{ {context} }} }}
         assert_eq!(context.slot("entity"), expected);
     }
     for body in ["", "box; box;"] {
-        let invalid = source("command-context { entity: value; }")
-            .replace("box &owner { button &child; }", body);
+        let invalid = source("command-context { entity: value; }").replace(
+            r#"box &owner { key: "owner"; button &child { key: "child" } }"#,
+            body,
+        );
         let error = parse_native_blueprint(&invalid)
             .and_then(|source| source.compile(&[]))
             .unwrap_err();
@@ -486,17 +460,17 @@ template Main {{ Wrapper {{ {context} }} }}
 }
 
 #[test]
-fn props_forward_the_lexical_write_route_and_its_commit_policy_together() {
+fn inout_parameters_forward_the_lexical_write_route_and_commit_policy() {
     let source = r#"@fret(1)
 state target: String = "caller"
-template Leaf { param ...rest: Props; text_input &editor { value: "default"; ...rest; } }
-template Middle { param ...rest: Props; Leaf ...rest }
+template Leaf { param inout! value: String; text_input &editor { key: "editor"; value <=> value; } }
+template Middle { param inout! value: String; Leaf(value <=> value); }
 template Wrapper {
     state target: String = "shadow"
-    param ...rest: Props
-    Middle ...rest
+    param inout! value: String
+    Middle(value <=> value)
 }
-template Main { Wrapper ...{ value <=> target using enter; } }
+template Main { Wrapper(value <=> target using enter); }
 "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -526,20 +500,32 @@ fn required_inout_needs_a_route_after_supply_resolution() {
     let template = r#"@fret(1)
 state target: String? = null
 template Receiver {
-    param value: String? @inout(required: true)
-    text_input &editor @forward(value, value)
+    param inout! value: String?
+    text_input &editor { key: "editor"; value <=> value; }
 }
 "#;
-    for invalid in [
-        template.replace(
-            "String? @inout(required: true)",
-            "String? = null @inout(required: true)",
-        ) + "template Main { Receiver; }",
-        template.to_owned() + "template Main { Receiver(value: null); }",
-        template.to_owned()
-            + "template Wrapper { param input: String? = null; Receiver @forward(value, input); }\ntemplate Main { Wrapper; }",
-        template.to_owned()
-            + "template Wrapper { param input: String? = null; Receiver @forward(value, input, omitted: \"default\"); }\ntemplate Main { Wrapper; }",
+    for (invalid, issue) in [
+        (
+            template.replace(
+                "param inout! value: String?",
+                "param inout! value: String? = null",
+            ) + "template Main { Receiver; }",
+            "default",
+        ),
+        (
+            template.to_owned() + "template Main { Receiver(value: null); }",
+            "route",
+        ),
+        (
+            template.to_owned()
+                + "template Wrapper { param inout input: String? = null; Receiver(value <=>? input); }\ntemplate Main { Wrapper; }",
+            "route",
+        ),
+        (
+            template.to_owned()
+                + "template Wrapper { param inout input: String? = null; Receiver(value <=>? (input ?? null)); }\ntemplate Main { Wrapper; }",
+            "route",
+        ),
     ] {
         let result = parse_native_blueprint(&invalid).and_then(|source| {
             mount_blueprint(
@@ -551,7 +537,7 @@ template Receiver {
             )
         });
         let error = result.unwrap_err();
-        assert!(error.message.contains("route"), "{error}");
+        assert!(error.message.contains(issue), "{error}");
     }
     let valid = template.to_owned() + "template Main { Receiver(value <=> target); }";
     let mut tree = UiTree::new();

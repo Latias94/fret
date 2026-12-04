@@ -135,8 +135,13 @@ impl<A: AssetProvider, B: AssetProvider> CompositeAssetProvider<A, B> {
     /// The same package may be supplied by both layers.
     pub fn new(primary: A, fallback: B) -> Result<Self, PackageRootError> {
         let mut roots = primary.package_roots().clone();
-        for package in fallback.package_roots().iter() {
-            roots.insert(package)?;
+        let fallback_roots = fallback.package_roots();
+        for package in fallback_roots.iter() {
+            if fallback_roots.is_library(package) {
+                roots.insert_library(package)?;
+            } else {
+                roots.insert(package)?;
+            }
         }
         Ok(Self {
             primary,

@@ -137,7 +137,7 @@ fn directional_links_stay_in_their_keyed_row_under_a_shared_focus_scope() {
             box {
                 focus-scope: true
                 flex-direction: "column"
-                for row in (rows) key (row.self) @branch("rows") {
+                for row in (rows) key (row.self) @key("rows") {
                     box &row {
                         height: 45px
                         button &start {
@@ -187,9 +187,9 @@ fn explicit_seat_focus_reaches_timeline_markers_without_an_intermediate_animatio
         r#"
         @fret(1)
 
-        action arrived() @host-action("arrived")
-        action cancelled() @host-action("cancelled")
-        action partial() @host-action("partial")
+        action arrived() = "arrived"
+        action cancelled() = "cancelled"
+        action partial() = "partial"
         keyframes enter {
             12.5% {
                 emit arrived()

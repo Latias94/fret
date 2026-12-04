@@ -163,7 +163,7 @@ impl MountChanges {
     accessors! {
         pub(super) fn props(&self, id: NodeId) -> &[(SmolStr, UiValue)] = self.values.get(&id).map_or(&[], |props| props.as_slice());
         pub(crate) fn prop(&self, id: NodeId, name: &str) -> Option<&UiValue> = find_prop(self.props(id), name);
-        pub(crate) fn drives_selector(&self, name: &str) -> bool = self.selector_attrs.contains(name)
+        pub(crate) fn drives_selector(&self, name: &str) -> bool = name.starts_with("@fact:") || self.selector_attrs.contains(name)
             || self.rtl_rules && name == "direction" || name == "part";
         pub(crate) fn keeps_bindings(&self, id: NodeId) -> bool =
             self.subtree_bindings.get(&id) == Some(&SubtreeBindings::KeepActive)
@@ -191,7 +191,7 @@ impl MountChanges {
     pub(super) fn queue_configuration(&mut self, id: NodeId) {
         self.queue_configuration_from(id, false);
     }
-    fn queue_configuration_from(&mut self, id: NodeId, layout_feedback: bool) {
+    pub(crate) fn queue_configuration_from(&mut self, id: NodeId, layout_feedback: bool) {
         self.configuration
             .entry(id)
             .and_modify(|pending| *pending &= layout_feedback)
@@ -472,7 +472,7 @@ impl MountedBlueprint {
             if primary.is_some_and(|path| store.get(path).is_some_and(|value| *value != UiValue::Null)) { return primary; }
             fallback.and_then(|name| scope.find_path(store, &self.namespace, name)).or(primary)
         };
-        pub(crate) fn source(&self) -> &Arc<UiBlueprint> = &self.program.source;
+        pub(crate) fn source(&self) -> &Arc<UiBlueprint> = self.program.authored_source.as_ref().unwrap_or(&self.program.source);
         pub fn module(&self) -> &Arc<CompiledModule> = &self.program;
         /// The prefix for this mount's local declarations and design tokens.
         pub fn namespace(&self) -> &MountId = &self.namespace;
@@ -1891,9 +1891,9 @@ impl MountedBlueprint {
                 if recycled_slot {
                     self.retire_virtual_children(tree, store, &[id]);
                     tree.rotate_semantic_ids(id);
-                    if node.identity.ordinal.is_none() {
-                        let key = node.identity.key.clone();
-                        tree.node_mut(id).and_then(|mut node| node.set_key(key))?;
+                    if let Some(key) = item.public_key.as_ref() {
+                        tree.node_mut(id)
+                            .and_then(|mut node| node.set_key(key.clone()))?;
                     }
                 }
                 reset = recycled_slot
@@ -1927,9 +1927,9 @@ impl MountedBlueprint {
                     .mount_changes_mut(self.token)
                     .record(id, Change::Spawned);
                 tree.append_child(parent, id)?;
-                if node.identity.ordinal.is_none() {
-                    let key = node.identity.key.clone();
-                    tree.node_mut(id).and_then(|mut node| node.set_key(key))?;
+                if let Some(key) = item.public_key.as_ref() {
+                    tree.node_mut(id)
+                        .and_then(|mut node| node.set_key(key.clone()))?;
                 }
                 id
             };
@@ -1982,7 +1982,7 @@ impl MountedBlueprint {
                     tree,
                     item.link_scope,
                     id,
-                    item.explicit_id.then_some(&node.identity.key),
+                    node.style.selector_id.as_ref(),
                     item.has_links,
                     item.visual,
                 );
@@ -2277,7 +2277,7 @@ accessors! {
 accessors! {
     pub(crate) fn mount_internal(tree: &mut UiTree, store: &mut DataStore, source: Arc<UiBlueprint>,
         template: &str, options: MountOptions, custom_tags: &[CustomTagSpec], sandbox: Option<Sandbox>) -> Checked<MountedBlueprint> = {
-        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, custom_tags)?; }
+        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, custom_tags, None)?; }
         let program = Arc::new(CompiledModule::lower(source, custom_tags, sandbox)?);
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, template)?; }
         mount_compiled(tree, store, program, template, options, VirtualAdapters::default())
@@ -2349,7 +2349,7 @@ accessors! {
         mounted.check_owner(tree, store)?;
         mounted.ensure_mounted(store)?;
         let sandbox = sandbox.or_else(|| mounted.sandbox().cloned());
-        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, &mounted.program.custom_tags)?; }
+        if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, &mounted.program.custom_tags, None)?; }
         let program = Arc::new(CompiledModule::lower(source, &mounted.program.custom_tags, sandbox)?);
         program.check_entry_context(&mounted.template)?;
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, &mounted.template)?; }
@@ -2488,7 +2488,7 @@ impl CompiledModule {
     }
 
     pub(crate) fn documents(&self) -> &UiBlueprint {
-        &self.source
+        self.authored_source.as_deref().unwrap_or(&self.source)
     }
 
     /// Mounts this module with independent local state and optional delta tracking.

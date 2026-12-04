@@ -16,6 +16,10 @@ use smol_str::{SmolStr, format_smolstr};
 use std::{fmt::Write, sync::Arc};
 
 mod intrinsic;
+mod pattern;
+pub use pattern::{
+    NativeEnumCase, NativeMatchDomain, NativePattern, NativePatternCase, NativePatternSelection,
+};
 
 pub(super) use intrinsic::Intrinsic;
 
@@ -97,27 +101,6 @@ impl Default for NativeExprOptions<'_> {
 }
 
 impl CompiledExpr {
-    pub(crate) fn compile_native_document_expr(
-        source: &str,
-        resolve: impl FnMut(&str) -> Access,
-        declared_type: impl FnMut(&str) -> Option<NativeValueType>,
-        options: NativeExprOptions<'_>,
-    ) -> Parsed<Self> {
-        if source.contains('\n') {
-            let grouped = format!("({source})");
-            checked_root(&fret_syntax::parse_expr(&grouped))
-                .and_then(|root| {
-                    Self::compile_native_cst(&root, resolve, declared_type, options, 1)
-                })
-                .map_err(|mut error| {
-                    error.offset = error.offset.saturating_sub(1);
-                    error
-                })
-        } else {
-            Self::compile_native_expr_with_options(source, resolve, declared_type, options)
-        }
-    }
-
     /// Compiles a Native expression and resolves its static reads with `resolve`.
     ///
     /// The resolver receives canonical lexical paths and `$`-prefixed query paths.
@@ -178,12 +161,68 @@ impl CompiledExpr {
         Self::compile_native_cst(&root, resolve, |_| None, NativeExprOptions::default(), 0)
     }
 
+    /// Compiles a linked Native document expression with finite match domains supplied
+    /// for each scrutinee CST. Bare integer literals use signed bounds in this entry point.
+    pub fn compile_native_expr_with_match_domains(
+        source: &str,
+        resolve: impl FnMut(&str) -> Access,
+        declared_type: impl FnMut(&str) -> Option<NativeValueType>,
+        options: NativeExprOptions<'_>,
+        domain: impl FnMut(&SyntaxNode) -> Option<NativeMatchDomain>,
+    ) -> Parsed<Self> {
+        if source.contains('\n') {
+            let grouped = format!("({source})");
+            return checked_root(&fret_syntax::parse_expr(&grouped))
+                .and_then(|root| {
+                    Self::compile_native_cst_with_domains(
+                        &root,
+                        resolve,
+                        declared_type,
+                        options,
+                        1,
+                        Some(domain),
+                    )
+                })
+                .map_err(|mut error| {
+                    error.offset = error.offset.saturating_sub(1);
+                    error
+                });
+        }
+        let root = checked_root(&fret_syntax::parse_expr(source))?;
+        Self::compile_native_cst_with_domains(
+            &root,
+            resolve,
+            declared_type,
+            options,
+            0,
+            Some(domain),
+        )
+    }
+
     fn compile_native_cst(
         node: &SyntaxNode,
         resolve: impl FnMut(&str) -> Access,
         declared_type: impl FnMut(&str) -> Option<NativeValueType>,
         options: NativeExprOptions<'_>,
         prefix_bytes: u32,
+    ) -> Parsed<Self> {
+        Self::compile_native_cst_with_domains(
+            node,
+            resolve,
+            declared_type,
+            options,
+            prefix_bytes,
+            None::<fn(&SyntaxNode) -> Option<NativeMatchDomain>>,
+        )
+    }
+
+    fn compile_native_cst_with_domains(
+        node: &SyntaxNode,
+        resolve: impl FnMut(&str) -> Access,
+        declared_type: impl FnMut(&str) -> Option<NativeValueType>,
+        options: NativeExprOptions<'_>,
+        prefix_bytes: u32,
+        domains: Option<impl FnMut(&SyntaxNode) -> Option<NativeMatchDomain>>,
     ) -> Parsed<Self> {
         let node = if node.kind() == K::Fragment {
             node.children()
@@ -198,6 +237,8 @@ impl CompiledExpr {
             options,
             prefix_bytes,
             types: FxHashMap::default(),
+            domains,
+            binders: Vec::new(),
         }
         .lower(&node, 0)
     }
@@ -364,8 +405,12 @@ fn decode_cooked(mut source: &str) -> Option<String> {
 }
 
 pub(crate) fn native_leaf_literal(node: &SyntaxNode) -> Parsed<Option<UiValue>> {
+    leaf_literal(node, false)
+}
+
+fn leaf_literal(node: &SyntaxNode, allow_unsuffixed_unsigned: bool) -> Parsed<Option<UiValue>> {
     match node.kind() {
-        K::LiteralExpr => scalar(node).map(Some),
+        K::LiteralExpr => scalar(node, allow_unsuffixed_unsigned).map(Some),
         K::PrefixExpr
             if tokens(node)
                 .next()
@@ -375,7 +420,7 @@ pub(crate) fn native_leaf_literal(node: &SyntaxNode) -> Parsed<Option<UiValue>> 
             if inner.kind() == K::LiteralExpr
                 && let Some(token) = tokens(&inner).find(|token| token.kind() == K::NumCandidate)
             {
-                return numeric(&token, true).map(Some);
+                return numeric(&token, true, allow_unsuffixed_unsigned).map(Some);
             }
             Ok(None)
         }
@@ -383,7 +428,7 @@ pub(crate) fn native_leaf_literal(node: &SyntaxNode) -> Parsed<Option<UiValue>> 
     }
 }
 
-fn scalar(node: &SyntaxNode) -> Parsed<UiValue> {
+fn scalar(node: &SyntaxNode, allow_unsuffixed_unsigned: bool) -> Parsed<UiValue> {
     let mut parts = tokens(node);
     let mut token = parts.next().ok_or_else(|| error(node, MALFORMED))?;
     let negative = token.kind() == K::Minus;
@@ -395,7 +440,7 @@ fn scalar(node: &SyntaxNode) -> Parsed<UiValue> {
         K::Color => Color::from_hex(token.text())
             .map(UiValue::Color)
             .ok_or_else(|| token_error(&token, "invalid Native color")),
-        K::NumCandidate => numeric(&token, negative),
+        K::NumCandidate => numeric(&token, negative, allow_unsuffixed_unsigned),
         K::Ident if token.text() == "true" => Ok(Bool(true)),
         K::Ident if token.text() == "false" => Ok(Bool(false)),
         K::Ident if token.text() == "null" => Ok(Null),
@@ -403,13 +448,19 @@ fn scalar(node: &SyntaxNode) -> Parsed<UiValue> {
     }
 }
 
-fn numeric(token: &SyntaxToken, negative: bool) -> Parsed<UiValue> {
+fn numeric(
+    token: &SyntaxToken,
+    negative: bool,
+    allow_unsuffixed_unsigned: bool,
+) -> Parsed<UiValue> {
     let text = token.text();
     let invalid = || token_error(token, "invalid or out-of-range Native number");
     if let Some(digits) = text.strip_suffix("u64") {
         return digits
-            .parse()
-            .ok()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| digits.parse().ok())
+            .flatten()
             .filter(|_| !negative)
             .map(U64)
             .ok_or_else(invalid);
@@ -420,8 +471,10 @@ fn numeric(token: &SyntaxToken, negative: bool) -> Parsed<UiValue> {
             i64::try_from(-i128::from(magnitude))
                 .map(I64)
                 .map_err(|_| invalid())
-        } else {
+        } else if allow_unsuffixed_unsigned {
             Ok(i64::try_from(magnitude).map_or(U64(magnitude), I64))
+        } else {
+            i64::try_from(magnitude).map(I64).map_err(|_| invalid())
         };
     }
     let units: &[(&str, LengthUnit)] = &[
@@ -548,25 +601,28 @@ pub(crate) fn native_query_path(node: &SyntaxNode) -> Parsed<Option<SmolStr>> {
     Ok(Some(name.into()))
 }
 
-struct Lowerer<'a, R, T> {
+struct Lowerer<'a, R, T, D> {
     resolve: R,
     declared_type: T,
     options: NativeExprOptions<'a>,
     prefix_bytes: u32,
     types: FxHashMap<PathId, NativeValueType>,
+    domains: Option<D>,
+    binders: Vec<(SmolStr, NativeValueType)>,
 }
 
-impl<R, T> Lowerer<'_, R, T>
+impl<R, T, D> Lowerer<'_, R, T, D>
 where
     R: FnMut(&str) -> Access,
     T: FnMut(&str) -> Option<NativeValueType>,
+    D: FnMut(&SyntaxNode) -> Option<NativeMatchDomain>,
 {
     fn lower(&mut self, node: &SyntaxNode, depth: usize) -> Parsed<CompiledExpr> {
         if depth >= MAX_DEPTH {
             return Err(error(node, "Native expression nesting is too deep"));
         }
         let depth = depth + 1;
-        if let Some(value) = native_leaf_literal(node)? {
+        if let Some(value) = leaf_literal(node, self.domains.is_none())? {
             return Ok(CompiledExpr::literal(value));
         }
         let ops = match node.kind() {
@@ -574,7 +630,19 @@ where
             K::NameExpr if canonical_name(node)? == "transparent" => {
                 return Ok(CompiledExpr::literal(UiValue::Color(Color::TRANSPARENT)));
             }
-            K::NameExpr => return self.read(node, &canonical_name(node)?),
+            K::NameExpr => {
+                let name = canonical_name(node)?;
+                if let Some((index, (_, ty))) = self
+                    .binders
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .find(|(_, (binder, _))| binder == &name)
+                {
+                    return Ok(CompiledExpr::stack(smallvec![MatchPayload(index, *ty)]));
+                }
+                return self.read(node, &name);
+            }
             K::Ref => return self.read(node, &format_smolstr!("&{}", ident(node)?.text())),
             K::Query => {
                 let path = native_query_path(node)?.ok_or_else(|| error(node, MALFORMED))?;
@@ -663,7 +731,14 @@ where
     fn postfix(&mut self, node: &SyntaxNode, depth: usize) -> Parsed<CompiledExpr> {
         let base = expression(node)?;
         let path = static_path(node);
-        if let Some(path) = path.as_ref() {
+        if let Some(path) = path.as_ref()
+            && !self.binders.iter().any(|(binder, _)| {
+                path == binder.as_str()
+                    || path
+                        .strip_prefix(binder.as_str())
+                        .is_some_and(|tail| tail.starts_with(['.', '[']))
+            })
+        {
             match self.resolve_read(path) {
                 Ok(expr) => return Ok(expr),
                 Err(PathAccessError::InvalidPath | PathAccessError::NotVector) => {}
@@ -688,6 +763,7 @@ where
         let [left, right] = self.operands(node, &mut node.children(), depth)?;
         let expr = match operator.kind() {
             K::Coalesce => CompiledExpr::coalesce(left, right),
+            K::Ident if operator.text() == "recover" => self.recover(node, left, right)?,
             K::And | K::Or => {
                 let left = require_bool(node, left)?;
                 let right = require_bool(node, right)?;
@@ -702,14 +778,61 @@ where
                     .iter()
                     .find(|(spelling, _, _)| *spelling == operator.text())
                     .ok_or_else(|| token_error(&operator, MALFORMED))?;
-                CompiledExpr::stack(smallvec![
-                    left.into_operand(),
-                    right.into_operand(),
-                    NativeCall(Intrinsic::Checked(op))
-                ])
+                self.checked_binary(node, op, left, right)?
             }
         };
         Ok(expr)
+    }
+
+    fn checked_binary(
+        &self,
+        node: &SyntaxNode,
+        op: &'static ExprOp,
+        left: CompiledExpr,
+        right: CompiledExpr,
+    ) -> Parsed<CompiledExpr> {
+        if matches!(op, Add | Sub | Mul | Div | Rem)
+            && let (Some(left), Some(right)) = (self.result_type(&left), self.result_type(&right))
+            && (left.nullable
+                || right.nullable
+                || op
+                    .result_kind(&[Some(left.kind), Some(right.kind)])
+                    .is_none())
+        {
+            return Err(error(node, "invalid Native arithmetic operand types"));
+        }
+        Ok(CompiledExpr::stack(smallvec![
+            left.into_operand(),
+            right.into_operand(),
+            NativeCall(Intrinsic::Checked(op))
+        ]))
+    }
+
+    fn recover(
+        &self,
+        node: &SyntaxNode,
+        mut left: CompiledExpr,
+        mut right: CompiledExpr,
+    ) -> Parsed<CompiledExpr> {
+        if let (Some(left_type), Some(right_type)) =
+            (self.result_type(&left), self.result_type(&right))
+        {
+            // The numeric fallback in `division recover 0` is contextual Number.
+            match (left_type.kind, right_type.kind) {
+                (ValueKind::F64, ValueKind::I64) => right = exact_number(node, &right)?,
+                (ValueKind::I64, ValueKind::F64) => left = exact_number(node, &left)?,
+                _ if left_type.unify(right_type).is_none() => {
+                    return Err(error(node, "Native recovery operand types do not unify"));
+                }
+                _ => {}
+            }
+        }
+        Ok(CompiledExpr::stack(smallvec![
+            Try(3),
+            Nested(Arc::new(left)),
+            Jump(4),
+            right.into_operand()
+        ]))
     }
 
     fn format(&mut self, node: &SyntaxNode, depth: usize) -> Parsed<CompiledExpr> {
@@ -819,6 +942,28 @@ where
             "provided" | "connected" | "local_route" | "has_slot" | "slot_has_output"
         ) {
             return self.capability(node, &name, &args);
+        }
+        // Emitted by the linked enum constructor lowering after payload validation.
+        if name == "variant" {
+            let [label, payload] = args.as_slice() else {
+                return Err(error(node, "variant requires a case name and payload"));
+            };
+            let label = nonempty_string(label)?;
+            let payload = self.lower(payload, depth)?;
+            return Ok(CompiledExpr::stack(smallvec![
+                payload.into_operand(),
+                NativeCall(Intrinsic::Record(Arc::from([label])))
+            ]));
+        }
+        if name == "safe_div" {
+            let [left, right, fallback] = args.as_slice() else {
+                return Err(error(node, "safe_div requires three arguments"));
+            };
+            let left = self.lower(left, depth)?;
+            let right = self.lower(right, depth)?;
+            let division = self.checked_binary(node, &Div, left, right)?;
+            let fallback = self.lower(fallback, depth)?;
+            return self.recover(node, division, fallback);
         }
         if args.iter().any(|arg| arg.kind() == K::RecordField) {
             return Err(error(node, "Native intrinsic expects positional arguments"));
@@ -988,7 +1133,17 @@ where
     }
 
     fn match_expr(&mut self, node: &SyntaxNode, depth: usize) -> Parsed<CompiledExpr> {
-        let scrutinee = self.lower(&expression(node)?, depth)?;
+        let scrutinee_node = expression(node)?;
+        let scrutinee = self.lower(&scrutinee_node, depth)?;
+        let allow_unsuffixed_unsigned = self.domains.is_none();
+        let domain = self
+            .domains
+            .as_mut()
+            .and_then(|resolve| resolve(&scrutinee_node))
+            .or_else(|| {
+                self.result_type(&scrutinee)
+                    .and_then(NativeMatchDomain::from_type)
+            });
         let mut patterns = Vec::new();
         let mut branches = Ops::new();
         let mut known_type: Option<NativeValueType> = None;
@@ -997,27 +1152,18 @@ where
                 return Err(error(&arm, "Native match arm limit exceeded"));
             }
             let pattern_node = child(&arm, K::Pattern)?;
-            if matches!(patterns.last(), Some(None)) {
-                return Err(error(
-                    &pattern_node,
-                    "wildcard must be the final Native match pattern",
-                ));
+            let pattern = NativePattern::parse_with_integer_policy(
+                &pattern_node,
+                domain.as_ref(),
+                allow_unsuffixed_unsigned,
+            )?;
+            if let Some((name, ty)) = pattern.binding() {
+                self.binders.push((name.into(), ty));
             }
-            let pattern = if ident(&pattern_node).is_ok_and(|token| token.text() == "_") {
-                None
-            } else {
-                let value = scalar(&pattern_node)?;
-                if patterns
-                    .iter()
-                    .flatten()
-                    .any(|other| pattern_matches(other, &value))
-                {
-                    return Err(error(&pattern_node, "overlapping Native match patterns"));
-                }
-                Some(value)
-            };
-            patterns.push(pattern);
             let body = self.lower(&expression(&arm)?, depth)?;
+            if pattern.binding().is_some() {
+                self.binders.pop();
+            }
             if let Some(ty) = self.result_type(&body) {
                 known_type = Some(match known_type {
                     Some(previous) => previous
@@ -1026,29 +1172,11 @@ where
                     None => ty,
                 });
             }
+            patterns.push(pattern);
             branches.push(Nested(Arc::new(body)));
         }
-        let contains = |expected| patterns.contains(&Some(expected));
-        let exhaustive = matches!(patterns.last(), Some(None))
-            || match self.result_type(&scrutinee) {
-                Some(NativeValueType {
-                    kind: ValueKind::Bool,
-                    nullable,
-                }) => {
-                    contains(Bool(false)) && contains(Bool(true)) && (!nullable || contains(Null))
-                }
-                Some(NativeValueType {
-                    kind: ValueKind::Null,
-                    ..
-                }) => contains(Null),
-                _ => false,
-            };
-        if !exhaustive {
-            return Err(error(
-                node,
-                "Native match requires an exhaustive set of patterns",
-            ));
-        }
+        NativePattern::validate_match(&patterns, domain.as_ref())
+            .map_err(|message| error(node, message))?;
         let program = Program::pack(branches, patterns.into_boxed_slice(), false);
         Ok(CompiledExpr::stack(smallvec![
             scrutinee.into_operand(),
@@ -1057,9 +1185,19 @@ where
     }
 }
 
+fn exact_number(node: &SyntaxNode, expr: &CompiledExpr) -> Parsed<CompiledExpr> {
+    if let Some(I64(value)) = expr.constant()
+        && (*value as f64) as i128 == i128::from(*value)
+    {
+        return Ok(CompiledExpr::literal(F64(*value as f64)));
+    }
+    Err(error(node, "Native recovery operand types do not unify"))
+}
+
 fn static_path(node: &SyntaxNode) -> Option<String> {
     match node.kind() {
         K::NameExpr => canonical_name(node).ok(),
+        K::Ref => Some(format!("&{}", ident(node).ok()?.text())),
         K::PostfixField => {
             let mut path = static_path(&expression(node).ok()?)?;
             path.push('.');
@@ -1133,10 +1271,18 @@ fn pattern_matches(pattern: &UiValue, scrutinee: &UiValue) -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct MatchTable {
-    pub(super) program: Program<Box<[Option<UiValue>]>>,
+    pub(super) program: Program<Box<[NativePattern]>>,
 }
 
 impl MatchTable {
+    pub(super) fn comparison_count(&self) -> usize {
+        self.program
+            .names
+            .iter()
+            .map(|pattern| pattern.alternatives().len())
+            .sum()
+    }
+
     pub(super) fn branches(&self) -> impl Iterator<Item = &CompiledExpr> {
         self.program.ops.iter().filter_map(|op| match op {
             Nested(expr) => Some(expr.as_ref()),
@@ -1144,17 +1290,21 @@ impl MatchTable {
         })
     }
 
-    pub(super) fn select(&self, scrutinee: &UiValue) -> Result<&CompiledExpr, EvalError> {
+    pub(super) fn select<'a, 'v>(
+        &'a self,
+        scrutinee: &'v UiValue,
+    ) -> Result<(&'a CompiledExpr, Option<&'v UiValue>), EvalError> {
         self.program
             .names
             .iter()
             .zip(self.branches())
-            .find(|(pattern, _)| {
-                pattern
-                    .as_ref()
-                    .is_none_or(|pattern| pattern_matches(pattern, scrutinee))
+            .find_map(|(pattern, branch)| {
+                let selection = pattern.select(scrutinee)?;
+                Some((
+                    branch,
+                    selection.payload.filter(|_| pattern.binding().is_some()),
+                ))
             })
-            .map(|(_, branch)| branch)
             .ok_or(EvalError::InvalidNativeOperand)
     }
 

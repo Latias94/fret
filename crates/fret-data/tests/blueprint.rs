@@ -11,15 +11,30 @@ fn declaration<'a>(ui: &'a UiBlueprint, tag: &str) -> &'a BlueprintNode {
 
 #[test]
 fn parses_hud_and_editor_native_blueprints() {
-    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    // Showcase assets are distributed with the repository checkout.
-    if !examples.is_dir() {
-        return;
+    let hud = parse_blueprint(
+        r#"@fret(1)
+extern health: Int = "player.health"
+action pause() = "hud.pause"
+style (.hud) { opacity: 0.8 }
+template PlayerHud {
+    row {
+        class: "hud"
+        text { value: f"Health {health}" }
+        button("Pause") { on click => emit pause() }
     }
-    let parse =
-        |name| parse_blueprint(&std::fs::read_to_string(examples.join(name)).unwrap()).unwrap();
-    let hud = parse("hud.fret");
-    let editor = parse("editor.fret");
+}
+"#,
+    )
+    .unwrap();
+    let editor = parse_blueprint(
+        r#"@fret(1)
+extern name: String = "editor.name"
+template EditorWorkspace {
+    grid { text_input { value <=> name using enter } }
+}
+"#,
+    )
+    .unwrap();
     assert!(hud.declarations("style").next().is_some());
     let template = hud
         .declarations("template")
@@ -47,6 +62,7 @@ style (&main) {
 "#;
     let ui = parse_blueprint_with_file_id(source, 27).unwrap();
     let style = declaration(&ui, "style");
+    assert_eq!(style.span.file_id, 27);
     assert_eq!(style.span.start, source.find("style").unwrap());
     assert_eq!(style.arg(0).unwrap().as_str(), Some("&main"));
     let [transition, width, max_width, height, background] = style.children.as_slice() else {
@@ -83,9 +99,10 @@ fn manifest_collects_external_paths_and_reference_sites() {
     let source = r#"
 @fret(1)
 
-action rename() @host-action("rename")
+action rename() = "rename"
 computed total: Value = hp + bonus
 template Card {
+    param title: String
     text {
         value: title
         caption: t("hud.title")
@@ -247,7 +264,7 @@ template Main {
         assert_eq!(node.prop(prop).unwrap().as_str(), Some(value));
     }
 
-    let invalid = "@fret(1); template Main { meter { fill: #12345; } }";
+    let invalid = "@fret(1)\ntemplate Main { meter { fill: #12345; } }";
     let error = parse_blueprint_with_file_id(invalid, 28).unwrap_err();
     assert_eq!(error.span.file_id, 28);
     let range = error.span.start..error.span.start + error.span.len;
@@ -309,12 +326,14 @@ template Main {
 }
 
 #[test]
-fn manifest_intersects_template_parameters_and_scopes_loop_reads() {
+fn manifest_uses_declared_template_parameters_and_scopes_loop_reads() {
     let ui = parse_blueprint(
         r#"
 @fret(1)
 
 template Card {
+    param title: String
+    param optional: String = optional_value
     text {
         value: f"{title} {optional} {row.name}"
     }
@@ -339,7 +358,13 @@ template Page {
         .collect();
     assert_eq!(
         reads,
-        ["optional", "row.name", "host.name", "rows", "row.name"]
+        [
+            "optional_value",
+            "row.name",
+            "host.name",
+            "rows",
+            "row.name"
+        ]
     );
 }
 
@@ -348,17 +373,19 @@ fn manifest_traces_writable_parameters_to_the_calling_path() {
     let source = r#"
 @fret(1)
 
-extern target: String @host-path("target") @read-only()
+extern name: String = "player.name"
 template Field {
+    param inout! target: String
     text_input {
         value <=> target
     }
 }
 template Form {
-    Field(target: field)
+    param inout! field: String
+    Field(target <=> field)
 }
 template Main {
-    Form(field: player.name)
+    Form(field <=> name)
 }
 "#;
     let blueprint = parse_blueprint(source).unwrap();
@@ -369,7 +396,7 @@ template Main {
     assert_eq!(write.name, "player.name");
     assert_eq!(
         source[write.span.start..write.span.start + write.span.len].trim(),
-        "player.name"
+        "name"
     );
 
     let mut tree = UiTree::new();
@@ -422,8 +449,10 @@ fn compiled_manifest_resolves_incoming_arguments_per_entry() {
     let source = r#"
 @fret(1)
 
-action commit() @host-action("commit")
+action commit() = "commit"
 template Field {
+    param inout! target: String
+    param hint: String?
     text_input {
         value <=> target
         on change => emit commit()
@@ -433,14 +462,16 @@ template Field {
     }
 }
 template Wrapper {
-    Field(target: value, hint: label)
+    param inout! value: String
+    param label: String?
+    Field(target <=> value, hint: label)
 }
 template Inactive {
-    Wrapper(value: inactive.value)
+    Wrapper(value <=> inactive.value, label: label)
 }
 template Main {
-    Wrapper(value: editor.name, label: editor.hint)
-    Wrapper(value: editor.alias, label: "provided")
+    Wrapper(value <=> editor.name, label: editor.hint)
+    Wrapper(value <=> editor.alias, label: "provided")
 }
     "#;
     let blueprint = parse_blueprint(source).unwrap();
@@ -490,7 +521,7 @@ template Main {
             .any(|path| path.name == "editor.name")
     );
     let field = module.manifest("Field").unwrap();
-    assert_eq!(field.write_paths[0].name, "target");
+    assert!(field.write_paths.is_empty());
     assert_eq!(module.manifest("Main").unwrap(), main);
     assert!(module.manifest("Missing").is_err());
 }
@@ -502,9 +533,9 @@ fn compiled_manifest_uses_parameter_defaults_only_at_calls_that_need_them() {
         @fret(1)
 
         template Field {
-            param target: Value = editor.default_name @inout()
+            param inout target: Value = editor.default_name
             text_input {
-                value <=> target
+                value: target
             }
         }
         template Provided {
@@ -522,11 +553,8 @@ fn compiled_manifest_uses_parameter_defaults_only_at_calls_that_need_them() {
         let [read] = manifest.read_paths.as_slice() else {
             panic!("unexpected reads: {:?}", manifest.read_paths)
         };
-        let [write] = manifest.write_paths.as_slice() else {
-            panic!("unexpected writes: {:?}", manifest.write_paths)
-        };
         assert_eq!(read.name, name);
-        assert_eq!(write, read);
+        assert!(manifest.write_paths.is_empty());
     }
 }
 
@@ -539,7 +567,7 @@ fn manifest_keeps_both_roles_of_asset_action_entries() {
         r#"
 @fret(1)
 
-action accept() @host-action("accept")
+action accept() = "accept"
 template Main {
     Button()
 }
@@ -568,8 +596,8 @@ template Button {
 #[test]
 fn rejects_valueless_tokens_at_the_token_span() {
     for source in [
-        "@fret(1); @tokens { accent:; }",
-        "@fret(1); theme dark { @tokens { accent:; } }",
+        "@fret(1)\n@tokens { accent:; }",
+        "@fret(1)\ntheme dark { @tokens { accent:; } }",
     ] {
         let error = parse_blueprint_with_file_id(source, 8).unwrap_err();
         let span = error.span;
@@ -593,7 +621,8 @@ fn reports_native_syntax_errors_with_locations() {
 
 #[test]
 fn state_literals_keep_their_kind_and_deep_documents_are_rejected() {
-    let source = r##"@fret(1); state channel: String = "#facade"; state progress: String = "50%"; state theme: Color = #facade"##;
+    let source = r##"@fret(1)
+state channel: String = "#facade"; state progress: String = "50%"; state theme: Color = #facade"##;
     let document = parse_blueprint(source).unwrap();
     let values: Vec<_> = document
         .declarations("state")
@@ -608,7 +637,7 @@ fn state_literals_keep_their_kind_and_deep_documents_are_rejected() {
         ]
     );
     let source = format!(
-        "@fret(1); template Main {{ {}{} }}",
+        "@fret(1)\ntemplate Main {{ {}{} }}",
         "box {".repeat(10_000),
         "}".repeat(10_000)
     );

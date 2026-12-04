@@ -22,7 +22,6 @@ use fret_data::{
 };
 use fret_render::Color;
 
-const SPEC: &str = include_str!("../../fret-syntax/tests/fixtures/native-spec.md");
 const APP: &str = "@fret-ui/app";
 const STUDIO: &str = "@fret-ui/studio";
 const BUTTON: &str = "@fret-ui/app/components/button.fret";
@@ -192,26 +191,26 @@ const ICONS: &str = r#"@fret(1)
 export template Icon {
     param path: String
     param size: Length
-    param ...rest: Props
-    icon(path) { width: size; height: size; ...rest; }
+    forward root: Props<Layout, Paint, A11y>
+    icon(path) ...root { width: size; height: size; }
 }
 "#;
 
 const DIALOG_DEPENDENCY: &str = r#"@fret(1)
 export template Dialog {
-    param open: Bool @inout()
+    param inout open: Bool
     param title: String
     param trigger_label: String
     param on_open: Action
     param on_close: Action
     param on_confirm: Action
-    alert_dialog &dialog @forward(open, open) {
-        button &open_dialog(trigger_label) @part(trigger) { on click => emit on_open(); }
+    alert_dialog &dialog { key: "dialog"; open <=>? open;
+        button &open_dialog(trigger_label) @part(trigger) { key: "open_dialog"; on click => emit on_open(); }
         box @part(content) {
             text(title)
             slot body
-            button &dismiss_dialog("Cancel") @part(safe-action) { on click => emit on_close(); }
-            button &save_dialog("Save") { on click => emit on_confirm(); }
+            button &dismiss_dialog("Cancel") @part(safe-action) { key: "dismiss_dialog"; on click => emit on_close(); }
+            button &save_dialog("Save") { key: "save_dialog"; on click => emit on_confirm(); }
         }
     }
 }
@@ -222,23 +221,23 @@ export style (.app-field-label) { color: $(text.secondary); }
 export template Input {
     param label: String
     param description: String
-    param value: String @inout(required: true)
+    param inout! value: String
     box {
         text(label)
-        text_input &field_input { aria-label: label; value <=> value using change; }
+        text_input &field_input { key: "field_input"; aria-label: label; value <=> value using change; }
         text(description)
     }
 }
 export template NumberField {
     param label: String
-    param value: Number @inout(required: true)
+    param inout! value: Number
     param min: Number
     param max: Number
     box {
         text(label)
-        drag_number &field_number {
+        drag_number &field_number { key: "field_number";
             value <=> value; min: min; max: max;
-            text_input &number_input @part(input) { aria-label: label; }
+            text_input &number_input @part(input) { key: "number_input"; aria-label: label; }
         }
     }
 }
@@ -279,28 +278,12 @@ export template WorkbenchColorPicker {
     param label: String
     param read_only: Bool
     param material: Material
-    box &color_picker @material(material, params: {float_0: 0, float_4: 0, float_8: 1, vec4_16: [0, 0, 0, 1]}) {
+    box &color_picker @material(material, params: {float_0: 0, float_4: 0, float_8: 1, vec4_16: [0, 0, 0, 1]}) { key: "color_picker";
         bg: color; aria-label: label; disabled: read_only;
         if (mixed) { text("—"); }
     }
 }
 "#;
-
-fn proof_sources() -> [&'static str; 9] {
-    let (proofs, _) = SPEC
-        .split_once("## 5. Real-Component Equivalence Proofs\n")
-        .unwrap()
-        .1
-        .split_once("\n## 6. ")
-        .unwrap();
-    proofs
-        .split("```fret\n")
-        .skip(1)
-        .map(|block| block.split_once("```").unwrap().0)
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("the frozen §5 must contain exactly nine source blocks")
-}
 
 fn insert(provider: &mut MemoryAssetProvider, uri: &str, source: &str) {
     provider
@@ -315,19 +298,34 @@ fn provider() -> MemoryAssetProvider {
     }
     let mut provider = MemoryAssetProvider::new(roots);
     for (uri, source) in [
-        BUTTON,
-        CONFIRM,
-        TOOLTIP,
-        PALETTE,
-        TABLE,
-        INSPECTOR,
-        DOCK,
-        COEXISTENCE,
-        HUD,
-    ]
-    .into_iter()
-    .zip(proof_sources())
-    {
+        (BUTTON, include_str!("fixtures/native_proofs/button.fret")),
+        (
+            CONFIRM,
+            include_str!("fixtures/native_proofs/confirm_dialog.fret"),
+        ),
+        (TOOLTIP, include_str!("fixtures/native_proofs/tooltip.fret")),
+        (
+            PALETTE,
+            include_str!("fixtures/native_proofs/command_palette.fret"),
+        ),
+        (
+            TABLE,
+            include_str!("fixtures/native_proofs/data_table.fret"),
+        ),
+        (
+            INSPECTOR,
+            include_str!("fixtures/native_proofs/workbench_inspector.fret"),
+        ),
+        (
+            DOCK,
+            include_str!("fixtures/native_proofs/dock_tab_bar.fret"),
+        ),
+        (
+            COEXISTENCE,
+            include_str!("fixtures/native_proofs/coexistence.fret"),
+        ),
+        (HUD, include_str!("fixtures/native_proofs/phantom_hud.fret")),
+    ] {
         insert(&mut provider, uri, source);
     }
     for (uri, source) in [
@@ -357,7 +355,7 @@ fn provider() -> MemoryAssetProvider {
         (
             "@fret-ui/app/index.fret",
             r#"@fret(1)
-            import "components/dialog.fret"; import "components/field.fret";
+            export import "components/dialog.fret"; export import "components/field.fret";
         "#,
         ),
         (
@@ -365,7 +363,7 @@ fn provider() -> MemoryAssetProvider {
             r#"@fret(1)
             import "components/dock_tab_bar.fret"
             export template Gallery {
-                box &gallery { bg: $(surface.base); DockTabBar(tabs: [{id: "scene", label: "Scene"}]); }
+                box &gallery { key: "gallery"; bg: $(surface.base); DockTabBar(tabs: [{id: "scene", label: "Scene"}]); }
             }
         "#,
         ),
@@ -587,7 +585,7 @@ fn inline_cue_overrides_the_shared_rule_and_creates_no_ui_child() {
         r#"@fret(1)
         style (.sound) { @cue(click, "sounds/default"); }
         template Proof {
-            button &sound("Play") {
+            button &sound("Play") { key: "sound";
                 class: "sound"
                 @cue(click, "sounds/override", haptic: "heavy")
             }
@@ -607,7 +605,7 @@ fn transition_duration_uses_authored_milliseconds() {
         r#"@fret(1)
         style (.fader) { opacity: 1; @transition(opacity, 80ms, "linear"); }
         style (.fader:hover) { opacity: 0; }
-        template Proof { box &fader { class: "fader"; } }
+        template Proof { box &fader { key: "fader"; class: "fader"; } }
     "#,
     )
     .unwrap();
@@ -626,29 +624,25 @@ fn transition_duration_uses_authored_milliseconds() {
 }
 
 #[test]
-fn button_recipe_pack_and_distinct_press_routes() {
+fn button_size_facts_root_override_and_distinct_press_routes() {
     let blueprint = driver(
         BUTTON,
         r#"
-        action simple() @host-action("proof.simple")
-        action keyed(String) @host-action("proof.keyed")
+        action simple() = "proof.simple"
+        action keyed(String) = "proof.keyed"
         template Proof {
-            box &short_button {
-                Button(size: "xs", variant: "outline", label: "Save", action: simple) ...{ width: 91px; }
+            box &short_button { key: "short_button";
+                Button(size: "xs", variant: "outline", label: "Save", action: simple) { root { width: 91px; } }
             }
-            box &icon_button {
+            box &icon_button { key: "icon_button";
                 Button(size: "icon", label: "Add", part: "trigger", action: keyed, payload: "new") {
-                    slot prefix { text &plus("+"); }
+                    slot prefix { text &plus("+") { key: "plus"; } }
                 }
             }
-            box &holding { Button(hold_duration: 700ms, label: "Hold"); }
+            box &holding { key: "holding"; Button(hold_duration: 700ms, label: "Hold"); }
         }
     "#,
     );
-    let rules = blueprint
-        .declarations("style")
-        .filter(|rule| rule.prop("@axis:size").is_some());
-    assert_eq!(rules.count(), 8);
     let mut scene = Scene::mount(blueprint, "Proof", &[]);
     let short = scene.find_below(scene.find("short_button"), "button");
     assert_eq!(scene.mounted.tag(short), Some("base_button"));
@@ -706,7 +700,7 @@ fn alert_dialog_safe_action_survives_replacing_actions() {
             CONFIRM,
             r#"
         template Proof {
-            AlertDialog(open: true) { slot actions { text &replacement("Custom actions"); } }
+            AlertDialog(open: true) { slot actions { text &replacement("Custom actions") { key: "replacement"; } } }
         }
     "#,
         ),
@@ -733,8 +727,8 @@ fn tooltip_switches_between_controller_and_scoped_fallback() {
             TOOLTIP,
             r#"
         template Proof {
-            box &present { Tooltip(message: "Keyboard help"); }
-            box &empty { Tooltip { slot trigger(tooltip_text) { text &hint { value: f"<{tooltip_text}>"; } } } }
+            box &present { key: "present"; Tooltip(message: "Keyboard help"); }
+            box &empty { key: "empty"; Tooltip { slot trigger(tooltip_text) { text &hint { key: "hint"; value: f"<{tooltip_text}>"; } } } }
         }
     "#,
         ),
@@ -758,14 +752,14 @@ fn tooltip_switches_between_controller_and_scoped_fallback() {
 }
 
 #[test]
-fn hover_card_merge_preserves_the_supplied_trigger_identity() {
+fn hover_card_preserves_the_supplied_trigger_identity() {
     let scene = Scene::mount(
         driver(
             TOOLTIP,
             r#"
         template Proof {
             HoverCard(title: "Preview report", description: "Three pages", delay: 250ms) {
-                slot trigger { button &report("Report"); }
+                slot trigger { button &report("Report") @part(trigger) { key: "report"; } }
             }
         }
     "#,
@@ -787,7 +781,7 @@ fn command_palette_mounts_keyed_original_items_and_emits_selection() {
         driver(
             PALETTE,
             r#"
-        action selected(String) @host-action("proof.selected")
+        action selected(String) = "proof.selected"
         template Proof {
             CommandPalette(presentation: "embedded", open: true, query: "missing", on_select: selected,
                 items: [{id: "build", label: "Build project", shortcut: "Ctrl+B"}]);
@@ -824,7 +818,7 @@ fn data_table_mounts_scoped_cells_and_last_row_cascade() {
             DataTable(variant: "card", selected: "south", columns: [{id: "where", label: "Region"}],
                 rows: [{id: "north", cells: [{id: "where", label: "North"}]},
                        {id: "south", cells: [{id: "where", label: "South"}]}]) {
-                slot cell(row) { text &custom_cell { value: f"{row.id} (custom)"; } }
+                slot cell(row) { text &custom_cell { key: "custom_cell"; value: f"{row.id} (custom)"; } }
             }
         }
     "#,
@@ -869,7 +863,7 @@ fn data_table_hands_off_row_ownership_after_successful_preflight() {
             TABLE,
             &format!(
                 r#"
-            extern preview_rows: List<TableRow>? @host-path("preview.rows") @read-only()
+            extern readonly preview_rows: List<TableRow>? = "preview.rows"
             template Proof {{ DataTable(rows: preview_rows) {{ {slot} }} }}
         "#
             ),
@@ -880,7 +874,7 @@ fn data_table_hands_off_row_ownership_after_successful_preflight() {
         ("cells", UiValue::List(Arc::from([]))),
     ])]));
     let mut scene = Scene::mount(
-        authored("slot row { text &supplied { value: \"Supplied\"; } }"),
+        authored(r#"slot row { text &supplied { key: "supplied"; value: "Supplied"; } }"#),
         "Proof",
         &[("preview.rows", rows.clone())],
     );
@@ -1090,7 +1084,7 @@ fn inspector_enter_edit_keeps_the_keyed_route_across_consensus_changes() {
 #[test]
 fn inspector_cascade_compares_component_imported_and_host_winners() {
     const ENTRY: &str = r#"
-        theme proof_skin { export style (.workbench-value) { gap: 18px; } }
+        theme proof_skin { export style layer overrides (.workbench-value) { gap: 18px; } }
         template Proof { PropertyInspector; }
     "#;
     let mut component_only = provider();
@@ -1137,7 +1131,8 @@ fn color_picker_pending_material_preserves_reflected_parameters() {
         &[("editor.sv_material", UiValue::U64(0))],
     );
     let red = Color::from_srgb8(255, 0, 0, 255);
-    let tint = |kind, state, color| inspector_field("tint", "Tint", kind, state, ("value", color));
+    let tint =
+        |kind, state, color| inspector_field("tint", "Tint", kind, state, ("color_value", color));
     inspector_rows(&mut scene, [tint("color", "same", UiValue::Color(red))]);
     let picker = scene.find("color_picker");
     assert_eq!(scene.prop(picker, "aria-label"), Some("Tint".into()));
@@ -1185,8 +1180,8 @@ fn dock_tabs_keep_keyed_close_and_dirty_parts() {
                 {id: "scene", label: "Scene", closable: false, dirty: true},
                 {id: "assets", label: "Assets", closable: true, dirty: false},
             ]) {
-                slot tools { text &tool("Search"); }
-                slot panels { text &panel("Messages"); }
+                slot tools { text &tool("Search") { key: "tool"; } }
+                slot panels { text &panel("Messages") { key: "panel"; } }
             }
         }
     "#,

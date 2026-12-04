@@ -129,7 +129,10 @@ fn malformed_typography_literals_fail_analysis_and_mount() {
         ("font-variant-numeric", r#""proportional""#),
     ] {
         for source in [
-            format!(r#"@fret(1); template Main {{ text {{ value: "Label"; {name}: {value} }} }}"#),
+            format!(
+                r#"@fret(1)
+template Main {{ text {{ value: "Label"; {name}: {value} }} }}"#
+            ),
             format!(
                 r#"
 @fret(1)

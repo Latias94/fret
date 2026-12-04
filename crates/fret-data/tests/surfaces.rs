@@ -92,10 +92,13 @@ template Main {
 
 #[test]
 fn default_breakpoint_boundaries_update_the_authored_binding() {
-    let program = parse_blueprint(r#"@fret(1); template Main { text { value: $(env.bp) } }"#)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let program = parse_blueprint(
+        r#"@fret(1)
+template Main { text { value: $(env.bp) } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = program
@@ -125,10 +128,13 @@ fn default_breakpoint_boundaries_update_the_authored_binding() {
 
 #[test]
 fn frame_metrics_preserve_custom_breakpoints_on_each_surface() {
-    let program = parse_blueprint(r#"@fret(1); template Main { text { value: $(env.bp) } }"#)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let program = parse_blueprint(
+        r#"@fret(1)
+template Main { text { value: $(env.bp) } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let viewport = ViewportMetrics::new([600.0, 240.0]);
@@ -222,13 +228,15 @@ fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
                 height: $(env.safe-top)
             }
             if ($(env.bp) == "sm") {
-                box &compact {
+                box {
+                    key: "compact"
                     width: 2px
                     height: 2px
                 }
             }
             if ($(env.high-contrast) == true) {
-                box &contrast {
+                box {
+                    key: "contrast"
                     width: 3px
                     height: 3px
                 }
@@ -687,11 +695,13 @@ fn embedded_root_switches_between_pane_surface_and_intrinsic_constraints() {
     };
     use fret_render::Rect;
 
-    let program =
-        parse_blueprint(r#"@fret(1); template Content { box { width: 44px; height: 28px } }"#)
-            .unwrap()
-            .compile(&[])
-            .unwrap();
+    let program = parse_blueprint(
+        r#"@fret(1)
+template Content { box { width: 44px; height: 28px } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let parent = tree.spawn(

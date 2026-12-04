@@ -2,12 +2,13 @@
 
 mod body;
 mod styles;
+pub(crate) mod types;
 
 use std::sync::Arc;
 
 use fret_syntax::{
     ParseLimits, SyntaxElement, SyntaxKind as K, SyntaxNode, SyntaxToken, TextRange,
-    ast::{AstNode, Expr},
+    ast::{AstNode, DirectiveField, Expr},
 };
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
@@ -55,19 +56,26 @@ fn lower_document(parse: &fret_syntax::Parse, file_id: u32) -> Parsed<UiBlueprin
     let mut lower = Lower {
         file_id,
         actions: FxHashMap::default(),
-        pack: None,
+        module_layer: None,
+        templates: children(&root, K::Template)
+            .filter_map(|node| child(&node, K::Name).map(|name| compact(&name).into()))
+            .collect(),
     };
+    for node in children(&root, K::StandaloneLeaf)
+        .filter(|node| directive_key(node).as_deref() == Some("layer"))
+    {
+        lower
+            .at(&node)
+            .ensure(lower.module_layer.is_none(), "duplicate module layer")?;
+        lower.module_layer = Some(lower.ident(&lower.get(&node, K::DirectivePayload)?, 0)?);
+    }
     let mut signatures = FxHashMap::default();
     for node in children(&root, K::Action) {
         let alias = lower.ident(&node, 1)?;
         let action = lower.action_name(&node, &alias, "host-action")?;
         let payload = child(&node, K::TypeExpr);
         let codec = lower.directive_string(&node, "codec")?;
-        let declared = crate::action_wire::NativeActionSignature::from_syntax(
-            payload.as_ref(),
-            codec.as_deref(),
-        )
-        .map_err(|message| lower.error(&node, message))?;
+        let declared = (payload.as_ref().map(compact), codec);
         if let Some(registered) = signatures.get(&action) {
             lower.at(&node).ensure(
                 *registered == declared,
@@ -98,7 +106,8 @@ fn lower_document(parse: &fret_syntax::Parse, file_id: u32) -> Parsed<UiBlueprin
 struct Lower {
     file_id: u32,
     actions: FxHashMap<SmolStr, (SmolStr, Option<String>)>,
-    pack: Option<SmolStr>,
+    module_layer: Option<SmolStr>,
+    templates: rustc_hash::FxHashSet<SmolStr>,
 }
 
 #[cfg(test)]
@@ -133,9 +142,25 @@ impl Lower {
             .map_err(|error| invalid(span(self.file_id, token.range()), error.to_string()))
     }
 
+    fn field_name(&self, field: &SyntaxNode) -> Parsed<SmolStr> {
+        Ok(compact(&self.get(field, K::SurfaceKey)?).into())
+    }
+
+    fn field_token(&self, field: &SyntaxNode) -> Parsed<SyntaxToken> {
+        need(
+            DirectiveField::cast(field.clone()).and_then(|field| field.value_token()),
+            self.at(field),
+            "missing directive field value",
+        )
+    }
+
     fn action_name(&self, node: &SyntaxNode, alias: &SmolStr, directive: &str) -> Parsed<SmolStr> {
-        self.directive_string(node, directive)
-            .map(|name| name.map_or_else(|| alias.clone(), Into::into))
+        let _ = directive;
+        strings(node)
+            .next()
+            .map(|token| self.string(&token).map(Into::into))
+            .transpose()
+            .map(|name| name.unwrap_or_else(|| alias.clone()))
     }
 
     fn directive_string(&self, node: &SyntaxNode, name: &str) -> Parsed<Option<String>> {
@@ -144,6 +169,21 @@ impl Lower {
             .and_then(|payload| strings(&payload).next())
             .map(|token| self.string(&token))
             .transpose()
+    }
+
+    fn push_source_anchor(&self, anchor: &SyntaxNode, entries: &mut Vec<Entry>) -> Parsed<()> {
+        self.at(anchor).ensure(
+            !entries.iter().any(|entry| entry.field() == "@anchor"),
+            "duplicate source anchor attachment",
+        )?;
+        let payload = self.get(anchor, K::DirectivePayload)?;
+        let label = need(
+            strings(&payload).next(),
+            self.at(anchor),
+            "missing source anchor",
+        )?;
+        entries.push(self.literal(anchor, Some("@anchor"), self.string(&label)?));
+        Ok(())
     }
 
     fn node(
@@ -204,7 +244,7 @@ impl Lower {
         out: &mut Vec<Node>,
         layer: Option<&str>,
     ) -> Parsed<()> {
-        let declaration = match node.kind() {
+        let mut declaration = match node.kind() {
             K::Import => {
                 let asset = need(strings(node).next(), self.at(node), "missing import path")?;
                 let reference = AssetRef::new(&self.string(&asset)?)
@@ -213,34 +253,87 @@ impl Lower {
                     span: span(self.file_id, asset.range()),
                     ..self.entry(node, None, PropExpr::Asset(reference))
                 }];
-                if let Some(alias) = tokens(node).filter(|token| token.kind() == K::Ident).nth(2) {
-                    entries.push(self.literal(node, Some("as"), alias.text()));
+                if let Some(alias) = tokens(node).skip_while(|token| token.text() != "as").nth(1) {
+                    let mut entry = self.literal(node, Some("as"), alias.text());
+                    entry.span = span(self.file_id, alias.range());
+                    entries.push(entry);
                 }
                 self.node(node, "import", entries, Vec::new())
             }
             K::Template => {
                 let name = compact(&self.get(node, K::Name)?);
                 let body: Vec<_> = items(node).collect();
-                self.pack = None;
-                let params: Vec<_> = body.iter().filter(|item| item.kind() == K::Param).collect();
-                for (index, param) in params.iter().enumerate() {
-                    if has_token(param, K::Ellipsis) {
-                        self.at(param).ensure(
-                            self.pack.is_none() && index + 1 == params.len(),
-                            "Props pack must be the last and only pack parameter",
-                        )?;
-                        self.pack = Some(self.ident(param, 1)?);
-                    }
-                }
                 let mut entries = vec![self.literal(node, None, name)];
-                if let Some(pack) = &self.pack {
-                    entries.push(self.literal(node, Some("@props-pack"), pack.clone()));
+                for forward in children(node, K::Forward) {
+                    self.at(&forward).ensure(
+                        !entries.iter().any(|entry| entry.field() == "@props-pack"),
+                        "duplicate root grant",
+                    )?;
+                    entries.push(
+                        self.literal(
+                            &forward,
+                            Some("@props-pack"),
+                            tokens(&forward)
+                                .filter(|t| t.kind() == K::Ident)
+                                .skip(3)
+                                .map(|t| t.text().to_owned())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        ),
+                    );
                 }
                 let output = self.body(&body, false)?;
-                self.pack = None;
                 self.node(node, "template", entries, output)
             }
-            K::State | K::Computed | K::Extern | K::Action => self.value_declaration(node)?,
+            K::State | K::Computed | K::Extern | K::Action => {
+                out.push(self.value_declaration(node)?);
+                return Ok(());
+            }
+            K::Enum | K::Struct => {
+                let mut members = Vec::new();
+                for member in node
+                    .children()
+                    .filter(|item| matches!(item.kind(), K::EnumCase | K::Field))
+                {
+                    let name = self.ident(&member, 0)?;
+                    let mut entries = vec![self.literal(&member, None, name)];
+                    if let Some(ty) = child(&member, K::TypeExpr) {
+                        entries.push(self.literal(&ty, Some("@type"), compact(&ty)));
+                    }
+                    if let Some(default) = expressions(&member).next() {
+                        entries.push(self.value(&default, Some("default"))?);
+                    }
+                    members.push(self.node(&member, "@member", entries, Vec::new()));
+                }
+                self.node(
+                    node,
+                    if node.kind() == K::Enum {
+                        "@enum"
+                    } else {
+                        "@struct"
+                    },
+                    vec![self.literal(node, None, compact(&self.get(node, K::Name)?))],
+                    members,
+                )
+            }
+            K::StandaloneBlock if directive_key(node).as_deref() == Some("style-facts") => {
+                let facts = children(node, K::StyleFact)
+                    .map(|fact| {
+                        let name = compact(&self.get(&fact, K::SurfaceKey)?);
+                        let ty = self.get(&fact, K::TypeExpr)?;
+                        Ok(self.node(
+                            &fact,
+                            "@fact-declaration",
+                            vec![
+                                self.literal(&fact, None, name),
+                                self.literal(&ty, Some("@type"), compact(&ty)),
+                            ],
+                            Vec::new(),
+                        ))
+                    })
+                    .collect::<Parsed<_>>()?;
+                self.node(node, "@style-facts", Vec::new(), facts)
+            }
             K::LayerBlock => {
                 let name = self.ident(node, 1)?;
                 for item in items(node) {
@@ -248,8 +341,7 @@ impl Lower {
                 }
                 return Ok(());
             }
-            K::Recipe => return self.recipe(node, out, layer),
-            K::SharedStyle => self.style(node, layer, &[], false)?,
+            K::SharedStyle => return self.style(node, layer, out),
             K::Theme => {
                 let offset = usize::from(
                     tokens(node)
@@ -261,24 +353,12 @@ impl Lower {
                 if let Some(theme) = directive(node, "theme") {
                     let payload = self.get(&theme, K::DirectivePayload)?;
                     let field = self.get(&payload, K::DirectiveField)?;
-                    if self.ident(&field, 0)? == "palette" {
-                        let palette = need(
-                            strings(&field).next(),
-                            self.at(&field),
-                            "missing theme palette",
-                        )?;
-                        entries.push(self.literal(
-                            &field,
-                            Some("color-scheme"),
-                            self.string(&palette)?,
-                        ));
-                    } else {
-                        entries.push(self.literal(
-                            &field,
-                            Some("high-contrast"),
-                            self.ident(&field, 1)? == "true",
-                        ));
-                    }
+                    let property = match self.field_name(&field)?.as_str() {
+                        "palette" => "color-scheme",
+                        "contrast" => "high-contrast",
+                        _ => return Err(self.error(&field, "unknown theme classification")),
+                    };
+                    entries.push(self.field_entry(&field, property)?);
                 }
                 let mut output = Vec::new();
                 for item in items(node) {
@@ -291,16 +371,38 @@ impl Lower {
             K::StandaloneBlock if directive_key(node).as_deref() == Some("tokens") => {
                 self.token_block(node)?
             }
-            K::StandaloneLeaf if directive_key(node).as_deref() == Some("story") => return Ok(()),
+            K::StandaloneLeaf
+                if matches!(directive_key(node).as_deref(), Some("story" | "layer")) =>
+            {
+                return Ok(());
+            }
             _ => return Err(self.error(node, "unsupported Native declaration")),
         };
+        let mut anchors = children(node, K::DirectiveAttachment)
+            .filter(|attachment| directive_key(attachment).as_deref() == Some("anchor"))
+            .peekable();
+        if anchors.peek().is_some() {
+            let mut entries = declaration.entries.to_vec();
+            for anchor in anchors {
+                self.push_source_anchor(&anchor, &mut entries)?;
+            }
+            declaration.entries = entries.into();
+        }
         out.push(declaration);
         Ok(())
     }
 
     fn value_declaration(&self, node: &SyntaxNode) -> Parsed<Node> {
         let tag = self.ident(node, 0)?;
-        let alias = self.ident(node, 1)?;
+        let alias = need(
+            tokens(node)
+                .filter(|token| token.kind() == K::Ident)
+                .skip(1)
+                .find(|token| !matches!(token.text(), "readonly" | "secret" | "inout"))
+                .map(|token| SmolStr::new(token.text())),
+            self.at(node),
+            "missing declaration name",
+        )?;
         let name = match tag.as_str() {
             "extern" => self.action_name(node, &alias, "host-path")?,
             "action" => self.action_name(node, &alias, "host-action")?,
@@ -311,28 +413,12 @@ impl Lower {
             entries[0].annotation = Some(alias.clone());
         }
         let ty = child(node, K::TypeExpr);
-        if tag == "action"
-            && let Some(ty) = &ty
-        {
-            entries.push(self.literal(ty, Some("@payload"), compact(ty)));
+        if let Some(ty) = &ty {
+            entries.push(self.literal(ty, Some("@type"), compact(ty)));
         }
         if matches!(tag.as_str(), "extern" | "action")
             && let Some(codec) = self.directive_string(node, "codec")?
         {
-            if tag == "extern" {
-                let resolved = need(
-                    crate::action_wire::NativeCodec::named(&codec),
-                    self.at(node),
-                    "unknown Native codec",
-                )?;
-                let kind = ty.as_ref().and_then(|ty| {
-                    crate::ValueKind::named(value_type(&compact(ty)).trim_end_matches('?'))
-                });
-                self.at(node).ensure(
-                    kind == Some(resolved.kind()),
-                    "Native codec is incompatible with the declared type",
-                )?;
-            }
             entries.push(self.literal(node, Some("@codec"), codec));
         }
         let expression = expressions(node).next();
@@ -346,70 +432,40 @@ impl Lower {
             {
                 entry.value = PropExpr::Literal(UiValue::F64(value as f64));
             }
-            if tag == "computed" && matches!(entry.value, PropExpr::Literal(_)) {
+            if matches!(tag.as_str(), "computed" | "out")
+                && matches!(entry.value, PropExpr::Literal(_))
+            {
                 entry.value = PropExpr::NativeExpression(expr.text().into());
             }
             entries.push(entry);
         }
-        if let Some(ty) = ty {
-            let text = compact(&ty);
-            if matches!(tag.as_str(), "param" | "state" | "computed") {
-                entries.push(self.literal(&ty, Some("type"), value_type(&text)));
-            } else if tag == "extern" {
-                entries.push(self.literal(&ty, None, value_type(&text).trim_end_matches('?')));
-                if text.ends_with('?') {
-                    entries.push(self.literal(&ty, Some("@nullable"), true));
-                }
-            }
-        }
         if tag == "param" && expression.is_none() {
             entries.push(self.literal(node, Some("required"), true));
         }
-        if directive(node, "read-only").is_some() {
-            entries.push(self.literal(node, Some("read-only"), true));
+        if tag == "extern" {
+            for (modifier, field) in [("readonly", "read-only"), ("secret", "@secret")] {
+                if tokens(node).any(|token| token.text() == modifier) {
+                    entries.push(self.literal(node, Some(field), true));
+                }
+            }
         }
-        if tag == "param"
-            && let Some(inout) = directive(node, "inout")
-        {
-            entries.push(self.literal(&inout, Some("inout"), true));
-            if child(&self.get(&inout, K::DirectivePayload)?, K::DirectiveField)
-                .is_some_and(|field| tokens(&field).any(|token| token.text() == "true"))
-            {
-                self.at(&inout).ensure(
+        if tag == "param" && tokens(node).any(|token| token.text() == "inout") {
+            entries.push(self.literal(node, Some("inout"), true));
+            if has_token(node, K::Bang) {
+                self.at(node).ensure(
                     expression.is_none(),
                     "required write route cannot have a default",
                 )?;
-                entries.push(self.literal(&inout, Some("inout-required"), true));
+                entries.push(self.literal(node, Some("inout-required"), true));
             }
+        }
+        for anchor in children(node, K::DirectiveAttachment)
+            .filter(|attachment| directive_key(attachment).as_deref() == Some("anchor"))
+        {
+            self.push_source_anchor(&anchor, &mut entries)?;
         }
         Ok(self.node(node, tag, entries, Vec::new()))
     }
-}
-
-pub(crate) fn value_type(name: &str) -> String {
-    let (base, suffix) = name
-        .strip_suffix('?')
-        .map_or((name, ""), |base| (base, "?"));
-    let kind = match base.split('<').next().unwrap_or(base) {
-        "Bool" => "bool",
-        "Int" => "int",
-        "u64" => "u64",
-        "Number" | "Angle" | "Duration" => "float",
-        "Action" => "action",
-        "String" | "Enum" | "Filter" | "Role" | "PartName" | "NodeRef" => "string",
-        "Length" => "length",
-        "Color" => "color",
-        "Vec2" => "vec2",
-        "Vec3" => "vec3",
-        "Vec4" => "vec4",
-        "Texture" => "texture",
-        "List" => "list",
-        "Map" => "object",
-        "Value" | "RowKey" => "any",
-        "Material" => "int",
-        _ => "object",
-    };
-    format!("{kind}{suffix}")
 }
 
 fn children(node: &SyntaxNode, kind: K) -> impl Iterator<Item = SyntaxNode> + '_ {
@@ -431,12 +487,17 @@ fn items(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
                 | K::Computed
                 | K::Action
                 | K::Param
+                | K::Forward
+                | K::Out
+                | K::Let
+                | K::Event
+                | K::Choreo
+                | K::RootBlock
+                | K::NestedStyle
                 | K::Theme
                 | K::LayerBlock
                 | K::SharedStyle
                 | K::InlineStyle
-                | K::Recipe
-                | K::RecipeCase
                 | K::Keyframes
                 | K::Frame
                 | K::Keymap
@@ -452,7 +513,6 @@ fn items(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
                 | K::CommandContext
                 | K::ContextEntry
                 | K::On
-                | K::PackSpread
                 | K::StandaloneBlock
                 | K::StandaloneLeaf
                 | K::SetOp

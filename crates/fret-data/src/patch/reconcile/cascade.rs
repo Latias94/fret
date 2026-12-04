@@ -104,6 +104,7 @@ impl MountedBlueprint {
                     .props
                     .iter()
                     .chain(&mounted.active)
+                    .filter(|Property(name, ..)| !name.starts_with("@fact:"))
                     .map(|property| (property, (None, None, (0, 0, 0)), true)),
             );
         let shorthands: BTreeSet<_> = declarations
@@ -207,6 +208,7 @@ fn private_selector_inputs(
     let explicit = node.props.iter().any(|Property(name, value, _)| {
         (matches!(name.as_str(), "class" | "@caller-class" | "part")
             || name.starts_with("class:")
+            || name.starts_with("@fact:")
             || mount.program.selector_attrs.contains(name)
             || name == "direction" && mount.program.rtl_rules)
             && reads_private(value)

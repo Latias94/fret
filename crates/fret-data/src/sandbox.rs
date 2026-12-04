@@ -24,7 +24,7 @@ use std::{fmt, ops::BitOr, sync::Arc};
 data_records! {
     [Clone, Copy, PartialEq, Eq] pub enum SandboxLimit {
         Nodes, Depth, ForItems, Bindings, Computed, ExprOps, StringBytes, PatchOpsPerBatch, EventOps,
-        StyleRules, Keyframes,
+        StyleRules, Keyframes, AttributeOwners,
     }
     /// Bounds source nodes and entries, expanded visits, expression work, and individual strings.
     [Clone, Copy, PartialEq, Eq] pub struct SandboxLimits {
@@ -35,6 +35,8 @@ data_records! {
         pub max_style_rules: usize,
         /// Total authored `at` stops across all keyframe timelines.
         pub max_keyframes: usize,
+        /// Maximum number of nodes with private style fact contributions.
+        pub max_attribute_owners: usize,
     }
     #[non_exhaustive]
     [Clone, PartialEq, Eq] pub enum ValidationKind {
@@ -56,6 +58,7 @@ data_records! {
     }
     [Clone, PartialEq, Eq, Serialize, Deserialize] pub enum NodeAddress {
         Template(SmolStr), Key(SmolStr), SourceSpan(#[serde(with = "SourceSpanWire")] Span),
+        Anchor { file_id: u32, name: SmolStr },
     }
     #[non_exhaustive]
     [Clone, PartialEq, Serialize, Deserialize] pub enum PatchOp {
@@ -114,7 +117,7 @@ impl Default for SandboxLimits {
         fn default() -> Self = Self {
             max_nodes: 4096, max_depth: 64, max_for_items: 512, max_bindings: 4096,
             max_computed: 128, max_expr_ops: 128, max_string_bytes: 16 * 1024, max_patch_ops_per_batch: 128, max_event_ops: 32,
-            max_style_rules: 256, max_keyframes: 256,
+            max_style_rules: 256, max_keyframes: 256, max_attribute_owners: 4096,
         };
     }
 }
@@ -128,6 +131,7 @@ impl SandboxLimits {
                 SandboxLimit::StringBytes => self.max_string_bytes, SandboxLimit::PatchOpsPerBatch => self.max_patch_ops_per_batch,
                 SandboxLimit::EventOps => self.max_event_ops,
                 SandboxLimit::StyleRules => self.max_style_rules, SandboxLimit::Keyframes => self.max_keyframes,
+                SandboxLimit::AttributeOwners => self.max_attribute_owners,
             };
             (count <= limit).then_some(()).ok_or_else(|| kind.issue(limit, span))
         };
@@ -491,13 +495,14 @@ impl Sandbox {
             self.namespace.contains(name).then_some(())?;
             self.policy.action_prompts.matching(name, '.').map(SmolStr::as_str)
         };
-        pub(crate) fn validate_source(&self, source: &UiBlueprint, custom_tags: &[CustomTagSpec]) -> Checked<()> = {
+        pub(crate) fn validate_source(&self, source: &UiBlueprint, custom_tags: &[CustomTagSpec],
+            resolved: Option<&dyn Fn(&Node) -> bool>) -> Checked<()> = {
             let policy = &self.policy;
             let computed = source.declarations("computed").count();
             policy.limits.check(SandboxLimit::Computed, computed, Span::default())?;
             Scan {
-                limits: policy.limits, tags: policy.allowed_tags, custom_tags,
-                nodes: 0, bindings: 0, styles: 0, keyframes: 0,
+                limits: policy.limits, tags: policy.allowed_tags, custom_tags, source_is_native: source.native, resolved,
+                nodes: 0, bindings: 0, styles: 0, keyframes: 0, attribute_owners: 0,
             }.nodes(&source.declarations, 1, ScanScope::File)
         };
         pub(crate) fn validate_module(&self, module: &CompiledModule, store: &DataStore, template: &str) -> Checked<()> = {
@@ -548,10 +553,13 @@ struct Scan<'a> {
     limits: SandboxLimits,
     tags: SandboxTags,
     custom_tags: &'a [CustomTagSpec],
+    source_is_native: bool,
+    resolved: Option<&'a dyn Fn(&Node) -> bool>,
     nodes: usize,
     bindings: usize,
     styles: usize,
     keyframes: usize,
+    attribute_owners: usize,
 }
 
 impl Scan<'_> {
@@ -560,6 +568,15 @@ impl Scan<'_> {
             let span = node.span;
             self.visit(1 + node.entries.len(), depth, span)?;
             self.string(&node.tag, span)?;
+            if node
+                .entries
+                .iter()
+                .any(|entry| entry.field().starts_with("@fact:"))
+            {
+                self.attribute_owners += 1;
+                self.limits
+                    .check(SandboxLimit::AttributeOwners, self.attribute_owners, span)?;
+            }
             let children = self.declaration(node, scope)?;
             for entry in node.entries.iter() {
                 self.entry(entry, depth)?;
@@ -597,10 +614,19 @@ impl Scan<'_> {
                     .check(SandboxLimit::Keyframes, self.keyframes, span)?;
                 Other
             }
-            (Template, "on" | "tokens" | "state" | "param") => Other,
+            (
+                Template,
+                "on" | "tokens" | "state" | "param" | "computed" | "out" | "let" | "event"
+                | "@root" | "@choreography",
+            ) => Other,
+            (Template, "match-arm") => Template,
             (Template, tag) => {
                 if !is_flow(tag) {
-                    self.require_tag(tag, span)?;
+                    if !self.source_is_native
+                        || self.resolved.is_some_and(|resolved| !resolved(node))
+                    {
+                        self.require_tag(tag, span)?;
+                    }
                     if node
                         .entries
                         .iter()
@@ -825,7 +851,10 @@ accessors! {
                         && node.tag == "template"
                         && source.qualified(node)?.as_ref() == name.as_str()
                 }
-                NodeAddress::Key(name) => !declaration && node.key() == Some(name),
+                NodeAddress::Key(name) => !declaration && if source.native {
+                    node.text("key").filter(|_| node.tag != "for") == Some(name)
+                } else { node.key() == Some(name) },
+                NodeAddress::Anchor { file_id, name } => node.span.file_id == *file_id && node.text("@anchor") == Some(name),
                 NodeAddress::SourceSpan(span) => !declaration && *span == node.span,
             };
             if matches && found.replace(path.clone()).is_some() {

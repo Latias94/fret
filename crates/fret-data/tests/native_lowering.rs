@@ -6,8 +6,7 @@ use fret_data::{
 
 #[test]
 fn native_document_keeps_literal_strings_and_utf8_spans() {
-    let source =
-        "@fret(1)\n// 東京\ntemplate Main { text &label { value: \"{literal} $money\"; } }";
+    let source = "@fret(1)\n// 東京\ntemplate Main { text &label { key: \"label\"; value: \"{literal} $money\"; } }";
     let blueprint = parse_native_blueprint_with_file_id(source, 17).unwrap();
     let authored = &blueprint.declarations[0].children[0];
     assert_eq!(authored.span.file_id, 17);
@@ -24,17 +23,17 @@ fn native_document_keeps_literal_strings_and_utf8_spans() {
 }
 
 #[test]
-fn sparse_recipes_emit_only_authored_rules_and_expand_inline_padding() {
+fn nested_predicates_emit_only_authored_rules_and_expand_inline_padding() {
     let blueprint = parse_native_blueprint(
         r#"
 @fret(1)
 layer components {
-    recipe Sizes(size: ["xs", "sm", "lg"], tone: ["cool", "warm"]) {
-        (size: "xs") { style (.pill) { padding-inline: 3px; } }
-        (tone: "warm") { style (.pill) { opacity: 0.5; } }
+    style (.pill) {
+        .compact { padding-inline: 3px; }
+        .warm { opacity: 0.5; }
     }
 }
-template Main { box { class: "pill"; size: "xs"; tone: "warm"; } }
+template Main { box { class: "pill compact warm"; } }
 "#,
     )
     .unwrap();
@@ -56,9 +55,9 @@ fn native_document_rejects_legacy_source_and_unknown_versions() {
 fn public_parts_forward_only_through_the_named_callee() {
     let source = r#"@fret(1)
 style (Outer::part(button)) { opacity: 0.25; }
-template Leaf { box &endpoint @part(private) @export-part(inner = private, cardinality: one); }
-template Middle { Leaf @export-part(middle = inner, cardinality: one); }
-template Outer { Middle @export-part(button = middle, cardinality: one); }
+template Leaf { box &endpoint @part(private) export @part(inner); }
+template Middle { Leaf export @part(middle = inner); }
+template Outer { Middle export @part(button = middle); }
 template Main { Outer; Leaf &other; }
 "#;
     let blueprint = parse_native_blueprint(source).unwrap();
@@ -80,14 +79,14 @@ template Main { Outer; Leaf &other; }
         ),
         (
             source.replace(
-                "inner = private, cardinality: one",
-                "inner = private, cardinality: optional",
+                "Leaf export @part(middle = inner);",
+                "Leaf export @part(middle = inner); Leaf export @part(middle = inner);",
             ),
-            "cannot satisfy cardinality one",
+            "duplicate",
         ),
         (
-            source.replace("inner = private", "inner = missing"),
-            "this node's private part",
+            source.replace("export @part(inner);", "export @part(inner = missing);"),
+            "direct public endpoint cannot forward",
         ),
     ] {
         let error = parse_native_blueprint(&invalid)
@@ -104,9 +103,9 @@ fn optional_public_endpoint_tracks_the_active_branch() {
 state shown: Bool = false
 style (Outer::part(title)) { opacity: 0.25; }
 template Leaf {
-    if (shown) { box &label @part(private) @export-part(label = private, cardinality: optional); }
+    if (shown) { box &label @part(private) export @part(label) { key: "label" } }
 }
-template Outer { Leaf @export-part(title = label, cardinality: optional); }
+template Outer { Leaf export @part(title = label); }
 template Main { Outer; }
 "#;
     let mut tree = UiTree::new();
@@ -146,8 +145,8 @@ action typed(String)
 state payload: String? = null
 state edited: Bool = false
 template Main {
-    button &valid { on click => { emit absent(); emit nullable(null); } }
-    button &invalid { on click => { set edited = true; emit absent(); emit typed(payload); } }
+    button &valid { key: "valid"; on click => { emit absent(); emit nullable(null); } }
+    button &invalid { key: "invalid"; on click => { set edited = true; emit absent(); emit typed(payload); } }
 }
 "#,
     )
@@ -190,8 +189,8 @@ template Main {
 #[test]
 fn incompatible_action_aliases_and_host_read_after_write_are_rejected() {
     let alias = r#"@fret(1)
-action empty() @host-action("shared")
-action payload(String?) @host-action("shared")
+action empty() = "shared"
+action payload(String?) = "shared"
 template Main { box; }
 "#;
     assert!(
@@ -201,8 +200,8 @@ template Main { box; }
             .contains("incompatible signatures")
     );
     let codec_alias = r#"@fret(1)
-action px(Length) @host-action("shared") @codec("logical-px")
-action text(Length) @host-action("shared") @codec("length-text")
+action px(Length) = "shared" @codec("logical-px")
+action text(Length) = "shared" @codec("length-text")
 template Main { box; }
 "#;
     assert!(
@@ -212,8 +211,8 @@ template Main { box; }
             .contains("incompatible signatures")
     );
     let read = r#"@fret(1)
-extern first: String @host-path("host.value")
-extern second: String @host-path("host.value")
+extern first: String = "host.value"
+extern second: String = "host.value"
 action report(String)
 template Main {
     button { on click => { emit write_intent(first, "new"); emit report(second); } }
@@ -253,14 +252,13 @@ fn known_action_payload_mismatches_fail_before_mount() {
 }
 
 #[test]
-fn native_merge_slot_collects_default_properties_and_extracts_static_assets() {
+fn native_fragment_slot_keeps_default_properties_and_extracts_static_assets() {
     let source = r#"
 @fret(1)
 template Wrapper {
     box {
-        slot trigger(merge: true) {
-            height: 32px
-            button { label: "Fallback" }
+        slot trigger {
+            button { label: "Fallback"; height: 32px; }
         }
     }
 }

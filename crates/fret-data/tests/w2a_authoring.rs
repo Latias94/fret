@@ -15,7 +15,7 @@ style (&panel) {
     blend-mode: "darken"
     clip-path: "polygon(0% 25%, 25% 0%, 75% 0%, 100% 25%, 100% 75%, 75% 100%, 25% 100%, 0% 75%)"
 }
-style (&pass) {
+style (.pass) {
     blend-mode: "dst-in"
 }
 style (viewport) {
@@ -23,17 +23,19 @@ style (viewport) {
 }
 template Pass {
     param number: Int
-    param ...rest: Props
-    render_slot &pass ...rest {
+    forward root: Props<Paint>
+    render_slot ...root {
+        key: "pass"
+        class: "pass"
         id: number
     }
 }
 template Depth {
-    param ...rest: Props
-    box ...rest
+    forward root: Props<Layout, Paint>
+    box ...root
 }
 template Main {
-    box &panel
+    box &panel { key: "panel" }
     box {
         blend-mode: "lighten"
         clip-path: "none"
@@ -41,13 +43,17 @@ template Main {
     box {
         blend-mode: "subtract"
     }
-    Pass &instance(number: 4294967295) ...{ clip-path: "polygon(0px 0px, 90px 0px, 0px 60px)" }
+    Pass &instance(number: 4294967295) { root { clip-path: "polygon(0px 0px, 90px 0px, 0px 60px)" } }
     render_slot {
         id: 4294967295
     }
-    host_slot &overlay
+    host_slot { id: "overlay"; key: "overlay"; }
     viewport &scene
-    Depth() ...{ skew-x: "30deg"; skew-y: -0.25; rotate-x: "0.3rad"; rotate-y: 0.4; translate-z: "-16px"; perspective: "650px" }
+    Depth() {
+        root {
+            skew-x: "30deg"; skew-y: -0.25; rotate-x: "0.3rad"; rotate-y: 0.4; translate-z: "-16px"; perspective: "650px"
+        }
+    }
 }
     "#;
     let mut tree = UiTree::new();
@@ -144,7 +150,7 @@ fn w2a_reactive_values_apply_and_invalid_updates_do_not_replace_them() {
             @transition(rotate-y, 1000.0ms, "linear")
         }
         template Main {
-            render_slot &pass {
+            render_slot {
                 class: skin
                 id: slot
                 blend-mode: blend
@@ -294,7 +300,7 @@ fn w2a_invalid_values_produce_source_diagnostics() {
         ("box { translate-z: \"50%\" }", "`translate-z`"),
         ("box { perspective: \"4vw\" }", "`perspective`"),
     ] {
-        let source = parse_blueprint(&format!("@fret(1); template Main {{ {element} }}")).unwrap();
+        let source = parse_blueprint(&format!("@fret(1)\ntemplate Main {{ {element} }}")).unwrap();
         let error = mount_blueprint(
             &mut UiTree::new(),
             &mut DataStore::new(),

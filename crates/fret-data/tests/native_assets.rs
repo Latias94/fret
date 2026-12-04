@@ -5,6 +5,7 @@ use fret_data::asset::{
     MemoryAssetProvider, PackageRootError, PackageRoots, load_native_blueprint,
     load_native_blueprint_with_policy, load_native_blueprint_with_sources,
 };
+use fret_data::patch::CustomTagSpec;
 use fret_data::{SandboxPolicy, SourceStore, UiBlueprint};
 use fret_syntax::ParseLimits;
 
@@ -55,6 +56,47 @@ fn ready(outcome: LoadOutcome) -> UiBlueprint {
 }
 
 #[test]
+fn exported_imports_preserve_both_alias_forms() {
+    let mut provider = Provider::default();
+    provider.insert(
+        "root.fret",
+        r#"@fret(1)
+import "barrel.fret" as kit
+template Main { kit::Card; kit::detail::Card; }
+"#,
+    );
+    provider.insert(
+        "barrel.fret",
+        r#"@fret(1)
+export import "card.fret"
+export import "card.fret" as detail
+"#,
+    );
+    provider.insert(
+        "card.fret",
+        r#"@fret(1)
+@tokens { message: "from card" }
+export template Card { text($(message)); }
+"#,
+    );
+    let blueprint =
+        ready(load_native_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap()).unwrap());
+    let mut tree = fret_core::UiTree::new();
+    let mut store = fret_data::DataStore::new();
+    let mounted =
+        fret_data::patch::mount_blueprint(&mut tree, &mut store, blueprint, "Main", None).unwrap();
+    let [first, second] = tree.children(mounted.root()) else {
+        panic!("expected both re-exported instances");
+    };
+    for node in [*first, *second] {
+        assert_eq!(
+            tree.kind(node),
+            Some(&fret_core::NodeKind::Text("from card".into()))
+        );
+    }
+}
+
+#[test]
 fn unaliased_imports_keep_private_state_and_computed_paths_separate() {
     let mut provider = Provider::default();
     provider.insert(
@@ -66,7 +108,7 @@ fn unaliased_imports_keep_private_state_and_computed_paths_separate() {
         r#"@fret(1)
 state count: Int = 0
 computed label: String = f"{count}"
-export template First { button &first { value: label; on click => set count = count + 1; } }
+export template First { button { key: "first"; value: label; on click => set count = count + 1; } }
 "#,
     );
     provider.insert(
@@ -74,7 +116,7 @@ export template First { button &first { value: label; on click => set count = co
         r#"@fret(1)
 state count: Int = 0
 computed label: String = f"{count}"
-export template Second { button &second { value: label; on click => set count = count + 2; } }
+export template Second { button { key: "second"; value: label; on click => set count = count + 2; } }
 "#,
     );
     let uri = AssetUri::new("root.fret").unwrap();
@@ -118,7 +160,7 @@ template Main { ui::Leaf; }
         "leaf.fret",
         r#"@fret(1)
 export template Leaf {
-    box &title @part(private) @export-part(title = private, cardinality: one) { class: "leaf"; }
+    box @part(private) export @part(title) { key: "title"; class: "leaf"; }
 }
 "#,
     );
@@ -368,9 +410,12 @@ fn private_symbols_in_other_files_do_not_collide_with_exports() {
 fn a_template_cannot_claim_a_registered_tag_name() {
     let mut provider = Provider::default();
     provider.insert("root.fret", "@fret(1)\nimport \"lib.fret\" as library\n");
-    provider.insert("lib.fret", "@fret(1)\nexport template box {}\n");
-    let error =
-        load_native_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap()).unwrap_err();
+    provider.insert("lib.fret", "@fret(1)\nexport template Meter {}\n");
+    let tags = [CustomTagSpec::new("Meter", &[])];
+    let error = AssetLoader::new(&mut provider, &mut SourceStore::default())
+        .with_custom_tags(&tags)
+        .load_native(&AssetUri::new("root.fret").unwrap())
+        .unwrap_err();
     assert!(error.message.contains("collides with a registered tag"));
     assert_eq!(error.diagnostics[0].uri.as_deref(), Some("lib.fret"));
 }

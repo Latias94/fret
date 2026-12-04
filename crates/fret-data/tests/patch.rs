@@ -40,7 +40,8 @@ const TRACK_CHANGES: MountOptions = MountOptions {
 fn typed_key_mismatch_and_retired_mount_reject_without_modifying_the_store() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = r#"@fret(1); extern count: Int @host-path("count"); template Main { text { value: count } }"#;
+    let source = r#"@fret(1)
+extern count: Int = "count"; template Main { text { value: count } }"#;
     let mut mounted = mount_blueprint(
         &mut tree,
         &mut store,
@@ -65,7 +66,8 @@ fn typed_key_mismatch_and_retired_mount_reject_without_modifying_the_store() {
             .contains("no longer exists")
     );
     let replacement = parse_blueprint(
-        r#"@fret(1); state pending: Int = 7; template Main { text { value: "replacement" } }"#,
+        r#"@fret(1)
+state pending: Int = 7; template Main { text { value: "replacement" } }"#,
     )
     .unwrap();
     assert!(patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).is_err());
@@ -174,6 +176,7 @@ fn template_argument_updates_only_through_its_leaf_binding() {
         @fret(1)
 
         template Card {
+            param caption: Int
             text {
                 value: caption * 3
             }
@@ -270,6 +273,8 @@ fn row_constants_do_not_register_dead_bindings() {
         @fret(1)
 
         template Card {
+            param index: Int
+            param label: String
             text_input {
                 value: f"{index * 2}: {label}"
             }
@@ -331,6 +336,7 @@ fn keyed_flow_and_slot_projection_preserve_identity_after_reorder() {
         @fret(1)
 
         template Card {
+            param row: String
             box {
                 slot title
             }
@@ -341,6 +347,7 @@ fn keyed_flow_and_slot_projection_preserve_identity_after_reorder() {
                     Card(row: "shadow") {
                         slot title {
                             text &title {
+                                key: "title"
                                 value: row.label
                                 focusable: true
                             }
@@ -384,16 +391,17 @@ fn distinct_branches_have_distinct_identities_and_use_literals_follow_the_destin
         @fret(1)
 
         template Card {
+            param width: String
             text &label {
                 width: width
                 value: width
             }
         }
         template Main {
-            if (show) @branch("wide") {
+            if (show) @key("wide") {
                 Card(width: "50%")
             }
-            if (!show) @branch("narrow") {
+            if (!show) @key("narrow") {
                 Card(width: "25%")
             }
         }
@@ -422,9 +430,9 @@ fn sibling_flow_ids_are_unique_even_in_inactive_branches_and_distinct_templates(
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     for body in [
-        r#"if (false) @branch("duplicate") { text &a } if (true) @branch("duplicate") { text &b }"#,
+        r#"if (false) @key("duplicate") { text &a } if (true) @key("duplicate") { text &b }"#,
         "A &duplicate; B &duplicate;",
-        r#"if (false) @branch("duplicate") { text &a } B &duplicate;"#,
+        r#"if (false) @key("duplicate") { text &a } B &duplicate;"#,
     ] {
         let source = format!(
             r"
@@ -464,12 +472,13 @@ fn changing_a_keyed_slots_name_replaces_its_projected_identity() {
 @fret(1)
 
 template Card {{
-    slot {name} @branch("projection")
+    slot {name} @key("projection")
 }}
 template Main {{
     Card &card() {{
         slot {name} {{
             text_input &label {{
+                key: "label"
                 value: "{name}"
             }}
         }}
@@ -513,6 +522,7 @@ fn positional_slots_preserve_explicit_editor_ids_on_reload() {
         template Main {
             Card &card() {
                 text_input &field {
+                    key: "field"
                     value: "original"
                 }
             }
@@ -704,7 +714,7 @@ style (Card::part(header):hover) {
     opacity: 0.5
 }
 template Card {
-    box @part(heading) @export-part(header = heading, cardinality: one)
+    box @part(heading) export @part(header)
 }
 template Main {
     Card
@@ -740,6 +750,7 @@ fn an_immutable_compiled_module_can_mount_twice_with_distinct_state() {
             }
         }
         template Counter {
+            param label: String = ""
             text {
                 value: f"{counter} {label}"
             }
@@ -807,7 +818,8 @@ fn presentation_seat_changes_only_its_mount_projection() {
     use fret_core::{ActiveInputDevice, SeatId};
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = r#"@fret(1); template Main { text { value: $(input.device) } }"#;
+    let source = r#"@fret(1)
+template Main { text { value: $(input.device) } }"#;
     let mut first = mount_blueprint(
         &mut tree,
         &mut store,
@@ -877,7 +889,7 @@ fn edited_text_restores_literal_and_constant_expression_values_after_reload() {
     let mut store = DataStore::new();
     let source = |value: &str| {
         parse_blueprint(&format!(
-            "@fret(1); template Main {{ text_input &field {{ value: {value} }} }}"
+            "@fret(1)\ntemplate Main {{ text_input &field {{ value: {value} }} }}"
         ))
         .unwrap()
     };
@@ -959,6 +971,7 @@ fn rotating_row_keys_do_not_intern_paths_and_loop_variables_cannot_write() {
         @fret(1)
 
         template Card {
+            param record: Value
             text {
                 value: record.details.label
             }
@@ -1058,19 +1071,21 @@ fn position_indexes_expressions_and_state_initializers_read_settled_computed_val
 fn rejects_invalid_selectors_themes_and_duplicate_state_paths() {
     for (source, diagnostic) in [
         (
-            "@fret(1); style (:hover) { opacity: 0.5 } template Main { }",
+            "@fret(1)\nstyle (:hover) { opacity: 0.5 } template Main { }",
             "requires a positive tag, class, handle, or endpoint",
         ),
         (
-            "@fret(1); style (.a .b) { width: 5px } template Main { }",
+            "@fret(1)\nstyle (.a .b) { width: 5px } template Main { }",
             "expected",
         ),
         (
-            r#"@fret(1); template Main { box @theme(apply: "missing") }"#,
+            r#"@fret(1)
+template Main { box @theme(apply: "missing") }"#,
             "unknown theme",
         ),
         (
-            r#"@fret(1); state value: Int = 1; computed value: Value = 2; template Main { }"#,
+            r#"@fret(1)
+state value: Int = 1; computed value: Value = 2; template Main { }"#,
             "duplicate",
         ),
     ] {
@@ -1270,8 +1285,16 @@ fn mount_delta_tracks_effective_values_and_reconciled_lifetimes() {
 
 #[test]
 fn untracked_mount_does_not_retain_deltas_across_replacements() {
-    let slot_source = parse_blueprint(r#"@fret(1); template Main { host_slot &tools }"#).unwrap();
-    let box_source = parse_blueprint(r#"@fret(1); template Main { box &tools }"#).unwrap();
+    let slot_source = parse_blueprint(
+        r#"@fret(1)
+template Main { host_slot { key: "tools" } }"#,
+    )
+    .unwrap();
+    let box_source = parse_blueprint(
+        r#"@fret(1)
+template Main { box { key: "tools" } }"#,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted =
@@ -1315,7 +1338,8 @@ fn custom_tag_contract_rejects_invalid_mounts_and_patches_atomically() {
             },
         ],
     )];
-    let missing = r#"@fret(1); template Main { meter { unit: "kg" } }"#;
+    let missing = r#"@fret(1)
+template Main { meter { unit: "kg" } }"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let error = mount_blueprint_with_tags(
@@ -1409,8 +1433,11 @@ fn custom_tag_render_property_names_keep_the_types_declared_by_the_tag() {
     let mounted = mount_blueprint_with_tags(
         &mut tree,
         &mut store,
-        parse_blueprint(r#"@fret(1); template Main { meter { fit: "width"; view-box: 4 } }"#)
-            .unwrap(),
+        parse_blueprint(
+            r#"@fret(1)
+template Main { meter { fit: "width"; view-box: 4 } }"#,
+        )
+        .unwrap(),
         "Main",
         None,
         &tags,
@@ -1628,7 +1655,8 @@ fn sandbox_rejects_oversized_localization_args_before_formatting() {
     let label = store.path("host.label");
     let formats = Arc::new(AtomicUsize::new(0));
     store.set_localizer(Some(Box::new(Formats(formats.clone()))));
-    let source = r#"@fret(1); template Main { text { value: f"[{t("title", args: {label: host.label})}]" } }"#;
+    let source = r#"@fret(1)
+template Main { text { value: f"[{t("title", args: {label: host.label})}]" } }"#;
     let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
 
     let at_limit = "é".repeat(24);
@@ -1725,7 +1753,7 @@ fn disabled_binding_updates_input_semantics_and_cascade_in_one_flush() {
     let source = r#"
         @fret(1)
 
-        action apply() @host-action("apply")
+        action apply() = "apply"
         style (button:disabled) {
             bg: #112233
         }
@@ -1770,7 +1798,7 @@ fn static_disabled_applies_cascade_on_initial_mount_and_patch() {
     let disabled_src = r#"
         @fret(1)
 
-        action apply() @host-action("apply")
+        action apply() = "apply"
         style (button:disabled) {
             bg: #112233
         }
@@ -1785,7 +1813,7 @@ fn static_disabled_applies_cascade_on_initial_mount_and_patch() {
     let enabled_src = r#"
         @fret(1)
 
-        action apply() @host-action("apply")
+        action apply() = "apply"
         style (button:disabled) {
             bg: #112233
         }
@@ -2153,7 +2181,7 @@ fn hot_reload_of_500_nodes_keeps_focus_and_state() {
     assert_eq!(store.get_typed(score), Some(72));
     assert_eq!(store.origin(score.id()), Some(PathOrigin::Host));
     assert_eq!(mounted.source_span(focused).unwrap().file_id, 0);
-    let error = parse_blueprint("@fret(1); style (.invalid) { background: #wrong }").unwrap_err();
+    let error = parse_blueprint("@fret(1)\nstyle (.invalid) { background: #wrong }").unwrap_err();
     assert!(error.span.start > 0 && error.span.len > 0);
     let invalid_reload = r#"
 @fret(1)
@@ -2217,7 +2245,8 @@ fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
         let path = store.path("label");
         let _ = store.set(path, UiValue::Str("初".into()));
         let source = format!(
-            r#"@fret(1); template Main {{ text_input {{ value <=> label using {name} }} button {{ value: "OK" }} }}"#
+            r#"@fret(1)
+template Main {{ text_input {{ value <=> label using {name} }} button {{ value: "OK" }} }}"#
         );
         let mut mounted = mount_blueprint(
             &mut tree,
@@ -2512,7 +2541,7 @@ fn declarative_double_click_routes_a_trigger_to_the_authored_row() {
         r#"
         @fret(1)
 
-        action studio_open() @host-action("studio.open")
+        action studio_open() = "studio.open"
         template Main {
             box &row {
                 on double-click => emit studio_open()
@@ -2569,7 +2598,8 @@ fn declarative_double_click_routes_a_trigger_to_the_authored_row() {
 fn retagging_a_composing_editor_keeps_its_key_and_discards_only_the_draft() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let old = r#"@fret(1); template Main { text_input &field { value: "起点" } }"#;
+    let old = r#"@fret(1)
+template Main { text_input &field { value: "起点" } }"#;
     let mut mounted = mount_blueprint(
         &mut tree,
         &mut store,
@@ -2593,7 +2623,8 @@ fn retagging_a_composing_editor_keeps_its_key_and_discards_only_the_draft() {
         tree.marked_range_utf16(field),
         Some(fret_core::Utf16Range::new(2, 4))
     );
-    let revised = r#"@fret(1); template Main { box &field }"#;
+    let revised = r#"@fret(1)
+template Main { box &field }"#;
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -2626,7 +2657,7 @@ fn reload_only_migrates_compatible_keyed_editor_sessions() {
     };
     let document = |fields: &[String]| {
         parse_blueprint(&format!(
-            "@fret(1); template Main {{ {} }}",
+            "@fret(1)\ntemplate Main {{ {} }}",
             fields.join("\n")
         ))
         .unwrap()
@@ -2799,11 +2830,12 @@ fn host_containers_keep_rust_children_in_place_through_patch_and_flow() {
     let tags = [CustomTagSpec::new("curve_editor", &[])];
     let template = |children| {
         parse_blueprint(&format!(
-            r"
+            r#"
 @fret(1)
 
 template Main {{
-    box &panel {{
+    box {{
+        key: "panel"
         {children}
         if (show) {{
             box &conditional
@@ -2811,10 +2843,10 @@ template Main {{
         for row in (rows) key (row.id) {{
             box &row_node
         }}
-        box &ordinary
+        box {{ key: "ordinary" }}
     }}
 }}
-"
+"#
         ))
         .unwrap()
     };
@@ -2824,12 +2856,20 @@ template Main {{
     let rows = store.path("rows");
     let _ = store.set_typed(show, false);
     let _ = store.set(rows, UiValue::List([row(1, "one"), row(2, "two")].into()));
-    let mut mounted =
-        template("host_slot &viewport_tools { text &before; text &after; } curve_editor &curve;")
-            .compile(&tags)
-            .unwrap()
-            .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
-            .unwrap();
+    let mut mounted = template(
+        r#"
+        host_slot {
+            key: "viewport_tools"
+            text { key: "before" }
+            text { key: "after" }
+        }
+        curve_editor { key: "curve" }
+        "#,
+    )
+    .compile(&tags)
+    .unwrap()
+    .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+    .unwrap();
     let slot = mounted.host_slot("viewport_tools").unwrap();
     let panel = tree.children(mounted.root())[0];
     let curve = tree.children(panel)[1];
@@ -2851,7 +2891,16 @@ template Main {{
         &mut tree,
         &mut store,
         &mut mounted,
-        template("curve_editor &curve; host_slot &viewport_tools { text &after; text &before; }"),
+        template(
+            r#"
+            curve_editor { key: "curve" }
+            host_slot {
+                key: "viewport_tools"
+                text { key: "after" }
+                text { key: "before" }
+            }
+            "#,
+        ),
     )
     .unwrap();
     assert_eq!(tree.children(panel)[..2], [curve, slot]);
@@ -2875,7 +2924,7 @@ template Main {{
         &mut tree,
         &mut store,
         &mut mounted,
-        template("curve_editor &curve;"),
+        template(r#"curve_editor { key: "curve" };"#),
     )
     .unwrap();
     let delta = mounted.take_delta(&mut store);
@@ -2885,7 +2934,7 @@ template Main {{
     assert!(tree.kind(a).is_none() && tree.kind(b).is_none());
     assert_eq!(tree.children(curve), [point]);
     assert!(
-        parse_blueprint("@fret(1); template Main { host_slot; }")
+        parse_blueprint("@fret(1)\ntemplate Main { host_slot; }")
             .unwrap()
             .compile(&[])
             .is_err()
@@ -3026,12 +3075,15 @@ template Main {
 fn retagging_a_host_slot_before_the_first_delta_reports_its_removal() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = parse_blueprint(r#"@fret(1); template Main { host_slot &tools }"#)
-        .unwrap()
-        .compile(&[])
-        .unwrap()
-        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
-        .unwrap();
+    let mut mount = parse_blueprint(
+        r#"@fret(1)
+template Main { host_slot { key: "tools" } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap()
+    .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+    .unwrap();
     let slot = mount.host_slot("tools").unwrap();
     let child = tree.spawn(NodeKind::Box, Default::default());
     tree.append_child(slot, child).unwrap();
@@ -3039,7 +3091,11 @@ fn retagging_a_host_slot_before_the_first_delta_reports_its_removal() {
         &mut tree,
         &mut store,
         &mut mount,
-        parse_blueprint(r#"@fret(1); template Main { box &tools }"#).unwrap(),
+        parse_blueprint(
+            r#"@fret(1)
+template Main { box { key: "tools" } }"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(mount.take_delta(&mut store).removed, [slot]);
@@ -3053,12 +3109,15 @@ fn retagging_a_host_slot_as_a_custom_container_removes_its_rust_subtree() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let tags = [CustomTagSpec::new("data_grid", &[])];
-    let mut mount = parse_blueprint(r#"@fret(1); template Main { host_slot &tools }"#)
-        .unwrap()
-        .compile(&tags)
-        .unwrap()
-        .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
-        .unwrap();
+    let mut mount = parse_blueprint(
+        r#"@fret(1)
+template Main { host_slot { key: "tools" } }"#,
+    )
+    .unwrap()
+    .compile(&tags)
+    .unwrap()
+    .mount(&mut tree, &mut store, "Main", TRACK_CHANGES)
+    .unwrap();
     let slot = mount.host_slot("tools").unwrap();
     let child = tree.spawn(NodeKind::Box, Default::default());
     tree.append_child(slot, child).unwrap();
@@ -3067,7 +3126,11 @@ fn retagging_a_host_slot_as_a_custom_container_removes_its_rust_subtree() {
         &mut tree,
         &mut store,
         &mut mount,
-        parse_blueprint(r#"@fret(1); template Main { data_grid &tools }"#).unwrap(),
+        parse_blueprint(
+            r#"@fret(1)
+template Main { data_grid { key: "tools" } }"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     let replacement = tree.children(mount.root())[0];
@@ -3169,7 +3232,8 @@ fn cancelling_a_live_text_session_never_targets_the_replacement_binding() {
     let [width, opacity] = ["width", "opacity"].map(|name| store.key::<SmolStr>(name));
     let _ = store.set_typed(width, "before".into());
     let _ = store.set_typed(opacity, "other".into());
-    let source = r#"@fret(1); template Main { text_input &field { value <=> width } }"#;
+    let source = r#"@fret(1)
+template Main { text_input &field { value <=> width } }"#;
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
@@ -3239,7 +3303,8 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = r#"@fret(1); template Main { box; viewport; box &compatible }"#;
+    let source = r#"@fret(1)
+template Main { box; viewport; box &compatible }"#;
     let mut mount = parse_blueprint(source)
         .unwrap()
         .compile(&[])
@@ -3295,7 +3360,8 @@ fn reusing_positional_slots_releases_capture_and_cancels_their_drag() {
         &mut store,
         &mut mount,
         parse_blueprint(
-            r#"@fret(1); template Main { text &inserted; box; viewport; box &compatible }"#,
+            r#"@fret(1)
+template Main { text &inserted; box; viewport; box &compatible }"#,
         )
         .unwrap(),
     )
@@ -3334,7 +3400,13 @@ fn reloading_the_source_of_a_transferred_drag_suppresses_the_foreign_drop() {
     let mut source = UiTree::new();
     let mut target = UiTree::new();
     let mut store = DataStore::new();
-    let document = || parse_blueprint(r#"@fret(1); template Main { box }"#).unwrap();
+    let document = || {
+        parse_blueprint(
+            r#"@fret(1)
+template Main { box }"#,
+        )
+        .unwrap()
+    };
     let mut mount = mount_blueprint(&mut source, &mut store, document(), "Main", None).unwrap();
     let root = mount.root();
     let node = source.children(root)[0];
@@ -3599,10 +3671,10 @@ fn authored_drag_props_mount_and_reconcile_bound_sources_targets_and_routes() {
     let source = r##"
         @fret(1)
 
-        action studio_cancel() @host-action("studio.cancel")
-        action studio_drop(Value) @host-action("studio.drop")
-        action studio_end() @host-action("studio.end")
-        action studio_start() @host-action("studio.start")
+        action studio_cancel() = "studio.cancel"
+        action studio_drop(Value) = "studio.drop"
+        action studio_end() = "studio.end"
+        action studio_start() = "studio.start"
         template Main {
             box &source {
                 draggable: drag.enabled
@@ -3714,7 +3786,7 @@ fn authored_drag_props_mount_and_reconcile_bound_sources_targets_and_routes() {
 
 #[test]
 fn explicit_editor_ids_survive_control_flow_but_not_positional_parent_replacement() {
-    let field = r#"text_input &title { value: "original" }"#;
+    let field = r#"text_input { key: "title"; value: "original" }"#;
     for (declaration, wrappers, preserved) in [
         (
             "",
@@ -3724,14 +3796,14 @@ fn explicit_editor_ids_survive_control_flow_but_not_positional_parent_replacemen
         (
             "",
             [
-                format!("if (show) {{ {field} }}"),
-                format!("if (show) {{ {field} }}"),
+                format!(r#"if (show) @key("existing") {{ {field} }}"#),
+                format!(r#"if (show) @key("added") {{ {field} }}"#),
             ],
             true,
         ),
         (
-            r#"template Field { text_input &title { value: "original" } }"#,
-            ["Field;".into(), "Field;".into()],
+            r#"template Field { text_input { key: "title"; value: "original" } }"#,
+            ["Field &existing;".into(), "Field &added;".into()],
             true,
         ),
     ] {
@@ -3773,10 +3845,11 @@ fn explicit_editor_ids_survive_control_flow_but_not_positional_parent_replacemen
             document(&wrappers.join("\n")),
         )
         .unwrap();
-        assert_eq!(tree.children(root)[0], branch);
+        assert_eq!(tree.children(root)[0], branch, "{wrappers:?}");
         assert_eq!(
             mount.take_delta(&mut store).sessions_reset.contains(&input),
-            !preserved
+            !preserved,
+            "{wrappers:?}"
         );
         assert_eq!(tree.focused_for_seat(other_seat) == Some(input), preserved);
         assert_eq!(
@@ -3881,7 +3954,8 @@ fn reset_focus_recovers_after_a_surviving_value_binding_is_flushed() {
     let _ = store.set_typed(value, "before".into());
     let source = || {
         parse_blueprint(
-            r#"@fret(1); template Main { text_input; text_input &destination { value <=> value } }"#,
+            r#"@fret(1)
+template Main { text_input; text_input &destination { value <=> value } }"#,
         )
         .unwrap()
     };
@@ -3980,7 +4054,7 @@ fn extern_contracts_are_global_and_live_until_the_last_mount_releases_them() {
             r#"
         @fret(1)
 
-        extern score: Int @host-path("score") @read-only()
+        extern readonly score: Int = "score"
         template Main {
             text {
                 value: score
@@ -3994,12 +4068,16 @@ fn extern_contracts_are_global_and_live_until_the_last_mount_releases_them() {
         mount_blueprint(&mut tree, &mut store, source(), "Main", None).unwrap()
     });
     let conflicting = parse_blueprint(
-        r#"@fret(1); extern score: Int @host-path("score"); template Main { box }"#,
+        r#"@fret(1)
+extern score: Int = "score"; template Main { box }"#,
     )
     .unwrap();
     assert!(mount_blueprint(&mut tree, &mut store, conflicting, "Main", None).is_err());
-    let writer =
-        parse_blueprint(r#"@fret(1); template Main { text_input { value <=> score } }"#).unwrap();
+    let writer = parse_blueprint(
+        r#"@fret(1)
+template Main { text_input { value <=> score } }"#,
+    )
+    .unwrap();
     assert!(mount_blueprint(&mut tree, &mut store, writer, "Main", None).is_err());
     let action = UiAction::SetPath {
         source: a.root(),
@@ -4040,7 +4118,7 @@ fn dropping_a_mount_releases_its_contracts_and_discards_queued_bindings() {
             r#"
 @fret(1)
 
-extern score: Int @host-path("score") @read-only()
+extern readonly score: Int = "score"
 state count: Int = {initial}
 computed total: Value = count * 2
 @tokens {{
@@ -4089,7 +4167,11 @@ template Main {{
     let peer = mount_blueprint(
         &mut tree,
         &mut store,
-        parse_blueprint(r#"@fret(1); template Main { text { value: label } }"#).unwrap(),
+        parse_blueprint(
+            r#"@fret(1)
+template Main { text { value: label } }"#,
+        )
+        .unwrap(),
         "Main",
         None,
     )
@@ -4143,7 +4225,7 @@ fn remove_tree_retires_mounts_and_preserves_other_trees() {
         @fret(1)
 
         state count: Int = 2
-        extern score: Int @host-path("score") @read-only()
+        extern readonly score: Int = "score"
         template Main {
             text {
                 value: score
@@ -4220,7 +4302,7 @@ fn removing_the_last_binding_keeps_the_mount_and_its_structural_watches() {
         r#"
         @fret(1)
 
-        extern label: String @host-path("label")
+        extern label: String = "label"
         template Main {
             if (visible) {
                 text {
@@ -4259,15 +4341,18 @@ fn a_mount_rejects_another_store_and_preserves_host_and_secret_origins() {
     let mut store = DataStore::new();
     let mut wrong = DataStore::new();
     let scope = MountId("slot".into());
-    let secret = store.path("slot.secret");
+    let secret = store.path("slot.protected_value");
     let _ = store.set(secret, UiValue::I64(42));
     let _ = store.set_privacy(secret, PathPrivacy::Secret);
     assert_eq!(
-        store.path_with_origin("slot.secret", PathOrigin::Local),
+        store.path_with_origin("slot.protected_value", PathOrigin::Local),
         secret
     );
     assert_eq!(store.origin(secret), Some(PathOrigin::Host));
-    for declaration in ["state secret: Int = 10", "computed secret: Int = 1 + 2"] {
+    for declaration in [
+        "state protected_value: Int = 10",
+        "computed protected_value: Int = 1 + 2",
+    ] {
         let blueprint = parse_blueprint(&format!(
             "@fret(1)\n{declaration}\ntemplate Main {{ box; }}"
         ))
@@ -4286,8 +4371,11 @@ fn a_mount_rejects_another_store_and_preserves_host_and_secret_origins() {
         assert_eq!(store.privacy(secret), Some(PathPrivacy::Secret));
     }
     let source = || {
-        parse_blueprint(r#"@fret(1); computed derived: Value = 2 + 3; template Main { box }"#)
-            .unwrap()
+        parse_blueprint(
+            r#"@fret(1)
+computed derived: Value = 2 + 3; template Main { box }"#,
+        )
+        .unwrap()
     };
     let mut mount = source()
         .compile(&[])

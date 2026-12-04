@@ -265,6 +265,7 @@ fn refined_selectors_precede_base_and_source_order_resolves_pseudo_ties() {
             }
         }
         template Control {
+            param class: String
             box &target {
                 class: "base"
             }
@@ -357,13 +358,17 @@ fn negation_matches_compounds_and_uses_one_refined_tier() {
         r#"
 @fret(1)
 
-style (.probe:not(.warn:hover, [variant="blocked"], text, .hidden)) {
+@style-facts {
+    variant: String
+    flag: Bool
+}
+style (.probe:not(.warn:hover, [variant="blocked"], .label, .hidden)) {
     opacity: 0.21
 }
 style (.probe:not([flag])) {
     min-height: 12px
 }
-style (.probe:not(&missing, .other.other)) {
+style (.probe:not(.missing, .other.other)) {
     width: 30px
 }
 style (.probe.probe.probe.probe) {
@@ -375,7 +380,7 @@ style (.probe:not(.skip, .other)) {
 style (.probe.probe.probe) {
     max-width: 60px
 }
-style (.probe:not(box)) {
+style (.probe:not(.panel)) {
     min-width: 8px
 }
 style (.probe:not(:rtl)) {
@@ -383,19 +388,17 @@ style (.probe:not(:rtl)) {
 }
 template Main {
     box {
-        class: "probe warn"
+        class: "probe panel warn"
     }
-    box {
-        class: "probe"
-        variant: "blocked"
+    box @fact(variant, "blocked") {
+        class: "probe panel"
     }
-    text {
+    text @fact(flag, true) {
         value: "Label"
-        class: "probe"
-        flag: true
+        class: "probe label"
     }
     box {
-        class: "probe hidden"
+        class: "probe panel hidden"
         direction: "rtl"
     }
 }
@@ -442,12 +445,12 @@ fn negation_rejects_combinators_nesting_and_malformed_lists() {
         ":hot",
     ] {
         let error = parse_blueprint(&format!(
-            "@fret(1); style (box{selector}) {{ opacity: 0.5; }}"
+            "@fret(1)\nstyle (box{selector}) {{ opacity: 0.5; }}"
         ))
         .and_then(|source| source.compile(&[]))
         .unwrap_err();
         assert!(
-            error.span.start > "@fret(1); style (".len(),
+            error.span.start > "@fret(1)\nstyle (".len(),
             "{selector}: {error}"
         );
     }

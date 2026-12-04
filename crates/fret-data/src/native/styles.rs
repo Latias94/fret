@@ -2,62 +2,6 @@ use super::*;
 use rustc_hash::FxHashSet;
 
 impl Lower {
-    pub(super) fn recipe(
-        &self,
-        node: &SyntaxNode,
-        out: &mut Vec<Node>,
-        enclosing: Option<&str>,
-    ) -> Parsed<()> {
-        let layer = self.layer(node, enclosing)?;
-        let mut axes = FxHashMap::default();
-        for axis in children(node, K::RecipeAxis) {
-            let name = compact(&self.get(&axis, K::SurfaceKey)?);
-            let mut values = FxHashSet::default();
-            for value in strings(&axis) {
-                let value = self.string(&value)?;
-                self.at(&axis)
-                    .ensure(values.insert(value), "duplicate recipe axis value")?;
-            }
-            self.at(&axis)
-                .ensure(axes.insert(name, values).is_none(), "duplicate recipe axis")?;
-        }
-        let exported = tokens(node)
-            .next()
-            .is_some_and(|token| token.text() == "export");
-        for case in children(node, K::RecipeCase) {
-            let mut tests = Vec::new();
-            if let Some(value) = strings(&case).next() {
-                self.at(&case).ensure(
-                    axes.len() == 1,
-                    "positional recipe case requires exactly one axis",
-                )?;
-                let name = need(axes.keys().next(), self.at(&case), "missing recipe axis")?;
-                tests.push((name.clone(), self.string(&value)?));
-            }
-            for test in children(&case, K::AxisTest) {
-                let name = compact(&self.get(&test, K::SurfaceKey)?);
-                let value = need(strings(&test).next(), self.at(&test), "missing case value")?;
-                self.at(&test).ensure(
-                    !tests.iter().any(|(previous, _)| *previous == name),
-                    "duplicate axis in recipe case",
-                )?;
-                tests.push((name, self.string(&value)?));
-            }
-            for (axis, value) in &tests {
-                self.at(&case).ensure(
-                    axes.get(axis).is_some_and(|values| values.contains(value)),
-                    "recipe test is outside its declared axis",
-                )?;
-            }
-            for rule in children(&case, K::SharedStyle) {
-                let mut rule = self.style(&rule, layer.as_deref(), &tests, false)?;
-                rule.exported = exported;
-                out.push(rule);
-            }
-        }
-        Ok(())
-    }
-
     fn layer(&self, node: &SyntaxNode, enclosing: Option<&str>) -> Parsed<Option<SmolStr>> {
         let mut head =
             tokens(node).take_while(|token| !matches!(token.kind(), K::LParen | K::LBrace));
@@ -78,63 +22,145 @@ impl Lower {
         &self,
         node: &SyntaxNode,
         enclosing: Option<&str>,
-        axes: &[(String, String)],
-        _inline: bool,
-    ) -> Parsed<Node> {
+        out: &mut Vec<Node>,
+    ) -> Parsed<()> {
         let mut entries = Vec::new();
         for selector in children(node, K::Selector) {
             entries.push(self.literal(&selector, None, selector.text().trim()));
         }
-        if let Some(layer) = self.layer(node, enclosing)? {
-            entries.push(self.literal(node, Some("layer"), layer.as_str()));
+        let layer = self
+            .layer(node, enclosing)?
+            .or_else(|| self.module_layer.clone());
+        if let Some(layer) = layer {
+            entries.push(self.literal(node, Some("layer"), layer));
         }
-        for (axis, value) in axes {
-            entries.push(self.literal(node, Some(&format!("@axis:{axis}")), value.as_str()));
+        let start = out.len();
+        self.style_runs(node, node, &entries, &mut Vec::new(), out)?;
+        if let Some(first) = out.get_mut(start) {
+            first.span = self.at(node);
         }
-        let properties = self.style_properties(node)?;
-        Ok(self.node(node, "style", entries, properties))
+        let mut anchors = children(node, K::DirectiveAttachment)
+            .filter(|attachment| directive_key(attachment).as_deref() == Some("anchor"))
+            .peekable();
+        if anchors.peek().is_some() {
+            if out.len() == start {
+                out.push(self.node(node, "style", entries, Vec::new()));
+            }
+            let mut entries = out[start].entries.to_vec();
+            for anchor in anchors {
+                self.push_source_anchor(&anchor, &mut entries)?;
+            }
+            out[start].entries = entries.into();
+        }
+        Ok(())
+    }
+
+    fn style_runs(
+        &self,
+        root: &SyntaxNode,
+        node: &SyntaxNode,
+        entries: &[Entry],
+        token_blocks: &mut Vec<Node>,
+        out: &mut Vec<Node>,
+    ) -> Parsed<()> {
+        let depth = token_blocks.len();
+        let (tokens, declarations): (Vec<_>, Vec<_>) = items(node).partition(|item| {
+            item.kind() == K::StandaloneBlock && directive_key(item).as_deref() == Some("tokens")
+        });
+        for tokens in tokens {
+            token_blocks.push(self.token_block(&tokens)?);
+        }
+
+        let mut run = Vec::new();
+        let mut first = None;
+        let emit = |run: &mut Vec<Node>,
+                    first: &mut Option<SourceSpan>,
+                    blocks: &[Node],
+                    out: &mut Vec<Node>| {
+            if let Some(span) = first.take() {
+                let mut children = blocks.to_vec();
+                children.append(run);
+                let mut rule = self.node(root, "style", entries.to_vec(), children);
+                rule.span = span;
+                out.push(rule);
+            }
+        };
+        for item in declarations {
+            if item.kind() == K::NestedStyle {
+                emit(&mut run, &mut first, token_blocks, out);
+                let predicates = self.get(&item, K::PredRun)?;
+                let mut nested = entries.to_vec();
+                nested.push(self.literal(
+                    &predicates,
+                    Some("@predicates"),
+                    predicates.text().trim(),
+                ));
+                self.style_runs(root, &item, &nested, token_blocks, out)?;
+            } else {
+                first.get_or_insert(self.at(&item));
+                self.style_item(&item, &mut run)?;
+            }
+        }
+        emit(&mut run, &mut first, token_blocks, out);
+        token_blocks.truncate(depth);
+        Ok(())
     }
 
     pub(super) fn style_properties(&self, node: &SyntaxNode) -> Parsed<Vec<Node>> {
         let mut properties = Vec::new();
         for item in items(node) {
-            match item.kind() {
-                K::Property => {
-                    for mut entry in self.property(&item)? {
-                        let tag = entry.name.take().unwrap_or_default();
-                        if crate::schema::property_kind("", &tag, &[])
-                            == Some(crate::schema::PropType::Asset)
-                            && let PropExpr::Literal(UiValue::Str(uri)) = &entry.value
-                        {
-                            entry.value = PropExpr::Asset(
-                                AssetRef::new(uri)
-                                    .map_err(|error| self.error(&item, error.to_string()))?,
-                            );
-                        }
-                        properties.push(self.node(&item, tag, vec![entry], Vec::new()));
-                    }
-                }
-                K::StandaloneLeaf => properties.push(self.motion(&item)?),
-                K::StandaloneBlock if directive_key(&item).as_deref() == Some("tokens") => {
-                    properties.push(self.token_block(&item)?)
-                }
-                K::EmitOp => properties.push(self.operation(&item)?),
-                _ => return Err(self.error(&item, "unsupported Native style declaration")),
-            }
+            self.style_item(&item, &mut properties)?;
         }
         Ok(properties)
+    }
+
+    fn style_item(&self, item: &SyntaxNode, properties: &mut Vec<Node>) -> Parsed<()> {
+        match item.kind() {
+            K::Property => {
+                for mut entry in self.property(item)? {
+                    let tag = entry.name.take().unwrap_or_default();
+                    if crate::schema::property_kind("", &tag, &[])
+                        == Some(crate::schema::PropType::Asset)
+                        && let PropExpr::Literal(UiValue::Str(uri)) = &entry.value
+                    {
+                        entry.value = PropExpr::Asset(
+                            AssetRef::new(uri)
+                                .map_err(|error| self.error(item, error.to_string()))?,
+                        );
+                    }
+                    properties.push(self.node(item, tag, vec![entry], Vec::new()));
+                }
+            }
+            K::StandaloneLeaf => properties.push(self.motion(item)?),
+            K::EmitOp => properties.push(self.operation(item)?),
+            _ => return Err(self.error(item, "unsupported Native style declaration")),
+        }
+        Ok(())
     }
 
     pub(super) fn token_block(&self, node: &SyntaxNode) -> Parsed<Node> {
         let mut values = Vec::new();
         let mut seen = FxHashSet::default();
-        for prop in children(node, K::Property) {
+        for prop in node.children().filter(|child| {
+            matches!(
+                child.kind(),
+                K::TokenDefinition | K::TokenExport | K::TokenOverride
+            )
+        }) {
             let key = self.get(&prop, K::TokenPath)?;
             let parse = fret_syntax::parse_expr(&format!("$({})", key.text()));
             let query = self.get(&parse.root(), K::Query)?;
             let path = crate::expr::native_query_path(&query)
                 .map_err(|error| self.error(&prop, error.to_string()))?;
-            let path = need(path, self.at(&key), "missing token path")?;
+            let mut path = need(path, self.at(&key), "missing token path")?;
+            if prop.kind() == K::TokenOverride {
+                let prefix = tokens(&prop)
+                    .filter(|token| matches!(token.kind(), K::Ident | K::ColonColon))
+                    .skip(1)
+                    .map(|token| token.text().to_owned())
+                    .collect::<String>();
+                path = format!("${prefix}{}", &path[1..]).into();
+            }
             self.at(&prop)
                 .ensure(seen.insert(path.clone()), "duplicate token")?;
             let expr = need(
@@ -142,7 +168,20 @@ impl Lower {
                 self.at(&prop),
                 "missing token value",
             )?;
-            values.push(self.node(&prop, path, vec![self.value(&expr, None)?], Vec::new()));
+            let mut entries = vec![self.value(&expr, None)?];
+            match prop.kind() {
+                K::TokenExport => {
+                    let ty = self.get(&prop, K::TypeExpr)?;
+                    entries.push(self.literal(&ty, Some("@type"), compact(&ty)));
+                }
+                K::TokenOverride => {
+                    entries.push(self.literal(&prop, Some("@token-override"), true))
+                }
+                _ => {}
+            }
+            let mut token = self.node(&prop, path, entries, Vec::new());
+            token.exported = prop.kind() == K::TokenExport;
+            values.push(token);
         }
         Ok(self.node(node, "tokens", Vec::new(), values))
     }
@@ -200,15 +239,24 @@ impl Lower {
                 }
                 entries.push(entry);
                 for field in children(&payload, K::DirectiveField) {
-                    let name = self.ident(&field, 0)?;
+                    let name = self.field_name(&field)?;
                     entries.push(self.field_entry(&field, &name)?);
                 }
-                format!("cue-{trigger}").into()
+                if node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == K::Frame)
+                {
+                    self.at(node)
+                        .ensure(trigger == "marker", "expected a frame marker cue")?;
+                    "cue".into()
+                } else {
+                    format!("cue-{trigger}").into()
+                }
             }
             "animation" => {
                 let mut phase = None;
                 for field in children(&payload, K::DirectiveField) {
-                    let name = self.ident(&field, 0)?;
+                    let name = self.field_name(&field)?;
                     let mut entry = self.field_entry(&field, &name)?;
                     match name.as_str() {
                         "phase" => phase = entry.as_str().map(SmolStr::new),
@@ -242,17 +290,26 @@ impl Lower {
         if let Some(value) = strings(field).next() {
             return Ok(self.literal(field, Some(name), self.string(&value)?));
         }
-        let value = need(
-            tokens(field).nth(2),
-            self.at(field),
-            "missing directive field value",
-        )?;
+        if let Some(key) = children(field, K::SurfaceKey).nth(1) {
+            return Ok(self.literal(field, Some(name), compact(&key)));
+        }
+        let value = self.field_token(field)?;
         Ok(match value.text() {
             "true" => self.literal(field, Some(name), true),
             "false" => self.literal(field, Some(name), false),
             text => {
                 if let Ok(number) = text.parse::<i64>() {
                     self.literal(field, Some(name), number)
+                } else if value.kind() == K::NumCandidate {
+                    self.literal(
+                        field,
+                        Some(name),
+                        UiValue::U64(
+                            text.parse().map_err(|_| {
+                                self.error(field, "directive integer is out of range")
+                            })?,
+                        ),
+                    )
                 } else {
                     self.literal(field, Some(name), text)
                 }
@@ -322,13 +379,22 @@ impl Lower {
                 self.at(&item),
                 "missing shortcut action",
             )?;
+            let alias = compact(&action);
+            let command = self
+                .actions
+                .get(alias.as_str())
+                .map_or(alias.as_str(), |(name, _)| name.as_str());
             let mut entries = vec![
                 self.literal(&item, None, self.string(&chord)?),
-                self.value(&action, None)?,
+                self.literal(&action, None, command),
             ];
+            self.at(&action).ensure(
+                action.kind() == K::NameExpr,
+                "shortcut requires an action name",
+            )?;
             for field in children(&payload, K::DirectiveField) {
-                let name = self.ident(&field, 0)?;
-                entries.push(self.field_entry(&field, &name.replace('_', "-"))?);
+                let name = self.field_name(&field)?;
+                entries.push(self.field_entry(&field, &name)?);
             }
             bindings.push(self.node(&item, "bind", entries, Vec::new()));
         }

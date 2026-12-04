@@ -27,8 +27,10 @@ fn styled<'a>(
 
 fn editors_and_slots(coverage: &mut Coverage) {
     coverage.record(Property::Tag("text", "selectable"));
-    let scene =
-        Fixture::new(r#"@fret(1); template Main { text { value: "Copy me"; selectable: true } }"#);
+    let scene = Fixture::new(
+        r#"@fret(1)
+template Main { text { value: "Copy me"; selectable: true } }"#,
+    );
     assert!(scene.tree.is_text_selectable(scene.node()));
 
     for (tag, multiline) in [
@@ -41,7 +43,7 @@ fn editors_and_slots(coverage: &mut Coverage) {
         let sample = |name, value| {
             coverage.record(Property::Tag(tag, name));
             Fixture::new(&format!(
-                "@fret(1); template Main {{ {native_tag} {{ {name}: {value} }} }}"
+                "@fret(1)\ntemplate Main {{ {native_tag} {{ {name}: {value} }} }}"
             ))
         };
         observe_fields!(sample, |scene: &Fixture| scene.tree.text_edit(scene.node()).unwrap().config().unwrap();
@@ -58,7 +60,10 @@ fn editors_and_slots(coverage: &mut Coverage) {
     }
 
     coverage.record(Property::Tag("host_slot", "id"));
-    let scene = Fixture::new(r#"@fret(1); template Main { host_slot &inspector }"#);
+    let scene = Fixture::new(
+        r#"@fret(1)
+template Main { host_slot { key: "inspector" } }"#,
+    );
     assert_eq!(scene.mount.host_slot("inspector"), Some(scene.node()));
     assert!(scene.mount.is_host_container(scene.node()));
 
@@ -287,7 +292,7 @@ template Main {
     ] {
         coverage.pattern(family, "custom", name);
         let mut scene = Fixture::new(&format!(
-            "@fret(1); template Main {{ custom @material(7, params: {{{parameter}}}) {{ width: 20px; height: 20px }} }}"
+            "@fret(1)\ntemplate Main {{ custom @material(7, params: {{{parameter}}}) {{ width: 20px; height: 20px }} }}"
         ));
         scene.layout();
         let list = scene.draw();
