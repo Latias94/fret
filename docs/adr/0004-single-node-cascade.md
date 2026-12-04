@@ -17,7 +17,7 @@ focus-within, are predicates on that node. Index rules and subscriptions so a
 change reaches the nodes and rules that read the changed state.
 
 Controllers publish visual facts on declared control or part endpoints. An
-inline `visual-from` binds selected pseudo-states from a fixed source to a
+inline `@visual-from(&control, hover)` binds selected pseudo-states from a fixed source to a
 fixed target in the same template instance or keyed row. The mount maintains
 the links as instances reconcile, recycle, or unmount. A source state change
 dirties only subscribed targets, and selectors read the projected flags as
@@ -25,11 +25,16 @@ local predicates. Focus, activation, and semantics stay with their designated
 owners. Runtime attribute channels own their entries independently, so
 clearing one channel preserves state supplied by another.
 
-Resolve stylesheet rules by layer, specificity, caller-class precedence, and
-source order. Inline declarations take precedence. One effective declaration
-owns the value, subscription, and any write target and commit policy; transitions
-interpolate the displayed value. See [Core Contracts](../contracts.md) and the
-[language reference](../fret-language-spec.md) for the ordering rules.
+A skin declares typed local attributes in `@style-facts` and supplies their values
+with `@fact`. Nested predicate blocks refine the same node. Public part selectors
+read prebound endpoint membership. Both mechanisms keep matching local.
+
+Compare styles by `reset < base < components < overrides`, with `components` the
+default. Within a layer, compare shared sheet, node-local and instance rules,
+then base versus refined predicates, then stable source order. Fixed node values
+outrank styles and granted fixed caller overrides outrank node values. The winner
+owns its dependencies, write route and commit policy. Transitions sample the
+displayed value. [Language specification](../fret-language-spec.md#34-cascade-tokens-and-motion)
 
 ## Consequences & Trade-offs
 

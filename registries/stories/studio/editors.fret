@@ -1,6 +1,8 @@
 // fret-story {"schema": 1, "id": "studio.editors", "title": "Studio asset and property editors", "symbols": ["AssetPickerPopover", "AssetPickerRow", "ColorPickerPopover", "ColorPickerPalette", "WorkbenchColorPicker", "PropertyGroup", "PropertyInspector", "PreviewInspector", "PreviewAssetRow", "WorkbenchOutliner", "OutlinerRow", "TreeOutlinerRow", "WorkbenchOutlinerRow"], "viewport": [720, 760]}
 @fret(1)
 
+@story("studio.editors")
+
 import "@fret-ui/studio/index.fret"
 import "@fret-ui/studio/components/workbench_color_picker.fret"
 import "@fret-ui/studio/components/workbench_inspector.fret"
@@ -13,11 +15,10 @@ state color_open: Bool = false
 state query: String = ""
 
 export template Story {
-    box {
+    col {
         width: 100%
         padding: 16px
         gap: 10px
-        flex-direction: "column"
         bg: $(surface.frame)
         AssetPickerPopover(open <=> picker_open, query <=> query, empty: true) {
             slot trigger {
@@ -30,13 +31,21 @@ export template Story {
         }
         AssetPickerRow
         ColorPickerPopover(open <=> color_open)
-        ColorPickerPalette(picker_view: { h: 0.25, s: 0.5, v: 0.8 }, swatches: [#789e42, #4859a1])
+        ColorPickerPalette(
+            picker_view: { hue: 0.25, saturation: 0.5, tone: 0.8 },
+            swatches: {
+                saved: [
+                    { id: "fern", label: "Fern", color: #789e42, display: #789e42 },
+                    { id: "iris", label: "Iris", color: #4859a1, display: #4859a1 },
+                ],
+            },
+        )
         WorkbenchColorPicker(color: #789e42, label: "Tint", material: null)
         PropertyGroup(label: "Material")
         PropertyInspector
         PreviewInspector
         PreviewAssetRow
-        WorkbenchOutliner(query <=> query, on_rename: null)
+        WorkbenchOutliner(query <=> query)
         tree_view @part(tree) {
             aria-label: "Scene row examples"
             box @part(content) {

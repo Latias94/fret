@@ -1,20 +1,18 @@
 @fret(1)
 
-layer components {
-    style (.app-skeleton) {
-        min-width: 0px
-        bg: $(surface.elevated)
-        radius: $(radius.sm)
-        pointer-filter: "ignore-tree"
-    }
-    style (.app-skeleton.round) {
-        radius: $(radius.pill)
-    }
+style (.app-skeleton) {
+    min-width: 0px
+    bg: $(surface.elevated)
+    radius: $(radius.sm)
+    pointer-filter: "ignore-tree"
+}
+style (.app-skeleton.round) {
+    radius: $(radius.pill)
 }
 export template Skeleton {
     param round: Bool = false
-    param ...rest: Props
-    box &skeleton @part(root) @class(round, round) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &skeleton export @part(root) @class(round, round) ...root {
         class: "app-skeleton"
         width: 100%
         height: $(control.height)

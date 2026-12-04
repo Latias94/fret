@@ -23,6 +23,11 @@ resolution for that key. For an unmasked missing key, use the first live host fa
 that provides it. Domain-bound values agree with the route and one another. Explicitly
 shared fallback values can represent workspace-wide context.
 
+In a `command-context` block a missing key inherits, a present null resolves the
+key and `mask` stops lookup. A declared `@shortcut` resolves under the seat and
+surface snapshot. IME composition keeps its confirm and cancel keys. A portal
+uses its logical opener's command context across presentation reparenting.
+
 Layers inherit their opening context for display and capture a selection snapshot for
 execution, tied to the current `LayerStack` opening generation. This applies to the
 logical layer chain as well as standalone overlays. Evaluation and execution share argument

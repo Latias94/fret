@@ -1,13 +1,13 @@
 @fret(1)
 
-action editor_color_close() @host-action("editor.color_close")
-action editor_color_hex() @host-action("editor.color_hex")
-action editor_color_hsv() @host-action("editor.color_hsv")
-action editor_color_linear() @host-action("editor.color_linear")
-action editor_color_okhsl() @host-action("editor.color_okhsl")
-action editor_color_srgb() @host-action("editor.color_srgb")
-action editor_inspector_color_dismissed() @host-action("editor.inspector_color_dismissed")
-action editor_inspector_color_show(Value?) @host-action("editor.inspector_color_show")
+action editor_color_close() = "editor.color_close"
+action editor_color_hex() = "editor.color_hex"
+action editor_color_hsv() = "editor.color_hsv"
+action editor_color_linear() = "editor.color_linear"
+action editor_color_okhsl() = "editor.color_okhsl"
+action editor_color_srgb() = "editor.color_srgb"
+action editor_inspector_color_dismissed() = "editor.inspector_color_dismissed"
+action editor_inspector_color_show(RowKey?) = "editor.inspector_color_show"
 import "property_row.fret"
 import "color_picker_popover.fret"
 layer components {
@@ -170,10 +170,10 @@ layer components {
     }
 }
 template HdrText {
-    param title: Value
-    param name: Value
-    param target: Value @inout()
-    param invalid: Value
+    param title: String
+    param name: "red-number" | "green-number" | "blue-number" | "alpha-number"
+    param inout target: String
+    param invalid: String?
     box {
         class: "studio-hdr-line"
         width: 0px
@@ -190,21 +190,21 @@ template HdrText {
             flex-grow: 1
             aria-label: name
             aria-invalid: invalid == name
-            value <=> target using enter
+            value <=>? target using enter
         }
     }
 }
 export template WorkbenchColorPicker {
-    param color: Value
-    param label: Value
-    param material: Value
+    param color: Color?
+    param label: String
+    param material: Material?
     param read_only: Bool = false
     param mixed: Bool = false
-    param row: Value = null
-    param sample_scope: Value = null
+    param row: RowKey? = null
+    param sample_scope: String? = null
     state popup_open: Bool = false
-    state picker_view: Value = null
-    state picker_swatches: Value = null
+    state picker_view: ColorPickerView? = null
+    state picker_swatches: ColorPickerSwatches? = null
     state hex: String = ""
     state exposure: String = ""
     state red: String = ""
@@ -214,33 +214,37 @@ export template WorkbenchColorPicker {
     box &color_picker {
         width: 100%
         min-width: 0px
-        slot trigger(merge: true) @branch("swatch-trigger") {
-            aria-expanded: popup_open
-            on click => emit editor_inspector_color_show(row)
-            button &tint_swatch @part(trigger) {
-                class: "studio-hdr-swatch"
-                disabled: read_only
-                aria-label: mixed ? "Choose color for mixed selection" : label
-                tooltip: label
-                aria-expanded: popup_open
-                on click => emit editor_inspector_color_show(row)
-                if (mixed) @branch("mixed") {
-                    text {
-                        value: "—"
-                        class: "studio-hdr-caption"
-                        pointer-filter: "ignore-tree"
-                    }
+        row &tint_anchor export @part(trigger) {
+            if (has_slot("trigger")) {
+                box {
+                    aria-expanded: popup_open
+                    on click => emit editor_inspector_color_show(row)
+                    slot trigger
                 }
-                if (!mixed) @branch("color") {
-                    box {
-                        class: "studio-hdr-sample"
-                        bg: color
-                        pointer-filter: "ignore-tree"
+            } else {
+                button &tint_swatch @part(trigger) {
+                    class: "studio-hdr-swatch"
+                    disabled: read_only
+                    aria-label: mixed ? "Choose color for mixed selection" : label
+                    tooltip: label
+                    aria-expanded: popup_open
+                    on click => emit editor_inspector_color_show(row)
+                    if (mixed) {
+                        text("—") {
+                            class: "studio-hdr-caption"
+                            pointer-filter: "ignore-tree"
+                        }
+                    } else {
+                        box {
+                            class: "studio-hdr-sample"
+                            bg: color
+                            pointer-filter: "ignore-tree"
+                        }
                     }
                 }
             }
         }
-        hdr_color_picker &color_picker_panel @anchor-to(&tint_swatch) {
+        hdr_color_picker &color_picker_panel @anchor-to(&tint_anchor) {
             class: "studio-hdr-popup"
             picker-view: picker_view
             picker-swatches: picker_swatches
@@ -433,25 +437,25 @@ export template WorkbenchColorPicker {
                     HdrText &red(
                         title: "R",
                         name: "red-number",
-                        target: red,
+                        target <=> red,
                         invalid: picker_view.invalid_part,
                     )
                     HdrText &green(
                         title: "G",
                         name: "green-number",
-                        target: green,
+                        target <=> green,
                         invalid: picker_view.invalid_part,
                     )
                     HdrText &blue(
                         title: "B",
                         name: "blue-number",
-                        target: blue,
+                        target <=> blue,
                         invalid: picker_view.invalid_part,
                     )
                     HdrText &alpha(
                         title: "A",
                         name: "alpha-number",
-                        target: opacity,
+                        target <=> opacity,
                         invalid: picker_view.invalid_part,
                     )
                 }
@@ -472,15 +476,13 @@ export template WorkbenchColorPicker {
                         value <=> hex using enter
                     }
                 }
-                if (picker_view.readout == "hex" && picker_view.hex_sdr_preview) @branch("hex-note") {
+                if (picker_view.readout == "hex" && (picker_view.hex_sdr_preview ?? false)) {
                     text {
                         value: "SDR hex preview"
                         class: "studio-hdr-note"
                     }
                 }
-                if (picker_view.invalid_part != null && picker_view.invalid_part != "") @branch(
-                    "color-error"
-                ) {
+                if (picker_view.invalid_part != null && picker_view.invalid_part != "") {
                     text {
                         class: "studio-hdr-error"
                         value: picker_view.invalid_part == "hex" ? "Enter an sRGB hex color." : "Enter a finite value in range."

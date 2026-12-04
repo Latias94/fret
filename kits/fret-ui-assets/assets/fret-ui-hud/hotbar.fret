@@ -1,6 +1,9 @@
 @fret(1)
 
 import "cue_profiles.fret"
+
+@layer(components)
+
 style (.hud-hotbar) {
     flex-wrap: "wrap"
     gap: 4px
@@ -48,40 +51,49 @@ style (.hud-hotbar-cooldown) {
     origin-x: 0
     bg: #ade8d9
 }
+
+export struct HotbarSlot {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+    cooldown: Number = 0
+}
+
 export template Hotbar {
-    param slots: Value = null
-    param current: Value = null
+    param slots: List<HotbarSlot> = []
+    param current: RowKey? = null
     param label: String = "Hotbar"
-    param on_activate: Value = null
-    param cue: Value = null
-    param ...rest: Props
-    box &hotbar @part(root) ...rest {
+    param cue: String? = null
+    event activate(RowKey)
+    forward root: Props<Layout, Paint, A11y>
+    row &hotbar ...root export @part(root) {
         class: "hud-hotbar"
         role: "group"
         aria-label: label
-        for item in (slots) key (item.id) @branch("slots") {
-            button &hotbar_slot @part(slot) {
+        for item in (slots) key (item.id) {
+            let cooldown = clamp(item.cooldown ?? 0, 0, 1)
+            button &hotbar_slot {
                 class: f"hud-hotbar-slot {cue ?? ""}"
                 aria-label: item.label
                 selected: item.id == current
-                disabled: item.disabled == true
-                on click => emit (on_activate)(item.id)
-                slot content(item: item) @branch("slot-content") {
+                disabled: item.disabled
+                on click => emit self::activate(item.id)
+                slot content(item: item) {
                     text &hotbar_label {
                         class: "hud-hotbar-label"
                         value: item.label
                         pointer-filter: "ignore-tree"
                     }
                 }
-                box &cooldown_track @part(cooldown) {
+                box &cooldown_track {
                     class: "hud-hotbar-track"
                     role: "progressbar"
                     aria-label: "Cooldown"
-                    aria-valuenow: clamp(item.cooldown ?? 0, 0, 1) * 100
+                    aria-valuenow: cooldown * 100
                     pointer-filter: "ignore-tree"
                     box &cooldown_fill {
                         class: "hud-hotbar-cooldown"
-                        scale-x: clamp(item.cooldown ?? 0, 0, 1)
+                        scale-x: cooldown
                     }
                 }
             }

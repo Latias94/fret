@@ -2,6 +2,18 @@
 
 import "button.fret"
 import "overlay_motion.fret"
+export struct MenuItem {
+    id: RowKey
+    label: String = ""
+    shortcut: String? = null
+    disabled: Bool = false
+    checked: Bool? = null
+    group: String? = null
+    kind: "item" | "checkbox" | "radio" = "item"
+    separator: Bool = false
+    items: List<Value>? = null
+}
+
 style (.app-menu) {
     flex-direction: "column"
     align-items: "start"
@@ -120,7 +132,7 @@ style (.app-menu-check:disabled) {
     color: $(text.disabled)
 }
 template AppMenuCaption {
-    param item: Value
+    param item: MenuItem
     param marked: Bool = false
     param submenu: Bool = false
     param radio: Bool = false
@@ -131,20 +143,20 @@ template AppMenuCaption {
     }
     box &menu_accessory @part(accessory) {
         class: "app-menu-accessory"
-        if (item.shortcut != null && item.shortcut != "") @branch("menu-has-shortcut") {
+        if (item.shortcut != null && item.shortcut != "") {
             text &menu_shortcut @part(shortcut) {
                 class: "app-menu-shortcut"
                 value: item.shortcut
             }
         }
-        if (submenu) @branch("menu-has-submenu") {
+        if (submenu) {
             icon &submenu_chevron {
                 path: "m9 6 6 6-6 6"
                 class: "app-menu-chevron"
                 stroke-width: 1.5
                 mirror-rtl: true
             }
-        } else if (radio) @branch("menu-is-radio") {
+        } else if (radio) {
             icon &menu_mark @part(indicator) {
                 path: "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10"
                 class: "app-menu-check"
@@ -159,8 +171,8 @@ template AppMenuCaption {
     }
 }
 template AppMenuCheck {
-    param item: Value
-    param on_select: Value
+    param item: MenuItem
+    event select(RowKey)
     menu_item_checkbox &menu_check @part(entry) {
         class: "app-menu-option"
         item-key: item.id
@@ -168,14 +180,13 @@ template AppMenuCheck {
         aria-keyshortcuts: item.shortcut
         disabled: item.disabled == true
         default-value: item.checked == true
-        on-click: on_select
-        arg: item.id
+        on click => emit self::select(item.id)
         AppMenuCaption(item: item)
     }
 }
 template AppMenuRadio {
-    param item: Value
-    param on_select: Value
+    param item: MenuItem
+    event select(RowKey)
     menu_item_radio &menu_radio @part(entry) {
         class: "app-menu-option"
         item-key: item.id
@@ -184,40 +195,43 @@ template AppMenuRadio {
         group: item.group ?? ""
         disabled: item.disabled == true
         default-value: item.checked == true
-        on-click: on_select
-        arg: item.id
+        on click => emit self::select(item.id)
         AppMenuCaption(item: item, radio: true)
     }
 }
 template AppMenuItem {
-    param item: Value
-    param selected: Value
-    param on_select: Value
-    if (item.separator == true) @branch("menu-separator-item") {
+    param item: MenuItem
+    param selected: RowKey?
+    event select(RowKey)
+    if (item.separator == true) {
         box &menu_separator @part(separator) {
             class: "app-menu-separator"
             role: "separator"
         }
-    } else if (item.kind == "radio") @branch("menu-radio-item") {
-        AppMenuRadio &menu_radio_entry(item: item, on_select: on_select)
-    } else if (item.kind == "checkbox" || item.checked != null) @branch("menu-check-item") {
-        AppMenuCheck &menu_check_entry(item: item, on_select: on_select)
+    } else if (item.kind == "radio") {
+        AppMenuRadio &menu_radio_entry(item: item) {
+            on select(key) => emit self::select(key)
+        }
+    } else if (item.kind == "checkbox" || item.checked != null) {
+        AppMenuCheck &menu_check_entry(item: item) {
+            on select(key) => emit self::select(key)
+        }
     } else {
-        box &menu_option @part(item) @class(selected, item.id == selected) {
+        menu_item &menu_option @part(entry) @class(selected, item.id == selected) {
             class: "app-menu-option"
             item-key: item.id
             aria-label: item.label
             aria-keyshortcuts: item.shortcut
             disabled: item.disabled == true
-            on-select: on_select
+            on select => emit self::select(item.id)
             AppMenuCaption(item: item, marked: item.id == selected)
         }
     }
 }
 template AppSubmenuFrame {
-    param item: Value
-    param ...rest: Props
-    menu &menu_submenu_entry @part(entry) ...rest {
+    param item: MenuItem
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    menu &menu_submenu_entry @part(entry) ...root {
         disabled: item.disabled == true
         box &menu_submenu @part(trigger) {
             class: "app-menu-option"
@@ -230,6 +244,7 @@ template AppSubmenuFrame {
         scroll_view &menu_submenu_panel @part(content) {
             class: "app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored"
             scroll-axis: "vertical"
+            overscroll-behavior: "contain"
             focusable: false
             max-height: max(1, $(env.vh) - 2 * $(space.sm))
             aria-label: item.label
@@ -238,11 +253,11 @@ template AppSubmenuFrame {
     }
 }
 template AppMenuLeaves {
-    param items: Value
-    param selected: Value
-    param on_select: Value
-    for child in (items) key (child.id) @branch("menu-submenu-items") {
-        if (len(child.items) > 0) @branch("unsupported-submenu") {
+    param items: List<MenuItem>?
+    param selected: RowKey?
+    event select(RowKey)
+    for child in (items) key (child.id) {
+        if (len(child.items) > 0) {
             box &menu_unsupported_branch @part(item) {
                 class: "app-menu-option"
                 item-key: child.id
@@ -251,16 +266,18 @@ template AppMenuLeaves {
                 AppMenuCaption(item: child)
             }
         } else {
-            AppMenuItem &submenu_option(item: child, selected: selected, on_select: on_select)
+            AppMenuItem &submenu_option(item: child, selected: selected) {
+                on select(key) => emit self::select(key)
+            }
         }
     }
 }
 export template Submenu {
-    param item: Value
-    param selected: Value = null
-    param on_select: Value = null
-    param ...rest: Props
-    AppSubmenuFrame(item: item) ...rest {
+    param item: MenuItem
+    param selected: RowKey? = null
+    event select(RowKey)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    AppSubmenuFrame(item: item) ...root {
         slot trigger {
             slot trigger {
                 AppMenuCaption(item: item, submenu: true)
@@ -268,23 +285,25 @@ export template Submenu {
         }
         slot items {
             slot items {
-                for child in (item.items) key (child.id) @branch("menu-submenu-items") {
-                    if (len(child.items) > 0) @branch("menu-nested-submenu") {
+                for child in (item.items) key (child.id) {
+                    if (len(child.items) > 0) {
                         AppSubmenuFrame &submenu(item: child) {
                             slot items {
                                 AppMenuLeaves(
                                     items: child.items,
                                     selected: selected,
-                                    on_select: on_select,
-                                )
+                                ) {
+                                    on select(key) => emit self::select(key)
+                                }
                             }
                         }
                     } else {
                         AppMenuItem &submenu_option(
                             item: child,
                             selected: selected,
-                            on_select: on_select,
-                        )
+                        ) {
+                            on select(key) => emit self::select(key)
+                        }
                     }
                 }
             }
@@ -292,36 +311,41 @@ export template Submenu {
     }
 }
 template AppMenuItems {
-    param items: Value
-    param selected: Value
-    param on_select: Value
-    for item in (items) key (item.id) @branch("menu-items") {
-        if (len(item.items) > 0) @branch("menu-submenu-item") {
-            Submenu &submenu(item: item, selected: selected, on_select: on_select)
+    param items: List<MenuItem>?
+    param selected: RowKey?
+    event select(RowKey)
+    for item in (items) key (item.id) {
+        if (len(item.items) > 0) {
+            Submenu &submenu(item: item, selected: selected) {
+                on select(key) => emit self::select(key)
+            }
         } else {
-            AppMenuItem &menu_entry(item: item, selected: selected, on_select: on_select)
+            AppMenuItem &menu_entry(item: item, selected: selected) {
+                on select(key) => emit self::select(key)
+            }
         }
     }
 }
 // Items use unique string ids and can include a shortcut, disabled state, a
 // separator flag, an initial checked value, or an items list for a submenu.
-// Selection is supplied by the caller. on_select reports an activated item id.
+// Selection is supplied by the caller. The select event reports an activated item id.
 // The items slot accepts Base `item` and `entry` parts for custom menus.
 export template Menu {
-    param items: Value = null
-    param selected: Value = null
+    param items: List<MenuItem>? = null
+    param selected: RowKey? = null
     param title: String = ""
     param trigger_label: String = "Open menu"
-    param on_select: Value = null
-    param on_dismiss: Value = null
-    param ...rest: Props
-    menu &menu @part(root) ...rest {
+    event select(RowKey)
+    event dismiss()
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    menu &menu @part(root) ...root {
         class: "app-menu"
         box &menu_trigger @part(trigger) {
+            key: "menu_trigger"
             class: "app-button app-button-text app-menu-trigger"
-            variant: "outline"
+            data-button-variant: "outline"
             aria-label: trigger_label
-            slot trigger @branch("slot-trigger") {
+            slot trigger {
                 text &menu_trigger_label {
                     class: "app-menu-label"
                     value: trigger_label
@@ -335,38 +359,41 @@ export template Menu {
             }
         }
         box &menu_panel @part(content) {
+            overscroll-behavior: "contain"
             class: "app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored"
             aria-label: title == "" ? trigger_label : title
-            on dismiss => emit (on_dismiss)()
-            if (title != "") @branch("menu-has-title") {
+            on dismiss => emit self::dismiss()
+            if (title != "") {
                 text &menu_title @part(title) {
                     class: "app-menu-title"
                     value: title
                 }
             }
-            slot items @branch("slot-items") {
-                AppMenuItems &menu_entries(items: items, selected: selected, on_select: on_select)
+            slot items {
+                AppMenuItems &menu_entries(items: items, selected: selected) {
+                    on select(key) => emit self::select(key)
+                }
             }
         }
     }
 }
 export template ContextMenu {
-    param items: Value = null
-    param selected: Value = null
+    param items: List<MenuItem>? = null
+    param selected: RowKey? = null
     param label: String = "Context menu"
-    param on_select: Value = null
-    param on_dismiss: Value = null
-    param ...rest: Props
+    event select(RowKey)
+    event dismiss()
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
     state context_open: Bool = false
-    context_menu &context_menu @part(root) ...rest {
+    context_menu &context_menu @part(root) ...root {
         class: "app-menu"
         open <=> context_open
         box &context_menu_target {
-            slot default @branch("slot-context-target") {
+            slot default {
                 button @part(trigger) {
                     label: label
                     class: "app-button app-button-text"
-                    variant: "outline"
+                    data-button-variant: "outline"
                     on context-menu => {
                         set context_open = true
                     }
@@ -377,15 +404,17 @@ export template ContextMenu {
             set context_open = true
         }
         box &context_menu_panel @part(content) {
+            overscroll-behavior: "contain"
             class: "app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored"
             aria-label: label
-            on dismiss => emit (on_dismiss)()
-            slot items @branch("slot-context-items") {
+            on dismiss => emit self::dismiss()
+            slot items {
                 AppMenuItems &context_menu_entries(
                     items: items,
                     selected: selected,
-                    on_select: on_select,
-                )
+                ) {
+                    on select(key) => emit self::select(key)
+                }
             }
         }
     }

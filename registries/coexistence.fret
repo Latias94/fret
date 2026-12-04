@@ -12,27 +12,30 @@ theme light @theme(palette: "light") {
 }
 state settings_open: Bool = false
 state project_name: String = "Atlas"
-state sample_count: Int = 8
-action preview_settings_open() @host-action("preview.settings.open")
-action preview_settings_close() @host-action("preview.settings.close")
-action preview_settings_save() @host-action("preview.settings.save")
+state sample_count: Number = 8
+action preview_settings_open() = "preview.settings.open"
+action preview_settings_close() = "preview.settings.close"
+action preview_settings_save() = "preview.settings.save"
 template Fixture {
-    box &studio_window {
+    col &studio_window {
         width: 888px
         height: 648px
         bg: $(studio::surface.base)
         padding: $(studio::space.xl)
         gap: $(studio::space.md)
-        flex-direction: "column"
         app::Dialog &settings(
             open: settings_open,
             title: "Project settings",
             trigger_label: "Project settings",
-            on_open: "preview.settings.open",
-            on_close: "preview.settings.close",
-            on_confirm: "preview.settings.save",
+            request_open: true,
+            request_dismiss: true,
+            show_cancel: true,
+            show_confirm: true,
         ) {
-            slot body @branch("settings-form") {
+            on open => emit preview_settings_open()
+            on close => emit preview_settings_close()
+            on confirm => emit preview_settings_save()
+            slot body {
                 app::Input &settings_name(
                     label: "Project name",
                     description: "Used for the project and export folder.",

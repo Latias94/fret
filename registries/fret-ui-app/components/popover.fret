@@ -2,73 +2,80 @@
 
 import "button.fret"
 import "overlay_motion.fret"
-layer components {
-    style (.app-popover) {
-        min-width: 0px
-        flex-direction: "column"
-        align-items: "start"
-    }
-    style (.app-popover-panel) {
-        gap: $(space.sm)
-        padding: $(space.md)
-        radius: $(radius.md)
-    }
-    style (.app-popover-title) {
-        font-size: $(font.size-md)
-    }
-    style (.app-popover-description) {
-        font-size: $(font.size-sm)
-    }
+style (.app-popover) {
+    min-width: 0px
+    flex-direction: "column"
+    align-items: "start"
+}
+style (.app-popover-panel) {
+    gap: $(space.sm)
+    padding: $(space.md)
+    radius: $(radius.md)
+}
+style (.app-popover-title) {
+    font-size: $(font.size-md)
+}
+style (.app-popover-description) {
+    font-size: $(font.size-sm)
 }
 export template Popover {
-    param open: Value @inout()
+    param inout open: Bool
     param title: String = "Details"
     param description: String = ""
     param trigger_label: String = "Show details"
-    param on_open: Value = null
-    param on_dismiss: Value = null
-    param ...rest: Props
-    popover &popover ...rest {
-        class: "app-popover"
-        open <=> open
-        delegate-open: on_open != null
-        delegate-dismiss: on_dismiss != null
-        trigger-wrapper: has_slot("trigger")
-        if (has_slot("trigger")) @branch("popover-custom-trigger") {
-            box &popover_anchor @part(trigger) {
-                slot trigger @branch("custom-trigger")
-            }
-        } else {
-            button &popover_trigger @part(trigger) {
-                class: "app-button app-button-text"
-                variant: "outline"
-                size: "sm"
-                label: trigger_label
-                on click => emit (open ? null : on_open)()
-            }
-        }
-        box &popover_panel @part(content) {
-            overscroll-behavior: "contain"
-            class: "app-overlay-surface app-popover-panel app-overlay-motion app-overlay-motion-anchored"
-            width: min(272, $(env.vw) - 2 * $(space.lg))
-            on dismiss => emit (on_dismiss)()
-            labelled-by: "#popover_title"
-            described-by: "#popover_description"
-            box @part(panel) {
-                flex-direction: "column"
-                gap: $(space.sm)
-                text &popover_title @part(title) {
-                    class: "app-overlay-title app-popover-title"
-                    value: title
-                }
-                if (description != "") {
-                    text &popover_description @part(description) {
-                        class: "app-overlay-description app-popover-description"
-                        value: description
+    param attached: Bool = false
+    param request_open: Bool = false
+    param request_dismiss: Bool = false
+    event open()
+    event dismiss()
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box {
+        display: "contents"
+        popover &popover ...root {
+            class: "app-popover"
+            open <=>? open
+            delegate-open: request_open
+            delegate-dismiss: request_dismiss
+            trigger-wrapper: !attached && has_slot("trigger")
+            if (!attached) {
+                if (has_slot("trigger")) {
+                    box &popover_anchor @part(trigger) {
+                        slot trigger
+                    }
+                } else {
+                    button &popover_trigger @part(trigger) {
+                        class: "app-button app-button-text"
+                        data-button-variant: "outline"
+                        data-button-size: "sm"
+                        label: trigger_label
+                        on click => {
+                            if (!open) { emit self::open() }
+                        }
                     }
                 }
-                slot body @branch("body")
-                slot footer @branch("footer")
+            }
+            box &popover_panel @part(content) {
+                overscroll-behavior: "contain"
+                class: "app-overlay-surface app-popover-panel app-overlay-motion app-overlay-motion-anchored"
+                width: min(272, $(env.vw) - 2 * $(space.lg))
+                on dismiss => emit self::dismiss()
+                labelled-by: "#popover_title"
+                described-by: "#popover_description"
+                col @part(panel) {
+                    gap: $(space.sm)
+                    text &popover_title @part(title) {
+                        class: "app-overlay-title app-popover-title"
+                        value: title
+                    }
+                    if (description != "") {
+                        text &popover_description @part(description) {
+                            class: "app-overlay-description app-popover-description"
+                            value: description
+                        }
+                    }
+                    slot body
+                    slot footer
+                }
             }
         }
     }

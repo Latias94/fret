@@ -17,8 +17,9 @@ Place shared capabilities at the layer that owns their state:
   `LayerStack`. Layer ancestry supplies `data-nested-open` and
   `active_descendant_lock`; the input router applies device-aware outside-press
   policies.
-- **Data** compiles `.fret`, binds instance-local `visual-from` endpoints, and
-  shares descriptor validation between authoring tools and mounts.
+- **Syntax** selects the `@fret(1)` grammar and owns lossless source and recovery.
+- **Data** links the pinned descriptors and typed routes, binds instance-local
+  `@visual-from` endpoints and admits `CompiledIr` for retained mounting.
 - **Base** owns headless controllers and their `ControlSpec` descriptors, the
   clocked `Typeahead` shared by collections, menus, and `TreeView`, and the
   reusable `NodePool`, `ReadingAnchor`, and `VirtualAxis` primitives.

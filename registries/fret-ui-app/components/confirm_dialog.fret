@@ -3,47 +3,50 @@
 import "button.fret"
 import "dialog.fret"
 export template ConfirmDialog {
-    param open: Value @inout()
+    param inout open: Bool
     param title: String = "Confirm action"
     param description: String = ""
     param trigger_label: String = "Open confirmation"
     param cancel_label: String = "Cancel"
     param confirm_label: String = "Confirm"
     param destructive: Bool = false
-    param on_open: Action<Value> = null
-    param on_cancel: Action<Value> = null
-    param on_confirm: Action<Value> = null
+    param request_open: Bool = false
+    param request_cancel: Bool = false
+    event open()
+    event cancel()
+    event confirm()
     param dismiss_on_backdrop: Bool = false
-    param ...rest: Props
-    alert_dialog &confirm_dialog @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    alert_dialog &confirm_dialog @part(root) ...root {
         class: "app-dialog"
-        open <=> open
-        delegate-open: on_open != null
-        delegate-close: true
+        open <=>? open
+        delegate-open: request_open
+        delegate-close: request_cancel
+        delegate-dismiss: request_cancel
         trigger-wrapper: has_slot("trigger")
         allow-alert-backdrop: dismiss_on_backdrop
         scrim-color: $(scrim.modal)
-        scrim-blur: $(env.reduced-transparency) || $(env.high-contrast) ? 0 : $(overlay.blur)
-        if (has_slot("trigger")) @branch("confirm-dialog-custom-trigger") {
+        scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
+        if (has_slot("trigger")) {
             box &confirm_dialog_anchor @part(trigger) {
-                slot trigger @branch("confirm-dialog-trigger")
+                slot trigger
             }
         } else {
             button &confirm_dialog_open @part(trigger) {
                 class: "app-button app-button-text"
-                variant: "outline"
+                data-button-variant: "outline"
                 label: trigger_label
-                on click => emit (on_open)()
+                on click => emit self::open()
             }
         }
         box &dialog_panel @part(content) {
+            overscroll-behavior: "contain"
             class: "app-overlay-surface app-overlay-motion app-dialog-panel"
             width: min(416, $(env.vw) - 2 * $(space.lg))
-            on dismiss => emit (on_cancel)()
+            on dismiss => emit self::cancel()
             labelled-by: "#dialog_title"
             described-by: "#dialog_description"
-            box @part(panel) {
-                flex-direction: "column"
+            col @part(panel) {
                 gap: $(space.md)
                 text &dialog_title @part(title) {
                     class: "app-overlay-title"
@@ -53,14 +56,14 @@ export template ConfirmDialog {
                     class: "app-overlay-description"
                     value: description == "" ? title : description
                 }
-                slot body @branch("confirm-dialog-body")
+                slot body
                 box &dialog_footer @part(footer) {
                     class: "app-dialog-footer"
-                    slot footer @branch("confirm-dialog-footer") {
-                        if (on_cancel == null) @branch("confirm-dialog-default-cancel") {
+                    slot footer {
+                        if (!request_cancel) {
                             button &confirm_dialog_cancel @part(safe-action) {
                                 class: "app-button app-button-text"
-                                variant: "outline"
+                                data-button-variant: "outline"
                                 label: cancel_label
                                 on click => {
                                     if (provided(open) && local_route(open)) {
@@ -73,16 +76,16 @@ export template ConfirmDialog {
                         } else {
                             button &confirm_dialog_cancel @part(safe-action) {
                                 class: "app-button app-button-text"
-                                variant: "outline"
+                                data-button-variant: "outline"
                                 label: cancel_label
-                                on click => emit (on_cancel)()
+                                on click => emit self::cancel()
                             }
                         }
                         button &confirm_dialog_confirm {
                             class: "app-button app-button-text"
-                            variant: destructive ? "destructive" : "solid"
+                            data-button-variant: destructive ? "destructive" : "solid"
                             label: confirm_label
-                            on click => emit (on_confirm)()
+                            on click => emit self::confirm()
                         }
                     }
                 }
@@ -91,40 +94,40 @@ export template ConfirmDialog {
     }
 }
 export template AlertDialog {
-    param open: Value @inout()
+    param inout open: Bool
     param title: String = "Confirm action"
     param description: String = ""
     param trigger_label: String = "Open confirmation"
     param cancel_label: String = "Cancel"
     param confirm_label: String = "Confirm"
     param destructive: Bool = false
-    param on_open_change: Value = null
-    param on_confirm: Value = null
-    param ...rest: Props
-    alert_dialog &alert_dialog ...rest {
-        open <=> open
-        on open-change => emit (on_open_change)()
+    event open_change()
+    event confirm()
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    alert_dialog &alert_dialog ...root {
+        open <=>? open
+        on open-change => emit self::open_change()
         trigger-wrapper: has_slot("trigger")
         scrim-color: $(scrim.modal)
-        scrim-blur: $(env.reduced-transparency) || $(env.high-contrast) ? 0 : $(overlay.blur)
-        if (has_slot("trigger")) @branch("alert-dialog-custom-trigger") {
+        scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
+        if (has_slot("trigger")) {
             box &alert_dialog_anchor @part(trigger) {
-                slot trigger @branch("alert-dialog-trigger")
+                slot trigger
             }
         } else {
             button &alert_dialog_open @part(trigger) {
                 class: "app-button app-button-text"
-                variant: "outline"
+                data-button-variant: "outline"
                 label: trigger_label
             }
         }
         box &alert_dialog_panel @part(content) {
+            overscroll-behavior: "contain"
             class: "app-overlay-surface app-overlay-motion app-dialog-panel"
             width: min(416, $(env.vw) - 2 * $(space.lg))
             labelled-by: "#alert_dialog_title"
             described-by: "#alert_dialog_description"
-            box @part(panel) {
-                flex-direction: "column"
+            col @part(panel) {
                 gap: $(space.md)
                 text &alert_dialog_title @part(title) {
                     class: "app-overlay-title"
@@ -134,20 +137,20 @@ export template AlertDialog {
                     class: "app-overlay-description"
                     value: description == "" ? title : description
                 }
-                slot body @branch("alert-dialog-body")
+                slot body
                 box &alert_dialog_footer {
                     class: "app-dialog-footer"
                     button &alert_dialog_cancel @part(safe-action) {
                         class: "app-button app-button-text"
-                        variant: "outline"
+                        data-button-variant: "outline"
                         label: cancel_label
                     }
-                    slot actions @branch("alert-dialog-actions") {
+                    slot actions {
                         button &alert_dialog_confirm {
                             class: "app-button app-button-text"
-                            variant: destructive ? "destructive" : "solid"
+                            data-button-variant: destructive ? "destructive" : "solid"
                             label: confirm_label
-                            on click => emit (on_confirm)()
+                            on click => emit self::confirm()
                         }
                     }
                 }

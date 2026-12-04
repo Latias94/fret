@@ -1,39 +1,37 @@
 @fret(1)
 
 import "button.fret"
-layer components {
-    style (.app-pagination) {
-        min-width: 0px
-        flex-wrap: "wrap"
-        align-items: "center"
-        gap: $(space.sm)
-    }
-    style (.app-pagination-reading) {
-        color: $(text.secondary)
-        font-family: $(font.ui)
-        font-size: $(font.size-sm)
-        font-variant-numeric: "tabular"
-        text-box-trim: "cap-alphabetic"
-        wrap: false
-    }
+style (.app-pagination) {
+    min-width: 0px
+    flex-wrap: "wrap"
+    align-items: "center"
+    gap: $(space.sm)
+}
+style (.app-pagination-reading) {
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-variant-numeric: "tabular"
+    text-box-trim: "cap-alphabetic"
+    wrap: false
 }
 // Bind page to a writable, one-based page number. An empty collection displays 0 / 0.
 export template Pagination {
-    param page: Value @inout(required: true)
+    param inout! page: Int
     param page_count: Int = 1
-    param normalized_page: Value = null
+    param normalized_page: Int? = null
     param label: String = "Pagination"
     param previous_label: String = "Previous"
     param next_label: String = "Next"
     param disabled: Bool = false
-    param ...rest: Props
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
     computed last_page: Value = max(0, floor(page_count))
     computed current_page: Value = normalized_page ??(last_page > 0 ? clamp(
         round(page ?? 1),
         1,
         last_page,
     ) : 0)
-    box &pagination @part(root) ...rest {
+    row &pagination export @part(root) ...root {
         class: "app-pagination"
         role: "navigation"
         aria-label: label
@@ -41,11 +39,11 @@ export template Pagination {
         Button &pagination_previous(
             part: "previous",
             label: previous_label,
-            variant: "outline",
-            size: "sm",
+            variant: outline,
+            size: sm,
             disabled: current_page <= 1,
         ) {
-            on click => {
+            on activate => {
                 if (local_route(page)) {
                     set page = current_page - 1
                 } else {
@@ -62,11 +60,11 @@ export template Pagination {
         Button &pagination_next(
             part: "next",
             label: next_label,
-            variant: "outline",
-            size: "sm",
+            variant: outline,
+            size: sm,
             disabled: current_page >= last_page,
         ) {
-            on click => {
+            on activate => {
                 if (local_route(page)) {
                     set page = current_page + 1
                 } else {

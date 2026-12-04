@@ -2,12 +2,21 @@
 
 import "@fret-ui/app/index.fret"
 import "_page_styles.fret"
-action gallery_menu_select(Value) @host-action("gallery.menu.select")
-action gallery_toast_preview() @host-action("gallery.toast.preview")
-action gallery_motion_play() @host-action("gallery.motion.play")
-action gallery_motion_reverse() @host-action("gallery.motion.reverse")
-action gallery_motion_step() @host-action("gallery.motion.step")
-action gallery_motion_sample(String) @host-action("gallery.motion.sample")
+
+extern readonly workspace_tab_items: List<TabItem>? = "gallery.tabs"
+extern readonly export_option_items: List<AccordionItem>? = "gallery.accordion"
+extern readonly workspace_menu_items: List<MenuItem>? = "gallery.menu_items"
+extern readonly motion_playing: Bool? = "showcase.motion_playing"
+extern readonly motion_ms: Int? = "showcase.motion_ms"
+extern readonly motion_progress: Number? = "showcase.motion_progress"
+extern readonly motion_target: Number? = "showcase.motion_target"
+
+action gallery_menu_select(RowKey) = "gallery.menu.select"
+action gallery_toast_preview() = "gallery.toast.preview"
+action gallery_motion_play() = "gallery.motion.play"
+action gallery_motion_reverse() = "gallery.motion.reverse"
+action gallery_motion_step() = "gallery.motion.step"
+action gallery_motion_sample(String) = "gallery.motion.sample"
 state draft_open: Bool = false
 state sheet_open: Bool = false
 state drawer_open: Bool = false
@@ -58,6 +67,7 @@ layer base {
 }
 export template CraftPage {
     box &craft_page {
+        key: "craft_page"
         class: "app-gallery-page"
         box {
             class: "app-gallery-heading"
@@ -74,9 +84,9 @@ export template CraftPage {
                 )
             }
         }
-        box @class(stacked, $(env.vw) < 1000) {
+        box @class(stacked, ($(env.vw) ?? 1220) < 1000) {
             class: "app-gallery-columns"
-            box @class(stacked, $(env.vw) < 1000) {
+            box @class(stacked, ($(env.vw) ?? 1220) < 1000) {
                 class: "app-gallery-column wide"
                 CardFrame &state_board(title: t("Control states", fallback: "Control states")) {
                     box {
@@ -89,10 +99,10 @@ export template CraftPage {
                 Card &disclosure_card(
                     title: t("Disclosure and feedback", fallback: "Disclosure and feedback"),
                 ) {
-                    Tabs &workspace_tabs(items: gallery.tabs, selected <=> workspace_tab)
+                    Tabs &workspace_tabs(items: workspace_tab_items ?? [], selected <=> workspace_tab)
                     Accordion &export_options(
-                        items: gallery.accordion,
-                        value <=> accordion_expanded,
+                        items: export_option_items ?? [],
+                        expanded: accordion_expanded,
                     )
                     Collapsible &more_details(open <=> details_open, label: "Color management") {
                         text {
@@ -106,34 +116,39 @@ export template CraftPage {
                         label: "Show transfer activity",
                         checked <=> transfer_active,
                     )
-                    if (transfer_active) @branch("show-transfer-spinner") {
+                    if (transfer_active) {
                         Spinner(label: "Preparing preview", show_label: true)
                     }
                 }
             }
-            box @class(stacked, $(env.vw) < 1000) {
+            box @class(stacked, ($(env.vw) ?? 1220) < 1000) {
                 class: "app-gallery-column"
                 CardFrame &overlay_lab(title: t("Overlay lab", fallback: "Overlay lab")) {
                     box {
                         class: "app-gallery-tools"
+                        Button &draft_trigger(label: "Draft details", variant: outline, size: sm) {
+                            on activate => set draft_open = !draft_open
+                        }
                         Popover &draft_popover(
                             open <=> draft_open,
+                            attached: true,
                             title: "Live draft",
-                            trigger_label: "Draft details",
                             description: "Edits stay in this workspace until you export.",
-                        )
+                        ) @attach-to(&draft_trigger, route: context)
+                        Button &preview_help_trigger(label: "Preview help", variant: outline, size: sm)
                         Tooltip &preview_help(
-                            trigger_label: "Preview help",
+                            attached: true,
                             message: "Changes appear in the next preview.",
-                        )
+                        ) @attach-to(&preview_help_trigger)
                     }
                     Menu &workspace_menu(
                         title: "Workspace actions",
                         trigger_label: "Actions",
-                        items: gallery.menu_items,
+                        items: workspace_menu_items,
                         selected: menu_selection,
-                        on_select: gallery_menu_select,
-                    )
+                    ) {
+                        on select(key) => emit gallery_menu_select(key)
+                    }
                     box {
                         class: "app-gallery-tools"
                         Sheet &side_sheet(
@@ -143,7 +158,7 @@ export template CraftPage {
                         ) {
                             text {
                                 class: "app-gallery-copy"
-                                value: "PNG · sRGB · 1920 × 1080"
+                                value: "PNG / sRGB / 1920 × 1080"
                             }
                         }
                         Drawer &bottom_drawer(
@@ -153,23 +168,25 @@ export template CraftPage {
                         ) {
                             Switch(label: "Embed metadata", checked: include_metadata)
                         }
+                        Button &profile_trigger(label: "Profile", variant: outline, size: sm)
                         HoverCard &profile_preview(
-                            trigger_label: "Profile",
+                            attached: true,
                             title: "Atlas workspace",
                             description: "The current preview profile is sRGB.",
-                        )
+                        ) @attach-to(&profile_trigger)
                     }
                     Alert(
                         title: "Local preview",
                         description: "Exports use the current display profile.",
-                        tone: "info",
+                        tone: info,
                     )
                     Button(
                         label: "Send sample notification",
-                        size: "sm",
-                        variant: "outline",
-                        action: "gallery.toast.preview",
-                    )
+                        size: sm,
+                        variant: outline,
+                    ) {
+                        on activate => emit gallery_toast_preview()
+                    }
                 }
                 CardFrame &motion_lab(title: t("Motion preview", fallback: "Motion preview")) {
                     box {
@@ -180,7 +197,7 @@ export template CraftPage {
                         }
                         text &motion_time {
                             class: "app-gallery-mono"
-                            value: f"{showcase.motion_ms ?? 200} / 200 ms"
+                            value: f"{motion_ms ?? 200} / 200 ms"
                             role: "status"
                         }
                     }
@@ -189,70 +206,73 @@ export template CraftPage {
                         box &motion_sample {
                             class: "app-gallery-motion-sample"
                             pointer-filter: "ignore-tree"
-                            opacity: $(env.reduced-motion) ?(showcase.motion_target ?? 1) :(showcase.motion_progress ?? 1)
-                            scale-x: $(env.reduced-motion) ? 1 : 0.97 + 0.03 *(showcase.motion_progress ?? 1)
-                            scale-y: $(env.reduced-motion) ? 1 : 0.97 + 0.03 *(showcase.motion_progress ?? 1)
-                            Badge(label: "Preview ready", tone: "success")
+                            opacity: $(env.reduced-motion) == true ? (motion_target ?? 1) : (motion_progress ?? 1)
+                            scale-x: $(env.reduced-motion) == true ? 1 : 0.97 + 0.03 * (motion_progress ?? 1)
+                            scale-y: $(env.reduced-motion) == true ? 1 : 0.97 + 0.03 * (motion_progress ?? 1)
+                            Badge(label: "Preview ready", tone: success)
                         }
                     }
                     box {
                         class: "app-gallery-tools"
                         Button(
-                            label: showcase.motion_playing == true ? "Pause" : "Play",
-                            size: "sm",
-                            action: "gallery.motion.play",
-                            variant: "outline",
-                        )
+                            label: motion_playing == true ? "Pause" : "Play",
+                            size: sm,
+                            variant: outline,
+                        ) {
+                            on activate => emit gallery_motion_play()
+                        }
                         Button(
                             label: "Reverse",
-                            size: "sm",
-                            action: "gallery.motion.reverse",
-                            variant: "outline",
-                        )
+                            size: sm,
+                            variant: outline,
+                        ) {
+                            on activate => emit gallery_motion_reverse()
+                        }
                         Button(
                             label: "Next frame",
-                            size: "sm",
-                            action: "gallery.motion.step",
-                            variant: "ghost",
-                        )
+                            size: sm,
+                            variant: ghost,
+                        ) {
+                            on activate => emit gallery_motion_step()
+                        }
                     }
                     box {
                         class: "app-gallery-tools"
                         Button(
                             label: "0 ms",
-                            size: "xs",
-                            action: "gallery.motion.sample",
-                            payload: "0",
-                            variant: "ghost",
-                        )
+                            size: xs,
+                            variant: ghost,
+                        ) {
+                            on activate => emit gallery_motion_sample("0")
+                        }
                         Button(
                             label: "16 ms",
-                            size: "xs",
-                            action: "gallery.motion.sample",
-                            payload: "16",
-                            variant: "ghost",
-                        )
+                            size: xs,
+                            variant: ghost,
+                        ) {
+                            on activate => emit gallery_motion_sample("16")
+                        }
                         Button(
                             label: "75 ms",
-                            size: "xs",
-                            action: "gallery.motion.sample",
-                            payload: "75",
-                            variant: "ghost",
-                        )
+                            size: xs,
+                            variant: ghost,
+                        ) {
+                            on activate => emit gallery_motion_sample("75")
+                        }
                         Button(
                             label: "150 ms",
-                            size: "xs",
-                            action: "gallery.motion.sample",
-                            payload: "150",
-                            variant: "ghost",
-                        )
+                            size: xs,
+                            variant: ghost,
+                        ) {
+                            on activate => emit gallery_motion_sample("150")
+                        }
                         Button(
                             label: "200 ms",
-                            size: "xs",
-                            action: "gallery.motion.sample",
-                            payload: "200",
-                            variant: "ghost",
-                        )
+                            size: xs,
+                            variant: ghost,
+                        ) {
+                            on activate => emit gallery_motion_sample("200")
+                        }
                     }
                 }
             }
@@ -260,7 +280,7 @@ export template CraftPage {
     }
 }
 template DensitySample {
-    param height_value: Value
+    param height_value: Int
     box {
         class: "app-gallery-density"
         @tokens {
@@ -272,26 +292,31 @@ template DensitySample {
         }
         box {
             class: "app-gallery-density-buttons"
-            Button(size: "md", label: t("Solid", fallback: "Solid"), width: "100%")
+            Button(size: md, label: t("Solid", fallback: "Solid")) {
+                root { width: "100%" }
+            }
             Button(
-                size: "md",
+                size: md,
                 label: t("Outline", fallback: "Outline"),
-                variant: "outline",
-                width: "100%",
-            )
+                variant: outline,
+            ) {
+                root { width: "100%" }
+            }
             Button(
-                size: "md",
+                size: md,
                 label: t("Unavailable", fallback: "Unavailable"),
                 disabled: true,
-                width: "100%",
-            )
+            ) {
+                root { width: "100%" }
+            }
             Button(
-                size: "md",
+                size: md,
                 label: t("Ghost", fallback: "Ghost"),
-                variant: "ghost",
+                variant: ghost,
                 disabled: true,
-                width: "100%",
-            )
+            ) {
+                root { width: "100%" }
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-# Fret Design System & Component Extensibility Spec (`v0.2.0`)
+# Fret Design System & Component Extensibility Spec
 
 This document defines visual design, interaction states, and composition for the official `.fret` registries. App follows the neutral Coss UI, Base UI, and shadcn visual style. Studio uses a compact graphite palette and token-based accents. [Skin-agnostic controls ADR](./adr/0012-skin-agnostic-controls.md) | [Lexical themes ADR](./adr/0007-lexical-themes.md)
 
@@ -18,11 +18,11 @@ Fret delivers modern SaaS and pro-editor aesthetics inside its lean, manifest-go
 
 ## 2. Orthogonal 5-Dimension UI State Architecture (`ADR-0012`)
 
-Never collapse distinct UI states into one ambiguous `active` flag. Fret widens `PseudoState` to **`u16`** so five independent dimensions coexist cleanly in SoA with zero allocation:
+Independent `PseudoState` bits represent five dimensions on each retained node.
 
 1. **Pointer**: `:hover`, `:active` (pressed), `:drag-over` (pressed overrides hover, never erases `:selected`).
 2. **Selection**: `:selected` (fill + `2px` side indicator on trees), `:checked`, `:indeterminate` (multi-selection mixed state `—`).
-3. **Focus**: `:focused`, `:focus-visible`, `:focus-within` (outer `2px` focus ring + `1px` offset, never clipped by parent panel).
+3. **Focus**: `:focus`, `:focus-visible`, `:focus-within` (outer `2px` focus ring + `1px` offset, never clipped by parent panel).
 4. **Validity & Editability**: `:invalid` (error border + below-field message while preserving invalid user draft and outer focus ring), `:read-only` (focusable, copyable, lock icon + reason), `:disabled` (clear disabled reason where helpful, skipped by Tab).
 5. **Presence & Activity**: `:open`, `:exiting` (inert until exit transition completes), plus explicit runtime-activity markers (never communicated by selection fill alone).
 
@@ -34,7 +34,7 @@ Never collapse distinct UI states into one ambiguous `active` flag. Fret widens 
 
 ## 3. `fret-ui-app` Spec (Coss UI Neutral — Anchored on `Field`, `InputGroup` & `NumberField`)
 
-### 3.1 Color Tokens (`$app::*`)
+### 3.1 Color Tokens (`$(app::surface.base)`)
 
 | Token | Dark (`dark.fret`) | Light (`light.fret`) | High-Contrast (`high-contrast.fret`) |
 | --- | --- | --- | --- |
@@ -58,9 +58,10 @@ Never collapse distinct UI states into one ambiguous `active` flag. Fret widens 
 ### 3.2 Form Spine & Priority Components
 - **Metrics**: `xs=12px (lh 1.35)`, `sm=13px (lh 1.45)`, `md=14px (lh 1.45)`, `lg=16px (lh 1.35, -0.015em)`, `xl=18px (lh 1.3, -0.02em)`. Weights: `400` body, **`500`** controls/labels/tabs/card titles, `600` page titles. Control heights `sm=28, md=34–36, lg=40`; radii `sm=6, md=8, lg=12, pill=999`.
 - **Priority #1 — `Field` (A11y-Wired Form Container)**: Composes `label`, control slot (`Input`, `Select`, `NumberField`), optional `description`, and consistent below-control `error` slot — **automatically wiring `labelled-by` (label -> control), `described-by` (description/error -> control), and `aria-invalid`** inside `.fret` with zero host Rust wiring!
-- **Priority #2 — `InputGroup` (Shared Outer Frame).** Wraps `[prefix | input | unit | suffix-buttons]` in one rounded frame with a `border.default` boundary, `clip-children #true`, instant `:invalid` border feedback (preserved under `:hover`), and an outer focus ring when a child has visible focus. Embedded action suffixes (`PasswordInput` `Submit`) maintain symmetric top/bottom/trailing insets and optically centered captions.
-- **Priority #3 — Editable `NumberField`** uses `Field` and `InputGroup` with an editable numeric box in tabular figures and compact `−` / `+` icon stepper buttons labeled `"Decrease {label}"` and `"Increase {label}"`. It preserves invalid drafts (`"1.20"`) with an inline error (`"Maximum is 1"`).
-- **Anti-"Border Soup" & Scroll Containment Rules**: No borders around checkbox rows, switch rows, select options, menu items, or command items; borderless `5px` pill `Slider` rail (`hit-slop 8`, full-height fill + `16px` thumb with soft elevation); `ScrollArea` defaults to `overscroll=contain` paired with phased trackpad gesture locking; Lucide vector icons throughout; elevated Level-2/3 popovers & dialogs with rounded child clipping.
+- **Priority #2 — `InputGroup` (Shared Outer Frame).** Wraps `[prefix | input | unit | suffix-buttons]` in one rounded frame with a `border.default` boundary, `clip-children: true`, instant `:invalid` border feedback (preserved under `:hover`), and an outer focus ring when a child has visible focus. Embedded action suffixes (`PasswordInput` `Submit`) maintain symmetric top/bottom/trailing insets and optically centered captions.
+- **Priority #3 — Editable `NumberField`** uses `Field` and `InputGroup` with an editable numeric box in tabular figures and compact `−` / `+` icon stepper buttons with localized decrease and increase labels. It preserves invalid drafts (`"1.20"`) with an inline error (`"Maximum is 1"`).
+- **Scroll containment.** `ScrollArea` sets `overscroll-behavior: "contain"` on its viewport. A scrollable axis contains the gesture at its edge. An axis with zero overflow passes it up the hit path.
+- **Control surfaces.** Keep checkbox rows, switch rows, select options and menu items borderless. The `Slider` has a borderless `5px` rail, `hit-slop: 8px` and a `16px` thumb. Elevated popovers and dialogs clip children to rounded corners. Use Lucide vector icons throughout.
 
 ---
 
@@ -69,7 +70,7 @@ Never collapse distinct UI states into one ambiguous `active` flag. Fret widens 
 Studio follows the compact layout of Blender, Godot, Dear ImGui, and Zed. Applications can
 change the accent palette through tokens.
 
-### 4.1 Color Tokens (`$studio::*`)
+### 4.1 Color Tokens (`$(studio::surface.base)`)
 
 | Token | Studio Dark (`dark.fret`) | Studio Light (`light.fret`) | Studio High-Contrast (`high-contrast.fret`) | Role |
 | --- | --- | --- | --- | --- |
@@ -103,9 +104,9 @@ change the accent palette through tokens.
 
 ## 5. Dual-Registry Same-Window Acceptance Contract
 
-Both official registries MUST coexist cleanly inside **one `UiTree` + one `DataStore` + one Window**:
-- **Canonical Acceptance Scenario (`W11`)**: A dark **`fret-ui-studio`** editor window (26–28px dense Inspector `PropertyRow`s, 4px radius, `$studio::*` tokens) opens a dark **`fret-ui-app`** Project Settings modal `Dialog` (34–36px comfortable `Field`/`InputGroup`/`NumberField`, 8–12px radius, `$app::*` tokens).
-- Both registries subscribe to the same root `$env.color-scheme` (switching Dark <-> Light in lockstep) while keeping completely isolated density, radius, and surface tokens via lexical namespace scoping (`[current_ns::$token, root::$token]`) and sharing the exact same `fret-core` focus, text-editing, drag, and layer engine.
+Both official registries MUST coexist inside **one `UiTree` + one `DataStore` + one Window**:
+- **Canonical Acceptance Scenario (`W11`)**: A dark **`fret-ui-studio`** editor window (26–28px dense Inspector `PropertyRow`s, 4px radius, `$(studio::surface.base)` tokens) opens a dark **`fret-ui-app`** Project Settings modal `Dialog` (34–36px comfortable `Field`/`InputGroup`/`NumberField`, 8–12px radius, `$(app::surface.base)` tokens).
+- Both registries subscribe to the same root `$(env.color-scheme)` (switching Dark <-> Light in lockstep) while keeping completely isolated density, radius, and surface tokens via lexical namespace scoping and sharing the exact same `fret-core` focus, text-editing, drag, and layer engine.
 
 ---
 
@@ -113,7 +114,7 @@ Both official registries MUST coexist cleanly inside **one `UiTree` + one `DataS
 
 1. **4-Tier Surface Elevation Ladder** uses subtle surface tone steps, quiet resting `1px` borders, dark-only top inset shadows, and whisper `shadow.overlay` to distinguish `canvas/recessed`, `panel/base`, `raised/control`, and `overlay/floating`. In App Light, `#f5f6f8` canvas elevates crisp `#ffffff` cards with `#e4e7ec` hairline borders and a subtle 5% shadow. Modals add `shadow.overlay` and `scrim.modal`.
 2. **Typography, First-Line Baseline & Tabular Figures** use three ink tiers (`primary`, `secondary`, `muted`) over native system fonts (`system-ui` / `ui-monospace` in interactive apps, deterministic bundled fallback in headless/golden tests). Single-line inputs and buttons center a shared text origin on the physical pixel grid and self-clip within their padding-box via shader `clip_rect`. Mixed-font Studio rows use `align-self: baseline` to align Parley's first baselines. Live numeric readouts (`ScrubNumber` with inline bounded range fill bars, `Vec3Row`, `StatusBar`, `DataTable`) use `font-variant-numeric: tabular` to keep digits aligned during scrubbing.
-3. **Unified Iconography (`@fret-ui/icons`)** uses a `view-box="0 0 24 24"`, a `1.5px` stroke, round caps and joins, and physical-pixel snapping.
+3. **Unified Iconography (`@fret-ui/icons`)** uses a `view-box: "0 0 24 24"`, a `1.5px` stroke, round caps and joins, and physical-pixel snapping.
 
 ### 6.1 Eight-state micro-interaction matrix
 
@@ -129,7 +130,7 @@ Both official registries MUST coexist cleanly inside **one `UiTree` + one `DataS
 | Invalid | Preserve the field and its draft. | Use `status.danger` for the border (preserved under `:hover`) and keep the outer focus ring independent. | Retain the text or edit cursor. | Snap validation border and feedback in `0ms`. | Publish invalid state and associate the inline error with the control. |
 
 `Select` keeps keyboard focus on the trigger while the active option receives
-`[data-active="true"]`. The option draws a `1px` ring with `ring-offset -1`.
+`[data-active="true"]`. The option draws a `1px` ring with `ring-offset: -1px`.
 [Select skin](../registries/fret-ui-app/components/select.fret)
 
 ### 6.2 Restrained motion and `reduced_motion`
@@ -167,8 +168,8 @@ Looping non-essential keyframes hold at `t = 0`. Essential timelines keep their 
 
 ## 7. 4-Layer Component Composition & Extensibility Architecture
 
-1. **Layer 1 — Token & Theme Overrides.** Each presenting surface selects a palette and optional high-contrast layer. Explicit named density layers supply local metrics. Inline `tokens` blocks override individual values for a subtree and its logical overlays. [`.fret` language reference](./fret-language-spec.md#surface-palettes-and-density)
-2. **Layer 2 — Declarative `.fret` Composition & File-Scoped Governance (`ADR-0003`, `ADR-0004`, `ADR-0011`)**: File-private `style` rules by default (`export style` / `export template` for cross-file sharing), optional static `param`/`state` type annotations, single-node `O(1)` selectors (`.class[attr]:pseudo`, zero ancestor/descendant/sibling combinators; primitives mirror state onto child parts directly), single-winner `bind:` + `...rest` forwarding, dynamic `on-click` + bounded atomic `set`/`emit` local handlers, mixed named+default slots + `has_slot(...)`, and declarative `labelled-by` / `described-by` / `aria-label` / `aria-invalid` a11y wiring.
+1. **Layer 1 — Token & Theme Overrides.** Each presenting surface selects a palette and optional high-contrast layer. Explicit named density layers supply local metrics. Lexical `@tokens` blocks override individual values for a subtree and its logical overlays. [`.fret` language reference](./fret-language-spec.md#34-cascade-tokens-and-motion)
+2. **Layer 2 — Component authoring.** Export typed templates, enums, structs and sheets explicitly. Use module-local `@style-facts` and node-local `@fact` contributions for skin variants. Styles resolve by `reset`, `base`, `components` (default) and `overrides`. Grant fixed caller properties through `forward root: Props<...>` and publish named endpoints with `export @part`. Project caller content through named slots. Route activation through a declared template event, and forward a port's supplied mode with `<=>?`. [App Button](../registries/fret-ui-app/components/button.fret) | [Studio SplitPanel](../registries/fret-ui-studio/components/split_panel.fret)
 3. **Layer 3 — Compound templates and headless controls.** `BaseRuntime` attaches controls from `fret_base::CONTROL_TAGS` to authored parts in templates such as `Field` and `ScrubNumber`. `ScrollArea` places overlay scroll bars around the built-in `scroll_view`. Reflection editing, vector canvases, and runtime diagnostics use `fret-inspector`, `fret-canvas`, and `fret-devtools`. In the Editor, dockspace supplies tab and split chrome, and Studio templates style the contents of each clipped pane. `DockTabBar` remains a standalone Studio template.
 4. **Layer 4 — Ecosystem Distribution**: Both **copy-and-own** local `.fret` registries AND zero-I/O embedded **`kits/fret-ui-assets`** (`BuiltinAssetProvider` for `@fret-ui/app`, `@fret-ui/studio`, `@fret-ui/icons`) or disk overlays (`FsAssetProvider::mount_package`), backed by panel-per-file `build.rs` `fret-bindgen` and `fret check` CI validation.
 
@@ -176,7 +177,7 @@ Looping non-essential keyframes hold at `t = 0`. Essential timelines keep their 
 
 Keep each panel in its own `.fret` file. Declare host-owned paths with `extern` and
 declare action names in the panel contract. Use typed `param` declarations at component
-boundaries and export only the templates and styles that another file needs.
+boundaries and export the declarations that consumers need. A package barrel republishes them with `export import`.
 
 In `build.rs`, call `fret_bindgen::generate_with_provider` for each panel entry, emit
 `cargo:rerun-if-changed` for the returned source dependencies, and write the generated

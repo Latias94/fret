@@ -31,24 +31,23 @@ layer components {
     }
 }
 export template ToggleButton {
-    param label: Value
-    param icon: Value
-    param checked: Bool = false @inout()
-    param on_click: Value = null
-    param action_arg: Value = null
+    param label: String
+    param icon: String
+    param inout checked: Bool = false
+    event activate()
     param disabled: Bool = false
-    param ...rest: Props
-    toggle &toggle_button_control @part(button) ...rest {
-        value <=> checked
+    forward root: Props<Layout, Paint, A11y>
+    toggle &toggle_button_control @part(button) ...root {
+        value <=>? checked
+        default-value: false
         disabled: disabled
         button &toggle_button @part(trigger) {
             class: "studio-icon-button studio-toggle-button"
             aria-label: label
             tooltip: label
-            on-click: on_click
-            arg: action_arg
-            slot default @branch("slot-icon") {
-                icon @part(icon) {
+            on click => emit self::activate()
+            slot default {
+                icon export @part(icon) {
                     path: icon
                     class: "studio-toggle-icon"
                     width: 16px

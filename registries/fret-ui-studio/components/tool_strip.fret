@@ -100,14 +100,23 @@ layer components {
         color: $(text.disabled)
     }
 }
+export struct ToolItem {
+    id: RowKey
+    label: String
+    icon: String? = null
+    shortcut: String? = null
+    checked: Bool? = null
+    disabled: Bool = false
+}
+
 export template ToolStrip {
     param label: String = "Viewport tools"
-    param tools: Value = null
-    param active_key: Value = null
-    param on_activate: String = "fret-ui-studio.tools.activate"
-    param orientation: String = "horizontal"
-    param ...rest: Props
-    toolbar &tool_strip @part(toolbar) @class(vertical, orientation == "vertical") ...rest {
+    param tools: List<ToolItem> = []
+    param active_key: RowKey? = null
+    event activate(RowKey)
+    param orientation: "horizontal" | "vertical" = "horizontal"
+    forward root: Props<Layout, Paint, A11y>
+    toolbar &tool_strip @part(toolbar) @class(vertical, orientation == "vertical") ...root {
         class: "studio-tool-strip"
         orientation: orientation
         aria-label: label
@@ -115,18 +124,19 @@ export template ToolStrip {
             display: "none"
             pointer-filter: "ignore-tree"
         }
-        scroll_view &tools @part(tools) @class(vertical, orientation == "vertical") {
+        scroll_view &tools @part(tools) export @part(tools) @class(vertical, orientation == "vertical") {
             class: "studio-tool-list"
             focusable: false
             scroll-axis: orientation
-            for tool in (tools) key (tool.id) @branch("tool-items") {
+            for tool in (tools) key (tool.id) {
                 button &activate @part(item) {
                     class: "studio-tool-button"
                     aria-label: tool.label
+                    aria-keyshortcuts: tool.shortcut
                     selected: tool.id == active_key
                     disabled: tool.disabled == true
-                    on click => emit (on_activate)(tool.id)
-                    if (tool.icon != null) @branch("has-icon") {
+                    on click => emit self::activate(tool.id)
+                    if (tool.icon != null) {
                         icon &tool_icon @class(studio-tool-current, tool.id == active_key) {
                             path: tool.icon
                             width: 14px
@@ -145,6 +155,6 @@ export template ToolStrip {
                 }
             }
         }
-        slot trailing @branch("slot-trailing")
+        slot trailing
     }
 }

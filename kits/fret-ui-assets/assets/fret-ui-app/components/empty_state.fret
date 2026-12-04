@@ -46,8 +46,8 @@ export template EmptyState {
     param title: String = "No items yet"
     param description: String = ""
     param icon: String = $(icons::icon.folder-open)
-    param ...rest: Props
-    box &empty_state @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    col &empty_state export @part(root) ...root {
         class: "app-empty-state"
         role: "status"
         labelled-by: "#empty_state_title"
@@ -68,11 +68,11 @@ export template EmptyState {
                 value: description
             }
         }
-        box &empty_state_actions @part(actions) {
+        row &empty_state_actions @part(actions) {
             class: "app-empty-state-actions"
             display: has_slot("actions") || has_slot("default") ? "flex" : "none"
-            slot actions @branch("action-slot") {
-                slot default @branch("default-actions")
+            slot actions {
+                slot default
             }
         }
     }
@@ -81,11 +81,11 @@ export template Empty {
     param title: String = "No items yet"
     param description: String = ""
     param icon: String = $(icons::icon.folder-open)
-    param ...rest: Props
-    EmptyState(title: title, description: description, icon: icon) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    EmptyState(title: title, description: description, icon: icon) ...root {
         slot actions {
-            slot actions @branch("slot-actions") {
-                slot default @branch("slot-default")
+            slot actions {
+                slot default
             }
         }
     }

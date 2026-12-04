@@ -1,9 +1,16 @@
 @fret(1)
 
-action sandbox_cover() @host-action("sandbox.cover")
-action sandbox_locale() @host-action("sandbox.locale")
-action sandbox_pulse() @host-action("sandbox.pulse")
-action sandbox_theme() @host-action("sandbox.theme")
+extern readonly atlas: Texture = "hud.atlas"
+extern readonly card_uv: Vec4 = "hud.card_uv"
+extern readonly preview_uv: Vec4 = "hud.preview_uv"
+extern readonly panel_insets: Vec4 = "hud.insets"
+extern readonly preview_texture: Texture = "hud.viewport"
+extern readonly cooling: Bool = "hud.cooling"
+
+action sandbox_cover() = "sandbox.cover"
+action sandbox_locale() = "sandbox.locale"
+action sandbox_pulse() = "sandbox.pulse"
+action sandbox_theme() = "sandbox.theme"
 @tokens {
     panel: #7ca5c2
     preview: #7692b5
@@ -71,22 +78,24 @@ style (.control:focus-visible) {
     bg: $(focus)
     border-color: $(accent)
 }
-template SandboxHud {
+export template SandboxHud {
     box {
         width: 100vw
         height: 100vh
         pointer-filter: "ignore-self"
         nine_slice &card {
+            key: "card"
             class: "card"
-            texture: hud.atlas
-            uv: hud.card_uv
-            nine-slice: hud.insets
+            texture: atlas
+            uv: card_uv
+            nine-slice: panel_insets
             text &title {
+                key: "title"
                 value: t("hud.title")
                 height: 32px
                 font-size: 24px
             }
-            box {
+            row {
                 height: 76px
                 gap: 12px
                 align-items: "center"
@@ -95,6 +104,7 @@ template SandboxHud {
                     height: 76px
                     pointer-filter: "ignore-tree"
                     custom &cooldown {
+                        key: "cooldown"
                         @material("hud_glow.wgsl")
                         position: "absolute"
                         inset-left: 8px
@@ -103,6 +113,7 @@ template SandboxHud {
                         height: 76px
                     }
                     custom &particles {
+                        key: "particles"
                         @material("hud_particles.wgsl")
                         position: "absolute"
                         inset-left: 0px
@@ -112,35 +123,40 @@ template SandboxHud {
                     }
                 }
                 text &status {
-                    value: t("hud.status", args: { cooling: hud.cooling })
+                    key: "status"
+                    value: t("hud.status", args: { cooling: cooling })
                     width: 200px
                     height: 24px
                     font-size: 17px
                 }
             }
-            box {
+            row {
                 height: 36px
                 gap: 8px
                 button &pulse {
+                    key: "pulse"
                     class: "control"
                     label: t("hud.pulse")
                     on click => emit sandbox_pulse()
                 }
                 button &theme {
+                    key: "theme"
                     class: "control"
                     label: t("hud.theme")
                     on click => emit sandbox_theme()
                 }
             }
-            box {
+            row {
                 height: 36px
                 gap: 8px
                 button &locale {
+                    key: "locale"
                     class: "control"
                     label: t("hud.locale")
                     on click => emit sandbox_locale()
                 }
                 button &cover {
+                    key: "cover"
                     class: "control"
                     label: t("hud.cover")
                     on click => emit sandbox_cover()
@@ -154,11 +170,12 @@ template SandboxHud {
             }
         }
         nine_slice &preview {
+            key: "preview"
             class: "preview"
             isolate-layer: true
-            texture: hud.atlas
-            uv: hud.preview_uv
-            nine-slice: hud.insets
+            texture: atlas
+            uv: preview_uv
+            nine-slice: panel_insets
             text {
                 value: t("hud.preview")
                 width: 320px
@@ -167,7 +184,8 @@ template SandboxHud {
                 color: $(muted)
             }
             viewport &preview_image {
-                texture: hud.viewport
+                key: "preview-image"
+                texture: preview_texture
                 width: 320px
                 height: 200px
             }

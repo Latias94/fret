@@ -35,7 +35,14 @@ App composes `Field`, `Form`, `ScrollArea`, `Combobox`, `CommandPalette`,
 Studio uses the same controller model for `CommandPalette`, `MenuBar`,
 `ToolStrip` (toolbar), `InspectorSection` (collapsible), and `ContextMenu`.
 Named slots place caller content, single-node hooks style parts, and read-only
-`visual-from` supplies local visual state where a part needs it.
+`@visual-from` supplies local visual state where a part needs it.
+
+Each interactive target has **1 Primary + N Decorators**. The primary owns role,
+focus, geometry and activation. `@attach-to(&target)` lets admitted observers
+share that target. An exclusive route such as `context` accepts one claimant per
+live generation. Retiring the target revokes the attachments. A private `@part`
+attaches behavior. `export @part(caption)` grants bounded styling access and can
+be forwarded one public hop at a time. [Component boundaries](../fret-language-spec.md#32-component-boundaries-and-control-ports)
 
 Verify equivalent behavior across structurally independent skins at the applicable
 L1-L3 levels. See [Architecture](../architecture.md#retained-state-interaction-and-verification)

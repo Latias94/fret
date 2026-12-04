@@ -19,6 +19,12 @@ variable-height bands incrementally. `ReadingAnchor` preserves a keyed reading
 position across geometry changes. Table and Grid pin active editor cells;
 `TreeView` pins a row during rename.
 
+A viewport and a windowed `for` select the same `@virtual` adapter and revision.
+A row window budgets `capacity` including overscan. A cell window budgets both
+axes and their checked product, including frozen bands. A `VirtualCell<T>` uses
+its ordered row and column keys across reorder. Mount work and key lookups stay
+bounded by the window. [Windowed collections](../fret-language-spec.md#37-windowed-collections-and-inspectors)
+
 `NodePool` can refresh a surviving key's projection while retaining its slot
 generation and semantic identity. Template row pools preserve local state for
 surviving keys and reset it and its controller sessions on reassignment. Parking

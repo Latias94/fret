@@ -92,18 +92,18 @@ export template DataGrid {
     param tile_width: Int = 92
     param tile_height: Int = 54
     param header_height: Int = 24
-    param row_heights: Value = null
-    param column_widths: Value = null
+    param row_heights: List<Number>? = null
+    param column_widths: List<Number>? = null
     param overscan: Int = 1
     param sticky_headers: Bool = true
     param anchor_end: Bool = false
     param empty: Bool = false
     param empty_label: String = "No items"
-    param ...rest: Props
-    box &data_grid @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    col &data_grid export @part(root) ...root {
         class: "app-data-grid"
-        if (has_slot("header")) @branch("data-grid-has-header") {
-            box &data_grid_header @part(header) {
+        if (has_slot("header")) {
+            row &data_grid_header @part(header) {
                 align-items: "center"
                 padding: $(space.sm)
                 padding-start: $(space.md)
@@ -111,7 +111,7 @@ export template DataGrid {
                 border-bottom-width: 1
                 border-color: $(border.subtle)
                 bg: $(surface.elevated)
-                slot header @branch("slot-header")
+                slot header
             }
         }
         box &data_grid_inset {
@@ -129,16 +129,16 @@ export template DataGrid {
                 overscan: overscan
                 sticky-headers: sticky_headers
                 anchor-end: anchor_end
-                if (empty) @branch("data-grid-is-empty") {
-                    slot empty @branch("slot-empty") {
+                if (empty) {
+                    slot empty {
                         text &data_grid_empty @part(empty) {
                             class: "app-data-grid-empty"
                             value: empty_label
                         }
                     }
                 }
-                slot category @branch("slot-category")
-                slot tile @branch("slot-tile")
+                slot category
+                slot tile
             }
         }
     }

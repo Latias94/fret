@@ -8,12 +8,33 @@
     red: #f13e55
     edge: #793843
 }
-action phantom_strike() @host-action("phantom.strike")
-action phantom_relay() @host-action("phantom.relay")
-action phantom_wheel() @host-action("phantom.wheel")
-action phantom_pause() @host-action("phantom.pause")
-action phantom_ultimate() @host-action("phantom.ultimate")
-style (text) {
+
+extern readonly hp_bar: Length = "hud.hp_bar" @codec("length-text")
+extern readonly hp_label: String = "hud.hp_label"
+extern readonly sentinel_bar: Length = "hud.sentinel_bar" @codec("length-text")
+extern readonly hud_filter: Filter = "hud.filter" @codec("filter-text")
+extern readonly cooldown_label: String = "hud.cooldown_label"
+extern readonly skill_label: String = "hud.skill_label"
+extern readonly hold_bar: Length = "hud.hold_bar" @codec("logical-px")
+extern readonly dialogue: Bool = "hud.dialogue"
+extern readonly cutin: Bool = "hud.cutin"
+extern readonly paused: Bool = "hud.paused"
+extern readonly wheel: Bool = "hud.wheel"
+extern readonly frame_insets: Vec4 = "hud.frame_insets"
+extern readonly line: String = "hud.line"
+extern readonly crest_texture: Texture = "hud.crest"
+extern readonly ring_texture: Texture = "hud.ring"
+extern readonly frame_texture: Texture = "hud.frame"
+extern readonly portrait_texture: Texture = "hud.portrait"
+extern readonly mask_texture: Texture = "hud.mask"
+
+action phantom_strike() = "phantom.strike"
+action phantom_relay() = "phantom.relay"
+action phantom_wheel() = "phantom.wheel"
+action phantom_pause() = "phantom.pause"
+action phantom_ultimate() = "phantom.ultimate"
+
+style (text, rich_text) {
     color: $(paper)
     font-family: "Noto Sans"
 }
@@ -42,7 +63,7 @@ style (.plate) {
     bg: #1c101d
     border-width: 1
     border-color: $(edge)
-    clip-path: "polygon(0% 0%, 100% 0%, 100% 78%, 94% 100%, 0% 100%)"
+    clip-path: polygon([0%, 0%], [100%, 0%], [100%, 78%], [94%, 100%], [0%, 100%])
 }
 style (.command) {
     width: 111px
@@ -55,7 +76,7 @@ style (.command) {
     bg: #371b2b
     border-width: 1
     border-color: $(edge)
-    clip-path: "polygon(0% 0%, 100% 0%, 100% 70%, 88% 100%, 0% 100%)"
+    clip-path: polygon([0%, 0%], [100%, 0%], [100%, 70%], [88%, 100%], [0%, 100%])
     @cue(focus, "phantom/focus")
     @cue(click, "phantom/select", haptic: "light")
 }
@@ -96,7 +117,7 @@ style (.sector) {
     bg: #2b1626
     border-width: 1
     border-color: $(edge)
-    clip-path: "polygon(12% 0%, 100% 0%, 100% 70%, 88% 100%, 0% 100%, 0% 30%)"
+    clip-path: polygon([12%, 0%], [100%, 0%], [100%, 70%], [88%, 100%], [0%, 100%], [0%, 30%])
 }
 style (.sector:selected) {
     color: $(ink)
@@ -114,8 +135,24 @@ style (.dialogue-copy) {
     text-shadow-offset-y: 2
     text-shadow-color: #140d18
 }
-template PhantomHud {
-    box {
+
+enum CutInPhase { Resting, Active }
+
+keyframes cutin_in {
+    from { opacity: 0 }
+    to { opacity: 1 }
+}
+
+export template PhantomHud {
+    computed cutin_phase: CutInPhase = cutin ? CutInPhase::Active : CutInPhase::Resting
+
+    choreography cutin_flow(cutin_phase) {
+        from Resting -> Active {
+            &cutin { play "cutin_in" duration: 160ms curve: "ease-out" phase: enter }
+        }
+    }
+
+    box &hud_panel @portal-host(space: local, clip: panel, modal: local) {
         width: 100vw
         height: 100vh
         pointer-filter: "ignore-self"
@@ -130,14 +167,14 @@ template PhantomHud {
                 width: 78%
                 height: 168px
                 bg: #5b1831
-                clip-path: "polygon(0% 0%, 100% 0%, 81% 100%, 0% 100%)"
+                clip-path: polygon([0%, 0%], [100%, 0%], [81%, 100%], [0%, 100%])
             }
             box {
                 position: "absolute"
                 width: 74%
                 height: 168px
-                gradient: "linear-gradient(0deg, #381329, #651632)"
-                clip-path: "polygon(0% 0%, 100% 0%, 78% 100%, 0% 100%)"
+                gradient: linear_gradient(0deg, #381329, #651632)
+                clip-path: polygon([0%, 0%], [100%, 0%], [78%, 100%], [0%, 100%])
             }
             box {
                 position: "absolute"
@@ -145,7 +182,7 @@ template PhantomHud {
                 width: 100%
                 height: 46px
                 bg: #301321
-                clip-path: "polygon(0% 0%, 66% 0%, 100% 94%, 100% 100%, 0% 100%)"
+                clip-path: polygon([0%, 0%], [66%, 0%], [100%, 94%], [100%, 100%], [0%, 100%])
             }
             box {
                 position: "absolute"
@@ -153,7 +190,7 @@ template PhantomHud {
                 width: 100%
                 height: 42px
                 bg: #160e1d
-                clip-path: "polygon(0% 0%, 66% 0%, 100% 100%, 0% 100%)"
+                clip-path: polygon([0%, 0%], [66%, 0%], [100%, 100%], [0%, 100%])
             }
         }
         box {
@@ -169,7 +206,7 @@ template PhantomHud {
                 width: 100%
                 height: 170px
                 bg: #401628
-                clip-path: "polygon(36% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 77%)"
+                clip-path: polygon([36%, 0%], [100%, 0%], [100%, 100%], [0%, 100%], [0%, 77%])
             }
             box {
                 position: "absolute"
@@ -177,10 +214,11 @@ template PhantomHud {
                 width: 100%
                 height: 146px
                 bg: #1d101e
-                clip-path: "polygon(48% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 77%)"
+                clip-path: polygon([48%, 0%], [100%, 0%], [100%, 100%], [0%, 100%], [0%, 77%])
             }
         }
-        render_slot &arena {
+        render_slot {
+            key: "arena"
             id: 8
             position: "absolute"
             inset-top: 138px
@@ -189,13 +227,12 @@ template PhantomHud {
             inset-right: 0px
             pointer-filter: "ignore-tree"
         }
-        box {
+        col {
             position: "absolute"
             inset-top: 23px
             inset-left: 39px
             width: 535px
             height: 105px
-            flex-direction: "column"
             pointer-filter: "ignore-tree"
             text {
                 value: "BREACH DIVISION       /       THE CINDER VAULT"
@@ -203,14 +240,16 @@ template PhantomHud {
                 color: $(amber)
             }
             text &title {
+                key: "title"
                 value: "PHANTOM // RIFT"
                 class: "title"
                 height: 76px
-                skew-x: "-8deg"
+                skew-x: -8deg
                 origin-x: 0
             }
         }
-        box &status {
+        col &status {
+            key: "status"
             class: "plate"
             position: "absolute"
             inset-top: 34px
@@ -218,21 +257,20 @@ template PhantomHud {
             width: 259px
             height: 93px
             perspective: 560
-            rotate-x: "12deg"
-            rotate-y: "-14deg"
-            skew-x: "-7deg"
+            rotate-x: 12deg
+            rotate-y: -14deg
+            skew-x: -7deg
             translate-z: 13
             padding: 11px
             gap: 4px
-            flex-direction: "column"
             pointer-filter: "ignore-tree"
-            color-matrix: hud.filter
+            color-matrix: hud_filter
             text {
                 value: "VESPER  /  RIFT OPERATIVE"
                 class: "micro"
                 color: $(amber)
             }
-            box {
+            row {
                 height: 19px
                 gap: 8px
                 align-items: "center"
@@ -246,19 +284,19 @@ template PhantomHud {
                     class: "meter"
                     width: 143px
                     box {
-                        width: hud.hp_bar
+                        width: hp_bar
                         bg: $(red)
                     }
                 }
                 text {
-                    value: hud.hp_label
+                    value: hp_label
                     class: "micro"
                     width: 56px
                     color: $(paper)
                     letter-spacing: 0px
                 }
             }
-            box {
+            row {
                 height: 19px
                 gap: 8px
                 align-items: "center"
@@ -285,13 +323,12 @@ template PhantomHud {
                 }
             }
         }
-        box {
+        col {
             position: "absolute"
             inset-left: 36px
             inset-top: 158px
             width: 206px
             height: 101px
-            flex-direction: "column"
             pointer-filter: "ignore-tree"
             text {
                 value: "ENGAGEMENT / 04"
@@ -306,97 +343,99 @@ template PhantomHud {
                 font-weight: 800
                 color: $(paper)
                 wrap: false
-                text-effect: "shake(0.45, 12)"
+                text-effect: shake(0.45, 12)
             }
             box {
                 width: 150px
                 height: 3px
                 bg: #65243a
                 box {
-                    width: hud.sentinel_bar
+                    width: sentinel_bar
                     bg: $(red)
                 }
             }
         }
         sprite &crest {
+            key: "crest"
             position: "absolute"
             inset-left: 47px
             inset-top: 224px
             width: 70px
             height: 70px
-            texture: hud.crest
+            texture: crest_texture
             pointer-filter: "stop"
             on click => emit phantom_relay()
             aria-label: "Open Vesper's relay"
             role: "button"
             focus-mode: "none"
-            @cue(click, "phantom/crest")
-            haptic: "light"
+            @cue(click, "phantom/crest", haptic: "light")
         }
-        box {
+        col {
             position: "absolute"
             inset-bottom: 34px
             inset-left: 39px
             width: 326px
             height: 113px
             perspective: 650
-            rotate-x: "11deg"
-            rotate-y: "13deg"
-            skew-x: "-8deg"
+            rotate-x: 11deg
+            rotate-y: 13deg
+            skew-x: -8deg
             translate-z: 18
             origin-x: 0
-            flex-direction: "column"
             gap: 5px
             pointer-filter: "ignore-self"
-            color-matrix: hud.filter
+            color-matrix: hud_filter
             text {
                 value: "FIELD COMMANDS"
                 class: "micro"
                 color: $(amber)
                 pointer-filter: "ignore-tree"
             }
-            box {
+            row {
                 gap: 6px
                 height: 40px
                 pointer-filter: "ignore-self"
                 button &strike {
+                    key: "strike"
                     value: "STRIKE"
                     class: "command"
                     on click => emit phantom_strike()
                 }
                 button &relay {
+                    key: "relay"
                     value: "RELAY"
                     class: "command"
                     on click => emit phantom_relay()
                 }
             }
-            box {
+            row {
                 gap: 6px
                 height: 40px
                 pointer-filter: "ignore-self"
                 button &skills {
+                    key: "skills"
                     value: "SKILLS"
                     class: "command"
                     on click => emit phantom_wheel()
                 }
                 button &pause {
+                    key: "pause"
                     value: "PAUSE"
                     class: "command"
                     on click => emit phantom_pause()
                 }
             }
         }
-        box {
+        col {
             position: "absolute"
             inset-right: 35px
             inset-bottom: 29px
             width: 247px
             height: 154px
-            flex-direction: "column"
             gap: 4px
             pointer-filter: "ignore-self"
-            color-matrix: hud.filter
-            box {
+            color-matrix: hud_filter
+            row {
                 width: 232px
                 height: 60px
                 gap: 8px
@@ -408,65 +447,77 @@ template PhantomHud {
                     inset-top: 4px
                     width: 50px
                     height: 50px
-                    texture: hud.ring
+                    texture: ring_texture
                     tint: #7e293f
                 }
                 sprite &cooldown {
+                    key: "cooldown"
                     width: 50px
                     height: 50px
-                    texture: hud.ring
+                    texture: ring_texture
                     tint: $(amber)
                     radial-fill: 0.72
                 }
-                box {
+                col {
                     width: 171px
-                    flex-direction: "column"
                     text {
-                        value: hud.skill_label
+                        value: skill_label
                         class: "micro"
                         color: $(amber)
                     }
                     text {
-                        value: hud.cooldown_label
+                        value: cooldown_label
                         height: 20px
                         font-size: 13px
                     }
                 }
             }
             hold_button &ultimate {
+                key: "ultimate"
                 on press => emit phantom_ultimate()
-                hold-ms: 700
-                cancel-threshold: 9
+                hold-duration: 700ms
+                cancel-threshold: 9px
                 pointer-filter: "ignore-self"
                 text &ult_trigger @part(trigger) {
+                    key: "ult-trigger"
                     value: "SEVER THE RIFT"
                     class: "command charge"
-                    @cue(click, "phantom/ultimate")
-                    haptic: "heavy"
+                    @cue(click, "phantom/ultimate", haptic: "heavy")
                 }
                 box {
                     position: "absolute"
                     inset-left: 0px
                     inset-bottom: 0px
-                    width: hud.hold_bar
+                    width: hold_bar
                     height: 3px
                     bg: $(amber)
                     pointer-filter: "ignore-tree"
                 }
             }
-            text &charge_prompt {
+            rich_text &charge_prompt {
+                // The standalone host uses the literal fallback until a localizer supplies a prompt.
+                key: "charge-prompt"
                 class: "micro"
-                value: ui.input.device == "gamepad" ? "HOLD  A  /  ULTIMATE" : "HOLD  SPACE  /  ULTIMATE"
+                value: ($(input.device) == "gamepad"
+                    ? t("hud.hold",
+                        inline: { key: input_prompt(phantom_ultimate) },
+                        fallback: "HOLD  A  /  ULTIMATE",
+                    )
+                    : t("hud.hold",
+                        inline: { key: input_prompt(phantom_ultimate) },
+                        fallback: "HOLD  SPACE  /  ULTIMATE",
+                    ))
                 pointer-filter: "ignore-tree"
             }
         }
         text &input_prompt {
+            key: "input-prompt"
             class: "micro"
             position: "absolute"
             inset-left: 40px
             inset-bottom: 10px
             height: 17px
-            value: ui.input.device == "gamepad" ? "LS MOVE   /   RS AIM   /   A SELECT" : "ARROWS MOVE   /   ENTER SELECT   /   R RELAY"
+            value: $(input.device) == "gamepad" ? "LS MOVE   /   RS AIM   /   A SELECT" : "ARROWS MOVE   /   ENTER SELECT   /   R RELAY"
             pointer-filter: "ignore-tree"
         }
         text {
@@ -478,8 +529,9 @@ template PhantomHud {
             value: $(env.reduced-motion) ? "MOTION OFF  /  M TO TOGGLE" : "MOTION ON  /  M TO TOGGLE"
             pointer-filter: "ignore-tree"
         }
-        if (hud.dialogue) {
+        if (dialogue) {
             box &transmission {
+                key: "transmission"
                 position: "absolute"
                 inset-left: 25%
                 inset-bottom: 62px
@@ -488,11 +540,12 @@ template PhantomHud {
                 bg: #221226f5
                 pointer-filter: "ignore-tree"
                 nine_slice &dialogue_frame {
+                    key: "dialogue-frame"
                     position: "absolute"
                     width: 100%
                     height: 100%
-                    texture: hud.frame
-                    nine-slice: hud.frame_insets
+                    texture: frame_texture
+                    nine-slice: frame_insets
                     nine-slice-x: "tile"
                     nine-slice-y: "tile"
                     omit-center: true
@@ -504,20 +557,19 @@ template PhantomHud {
                     width: 108px
                     height: 103px
                     bg: #6d213b
-                    clip-path: "polygon(19% 0%, 100% 0%, 83% 100%, 0% 100%)"
+                    clip-path: polygon([19%, 0%], [100%, 0%], [83%, 100%], [0%, 100%])
                     sprite {
                         width: 100%
                         height: 100%
-                        texture: hud.portrait
+                        texture: portrait_texture
                     }
                 }
-                box {
+                col {
                     position: "absolute"
                     inset-top: 15px
                     inset-left: 135px
                     width: 328px
                     height: 93px
-                    flex-direction: "column"
                     gap: 5px
                     text {
                         value: "VESPER  /  OPEN CHANNEL"
@@ -525,16 +577,17 @@ template PhantomHud {
                         color: $(amber)
                     }
                     text &dialogue_copy {
+                        key: "dialogue-copy"
                         class: "dialogue-copy"
-                        value: hud.line
+                        value: line
                         visible-chars: 0
                         visible-chars-mode: "after-shaping"
-                        text-effect: "wave(0.8, 0.5, 5)"
+                        text-effect: wave(0.8, 0.5, 5)
                     }
                 }
             }
         }
-        if (hud.wheel) {
+        if (wheel) {
             box {
                 position: "absolute"
                 inset-left: 0px
@@ -545,9 +598,10 @@ template PhantomHud {
                 align-items: "center"
                 pointer-filter: "ignore-self"
                 radial_menu &wheel {
+                    key: "wheel"
                     width: 344px
                     height: 266px
-                    deadzone: 22
+                    deadzone: 22px
                     pointer-filter: "stop"
                     box {
                         position: "absolute"
@@ -555,10 +609,10 @@ template PhantomHud {
                         inset-top: 6px
                         width: 328px
                         height: 252px
-                        gradient: "radial-gradient(#502431, #170e20)"
+                        gradient: radial_gradient(#502431, #170e20)
                         border-width: 2
                         border-color: $(edge)
-                        clip-path: "polygon(24% 0%, 76% 0%, 100% 25%, 100% 75%, 76% 100%, 24% 100%, 0% 75%, 0% 25%)"
+                        clip-path: polygon([24%, 0%], [76%, 0%], [100%, 25%], [100%, 75%], [76%, 100%], [24%, 100%], [0%, 75%], [0%, 25%])
                         pointer-filter: "ignore-tree"
                     }
                     sprite {
@@ -567,7 +621,7 @@ template PhantomHud {
                         inset-top: 76px
                         width: 114px
                         height: 114px
-                        texture: hud.ring
+                        texture: ring_texture
                         tint: $(red)
                         pointer-filter: "ignore-tree"
                     }
@@ -585,6 +639,7 @@ template PhantomHud {
                         pointer-filter: "ignore-tree"
                     }
                     text &edge_skill @part(item) {
+                        key: "edge-skill"
                         value: "EDGE"
                         item-key: "EDGE"
                         class: "sector"
@@ -634,6 +689,7 @@ template PhantomHud {
                         inset-top: 8px
                     }
                     text &trace_skill @part(item) {
+                        key: "trace-skill"
                         value: "TRACE"
                         item-key: "TRACE"
                         class: "sector"
@@ -643,8 +699,9 @@ template PhantomHud {
                 }
             }
         }
-        if (hud.cutin) {
-            box &cutin {
+        if (cutin) {
+            box &cutin @portal(to: &hud_panel) {
+                key: "cutin"
                 position: "absolute"
                 inset-top: 195px
                 inset-left: 0px
@@ -652,7 +709,7 @@ template PhantomHud {
                 height: 240px
                 pointer-filter: "ignore-tree"
                 isolate-layer: true
-                clip-path: "polygon(0% 40%, 100% 0%, 100% 60%, 0% 100%)"
+                clip-path: polygon([0%, 40%], [100%, 0%], [100%, 60%], [0%, 100%])
                 backdrop-blur: 13
                 backdrop-saturation: 0.4
                 box {
@@ -664,15 +721,17 @@ template PhantomHud {
                         position: "absolute"
                         width: 100%
                         height: 100%
-                        gradient: "linear-gradient(0deg, #8f2346, #b31842, #e8603c)"
+                        gradient: linear_gradient(0deg, #8f2346, #b31842, #e8603c)
                     }
                     box {
                         position: "absolute"
                         inset-top: 76px
                         width: 100%
                         height: 4px
-                        bg: $(amber)
-                        skew-y: "-5deg"
+                        bg: ($(env.hdr-headroom) > 1
+                            ? linear_rgba($(env.hdr-headroom), 0.59, 0.1, 1)
+                            : $(amber))
+                        skew-y: -5deg
                     }
                     box {
                         position: "absolute"
@@ -680,7 +739,7 @@ template PhantomHud {
                         width: 100%
                         height: 3px
                         bg: $(paper)
-                        skew-y: "-5deg"
+                        skew-y: -5deg
                     }
                     box {
                         position: "absolute"
@@ -688,7 +747,7 @@ template PhantomHud {
                         width: 100%
                         height: 8px
                         bg: #ec8d4f
-                        skew-y: "-5deg"
+                        skew-y: -5deg
                     }
                     sprite {
                         position: "absolute"
@@ -696,10 +755,11 @@ template PhantomHud {
                         inset-top: 6px
                         width: 274px
                         height: 224px
-                        texture: hud.portrait
-                        clip-path: "polygon(24% 0%, 100% 0%, 76% 100%, 0% 100%)"
+                        texture: portrait_texture
+                        clip-path: polygon([24%, 0%], [100%, 0%], [76%, 100%], [0%, 100%])
                     }
                     text &cutin_title {
+                        key: "cutin-title"
                         value: "RIFT // SEVERED"
                         class: "title"
                         position: "absolute"
@@ -708,21 +768,22 @@ template PhantomHud {
                         width: 580px
                         height: 82px
                         color: $(amber)
-                        skew-x: "-14deg"
-                        text-effect: "jitter(1.2, 10)"
+                        skew-x: -14deg
+                        text-effect: jitter(1.2, 10)
                     }
                     sprite {
                         position: "absolute"
                         width: 100%
                         height: 100%
-                        texture: hud.mask
+                        texture: mask_texture
                         blend-mode: "dst-in"
                     }
                 }
             }
         }
-        if (hud.paused) {
+        if (paused) {
             box &pause_banner {
+                key: "pause-banner"
                 position: "absolute"
                 inset-top: 152px
                 inset-left: 34%

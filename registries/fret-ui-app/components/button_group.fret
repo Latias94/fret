@@ -1,28 +1,26 @@
 @fret(1)
 
-layer components {
-    style (.app-button-group) {
-        min-width: 0px
-        flex-wrap: "wrap"
-        align-items: "center"
-        gap: $(space.xs)
-    }
-    style (.app-button-group.vertical) {
-        flex-wrap: "nowrap"
-        flex-direction: "column"
-        align-items: "start"
-    }
+style (.app-button-group) {
+    min-width: 0px
+    flex-wrap: "wrap"
+    align-items: "center"
+    gap: $(space.xs)
+}
+style (.app-button-group.vertical) {
+    flex-wrap: "nowrap"
+    flex-direction: "column"
+    align-items: "start"
 }
 export template ButtonGroup {
     param label: String = "Actions"
     param orientation: String = "horizontal"
     param disabled: Bool = false
-    param ...rest: Props
-    box &button_group @part(root) @class(vertical, orientation == "vertical") ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &button_group export @part(root) @class(vertical, orientation == "vertical") ...root {
         class: "app-button-group"
         role: "group"
         aria-label: label
         disabled: disabled
-        slot default @branch("slot-buttons")
+        slot default
     }
 }

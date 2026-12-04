@@ -152,23 +152,32 @@ style (.studio-dock-close:disabled) {
     color: $(text.disabled)
     cursor: "auto"
 }
+export struct DockTab {
+    id: RowKey
+    label: String
+    dirty: Bool = false
+    closable: Bool = false
+    close_label: String? = null
+    disabled: Bool = false
+}
+
 export template DockTabBar {
     param label: String = "Workspace"
-    param tabs: Value = null
-    param active: Value @inout()
-    param on_close: String = "fret-ui-studio.dock.close"
-    param ...rest: Props
-    tabs &tabs @part(tabs) ...rest {
+    param tabs: List<DockTab> = []
+    param inout active: RowKey?
+    event close(TabCloseRequest)
+    forward root: Props<Layout, Paint, A11y>
+    tabs &tabs @part(tabs) ...root {
         class: "studio-dock-tab-bar"
-        value <=> active
-        on-close: on_close
+        value <=>? active
+        on close(request) => emit self::close(request)
         selection-fallback: "recent"
         box &dock_line @part(bar) {
             class: "studio-dock-line"
-            box &strip @part(strip) {
+            row &strip @part(strip) export @part(strip) {
                 class: "studio-dock-strip"
                 aria-label: label
-                for tab in (tabs) key (tab.id) @branch("tab-items") {
+                for tab in (tabs) key (tab.id) {
                     box &tab @part(tab) {
                         class: "studio-dock-tab"
                         dirty: tab.dirty == true
@@ -199,14 +208,14 @@ export template DockTabBar {
                                 class: "studio-dock-close"
                                 item-key: tab.id
                                 label: "×"
-                                aria-label: f"Close {tab.label}"
+                                aria-label: tab.close_label ?? f"Close {tab.label}"
                             }
                         }
                     }
                 }
             }
-            slot tools @branch("slot-tools")
+            slot tools
         }
-        slot panels @branch("slot-panels")
+        slot panels
     }
 }

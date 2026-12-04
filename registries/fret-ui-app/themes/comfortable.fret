@@ -2,5 +2,5 @@
 @fret(1)
 
 @tokens {
-    control.height: 36
+    export control.height: Int = 36
 }

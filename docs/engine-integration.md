@@ -1,10 +1,10 @@
 # Embedding Fret in a wgpu engine
 
-This guide uses `wgpu 30`. An engine can use `fret-render`, `fret-core`,
+An engine can use `fret-render`, `fret-core`,
 `fret-data`, `fret-base`, and `fret-wgpu` directly. For workbenches, compose the hostless
 `fret-dockspace`, `fret-canvas`, `fret-inspector`, and `fret-devtools` on the same UI.
 `fret-host` supplies an optional stock `winit` shell with primary-window docking and AccessKit.
-[Examples](../examples/README.md) · [Contracts](contracts.md)
+[Examples](../examples/README.md) | [Contracts](contracts.md)
 
 ## Lifetime and frame ownership
 
@@ -106,7 +106,7 @@ pointer.route(phase, physical_xy, ray, nearest_mesh_t, &panels, |target, event| 
 
 Compute `nearest_mesh_t` with the same ray origin and direction used for panel picking. The router tries the HUD first, then finite panel hits in increasing `t` until a surface consumes the press. Scene geometry wins equal-depth ties. A panel owner receives `PointerId::Ray(ray_id)` and logical positions on its current infinite plane, including positions outside the panel. A parallel ray cancels that gesture once. Forward platform capture loss and window blur to `pointer.cancel(dispatch)`. Call `pointer.remove_surface(target, dispatch)` before destroying a presented surface so its controllers receive the terminal event. On the web, call `setPointerCapture` for scene presses as well as UI presses and route `lostpointercapture` to the same cancel path.
 
-The sandbox uses a right-handed infinite Reverse-Z projection with near depth `1`, a `Depth32Float` attachment cleared to `0`, and `GreaterEqual` for both the opaque cube and the world panel. It prepares the preview's isolated HUD layer after the scene has rendered. The browser probe reads from the presented canvas and that frame's depth texture. [Sandbox](../crates/fret-wgpu/examples/embedded_3d_sandbox.rs) · [DPR 1 and 2 acceptance](../examples/verify_embedded_3d_sandbox.py)
+The sandbox uses a right-handed infinite Reverse-Z projection with near depth `1`, a `Depth32Float` attachment cleared to `0`, and `GreaterEqual` for both the opaque cube and the world panel. It prepares the preview's isolated HUD layer after the scene has rendered. The browser probe reads from the presented canvas and that frame's depth texture. [Sandbox](../crates/fret-wgpu/examples/embedded_3d_sandbox.rs) | [DPR 1 and 2 acceptance](../examples/verify_embedded_3d_sandbox.py)
 [Input ADR](adr/0018-unified-input-routing.md) | [Host-Settled Edits ADR](adr/0011-host-settled-edits.md)
 
 ### 2. Drain actions and cues
@@ -123,7 +123,7 @@ for activation, numeric editing, expansion, or collapse. Return `true` after han
 Returning `false` lets the built-in controller try the request. Native string edits go to the
 core text editor. [External widget tests](../kits/fret-test/tests/external_widget.rs)
 
-For engine Undo, group edits by their originating `(SeatId, SurfaceId, TransactionId)`. Start a transaction on `EditPhase::Begin`, apply cumulative `Live` updates without growing the undo stack, and commit one original/final value pair on `Commit`. On `Cancel`, restore the original value and discard that transaction. Multi-field host edits inside one bounded `.fret` handler share one `TransactionId` so the host records a single Undo entry. Store Undo history on the document and replay by captured target entity ID independently of the current selection. For `PasswordInput`, read secret drafts directly from the trusted host submit path — never expect plaintext in `UiAction::SetPath`, Inspector, AccessKit, or clipboard. [Editor](../crates/fret-host/examples/editor/mod.rs)
+For engine Undo, group edits by their originating `(SeatId, SurfaceId, TransactionId)`. Start a transaction on `EditPhase::Begin`, apply cumulative `Live` updates without growing the undo stack, and commit one original/final value pair on `Commit`. On `Cancel`, restore the original value and discard that transaction. Multi-field host edits inside one bounded `.fret` handler share one `TransactionId` so the host records a single Undo entry. Store Undo history on the document and replay by captured target entity ID independently of the current selection. For `PasswordInput`, claim the authorized one-shot submit receipt and revalidate its draft, occupant, privacy generation and transaction before reading. Public actions and observations redact the draft. [Editor](../crates/fret-host/examples/editor/mod.rs)
 
 `SetPath.mode` is `EditMode::Absolute(value)` for a replacement or `EditMode::RelativeDelta(delta)`
 for a cumulative numeric change. Snapshot each selected object's value on `Begin` and apply
@@ -131,10 +131,10 @@ every `Live` or `Commit` delta to that snapshot. Apply domain bounds per object 
 snapshot on `Cancel`. `DataStore` forwards host edits and applies the same relative session to a
 single UI-local numeric path. A newer store write supersedes an open UI-local relative session.
 
-Use `UiValue::Null` with `DragNumber` to display a mixed host selection. Typed numbers emit a
+Project a reflected channel as `Consensus<Number>`. Display `Mixed` for differing values, `SameNull` for uniform null and `Unavailable(reason)` when the channel cannot be read. Typed numbers emit a
 single absolute commit after validation. Publish external changes through `DataStore` and flush
 `BaseRuntime` to update the accepted value while preserving an active draft. Escape discards the
-draft and displays the latest accepted value. An authored text node with `part=feedback` displays
+draft and displays the latest accepted value. An authored text node with `@part(feedback)` displays
 a rejected write's message.
 
 Opt in with `UiTree::set_cue_capacity` and drain `UiTree::drain_cues()` independently. Resolve
@@ -145,8 +145,7 @@ the same UI actions.
 ### 3. Step gameplay or the editor model
 
 Apply actions at the start of your deterministic game or editor step. Write changed store paths
-from the resulting model. Use stable `id` and `key` values for
-authored nodes so a reload can preserve compatible focus, scroll, and drafts. `state`, `computed`,
+from the resulting model. Keep scoped handles, explicit public keys and business-key chains stable so a reload can preserve compatible focus, scroll, and drafts. `state`, `computed`,
 and authored tokens are local to their mount. Use `extern` to declare shared host path kinds and
 read-only UI bindings. Keep events and `EditPhase` attached to the originating surface when
 multiple windows share a model.
@@ -358,7 +357,7 @@ constructing its format result.
 | `fret-nodes` | Apply `MountDelta` to maintain ports and graph handles. Draw connection segments at their UI order using a batchable `MaterialDesc`. |
 | `RadialMenu` | Compose focus, sectors, and a modal or dismissible overlay. Map a hit angle to an action, including gamepad navigation. |
 
-Attach Rust-owned children to a trusted `host_slot id="..."` or a container registered through
+Attach Rust-owned children to a trusted `host_slot` or a container registered through
 `CustomTagSpec`. To receive controller deltas, compile with `UiBlueprint::compile(&tags)` and set
 `MountOptions::track_changes` when mounting the compiled module. Use `MountedBlueprint::check_ownership`
 to find attachments to ordinary blueprint nodes. After each reconciliation, use `take_delta`, `tag`,
@@ -372,10 +371,10 @@ When driving `UiSurfaceRuntime` yourself, use `flush_with_mount_deltas` to pass 
 table and grid `apply_delta` calls alongside `BaseRuntime` from the same drain.
 
 The official external registry namespaces are `@fret-ui/app` for general applications,
-`@fret-ui/studio` for dense editor surfaces, and `@fret-ui/icons` for unified `1.5px` vector icons — packaged for zero-I/O consumption in `kits/fret-ui-assets` (`BuiltinAssetProvider`) or mountable from disk via `FsAssetProvider::mount_package`. Package-root resolution uses one shared non-overlapping package table across `@org/pkg` and legacy `@kit/path` URIs.
+`@fret-ui/studio` for dense editor surfaces, and `@fret-ui/icons` for unified `1.5px` vector icons — packaged for zero-I/O consumption in `kits/fret-ui-assets` (`BuiltinAssetProvider`) or mountable from disk via `FsAssetProvider::mount_package`. Package-root resolution uses one shared non-overlapping package table for package-qualified imports.
 Use `<pkg>.<action>` for actions and `@<pkg>/<name>` for material registrations. Apps can import
 a registry asset or own a copied `.fret` template. Both use the same 36 semantic slots in
-`PathOrigin::Token`. Use separate aliases and per-surface `$env` when mounting both
+`PathOrigin::Token`. Use separate aliases and per-surface queries such as `$(env.color-scheme)` when mounting both
 registries in one window. See the [registry guide](../registries/README.md).
 
 Implement `AssetProvider::supports_scheme` to opt in to a URI scheme. For a mounted sprite or

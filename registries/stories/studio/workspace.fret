@@ -1,6 +1,8 @@
 // fret-story {"schema": 1, "id": "studio.workspace", "title": "Studio workspace", "symbols": ["DockTabBar", "ToolStrip", "TreeOutliner", "AssetGrid", "AssetTile", "InspectorSection", "Vec3Row", "PropertyRow", "ScrubNumber", "ColorField", "AssetReferenceField", "LogConsole", "StatusBar"], "viewport": [672, 560], "fixture": "studio.workspace"}
 @fret(1)
 
+@story("studio.workspace")
+
 import "@fret-ui/studio/components/inspector_section.fret"
 import "@fret-ui/studio/components/property_row.fret"
 import "@fret-ui/studio/components/scrub_number.fret"
@@ -11,6 +13,17 @@ import "@fret-ui/studio/components/log_console.fret"
 import "@fret-ui/studio/components/dock_tab_bar.fret"
 import "@fret-ui/studio/components/tool_strip.fret"
 import "@fret-ui/studio/components/status_bar.fret"
+import "@fret-ui/studio/themes/dark.fret"
+
+extern readonly dock_tabs: List<DockTab>? = "gallery.dock_tabs"
+extern readonly tool_items: List<ToolItem>? = "gallery.tools"
+extern readonly active_tool: RowKey? = "gallery.active_tool"
+extern readonly outliner_selection: List<RowKey>? = "gallery.outliner_selection"
+extern readonly tint_swatch: Color? = "gallery.tint"
+extern readonly tint_label: String? = "gallery.tint_label"
+extern readonly log_count: String? = "gallery.log_count"
+extern readonly log_entries: List<LogEntry>? = "gallery.log"
+
 theme light {
     import "@fret-ui/studio/themes/light.fret"
 }
@@ -20,16 +33,16 @@ theme dark {
 theme high_contrast {
     import "@fret-ui/studio/themes/high-contrast.fret"
 }
-action fret_ui_studio_outliner_rename() @host-action("fret-ui-studio.outliner.rename")
-action fret_ui_studio_dock_close() @host-action("fret-ui-studio.dock.close")
-action fret_ui_studio_tools_activate() @host-action("fret-ui-studio.tools.activate")
-action fret_ui_studio_assets_select() @host-action("fret-ui-studio.assets.select")
-action fret_ui_studio_property_reset() @host-action("fret-ui-studio.property.reset")
-action fret_ui_studio_property_keyframe() @host-action("fret-ui-studio.property.keyframe")
-action fret_ui_studio_property_copy() @host-action("fret-ui-studio.property.copy")
-action fret_ui_studio_color_edit() @host-action("fret-ui-studio.color.edit")
-action fret_ui_studio_asset_choose() @host-action("fret-ui-studio.asset.choose")
-action fret_ui_studio_console_clear() @host-action("fret-ui-studio.console.clear")
+action fret_ui_studio_outliner_rename() = "fret-ui-studio.outliner.rename"
+action fret_ui_studio_dock_close() = "fret-ui-studio.dock.close"
+action fret_ui_studio_tools_activate() = "fret-ui-studio.tools.activate"
+action fret_ui_studio_assets_select() = "fret-ui-studio.assets.select"
+action fret_ui_studio_property_reset(String) = "fret-ui-studio.property.reset"
+action fret_ui_studio_property_keyframe(String) = "fret-ui-studio.property.keyframe"
+action fret_ui_studio_property_copy(String) = "fret-ui-studio.property.copy"
+action fret_ui_studio_color_edit(String) = "fret-ui-studio.color.edit"
+action fret_ui_studio_asset_choose(String) = "fret-ui-studio.asset.choose"
+action fret_ui_studio_console_clear() = "fret-ui-studio.console.clear"
 keymap Outliner {
     @shortcut("F2", fret_ui_studio_outliner_rename)
 }
@@ -37,13 +50,13 @@ state studio_x: Number = 1.25
 state studio_y: Number = 0.0
 state studio_z: Number = -4.5
 state studio_exposure: Number = 0.8
-state studio_roughness: Value = null
+state studio_roughness: Number? = null
 state studio_tab: String = "scene"
 state studio_selected_asset: String = "frame"
 state inspector_section_open: Bool = true
 state inspector_label_fraction: Number = 0.29
-state inspector_label_scale: Length = 100% @read-only()
-computed inspector_label_width: Value = inspector_label_fraction * inspector_label_scale
+computed inspector_label_scale: Length = 100%
+computed inspector_label_width: Length = inspector_label_fraction * inspector_label_scale
 style (.studio-gallery) {
     width: 100%
     height: 100%
@@ -148,14 +161,11 @@ style (.studio-gallery-preview) {
     bg: $(surface.input)
 }
 export template Story {
-    if ($(surface.base) == null) {
-        Gallery() @theme(apply: "dark")
-    } else {
-        Gallery()
-    }
+    Gallery()
 }
 export template Gallery {
     box &studio_gallery @part(workspace) {
+        key: "studio_gallery"
         class: "studio-gallery"
         box &masthead @part(masthead) {
             class: "studio-gallery-masthead"
@@ -167,15 +177,15 @@ export template Gallery {
                 color: $(accent.primary)
                 pointer-filter: "ignore-tree"
             }
-            box {
+            col {
                 width: 0px
                 flex-grow: 1
-                flex-direction: "column"
                 text &gallery_kicker {
                     class: "studio-gallery-kicker"
                     value: "FRET / STUDIO"
                 }
                 text &gallery_title {
+                    key: "gallery_title"
                     class: "studio-gallery-title"
                     value: "Lighting study"
                 }
@@ -186,7 +196,7 @@ export template Gallery {
                 flex-shrink: 0
             }
         }
-        DockTabBar &scene_tabs(tabs: gallery.dock_tabs, active: studio_tab) {
+        DockTabBar &scene_tabs(tabs: dock_tabs ?? [], active: studio_tab) {
             slot tools {
                 box {
                     align-items: "center"
@@ -197,7 +207,7 @@ export template Gallery {
                 }
             }
         }
-        ToolStrip &scene_tools(tools: gallery.tools, active_key: gallery.active_tool ?? "move") {
+        ToolStrip &scene_tools(tools: tool_items ?? [], active_key: active_tool ?? "move") {
             slot trailing {
                 icon {
                     path: "M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3m12-6 3 3-3 3"
@@ -220,7 +230,7 @@ export template Gallery {
                 TreeOutliner &scene_objects(
                     key_context: "Outliner",
                     label: "Scene objects",
-                    selection: gallery.outliner_selection,
+                    selection: outliner_selection,
                     view_height: 96,
                 )
                 AssetGrid &assets(
@@ -309,11 +319,10 @@ export template Gallery {
                         label: "Exposure",
                         label_width: inspector_label_width,
                         overridden: true,
-                        keyframed: true,
-                        on_reset: "fret-ui-studio.property.reset",
-                        on_keyframe: "fret-ui-studio.property.keyframe",
-                        action_arg: "exposure",
+                        keyframe_state: keyed,
                     ) {
+                        on reset => emit fret_ui_studio_property_reset("exposure")
+                        on keyframe => emit fret_ui_studio_property_keyframe("exposure")
                         slot control {
                             ScrubNumber &exposure_control(
                                 label: "EV",
@@ -346,10 +355,11 @@ export template Gallery {
                         slot control {
                             ColorField &tint_control(
                                 label: "Tint",
-                                swatch: gallery.tint ?? $(accent.primary),
-                                caption: gallery.tint_label ?? "Cool blue",
-                                action_arg: "tint",
-                            )
+                                swatch: tint_swatch ?? $(accent.primary),
+                                caption: tint_label ?? "Cool blue",
+                            ) {
+                                on activate => emit fret_ui_studio_color_edit("tint")
+                            }
                         }
                     }
                     PropertyRow &mesh_prop(
@@ -360,8 +370,9 @@ export template Gallery {
                             AssetReferenceField &mesh_control(
                                 label: "Preview mesh",
                                 placeholder: "Choose mesh...",
-                                action_arg: "preview_mesh",
-                            )
+                            ) {
+                                on activate => emit fret_ui_studio_asset_choose("preview_mesh")
+                            }
                         }
                     }
                     PropertyRow &entity_name(
@@ -369,9 +380,8 @@ export template Gallery {
                         label_width: inspector_label_width,
                         read_only: true,
                         reason: "Imported file",
-                        on_copy: "fret-ui-studio.property.copy",
-                        action_arg: "source",
                     ) {
+                        on copy => emit fret_ui_studio_property_copy("source")
                         slot control {
                             text &name {
                                 class: "studio-gallery-value"
@@ -393,8 +403,7 @@ export template Gallery {
                         color: $(status.info)
                         pointer-filter: "ignore-tree"
                     }
-                    box {
-                        flex-direction: "column"
+                    col {
                         text &preview_kicker {
                             class: "studio-gallery-kicker"
                             value: "ACTIVE CAMERA"
@@ -410,11 +419,11 @@ export template Gallery {
         LogConsole &scene_log(
             key_context: "LogConsole",
             label: "Diagnostics",
-            count: gallery.log_count ?? "003",
-            rows: gallery.log,
+            count: log_count ?? "003",
+            rows: log_entries,
             view_height: 72,
             filters: false,
         )
-        StatusBar &scene_status(label: "Scene ready", metric: "120 FPS  /  4.2 ms", tone: "success")
+        StatusBar &scene_status(label: "Scene ready", metric: "120 FPS  /  4.2 ms", tone: success)
     }
 }

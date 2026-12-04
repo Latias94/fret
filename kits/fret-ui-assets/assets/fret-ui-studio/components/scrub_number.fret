@@ -1,5 +1,9 @@
 @fret(1)
 
+@style-facts {
+    axis: "" | "x" | "y" | "z" | "w"
+}
+
 layer components {
     style (.studio-scrub-number) {
         width: 100%
@@ -79,16 +83,16 @@ layer components {
         hit-slop: 3px
         width: 18px
     }
-    style (.studio-scrub-handle.axis-x) {
+    style (.studio-scrub-handle[axis="x"]) {
         color: $(axis.x.ink)
     }
-    style (.studio-scrub-handle.axis-y) {
+    style (.studio-scrub-handle[axis="y"]) {
         color: $(axis.y.ink)
     }
-    style (.studio-scrub-handle.axis-z) {
+    style (.studio-scrub-handle[axis="z"]) {
         color: $(axis.z.ink)
     }
-    style (.studio-scrub-handle.axis-w) {
+    style (.studio-scrub-handle[axis="w"]) {
         color: $(axis.w.ink)
     }
     style (.studio-scrub-handle:active) {
@@ -96,16 +100,16 @@ layer components {
         color: $(text.primary)
         @transition(bg, 0.0ms, "linear")
     }
-    style (.studio-scrub-handle.axis-x:active) {
+    style (.studio-scrub-handle[axis="x"]:active) {
         border-color: $(axis.x.ink)
     }
-    style (.studio-scrub-handle.axis-y:active) {
+    style (.studio-scrub-handle[axis="y"]:active) {
         border-color: $(axis.y.ink)
     }
-    style (.studio-scrub-handle.axis-z:active) {
+    style (.studio-scrub-handle[axis="z"]:active) {
         border-color: $(axis.z.ink)
     }
-    style (.studio-scrub-handle.axis-w:active) {
+    style (.studio-scrub-handle[axis="w"]:active) {
         border-color: $(axis.w.base)
     }
     style (.studio-scrub-handle:disabled) {
@@ -156,26 +160,29 @@ layer components {
     }
 }
 export template ScrubNumber {
-    param target: Value @inout()
+    param inout target: Number? = null
     param label: String = "Drag"
-    param axis: String = ""
-    param indicator: Value = null
+    param axis: "" | "x" | "y" | "z" | "w" = ""
+    param indicator: Color? = null
     param compact: Bool = false
     param joined: Bool = false
+    param disabled: Bool = false
     param accessible_name: String = "Value"
-    param label_ref: Value = null
-    param reason_ref: Value = null
-    param min: Value = null
-    param max: Value = null
-    param step: Value = null
+    param label_ref: NodeRef? = null
+    param reason_ref: NodeRef? = null
+    param min: Number? = null
+    param max: Number? = null
+    param step: Number? = null
     param precision: Int = 2
     param drag_speed: Number = 0.01
-    param unit: Value = null
+    param unit: String? = null
     param feedback: Bool = true
     param grow: Number = 0
-    param ...rest: Props
-    drag_number &scrub @part(scrub) @forward(value, target, omitted: "default") ...rest {
+    forward root: Props<Layout, Paint, A11y>
+    drag_number &scrub @part(scrub) ...root {
         class: "studio-scrub-number"
+        value <=>? target
+        disabled: disabled
         flex-grow: grow
         focusable: false
         hide-scrub-cursor: true
@@ -187,27 +194,24 @@ export template ScrubNumber {
         unit: unit
         box &frame @part(frame) @class(joined, joined) @class(standalone, !joined) {
             class: "studio-scrub-frame"
-            if (min != null && max != null) @branch("bounded") {
+            if (min != null && max != null) {
                 box &fill @part(fill) {
                     class: "studio-scrub-fill"
                 }
             }
-            if (indicator != null) @branch("with-indicator") {
+            if (indicator != null) {
                 box {
                     class: "studio-scrub-indicator"
                     bg: indicator
                 }
             }
-            if (label != "") @branch("with-handle") {
-                text &handle @part(handle) @class(compact, compact) @class(axis-x, axis == "x") @class(
-                    axis-y,
-                    axis == "y"
-                ) @class(axis-z, axis == "z") @class(axis-w, axis == "w") {
+            if (label != "") {
+                text &handle @part(handle) @class(compact, compact) @fact(axis, axis) {
                     class: "studio-scrub-handle"
                     value: label
                 }
             }
-            text_input &input @part(input) @class(compact, compact) @class(joined, joined) {
+            text_input &input @part(input) export @part(input) @class(compact, compact) @class(joined, joined) {
                 class: "studio-scrub-input"
                 aria-label: accessible_name
                 placeholder: target == null ? "—" : ""
@@ -215,7 +219,7 @@ export template ScrubNumber {
                 described-by: reason_ref
             }
         }
-        if (feedback) @branch("with-feedback") {
+        if (feedback) {
             text &feedback @part(feedback) {
                 value: ""
                 class: "studio-scrub-feedback"

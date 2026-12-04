@@ -1,17 +1,7 @@
 @fret(1)
 
-action editor_inspector_pin() @host-action("editor.inspector_pin")
-action fret_inspector_fold(Value) @host-action("fret.inspector.fold")
-action fret_inspector_list_down(Value) @host-action("fret.inspector.list_down")
-action fret_inspector_list_remove(Value) @host-action("fret.inspector.list_remove")
-action fret_inspector_list_up(Value) @host-action("fret.inspector.list_up")
-action fret_inspector_map_remove(Value) @host-action("fret.inspector.map_remove")
-action fret_inspector_optional(Value) @host-action("fret.inspector.optional")
 import "property_row.fret"
-import "workbench_color_picker.fret"
-import "workbench_preview.fret"
-import "@fret-ui/app/components/select.fret" as app
-import "@fret-ui/app/themes/dark.fret" as app
+
 layer components {
     style (.workbench-inspector) {
         width: 100%
@@ -67,48 +57,6 @@ layer components {
     style (.workbench-input:disabled) {
         color: $(text.secondary)
     }
-    style (.workbench-section) {
-        width: 100%
-        height: $(density.section)
-        flex-shrink: 0
-        align-items: "center"
-        gap: $(space.sm)
-        padding-x: $(space.lg)
-        bg: $(surface.section)
-        border-bottom-width: 1
-        border-color: $(border.default)
-    }
-    style (.workbench-section:hover) {
-        bg: $(surface.hover)
-    }
-    style (.workbench-section:focus-visible) {
-        inset-shadow-color: $(border.focus)
-        inset-shadow-spread: 2px
-    }
-    style (.workbench-section-label) {
-        font-weight: 600
-    }
-    style (.workbench-chevron:rtl) {
-        rotation: 3.141593
-    }
-    style (.workbench-chevron.expanded) {
-        rotation: 1.570796
-    }
-    style (.workbench-caption) {
-        width: 0px
-        min-width: 0px
-        flex-grow: 1
-        color: $(text.secondary)
-        font-family: $(font.ui)
-        font-size: $(font.size-sm)
-        text-box-trim: "cap-alphabetic"
-        vertical-align: "center"
-        wrap: false
-        text-overflow: "ellipsis"
-    }
-    style (.workbench-caption:disabled) {
-        color: $(text.disabled)
-    }
     style (.workbench-command) {
         width: 18px
         height: $(density.input)
@@ -140,18 +88,6 @@ layer components {
     }
     style (.workbench-command:disabled) {
         color: $(text.disabled)
-    }
-    style (.workbench-value) {
-        width: 100%
-        min-width: 0px
-        align-items: "center"
-        gap: $(space.xs)
-    }
-    style (.workbench-axes) {
-        display: "grid"
-        width: 100%
-        min-width: 0px
-        gap: $(space.xs)
     }
     style (.workbench-number) {
         width: 100%
@@ -191,25 +127,6 @@ layer components {
     }
     style (.workbench-handle:hover) {
         bg: $(surface.hover)
-    }
-    style (.workbench-handle.x) {
-        color: $(axis.x.ink)
-        border-color: $(axis.x.base)
-    }
-    style (.workbench-handle.y) {
-        color: $(axis.y.ink)
-        border-color: $(axis.y.base)
-    }
-    style (.workbench-handle.z) {
-        color: $(axis.z.ink)
-        border-color: $(axis.z.base)
-    }
-    style (.workbench-handle.w) {
-        color: $(axis.w.ink)
-        border-color: $(axis.w.base)
-    }
-    style (.workbench-handle:disabled) {
-        color: $(text.disabled)
     }
     style (.workbench-number-input) {
         width: 0px
@@ -254,78 +171,92 @@ layer components {
         font-family: $(font.ui)
         font-size: $(font.size-sm)
     }
-}
-template InspectorNumber {
-    param target: Value @inout()
-    param title: Value
-    param handle: String = "↔"
-    param caps: Value = null
-    param mixed: Bool = false
-    param read_only: Bool = false
-    param step: Number = 0.01
-    param integer: Bool = false
-    drag_number &scrub @class(mixed, mixed) {
-        class: "workbench-number"
-        focusable: false
-        read-only: read_only
-        value <=> target
-        min: mixed ? null : caps.min
-        max: mixed ? null : caps.max
-        soft-min: mixed ? caps.mixed_min : caps.soft_min
-        soft-max: mixed ? caps.mixed_max : caps.soft_max
-        drag-speed: caps.speed ?? 0.01
-        step: step
-        integer: integer
-        precision: 2
-        text &handle @part(handle) {
-            class: f"workbench-handle {lower(handle)}"
-            value: handle
-        }
-        text_input &input @part(input) @class(mixed, mixed) {
-            class: "workbench-number-input"
-            aria-label: title
-            aria-valuetext: mixed ? "—" : null
-            placeholder: mixed ? "—" : ""
-            read-only: read_only
-        }
+    style (.workbench-channel-label) {
+        color: $(text.muted)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        flex-shrink: 0
+    }
+    style (.workbench-channel-reading) {
+        color: $(text.secondary)
+        font-family: $(font.mono)
+        font-size: $(font.size-sm)
+        flex-grow: 1
     }
 }
-template VectorRow {
-    param rows: Value
-    param path: Value
-    param label: Value
-    param size: Value
-    param caps: Value
-    param step: Value
-    box &axes @part(axes) {
-        class: "workbench-axes"
-        grid-template-columns: size == 3 ? "repeat(3, minmax(0, 1fr))" : size == 4 && $(self.width) >= 246 ? "repeat(4, minmax(0, 1fr))" : "repeat(2, minmax(0, 1fr))"
-        for axis in (rows) key (axis.id) @branch("channels") {
-            if (axis.role == "channel" && axis.path == path) {
-                InspectorNumber(
-                    target <=> axis.value,
-                    title: f"{label} {axis.label}",
-                    handle: axis.label,
-                    caps: caps,
-                    mixed: axis.state == "mixed",
-                    read_only: axis.read_only,
-                    step: step,
-                )
+
+template WorkbenchChannel {
+    param channel: InspectorChannel
+    param field_label: String
+    param edit_request: Action<InspectorEditRequest>?
+
+    let reading: Consensus<Number> = channel.value
+    let caption: String = match (reading) {
+        Same(n) => f"{n:.2}",
+        SameNull => "Unset",
+        Mixed => "Mixed",
+        Unavailable(reason) => reason,
+    }
+    let read_only_reason: String = channel.read_only_reason ?? ""
+    row {
+        gap: $(space.sm)
+        align-items: "center"
+        if (channel.editable) {
+            drag_number &scrub {
+                class: "workbench-number"
+                flex-grow: 1
+                width: 0px
+                focusable: false
+                value: match (reading) { Same(n) => n, _ => null }
+                allow-empty: true
+                precision: 2
+                drag-speed: 0.01
+                step: 0.01
+                on change(value) => {
+                    if (value != null) {
+                        emit (edit_request)({ channel: channel.id, value: value })
+                    }
+                }
+                text(channel.label == "" ? "↔" : channel.label) @part(handle) {
+                    class: "workbench-handle"
+                }
+                text_input &input @part(input) {
+                    class: "workbench-number-input"
+                    aria-label: channel.label == "" ? field_label : f"{field_label} {channel.label}"
+                    placeholder: caption
+                }
+            }
+        } else {
+            if (channel.label != "") {
+                text(channel.label) { class: "workbench-channel-label" }
+            }
+            text(caption) {
+                class: "workbench-channel-reading"
+                tooltip: read_only_reason
             }
         }
+        if (channel.driven) {
+            text("Driven") { class: "workbench-channel-label" }
+        }
     }
 }
-export template PropertyInspector {
+
+template WorkbenchInspector {
+    param model: InspectorModel
+    param edit_request: Action<InspectorEditRequest>? = null
+    param pinned: Bool = false
+    param feedback: String = ""
+    event pin()
+    forward root: Props<Layout, Paint, A11y>
     state query: String = ""
-    state rows: Value = null
-    state numeric: Value = null
-    state pinned: Bool = false
-    state has_selection: Bool = false
-    state feedback: String = ""
-    reflection_inspector &property_inspector {
+
+    reflection_inspector &property_inspector ...root {
+        key: "property-inspector"
         class: "workbench-inspector"
+        model: model
+        edit-request: edit_request
         aria-label: "Property Inspector"
-        box {
+        row {
             class: "workbench-filter"
             text_input &inspector_filter @part(filter) {
                 class: "workbench-input"
@@ -334,11 +265,12 @@ export template PropertyInspector {
                 value <=> query using change
             }
             button &inspector_pin @class(pinned, pinned) {
+                key: "inspector-pin"
                 class: "workbench-command"
                 aria-label: pinned ? "Follow selection" : "Pin inspector"
                 tooltip: pinned ? "Follow selection" : "Pin inspector"
-                disabled: !has_selection && !pinned
-                on click => emit editor_inspector_pin()
+                disabled: len(model.targets) == 0 && !pinned
+                on click => emit self::pin()
                 icon {
                     path: "M6 3h12m-9 0v6l-3 3v2h12v-2l-3-3V3m-3 11v7"
                     width: 13px
@@ -349,247 +281,54 @@ export template PropertyInspector {
                 }
             }
         }
-        box &inspector_scroll {
+        scroll_view &inspector_scroll {
             class: "workbench-fields"
             scroll-axis: "vertical"
             scroll-mode: "reserve"
             overscroll-behavior: "contain"
             focusable: false
-            box &inspector_sections @part(sections) {
+            col &inspector_sections @part(sections) export @part(sections) {
                 width: 100%
                 min-width: 0px
-                flex-direction: "column"
-                if (len(rows) == 0) @branch("empty") {
-                    text {
+                if (len(&property_inspector.rows) == 0) {
+                    text(len(model.targets) == 0 ? "No selection" : "No matching properties") {
                         class: "workbench-message"
-                        value: has_selection ? "No matching properties" : "No selection"
                     }
                 }
-                for row in (rows) key (row.id) @branch("property-rows") {
-                    if (row.role == "section") @branch("section") {
-                        button &section_fold {
-                            class: "workbench-section"
-                            aria-label: row.label
-                            aria-expanded: row.expanded
-                            on click => emit fret_inspector_fold(row.id)
-                            icon @class(expanded, row.expanded) {
-                                path: "M9 5l7 7-7 7"
-                                width: 12px
-                                height: 12px
-                                stroke-width: 2
-                                class: "workbench-chevron"
-                                color: $(text.secondary)
-                                pointer-filter: "ignore-tree"
-                            }
-                            text {
-                                class: "workbench-caption workbench-section-label"
-                                value: row.label
-                                pointer-filter: "ignore-tree"
-                            }
-                        }
-                    }
-                    if (row.role == "field") @branch("field") {
-                        // Select supplies its own label. Keep only the override bar and indentation beside it.
-                        PropertyRow(
-                            label: row.label,
-                            label_width: row.kind == "enum" ? 2 + $(space.sm) + min(row.depth, 3) * 8 : "30%",
-                            label_max_width: 116,
-                            label_indent: min(row.depth, 3) * 8,
-                            reflow: row.kind == "vec4" || row.kind == "enum",
-                            read_only: row.read_only,
-                            reason: row.read_only_reason,
-                            overridden: row.override == "overridden" || row.override == "mixed",
-                            on_reset: "fret.inspector.revert",
-                            keyframe_state: row.driven ? "driven" : row.keyframe == "keyed-at-playhead" ? "keyed" : row.keyframe == "animated-unkeyed" || row.keyframe == "mixed" ? "animated" : "none",
-                            on_keyframe: row.keyframe != "unsupported" && row.keyframe != "unavailable" ? "fret.inspector.keyframe" : null,
-                            action_arg: row.id,
-                        ) {
+                for row in (&property_inspector.rows) key (row.id) {
+                    if (contains(lower(row.label), lower(trim(query)))) {
+                        PropertyRow(label: row.label, label_width: 30%, label_max_width: 116px) {
                             slot control {
-                                box {
-                                    class: "workbench-value"
-                                    if (row.optional == true) @branch("optional") {
-                                        button &optional_toggle {
-                                            class: "workbench-command"
-                                            label: row.present ? "−" : "+"
-                                            aria-label: row.present ? "Remove optional value" : "Add optional value"
-                                            disabled: row.read_only
-                                            on click => emit fret_inspector_optional(row.id)
-                                        }
+                                col {
+                                    width: 100%
+                                    if (len(row.channels) == 0) {
+                                        text("Unavailable") { class: "workbench-channel-reading" }
                                     }
-                                    if (row.kind == "float" || row.kind == "int") @branch("number") {
-                                        InspectorNumber(
-                                            target <=> row.value,
-                                            title: row.label,
-                                            caps: numeric[row.path],
-                                            mixed: row.state == "mixed",
-                                            step: row.step ??(row.kind == "int" ? 1 : 0.01),
-                                            read_only: row.read_only,
-                                            integer: row.kind == "int",
-                                        )
-                                    }
-                                    if (row.kind == "vec2" || row.kind == "vec3" || row.kind == "vec4") @branch(
-                                        "vector"
-                                    ) {
-                                        VectorRow(
-                                            rows: rows,
-                                            path: row.path,
-                                            label: row.label,
-                                            caps: numeric[row.path],
-                                            step: row.step ?? 0.01,
-                                            size: row.kind == "vec4" ? 4 : row.kind == "vec3" ? 3 : 2,
-                                        )
-                                    }
-                                    if (row.kind == "bool") @branch("boolean") {
-                                        checkbox &boolean_field {
-                                            value <=> row.value
-                                            disabled: row.read_only
-                                            box @part(trigger) {
-                                                class: "studio-inspector-checkbox"
-                                                aria-label: row.label
-                                                if (row.state == "mixed") @branch("bool-mixed") {
-                                                    icon {
-                                                        path: "M5 12h14"
-                                                        class: "studio-inspector-check"
-                                                        stroke-width: 2.2
-                                                        pointer-filter: "ignore-tree"
-                                                    }
-                                                }
-                                                if (row.state != "mixed" && row.value == true) @branch(
-                                                    "bool-checked"
-                                                ) {
-                                                    icon {
-                                                        path: "M5 13l4 4L19 7"
-                                                        class: "studio-inspector-check"
-                                                        stroke-width: 2.2
-                                                        pointer-filter: "ignore-tree"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (row.kind == "string") @branch("string") {
-                                        text_input &property_text {
-                                            class: "workbench-input"
-                                            aria-label: row.label
-                                            value <=> row.editor using enter
-                                            placeholder: row.state == "mixed" ? "—" : ""
-                                            disabled: row.read_only ||(row.optional && !row.present)
-                                        }
-                                    }
-                                    if (row.kind == "enum") @branch("enum") {
-                                        app::Select &enum_field(
-                                            options: row.options,
-                                            value <=> row.value,
-                                            label: row.label,
-                                            placeholder: row.state == "mixed" ? "Mixed" : "Choose an option",
-                                            description: row.read_only_reason,
-                                            disabled: row.read_only ||(row.optional && !row.present),
-                                        )
-                                    }
-                                    if (row.kind == "color" || row.kind == "rgb") @branch("color") {
-                                        WorkbenchColorPicker(
-                                            color: row.value,
-                                            mixed: row.state == "mixed" && row.value == null,
-                                            label: row.label,
-                                            read_only: row.read_only,
-                                            material: editor.sv_material,
-                                            row: row.id,
-                                            sample_scope: "Sample a solid UI fill on the current Scene surface, outside the color picker",
-                                        )
-                                    }
-                                    if (row.kind == "list" || row.kind == "map") @branch(
-                                        "collection"
-                                    ) {
-                                        text {
-                                            class: "workbench-caption"
-                                            value: row.state == "mixed" ? "—" : len(row.value)
-                                        }
-                                        button &collection_add {
-                                            class: "workbench-command"
-                                            label: "+"
-                                            disabled: row.read_only
-                                            aria-label: row.kind == "list" ? "Add list item" : "Add map entry"
-                                            on click => emit (row.kind == "list" ? "fret.inspector.list_add" : "fret.inspector.map_add")(
-                                                row.id,
-                                            )
-                                        }
-                                    }
-                                    if (row.list_item == true) @branch("list-controls") {
-                                        button &list_up {
-                                            class: "workbench-command"
-                                            label: "↑"
-                                            aria-label: "Move list item up"
-                                            disabled: row.read_only || row.label == "0"
-                                            on click => emit fret_inspector_list_up(row.id)
-                                        }
-                                        button &list_down {
-                                            class: "workbench-command"
-                                            label: "↓"
-                                            aria-label: "Move list item down"
-                                            disabled: row.read_only
-                                            on click => emit fret_inspector_list_down(row.id)
-                                        }
-                                        button &list_remove {
-                                            class: "workbench-command"
-                                            label: "×"
-                                            aria-label: "Remove list item"
-                                            disabled: row.read_only
-                                            on click => emit fret_inspector_list_remove(row.id)
-                                        }
+                                    for channel in (row.channels) key (channel.id) @bounded(max: 4) {
+                                        WorkbenchChannel(channel: channel, field_label: row.label, edit_request: edit_request)
                                     }
                                 }
-                            }
-                        }
-                        if (row.error != "") @branch("field-error") {
-                            text {
-                                class: "workbench-error"
-                                value: row.error
-                            }
-                        }
-                    }
-                    if (row.role == "map-key") @branch("map-key") {
-                        PropertyRow(
-                            label: "Key",
-                            label_width: "30%",
-                            label_max_width: 116,
-                            label_indent: 8,
-                        ) {
-                            slot control {
-                                box {
-                                    class: "workbench-value"
-                                    text_input &map_key_edit {
-                                        class: "workbench-input"
-                                        value <=> row.editor using enter
-                                        aria-label: "Map key"
-                                        placeholder: "New key"
-                                        disabled: row.read_only
-                                        aria-invalid: row.error != ""
-                                    }
-                                    button &map_key_remove {
-                                        class: "workbench-command"
-                                        label: "×"
-                                        aria-label: "Remove map entry"
-                                        disabled: row.read_only
-                                        on click => emit fret_inspector_map_remove(row.id)
-                                    }
-                                }
-                            }
-                        }
-                        if (row.error != "") @branch("key-error") {
-                            text {
-                                class: "workbench-error"
-                                value: row.error
                             }
                         }
                     }
                 }
             }
         }
-        if (feedback != "") @branch("validation") {
-            text &inspector_feedback {
-                class: "workbench-error"
-                value: feedback
-            }
+        if (feedback != "") {
+            text(feedback) { class: "workbench-error" }
         }
+    }
+}
+
+export template PropertyInspector {
+    param model: InspectorModel = { document: 0u64, targets: [] }
+    param edit_request: Action<InspectorEditRequest>? = null
+    param pinned: Bool = false
+    param feedback: String = ""
+    event pin()
+    forward root: Props<Layout, Paint, A11y>
+
+    WorkbenchInspector(model: model, edit_request: edit_request, pinned: pinned, feedback: feedback) export @part(sections = sections) ...root {
+        on pin => emit self::pin()
     }
 }

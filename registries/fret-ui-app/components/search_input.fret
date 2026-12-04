@@ -72,33 +72,35 @@ style (.app-search-clear:disabled) {
     cursor: "auto"
 }
 export template SearchInput {
-    param query: Value @inout()
+    param inout query: String
     param label: String = "Search"
     param placeholder: String = "Search…"
-    param match_count: Value = null
+    param match_count: Int? = null
     param clear_label: String = "Clear search"
     param disabled: Bool = false
     param autofocus: Bool = false
-    param ...rest: Props
-    box &search_input_frame @part(frame) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &search_input_frame @part(frame) ...root {
         class: "app-input-group app-search-input"
         forward-focus: &search_input
         disabled: disabled
         icons::Icon &search_icon(
             path: $(icons::icon.search),
             color: disabled ? $(text.disabled) : $(text.muted),
-        ) ...{
-            pointer-filter: "ignore-tree";
+        ) {
+            root {
+                pointer-filter: "ignore-tree"
+            }
         }
         text_input &search_input @part(input) {
             class: "app-search-editor"
             aria-label: label
             placeholder: placeholder
-            value <=> query using change
+            value <=>? query using change
             autofocus: autofocus
             clear-on-escape: true
         }
-        if (match_count != null) @branch("search-count-visible") {
+        if (match_count != null) {
             text &search_match_count @part(count) {
                 class: "app-search-count"
                 value: match_count
@@ -107,7 +109,7 @@ export template SearchInput {
                 aria-live: "polite"
             }
         }
-        if ((query ?? "") != "") @branch("search-clear-visible") {
+        if ((query ?? "") != "") {
             button &search_clear @part(clear) {
                 class: "app-search-clear"
                 aria-label: clear_label
@@ -115,8 +117,10 @@ export template SearchInput {
                 icons::Icon &clear_icon(
                     path: $(icons::icon.close),
                     color: disabled ? $(text.disabled) : $(text.secondary),
-                ) ...{
-                    pointer-filter: "ignore-tree";
+                ) {
+                    root {
+                        pointer-filter: "ignore-tree"
+                    }
                 }
             }
         }

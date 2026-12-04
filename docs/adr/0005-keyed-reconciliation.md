@@ -16,11 +16,13 @@ and applicable control-part contracts before committing it. A validation
 failure preserves the live tree and store state. A successful update
 reconciles the existing mount in place and retains compatible nodes.
 
-Match reload candidates by stable authored identity, including explicit IDs
-and typed row keys in their instance scope. Retain sessions when the tag,
-write path, and commit policy remain compatible. A positional ancestor reset
-also resets keyed descendants. Runtime refreshes may retain unkeyed nodes
-when their source identities and bindings remain unchanged.
+Under a proved logical owner match explicit `key:` values, scoped `&handle`s,
+compiler-derived structural keys and then unambiguous anonymous positions. A
+sibling insertion can invalidate positional evidence while a named editor under
+the same owner survives. A change of template, projection, primary or business-key
+chain cuts correspondence. Check draft, focus, capture and IME eligibility
+independently and report each affected resource in `PatchImpactReport`.
+[Survivor map](../fret-language-spec.md#38-hot-reload-survivor-map)
 
 Reinitialize incompatible sessions and retire removed instances. Controllers
 that opt into `MountDelta` use it to reset sessions before rebinding and to

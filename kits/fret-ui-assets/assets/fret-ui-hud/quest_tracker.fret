@@ -1,11 +1,13 @@
 @fret(1)
 
 import "cue_profiles.fret"
+
+@layer(components)
+
 style (.hud-quest-tracker) {
     min-width: 0px
     max-width: 360px
     padding: 10px
-    flex-direction: "column"
     gap: 8px
     bg: #171c24
     border-width: 1
@@ -17,7 +19,6 @@ style (.hud-quest-heading) {
     font-weight: 700
 }
 style (.hud-quest) {
-    flex-direction: "column"
     gap: 4px
 }
 style (.hud-quest-header) {
@@ -47,12 +48,10 @@ style (.hud-quest-action:selected) {
     border-color: #ade8d9
 }
 style (.hud-quest-objectives) {
-    flex-direction: "column"
     gap: 4px
     padding-start: 12px
 }
 style (.hud-quest-objective) {
-    flex-direction: "column"
     gap: 4px
 }
 style (.hud-quest-objective-heading) {
@@ -74,21 +73,39 @@ style (.hud-quest-fill) {
     origin-x: 0
     bg: #ade8d9
 }
+
+export struct QuestObjective {
+    id: RowKey
+    label: String
+    completed: Bool = false
+    progress: Number? = null
+}
+
+export struct Quest {
+    id: RowKey
+    label: String
+    collapsed: Bool = false
+    tracked: Bool = false
+    objectives: List<QuestObjective> = []
+}
+
 export template QuestTracker {
-    param quests: Value = null
+    param quests: List<Quest> = []
     param label: String = "Quests"
     param track_label: String = "Track"
     param tracked_label: String = "Tracked"
-    param on_toggle: Value = null
-    param on_track: Value = null
+    param show_track: Bool = false
     param completion_announcement: String = ""
-    param cue: Value = null
-    param ...rest: Props
-    box &quest_tracker @part(root) ...rest {
+    param cue: String? = null
+    event toggle(RowKey)
+    event track(RowKey)
+    forward root: Props<Layout, Paint, A11y>
+    col &quest_tracker ...root export @part(root) {
         class: "hud-quest-tracker"
         role: "group"
         aria-label: label
-        box &quest_announcement @part(announcement) {
+        box &quest_announcement export @part(announcement) {
+            key: "quest_announcement"
             position: "absolute"
             width: 0px
             height: 0px
@@ -97,29 +114,30 @@ export template QuestTracker {
             aria-live: "polite"
             aria-label: completion_announcement
         }
-        text &quest_heading @part(heading) {
+        text &quest_heading export @part(heading) {
             class: "hud-quest-heading"
             value: label
         }
-        for quest in (quests) key (quest.id) @branch("quests") {
-            box &quest @part(quest) {
+        for quest in (quests) key (quest.id) {
+            let collapsed = quest.collapsed ?? false
+            col &quest {
                 class: "hud-quest"
                 role: "group"
                 aria-label: quest.label
-                box &quest_header {
+                row &quest_header {
                     class: "hud-quest-header"
-                    button &quest_toggle @part(toggle) {
+                    button &quest_toggle {
                         class: "hud-quest-action"
                         aria-label: quest.label
-                        aria-expanded: quest.collapsed != true
-                        on click => emit (on_toggle)(quest.id)
+                        aria-expanded: !collapsed
+                        on click => emit self::toggle(quest.id)
                         icon &quest_chevron {
                             path: "m9 6 6 6-6 6"
                             width: 12px
                             height: 12px
                             stroke-width: 1.5
                             color: #ade8d9
-                            rotation: quest.collapsed == true ? 0 : 1.5707963268
+                            rotation: collapsed ? 0deg : 90deg
                             pointer-filter: "ignore-tree"
                         }
                         text &quest_title {
@@ -128,25 +146,28 @@ export template QuestTracker {
                             pointer-filter: "ignore-tree"
                         }
                     }
-                    if (on_track != null) {
-                        button &quest_track @part(track) {
+                    if (show_track) {
+                        let tracked = quest.tracked ?? false
+                        button &quest_track {
                             class: f"hud-quest-action {cue ?? ""}"
                             aria-label: f"{track_label}: {quest.label}"
-                            label: quest.tracked == true ? tracked_label : track_label
-                            selected: quest.tracked == true
-                            on click => emit (on_track)(quest.id)
+                            label: tracked ? tracked_label : track_label
+                            selected: tracked
+                            on click => emit self::track(quest.id)
                         }
                     }
                 }
-                if (quest.collapsed != true) @branch("quest-expanded") {
-                    box &quest_objectives @part(objectives) {
+                if (!collapsed) {
+                    col &quest_objectives {
                         class: "hud-quest-objectives"
                         role: "list"
-                        for objective in (quest.objectives) key (objective.id) @branch("objectives") {
-                            box &quest_objective @part(objective) {
+                        for objective in (quest.objectives) key (objective.id) {
+                            let completed = objective.completed ?? false
+                            let progress = objective.progress
+                            col &quest_objective {
                                 class: "hud-quest-objective"
                                 role: "listitem"
-                                box &objective_heading {
+                                row &objective_heading {
                                     class: "hud-quest-objective-heading"
                                     text &objective_label {
                                         class: "hud-quest-copy"
@@ -155,20 +176,18 @@ export template QuestTracker {
                                     text &objective_status {
                                         class: "hud-quest-heading"
                                         min-width: 1px
-                                        value: objective.completed == true ? "Complete" : ""
+                                        value: completed ? "Complete" : ""
                                     }
                                 }
-                                if (objective.completed != true && objective.progress != null) @branch(
-                                    "objective-in-progress"
-                                ) {
-                                    box &objective_progress @part(progress) {
+                                if (!completed && progress != null) {
+                                    box &objective_progress {
                                         class: "hud-quest-progress"
                                         role: "progressbar"
                                         aria-label: objective.label
-                                        aria-valuenow: clamp(objective.progress, 0, 1) * 100
+                                        aria-valuenow: clamp(progress ?? 0, 0, 1) * 100
                                         box &objective_fill {
                                             class: "hud-quest-fill"
-                                            scale-x: clamp(objective.progress, 0, 1)
+                                            scale-x: clamp(progress ?? 0, 0, 1)
                                         }
                                     }
                                 }

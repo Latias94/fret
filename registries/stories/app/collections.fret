@@ -1,6 +1,8 @@
 // fret-story {"schema": 1, "id": "app.collections", "title": "Exports and preview assets", "symbols": ["Toolbar", "Button", "Card", "CardFrame", "DataTable", "Pagination", "DataGrid", "EmptyState"], "viewport": [1220, 860], "fixture": "app.collections"}
 @fret(1)
 
+@story("app.collections")
+
 import "_collections_page.fret"
 import "_themes.fret"
 

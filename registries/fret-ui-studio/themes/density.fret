@@ -1,7 +1,7 @@
-// Import with the same alias as the Studio catalog and palette.
+// Import these layers with the same alias as the Studio palette.
 @fret(1)
 
-theme compact {
+export theme compact {
     @tokens {
         density.row: 20
         density.input: 18
@@ -10,7 +10,7 @@ theme compact {
         density.status: 20
     }
 }
-theme comfortable {
+export theme comfortable {
     @tokens {
         density.row: 26
         density.input: 24

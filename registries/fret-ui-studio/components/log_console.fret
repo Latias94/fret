@@ -191,13 +191,35 @@ layer components {
         text-overflow: "ellipsis"
     }
 }
+export struct LogSeverityCount {
+    raw: Int = 0
+    groups: Int = 0
+}
+
+export struct LogSeverityCounts {
+    info: LogSeverityCount? = null
+    warning: LogSeverityCount? = null
+    error: LogSeverityCount? = null
+    success: LogSeverityCount? = null
+}
+
+export struct LogEntry {
+    id: RowKey = ""
+    time: String? = null
+    level: String? = null
+    level_label: String? = null
+    message: String? = null
+    repeats: Int? = null
+    detail: String? = null
+}
+
 template LogSeverityFilter {
-    param label: Value
-    param checked: Value @inout()
-    param counts: Value = null
-    param ...rest: Props
-    toggle &severity_control @part(filter) ...rest {
-        value <=> checked
+    param label: String
+    param inout checked: Bool
+    param counts: LogSeverityCount? = null
+    forward root: Props<Layout, Paint, A11y>
+    toggle &severity_control @part(filter) ...root {
+        value <=>? checked
         box &severity_toggle @part(trigger) {
             class: "studio-console-control studio-console-filter"
             aria-label: f"Show {label}"
@@ -211,22 +233,22 @@ template LogSeverityFilter {
             text &totals @part(severity-count) {
                 class: "studio-console-meta"
                 display: counts != null ? "flex" : "none"
-                value: f"{counts.raw}/{counts.groups}"
-                aria-label: f"{counts.raw} entries in {counts.groups} groups"
+                value: f"{counts.raw ?? 0}/{counts.groups ?? 0}"
+                aria-label: f"{counts.raw ?? 0} entries in {counts.groups ?? 0} groups"
                 pointer-filter: "ignore-tree"
             }
         }
     }
 }
 export template LogRow {
-    param entry: Value = null
-    param ...rest: Props
+    param entry: LogEntry? = null
+    forward root: Props<Layout, Paint, A11y>
     state time: String = ""
     state level: String = "info"
     state message: String = ""
     state repeats: Int = 1
     state detail: String = ""
-    box &entry @part(entry) ...rest {
+    box &entry @part(entry) ...root {
         class: "studio-console-entry"
         box &line {
             class: "studio-console-line"
@@ -258,28 +280,28 @@ export template LogRow {
 }
 export template LogConsole {
     param label: String = "Output"
-    param count: Value = null
-    param rows: Value = null
+    param count: String? = null
+    param rows: List<LogEntry>? = null
     param clear_label: String = "Clear"
-    param on_clear: Value = "fret-ui-studio.console.clear"
+    param can_clear: Bool = true
+    event clear()
     param view_height: Int = 120
     param key_context: String = ""
     param filters: Bool = true
     param collapsible: Bool = false
-    param severity_counts: Value = null
+    param severity_counts: LogSeverityCounts? = null
     param new_count: Int = 0
-    param on_latest: Value = null
+    event latest()
     param empty: Bool = false
     param empty_label: String = "No entries"
-    param ...rest: Props
+    forward root: Props<Layout, Paint, A11y>
     state search: String = ""
     state info: Bool = true
     state warning: Bool = true
     state error: Bool = true
     state success: Bool = true
     state collapse: Bool = false
-    computed row_height: Value = $(density.row)
-    box &console @part(console) ...rest {
+    box &console @part(console) ...root {
         class: "studio-console"
         key-context: key_context
         box &header @part(header) {
@@ -288,26 +310,26 @@ export template LogConsole {
                 class: "studio-panel-title studio-console-title"
                 value: label
             }
-            if (count != null) @branch("has-count") {
+            if (count != null) {
                 text &count @part(count) {
                     class: "studio-console-meta studio-console-summary"
                     value: count
                 }
             }
-            if (new_count > 0 && on_latest != null) @branch("has-new") {
+            if (new_count > 0) {
                 button &new_entries @part(new-entries) {
                     class: "studio-console-control studio-console-latest"
                     label: f"{new_count} new"
                     aria-label: f"Show {new_count} new entries"
                     aria-live: "polite"
-                    on click => emit (on_latest)()
+                    on click => emit self::latest()
                 }
             }
-            if (on_clear != null) @branch("clear-control") {
+            if (can_clear) {
                 button &clear @part(clear) {
                     class: "studio-console-control"
                     aria-label: f"{clear_label} {label}"
-                    on click => emit (on_clear)()
+                    on click => emit self::clear()
                     icon {
                         path: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"
                         stroke-width: 2
@@ -323,9 +345,9 @@ export template LogConsole {
                     }
                 }
             }
-            slot tools @branch("slot-tools")
+            slot tools
         }
-        if (filters) @branch("show-filters") {
+        if (filters) {
             box &filters @part(filters) {
                 class: "studio-console-filters"
                 text_input &search @part(search) {
@@ -334,23 +356,23 @@ export template LogConsole {
                     placeholder: "Search logs"
                     value <=> search using change
                 }
-                LogSeverityFilter &info(label: "Info", checked: info, counts: severity_counts.info)
+                LogSeverityFilter &info(label: "Info", checked <=> info, counts: severity_counts.info)
                 LogSeverityFilter &warning(
                     label: "Warnings",
-                    checked: warning,
+                    checked <=> warning,
                     counts: severity_counts.warning,
                 )
                 LogSeverityFilter &error(
                     label: "Errors",
-                    checked: error,
+                    checked <=> error,
                     counts: severity_counts.error,
                 )
                 LogSeverityFilter &success(
                     label: "Success",
-                    checked: success,
+                    checked <=> success,
                     counts: severity_counts.success,
                 )
-                if (collapsible) @branch("collapse-control") {
+                if (collapsible) {
                     toggle &collapse_control @part(collapse) {
                         value <=> collapse
                         box &collapse @part(trigger) {
@@ -367,8 +389,8 @@ export template LogConsole {
                 }
             }
         }
-        if (has_slot("viewport")) @branch("external-viewport") {
-            slot viewport(merge: true, part: viewport) @branch("slot-viewport") {
+        if (has_slot("viewport")) {
+            scroll_view &viewport @part(viewport) {
                 bg: $(surface.input)
                 width: 100%
                 height: 0px
@@ -380,8 +402,9 @@ export template LogConsole {
                 overscroll-behavior: "contain"
                 overflow-anchor: "none"
                 aria-label: label
+                slot viewport
             }
-        } else if (has_slot("body")) @branch("external-body") {
+        } else if (has_slot("body")) {
             slot body(
                 search: search,
                 info: info,
@@ -389,7 +412,7 @@ export template LogConsole {
                 error: error,
                 success: success,
                 collapse: collapse,
-            ) @branch("slot-body")
+            )
         } else {
             scroll_view &entries @part(viewport) {
                 class: "studio-console-well"
@@ -401,12 +424,12 @@ export template LogConsole {
                     warning: warning,
                     error: error,
                     success: success,
-                ) @branch("slot-default") {
-                    for entry in (rows) key (entry.id) @branch("log-items") {
+                ) {
+                    for entry in (rows) key (entry.id) {
                         if (!filters ||((entry.level == "error" ? error : entry.level == "warning" ? warning : entry.level == "success" ? success : info) && contains(
                             lower(entry.message ?? ""),
                             lower(trim(search)),
-                        ))) @branch("matches-filters") {
+                        ))) {
                             LogRow &entry(entry: entry)
                         }
                     }
@@ -415,8 +438,8 @@ export template LogConsole {
         }
         if (empty ||(rows != null && len(rows) == 0 && !has_slot("viewport") && !has_slot("body") && !has_slot(
             "default",
-        ))) @branch("console-is-empty") {
-            slot empty @branch("slot-empty") {
+        ))) {
+            slot empty {
                 text &console_empty @part(empty) {
                     class: "studio-console-empty"
                     value: empty_label

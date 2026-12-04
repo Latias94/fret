@@ -69,7 +69,6 @@ layer base {
         flex-wrap: "wrap"
         min-width: 0px
         align-items: "center"
-        flex-wrap: "wrap"
         gap: $(space.sm)
     }
     export style (.app-gallery-fields) {

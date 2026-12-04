@@ -53,20 +53,24 @@ layer components {
         rotation: 3.141593
     }
 }
+export struct BreadcrumbItem {
+    id: RowKey
+    label: String
+}
+
 export template Breadcrumb {
-    param items: Value = null
+    param items: List<BreadcrumbItem> = []
     param label: String = "Location"
-    param on_select: Value = null
-    param ...rest: Props
-    box &breadcrumb @part(breadcrumb) ...rest {
+    param navigable: Bool = false
+    event select(RowKey)
+    forward root: Props<Layout, Paint, A11y>
+    row &breadcrumb @part(breadcrumb) ...root {
         class: "studio-breadcrumb"
         role: "group"
         aria-label: label
-        for item in (items) key (item.id) @branch("segments") {
-            if (index > 0) @branch("has-separator") {
-                slot separator(merge: true, part: separator) @branch("slot-separator") {
-                    class: "studio-breadcrumb-chevron"
-                    pointer-filter: "ignore-tree"
+        for item, index in (items) key (item.id) {
+            if (index > 0) {
+                slot separator {
                     icon &separator @part(separator) {
                         path: $(icons::icon.chevron-right)
                         stroke-width: 3
@@ -77,7 +81,7 @@ export template Breadcrumb {
                     }
                 }
             }
-            if (index + 1 == len(items) || on_select == null) @branch("static-segment") {
+            if (index + 1 == len(items) || !navigable) {
                 text &current @part(current) @class(current, index + 1 == len(items)) {
                     class: "studio-breadcrumb-label"
                     value: item.label
@@ -86,7 +90,7 @@ export template Breadcrumb {
                 button &segment @part(segment) {
                     class: "studio-breadcrumb-item"
                     aria-label: item.label
-                    on click => emit (on_select)(item.id)
+                    on click => emit self::select(item.id)
                     text &label @part(caption) {
                         class: "studio-breadcrumb-label"
                         value: item.label

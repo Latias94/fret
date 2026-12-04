@@ -67,7 +67,7 @@ style (.app-text-area-hint.error) {
     color: $(status.danger)
 }
 export template TextArea {
-    param value: Value @inout()
+    param inout value: String
     param label: String = "Notes"
     param placeholder: String = ""
     param description: String = ""
@@ -77,31 +77,31 @@ export template TextArea {
     param disabled: Bool = false
     param read_only: Bool = false
     param invalid: Bool = false
-    param ...rest: Props
-    box &text_area_field @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    col &text_area_field export @part(root) ...root {
         class: "app-text-area-field"
         disabled: disabled
         text &text_area_label @part(label) {
             class: "app-text-area-label"
             value: label
         }
-        box &text_area_frame @part(frame) @class(invalid, invalid || error != "") {
+        col &text_area_frame export @part(frame) @part(frame) @class(invalid, invalid || error != "") {
             class: "app-text-area-frame"
             height: height
-            ScrollArea &text_area_scroll(label: label, visibility: "hover", overscroll: "contain") {
-                text_area &text_area @part(input) {
+            ScrollArea &text_area_scroll(label: label, visibility: "hover", overscroll: "auto") {
+                text_area &text_area export @part(input) @part(input) {
                     class: "app-text-area-editor"
                     labelled-by: "#text_area_label"
                     described-by: "#text_area_hint"
                     placeholder: placeholder
                     aria-invalid: invalid || error != ""
                     read-only: read_only
-                    value <=> value
+                    value <=>? value
                     commit: commit
                 }
             }
         }
-        if (description != "" || error != "") @branch("text-area-hint-visible") {
+        if (description != "" || error != "") {
             text &text_area_hint @part(description) @class(error, error != "") {
                 class: "app-text-area-hint"
                 value: error == "" ? description : error

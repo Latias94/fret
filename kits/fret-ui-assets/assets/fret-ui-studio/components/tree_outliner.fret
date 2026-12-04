@@ -28,22 +28,22 @@ style (.studio-outliner-empty) {
 export template TreeOutliner {
     param label: String = "Outliner"
     param key_context: String = ""
-    param selection: Value @inout()
-    param selection_mode: String = "multiple"
+    param inout selection: Value = null
+    param selection_mode: "single" | "multiple" = "multiple"
     param row_template: String = "TreeOutlinerRow"
-    param view_height: Int = 120
-    param fill: Bool = view_height == 100% || view_height == "100%"
-    param drag_kind: Value = null
-    param on_select: Value = null
-    param on_expand: Value = null
-    param on_activate: Value = null
-    param on_rename: Value = null
-    param on_delete: Value = null
-    param on_drop: Value = null
+    param view_height: Number = 120
+    param fill: Bool = false
+    param drag_kind: Int? = null
+    event select(Value)
+    event expand(Object)
+    event activate(RowKey)
+    event rename(Object)
+    event delete(List<RowKey>)
+    event drop(Object)
     param empty: Bool = false
     param empty_label: String = "No items"
-    param ...rest: Props
-    box &outliner @part(outliner) ...rest {
+    forward root: Props<Layout, Paint, A11y>
+    box &outliner @part(outliner) ...root {
         class: "studio-outliner"
         height: fill ? 0px : null
         flex-grow: fill ? 1 : 0
@@ -53,9 +53,10 @@ export template TreeOutliner {
                 class: "studio-panel-title"
                 value: label
             }
-            slot tools @branch("slot-tools")
+            slot tools
         }
         tree_view &outline @part(outline) {
+            key: "outline"
             class: "studio-outline-branch"
             labelled-by: "#title"
             height: fill ? 0px : view_height
@@ -65,21 +66,21 @@ export template TreeOutliner {
             indentation: $(space.xl) + $(space.sm)
             drag-kind: drag_kind
             selection-mode: selection_mode
-            value <=> selection
+            value <=>? selection
             row-template: row_template
             key-context: key_context
-            on-select: on_select
-            on-expand: on_expand
-            on-activate: on_activate
-            on-rename: on_rename
-            on-delete: on_delete
-            on-drop: on_drop
+            on select(request) => emit self::select(request)
+            on expand(request) => emit self::expand(request)
+            on activate(request) => emit self::activate(request)
+            on rename(request) => emit self::rename(request)
+            on delete(request) => emit self::delete(request)
+            on drop(request) => emit self::drop(request)
             scroll_view &rows @part(viewport) {
                 class: "studio-outline-scroll"
                 height: 100%
                 focusable: false
-                if (empty) @branch("outline-is-empty") {
-                    slot empty @branch("slot-empty") {
+                if (empty) {
+                    slot empty {
                         text &outline_empty @part(empty) {
                             class: "studio-outliner-empty"
                             value: empty_label
@@ -87,6 +88,7 @@ export template TreeOutliner {
                     }
                 }
                 host_slot &outliner_content @part(content) {
+                    key: "outliner-content"
                     width: 100%
                     flex-direction: "column"
                 }
@@ -95,7 +97,7 @@ export template TreeOutliner {
     }
 }
 export template TreeOutlinerRow {
-    state row_key: String = ""
+    state row_key: RowKey = ""
     state label: String = ""
     box {
         width: 100%

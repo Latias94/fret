@@ -2,8 +2,13 @@
 
 import "@fret-ui/app/index.fret"
 import "_page_styles.fret"
-action fret_ui_app_command_export_png() @host-action("fret-ui-app.command.export-png")
-action fret_ui_app_command_export_jpeg() @host-action("fret-ui-app.command.export-jpeg")
+
+extern readonly export_columns: List<DataTableColumn>? = "gallery.export_columns"
+extern readonly export_rows: List<DataTableRow>? = "gallery.exports"
+extern readonly older_export_rows: List<DataTableRow>? = "gallery.older_exports"
+
+action fret_ui_app_command_export_png() = "fret-ui-app.command.export-png"
+action fret_ui_app_command_export_jpeg() = "fret-ui-app.command.export-jpeg"
 state export_page: Int = 1
 layer base {
     style (.app-gallery-tile) {
@@ -20,6 +25,7 @@ layer base {
 export template CollectionsPage {
     param hosted_collections: Bool = false
     box &collections_page {
+        key: "collections_page"
         class: "app-gallery-page"
         box {
             class: "app-gallery-heading"
@@ -36,44 +42,46 @@ export template CollectionsPage {
                 )
             }
         }
-        box @class(stacked, $(env.vw) < 840) {
+        box @class(stacked, ($(env.vw) ?? 1220) < 840) {
             class: "app-gallery-columns"
-            box @class(stacked, $(env.vw) < 840) {
+            box @class(stacked, ($(env.vw) ?? 1220) < 840) {
                 class: "app-gallery-column wide"
                 CardFrame &exports_card(title: t("Export history", fallback: "Export history")) {
                     Toolbar &export_tools(label: "Export actions") {
                         Button(
                             label: "Export PNG",
-                            size: "sm",
-                            variant: "outline",
+                            size: sm,
+                            variant: outline,
                             part: "item",
-                            action: "fret-ui-app.command.export-png",
-                        )
+                        ) {
+                            on activate => emit fret_ui_app_command_export_png()
+                        }
                         Button(
                             label: "Export JPEG",
-                            size: "sm",
-                            variant: "outline",
+                            size: sm,
+                            variant: outline,
                             part: "item",
-                            action: "fret-ui-app.command.export-jpeg",
-                        )
+                        ) {
+                            on activate => emit fret_ui_app_command_export_jpeg()
+                        }
                     }
                     DataTable &exports_table(
-                        variant: "card",
+                        variant: card,
                         row_height: 32,
                         viewport_height: 96,
-                        columns: gallery.export_columns,
-                        rows: hosted_collections == true ? null : export_page == 2 ? gallery.older_exports : gallery.exports,
+                        columns: export_columns,
+                        rows: hosted_collections == true ? null : export_page == 2 ? older_export_rows : export_rows,
                         selected: export_page == 1 ? "review" : "cover",
                     )
                     Pagination(page <=> export_page, page_count: 2)
                 }
             }
-            box @class(stacked, $(env.vw) < 840) {
+            box @class(stacked, ($(env.vw) ?? 1220) < 840) {
                 class: "app-gallery-column"
                 CardFrame &previews_card(title: t("Preview assets", fallback: "Preview assets")) {
                     DataGrid &preview_grid(tile_width: 120, tile_height: 72, viewport_height: 148) {
                         slot tile {
-                            if (hosted_collections != true) @branch("preview-static-tiles") {
+                            if (hosted_collections != true) {
                                 box &hero_preview {
                                     class: "app-gallery-tile"
                                     text {

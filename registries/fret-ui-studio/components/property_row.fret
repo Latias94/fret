@@ -1,5 +1,9 @@
 @fret(1)
 
+@style-facts {
+    keyframe-state: KeyframeState
+}
+
 layer components {
     style (.studio-property-row) {
         width: 100%
@@ -66,6 +70,12 @@ layer components {
     }
     style (.studio-property-action.row-action) {
         opacity: 0
+    }
+    style (.studio-keyframe-icon) {
+        color: $(keyframe.none)
+        [keyframe-state=keyed] { color: $(keyframe.keyed) }
+        [keyframe-state=animated] { color: $(keyframe.animated) }
+        [keyframe-state=driven] { color: $(keyframe.driven) }
     }
     style (.studio-property-action.row-action[data-visual-hover]) {
         opacity: 1
@@ -372,7 +382,7 @@ layer components {
     }
 }
 export template PropertyGroup {
-    param label: Value
+    param label: String
     box &property_group @part(group) {
         class: "studio-property-group"
         role: "group"
@@ -387,25 +397,29 @@ export template PropertyGroup {
         slot default
     }
 }
+export enum KeyframeState { none, keyed, animated, driven }
+
 export template PropertyRow {
     param label: String = "Property"
-    param label_width: String = "34%"
-    param label_max_width: Value = null
+    param label_width: Length = 34%
+    param label_max_width: Length? = null
     param reflow: Bool = false
     param overridden: Bool = false
     param keyframed: Bool = false
-    param keyframe_state: Value = keyframed ? "keyed" : "none"
+    param keyframe_state: KeyframeState = keyframed ? KeyframeState::keyed : KeyframeState::none
     param label_indent: Int = 0
     param read_only: Bool = false
     param disabled: Bool = false
     param reason: String = ""
     param mixed: Bool = false
-    param on_reset: Value = null
-    param on_keyframe: Value = null
-    param on_copy: Value = null
-    param action_arg: Value = null
-    param ...rest: Props
-    box &property @part(property) @class(reflow, reflow) ...rest {
+    param can_reset: Bool = false
+    param can_keyframe: Bool = false
+    param can_copy: Bool = false
+    event reset()
+    event keyframe()
+    event copy()
+    forward root: Props<Layout, Paint, A11y>
+    box &property @part(property) @class(reflow, reflow) ...root {
         class: "studio-property-row"
         disabled: disabled
         box &label_column @part(label-column) {
@@ -421,8 +435,8 @@ export template PropertyRow {
                 bg: overridden ? $(override.bar) : null
                 pointer-filter: "ignore-tree"
             }
-            slot label @branch("slot-label") {
-                if (label_indent > 0) @branch("indent-label") {
+            slot label {
+                if (label_indent > 0) {
                     box &label_indent {
                         width: label_indent
                         height: 0px
@@ -440,9 +454,9 @@ export template PropertyRow {
             class: "studio-property-control"
             read-only: read_only
             slot control(
-                label_ref: "#label_column",
-                reason_ref: reason != "" ? "#property_reason" : null,
-            ) @branch("slot-control")
+                label_ref: &label_column,
+                reason_ref: reason != "" ? &property_reason : null,
+            )
         }
         box &trailing_actions {
             class: "studio-property-actions"
@@ -452,7 +466,7 @@ export template PropertyRow {
                 flex-shrink: 0
                 align-items: "center"
                 justify-content: "center"
-                if (overridden == true && on_reset != null) @branch("reset-action") {
+                if (overridden == true && can_reset) {
                     button &reset @part(reset) @visual-from(
                         &property,
                         hover,
@@ -463,7 +477,7 @@ export template PropertyRow {
                         disabled: read_only
                         aria-label: f"Reset {label} to inherited value"
                         tooltip: "Revert override"
-                        on click => emit (on_reset)(action_arg)
+                        on click => emit self::reset()
                         icon {
                             path: "M3 12a9 9 0 1 1 3 6.7 M3 5v7h7"
                             stroke-width: 2
@@ -474,11 +488,11 @@ export template PropertyRow {
                         }
                     }
                 }
-                if (read_only == true && on_copy != null) @branch("copy-action") {
+                if (read_only == true && can_copy) {
                     button &copy @part(copy) {
                         class: "studio-property-action"
                         aria-label: f"Copy {label}"
-                        on click => emit (on_copy)(action_arg)
+                        on click => emit self::copy()
                         icon {
                             path: "M8 8h12v12H8z M4 16V4h12"
                             stroke-width: 2
@@ -489,9 +503,7 @@ export template PropertyRow {
                         }
                     }
                 }
-                if (read_only == true && on_copy == null && keyframe_state != "driven") @branch(
-                    "locked"
-                ) {
+                if (read_only == true && !can_copy && keyframe_state != KeyframeState::driven) {
                     icon &lock @part(lock) {
                         path: "M7 11V8a5 5 0 0 1 10 0v3 M5 11h14v10H5z M12 15v2"
                         stroke-width: 2
@@ -503,7 +515,7 @@ export template PropertyRow {
                         pointer-filter: "ignore-tree"
                     }
                 }
-                if (mixed == true) @branch("has-mixed") {
+                if (mixed == true) {
                     text &mixed @part(mixed) {
                         value: "—"
                         class: "studio-property-reason"
@@ -517,7 +529,7 @@ export template PropertyRow {
                 flex-shrink: 0
                 align-items: "center"
                 justify-content: "center"
-                if (on_keyframe != null || keyframe_state == "driven") @branch("keyframe-action") {
+                if (can_keyframe || keyframe_state == KeyframeState::driven) {
                     button &keyframe @part(keyframe) @visual-from(
                         &property,
                         hover,
@@ -525,22 +537,22 @@ export template PropertyRow {
                         selected
                     ) {
                         class: "studio-property-action row-action"
-                        disabled: read_only || on_keyframe == null
-                        aria-label: f"{keyframe_state == "driven" ? "Driven" : keyframe_state == "keyed" ? "Remove keyframe for" : "Add keyframe for"} {label}"
-                        tooltip: keyframe_state == "driven" ? reason : keyframe_state == "animated" ? "Animated at another frame" : keyframe_state == "keyed" ? "Keyed at playhead" : "Add keyframe"
-                        on click => emit (on_keyframe)(action_arg)
-                        icon {
-                            path: keyframe_state == "none" || keyframe_state == "animated" ? "M12 4 20 12 12 20 4 12Z M12 6.5 6.5 12 12 17.5 17.5 12Z" : keyframe_state == "driven" ? "M12 3 21 12 12 21 3 12Z M12 8 8 12 12 16 16 12Z" : "M12 3 21 12 12 21 3 12Z"
+                        disabled: read_only || !can_keyframe
+                        aria-label: f"{keyframe_state == KeyframeState::driven ? "Driven" : keyframe_state == KeyframeState::keyed ? "Remove keyframe for" : "Add keyframe for"} {label}"
+                        tooltip: keyframe_state == KeyframeState::driven ? reason : keyframe_state == KeyframeState::animated ? "Animated at another frame" : keyframe_state == KeyframeState::keyed ? "Keyed at playhead" : "Add keyframe"
+                        on click => emit self::keyframe()
+                        icon @fact(keyframe-state, keyframe_state) {
+                            class: "studio-keyframe-icon"
+                            path: keyframe_state == KeyframeState::none || keyframe_state == KeyframeState::animated ? "M12 4 20 12 12 20 4 12Z M12 6.5 6.5 12 12 17.5 17.5 12Z" : keyframe_state == KeyframeState::driven ? "M12 3 21 12 12 21 3 12Z M12 8 8 12 12 16 16 12Z" : "M12 3 21 12 12 21 3 12Z"
                             width: 13px
                             height: 13px
-                            color: keyframe_state == "driven" ? $(keyframe.driven) : keyframe_state == "keyed" ? $(keyframe.keyed) : keyframe_state == "animated" ? $(keyframe.animated) : $(keyframe.none)
                             pointer-filter: "ignore-tree"
                         }
                     }
                 }
             }
         }
-        if (reason != "") @branch("has-reason") {
+        if (reason != "") {
             text &property_reason @part(reason) {
                 class: "studio-property-reason"
                 value: reason
@@ -606,20 +618,19 @@ layer components {
 }
 export template ColorField {
     param label: String = "Color"
-    param swatch: Value = $(accent.primary)
+    param swatch: Color = $(accent.primary)
     param caption: String = "Edit color"
-    param label_ref: Value = null
-    param reason_ref: Value = null
-    param on_click: String = "fret-ui-studio.color.edit"
-    param action_arg: Value = null
-    param ...rest: Props
-    button &color_field @part(picker) ...rest {
+    param label_ref: NodeRef? = null
+    param reason_ref: NodeRef? = null
+    event activate()
+    forward root: Props<Layout, Paint, A11y>
+    button &color_field @part(picker) ...root {
         class: "studio-property-picker"
         aria-label: f"{label}: {caption}"
         labelled-by: label_ref
         described-by: reason_ref
-        on click => emit (on_click)(action_arg)
-        box &swatch @part(swatch) {
+        on click => emit self::activate()
+        box &swatch export @part(swatch) {
             width: 24px
             height: 14px
             flex-shrink: 0
@@ -629,7 +640,7 @@ export template ColorField {
             border-color: $(border.default)
             pointer-filter: "ignore-tree"
         }
-        text &caption @part(caption) {
+        text &caption export @part(caption) {
             class: "studio-property-choice"
             value: caption
             pointer-filter: "ignore-tree"
@@ -640,17 +651,16 @@ export template AssetReferenceField {
     param label: String = "Asset"
     param reference: String = ""
     param placeholder: String = "Choose asset..."
-    param label_ref: Value = null
-    param reason_ref: Value = null
-    param on_click: String = "fret-ui-studio.asset.choose"
-    param action_arg: Value = null
-    param ...rest: Props
-    button &asset_field @part(picker) @class(empty, reference == "") ...rest {
+    param label_ref: NodeRef? = null
+    param reason_ref: NodeRef? = null
+    event activate()
+    forward root: Props<Layout, Paint, A11y>
+    button &asset_field @part(picker) @class(empty, reference == "") ...root {
         class: "studio-property-picker"
         aria-label: f"{label}: {reference == "" ? placeholder : reference}"
         labelled-by: label_ref
         described-by: reason_ref
-        on click => emit (on_click)(action_arg)
+        on click => emit self::activate()
         icon &folder @part(icon) {
             path: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"
             stroke-width: 2
@@ -660,7 +670,7 @@ export template AssetReferenceField {
             color: $(text.secondary)
             pointer-filter: "ignore-tree"
         }
-        text &reference @part(caption) {
+        text &reference export @part(caption) {
             class: "studio-property-choice"
             value: reference == "" ? placeholder : reference
             pointer-filter: "ignore-tree"

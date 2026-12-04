@@ -44,13 +44,13 @@ layer components {
 }
 export template Vec3Row {
     param label: String = "Position"
-    param label_width: String = "34%"
-    param label_max_width: Value = null
-    param value: Vec3? = null @inout()
-    param x: Value = null @inout()
-    param y: Value = null @inout()
-    param z: Value = null @inout()
-    param step: Value = null
+    param label_width: Length = 34%
+    param label_max_width: Length? = null
+    param inout value: Vec3? = null
+    param inout x: Number? = null
+    param inout y: Number? = null
+    param inout z: Number? = null
+    param step: Number? = null
     param precision: Int = 2
     param drag_speed: Number = 0.01
     param overridden: Bool = false
@@ -59,12 +59,14 @@ export template Vec3Row {
     param disabled: Bool = false
     param reason: String = ""
     param mixed: Bool = false
-    param on_reset: Value = null
-    param on_keyframe: Value = null
-    param on_copy: Value = null
-    param action_arg: Value = null
-    param ...rest: Props
-    box &vec3_row @part(vector) ...rest {
+    param can_reset: Bool = false
+    param can_keyframe: Bool = false
+    param can_copy: Bool = false
+    event reset()
+    event keyframe()
+    event copy()
+    forward root: Props<Layout, Paint, A11y>
+    box &vec3_row @part(vector) ...root {
         class: "studio-vec3-row"
         PropertyRow &property_row(
             label: label,
@@ -77,157 +79,39 @@ export template Vec3Row {
             disabled: disabled,
             reason: reason,
             mixed: mixed,
-            on_reset: on_reset,
-            on_keyframe: on_keyframe,
-            on_copy: on_copy,
-            action_arg: action_arg,
+            can_reset: can_reset,
+            can_keyframe: can_keyframe,
+            can_copy: can_copy,
         ) {
+            on reset => emit self::reset()
+            on keyframe => emit self::keyframe()
+            on copy => emit self::copy()
             slot control {
-                box &axes @part(axes) {
+                row &axes export @part(axes) {
                     class: "studio-vec3-axes"
-                    if (provided(x)) @branch("explicit-x") {
-                        ScrubNumber &scrub_x(
-                            label: "X",
-                            axis: "x",
-                            indicator: $(axis.x.base),
-                            width: 50,
-                            compact: true,
-                            joined: true,
-                            accessible_name: f"{label} X",
-                            step: step,
-                            precision: precision,
-                            drag_speed: drag_speed,
-                            feedback: false,
-                            grow: 1,
-                        ) @forward(target, x)
-                    } else if (connected(value)) @branch("vector-x") {
-                        ScrubNumber &scrub_x(
-                            target <=> value[0],
-                            label: "X",
-                            axis: "x",
-                            indicator: $(axis.x.base),
-                            width: 50,
-                            compact: true,
-                            joined: true,
-                            accessible_name: f"{label} X",
-                            step: step,
-                            precision: precision,
-                            drag_speed: drag_speed,
-                            feedback: false,
-                            grow: 1,
-                        )
-                    } else @branch("read-x") {
-                        ScrubNumber &scrub_x(
-                            target: value[0],
-                            label: "X",
-                            axis: "x",
-                            indicator: $(axis.x.base),
-                            width: 50,
-                            compact: true,
-                            joined: true,
-                            accessible_name: f"{label} X",
-                            step: step,
-                            precision: precision,
-                            drag_speed: drag_speed,
-                            feedback: false,
-                            grow: 1,
-                        )
+                    ScrubNumber &scrub_x(
+                        target <=>? (x ?? value[0]), label: "X", axis: "x",
+                        indicator: $(axis.x.base), accessible_name: f"{label} X",
+                        compact: true, joined: true, step: step, precision: precision,
+                        drag_speed: drag_speed, feedback: false, grow: 1,
+                    ) {
+                        root { width: 50px }
                     }
-                    if (provided(y)) @branch("explicit-y") {
-                        ScrubNumber &scrub_y(
-                            label: "Y",
-                            axis: "y",
-                            indicator: $(axis.y.base),
-                            width: 50,
-                            compact: true,
-                            joined: true,
-                            accessible_name: f"{label} Y",
-                            step: step,
-                            precision: precision,
-                            drag_speed: drag_speed,
-                            feedback: false,
-                            grow: 1,
-                        ) @forward(target, y)
-                    } else if (connected(value)) @branch("vector-y") {
-                        ScrubNumber &scrub_y(
-                            target <=> value[1],
-                            label: "Y",
-                            axis: "y",
-                            indicator: $(axis.y.base),
-                            width: 50,
-                            compact: true,
-                            joined: true,
-                            accessible_name: f"{label} Y",
-                            step: step,
-                            precision: precision,
-                            drag_speed: drag_speed,
-                            feedback: false,
-                            grow: 1,
-                        )
-                    } else @branch("read-y") {
-                        ScrubNumber &scrub_y(
-                            target: value[1],
-                            label: "Y",
-                            axis: "y",
-                            indicator: $(axis.y.base),
-                            width: 50,
-                            compact: true,
-                            joined: true,
-                            accessible_name: f"{label} Y",
-                            step: step,
-                            precision: precision,
-                            drag_speed: drag_speed,
-                            feedback: false,
-                            grow: 1,
-                        )
+                    ScrubNumber &scrub_y(
+                        target <=>? (y ?? value[1]), label: "Y", axis: "y",
+                        indicator: $(axis.y.base), accessible_name: f"{label} Y",
+                        compact: true, joined: true, step: step, precision: precision,
+                        drag_speed: drag_speed, feedback: false, grow: 1,
+                    ) {
+                        root { width: 50px }
                     }
-                    if (provided(z)) @branch("explicit-z") {
-                        ScrubNumber &scrub_z(
-                            label: "Z",
-                            axis: "z",
-                            indicator: $(axis.z.base),
-                            width: 50,
-                            compact: true,
-                            joined: true,
-                            accessible_name: f"{label} Z",
-                            step: step,
-                            precision: precision,
-                            drag_speed: drag_speed,
-                            feedback: false,
-                            grow: 1,
-                        ) @forward(target, z)
-                    } else if (connected(value)) @branch("vector-z") {
-                        ScrubNumber &scrub_z(
-                            target <=> value[2],
-                            label: "Z",
-                            axis: "z",
-                            indicator: $(axis.z.base),
-                            width: 50,
-                            compact: true,
-                            joined: true,
-                            accessible_name: f"{label} Z",
-                            step: step,
-                            precision: precision,
-                            drag_speed: drag_speed,
-                            feedback: false,
-                            grow: 1,
-                        )
-                    } else @branch("read-z") {
-                        ScrubNumber &scrub_z(
-                            target: value[2],
-                            label: "Z",
-                            axis: "z",
-                            indicator: $(axis.z.base),
-                            width: 50,
-                            compact: true,
-                            joined: true,
-                            accessible_name: f"{label} Z",
-                            step: step,
-                            precision: precision,
-                            drag_speed: drag_speed,
-                            feedback: false,
-                            grow: 1,
-                        )
+                    ScrubNumber &scrub_z(
+                        target <=>? (z ?? value[2]), label: "Z", axis: "z",
+                        indicator: $(axis.z.base), accessible_name: f"{label} Z",
+                        compact: true, joined: true, step: step, precision: precision,
+                        drag_speed: drag_speed, feedback: false, grow: 1,
+                    ) {
+                        root { width: 50px }
                     }
                 }
             }

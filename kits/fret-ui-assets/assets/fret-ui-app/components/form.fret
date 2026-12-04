@@ -1,35 +1,41 @@
 @fret(1)
 
 import "button.fret"
-layer components {
-    style (.app-form) {
-        min-width: 0px
-        flex-direction: "column"
-        gap: $(space.md)
-    }
+style (.app-form) {
+    min-width: 0px
+    flex-direction: "column"
+    gap: $(space.md)
 }
 // The submit slot projects one control. Other actions can go in the default slot.
 export template Form {
     param label: String = ""
-    param labelled_by: Value = null
-    param on_submit: Value = null
+    param labelled_by: String? = null
+    param show_submit: Bool = false
+    event submit()
     param submit_label: String = "Submit"
     param disabled: Bool = false
-    param ...rest: Props
-    form &form @part(root) ...rest {
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    form &form export @part(root) ...root {
         class: "app-form"
         aria-label: label
         labelled-by: labelled_by
-        on-submit: on_submit
+        on submit => emit self::submit()
         disabled: disabled
-        if (has_slot("label")) @branch("has-label") {
-            slot label(merge: true, part: label) @branch("slot-label")
+        if (has_slot("label")) {
+            box &label_anchor_1 @part(label) {
+                slot label
+            }
         }
-        slot default @branch("slot-fields")
-        if (has_slot("submit") || on_submit != null) @branch("has-submit") {
-            slot submit(merge: true, part: trigger) @branch("slot-submit") {
+        slot default
+        if (has_slot("submit")) {
+            box &submit_anchor @part(trigger) {
+                slot submit
+            }
+        } else if (show_submit) {
+            button &form_submit @part(trigger) {
+                class: "app-button app-button-text"
                 align-self: "start"
-                Button &form_submit(part: "trigger", label: submit_label, variant: "solid")
+                label: submit_label
             }
         }
     }

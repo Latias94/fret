@@ -3,9 +3,14 @@
 import "@fret-ui/app/index.fret"
 import "@fret-ui/icons/index.fret" as icons
 import "_page_styles.fret"
-action showcase_palette_open() @host-action("showcase.palette.open")
-action showcase_palette_dismiss() @host-action("showcase.palette.dismiss")
-action showcase_palette_pick(Value) @host-action("showcase.palette.pick")
+
+extern readonly palette_visible: Bool? = "showcase.palette_open"
+extern readonly palette_shortcut: String? = "showcase.palette_shortcut"
+extern readonly palette_results: List<CommandItem>? = "showcase.palette_results"
+
+action showcase_palette_open() = "showcase.palette.open"
+action showcase_palette_dismiss() = "showcase.palette.dismiss"
+action showcase_palette_pick(RowKey) = "showcase.palette.pick"
 keymap {
     @shortcut("Primary+Shift+P", showcase_palette_open)
 }
@@ -14,29 +19,31 @@ export template GalleryCommandPalette {
     state palette_query: String = ""
     CommandPalette &showcase_command_palette(
         query: palette_query,
-        open: showcase.palette_open,
+        open: palette_visible ?? false,
         results_height: 160,
-        on_dismiss: "showcase.palette.dismiss",
-        position: show_trigger ? "relative" : "absolute",
-        width: show_trigger ? "auto" : 0,
-        height: show_trigger ? "auto" : 0,
     ) {
+        root {
+            position: show_trigger ? "relative" : "absolute"
+            width: show_trigger ? "auto" : 0
+            height: show_trigger ? "auto" : 0
+        }
+        on dismiss => emit showcase_palette_dismiss()
         slot trigger {
-            if (show_trigger) @branch("command-launcher-present") {
+            if (show_trigger) {
                 Button &launch_command_palette(
                     label: t("Commands", fallback: "Commands"),
-                    variant: "outline",
-                    size: "sm",
-                    action: "showcase.palette.open",
+                    variant: outline,
+                    size: sm,
                 ) {
+                    on activate => emit showcase_palette_open()
                     slot prefix {
                         icons::Icon(path: $(icons::icon.search), size: 14, color: $(text.secondary))
                     }
                     slot suffix {
-                        Kbd(label: showcase.palette_shortcut ?? "Ctrl+Shift+P")
+                        Kbd(label: palette_shortcut ?? "Ctrl+Shift+P")
                     }
                 }
-            } else @branch("command-launcher-hidden") {
+            } else {
                 box {
                     width: 0px
                     height: 0px
@@ -44,12 +51,8 @@ export template GalleryCommandPalette {
             }
         }
         slot results {
-            for command in (showcase.palette_results) key (command.id) @branch(
-                "showcase-palette-results"
-            ) {
-                if (contains(lower(command.label), lower(trim(search_query)))) @branch(
-                    "showcase-palette-match"
-                ) {
+            for command in (palette_results) key (command.id) {
+                if (contains(lower(command.label), lower(trim(search_query)))) {
                     button &showcase_palette_result @part(option) {
                         item-key: command.id
                         class: "app-command-result"
@@ -75,7 +78,7 @@ export template GalleryCommandPalette {
                     }
                 }
             }
-            if ((len(filter_contains(showcase.palette_results, "label", search_query)) ?? 0) == 0) {
+            if ((len(filter_contains(palette_results ?? [], "label", search_query)) ?? 0) == 0) {
                 text {
                     class: "app-gallery-note"
                     value: "No matching commands"
