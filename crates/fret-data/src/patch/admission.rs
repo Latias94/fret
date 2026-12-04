@@ -17,7 +17,7 @@ use crate::value::UiValue;
 
 /// Conservative simultaneous demand. Carry reservations forward for paint that can
 /// overlap the next candidate, including exiting samples and host attachments.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct GpuAdmissionBudget {
     pub isolated_layers: u64,
     pub nesting_depth: u64,
@@ -137,7 +137,7 @@ pub(super) fn preflight_gpu(
     themes: &[SmolStr],
     retained: GpuAdmissionBudget,
 ) -> Checked<(GpuAdmissionBudget, usize)> {
-    let Some(sandbox) = program.sandbox.as_ref().filter(|_| program.source.native) else {
+    let Some(sandbox) = program.sandbox.as_ref().filter(|_| true) else {
         return Ok((GpuAdmissionBudget::default(), 0));
     };
     let limits = sandbox.policy.limits.gpu;

@@ -5,8 +5,8 @@ use fret_core::{
     TransactionId, UiTree,
 };
 use fret_data::expr::{
-    CompiledExpr, EvalFault, EvalOutcome, EvalScratch, NativeCatalogSignature, NativeLocalization,
-    NativeValueType, PathAccessError,
+    CatalogSignature, CompiledExpr, EvalFault, EvalOutcome, EvalScratch, ExprType,
+    LocalizationProfile, PathAccessError,
 };
 use fret_data::i18n::{InputPrompt, L10nRequest, LocalizedPart, Localizer};
 use fret_data::patch::{EnvironmentScope, MountOptions, ReloadDecision, SubmitReceiptError};
@@ -59,7 +59,7 @@ template Main {
     assert_eq!(store.evaluation_faults().zero_divisor, 1);
 
     let eval = |expr| {
-        CompiledExpr::compile_native_expr_with_access(expr, |_| Err(PathAccessError::InvalidPath))
+        CompiledExpr::compile_expr_with_access(expr, |_| Err(PathAccessError::InvalidPath))
             .unwrap()
             .evaluate_outcome(&[], None, &mut EvalScratch::default())
             .unwrap()
@@ -240,7 +240,7 @@ template Main { button { key: "submit"; on click => emit save(); } }
 }
 
 #[test]
-fn native_mixed_lengths_reach_the_layout_solver_and_reject_dimension_errors() {
+fn mixed_lengths_reach_the_layout_solver_and_reject_dimension_errors() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = r#"@fret(1)
@@ -393,15 +393,15 @@ template Main {
 
 #[test]
 fn inline_localization_checks_the_catalog_and_requires_a_rich_consumer() {
-    let catalog = NativeLocalization {
+    let catalog = LocalizationProfile {
         strict: true,
         catalogs: Some(
-            [NativeCatalogSignature {
+            [CatalogSignature {
                 domain: None,
                 key: "hud.use".into(),
                 attr: None,
                 has_base_message: true,
-                arguments: [("key".into(), NativeValueType::new(ValueKind::Object, false))].into(),
+                arguments: [("key".into(), ExprType::new(ValueKind::Object, false))].into(),
             }]
             .into(),
         ),
@@ -412,7 +412,7 @@ fn inline_localization_checks_the_catalog_and_requires_a_rich_consumer() {
             "@fret(1)\naction cast()\ntemplate Main {{ {consumer}(t(\"hud.use\", {field}: {{ key: {argument} }})); }}"
         ))
         .unwrap()
-        .with_native_localization(0, catalog.clone())
+        .with_localization(0, catalog.clone())
         .compile(&[])
     };
     assert!(compile("rich_text", "inline", "input_prompt(cast)").is_ok());
@@ -423,7 +423,7 @@ fn inline_localization_checks_the_catalog_and_requires_a_rich_consumer() {
 }
 
 #[test]
-fn native_hdr_colors_preserve_linear_channels_and_follow_the_surface() {
+fn hdr_colors_preserve_linear_channels_and_follow_the_surface() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = r#"@fret(1)
@@ -511,7 +511,7 @@ template Main { box { box { text_input &editor { key: "editor"; } } } }
 }
 
 #[test]
-fn native_styles_only_reload_preserves_the_editor_and_the_event_generation() {
+fn styles_only_reload_preserves_the_editor_and_the_event_generation() {
     let source = r#"@fret(1)
 action save()
 style (text_input) { opacity: 0.75; }

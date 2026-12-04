@@ -421,13 +421,16 @@ template Test {
         height: 200px
         flex-direction: "column"
         box &no_width {
+            key: "no_width"
             height: 20px
             align-self: "start"
         }
         box &no_height {
+            key: "no_height"
             width: 30px
         }
         box &only_width_zero {
+            key: "only_width_zero"
             width: 0px
         }
     }
@@ -462,16 +465,19 @@ template Test {
 
 template Test {
     box &clip {
+        key: "clip"
         width: 100px
         height: 100px
         border-width: 4
         clip-children: true
         flex-direction: "column"
         box &scroller {
+            key: "scroller"
             width: 92px
             height: 32px
             scroll-axis: "vertical"
             box &scroll_content {
+                key: "scroll_content"
                 width: 80px
                 height: 160px
                 flex-shrink: 0
@@ -481,6 +487,7 @@ template Test {
             width: 92px
             height: 40px
             box &protrudes {
+                key: "protrudes"
                 width: 94px
                 height: 20px
                 flex-shrink: 0
@@ -551,6 +558,7 @@ template Test {
         height: 200px
         flex-direction: "column"
         text &long {
+            key: "long"
             value: "A label"
             width: 100px
             height: 24px
@@ -558,12 +566,14 @@ template Test {
             wrap: false
         }
         text &lines {
+            key: "lines"
             value: "Top\nBottom"
             width: 100px
             height: 56px
             max-lines: 1
         }
         text &short {
+            key: "short"
             value: "Tall"
             width: 100px
             height: 6px
@@ -591,6 +601,7 @@ template Test {
             wrap: false
         }
         text &reactive {
+            key: "reactive"
             value: "A long unwrapped label"
             text-overflow: policy
             width: 32px

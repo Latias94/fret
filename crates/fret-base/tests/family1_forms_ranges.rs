@@ -16,7 +16,7 @@ const FORM: &str = r#"
 state off: Bool = false
 state locked: Bool = false
 state title: String = "Origin"
-action save() @host-action("save")
+action save() = "save"
 template Main {
     form &form { key: "form";
         flex-direction: "column"
@@ -111,7 +111,7 @@ template Main {
         scroll_area &area { key: "area";
             width: 220px
             height: 120px
-            if (!alternate) @branch("old") {
+            if (!alternate) {
                 scroll_view @part(viewport) {
                     id: "old-view"
                     scroll-axis: "both"
@@ -124,7 +124,7 @@ template Main {
                     }
                 }
             }
-            if (alternate) @branch("new") {
+            if (alternate) {
                 scroll_view @part(viewport) {
                     id: "new-view"
                     scroll-axis: "both"
@@ -549,8 +549,8 @@ fn blurred_invalid_number_blocks_submit_and_recovers_focus() {
 fn host_rejection_after_number_blur_blocks_submit_and_recovers_focus() {
     let source = FORM
         .replace(
-            r#"action save() @host-action("save")"#,
-            r#"action save() @host-action("save"); action request(Value) @host-action("request")"#,
+            r#"action save() = "save""#,
+            r#"action save() = "save"; action request(Value) = "request""#,
         )
         .replace(
             "default-value: 20",
@@ -588,7 +588,7 @@ fn wrapped_field_text_owns_its_port_and_rebaselines_a_pristine_read() {
 @fret(1)
 
 state title: String = ""
-action save() @host-action("save")
+action save() = "save"
 template Main {
     form &form { key: "form";
         flex-direction: "column"
@@ -750,7 +750,7 @@ fn slider_swap_keeps_focus_on_rejection_and_restores_it_on_drag_cancel() {
 @fret(1)
 
 state values: Value = null
-action request(Value) @host-action("request")
+action request(Value) = "request"
 template Main {
     slider &slider { key: "slider";
         value: values

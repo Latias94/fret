@@ -14,10 +14,11 @@ fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
             width: 20px
         }
         export template Container {
-            param ...rest: Props
-            box &shell ...rest {
+            forward root: Props<Paint>
+            box &shell ...root {
+                key: "shell"
                 class: "scoped"
-                slot default @branch("content")
+                slot default @key("content")
             }
         }
         "#
@@ -36,13 +37,14 @@ fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
             height: 24px
         }
         export template Component {
-            param ...rest: Props
-            Container() ...rest {
-                slot default @branch("container-contents") {
+            forward root: Props<Paint>
+            Container ...root {
+                slot default @key("container-contents") {
                     box &authored {
+                        key: "authored"
                         class: "scoped"
                     }
-                    slot default @branch("callers-content")
+                    slot default @key("callers-content")
                 }
             }
         }
@@ -59,8 +61,10 @@ fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
             width: 60px
         }
         template Fixture {
-            Component &component(class: "forwarded", opacity: 0.5) {
+            Component &component {
+                root { class: "forwarded"; opacity: 0.5 }
                 box &caller {
+                    key: "caller"
                     class: "scoped"
                 }
             }

@@ -1,11 +1,11 @@
 use rustc_hash::FxHashSet;
 
-use super::{AssetDependency, NativeImport};
+use super::{AssetDependency, ImportEdge};
 use crate::blueprint::{SourceSpan, UiBlueprint};
 
 /// Import projections visible from each defining file. Callers check declaration
 /// visibility separately and resolve names relative to the defining namespace.
-pub(crate) fn native_visibility(source: &UiBlueprint) -> Vec<FxHashSet<u32>> {
+pub(crate) fn visibility(source: &UiBlueprint) -> Vec<FxHashSet<u32>> {
     let scopes = Scopes(&source.dependencies);
     source
         .dependencies
@@ -23,7 +23,7 @@ pub(super) struct Scopes<'a>(pub &'a [AssetDependency]);
 
 impl<'a> Scopes<'a> {
     pub(super) fn activation(&self, file: u32) -> Option<SourceSpan> {
-        self.0.get(file as usize)?.native.as_ref()?.activation
+        self.0.get(file as usize)?.projection.activation
     }
 
     pub(super) fn edges(
@@ -31,10 +31,10 @@ impl<'a> Scopes<'a> {
         file: u32,
         activation: Option<SourceSpan>,
         local: bool,
-    ) -> impl DoubleEndedIterator<Item = &'a NativeImport> {
+    ) -> impl DoubleEndedIterator<Item = &'a ImportEdge> {
         self.0
             .get(file as usize)
-            .and_then(|dep| dep.native.as_ref())
+            .map(|dep| &dep.projection)
             .into_iter()
             .flat_map(|projection| &projection.imports)
             .filter(move |edge| {

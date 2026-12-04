@@ -6,7 +6,8 @@ template Coverage {
         width: 128px
         height: 100px
         flex-direction: "column"
-        render_slot &arena {
+        render_slot {
+            key: "arena"
             id: 8
             width: 80px
             height: 12px
@@ -30,17 +31,18 @@ template Coverage {
             fallback-color: #334455
         }
         host_slot &extension {
+            key: "extension"
             width: 80px
             height: 12px
         }
         data_table &table {
             width: 80px
             height: 20px
-            host_slot &header @part(header)
+            host_slot &header @part(header) { key: "header" }
             scroll_view @part(viewport) {
                 width: 80px
                 scroll-axis: "vertical"
-                host_slot &rows @part(rows)
+                host_slot &rows @part(rows) { key: "rows" }
             }
         }
     }

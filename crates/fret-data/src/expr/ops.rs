@@ -32,14 +32,13 @@ macro_rules! instructions {
         #[derive(Debug, Clone, PartialEq)]
         pub(super) enum ExprOp {
             Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
-            LengthOr(bool), ClassList(usize), Coerce(ValueKind), Precision(u8), NativePrecision(u8), Truthy,
+            LengthOr(bool), ClassList(usize), Coerce(ValueKind), FormatPrecision(u8),
             JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize), Try(usize),
-            MatchPayload(usize, super::NativeValueType),
-            Match(Arc<super::native::MatchTable>), RequireBool, NativeCall(super::native::Intrinsic),
+            MatchPayload(usize, super::ExprType),
+            Match(Arc<super::compiler::MatchTable>), RequireBool, IntrinsicCall(super::compiler::Intrinsic),
             $($($binary,)+)+ $($call,)+ $($unary,)+
         }
         pub(super) static BINARY: &[(&str, ExprOp, usize)] = &[$($(($token, ExprOp::$binary, $power),)+)+];
-        pub(super) static PREFIX: &[(&str, ExprOp)] = &[$(($prefix, ExprOp::$unary)),+];
         impl ExprOp {
             pub(super) fn portable_name(&self) -> Option<&'static str> {
                 match self {
@@ -72,7 +71,7 @@ macro_rules! instructions {
                 match name { $($name => Ok(&Self::$call),)+ _ => Err("unknown function") }
             }
             pub(super) fn arity(&self) -> usize {
-                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | Truthy | RequireBool | Match(_) => 1, NativeCall(call) => call.arity(), _ => 2 }
+                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | RequireBool | Match(_) => 1, IntrinsicCall(call) => call.arity(), _ => 2 }
             }
             pub(super) fn evaluate(&self, args: &[UiValue]) -> UiValue {
                 match (self, args) {
@@ -125,8 +124,7 @@ instructions!(
     (Channel(channel), [value]) => channel.project(value).unwrap_or(Null),
     (Index, [object, key]) => index(object, key).unwrap_or(Null),
     (Coerce(kind), [value]) => coerce(*kind, value),
-    (Not, [value]) => Bool(!truthy(value)),
-    (Truthy, [value]) => Bool(truthy(value)),
+    (Not, [Bool(value)]) => Bool(!value),
     (op @ (Eq | Ne | Lt | Le | Gt | Ge | Add | Sub | Mul | Div | Rem | Min | Max), [left, right]) if matches!(left, U64(_)) || matches!(right, U64(_)) => {
         unsigned_binary(op, left, right)
     },
@@ -212,8 +210,8 @@ impl ExprOp {
             {
                 Some(F64)
             }
-            (Eq | Ne | Lt | Le | Gt | Ge | Not | Truthy | RequireBool | Contains, _) => Some(Bool),
-            (NativeCall(call), _) => call.result_kind(operands),
+            (Eq | Ne | Lt | Le | Gt | Ge | Not | RequireBool | Contains, _) => Some(Bool),
+            (IntrinsicCall(call), _) => call.result_kind(operands),
             (Lower | Trim | ClassList(_), _) => Some(Str),
             (FilterContains, _) => Some(List),
             (Len, _) => Some(I64),
@@ -263,20 +261,6 @@ pub(super) fn number(value: &UiValue) -> Option<f64> {
 
 fn finite(value: f64) -> UiValue {
     if value.is_finite() { F64(value) } else { Null }
-}
-
-pub(super) fn truthy(value: &UiValue) -> bool {
-    match value {
-        Null => false,
-        Bool(value) => *value,
-        I64(value) => *value != 0,
-        U64(value) => *value != 0,
-        F64(value) => value.is_finite() && *value != 0.0,
-        Str(value) => !value.is_empty(),
-        UiValue::List(values) => !values.is_empty(),
-        UiValue::Object(fields) => !fields.is_empty(),
-        _ => true,
-    }
 }
 
 fn project(mut value: &UiValue, path: &str) -> UiValue {

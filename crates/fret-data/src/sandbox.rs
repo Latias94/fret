@@ -5,7 +5,7 @@ use crate::{
     PathPrivacy, PropExpr, SourceSpan as Span, UiBlueprint, UiValue,
     asset::{AssetUri, PackageRoots, binding_uri, valid_scheme},
     blueprint::{SourceSpanWire, invalid, namespace_segment},
-    expr::validate_native_expression_fragment,
+    expr::validate_expression_fragment,
     macros::{accessors, data_records},
     patch::{
         CompiledModule, CustomTagSpec, MountOptions, MountedBlueprint, canonical_property, is_flow,
@@ -33,9 +33,9 @@ data_records! {
         pub max_event_ops: usize,
         /// Total authored style rules across the base sheet, themes, and cascade layers.
         pub max_style_rules: usize,
-        /// Distinct Native rule candidates per cascade index bucket.
+        /// Distinct rule candidates per cascade index bucket.
         pub max_rules_per_bucket: usize,
-        /// Outgoing Native visual projection edges per source node.
+        /// Outgoing visual projection edges per source node.
         pub max_visual_subscribers: usize,
         /// Total authored `at` stops across all keyframe timelines.
         pub max_keyframes: usize,
@@ -45,7 +45,7 @@ data_records! {
         pub max_overlays: usize,
         /// Simultaneous scheduled interaction timers.
         pub max_timers: usize,
-        /// Per-mount GPU compositing ceilings for restricted Native content.
+        /// Per-mount GPU compositing ceilings for restricted content.
         pub gpu: GpuAdmissionLimits,
     }
     [Clone, Copy, PartialEq, Eq] pub struct GpuAdmissionLimits {
@@ -314,13 +314,13 @@ fn update_prompt(
 }
 
 impl SandboxPolicy {
-    /// Bounds Native source parsing and Native computed replacement fragments.
+    /// Bounds source parsing and computed replacement fragments.
     pub fn with_parse_limits(mut self, limits: ParseLimits) -> Self {
         self.parse_limits = limits;
         self
     }
 
-    pub(crate) fn native_parse_limits(&self) -> ParseLimits {
+    pub(crate) fn parse_limits(&self) -> ParseLimits {
         ParseLimits {
             max_depth: self.parse_limits.max_depth.min(self.limits.max_depth),
             ..self.parse_limits
@@ -584,7 +584,7 @@ impl Sandbox {
             let computed = source.declarations("computed").count();
             policy.limits.check(SandboxLimit::Computed, computed, Span::default())?;
             Scan {
-                limits: policy.limits, tags: policy.allowed_tags, custom_tags, source_is_native: source.native, resolved,
+                limits: policy.limits, tags: policy.allowed_tags, custom_tags, resolved,
                 nodes: 0, bindings: 0, styles: 0, keyframes: 0, attribute_owners: 0,
             }.nodes(&source.declarations, 1, ScanScope::File)
         };
@@ -636,7 +636,6 @@ struct Scan<'a> {
     limits: SandboxLimits,
     tags: SandboxTags,
     custom_tags: &'a [CustomTagSpec],
-    source_is_native: bool,
     resolved: Option<&'a dyn Fn(&Node) -> bool>,
     nodes: usize,
     bindings: usize,
@@ -705,9 +704,7 @@ impl Scan<'_> {
             (Template, "match-arm") => Template,
             (Template, tag) => {
                 if !is_flow(tag) {
-                    if !self.source_is_native
-                        || self.resolved.is_some_and(|resolved| !resolved(node))
-                    {
+                    if self.resolved.is_some_and(|resolved| !resolved(node)) {
                         self.require_tag(tag, span)?;
                     }
                     if node
@@ -759,7 +756,7 @@ impl Scan<'_> {
             let text = match &entry.value {
                 PropExpr::Literal(value) => return self.value(value, depth, span),
                 PropExpr::Asset(uri) => uri.as_str(),
-                PropExpr::Binding(text) | PropExpr::Expression(text) | PropExpr::NativeExpression(text) | PropExpr::Localize(text) | PropExpr::Token(text) => {
+                PropExpr::WriteTarget(text) | PropExpr::Expression(text) | PropExpr::Token(text) => {
                     self.bindings += 1;
                     self.limits.check(SandboxLimit::Bindings, self.bindings, span)?;
                     text.as_str()
@@ -817,7 +814,7 @@ impl BlueprintDraft {
                 let mut writes = FxHashSet::default();
                 let parse_limits = sandbox.as_ref().map_or_else(
                     || policy.parse_limits,
-                    |sandbox| sandbox.policy.native_parse_limits(),
+                    |sandbox| sandbox.policy.parse_limits(),
                 );
                 for (index, op) in ops {
                     if let Some(sandbox) = &sandbox {
@@ -903,11 +900,9 @@ fn edit(
         }
         PatchOp::SetComputed { path, expression } => {
             writes.remove(&path);
-            let value = if source.native {
-                validate_native_expression_fragment(&expression, parse_limits)
+            let value = {
+                validate_expression_fragment(&expression, parse_limits)
                     .map_err(|error| invalid(Span::default(), error.to_string()))?;
-                PropExpr::NativeExpression(expression)
-            } else {
                 PropExpr::Expression(expression)
             };
             definition(source, &path, "computed", value)?;
@@ -934,9 +929,7 @@ accessors! {
                         && node.tag == "template"
                         && source.qualified(node)?.as_ref() == name.as_str()
                 }
-                NodeAddress::Key(name) => !declaration && if source.native {
-                    node.text("key").filter(|_| node.tag != "for") == Some(name)
-                } else { node.key() == Some(name) },
+                NodeAddress::Key(name) => !declaration && node.tag != "for" && node.text("key") == Some(name),
                 NodeAddress::Anchor { file_id, name } => node.span.file_id == *file_id && node.text("@anchor") == Some(name),
                 NodeAddress::SourceSpan(span) => !declaration && *span == node.span,
             };

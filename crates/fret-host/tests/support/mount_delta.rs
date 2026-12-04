@@ -296,11 +296,12 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
         r#"
             @fret(1)
 
+            extern readonly show_child: Bool = "show_child"
             template Main {
                 if (show_child) {
-                    host_slot &child
+                    host_slot &child { key: "child" }
                 }
-                host_slot &sibling
+                host_slot &sibling { key: "sibling" }
             }
             "#,
     )
@@ -312,6 +313,7 @@ fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
         r#"
             @fret(1)
 
+            extern readonly height: Int = "height"
             template Main {
                 kit_panel {
                     width: 80px

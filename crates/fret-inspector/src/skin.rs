@@ -4,7 +4,7 @@ use fret_core::{EditMode, EditPhase, NodeId, TreeId, UiAction, UiTree, value::Ve
 use fret_data::{
     BlueprintError, DataStore, FieldKind, PathId, PathOrigin, UiValue, ValueKey,
     patch::{CustomTagSpec, MountedBlueprint},
-    schema::PartSpec,
+    schema::{FieldDescriptor, PartSpec, TagDescriptor, TypeDescriptor},
     store::StoreId,
 };
 use smol_str::{SmolStr, format_smolstr};
@@ -21,6 +21,64 @@ const PARTS: &[PartSpec] = &[
     PartSpec::required("filter").with_max_count(1),
     PartSpec::required("sections").with_max_count(1),
 ];
+const TAG_SPEC: CustomTagSpec = CustomTagSpec::new(TAG, &[])
+    .with_parts(PARTS)
+    .with_authoring_descriptor(descriptor);
+
+fn descriptor() -> TagDescriptor {
+    let mut descriptor =
+        TAG_SPEC.descriptor("fret-inspector", 1, "fret-inspector.reflection_inspector");
+    let required = [("id", "RowKey"), ("role", "String"), ("label", "String")];
+    let optional = [
+        ("kind", "String"),
+        ("path", "String"),
+        ("depth", "Int"),
+        ("state", "String"),
+        ("value", "Value"),
+        ("color_value", "Color"),
+        ("vec2_value", "Vec2"),
+        ("vec3_value", "Vec3"),
+        ("vec4_value", "Vec4"),
+        ("count", "Int"),
+        ("editor", "String"),
+        ("optional", "Bool"),
+        ("present", "Bool"),
+        ("presence_state", "String"),
+        ("keyframe", "String"),
+        ("override", "String"),
+        ("read_only", "Bool"),
+        ("driven", "Bool"),
+        ("read_only_reason", "String"),
+        ("reason", "String"),
+        ("error_code", "String"),
+        ("error", "String"),
+        ("list_item", "Bool"),
+        ("widget", "String"),
+        ("options", "List<String>"),
+        ("unit", "String"),
+        ("tooltip", "String"),
+        ("precision", "Int"),
+        ("step", "Number"),
+        ("expanded", "Bool"),
+    ];
+    descriptor.types.push(TypeDescriptor {
+        id: "InspectorFieldRow".into(),
+        codec: "record".into(),
+        fields: required
+            .into_iter()
+            .map(|field| (field, true))
+            .chain(optional.into_iter().map(|field| (field, false)))
+            .map(|((key, kind), required)| FieldDescriptor {
+                key: key.into(),
+                kind: kind.into(),
+                nullable: !required,
+                required,
+                writable: matches!(key, "value" | "editor"),
+            })
+            .collect(),
+    });
+    descriptor
+}
 
 /// The authored attachment and the mount-local `query` and `rows` ports. A skin supplies its
 /// own template, field controls, layout, and labels. See the crate README for the row schema.
@@ -75,8 +133,8 @@ struct RowRoute {
 }
 
 impl InspectorParts {
-    /// Register with the legacy skin compiler. Native skins use [`crate::NativeInspectorParts`].
-    pub const TAG_SPEC: CustomTagSpec = CustomTagSpec::new(TAG, &[]).with_parts(PARTS);
+    /// Registers the inspector's editable `InspectorFieldRow` model and required parts.
+    pub const TAG_SPEC: CustomTagSpec = TAG_SPEC;
 
     pub fn attach(
         tree: &UiTree,
@@ -469,12 +527,12 @@ struct Projection<'a> {
 }
 
 impl Projection<'_> {
-    fn row<const N: usize>(
+    fn row(
         &mut self,
         id: SmolStr,
         path: &str,
         row: RowAddress,
-        data: [(&str, UiValue); N],
+        data: impl IntoIterator<Item = (&'static str, UiValue)>,
     ) {
         let generation = self.controller.row_generation(path);
         let id = format_smolstr!("{}/{}/{id}", generation.0, generation.1);
@@ -516,6 +574,18 @@ impl Projection<'_> {
             field.draft.as_ref()
         };
         let value = display_value(&field.value, draft);
+        let count = match &value {
+            UiValue::List(items) => i64::try_from(items.len()).ok(),
+            UiValue::Object(items) => i64::try_from(items.len()).ok(),
+            _ => None,
+        };
+        let typed_value = match value {
+            UiValue::Color(_) => Some(("color_value", value.clone())),
+            UiValue::Vec2(_) => Some(("vec2_value", value.clone())),
+            UiValue::Vec3(_) => Some(("vec3_value", value.clone())),
+            UiValue::Vec4(_) => Some(("vec4_value", value.clone())),
+            _ => None,
+        };
         let (code, message) = issue(field.draft.as_ref().and_then(|draft| draft.issue.as_ref()));
         self.row(
             format_smolstr!("field/{path}"),
@@ -532,7 +602,14 @@ impl Projection<'_> {
                 ("label", label.into()),
                 ("depth", depth.into()),
                 ("state", state(&field.value, |_| "same").into()),
-                ("value", value.clone()),
+                (
+                    "value",
+                    if is_wire_value(&value) {
+                        value.clone()
+                    } else {
+                        UiValue::Null
+                    },
+                ),
                 ("editor", display_text(&value)),
                 ("optional", field.presence.is_some().into()),
                 (
@@ -588,10 +665,13 @@ impl Projection<'_> {
                         .map_or(UiValue::Null, |n| i64::from(n).into()),
                 ),
                 ("step", field.meta.step.map_or(UiValue::Null, Into::into)),
-            ],
+            ]
+            .into_iter()
+            .chain(typed_value)
+            .chain(count.map(|count| ("count", UiValue::I64(count)))),
         );
         for channel in &field.channels {
-            // Legacy skins treated absent optional vector components as unavailable.
+            // An absent optional vector has no editable components.
             let consensus = match (&channel.value, &field.presence) {
                 (Consensus::Unavailable(_), _) | (_, None | Some(Consensus::Same(true))) => {
                     &channel.value
@@ -702,6 +782,20 @@ fn display_value(value: &Consensus<UiValue>, draft: Option<&FieldDraft>) -> UiVa
         }
         (Consensus::Same(value), None) => value.clone(),
         _ => UiValue::Null,
+    }
+}
+
+fn is_wire_value(value: &UiValue) -> bool {
+    match value {
+        UiValue::Null | UiValue::Bool(_) | UiValue::I64(_) | UiValue::U64(_) | UiValue::Str(_) => {
+            true
+        }
+        UiValue::F64(value) => value.is_finite(),
+        UiValue::List(items) => items.iter().all(is_wire_value),
+        UiValue::Object(items) => items
+            .iter()
+            .all(|(key, value)| key != "$u64" && is_wire_value(value)),
+        _ => false,
     }
 }
 

@@ -5,11 +5,11 @@ use serde_json::json;
 fn mapping_only_and_full_locks_project_the_same_package_paths() {
     let mut lock = json!({"schema_version": 1, "packages": {
         "@vendor/ui": ".fret/packages/vendor/ui",
-        "@legacy": "vendor/Local Assets"
+        "@local": "vendor/Local Assets"
     }});
     let mappings = read_package_mappings(lock.to_string().as_bytes()).unwrap();
     assert_eq!(mappings["@vendor/ui"], ".fret/packages/vendor/ui");
-    assert_eq!(mappings["@legacy"], "vendor/Local Assets");
+    assert_eq!(mappings["@local"], "vendor/Local Assets");
     lock["installs"] =
         json!([{ "recipe": "@vendor/ui", "mode": "import", "dest": ".fret/packages" }]);
     assert_eq!(

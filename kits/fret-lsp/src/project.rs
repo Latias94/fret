@@ -6,15 +6,18 @@ use std::{
 };
 
 use fret_data::{
+    SourceSpan,
     asset::{
         AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
     },
-    schema::DescriptorCatalog,
+    patch::CompiledModule,
+    schema::{DescriptorCatalog, EngineRegistryPins, EngineSchemaManifest, TypeId},
 };
 use fret_tooling::{
     Diagnostic, Source, check_blueprint, check_error,
-    native::{native_diagnostics, native_projection_diagnostics},
+    diagnostics::{distinct_compiler_diagnostics, projection_diagnostics},
     registry_lock::FRET_LOCK_FILE,
+    semantic::Location,
     standard_tags,
 };
 use tower_lsp_server::ls_types::Uri;
@@ -27,12 +30,46 @@ use crate::{
 
 pub(crate) type Overlays<'a> = BTreeMap<&'a Path, (&'a Uri, &'a OpenDocument)>;
 
+pub(crate) struct Issue {
+    pub(crate) diagnostic: Diagnostic,
+    pub(crate) related: Vec<Location>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Project {
     pub(crate) files: Files,
     pub(crate) index: Index,
     opened: BTreeMap<PathBuf, Uri>,
     identities: BTreeMap<AssetUri, PathBuf>,
+    linked: BTreeMap<AssetUri, LinkedDocument>,
+}
+
+#[derive(Debug)]
+pub(crate) struct LinkedDocument {
+    pub(crate) module: Arc<CompiledModule>,
+    files: BTreeMap<AssetUri, Vec<u32>>,
+}
+
+impl LinkedDocument {
+    pub(crate) fn declaration_type(
+        &self,
+        uri: &str,
+        span: fret_tooling::ByteSpan,
+    ) -> Option<TypeId> {
+        let mut types = self
+            .files
+            .get(&AssetUri::new(uri).ok()?)?
+            .iter()
+            .filter_map(|&file_id| {
+                self.module.type_graph().declaration_type(SourceSpan {
+                    file_id,
+                    start: span.start,
+                    len: span.end - span.start,
+                })
+            });
+        let first = types.next()?;
+        types.all(|ty| ty == first).then_some(first)
+    }
 }
 
 impl Project {
@@ -44,6 +81,7 @@ impl Project {
             index,
             opened: BTreeMap::new(),
             identities: BTreeMap::new(),
+            linked: BTreeMap::new(),
         }
     }
 
@@ -72,6 +110,7 @@ impl Project {
         }
         self.refresh_index(overlays, seeds);
         affected.extend(dirty.iter().flat_map(|uri| self.index.affected_by(uri)));
+        self.linked.retain(|uri, _| !affected.contains(uri));
         (affected, dirty)
     }
 
@@ -121,7 +160,9 @@ impl Project {
         source: &Source,
         overlays: &Overlays<'_>,
         catalog: &DescriptorCatalog,
-    ) -> (Vec<Diagnostic>, BTreeSet<AssetUri>) {
+        manifest: Option<&EngineSchemaManifest>,
+    ) -> (Vec<Issue>, BTreeSet<AssetUri>) {
+        self.linked.remove(entry);
         let mut diagnostics = Vec::new();
         let dependencies = self.index.dependencies(entry);
         let documents: Vec<_> = dependencies
@@ -134,26 +175,10 @@ impl Project {
                 continue;
             };
             let scope = self.index.scope(&uri, catalog);
-            let native = if projection.imports.is_empty() {
-                native_diagnostics(projection.index, catalog, &scope)
-            } else {
-                native_projection_diagnostics(projection, &documents, catalog, &scope)
-            };
-            diagnostics.extend(native.into_iter().map(|native| {
-                let mut issue = Diagnostic::unresolved(&native.uri, native.message);
-                issue.code = native.code.as_str();
-                issue.span = native.primary.bytes;
-                issue.severity = native.severity;
-                issue.version = Some(native.revision.clone());
-                if let Some(fix) = native
-                    .fixes
-                    .into_iter()
-                    .find(|fix| fix.revision == native.revision)
-                {
-                    issue.fix = Some(fix.title);
-                    issue.edits = fix.edits;
-                }
-                issue
+            let semantic = projection_diagnostics(projection, &documents, catalog, &scope);
+            diagnostics.extend(semantic.into_iter().map(|mut semantic| Issue {
+                related: std::mem::take(&mut semantic.related),
+                diagnostic: semantic.into_diagnostic(),
             }));
             damaged |= !projection.index.parse().is_ok();
         }
@@ -170,7 +195,29 @@ impl Project {
         let tags = standard_tags();
         let compiled = match load_blueprint(&mut provider, entry) {
             Ok(LoadOutcome::Ready(blueprint)) => {
-                check_blueprint(&blueprint, &mut provider, &tags).1
+                let (module, mut diagnostics) = check_blueprint(&blueprint, &mut provider, &tags);
+                let module = module.filter(|module| {
+                    if let Some(expected) = manifest
+                        && let Err(message) = check_manifest(module, expected)
+                    {
+                        let mut issue = Diagnostic::unresolved(entry.as_str(), message);
+                        issue.code = "schema.manifest-mismatch";
+                        diagnostics.push(issue);
+                        return false;
+                    }
+                    true
+                });
+                if let Some(module) = module {
+                    let mut files = BTreeMap::<_, Vec<_>>::new();
+                    for (id, snapshot) in blueprint.source_snapshots.iter().enumerate() {
+                        if let Some(uri) = snapshot.uri() {
+                            files.entry(uri.clone()).or_default().push(id as u32);
+                        }
+                    }
+                    self.linked
+                        .insert(entry.clone(), LinkedDocument { module, files });
+                }
+                diagnostics
             }
             Ok(LoadOutcome::Pending { .. }) => vec![Diagnostic::unresolved(
                 entry.as_str(),
@@ -178,21 +225,27 @@ impl Project {
             )],
             Err(error) => check_error(&error, entry.as_str(), &tags),
         };
-        for mut issue in compiled {
-            if diagnostics
-                .iter()
-                .any(|native| native.uri == issue.uri && native.span == issue.span)
-            {
-                continue;
-            }
+        let compiler = distinct_compiler_diagnostics(
+            diagnostics.iter().map(|item| &item.diagnostic),
+            compiled,
+        );
+        for mut issue in compiler {
             issue.edits.clear();
-            diagnostics.push(issue);
+            diagnostics.push(Issue {
+                diagnostic: issue,
+                related: Vec::new(),
+            });
         }
         diagnostics.sort_by(|a, b| {
+            let (a, b) = (&a.diagnostic, &b.diagnostic);
             (&a.uri, a.span, a.code, &a.message).cmp(&(&b.uri, b.span, b.code, &b.message))
         });
-        diagnostics.dedup();
+        diagnostics.dedup_by(|a, b| a.diagnostic == b.diagnostic && a.related == b.related);
         (diagnostics, provider.dependencies)
+    }
+
+    pub(crate) fn linked(&self, uri: &AssetUri) -> Option<&LinkedDocument> {
+        self.linked.get(uri)
     }
 
     pub(crate) fn uri(&self, logical: &AssetUri) -> Option<Uri> {
@@ -235,6 +288,28 @@ impl Project {
                     .map(|(logical, _)| logical.clone()),
             )
             .collect()
+    }
+}
+
+fn check_manifest(module: &CompiledModule, expected: &EngineSchemaManifest) -> Result<(), String> {
+    let pins = EngineRegistryPins {
+        intrinsics: expected.intrinsics.clone(),
+        codecs: expected.codecs.clone(),
+        directives: expected.directives.clone(),
+        capabilities: expected.capabilities.clone(),
+        reflection: expected.reflection.clone(),
+    };
+    let actual = module
+        .engine_schema_manifest(expected.engine_contract, pins)
+        .map_err(|error| error.to_string())?;
+    if &actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "Engine schema manifest mismatch. Expected {}, got {}",
+            expected.digest(),
+            actual.digest()
+        ))
     }
 }
 

@@ -605,11 +605,14 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
     scene.click("show_cascade");
     let trace = scene.model("cascade");
     let properties = get(trace, "properties").as_list().unwrap();
-    let width = properties
-        .iter()
-        .find(|property| get(property, "property").as_str() == Some("width"))
-        .unwrap();
-    let [loser, winner] = get(width, "declarations").as_list().unwrap() else {
+    let declarations = |name| {
+        let property = properties
+            .iter()
+            .find(|property| get(property, "property").as_str() == Some(name))
+            .unwrap();
+        get(property, "declarations").as_list().unwrap()
+    };
+    let [loser, winner] = declarations("width") else {
         panic!("expected two width rules");
     };
     assert_eq!(get(loser, "layer"), &"base".into());
@@ -617,9 +620,14 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
     assert_eq!(get(winner, "layer"), &"components".into());
     assert_eq!(get(winner, "selector"), &".sample".into());
     assert_eq!(get(winner, "winner"), &true.into());
+    assert_eq!(get(winner, "tier").as_str(), Some("base"));
     assert_eq!(
-        get(winner, "specificity").as_list().unwrap(),
-        &[0.into(), 0.into(), 0.into()]
+        get(&declarations("opacity")[0], "tier").as_str(),
+        Some("refined")
+    );
+    assert_eq!(
+        get(&declarations("border-width")[0], "tier"),
+        &UiValue::Null
     );
     assert!(get(get(winner, "source"), "length").as_i64().unwrap() > 0);
     let tokens = get(winner, "tokens").as_list().unwrap();

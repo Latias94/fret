@@ -8,6 +8,7 @@ pub(crate) mod effective;
 mod manifest;
 pub(crate) mod material;
 pub(crate) mod sha256;
+pub use crate::lowering::types::{Members, Type, TypeGraph, TypeId};
 pub use canonical_json::{DescriptorNumber, WireValue};
 pub use descriptor::*;
 pub use effective::*;
@@ -16,6 +17,18 @@ pub use manifest::*;
 use crate::ValueKind;
 pub use crate::patch::TagSpec;
 use crate::sandbox::SandboxTags;
+
+/// Core state outputs available to a node's `@visual-from` projection.
+pub const VISUAL_PROJECTION_STATES: [(&str, PseudoState); 8] = [
+    ("hover", PseudoState::HOVERED),
+    ("focus-within", PseudoState::FOCUS_WITHIN),
+    ("focus-visible-within", PseudoState::FOCUS_VISIBLE_WITHIN),
+    ("selected", PseudoState::SELECTED),
+    ("open", PseudoState::OPEN),
+    ("invalid", PseudoState::INVALID),
+    ("disabled", PseudoState::DISABLED),
+    ("active", PseudoState::ACTIVE),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropType {

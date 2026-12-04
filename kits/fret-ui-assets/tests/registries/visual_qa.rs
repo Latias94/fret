@@ -38,8 +38,8 @@ fn mount(registry: &'static str, theme: &str, body: &str, store: DataStore) -> F
 
         import "@fret-ui/{registry}/index.fret"
         import "@fret-ui/{registry}/themes/{theme}.fret"
-        action open_overlay() @host-action("open.overlay")
-        action login_submit() @host-action("login.submit")
+        action open_overlay() = "open.overlay"
+        action login_submit() = "login.submit"
         template Fixture {{
             box &canvas {{
                 width: {width}px
@@ -2124,6 +2124,7 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
             gap: 16px
             flex-direction: "column"
             text_input &editor {
+                key: "editor"
                 value: "Draft"
                 width: 200px
                 height: 32px
@@ -2132,13 +2133,14 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
                 commit: "enter"
             }
             text &status {
+                key: "status"
                 value: "Before"
                 color: $(text.primary)
             }
         }
     }
     "#;
-    const BAD_LINE: &str = r#"state "broken" 180ms"#;
+    const BAD_LINE: &str = "state : Bool = true";
     let mut assets = super::Pack::read("app");
     assets.replace(URI, GOOD.into());
     let blueprint = assets.load(URI);
@@ -2167,7 +2169,7 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
     #[cfg(feature = "registry-goldens")]
     let good_image = pixels::capture(&mut gpu, &ui);
 
-    assets.replace(URI, format!("// bad save\n{BAD_LINE}\n"));
+    assets.replace(URI, format!("@fret(1)\n{BAD_LINE}\n"));
     let ReloadError::Blueprint(error) = live
         .reload(&mut assets, &mut ui.tree, root, &mut ui.store, &mut mounted)
         .unwrap_err()
@@ -2176,7 +2178,7 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
     };
     let diagnostic = live.banner_diagnostic().unwrap();
     assert_eq!(diagnostic.message, error.diagnostics[0].message);
-    assert_eq!(diagnostic.location().to_string(), format!("{URI}:2:1"));
+    assert_eq!(diagnostic.location().to_string(), format!("{URI}:2:7"));
     assert_eq!(diagnostic.snippet, BAD_LINE);
     assert_eq!(diagnostic.source().revision(), Some(2));
     ui.pump(Duration::ZERO).unwrap();

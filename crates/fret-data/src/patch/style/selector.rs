@@ -1,4 +1,4 @@
-mod native;
+mod syntax;
 
 use std::hash::BuildHasher;
 
@@ -7,25 +7,21 @@ use rustc_hash::FxBuildHasher;
 use smol_str::{SmolStr, format_smolstr};
 
 use super::{NodeStyleState, RuntimeAttrs};
-use crate::blueprint::{BlueprintEntry as Entry, BlueprintNode as Node, namespace_segment};
-use crate::patch::{
-    canonical_property,
-    expand::{PropertyWinner, selector_key},
-};
+use crate::blueprint::{BlueprintEntry as Entry, BlueprintNode as Node};
+use crate::patch::expand::{PropertyWinner, selector_key};
 use crate::value::UiValue;
 
-pub(super) type Specificity = (usize, usize, usize);
 type Attribute = (SmolStr, Option<AttributeValue>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AttributeValue {
-    Legacy(SmolStr),
-    Native(UiValue),
+    Value(UiValue),
     Label(SmolStr),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Tier {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CascadeTier {
     Base,
     Refined,
 }
@@ -34,21 +30,18 @@ pub(super) enum Tier {
 pub struct Selector {
     pub(super) positive: Compound,
     excluded: Vec<Compound>,
-    pub(in crate::patch) specificity: Specificity,
-    native: Option<Box<native::Native>>,
+    matcher: Box<syntax::Matcher>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Compound {
     pub(super) tag: SmolStr,
     pub(super) parts: Vec<(bool, SmolStr)>,
-    pub(super) part: Option<SmolStr>,
     pub(super) attrs: Vec<Attribute>,
-    facts: Vec<(crate::native::types::FactId, Option<AttributeValue>)>,
+    facts: Vec<(crate::lowering::types::FactId, Option<AttributeValue>)>,
     class_bits: u64,
     rtl: bool,
     states: PseudoState,
-    native_facts: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -56,56 +49,36 @@ pub(super) enum IndexKey<'a> {
     Id(&'a SmolStr),
     Class(&'a SmolStr),
     Tag(&'a SmolStr),
-    Part(&'a SmolStr),
     Endpoint(&'a SmolStr),
-    Attribute(&'a SmolStr),
     Universal,
 }
 
 impl Selector {
-    pub(super) fn is_native(&self) -> bool {
-        self.native.is_some()
-    }
-
     pub(super) fn arms(&self) -> impl Iterator<Item = &Self> {
-        std::iter::once(self).chain(self.native.iter().flat_map(|native| &native.alternatives))
+        std::iter::once(self).chain(&self.matcher.alternatives)
     }
 
     pub(super) fn index_keys(&self) -> impl Iterator<Item = IndexKey<'_>> {
         self.arms().flat_map(|arm| {
             let positive = &arm.positive;
             let direct = arm
-                .native
+                .matcher
+                .endpoint
                 .as_ref()
-                .and_then(|native| native.endpoint.as_ref())
                 .map(|(_, name)| IndexKey::Endpoint(name))
                 .or_else(|| positive.index_key());
-            let alternatives = arm.native.as_ref().and_then(|native| {
-                direct
-                    .is_none()
-                    .then(|| {
-                        native
-                            .included
-                            .iter()
-                            .find(|group| group.iter().all(|item| item.index_key().is_some()))
-                    })
-                    .flatten()
-            });
-            let fallback = || {
-                if arm.native.is_none() {
-                    positive
-                        .attrs
+            let alternatives = direct
+                .is_none()
+                .then(|| {
+                    arm.matcher
+                        .included
                         .iter()
-                        .find(|(name, _)| !runtime_attr(name))
-                        .map(|(name, _)| IndexKey::Attribute(name))
-                } else {
-                    None
-                }
-                .unwrap_or(IndexKey::Universal)
-            };
+                        .find(|group| group.iter().all(|item| item.index_key().is_some()))
+                })
+                .flatten();
             let single = alternatives
                 .is_none()
-                .then(|| direct.unwrap_or_else(fallback));
+                .then(|| direct.unwrap_or(IndexKey::Universal));
             single.into_iter().chain(
                 alternatives
                     .into_iter()
@@ -116,29 +89,15 @@ impl Selector {
     }
 
     pub(super) fn uses_own_handle(&self) -> bool {
-        self.native_endpoint()
+        self.endpoint()
             .is_some_and(|(component, _)| component.starts_with('&'))
             || self
                 .own_compounds()
                 .any(|compound| compound.parts.iter().any(|(id, _)| *id))
     }
 
-    pub(super) fn from_text(text: &str) -> Option<Self> {
-        let mut input = text.trim();
-        let mut excluded = Vec::new();
-        let (positive, specificity) = Compound::parse(&mut input, Some(&mut excluded), "")?;
-        input.is_empty().then_some(Self {
-            positive,
-            excluded,
-            specificity,
-            native: None,
-        })
-    }
-
     pub(in crate::patch) fn tag(&self) -> &SmolStr {
-        self.native
-            .as_ref()
-            .map_or(&self.positive.tag, |native| &native.common_tag)
+        &self.matcher.common_tag
     }
 
     pub(super) fn potentially_matches(&self, tag: &str, node: &NodeStyleState) -> bool {
@@ -152,7 +111,7 @@ impl Selector {
         node: &NodeStyleState,
         dynamic_classes: bool,
     ) -> bool {
-        if self.native_endpoint().is_some_and(|(component, name)| {
+        if self.endpoint().is_some_and(|(component, name)| {
             !node
                 .endpoints
                 .as_deref()
@@ -174,18 +133,23 @@ impl Selector {
     }
 
     fn arm_potentially_matches(&self, tag: &str, node: &NodeStyleState) -> bool {
-        if let Some(native) = &self.native
-            && (native.endpoint.as_ref().is_some_and(|(component, name)| {
+        if self
+            .matcher
+            .endpoint
+            .as_ref()
+            .is_some_and(|(component, name)| {
                 !node
                     .endpoints
                     .as_deref()
                     .unwrap_or_default()
                     .iter()
                     .any(|endpoint| endpoint.component == *component && endpoint.name == *name)
-            }) || native
+            })
+            || self
+                .matcher
                 .included
                 .iter()
-                .any(|group| !group.iter().any(|arm| arm.matches_static(tag, node))))
+                .any(|group| !group.iter().any(|arm| arm.matches_static(tag, node)))
         {
             return false;
         }
@@ -194,18 +158,6 @@ impl Selector {
                 .excluded
                 .iter()
                 .any(|exclude| !exclude.is_dynamic() && exclude.matches_static(tag, node))
-    }
-
-    pub(super) fn matches_dynamic(
-        &self,
-        tag: &str,
-        node: &NodeStyleState,
-        runtime: RuntimeAttrs<'_>,
-    ) -> bool {
-        if self.native.is_some() {
-            return self.matching_tier(tag, node, runtime).is_some();
-        }
-        self.arm_matches_dynamic(tag, node, runtime)
     }
 
     fn arm_matches_dynamic(
@@ -218,12 +170,10 @@ impl Selector {
             && !self.excluded.iter().any(|exclude| {
                 exclude.matches_static(tag, node) && exclude.matches_state(node, runtime)
             })
-            && self.native.as_ref().is_none_or(|native| {
-                native.included.iter().all(|group| {
-                    group.iter().any(|arm| {
-                        arm.matches_static(tag, node) && arm.matches_state(node, runtime)
-                    })
-                })
+            && self.matcher.included.iter().all(|group| {
+                group
+                    .iter()
+                    .any(|arm| arm.matches_static(tag, node) && arm.matches_state(node, runtime))
             })
     }
 
@@ -232,18 +182,14 @@ impl Selector {
         tag: &str,
         node: &NodeStyleState,
         runtime: RuntimeAttrs<'_>,
-    ) -> Option<Tier> {
+    ) -> Option<CascadeTier> {
         self.arms()
             .filter(|arm| {
                 arm.arm_potentially_matches(tag, node)
                     && arm.arm_matches_dynamic(tag, node, runtime)
             })
-            .filter_map(|arm| arm.native.as_ref().map(|native| native.tier))
+            .map(|arm| arm.matcher.tier)
             .max()
-    }
-
-    pub(super) fn is_dynamic(&self) -> bool {
-        self.compounds().any(Compound::is_dynamic)
     }
 
     pub(super) fn watched_states(&self) -> PseudoState {
@@ -261,26 +207,14 @@ impl Selector {
         self.compounds().flat_map(|compound| &compound.attrs)
     }
 
-    pub(in crate::patch) fn uses_caller_class(&self, node: &NodeStyleState) -> bool {
-        self.native.is_none()
-            && node.caller_class.as_deref().is_some_and(|caller| {
-                self.positive
-                    .parts
-                    .iter()
-                    .any(|(id, name)| !id && caller.split_whitespace().any(|class| class == name))
-            })
-    }
-
     fn compounds(&self) -> impl Iterator<Item = &Compound> {
         self.arms().flat_map(Self::own_compounds)
     }
 
     fn own_compounds(&self) -> impl Iterator<Item = &Compound> {
-        std::iter::once(&self.positive).chain(&self.excluded).chain(
-            self.native
-                .iter()
-                .flat_map(|native| native.included.iter().flatten()),
-        )
+        std::iter::once(&self.positive)
+            .chain(&self.excluded)
+            .chain(self.matcher.included.iter().flatten())
     }
 
     /// Dynamic values and runtime state may make any predicate on that property match.
@@ -291,13 +225,11 @@ impl Selector {
     ) -> bool {
         self.arms().any(|arm| {
             arm.compound_could_match(&arm.positive, node, properties)
-                && arm.native.as_ref().is_none_or(|native| {
-                    native.endpoint.is_none()
-                        && native.included.iter().all(|group| {
-                            group.iter().any(|compound| {
-                                arm.compound_could_match(compound, node, properties)
-                            })
-                        })
+                && arm.matcher.endpoint.is_none()
+                && arm.matcher.included.iter().all(|group| {
+                    group
+                        .iter()
+                        .any(|compound| arm.compound_could_match(compound, node, properties))
                 })
         })
     }
@@ -317,7 +249,7 @@ impl Selector {
                 .find_map(|(field, _, entry, _)| (*field == name).then_some(*entry))
         };
         let field_matches = |entry: &Entry, expected: Option<&AttributeValue>| match &entry.value {
-            crate::PropExpr::Literal(value) => attr_matches(value, expected, self.native.is_some()),
+            crate::PropExpr::Literal(value) => attr_matches(value, expected),
             _ => true,
         };
         let class_matches = |entry: &Entry, name: &str| match &entry.value {
@@ -326,12 +258,7 @@ impl Selector {
                 .is_some_and(|classes| classes.split_whitespace().any(|class| class == name)),
             _ => true,
         };
-        selector.part.as_ref().is_none_or(|part| {
-            property("part").is_some_and(|entry| match &entry.value {
-                crate::PropExpr::Literal(value) => attribute_eq(value, part),
-                _ => true,
-            })
-        }) && selector.parts.iter().all(|(id, name)| {
+        selector.parts.iter().all(|(id, name)| {
             if *id {
                 return selector_key(node, properties) == Some(name.as_str());
             }
@@ -350,9 +277,6 @@ impl Selector {
 
 impl Compound {
     fn index_key(&self) -> Option<IndexKey<'_>> {
-        if let Some(part) = &self.part {
-            return Some(IndexKey::Part(part));
-        }
         if let Some((_, name)) = self.parts.iter().find(|(id, _)| *id) {
             return Some(IndexKey::Id(name));
         }
@@ -362,90 +286,6 @@ impl Compound {
         (!self.tag.is_empty()).then_some(IndexKey::Tag(&self.tag))
     }
 
-    fn parse(
-        input: &mut &str,
-        mut excluded: Option<&mut Vec<Self>>,
-        inherited_tag: &str,
-    ) -> Option<(Self, Specificity)> {
-        let original = *input;
-        let tag = if consume(input, "*") {
-            ""
-        } else {
-            take_name(input)
-        };
-        let attr_tag = if tag.is_empty() { inherited_tag } else { tag };
-        let mut selector = Self {
-            tag: tag.into(),
-            ..Self::default()
-        };
-        let mut specificity = (0, 0, 0);
-        loop {
-            if consume(input, "::part(") {
-                let name = take_name(input);
-                if selector.part.is_some() || !namespace_segment(name) || !consume(input, ")") {
-                    return None;
-                }
-                selector.part = Some(name.into());
-            } else if consume(input, ":not(") {
-                let excluded = excluded.as_mut()?;
-                let mut highest = (0, 0, 0);
-                loop {
-                    *input = input.trim_start();
-                    let (argument, weight) = Self::parse(input, None, attr_tag)?;
-                    excluded.push(argument);
-                    highest = highest.max(weight);
-                    *input = input.trim_start();
-                    if !consume(input, ",") {
-                        break;
-                    }
-                }
-                if !consume(input, ")") {
-                    return None;
-                }
-                specificity.0 += highest.0;
-                specificity.1 += highest.1;
-                specificity.2 += highest.2;
-            } else if consume(input, "[") {
-                selector.attrs.push(attribute(input, attr_tag)?);
-                specificity.1 += 1;
-            } else if let Some(marker) = input
-                .chars()
-                .next()
-                .filter(|ch| matches!(ch, '.' | '#' | ':'))
-            {
-                *input = &input[1..];
-                let name = take_name(input);
-                if !namespace_segment(name) {
-                    return None;
-                }
-                match marker {
-                    '#' => {
-                        selector.parts.push((true, name.into()));
-                        specificity.0 += 1;
-                    }
-                    '.' => {
-                        selector.parts.push((false, name.into()));
-                        selector.class_bits |= class_bit(name);
-                        specificity.1 += 1;
-                    }
-                    ':' => {
-                        if name == "rtl" {
-                            selector.rtl = true;
-                        } else {
-                            selector.states |= pseudo(name)?;
-                        }
-                        specificity.1 += 1;
-                    }
-                    _ => unreachable!(),
-                }
-            } else {
-                break;
-            }
-        }
-        specificity.2 += usize::from(!tag.is_empty() || selector.part.is_some());
-        (original.len() != input.len()).then_some((selector, specificity))
-    }
-
     fn is_dynamic(&self) -> bool {
         !self.states.is_empty() || self.attrs.iter().any(|(name, _)| runtime_attr(name))
     }
@@ -453,10 +293,6 @@ impl Compound {
     fn matches_static(&self, tag: &str, node: &NodeStyleState) -> bool {
         (self.tag.is_empty() || self.tag == tag)
             && (!self.rtl || node.rtl)
-            && self
-                .part
-                .as_deref()
-                .is_none_or(|part| node.part.as_deref() == Some(part))
             && node.class_bits & self.class_bits == self.class_bits
             && self.parts.iter().all(|(id, name)| {
                 if *id {
@@ -473,7 +309,7 @@ impl Compound {
                 node.facts
                     .as_ref()
                     .and_then(|facts| facts.get(id))
-                    .is_some_and(|value| attr_matches(value, expected.as_ref(), true))
+                    .is_some_and(|value| attr_matches(value, expected.as_ref()))
             })
     }
 
@@ -484,11 +320,8 @@ impl Compound {
                     || self.authored_attr(node, attr)
                     || runtime.is_some_and(|(tree, id)| match expected {
                         None => tree.state_attr_matches(id, name, None),
-                        Some(AttributeValue::Legacy(text)) => {
-                            tree.state_attr_matches(id, name, Some(text))
-                        }
-                        Some(AttributeValue::Native(value)) => {
-                            native::runtime_matches(tree, id, name, value)
+                        Some(AttributeValue::Value(value)) => {
+                            syntax::runtime_matches(tree, id, name, value)
                         }
                         Some(AttributeValue::Label(label)) => {
                             tree.state_attr_matches(id, name, Some(label))
@@ -498,10 +331,11 @@ impl Compound {
     }
 
     fn authored_attr(&self, node: &NodeStyleState, (name, expected): &Attribute) -> bool {
-        (!self.native_facts || !name.starts_with("data-visual-"))
-            && node.attrs.iter().any(|(attr, value)| {
-                attr == name && attr_matches(value, expected.as_ref(), self.native_facts)
-            })
+        !name.starts_with("data-visual-")
+            && node
+                .attrs
+                .iter()
+                .any(|(attr, value)| attr == name && attr_matches(value, expected.as_ref()))
     }
 }
 
@@ -509,64 +343,15 @@ pub(super) fn runtime_attr(name: &str) -> bool {
     name.starts_with("data-")
 }
 
-fn attr_matches(value: &UiValue, expected: Option<&AttributeValue>, native: bool) -> bool {
+fn attr_matches(value: &UiValue, expected: Option<&AttributeValue>) -> bool {
     match expected {
-        None => native || *value != UiValue::Null,
-        Some(AttributeValue::Legacy(expected)) => attribute_eq(value, expected),
-        Some(AttributeValue::Native(expected)) => native::scalar_eq(value, expected),
+        None => true,
+        Some(AttributeValue::Value(expected)) => syntax::scalar_eq(value, expected),
         Some(AttributeValue::Label(label)) => match value {
             UiValue::Str(value) => value.as_ref() == label.as_str(),
             UiValue::Object(fields) => fields.len() == 1 && fields.contains_key(label.as_str()),
             _ => false,
         },
-    }
-}
-
-fn attribute_eq(value: &UiValue, expected: &str) -> bool {
-    match value {
-        UiValue::Str(text) => text.as_ref() == expected,
-        UiValue::Bool(flag) => expected.parse::<bool>() == Ok(*flag),
-        UiValue::I64(number) => expected.parse::<i64>() == Ok(*number),
-        UiValue::U64(number) => expected.parse::<u64>() == Ok(*number),
-        UiValue::F64(number) => expected.parse::<f64>() == Ok(*number),
-        _ => false,
-    }
-}
-
-fn attribute(input: &mut &str, tag: &str) -> Option<Attribute> {
-    *input = input.trim_start();
-    let name = take_name(input);
-    if name.is_empty() {
-        return None;
-    }
-    *input = input.trim_start();
-    let value = if consume(input, "=") {
-        let tail = input.trim_start();
-        let quote = tail.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
-        let (value, tail) = tail[1..].split_once(quote)?;
-        *input = tail.trim_start();
-        Some(AttributeValue::Legacy(value.into()))
-    } else {
-        None
-    };
-    consume(input, "]").then(|| (canonical_property(tag, name).into(), value))
-}
-
-fn take_name<'a>(input: &mut &'a str) -> &'a str {
-    let end = input
-        .find(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '-' | '_'))
-        .unwrap_or(input.len());
-    let (name, rest) = input.split_at(end);
-    *input = rest;
-    name
-}
-
-fn consume(input: &mut &str, prefix: &str) -> bool {
-    if let Some(rest) = input.strip_prefix(prefix) {
-        *input = rest;
-        true
-    } else {
-        false
     }
 }
 

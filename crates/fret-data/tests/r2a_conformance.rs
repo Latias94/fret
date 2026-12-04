@@ -54,7 +54,7 @@ fn rejects_invalid_types_signatures_facts_and_retired_syntax() {
         ("template Main { box @when(true); }", "directive"),
         (
             "state count: Int = -9223372036854775809\ntemplate Main {}",
-            "out-of-range Native number",
+            "out-of-range number",
         ),
         (
             "template Main { out a: Int = b; out b: Int = a; }",
@@ -238,7 +238,7 @@ template Main {
 #[test]
 fn qualified_tag_and_template_use_the_same_symbol_resolution_entry() {
     use fret_data::asset::{
-        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_native_blueprint,
+        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint,
     };
     use fret_data::patch::{CustomTagSpec, MountOptions};
     let mut provider = MemoryAssetProvider::new(PackageRoots::new());
@@ -257,7 +257,7 @@ fn qualified_tag_and_template_use_the_same_symbol_resolution_entry() {
             .unwrap();
     }
     let LoadOutcome::Ready(blueprint) =
-        load_native_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
+        load_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
     else {
         panic!("resident fixture")
     };
@@ -371,7 +371,7 @@ template Main {
 #[test]
 fn imported_skins_share_fact_spelling_without_sharing_values() {
     use fret_data::asset::{
-        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_native_blueprint,
+        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint,
     };
     let mut provider = MemoryAssetProvider::new(PackageRoots::new());
     for (path, source) in [
@@ -393,7 +393,7 @@ fn imported_skins_share_fact_spelling_without_sharing_values() {
             .unwrap();
     }
     let LoadOutcome::Ready(blueprint) =
-        load_native_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
+        load_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
     else {
         panic!("resident fixture")
     };
@@ -409,7 +409,7 @@ fn imported_skins_share_fact_spelling_without_sharing_values() {
 #[test]
 fn rule_token_override_preserves_its_lexical_scope() {
     use fret_data::asset::{
-        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_native_blueprint,
+        AssetBytes, AssetUri, LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint,
     };
     let mut provider = MemoryAssetProvider::new(PackageRoots::new());
     for (path, source) in [
@@ -427,7 +427,7 @@ fn rule_token_override_preserves_its_lexical_scope() {
             .unwrap();
     }
     let LoadOutcome::Ready(blueprint) =
-        load_native_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
+        load_blueprint(&mut provider, &AssetUri::new("main.fret").unwrap()).unwrap()
     else {
         panic!("resident fixture")
     };

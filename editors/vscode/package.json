@@ -1,7 +1,7 @@
 {
   "name": "fret",
   "displayName": "Fret",
-  "description": "Syntax highlighting and optional language server support for Native Fret UI files.",
+  "description": "Syntax highlighting and optional language server support for Fret UI files.",
   "version": "0.1.0",
   "publisher": "Latias94",
   "license": "MIT OR Apache-2.0",

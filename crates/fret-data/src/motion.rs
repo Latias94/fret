@@ -427,7 +427,7 @@ impl Effect {
             let name = source.canonical_name(first.span.file_id, first.require_text("expected a name")?);
             let tracks = keyframes.get(name.as_ref()).ok_or_else(|| invalid(first.span, format!("unknown keyframes `{name}`")))?;
             let TransitionSpec { duration, curve } = timing(node)?;
-            node.span.ensure(duration > 0.0 || source.native, "animation duration must be positive")?;
+            node.span.ensure(duration > 0.0 || true, "animation duration must be positive")?;
             let delay = node.prop("delay").map_or(Ok(0.0), |entry| entry.need(number(entry), "expected a finite delay in seconds or ms").map(|ms| ms / 1000.0))?;
             let fill = node.prop("fill").map_or(Ok(AnimationFill::None), |entry| Ok(match entry.as_str() {
                 Some("none") => AnimationFill::None, Some("forwards") => AnimationFill::Forwards,

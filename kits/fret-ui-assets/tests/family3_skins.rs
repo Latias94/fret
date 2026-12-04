@@ -47,8 +47,8 @@ fn mount(content: &str, official: bool) -> FretTester {
         state level: Int = 72
         state maximum: Int = 100
         state extra: Bool = true
-        action delegate_open() @host-action("delegate_open")
-        action dismissed() @host-action("dismissed")
+        action delegate_open() = "delegate_open"
+        action dismissed() = "dismissed"
         template Main {{
             box {{
                 width: 520px

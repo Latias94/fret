@@ -513,7 +513,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             return;
         };
         let mut contexts = self.concrete(context);
-        if matches!((self.scope, context.arguments), (ManifestScope::LegacyDocument(root), Arguments::Incoming) if root != Some(context.body))
+        if matches!((self.scope, context.arguments), (ManifestScope::SourceDocument(root), Arguments::Incoming) if root != Some(context.body))
         {
             contexts.push(Context {
                 arguments: Arguments::Defaults,
@@ -886,7 +886,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         }
         let mut contexts = SmallVec::new();
         if matches!(self.scope, ManifestScope::Document)
-            || matches!(self.scope, ManifestScope::LegacyDocument(Some(root)) if root == context.body)
+            || matches!(self.scope, ManifestScope::SourceDocument(Some(root)) if root == context.body)
         {
             contexts.push(Context {
                 arguments: Arguments::Defaults,
@@ -1036,7 +1036,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         }
         let free = if matches!(context.arguments, Arguments::Incoming) {
             if document_defaults
-                && matches!(self.scope, ManifestScope::LegacyDocument(root) if root != Some(context.body))
+                && matches!(self.scope, ManifestScope::SourceDocument(root) if root != Some(context.body))
             {
                 self.parameter(
                     Context {
@@ -1132,7 +1132,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
     ) -> bool {
         let body = &self.program.manifest.bodies[context.body];
         if let Some(argument) = self.argument(context, name) {
-            if !body.native || access == Access::Read || argument.binding {
+            if access == Access::Read || argument.binding {
                 aliases.push((argument.scope, &argument.property.value, None));
             }
             return false;
@@ -1143,7 +1143,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         else {
             return true;
         };
-        if (!body.native || access == Access::Read)
+        if (access == Access::Read)
             && let Some(value) = &body.parameters[index].default
         {
             aliases.push((

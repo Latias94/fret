@@ -164,7 +164,7 @@ impl TreeRow {
 /// The fixed-topology template must declare writable local `row_key` and `label`
 /// strings and one `item` part. Optional `trigger` and plain-text `input` parts
 /// are descendants of `item`. The parent document supplies a `content` host slot
-/// in a vertical scroll viewport and may bind `on-rename` on `tree_view`.
+/// in a vertical scroll viewport and may bind `on rename(request)` on `tree_view`.
 #[derive(Debug, Clone)]
 pub struct TreeViewSkin {
     module: Arc<CompiledModule>,

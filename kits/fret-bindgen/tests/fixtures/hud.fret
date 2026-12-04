@@ -1,22 +1,22 @@
 @fret(1)
 
-extern player_health: Number @host-path("player.health") @read-only()
-extern player_level: Int @host-path("player.level")
-extern player_score: Int @host-path("player.score")
-extern player_name: String @host-path("player.name") @read-only()
-extern player_items: List<Value> @host-path("player.items")
-extern player_metadata: Map<Value> @host-path("player.metadata") @read-only()
-extern camera_offset: Vec2 @host-path("camera.offset")
-extern camera_position: Vec3 @host-path("camera.position")
-extern camera_rotation: Vec4 @host-path("camera.rotation")
-extern card_icon: Texture @host-path("card.icon")
-extern card_tint: Color @host-path("card.tint")
-extern card_width: Length @host-path("card.width")
-extern hud_zoom: Number @host-path("hud.zoom")
-extern ready: Bool @host-path("ready")
-action type() @host-action("type")
-action hud_cast() @host-action("hud.cast")
-action gen() @host-action("gen")
+extern readonly player_health: Number = "player.health"
+extern player_level: Int = "player.level"
+extern player_score: Int = "player.score"
+extern readonly player_name: String = "player.name"
+extern player_items: List<Value> = "player.items"
+extern readonly player_metadata: Map<Value> = "player.metadata"
+extern camera_offset: Vec2 = "camera.offset"
+extern camera_position: Vec3 = "camera.position"
+extern camera_rotation: Vec4 = "camera.rotation"
+extern card_icon: Texture = "card.icon"
+extern card_tint: Color = "card.tint"
+extern card_width: Length = "card.width"
+extern hud_zoom: Number = "hud.zoom"
+extern ready: Bool = "ready"
+action type() = "type"
+action hud_cast() = "hud.cast"
+action gen() = "gen"
 state draft: String = "Draft"
 computed caption: Value = host.message
 @tokens {
@@ -44,7 +44,7 @@ export template Hud {
     text {
         value: host.hint
     }
-    host_slot &hud_tools
+    host_slot { id: "hud_tools"; }
     slot footer
     custom {
         @material("fx/glow.wgsl")

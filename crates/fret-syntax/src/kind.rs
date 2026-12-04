@@ -1,4 +1,4 @@
-/// Lexical and syntactic roles in the native Fret tree.
+/// Lexical and syntactic roles in the Fret syntax tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum SyntaxKind {

@@ -15,15 +15,15 @@ const SOURCE: &str = r#"
 @fret(1)
 
 action select_leaf() = "select_leaf"
-extern one: Bool @host-path("one")
-extern two: Bool @host-path("two")
-extern show_two: Bool @host-path("show_two")
-extern first_open: Bool @host-path("first_open")
-extern second_open: Bool @host-path("second_open")
-extern third_open: Bool @host-path("third_open")
-extern dial_visible: Bool @host-path("dial_visible")
-extern replace_trigger: Bool? @host-path("replace_trigger")
-extern edit_open: Bool? @host-path("edit_open")
+extern one: Bool = "one"
+extern two: Bool = "two"
+extern show_two: Bool = "show_two"
+extern first_open: Bool = "first_open"
+extern second_open: Bool = "second_open"
+extern third_open: Bool = "third_open"
+extern dial_visible: Bool = "dial_visible"
+extern replace_trigger: Bool? = "replace_trigger"
+extern edit_open: Bool? = "edit_open"
 action open_changed(Bool) = "open_changed"
 action radio_changed(Bool) = "radio_changed"
 template Main {

@@ -1,6 +1,6 @@
 use fret_base::{BaseRuntime, CONTROL_TAGS, ControlEvent, ControlInput, PortMode};
 use fret_core::{ChangeSource, EventKind, SeatId, UiAction, UiTree, layout::Length};
-use fret_data::{DataStore, UiValue, parse_native_blueprint};
+use fret_data::{DataStore, UiValue, parse_blueprint};
 
 #[test]
 fn root_presentation_grants_reach_every_base_control_tag() {
@@ -23,7 +23,7 @@ fn root_presentation_grants_reach_every_base_control_tag() {
             );
         }
     }
-    let program = parse_native_blueprint("@fret(1)\ntemplate Main { box; }")
+    let program = parse_blueprint("@fret(1)\ntemplate Main { box; }")
         .unwrap()
         .compile(CONTROL_TAGS)
         .unwrap();
@@ -61,7 +61,7 @@ template Main {
     }
 }
 "#;
-    let error = parse_native_blueprint(source)
+    let error = parse_blueprint(source)
         .unwrap()
         .compile(CONTROL_TAGS)
         .unwrap_err();
@@ -119,7 +119,7 @@ template Main {
         .mount(
             &mut tree,
             &mut store,
-            parse_native_blueprint(source).unwrap(),
+            parse_blueprint(source).unwrap(),
             "Main",
             Default::default(),
         )
@@ -172,7 +172,7 @@ template Main { Editor; }
             .mount(
                 &mut tree,
                 &mut store,
-                parse_native_blueprint(&source).unwrap(),
+                parse_blueprint(&source).unwrap(),
                 "Main",
                 Default::default(),
             )
@@ -233,7 +233,7 @@ template Main {
         .mount(
             &mut tree,
             &mut store,
-            parse_native_blueprint(source).unwrap(),
+            parse_blueprint(source).unwrap(),
             "Main",
             Default::default(),
         )
@@ -252,8 +252,7 @@ template Main {
             &mut tree,
             &mut store,
             &mut mount,
-            parse_native_blueprint(&source.replace("(request)(value)", "(request)(!value)"))
-                .unwrap(),
+            parse_blueprint(&source.replace("(request)(value)", "(request)(!value)")).unwrap(),
         )
         .unwrap();
     assert_eq!(tree.find_by_key(surface, "toggle"), Some(root));
@@ -309,7 +308,7 @@ template Main {
         .mount(
             &mut tree,
             &mut store,
-            parse_native_blueprint(source).unwrap(),
+            parse_blueprint(source).unwrap(),
             "Main",
             Default::default(),
         )
@@ -344,7 +343,7 @@ template Main {
     let unconditional = source
         .replace("if (first)", "box")
         .replace("if (second)", "box");
-    let error = parse_native_blueprint(&unconditional)
+    let error = parse_blueprint(&unconditional)
         .unwrap()
         .compile(CONTROL_TAGS)
         .unwrap_err();
@@ -366,7 +365,7 @@ template Main {
         .mount(
             &mut tree,
             &mut store,
-            parse_native_blueprint(source).unwrap(),
+            parse_blueprint(source).unwrap(),
             "Main",
             Default::default(),
         )

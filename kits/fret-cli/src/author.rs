@@ -9,10 +9,12 @@ use std::{
 use fret_data::asset::{AssetUri, LoadOutcome, load_blueprint};
 use fret_tooling::{
     ProjectSchema,
-    native::{format_native_source, native_symbol_docs, standard_descriptor_catalog},
-    standard_tags,
+    catalog::standard_descriptor_catalog,
+    diagnostics::SourceDiagnosticCode,
+    docs::symbol_docs,
+    format::{FormatError, format_source},
+    project_symbol_docs, standard_tags,
     stories::StoryCatalog,
-    symbol_docs,
 };
 use fret_ui_assets::BuiltinAssetProvider;
 
@@ -91,10 +93,10 @@ pub(super) fn docs(
         .iter()
         .find(|tag| tag.key == symbol || format!("{}::{}", tag.package, tag.key) == symbol)
         .map(|tag| {
-            let mut docs = native_symbol_docs(tag);
+            let mut docs = symbol_docs(tag);
             let slot = match tag.key.as_str() {
-                "host_slot" => Some("    host_slot &control\n"),
-                "render_slot" => Some("    render_slot &control { id: 0; }\n"),
+                "host_slot" => Some("    host_slot { key: \"control\" }\n"),
+                "render_slot" => Some("    render_slot { key: \"control\"; id: 0; }\n"),
                 _ => None,
             };
             if let Some(slot) = slot
@@ -105,9 +107,9 @@ pub(super) fn docs(
             }
             docs
         })
-        .or_else(|| symbol_docs(&schema, symbol, &tags));
+        .or_else(|| project_symbol_docs(&schema, symbol, &tags));
     let assets = BuiltinAssetProvider::new();
-    let catalog = StoryCatalog::discover(assets.story_sources())?;
+    let catalog = StoryCatalog::discover_symbol(assets.story_sources(), symbol)?;
     let mut examples = String::new();
     for story in catalog.for_symbol(symbol) {
         let Some(snippet) = story.snippet_for_symbol(symbol) else {
@@ -129,7 +131,7 @@ pub(super) fn docs(
                 schema.add(&blueprint, &compiled.manifest_all()?);
             }
         }
-        text = symbol_docs(&schema, symbol, &tags);
+        text = project_symbol_docs(&schema, symbol, &tags);
     }
     if !examples.is_empty() {
         let text = text.get_or_insert_with(String::new);
@@ -181,8 +183,16 @@ pub(super) fn fmt_run(mut args: impl Iterator<Item = OsString>) -> CliResult<boo
     for path in files {
         let parent = path.parent().ok_or("expected a source path")?;
         let original = String::from_utf8(read_source(parent, &path)?)?;
-        let formatted = format_native_source(&original)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let formatted = format_source(&original).map_err(|error| {
+            let path = path.display();
+            match error {
+                FormatError::InvalidSyntax(code) => {
+                    let code = SourceDiagnosticCode::Syntax(code).as_str();
+                    format!("{path}: [{code}] {error}")
+                }
+                _ => format!("{path}: {error}"),
+            }
+        })?;
         if let Some(output) = &output {
             if fs::read(output).ok().as_deref() != Some(formatted.as_bytes()) {
                 fs::write(output, formatted)?;

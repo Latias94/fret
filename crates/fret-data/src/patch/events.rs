@@ -85,7 +85,7 @@ impl Handler {
         }
     }
 
-    pub(super) fn append_native(
+    pub(super) fn append_checked(
         handlers: &mut Vec<Self>,
         event: EventKind,
         ops: Vec<Operation>,
@@ -157,13 +157,13 @@ fn validate_public_effects(
 pub(super) enum Operation {
     Payload {
         path: PathId,
-        ty: crate::native::types::LinkedType,
-        codec: Option<crate::action_wire::NativeCodec>,
+        ty: crate::lowering::types::LinkedType,
+        codec: Option<crate::action_wire::WireCodec>,
         span: SourceSpan,
     },
     ForwardPayload {
         path: Option<PathId>,
-        ty: crate::native::types::LinkedType,
+        ty: crate::lowering::types::LinkedType,
         value: CompiledExpr,
         span: SourceSpan,
     },
@@ -181,7 +181,7 @@ pub(super) enum Operation {
     Emit {
         action: CompiledExpr,
         arg: Option<Box<CompiledExpr>>,
-        payload_type: Option<crate::native::types::LinkedType>,
+        payload_type: Option<crate::lowering::types::LinkedType>,
         span: SourceSpan,
     },
     If {
@@ -197,7 +197,7 @@ pub(super) fn target(node: &BlueprintNode) -> Parsed<BlueprintEntry> {
     let name = entry.require_text("expected a writable path")?;
     Ok(BlueprintEntry {
         name: Some("bind:value".into()),
-        value: PropExpr::Expression(name.into()),
+        value: PropExpr::WriteTarget(name.into()),
         annotation: None,
         span: entry.span,
     })
@@ -450,7 +450,7 @@ impl DataStore {
                     None => live,
                 };
                 if current && event.input_is_current(tree) && let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) {
-                    let batch_size = if routes.program.source.native { handler.blocks.len().max(1) } else { 1 };
+                    let batch_size = handler.blocks.len().max(1);
                     for blocks in handler.blocks.chunks(batch_size) {
                         let prepared = self.with_event_action_checkpoint(|store| {
                             Prepared::evaluate(store, tree, &routes.program, (blocks, handler.action_target.as_ref()), &event, &mut confirm, routes.mount)
@@ -459,7 +459,7 @@ impl DataStore {
                             self.publish_staged_writes(prepared.locals);
                             for action in prepared.actions {
                                 let Some(action) = deliver(self, action, false) else { continue; };
-                                if routes.program.source.native && live && event.transition_epoch.is_none()
+                                if live && event.transition_epoch.is_none()
                                     && matches!(&action, UiAction::Trigger { .. }) {
                                     routes.accepted_submit = Some(AcceptedSubmit {
                                         generation: event.handler,
@@ -528,7 +528,7 @@ impl Prepared {
         confirm: &mut impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
         mount: MountToken,
     ) -> Checked<Self> {
-        if program.source.native {
+        {
             let mut captures = FxHashSet::default();
             for block in blocks {
                 validate_public_effects(store, block, false, &mut captures)?;
@@ -594,11 +594,9 @@ impl Prepared {
                             invalid(span, crate::expr::EvalError::InexactUnsigned.to_string())
                                 .into()
                         }
-                        StagedEvalError::InvalidNativeOperand => invalid(
-                            span,
-                            crate::expr::EvalError::InvalidNativeOperand.to_string(),
-                        )
-                        .into(),
+                        StagedEvalError::InvalidOperand => {
+                            invalid(span, crate::expr::EvalError::InvalidOperand.to_string()).into()
+                        }
                         StagedEvalError::ListScanLimit => {
                             invalid(span, crate::expr::EvalError::ListScanLimit.to_string()).into()
                         }
@@ -722,7 +720,7 @@ impl Prepared {
                     }
                     if let Some(signature) = value
                         .as_str()
-                        .and_then(|name| program.native_action_signatures.get(name))
+                        .and_then(|name| program.action_signatures.get(name))
                     {
                         span.ensure(
                             signature.accepts(payload.as_ref()),
@@ -799,7 +797,7 @@ fn access(
     span.ensure(
         store.privacy(base) != Some(PathPrivacy::Secret)
             && store.privacy(path) != Some(PathPrivacy::Secret)
-            && (!program.source.native || !store.is_diagnostic_redacted(path)),
+            && (!store.is_diagnostic_redacted(path)),
         "event path is private",
     )?;
     if let Some(sandbox) = &program.sandbox

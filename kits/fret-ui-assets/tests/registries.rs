@@ -192,11 +192,27 @@ fn outliner(ui: &FretTester) -> &fret_base::TreeView {
 fn studio_outliner_prefers_its_own_namespaced_row_and_accepts_qualified_overrides() {
     let mut pack = Pack::read("studio");
     pack.replace(
+        "custom_row.fret",
+        r#"@fret(1)
+        export template OutlinerRow {
+            state row_key: String = ""
+            state label: String = ""
+            box &custom_row @part(item) {
+                text &label {
+                    value: label
+                }
+            }
+        }
+        "#
+        .into(),
+    );
+    pack.replace(
         "fixture.fret",
         r#"
         @fret(1)
 
         import "@fret-ui/studio/components/tree_outliner.fret" as studio
+        import "custom_row.fret" as custom
         theme dark {
             import "@fret-ui/studio/themes/dark.fret" as studio
         }
@@ -210,15 +226,6 @@ fn studio_outliner_prefers_its_own_namespaced_row_and_accepts_qualified_override
             state row_key: String = ""
             state label: String = ""
             box &host_row @part(item) {
-                text &label {
-                    value: label
-                }
-            }
-        }
-        template custom::OutlinerRow {
-            state row_key: String = ""
-            state label: String = ""
-            box &custom_row @part(item) {
                 text &label {
                     value: label
                 }
@@ -1042,64 +1049,41 @@ fn is_hex_color(value: &str) -> bool {
     })
 }
 
-fn native_token_refs(mut source: &str) -> Vec<&str> {
-    let mut pieces = Vec::new();
-    while let Some((prefix, tail)) = source.split_once("$(") {
-        let Some((token, rest)) = tail.split_once(')') else {
-            break;
-        };
-        pieces.extend([prefix, "$", token]);
-        source = rest;
-    }
-    pieces.push(source);
-    pieces
-}
-
 fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
-    let token = |value: &str| {
-        value.strip_prefix('$').is_some_and(|name| {
-            name.starts_with(group)
-                && (TOKENS.contains(&name)
-                    || EXTRA_TOKENS.contains(&name)
-                    || studio_tokens::STUDIO_EXTRA_TOKENS.contains(&name))
-        })
+    let token = |name: &str| {
+        name.starts_with(group)
+            && (TOKENS.contains(&name)
+                || EXTRA_TOKENS.contains(&name)
+                || studio_tokens::STUDIO_EXTRA_TOKENS.contains(&name))
     };
     match value {
-        PropExpr::Token(value) => token(value),
-        PropExpr::NativeExpression(source) => {
-            if matches!(group, "space." | "radius.") && matches!(source.trim(), "0" | "0px") {
-                return true;
-            }
-            tokenized_metric(
-                &PropExpr::Expression(native_token_refs(source).join("").into()),
-                group,
-            )
-        }
+        PropExpr::Token(value) => value.strip_prefix('$').is_some_and(token),
         PropExpr::Literal(
             UiValue::I64(0) | UiValue::Length(fret_core::layout::Length::Px(0.0)),
         ) if matches!(group, "space." | "radius.") => true,
-        PropExpr::Binding(value) | PropExpr::Expression(value) if group != "font." => {
-            let expr = value
-                .trim()
-                .trim_start_matches('{')
-                .trim_end_matches('}')
-                .trim();
-            let Some(name) = expr.strip_prefix('$') else {
+        PropExpr::Expression(source) if group != "font." => {
+            let expr = source.trim();
+            if matches!(group, "space." | "radius.") && matches!(expr, "0" | "0px") {
+                return true;
+            }
+            let Some((name, operator)) = expr.strip_prefix("$(").and_then(|s| s.split_once(')'))
+            else {
                 return false;
             };
-            let end = 1 + name
-                .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(byte))
-                .count();
-            if !token(&expr[..end]) {
+            if !token(name) {
                 return false;
             }
-            let operator = expr[end..].trim_start();
+            let operator = operator.trim_start();
             let rhs = operator.get(1..).unwrap_or_default().trim();
             let scalar = rhs.parse::<f64>().is_ok_and(f64::is_finite);
             match operator.as_bytes().first() {
                 None => true,
-                Some(b'+' | b'-') => token(rhs) || (group == "radius." && scalar),
+                Some(b'+' | b'-') => {
+                    rhs.strip_prefix("$(")
+                        .and_then(|s| s.strip_suffix(')'))
+                        .is_some_and(token)
+                        || (group == "radius." && scalar)
+                }
                 Some(b'*' | b'/') => scalar,
                 _ => false,
             }
@@ -1111,19 +1095,19 @@ fn tokenized_metric(value: &PropExpr, group: &str) -> bool {
 #[test]
 fn metric_expressions_keep_hyphenated_token_names_intact() {
     assert!(tokenized_metric(
-        &PropExpr::Expression("$font.size-lg * 1.5".into()),
+        &PropExpr::Expression("$(font.size-lg) * 1.5".into()),
         "font.size-"
     ));
     assert!(tokenized_metric(
-        &PropExpr::Expression("$space.sm - $space.xs".into()),
+        &PropExpr::Expression("$(space.sm) - $(space.xs)".into()),
         "space."
     ));
     assert!(tokenized_metric(
-        &PropExpr::Expression("$radius.md - 3".into()),
+        &PropExpr::Expression("$(radius.md) - 3".into()),
         "radius."
     ));
     assert!(!tokenized_metric(
-        &PropExpr::Expression("$font.size-unknown * 1.5".into()),
+        &PropExpr::Expression("$(font.size-unknown) * 1.5".into()),
         "font.size-"
     ));
 }
@@ -1149,7 +1133,7 @@ fn check_references<'a>(
             };
             if let Some(group) = group {
                 if field == "margin-top"
-                    && matches!(&entry.value, PropExpr::NativeExpression(source) if source.as_str() == "margin_top")
+                    && matches!(&entry.value, PropExpr::Expression(source) if source.as_str() == "margin_top")
                     && file.ends_with("/components/badge.fret")
                 {
                     continue;
@@ -1180,15 +1164,16 @@ fn check_references<'a>(
                 );
                 used.insert(name);
             }
-            PropExpr::NativeExpression(source) => {
+            PropExpr::Expression(source) => {
                 assert!(
                     !is_hex_color(source),
                     "visual color must come from a token at {:?}",
                     entry.span
                 );
-                for name in native_token_refs(source)
-                    .windows(2)
-                    .filter_map(|pair| (pair[0] == "$").then_some(pair[1]))
+                for name in source
+                    .split("$(")
+                    .skip(1)
+                    .filter_map(|s| s.split_once(')').map(|(name, _)| name))
                 {
                     if !name.starts_with("env.")
                         && !name.starts_with("locale.")
@@ -1209,11 +1194,6 @@ fn check_references<'a>(
             PropExpr::Literal(UiValue::Color(_)) => {
                 panic!("visual color must come from a token: {:?}", entry.span)
             }
-            PropExpr::Binding(source) | PropExpr::Expression(source) => assert!(
-                !is_hex_color(source),
-                "visual color in an expression must come from a token at {:?}",
-                entry.span
-            ),
             PropExpr::Literal(UiValue::Str(text)) => assert!(
                 !is_hex_color(text),
                 "literal visual color must come from a token at {:?}",
@@ -3301,18 +3281,18 @@ fn mount_studio_component(component: &str, body: &str, store: DataStore) -> Fret
 
             import "themes/dark.fret"
             import "{component}.fret"
-            action camera_reset() @host-action("camera.reset")
-            action camera_snap(Value) @host-action("camera.snap")
-            action asset_folder(Value) @host-action("asset.folder")
-            action open_menu() @host-action("menu.open")
-            action menu_choose(Value) @host-action("menu.choose")
-            action studio_command(Value) @host-action("studio.command")
-            action scene_rename(Value) @host-action("scene.rename")
-            action position_reset(Value) @host-action("position.reset")
-            action position_keyframe(Value) @host-action("position.keyframe")
-            action position_copy(Value) @host-action("position.copy")
+            action camera_reset() = "camera.reset"
+            action camera_snap(Value) = "camera.snap"
+            action asset_folder(Value) = "asset.folder"
+            action open_menu() = "menu.open"
+            action menu_choose(Value) = "menu.choose"
+            action studio_command(Value) = "studio.command"
+            action scene_rename(Value) = "scene.rename"
+            action position_reset(Value) = "position.reset"
+            action position_keyframe(Value) = "position.keyframe"
+            action position_copy(Value) = "position.copy"
             extern position: Vec3
-            extern position_x: Number @host-path("position.x")
+            extern position_x: Number = "position.x"
             template Fixture {{
                 box &component_fixture {{
                     width: 560px

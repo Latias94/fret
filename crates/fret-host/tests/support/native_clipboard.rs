@@ -105,8 +105,10 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
                 r#"
     @fret(1)
 
+    extern amount: Number = "amount"
     template Surface {
         drag_number &number {
+            key: "number"
             value <=> amount
             min: 0
             max: 100
@@ -114,6 +116,7 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
             width: 120px
             height: 30px
             text_input &editor @part(input) {
+                key: "editor"
                 width: 100px
                 height: 30px
             }

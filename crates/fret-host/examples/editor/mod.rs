@@ -321,7 +321,7 @@ impl Workspace {
             Some("editor.help") => set_label(
                 &mut ui.store,
                 "editor.status",
-                "F2 Rename  ·  Shift+F10 Context menu  ·  Drag assets to the Inspector",
+                "F2 Rename  |  Shift+F10 Context menu  |  Drag assets to the Inspector",
             ),
             _ => {}
         }
@@ -1342,24 +1342,27 @@ fn route_editor_binding(ui: &mut HostedSurface, action: UiAction) -> Option<fret
 const OUTLINER: &[u8] = br#"
     @fret(1)
     import "@fret-ui/studio/components/workbench_outliner.fret" as studio
-    import "@fret-ui/studio/themes/dark.fret" as studio
-    theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" as studio }
-    theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" as studio }
-    theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high-contrast.fret" as studio }
-    extern outliner_query: String @host-path("editor.outliner_query")
+    import "@fret-ui/studio/themes/dark.fret"
+    theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" }
+    theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" }
+    theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high-contrast.fret" }
+    extern outliner_query: String = "editor.outliner_query"
+    action commit_rename(Value) = "editor.outliner_commit"
     template EditorOutliner {
-        studio::WorkbenchOutliner(query <=> outliner_query, on_rename: "editor.outliner_commit")
+        studio::WorkbenchOutliner(query <=> outliner_query) {
+            on rename(request) => emit commit_rename(request)
+        }
     }
 "#;
 
 const INSPECTOR: &[u8] = br#"
     @fret(1)
     import "@fret-ui/studio/components/workbench_inspector.fret" as studio
-    import "@fret-ui/studio/components/workbench_preview.fret" as studio
-    import "@fret-ui/studio/themes/dark.fret" as studio
-    theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" as studio }
-    theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" as studio }
-    theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high-contrast.fret" as studio }
+    import "@fret-ui/studio/components/workbench_preview.fret" as preview
+    import "@fret-ui/studio/themes/dark.fret"
+    theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" }
+    theme light @theme(palette: "light") { import "@fret-ui/studio/themes/light.fret" }
+    theme high_contrast @theme(contrast: true) { import "@fret-ui/studio/themes/high-contrast.fret" }
 "#;
 
 fn load_editor_sources() -> Result<(UiBlueprint, Arc<CompiledModule>, UiBlueprint)> {

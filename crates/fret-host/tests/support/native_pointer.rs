@@ -47,6 +47,7 @@ fn number_surface() -> (HostedSurface, NodeId, SurfaceCoordinates) {
                 width: 60px
                 height: 30px
                 box &handle @part(handle) {
+                    key: "handle"
                     width: 30px
                     height: 30px
                 }

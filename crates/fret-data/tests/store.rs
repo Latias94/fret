@@ -139,7 +139,7 @@ fn removing_bindings_repairs_pending_work_and_reverse_indices() {
     let path = store.path("label");
     let nodes = [(); 3].map(|_| tree.spawn(NodeKind::Text("".into()), NodeStyle::default()));
     let [first, kept, last] = nodes;
-    let selected = Arc::new(CompiledExpr::compile_expr("label == 'three'", |_| path).unwrap());
+    let selected = Arc::new(CompiledExpr::compile_expr(r#"label == "three""#, |_| path).unwrap());
     let binding = || {
         vec![
             ("value".into(), Arc::new(CompiledExpr::Direct(path)), None),
@@ -910,8 +910,9 @@ template Main {
     }
     assert_ne!(count, replacement);
     assert_eq!(store.get(replacement), Some(&UiValue::I64(4)));
+    assert!(store.set(replacement, 17_i64.into()));
     store.flush(&mut peer);
-    assert_eq!(peer.kind(label), Some(&NodeKind::Text("".into())));
+    assert_eq!(peer.kind(label), Some(&NodeKind::Text("5".into())));
     assert_eq!(store.get_typed(mirror), None);
 
     let fresh_id = fresh.tree_id();
@@ -1323,7 +1324,7 @@ fn localizer_replacement_and_revision_both_invalidate() {
     let mut peer = UiTree::new();
     let mut store = DataStore::new();
     let title = store.path("title");
-    let expr = CompiledExpr::compile_expr("t('title')", |path| store.path(path)).unwrap();
+    let expr = CompiledExpr::compile_expr(r#"t("title")"#, |path| store.path(path)).unwrap();
     store.replace_computed([(title, Some(expr))]).unwrap();
     let revision = Arc::new(AtomicU64::new(0));
     store.set_localizer(Some(Box::new(Locale(

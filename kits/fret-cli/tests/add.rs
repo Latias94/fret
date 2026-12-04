@@ -369,7 +369,7 @@ fn mixed_install_must_compile_before_replacing_any_files() {
     fixture.manifest["recipes"][1]["files"][0] =
         asset(&fixture.registry, "widget.fret", "widget.fret", WIDGET);
     fixture.write_manifest();
-    failure(&fixture.install(&[]), "widgets::Extra");
+    failure(&fixture.install(&[]), "unknown element `widgets::Extra`");
     assert_eq!(fs::read_to_string(entry).unwrap(), local);
     assert_eq!(fs::read(installed).unwrap(), widget_before);
     assert_eq!(fs::read(fixture.workspace.join(LOCK)).unwrap(), lock);

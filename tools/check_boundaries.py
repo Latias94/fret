@@ -54,14 +54,14 @@ KIT_DEPS: dict[str, set[str]] = {
     "fret-grid": {"fret-base", "fret-core", "fret-data", "fret-render"},
     "fret-lsp": {
         "fret-base", "fret-bindgen", "fret-data", "fret-devtools", "fret-grid",
-        "fret-inspector", "fret-table", "fret-tooling", "fret-ui-assets",
+        "fret-inspector", "fret-syntax", "fret-table", "fret-tooling", "fret-ui-assets",
     },
     "fret-table": {"fret-base", "fret-core", "fret-data"},
     "fret-test": {"fret-a11y", "fret-base", "fret-core", "fret-cpu", "fret-data", "fret-render", "fret-wgpu"},
     "fret-tooling": {
         "fret-base", "fret-core", "fret-data", "fret-devtools", "fret-grid", "fret-inspector", "fret-syntax", "fret-table",
     },
-    "fret-ui-assets": {"fret-data"},
+    "fret-ui-assets": {"fret-data", "fret-syntax"},
 }
 
 PROC_MACRO_DEPS = {"syn", "quote", "proc-macro2"}
@@ -107,7 +107,7 @@ ALLOWED_EXTERNAL_DEPS = {
 }
 
 DOCKSPACE_OWNERS = {Path("crates/fret-host/Cargo.toml"), Path("kits/fret-dockspace/Cargo.toml")}
-BANNED_PACKAGES = {"chrono", "fret-dock", "kdl"}
+BANNED_PACKAGES = {"chrono", "fret-dock"}
 MINIMAL_ROOTS = {"fret-syntax", "fret-core", "fret-data", "fret-base", "fret-render", "fret-cpu", "fret-dockspace"}
 CI_TARGETS = (
     "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin", "wasm32-unknown-unknown",
@@ -159,8 +159,6 @@ def check_dependency_policy(
         path = path.relative_to(ROOT)
     if workspace_member and "chrono" in dependencies:
         errors.append(f"{path}: chrono is forbidden in Fret workspace dependencies")
-    if workspace_member and "kdl" in dependencies:
-        errors.append(f"{path}: kdl is forbidden in Fret workspace dependencies")
     if "fret-dock" in dependencies:
         errors.append(f"{path}: fret-dock is a retired package")
     if "dockspace" in dependencies and path not in DOCKSPACE_OWNERS:
@@ -196,7 +194,7 @@ def check_workspace(manifest: str, allowed: dict[str, set[str]], errors: list[st
     packages = {pkg["name"]: pkg for pkg in meta["packages"] if pkg["id"] in members}
     for pkg in meta["packages"]:
         if pkg["id"] not in members:
-            # Product lockfiles catch chrono and kdl when they enter resolution.
+            # Product lockfiles catch chrono when they enter resolution.
             check_dependency_policy(
                 Path(pkg["manifest_path"]), {dep["name"] for dep in pkg["dependencies"]}, errors,
                 workspace_member=False,

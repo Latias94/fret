@@ -2,27 +2,32 @@
 
 import "cabinet.fret" as skin
 template BandSelector {
-    consume "cabinet.band" as band: Value
+    consume inout! "cabinet.band" as band: String
     select &band_picker {
+        key: "band_picker"
         value <=> band
         width: 164px
         flex-direction: "column"
-        slot dial(merge: true, part: trigger) @branch("dial-slot") {
+        box &frequency_dial @part(trigger) {
+            key: "frequency_dial"
             height: 32px
-            text {
-                value: "Band"
-                aria-label: "Receiver band"
+            aria-label: "Receiver band"
+            slot dial @key("dial-slot") {
+                text("Band")
             }
         }
         box &band_options @part(content) {
+            key: "band_options"
             width: 164px
             flex-direction: "column"
             text &longwave @part(option) {
+                key: "longwave"
                 value: "Longwave"
                 item-key: "longwave"
                 height: 26px
             }
             text &shortwave @part(option) {
+                key: "shortwave"
                 value: "Shortwave"
                 item-key: "shortwave"
                 height: 26px
@@ -32,16 +37,18 @@ template BandSelector {
 }
 template Main {
     skin::RecordCabinet(caption: "Recorded signals") {
-        slot instruments {
+        slot instruments(label_ref, hint_ref) {
             BandSelector() {
                 slot dial {
-                    text &frequency_dial {
+                    text &tuning_label {
+                        key: "tuning_label"
                         value: "Tune"
                         aria-label: "Receiver band"
                     }
                 }
             }
             data_table &ledger {
+                key: "ledger"
                 row-height: 26
                 width: 220px
                 height: 72px

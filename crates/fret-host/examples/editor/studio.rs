@@ -670,7 +670,7 @@ impl Preview {
         let skin = module.mount(
             &mut ui.tree,
             &mut ui.store,
-            "studio::PreviewInspector",
+            "preview::PreviewInspector",
             MountOptions {
                 track_changes: true,
                 environment: EnvironmentScope::Shared(ui.root),
@@ -687,7 +687,7 @@ impl Preview {
             &mut base,
             &skin,
             root,
-            TreeViewSkin::new(module, "studio::PreviewAssetRow", 8),
+            TreeViewSkin::new(module, "preview::PreviewAssetRow", 8),
             AssetPickerConfig::default(),
         )?;
         let search = base

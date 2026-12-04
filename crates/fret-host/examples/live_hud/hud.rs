@@ -486,8 +486,8 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
         r#"
         @fret(1)
 
-        action hud_repair() @host-action("hud.repair")
-        action hud_scan() @host-action("hud.scan")
+        action hud_repair() = "hud.repair"
+        action hud_scan() = "hud.scan"
         state finished: Bool = false
         keyframes appear {
             from {
@@ -505,6 +505,7 @@ fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
         }
         template PlayerHud {
             box &panel {
+                key: "panel"
                 class: "enter"
                 width: 80px
                 height: 40px

@@ -5,7 +5,7 @@ use fret_core::{
 use fret_data::{
     DataStore,
     frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
-    native::parse_native_blueprint,
+    parse_blueprint,
     patch::{MountOptions, MountedBlueprint},
 };
 use fret_render::DrawList;
@@ -65,7 +65,7 @@ impl Harness {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         tree.set_cue_capacity(16);
-        let mount = parse_native_blueprint(source)
+        let mount = parse_blueprint(source)
             .unwrap()
             .compile(&[])
             .unwrap()

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CompiledExpr, ExprCode, ExprOp, Ops, Program, UiValue,
-    native::{ColorSpace, Intrinsic},
+    compiler::{ColorSpace, Intrinsic},
 };
 use crate::value::PathInterner;
 
@@ -60,10 +60,10 @@ impl Expression {
                             ExprOp::Nested(expression) => {
                                 Instruction::Eval(Box::new(Self::encode(expression, symbols)?))
                             }
-                            ExprOp::NativeCall(Intrinsic::Checked(op)) => {
+                            ExprOp::IntrinsicCall(Intrinsic::Checked(op)) => {
                                 Instruction::Checked(op.portable_name()?.into())
                             }
-                            ExprOp::NativeCall(Intrinsic::Color(space, count)) => {
+                            ExprOp::IntrinsicCall(Intrinsic::Color(space, count)) => {
                                 Instruction::Color(
                                     match space {
                                         ColorSpace::Linear => "linear_rgba",
@@ -76,7 +76,7 @@ impl Expression {
                                     *count,
                                 )
                             }
-                            ExprOp::NativeCall(
+                            ExprOp::IntrinsicCall(
                                 intrinsic @ (Intrinsic::Repeat
                                 | Intrinsic::Minmax
                                 | Intrinsic::Polygon(_)
@@ -94,8 +94,10 @@ impl Expression {
                                 };
                                 Instruction::Constructor(name.into(), intrinsic.arity())
                             }
-                            ExprOp::NativeCall(Intrinsic::List(count)) => Instruction::List(*count),
-                            ExprOp::NativeCall(Intrinsic::Record(names)) => {
+                            ExprOp::IntrinsicCall(Intrinsic::List(count)) => {
+                                Instruction::List(*count)
+                            }
+                            ExprOp::IntrinsicCall(Intrinsic::Record(names)) => {
                                 Instruction::Record(names.iter().map(ToString::to_string).collect())
                             }
                             ExprOp::Channel(channel) => Instruction::Channel(*channel),
@@ -115,7 +117,7 @@ impl Expression {
                 let mut ops = code.0.ops.iter();
                 while let Some(op) = ops.next() {
                     let (operand, precision) = match op {
-                        ExprOp::NativePrecision(precision) => (ops.next()?, Some(*precision)),
+                        ExprOp::FormatPrecision(precision) => (ops.next()?, Some(*precision)),
                         operand => (operand, None),
                     };
                     let expression = match operand {
@@ -175,7 +177,7 @@ impl Expression {
                             return None;
                         }
                         *remaining = remaining.checked_sub(1)?;
-                        ops.push(ExprOp::NativePrecision(precision));
+                        ops.push(ExprOp::FormatPrecision(precision));
                     }
                     let operand = segment.expression.decode_inner(
                         symbols,
@@ -216,7 +218,7 @@ impl Expression {
                     _ => return None,
                 },
                 Instruction::Checked(name) => {
-                    ExprOp::NativeCall(Intrinsic::Checked(ExprOp::portable_opcode(name)?))
+                    ExprOp::IntrinsicCall(Intrinsic::Checked(ExprOp::portable_opcode(name)?))
                 }
                 Instruction::Color(name, count) => {
                     let mut intrinsic = Intrinsic::named(
@@ -231,7 +233,7 @@ impl Expression {
                     if !matches!(intrinsic, Intrinsic::Color(..)) {
                         return None;
                     }
-                    ExprOp::NativeCall(intrinsic)
+                    ExprOp::IntrinsicCall(intrinsic)
                 }
                 Instruction::Constructor(name, count) => {
                     let intrinsic = Intrinsic::named(name, *count, Default::default()).ok()?;
@@ -245,10 +247,10 @@ impl Expression {
                     ) {
                         return None;
                     }
-                    ExprOp::NativeCall(intrinsic)
+                    ExprOp::IntrinsicCall(intrinsic)
                 }
                 Instruction::List(count) if *count <= 1024 => {
-                    ExprOp::NativeCall(Intrinsic::List(*count))
+                    ExprOp::IntrinsicCall(Intrinsic::List(*count))
                 }
                 Instruction::Record(fields) if fields.len() <= 1024 => {
                     let mut unique = std::collections::BTreeSet::new();
@@ -260,7 +262,9 @@ impl Expression {
                             return None;
                         }
                     }
-                    ExprOp::NativeCall(Intrinsic::Record(fields.iter().map(Into::into).collect()))
+                    ExprOp::IntrinsicCall(Intrinsic::Record(
+                        fields.iter().map(Into::into).collect(),
+                    ))
                 }
                 Instruction::List(_) | Instruction::Record(_) => return None,
                 Instruction::Channel(channel) => ExprOp::Channel(*channel),

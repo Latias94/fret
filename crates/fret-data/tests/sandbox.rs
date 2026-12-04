@@ -1337,7 +1337,7 @@ fn cue_assets_require_explicit_capabilities_before_mounting() {
 }
 
 #[test]
-fn source_span_edits_preserve_pseudo_preview_and_native_children() {
+fn source_span_edits_preserve_pseudo_preview_and_children() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let policy = policy();
@@ -1820,31 +1820,16 @@ template Main { sprite { atlas: "art/icon.png" } }"#,
 }
 
 #[test]
-fn assets_on_action_entries_still_require_action_permission() {
-    use fret_data::asset::AssetUri;
-    let mut source = parse_blueprint(
+fn an_asset_grant_does_not_grant_a_same_named_action() {
+    let source = parse_blueprint(
         r#"@fret(1)
-template Main { button }"#,
+action accept(String) = "accept"
+template Main {
+    button { on click => emit accept("ready") }
+    sprite { atlas: "accept" }
+}"#,
     )
     .unwrap();
-    // Keep exercising the legacy asset and action checks on the same entry.
-    source.native = false;
-    let button = &mut source.declarations[0].children[0];
-    button.entries = [
-        BlueprintEntry {
-            name: Some("on-click".into()),
-            value: PropExpr::Asset(AssetUri::new("accept").unwrap().into()),
-            annotation: None,
-            span: button.span,
-        },
-        BlueprintEntry {
-            name: Some("arg".into()),
-            value: PropExpr::Literal("ready".into()),
-            annotation: None,
-            span: button.span,
-        },
-    ]
-    .into();
     let mut policy = policy();
     policy.allow_asset("accept");
     let mut tree = UiTree::new();
@@ -1867,15 +1852,28 @@ template Main { button }"#,
         .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
         .unwrap();
     let button = tree.children(mounted.root())[0];
-    assert!(
-        tree.semantic_flags(button)
-            .contains(SemanticsFlags::CONFIRM_REQUIRED)
-    );
     assert!(tree.trigger(
         button,
         &fret_core::EventKind::Click,
         ChangeSource::Programmatic
     ));
+    let mut prompted = false;
+    store.resolve_authored_events(&mut tree, |_, _, prompt| {
+        assert_eq!(prompt, "Apply changes?");
+        prompted = true;
+        false
+    });
+    assert!(prompted);
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(tree.trigger(
+        button,
+        &fret_core::EventKind::Click,
+        ChangeSource::Programmatic
+    ));
+    store.resolve_authored_events(&mut tree, |_, _, prompt| {
+        assert_eq!(prompt, "Apply changes?");
+        true
+    });
     let actions = store.drain_actions(&mut tree);
     assert!(
         matches!(actions.as_slice(), [UiAction::Trigger { source, action, payload: Some(payload), .. }]

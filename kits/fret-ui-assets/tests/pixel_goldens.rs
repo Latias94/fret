@@ -90,16 +90,19 @@ fn cpu_rtl_grid() {
                 grid-template-columns: "36px 1fr 28px"
                 grid-template-rows: "24px 1fr"
                 box &first {
+                    key: "first"
                     grid-column: 1
                     grid-row: 1
                     bg: #73b8ff
                 }
                 box &last {
+                    key: "last"
                     grid-column: 3
                     grid-row: 1
                     bg: #ffb759
                 }
                 box &span {
+                    key: "span"
                     grid-column: "1 / span 2"
                     grid-row: 2
                     bg: #60c393
@@ -136,16 +139,19 @@ fn cpu_nested_percentages_and_intrinsic_text() {
                 align-items: "start"
                 padding: 8px
                 box &outer {
+                    key: "outer"
                     width: 75%
                     padding: 8px
                     bg: #28516b
                     align-items: "start"
                     box &inner {
+                        key: "inner"
                         width: 60%
                         padding: 4px
                         bg: #539fa2
                         align-items: "start"
                         text &title {
+                            key: "title"
                             text: heading
                             font-family: "Inter"
                             font-size: 14px
@@ -184,6 +190,7 @@ fn cpu_mixed_font_baselines() {
                 gap: 7px
                 padding: 8px
                 text &sans {
+                    key: "sans"
                     value: "Aa"
                     font-family: "Inter"
                     font-size: 32px
@@ -191,6 +198,7 @@ fn cpu_mixed_font_baselines() {
                     bg: #34243c
                 }
                 text &mono {
+                    key: "mono"
                     value: "001"
                     font-family: "JetBrains Mono"
                     font-size: 18px

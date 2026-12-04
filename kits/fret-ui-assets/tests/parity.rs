@@ -478,22 +478,43 @@ fn atlas_and_cue_assets_are_classified_by_name_and_reference() {
         .unwrap();
     let mut cues = BTreeSet::new();
     classification::record_document_cues(
-        br#"
+        br##"
         @fret(1)
         style (button) { @cue(click, "../sounds/click.bin"); }
-        template Main { button { @cue(click, "../sounds/press.bin"); } }
+        template Incomplete { text { width:; } }
+        template Main {
+            button @cue(click, "../sounds/\u{70}ress.bin")
+            button { cue-confirm: ("../sounds/confirm.bin") }
+            choreography mode ("ready") {
+                from * -> Ready {
+                    cue(r#"../sounds/ready.bin"#, haptic: "light") at 0ms
+                }
+            }
+        }
         style (.motion) { @cue(focus, "@fret-ui/studio/media/bump.bin"); }
+        "##,
+        &uri,
+        roots,
+        &mut cues,
+    )
+    .unwrap();
+    classification::record_document_cues(
+        br#"@fret(23)
+        template Future { button @cue(click, "../sounds/unknown.bin"); }
         "#,
         &uri,
         roots,
         &mut cues,
     )
     .unwrap();
+    assert!(classification::record_document_cues(b"\xff", &uri, roots, &mut cues).is_err());
     assert_eq!(
         cues.iter().map(|uri| uri.as_str()).collect::<Vec<_>>(),
         [
             "@fret-ui/app/sounds/click.bin",
+            "@fret-ui/app/sounds/confirm.bin",
             "@fret-ui/app/sounds/press.bin",
+            "@fret-ui/app/sounds/ready.bin",
             "@fret-ui/studio/media/bump.bin",
         ]
     );
@@ -642,7 +663,7 @@ template Main { Button; }
         )
         .unwrap();
     let replacement = br#"@fret(1)
-action overlay_click() @host-action("overlay.click")
+action overlay_click() = "overlay.click"
 export template Button { button("Override") { on click => emit overlay_click(); } }
 "#;
     memory

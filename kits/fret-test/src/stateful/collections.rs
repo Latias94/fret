@@ -53,7 +53,8 @@ impl VariableList {
 
 template ListRow {
     state label: String = ""
-    text &list_label {
+    text {
+        key: "list_label"
         text: label
         font-size: 10px
     }
@@ -404,9 +405,11 @@ template TreeLine {
     state row_key: String = ""
     state label: String = ""
     box &tree_item @part(item) {
+        key: "tree_item"
         width: 164px
         height: 20px
-        text &tree_label {
+        text {
+            key: "tree_label"
             text: label
             width: 90px
             font-size: 12px

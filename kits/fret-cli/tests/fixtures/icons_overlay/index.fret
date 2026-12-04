@@ -1,6 +1,6 @@
 @fret(1)
 
-action overlay_activate() @host-action("overlay.activate")
+action overlay_activate() = "overlay.activate"
 export template Icon {
     button {
         value: "Override"

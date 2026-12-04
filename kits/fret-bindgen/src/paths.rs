@@ -4,12 +4,39 @@ use std::{
 };
 
 use fret_data::{
-    BlueprintNode, SourceSpan, SurfaceEnvironment, UiBlueprint, blueprint::BlueprintManifest,
+    BlueprintNode, PropExpr, SourceSpan, SurfaceEnvironment, UiBlueprint, UiValue,
+    blueprint::BlueprintManifest,
     expr::VectorChannel,
+    schema::{Type, TypeGraph, TypeId},
 };
 use quote::ToTokens;
 
-use crate::{Error, Extern, Name, Options, canonical_name, extern_kind, name, validate_overrides};
+use crate::{
+    Error, Name, Options, canonical_name, name,
+    types::{Codec, Codecs, scalar_rust},
+    validate_overrides,
+};
+
+pub(super) enum PathType {
+    Stored(Cow<'static, str>),
+    Schema(Codec),
+}
+
+impl PathType {
+    pub fn signature(&self) -> &str {
+        match self {
+            Self::Stored(ty) => ty,
+            Self::Schema(codec) => &codec.signature,
+        }
+    }
+
+    pub fn rust(&self) -> &str {
+        match self {
+            Self::Stored(ty) => ty,
+            Self::Schema(codec) => &codec.rust,
+        }
+    }
+}
 
 pub(super) struct Handles {
     pub paths: Vec<PathHandle>,
@@ -20,11 +47,13 @@ pub(super) struct PathHandle {
     pub name: Name,
     pub base: String,
     pub channel: Option<VectorChannel>,
-    pub ty: Option<Cow<'static, str>>,
+    pub ty: Option<PathType>,
     pub scope: PathScope,
     pub writable: bool,
+    pub wire_codec: Option<String>,
 }
 
+#[derive(Debug)]
 pub(super) enum PathScope {
     Global,
     MountLocal,
@@ -42,22 +71,28 @@ pub(super) struct LocalHandle {
     pub name: Name,
     pub owner: String,
     pub state: String,
+    pub writable: bool,
     pub channel: Option<VectorChannel>,
-    pub ty: Option<Cow<'static, str>>,
+    pub ty: Option<PathType>,
 }
 
 impl Handles {
     pub fn collect(
         blueprint: &UiBlueprint,
         manifest: &BlueprintManifest,
-        externs: &BTreeMap<&str, Extern>,
+        graph: &TypeGraph,
+        codecs: &mut Codecs<'_>,
         options: &Options,
     ) -> Result<Self, Error> {
         let named_locals: BTreeMap<_, _> = blueprint
             .declarations
             .iter()
             .filter(|node| matches!(node.tag.as_str(), "state" | "computed"))
-            .filter_map(|node| Some((canonical_name(blueprint, node)?, node.tag == "state")))
+            .filter_map(|node| Some((canonical_name(blueprint, node)?, node)))
+            .collect();
+        let externs: BTreeMap<_, _> = blueprint
+            .declarations("extern")
+            .filter_map(|node| Some((node.arg(0)?.as_str()?, node)))
             .collect();
         let mut paths = BTreeMap::<_, (bool, Option<String>)>::new();
         let mut local_accesses = BTreeSet::new();
@@ -104,16 +139,20 @@ impl Handles {
                     options.edition,
                     &mut global_names,
                 )?;
-                let external = externs.get(base);
+                let external = externs.get(base).copied();
+                let local = named_locals.get(base).copied();
                 let (scope, writable) = if let Some(contract) = external {
+                    let read_only = contract.prop("read-only").is_some_and(|entry| {
+                        matches!(entry.value, PropExpr::Literal(UiValue::Bool(true)))
+                    });
                     (
                         PathScope::Global,
-                        !contract.read_only && (channel.is_none() || write),
+                        !read_only && (channel.is_none() || write),
                     )
-                } else if let Some(&writable) = named_locals.get(base) {
+                } else if let Some(local) = local {
                     (
                         PathScope::MountLocal,
-                        writable && (channel.is_none() || write),
+                        local.tag == "state" && (channel.is_none() || write),
                     )
                 } else if SurfaceEnvironment::supports_token(base) {
                     (PathScope::Environment, false)
@@ -136,7 +175,10 @@ impl Handles {
                     &key,
                     alternate.as_deref(),
                     channel.is_some(),
-                    external.and_then(|contract| contract.ty),
+                    external
+                        .or(local)
+                        .and_then(|node| graph.declaration_type(node.span)),
+                    codecs,
                 )?;
                 possible.insert(key);
                 possible.extend(alternate);
@@ -147,6 +189,9 @@ impl Handles {
                     ty,
                     scope,
                     writable,
+                    wire_codec: external
+                        .and_then(|node| node.prop("@codec")?.as_str())
+                        .map(str::to_owned),
                 })
             })
             .collect::<Result<_, Error>>()?;
@@ -209,16 +254,15 @@ impl Handles {
                     &key,
                     None,
                     channel.is_some(),
-                    state
-                        .prop("type")
-                        .and_then(|entry| entry.as_str())
-                        .and_then(local_type),
+                    graph.declaration_type(state.span),
+                    codecs,
                 )?;
                 possible.insert(key);
                 Ok(LocalHandle {
                     name,
                     owner: owner.to_string(),
                     state: base.to_owned(),
+                    writable: state.tag == "state",
                     channel,
                     ty,
                 })
@@ -310,8 +354,9 @@ fn path_type(
     key: &str,
     alt: Option<&str>,
     channel: bool,
-    declared: Option<&'static str>,
-) -> Result<Option<Cow<'static, str>>, Error> {
+    declared: Option<TypeId>,
+    codecs: &mut Codecs<'_>,
+) -> Result<Option<PathType>, Error> {
     if let Some(ty) = path_override(&options.path_types, key, alt)? {
         let parsed = syn::parse_str::<syn::Type>(ty).map_err(|source| Error::InvalidType {
             path: key.to_owned(),
@@ -324,13 +369,26 @@ fn path_type(
                 ty: ty.clone(),
             });
         }
-        return Ok(Some(Cow::Owned(parsed.to_token_stream().to_string())));
+        return Ok(Some(PathType::Stored(Cow::Owned(
+            parsed.to_token_stream().to_string(),
+        ))));
     }
-    Ok(if channel {
-        Some(Cow::Borrowed("::core::primitive::f32"))
-    } else {
-        declared.map(Cow::Borrowed)
-    })
+    if channel {
+        return Ok(Some(PathType::Stored(Cow::Borrowed(
+            "::core::primitive::f32",
+        ))));
+    }
+    let Some(id) = declared else { return Ok(None) };
+    let ty = match *codecs.get(id) {
+        Type::Scalar(_, kind) => PathType::Stored(Cow::Borrowed(scalar_rust(kind))),
+        Type::Value => return Ok(None),
+        Type::Action(_) => PathType::Stored(Cow::Borrowed(scalar_rust(fret_data::ValueKind::Str))),
+        Type::List(inner) | Type::Map(inner) if matches!(codecs.get(inner), Type::Value) => {
+            return Ok(None);
+        }
+        _ => PathType::Schema(codecs.codec(id)?),
+    };
+    Ok(Some(ty))
 }
 
 fn is_channel_type(ty: &syn::Type) -> bool {
@@ -360,15 +418,5 @@ fn is_channel_type(ty: &syn::Type) -> bool {
                 && matches!(scalar.as_str(), "f32" | "f64")
         }
         _ => false,
-    }
-}
-
-fn local_type(kind: &str) -> Option<&'static str> {
-    match kind {
-        "action" => Some("::core::option::Option<::std::sync::Arc<::core::primitive::str>>"),
-        "list" => Some("::std::sync::Arc<[::fret_data::UiValue]>"),
-        "object" => Some("::std::sync::Arc<::fret_data::value::UiObject>"),
-        "null" => Some("()"),
-        _ => extern_kind(kind)?.1,
     }
 }

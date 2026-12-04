@@ -39,7 +39,7 @@ template SignalRack {
         }
         hold_button {
             on press => emit seal()
-            hold-ms: 400
+            hold-duration: 400ms
             cancel-threshold: 6
             box @part(trigger) {
                 id: "seal-pad"

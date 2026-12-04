@@ -7,10 +7,7 @@ use fret_core::{
     layout::{LayoutPass, Length, ViewportMetrics},
     text::TextLayoutCache,
 };
-use fret_data::{
-    BlueprintEntry, DataStore, PropExpr, UiBlueprint, UiValue, parse_blueprint,
-    patch::MountedBlueprint,
-};
+use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const TABS: &str = r#"
 @fret(1)
@@ -19,8 +16,8 @@ state first: String = "a"
 state middle: Bool = true
 state disabled: Bool = false
 state active: String = "b"
-action close(RowKey) @host-action("close")
-action select(String?) @host-action("select")
+action close(RowKey) = "close"
+action select(String?) = "select"
 template Main {
     box {
         flex-direction: "column"
@@ -91,10 +88,7 @@ struct Ui {
 
 impl Ui {
     fn new(source: &str) -> Self {
-        Self::from_blueprint(parse_blueprint(source).unwrap())
-    }
-
-    fn from_blueprint(blueprint: UiBlueprint) -> Self {
+        let blueprint = parse_blueprint(source).unwrap();
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut runtime = BaseRuntime::default();
@@ -347,7 +341,7 @@ fn read_only_and_lost_focus_revoke_armed_button_gestures() {
 @fret(1)
 
 state locked: Bool = false
-action press() @host-action("press")
+action press() = "press"
 template Main {
     box {
         base_button {
@@ -359,7 +353,7 @@ template Main {
             }
         }
         hold_button {
-            hold-ms: 100
+            hold-duration: 100ms
             box &hold @part(trigger) { key: "hold";
                 on press => emit press()
                 read-only: locked
@@ -524,7 +518,7 @@ state multiple: Bool = true
 state switch_value: Bool = true
 state radio_value: String = "first"
 state locked: Bool = true
-action press(String) @host-action("press")
+action press(String) = "press"
 template Main {
     box {
         flex-direction: "column"
@@ -538,7 +532,7 @@ template Main {
         }
         hold_button &hold { key: "hold";
             on press => emit press("hold")
-            hold-ms: 60
+            hold-duration: 60ms
             box &hold_hit @part(trigger) { key: "hold_hit";
                 width: 120px
                 height: 24px
@@ -657,14 +651,15 @@ fn button_space_releases_once_and_hold_owns_a_press_on_a_child() {
 }
 
 #[test]
-fn rebound_press_arguments_never_escape_old_space_or_hold_gestures() {
-    // The legacy property binding cancels armed gestures when its value changes.
+fn rebound_press_actions_cancel_armed_space_and_hold_gestures() {
     let source = r#"
 @fret(1)
-state payload: String = "button"
-state hold_arg: String = "hold"
-state delay: Int = 60
-action press() = "press"
+state button_action: Action<String> = button_press
+state hold_action: Action<String> = hold_press
+state delay: Duration = 60ms
+action button_press(String)
+action hold_press(String)
+action replacement(String)
 template Main {
     box {
         flex-direction: "column"
@@ -673,7 +668,7 @@ template Main {
             box &button_hit @part(trigger) { key: "button_hit"; width: 120px; height: 24px }
         }
         hold_button &hold { key: "hold";
-            hold-ms: delay
+            hold-duration: delay
             box &hold_hit @part(trigger) { key: "hold_hit";
                 width: 120px
                 height: 24px
@@ -684,46 +679,47 @@ template Main {
 }
 "#;
     for on_trigger in [false, true] {
-        let mut legacy = parse_blueprint(source).unwrap();
-        legacy.native = false;
-        let template = legacy
-            .declarations
-            .iter_mut()
-            .find(|node| node.tag == "template")
-            .unwrap();
-        let controls = &mut template.children[0].children;
-        for (control, arg) in controls.iter_mut().zip(["{payload}", "{hold_arg}"]) {
-            let owner = if on_trigger {
-                &mut control.children[0]
-            } else {
-                control
-            };
-            let mut entries = owner.entries.to_vec();
-            for (name, value) in [
-                ("on-press", PropExpr::Literal("press".into())),
-                ("arg", PropExpr::Binding(arg.into())),
-            ] {
-                entries.push(BlueprintEntry {
-                    name: Some(name.into()),
-                    value,
-                    annotation: None,
-                    span: owner.span,
-                });
-            }
-            owner.entries = entries.into();
-        }
-        let mut ui = Ui::from_blueprint(legacy);
+        let (button_owner, hold_owner) = if on_trigger {
+            ("key: \"button_hit\";", "key: \"hold_hit\";")
+        } else {
+            ("key: \"button\";", "key: \"hold\";")
+        };
+        let source = source
+            .replace(
+                button_owner,
+                &format!("{button_owner} on press => emit (button_action)(\"button\");"),
+            )
+            .replace(
+                hold_owner,
+                &format!("{hold_owner} on press => emit (hold_action)(\"hold\");"),
+            );
+        let mut ui = Ui::new(&source);
         let button = ui.node("button_hit");
         ui.focus("button_hit");
         ui.key(KeyCode::Space, false);
-        ui.set("payload", "new-button".into());
+        ui.set("button_action", "replacement".into());
         assert_eq!(ui.node("button_hit"), button);
         ui.key(KeyCode::Space, true);
         assert!(ui.payloads().is_empty());
         ui.key(KeyCode::Space, false);
         ui.key(KeyCode::Space, true);
-        assert_eq!(ui.payloads(), [UiValue::from("new-button")]);
-        for (path, value) in [("hold_arg", "new-hold".into()), ("delay", 100.into())] {
+        let assert_replacement = |ui: &mut Ui, expected: &str| {
+            let actions = ui.store.drain_actions(&mut ui.tree);
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [UiAction::Trigger { action, payload: Some(payload), .. }]
+                        if ui.store.action_interner().resolve(*action) == Some("replacement")
+                            && payload.as_str() == Some(expected)
+                ),
+                "{actions:?}"
+            );
+        };
+        assert_replacement(&mut ui, "button");
+        for (path, value) in [
+            ("hold_action", "replacement".into()),
+            ("delay", 100.0.into()),
+        ] {
             ui.pointer("hold_icon", PointerButton::Primary, false);
             ui.tick(30);
             ui.set(path, value);
@@ -737,7 +733,7 @@ template Main {
         }
         ui.pointer("hold_icon", PointerButton::Primary, false);
         ui.tick(100);
-        assert_eq!(ui.payloads(), [UiValue::from("new-hold")]);
+        assert_replacement(&mut ui, "hold");
     }
 }
 
@@ -749,7 +745,7 @@ fn invalid_group_values_are_rejected_before_writes_or_receipts() {
 
 state picks: String = "a"
 state opened: Value = null
-action change(Value) @host-action("change")
+action change(Value) = "change"
 template Main {
     box {
         toggle_group &group { key: "group";

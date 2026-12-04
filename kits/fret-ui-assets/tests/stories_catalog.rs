@@ -7,7 +7,7 @@ use fret_core::{
 use fret_data::{
     DataStore, UiBlueprint, UiValue,
     asset::{LoadOutcome, load_blueprint},
-    parse_blueprint, parse_native_blueprint,
+    parse_blueprint,
 };
 use fret_test::{Finder, FretTester};
 use fret_ui_assets::BuiltinAssetProvider;
@@ -86,7 +86,7 @@ fn every_exported_component_has_a_runnable_catalog_story() {
                 continue;
             }
             let source = fs::read_to_string(&path).unwrap();
-            let blueprint = parse_native_blueprint(&source)
+            let blueprint = parse_blueprint(&source)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             let uri = format!(
                 "@fret-ui/{package}/{prefix}{}",

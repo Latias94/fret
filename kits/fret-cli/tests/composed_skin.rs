@@ -145,11 +145,12 @@ fn key(code: KeyCode) -> InputEvent {
 }
 
 #[test]
-fn the_projected_dial_keeps_focus_and_writes_to_the_provided_extern() {
+fn the_dial_with_projected_content_keeps_focus_and_writes_to_the_provided_extern() {
     let mut ui = Cabinet::new();
     let [picker, dial, options, shortwave] =
         ["band_picker", "frequency_dial", "band_options", "shortwave"].map(|key| ui.node(key));
     let band = ui.store.find_path("receiver.band").unwrap();
+    assert_eq!(ui.tree.parent(ui.node("tuning_label")), Some(dial));
     assert_eq!(ui.mount.write_binding(picker, "value").unwrap().path, band);
     assert!(ui.tree.set_focus_in(ui.mount.root(), dial));
     ui.press(KeyCode::Enter);

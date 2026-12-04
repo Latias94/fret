@@ -3,12 +3,12 @@ use fret_core::{
     input::{ActiveInputDevice, DispatchOptions},
     layout::{LayoutPass, ViewportMetrics},
 };
-use fret_data::{DataStore, UiValue, parse_native_blueprint};
+use fret_data::{DataStore, UiValue, parse_blueprint};
 
 #[test]
-fn native_tag_arguments_cannot_supply_legacy_action_properties() {
+fn tag_arguments_cannot_supply_event_handler_properties() {
     for node in [r#"button(arg: "payload")"#, r#"button { on-click: "go"; }"#] {
-        let error = parse_native_blueprint(&format!("@fret(1)\ntemplate Main {{ {node}; }}"))
+        let error = parse_blueprint(&format!("@fret(1)\ntemplate Main {{ {node}; }}"))
             .and_then(|source| source.compile(&[]))
             .unwrap_err();
         assert!(
@@ -32,10 +32,7 @@ template Main {
     let mut store = DataStore::new();
     let visible = store.path("visible");
     assert!(store.set(visible, false.into()));
-    let program = parse_native_blueprint(source)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let program = parse_blueprint(source).unwrap().compile(&[]).unwrap();
     let mut mount = program
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
@@ -47,10 +44,7 @@ template Main {
         assert_eq!(tree.kind(label), Some(&NodeKind::Text(expected.into())));
     }
     let strict = source.replace("out value: String?", "out value: String");
-    let error = parse_native_blueprint(&strict)
-        .unwrap()
-        .compile(&[])
-        .unwrap_err();
+    let error = parse_blueprint(&strict).unwrap().compile(&[]).unwrap_err();
     assert!(
         error.message.contains("conditionally absent output"),
         "{error}"
@@ -59,7 +53,7 @@ template Main {
 
 #[test]
 fn cycle_through_two_child_outputs_is_rejected_when_linking() {
-    let error = parse_native_blueprint(
+    let error = parse_blueprint(
         r#"@fret(1)
 template Pass { param input: Int; out value: Int = input; }
 template Main {
@@ -79,7 +73,7 @@ template Main {
 
 #[test]
 fn a_components_output_cannot_feed_its_own_presence() {
-    let error = parse_native_blueprint(
+    let error = parse_blueprint(
         r#"@fret(1)
 template Child { out visible: Bool? = true; }
 template Main {
@@ -112,10 +106,7 @@ template Main {
 "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let program = parse_native_blueprint(source)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let program = parse_blueprint(source).unwrap().compile(&[]).unwrap();
     let mount = program
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
@@ -142,7 +133,7 @@ template Main {
         ("\"#target\"", "unexpected contextual keyword"),
     ] {
         let invalid = source.replace("&target; left", &format!("{replacement}; left"));
-        let error = parse_native_blueprint(&invalid)
+        let error = parse_blueprint(&invalid)
             .and_then(|source| source.compile(&[]))
             .unwrap_err();
         assert!(error.message.contains(phase), "{error}");
@@ -162,10 +153,7 @@ template Main { Button { on close(request) => emit report(request.key); } }
 "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let program = parse_native_blueprint(source)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let program = parse_blueprint(source).unwrap().compile(&[]).unwrap();
     let mount = program
         .mount(&mut tree, &mut store, "Main", Default::default())
         .unwrap();
@@ -179,16 +167,10 @@ template Main { Button { on close(request) => emit report(request.key); } }
         [fret_core::UiAction::Trigger { source, payload: Some(UiValue::U64(42)), .. }] if *source == button));
 
     let wrong = source.replace("action report(RowKey)", "action report(Bool)");
-    let error = parse_native_blueprint(&wrong)
-        .unwrap()
-        .compile(&[])
-        .unwrap_err();
+    let error = parse_blueprint(&wrong).unwrap().compile(&[]).unwrap_err();
     assert!(error.message.contains("payload"), "{error}");
     let unknown = source.replace("request.key", "request.missing");
-    let error = parse_native_blueprint(&unknown)
-        .unwrap()
-        .compile(&[])
-        .unwrap_err();
+    let error = parse_blueprint(&unknown).unwrap().compile(&[]).unwrap_err();
     assert!(
         error.message.contains("unknown record field `missing`"),
         "{error}"
@@ -206,7 +188,7 @@ template Main { button { key: "run"; on click => emit report("before"); } }
     let mut mount = fret_data::patch::mount_blueprint(
         &mut tree,
         &mut store,
-        parse_native_blueprint(source).unwrap(),
+        parse_blueprint(source).unwrap(),
         "Main",
         None,
     )
@@ -215,7 +197,7 @@ template Main { button { key: "run"; on click => emit report("before"); } }
     let event = fret_core::EventKind::Click;
     let old = mount.event_route(&tree, button, &event).unwrap();
     assert!(tree.trigger(button, &event, ChangeSource::Programmatic));
-    let replacement = parse_native_blueprint(&source.replace("before", "after")).unwrap();
+    let replacement = parse_blueprint(&source.replace("before", "after")).unwrap();
     fret_data::patch::patch_blueprint(&mut tree, &mut store, &mut mount, replacement).unwrap();
     assert!(store.drain_actions(&mut tree).is_empty());
     assert_eq!(tree.find_by_key(mount.root(), "run"), Some(button));

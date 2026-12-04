@@ -10,7 +10,7 @@ fn declaration<'a>(ui: &'a UiBlueprint, tag: &str) -> &'a BlueprintNode {
 }
 
 #[test]
-fn parses_hud_and_editor_native_blueprints() {
+fn parses_hud_and_editor_blueprints() {
     let hud = parse_blueprint(
         r#"@fret(1)
 extern health: Int = "player.health"
@@ -49,7 +49,7 @@ template EditorWorkspace {
 }
 
 #[test]
-fn retains_style_order_and_native_value_spans() {
+fn retains_style_order_and_value_spans() {
     let source = r#"// café
 @fret(1)
 style (&main) {
@@ -302,18 +302,15 @@ template Main {
         (condition.arg(0), "visible"),
         (rows.prop("in"), "rows"),
     ] {
-        assert_eq!(
-            entry.unwrap().value,
-            PropExpr::NativeExpression(code.into())
-        );
+        assert_eq!(entry.unwrap().value, PropExpr::Expression(code.into()));
     }
     assert_eq!(
         edit.prop("bind:value").unwrap().value,
-        PropExpr::Expression("host.edit".into())
+        PropExpr::WriteTarget("host.edit".into())
     );
     assert_eq!(
         rows.children[0].prop("value").unwrap().value,
-        PropExpr::NativeExpression(r#"f"'{row.name}' {host.name} ""#.into())
+        PropExpr::Expression(r#"f"'{row.name}' {host.name} ""#.into())
     );
     let manifest = ui.extract_manifest().unwrap();
     let paths: Vec<_> = manifest
@@ -559,48 +556,32 @@ fn compiled_manifest_uses_parameter_defaults_only_at_calls_that_need_them() {
 }
 
 #[test]
-fn manifest_keeps_both_roles_of_asset_action_entries() {
-    use fret_data::BlueprintEntry;
-    use fret_data::asset::AssetRef;
-
-    let mut source = parse_blueprint(
+fn manifest_keeps_same_named_asset_and_action_entries() {
+    let source = parse_blueprint(
         r#"
 @fret(1)
 
 action accept() = "accept"
 template Main {
-    Button()
-}
-template Button {
-    button
+    sprite { atlas: "accept" }
+    button { on click => emit accept() }
 }
 "#,
     )
     .unwrap();
-    // Integration tests reach legacy action entries through the blueprint AST.
-    source.native = false;
-    let button = &mut source.declarations[2].children[0];
-    button.entries = [BlueprintEntry {
-        name: Some("on-click".into()),
-        value: PropExpr::Asset(AssetRef::new("accept").unwrap()),
-        annotation: None,
-        span: button.span,
-    }]
-    .into();
     let document = source.extract_manifest().unwrap();
     let entry = source.compile(&[]).unwrap().manifest("Main").unwrap();
     assert_eq!(entry.actions, document.actions);
     assert_eq!(entry.assets, document.assets);
     assert_eq!(entry.actions.len(), 2);
     assert!(entry.actions.iter().all(|action| action.name == "accept"));
-    let [asset] = entry.assets.as_slice() else {
-        panic!("expected one action asset");
-    };
-    assert!(entry.actions.contains(asset));
+    assert_eq!(entry.assets.len(), 1);
+    assert_eq!(entry.assets[0].name, "accept");
+    assert_ne!(entry.actions[0].span, entry.assets[0].span);
 }
 
 #[test]
-fn rejects_native_event_properties() {
+fn rejects_event_properties() {
     for property in [r#"on-click: "accept""#, r#"arg: "ready""#] {
         let source = format!("@fret(1)\ntemplate Main {{ button {{ {property} }} }}");
         let error = parse_blueprint(&source).unwrap_err();
@@ -623,7 +604,7 @@ fn rejects_valueless_tokens_at_the_token_span() {
 }
 
 #[test]
-fn reports_native_syntax_errors_with_locations() {
+fn reports_syntax_errors_with_locations() {
     let source = "@fret(1)\n// café\ntemplat Main {}\n";
     let error = parse_blueprint_with_file_id(source, 7).unwrap_err();
     let diagnostic = &error.diagnostics[0];

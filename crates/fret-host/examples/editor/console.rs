@@ -697,11 +697,12 @@ mod tests {
     const SOURCE: &[u8] = br#"
         @fret(1)
         import "@fret-ui/studio/components/log_console.fret" as studio
-        import "@fret-ui/studio/themes/dark.fret" as studio
-        extern log_title: String @host-path("editor.log_title") @read-only()
-        extern log_count: Value @host-path("editor.log_count") @read-only()
-        extern log_severity_counts: Value @host-path("editor.log_severity_counts") @read-only()
-        extern log_new_count: Int @host-path("editor.log_new_count") @read-only()
+        import "@fret-ui/studio/themes/dark.fret"
+        extern readonly log_title: String = "editor.log_title"
+        extern readonly log_count: String = "editor.log_count"
+        extern readonly log_severity_counts: studio::LogSeverityCounts = "editor.log_severity_counts"
+        extern readonly log_new_count: Int = "editor.log_new_count"
+        action latest() = "editor.latest"
 
         template Fixture {
             box {
@@ -714,9 +715,10 @@ mod tests {
                     count: log_count,
                     severity_counts: log_severity_counts,
                     new_count: log_new_count,
-                    on_latest: "editor.latest",
-                ) ... { height: 0px; flex-grow: 1 } {
-                    slot viewport { host_slot &console_list }
+                ) {
+                    root { height: 0px; flex-grow: 1 }
+                    on latest => emit latest()
+                    slot viewport { host_slot &console_list { key: "console_list" } }
                 }
             }
         }

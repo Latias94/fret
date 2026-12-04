@@ -1,4 +1,4 @@
-//! Lossless source-backed syntax for the native Fret language.
+//! Lossless source-backed syntax for the Fret language.
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 

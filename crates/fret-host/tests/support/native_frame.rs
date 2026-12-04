@@ -59,15 +59,19 @@ fn tree_view_fixture() -> (
         r#"
         @fret(1)
 
+        action rename(Value)
         template Main {
             tree_view &outline {
+                key: "outline"
                 row-height: 20
-                on-rename: "rename"
+                on rename(request) => emit rename(request)
                 scroll_view &rows {
+                    key: "rows"
                     scroll-axis: "vertical"
                     width: 120px
                     height: 60px
                     host_slot &content @part(content) {
+                        key: "content"
                         width: 120px
                         flex-direction: "column"
                     }
@@ -81,6 +85,7 @@ fn tree_view_fixture() -> (
                 width: 120px
                 height: 20px
                 text_input &rename @part(input) {
+                    key: "rename"
                     width: 100px
                     height: 20px
                 }
@@ -183,7 +188,7 @@ fn relayout_preserves_the_tree_view_rename_draft() {
         repeat: false,
     };
     assert!(surface_input(&mut ui, &confirm, |_| None).consumed);
-    assert!(ui.tree.drain_actions().any(|action| matches!(action,
+    assert!(ui.store.drain_actions(&mut ui.tree).into_iter().any(|action| matches!(action,
         UiAction::Trigger { action, payload: Some(payload), .. }
             if ui.store.action_interner().resolve(action) == Some("rename")
                 && payload.as_object().and_then(|fields| fields.get("label")).and_then(|value| value.as_str()) == Some("Renamed")
@@ -198,6 +203,7 @@ fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
 
         template Main {
             toast_viewport &toasts {
+                key: "toasts"
                 box @part(item) {
                     width: 100px
                     height: 20px
@@ -801,7 +807,8 @@ fn on_demand_resize_schedules_a_frame_for_settled_layout_bindings() {
         &mut tree,
         &mut store,
         parse_blueprint(
-            r#"@fret(1); template Main { text &size { width: 100vw; value: $(self.width) } }"#,
+            r#"@fret(1)
+template Main { text &size { key: "size"; width: 100vw; value: $(self.width) } }"#,
         )
         .unwrap(),
         "Main",
@@ -883,9 +890,11 @@ fn property_row_aligns_a_mixed_font_label_and_numeric_editor() {
         box {
             flex-direction: "row"
             text &label {
+                key: "label"
                 value: "Samples"
             }
             text_input &field {
+                key: "field"
                 value: "16"
             }
         }
@@ -1750,14 +1759,22 @@ fn devtools_pick_is_clickable_above_a_modal() {
         bounds.x + bounds.width / 2.0,
         bounds.y + bounds.height / 2.0,
     ];
+    let mut clipboard = ClipboardService::default();
     for phase in [
         PointerPhase::Down(PointerButton::Primary),
         PointerPhase::Up(PointerButton::Primary),
     ] {
         let event = phase.at(PointerId::Mouse, point);
-        let response = surface_input(&mut ui, &event, |_| None);
-        ui.inspector_actions(SURFACE, &mut app, Some(&event), &response)
-            .unwrap();
+        let mut response = surface_input(&mut ui, &event, |_| None);
+        drain_actions(
+            &mut app,
+            &mut clipboard,
+            (crate::HostWindowId::PRIMARY, SURFACE),
+            &mut ui,
+            Some(&event),
+            &mut response,
+            &mut text,
+        );
     }
     let select = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [1.0, 1.0]);
     assert!(

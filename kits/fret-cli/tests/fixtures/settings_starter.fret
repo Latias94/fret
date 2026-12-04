@@ -1,6 +1,6 @@
 @fret(1)
 
-extern settings_show_details: Bool @host-path("settings.show_details")
+extern settings_show_details: Bool = "settings.show_details"
 style (.details-switch) {
     bg: #32465b
     radius: 8px

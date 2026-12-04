@@ -4,13 +4,13 @@ use std::{collections::BTreeSet, num::NonZeroU32, ops::Range, sync::Arc, time::D
 
 use fret_core::behaviors::MaterialParam as MaterialChannel;
 
-use crate::expr::{CompiledExpr, EvalScratch, NativeMatchDomain, PathAccessError};
+use crate::expr::{CompiledExpr, EvalScratch, MatchDomain, PathAccessError};
 use crate::value::ValueSlots;
 
 use super::*;
 
 mod runtime;
-#[path = "../native/choreography.rs"]
+#[path = "../lowering/choreography.rs"]
 pub(crate) mod syntax;
 pub(crate) use runtime::{Candidate, Channel, Event, Generation, Origin, Pose, Prepared, Runtime};
 
@@ -185,7 +185,7 @@ impl Program {
     /// Presence identities already proved. Return `None` for foreign or recurring handles.
     pub(crate) fn link(
         declaration: &Node,
-        domain: &NativeMatchDomain,
+        domain: &MatchDomain,
         source: &UiBlueprint,
         keyframes: &Keyframes,
         sandbox: Option<&Sandbox>,
@@ -193,7 +193,7 @@ impl Program {
         mut target_site: impl FnMut(&str) -> Option<SmolStr>,
     ) -> Checked<Self> {
         let span = declaration.span;
-        let NativeMatchDomain::Enum {
+        let MatchDomain::Enum {
             name,
             cases,
             nullable: false,
@@ -449,11 +449,10 @@ fn time(
     };
     let value = match &entry.value {
         Literal(value) => value.clone(),
-        PropExpr::NativeExpression(text) => {
-            let expression = CompiledExpr::compile_native_expr_with_access(text, |_| {
-                Err(PathAccessError::InvalidPath)
-            })
-            .map_err(|_| invalid(entry.span, "expected a static choreography time"))?;
+        PropExpr::Expression(text) => {
+            let expression =
+                CompiledExpr::compile_expr_with_access(text, |_| Err(PathAccessError::InvalidPath))
+                    .map_err(|_| invalid(entry.span, "expected a static choreography time"))?;
             entry.span.ensure(
                 expression.dependencies().next().is_none() && expression.self_metrics() == 0,
                 "expected a static choreography time",

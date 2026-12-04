@@ -27,7 +27,7 @@ use crate::blueprint::{
     SourceSpan as Span, SpanCheck, UiBlueprint, commit_policy, fail, invalid, parameter_name,
     path_head, typed_property, use_argument,
 };
-use crate::expr::{CompiledExpr as Expr, NativeExprOptions, NativeValueType, PathAccess};
+use crate::expr::{CompiledExpr as Expr, ExprOptions, ExprType, PathAccess};
 use crate::macros::accessors;
 use crate::motion;
 use crate::motion::Effect;
@@ -38,7 +38,7 @@ use crate::value::{
     MountId, PathId, PathOrigin, PathPrivacy, UiValue, ValueKey, ValueKind, is_system_token,
     row_field, row_key, token_path,
 };
-use PropExpr::{Asset, Binding, Expression, Literal, Localize, Token};
+use PropExpr::{Asset, Literal, Token, WriteTarget};
 use UiValue::{Bool, List, Null};
 
 mod slot_output;
@@ -59,14 +59,10 @@ struct CompileScope<'a> {
 
 pub(crate) fn extract_manifest(source: &UiBlueprint) -> Result<BlueprintManifest> {
     let mut linked = source.clone();
-    let native_types = if source.native {
-        crate::native::types::link(&mut linked, &[])?
-    } else {
-        Arc::default()
-    };
+    let type_tables = crate::lowering::types::link(&mut linked, &[])?;
     let source = &linked;
     let mut program = CompiledModule {
-        native_types,
+        type_tables,
         source: Arc::new(source.clone()),
         ..Default::default()
     };
@@ -106,17 +102,16 @@ impl Node {
 
 impl CompiledModule {
     fn index_declarations(&mut self, source: &UiBlueprint, validate: bool) -> Result<()> {
-        self.index_visibility(source)?;
+        self.visible = crate::asset::visibility(source);
         self.manifest
             .bodies
             .reserve_exact(source.declarations.len());
         for (index, node) in source.declarations.iter().enumerate() {
-            if source.native
-                && node.tag == "extern"
+            if node.tag == "extern"
                 && let Some(alias) = &node.require_arg(0)?.annotation
             {
                 let old = self
-                    .native_externs
+                    .extern_aliases
                     .insert((node.span.file_id, alias.clone()), node.name()?.into());
                 node.span.ensure(old.is_none(), "duplicate extern alias")?;
             }
@@ -163,54 +158,6 @@ impl CompiledModule {
             self.manifest
                 .declare(source, node, index, template.as_deref())?;
         }
-        Ok(())
-    }
-
-    fn index_visibility(&mut self, source: &UiBlueprint) -> Result<()> {
-        if source.native {
-            self.visible = crate::asset::native_visibility(source);
-            return Ok(());
-        }
-        let mut imports = vec![Vec::new(); source.dependencies.len()];
-        let imports_in_themes = source
-            .declarations("theme")
-            .flat_map(|theme| theme.children.iter().filter(|node| node.tag == "import"));
-        for node in source
-            .declarations("import")
-            .chain(imports_in_themes)
-            .filter(|_| !source.native)
-        {
-            let file = node.span.file_id as usize;
-            let Some(edges) = imports.get_mut(file) else {
-                continue;
-            };
-            let uri = source.asset_uri(node.span, node.import_uri()?)?;
-            let parent = source.namespace(node.span.file_id);
-            let namespace = match node.text("as") {
-                Some(alias) if !parent.is_empty() => format_smolstr!("{parent}::{alias}"),
-                Some(alias) => alias.into(),
-                None => parent.into(),
-            };
-            edges.extend(
-                source
-                    .dependencies
-                    .iter()
-                    .filter(|dep| dep.uri == uri && dep.namespace == namespace)
-                    .map(|dep| dep.file_id),
-            );
-        }
-        self.visible = (0..imports.len())
-            .map(|file| {
-                let mut visible = FxHashSet::default();
-                let mut pending = imports[file].clone();
-                while let Some(next) = pending.pop() {
-                    if visible.insert(next) {
-                        pending.extend(imports.get(next as usize).into_iter().flatten());
-                    }
-                }
-                visible
-            })
-            .collect();
         Ok(())
     }
 
@@ -273,19 +220,15 @@ impl CompiledModule {
         sandbox: Option<Sandbox>,
     ) -> Checked<Self> {
         super::validation::validate_control_descriptors(custom_tags)?;
-        let authored_source = source.native.then(|| source.clone());
-        let native_types = if source.native {
-            crate::native::types::link(Arc::make_mut(&mut source), custom_tags)?
-        } else {
-            Arc::default()
-        };
+        let authored_source = Some(source.clone());
+        let type_tables = crate::lowering::types::link(Arc::make_mut(&mut source), custom_tags)?;
         Self::lower_linked(
             source,
             authored_source,
             custom_tags,
             sandbox,
             Self {
-                native_types,
+                type_tables,
                 ..Self::default()
             },
         )
@@ -308,7 +251,7 @@ impl CompiledModule {
             ..seed
         };
         program.index_declarations(&source, true)?;
-        if source.native {
+        {
             if let Some(sandbox) = &program.sandbox {
                 sandbox.validate_source(
                     &source,
@@ -320,7 +263,7 @@ impl CompiledModule {
                 )?;
             }
             program.attachments = super::attachments::Topology::compile(&program)?;
-            program.native_parts = super::parts::PublicParts::compile(&program)?;
+            program.parts = super::parts::PublicParts::compile(&program)?;
             program.attached_styles = super::style::AttachedStyles::compile(&program, &keyframes)?;
             for template in source.declarations("template") {
                 let name = template.name()?;
@@ -355,24 +298,19 @@ impl CompiledModule {
                     let path = qualify()?;
                     let computed = node.tag == "computed";
                     let entry = node.require_arg(1)?;
-                    let is_expr = !matches!(entry.value, Literal(_) | Asset(_));
-                    entry.span.ensure(
-                        source.native || !computed || is_expr,
-                        "expected a computed expression",
-                    )?;
                     program.definitions.push(Definition {
                         name: path,
                         entry: entry.clone(),
                         computed,
                         kind: authored_kind(node),
-                        linked: program.native_types.get(node.span),
+                        linked: program.type_tables.get(node.span),
                     });
                 }
                 "extern" => {
                     let entry = node.require_arg(1)?;
-                    let kind = if source.native && entry.as_str() == Some("any") {
+                    let kind = if entry.as_str() == Some("any") {
                         ValueKind::Null
-                    } else if source.native && entry.as_str() == Some("action") {
+                    } else if entry.as_str() == Some("action") {
                         ValueKind::Str
                     } else {
                         entry.need(
@@ -384,14 +322,12 @@ impl CompiledModule {
                     let contract = Extern {
                         kind,
                         read_only: matches!(access, Some(Literal(Bool(true)))),
-                        secret: source.native && node.prop("@secret").is_some(),
-                        codec: source
-                            .native
-                            .then(|| node.text("@codec"))
+                        secret: node.prop("@secret").is_some(),
+                        codec: Some(node.text("@codec"))
                             .flatten()
-                            .and_then(crate::action_wire::NativeCodec::named),
-                        nullable: source.native && node.prop("@nullable").is_some(),
-                        linked: program.native_types.get(node.span),
+                            .and_then(crate::action_wire::WireCodec::named),
+                        nullable: node.prop("@nullable").is_some(),
+                        linked: program.type_tables.get(node.span),
                     };
                     let previous = program.externs.get(node.name()?);
                     node.span.ensure(
@@ -404,12 +340,12 @@ impl CompiledModule {
                 }
                 "action" => {
                     program.actions.insert(node.name()?.into());
-                    if source.native {
-                        let signature = crate::action_wire::NativeActionSignature::from_node(
+                    {
+                        let signature = crate::action_wire::ActionSignature::from_node(
                             node,
-                            program.native_types.get(node.span),
+                            program.type_tables.get(node.span),
                         )?;
-                        match program.native_action_signatures.entry(node.name()?.into()) {
+                        match program.action_signatures.entry(node.name()?.into()) {
                             std::collections::hash_map::Entry::Occupied(old) => node.span.ensure(
                                 *old.get() == signature,
                                 "incompatible signatures for the same host action",
@@ -427,7 +363,7 @@ impl CompiledModule {
                 _ => return Err(invalid(node.span, "unknown top-level declaration").into()),
             }
         }
-        if source.native {
+        {
             let mut base = std::mem::take(&mut program.base);
             let mut themes = std::mem::take(&mut program.themes);
             for theme in std::iter::once(&mut base).chain(themes.values_mut()) {
@@ -467,11 +403,8 @@ impl CompiledModule {
 
     pub(super) fn expression_key(entry: &Entry) -> Option<(ExprMode, &SmolStr)> {
         Some(match &entry.value {
-            Expression(text) if entry.field().starts_with("bind:") => (ExprMode::Target, text),
-            Expression(text) => (ExprMode::Code, text),
-            Binding(text) => (ExprMode::Text, text),
-            Localize(text) => (ExprMode::Localize, text),
-            PropExpr::NativeExpression(text) => (ExprMode::Native, text),
+            WriteTarget(text) => (ExprMode::Target, text),
+            PropExpr::Expression(text) => (ExprMode::Value, text),
             _ => return None,
         })
     }
@@ -614,7 +547,7 @@ impl CompiledModule {
                         {
                             return path_kinds.get(name.as_ref()).copied();
                         }
-                        if source.native && local.contains(name) {
+                        if local.contains(name) {
                             return extern_declarations
                                 .get(name)
                                 .map(|(contract, _)| contract.kind);
@@ -623,30 +556,19 @@ impl CompiledModule {
                     })
                 };
                 let mut prompt_actions = FxHashMap::default();
-                let expr = if matches!(mode, ExprMode::Code | ExprMode::Target | ExprMode::Text)
-                    && let Some(name) = text
-                        .strip_prefix('{')
-                        .and_then(|text| text.strip_suffix('}'))
-                        .map(str::trim)
-                    && name.starts_with(|ch: char| ch == '_' || ch.is_alphabetic())
-                    && name.contains('-')
-                    && scope.kinds.contains_key(name)
-                {
-                    Expr::Direct(self.symbols.intern(name))
-                } else {
-                    let externs = &self.native_externs;
+                let expr = {
+                    let extern_aliases = &self.extern_aliases;
                     let file = entry.span.file_id;
-                    let lookup = |name: &str| externs.get(&(file, SmolStr::new(name)));
+                    let lookup = |name: &str| extern_aliases.get(&(file, SmolStr::new(name)));
                     let declared = |name: &str| {
                         if let Some(kind) = scope.kinds.get(name) {
-                            return (*kind != ValueKind::Null).then(|| {
-                                NativeValueType::new(*kind, scope.nullable.contains(name))
-                            });
+                            return (*kind != ValueKind::Null)
+                                .then(|| ExprType::new(*kind, scope.nullable.contains(name)));
                         }
                         if let Some((contract, _)) =
                             self.externs.get(lookup(name).map_or(name, SmolStr::as_str))
                         {
-                            return Some(NativeValueType::new(contract.kind, contract.nullable));
+                            return Some(ExprType::new(contract.kind, contract.nullable));
                         }
                         if let Some(local) = self
                             .source
@@ -657,22 +579,22 @@ impl CompiledModule {
                                 .find(|definition| definition.name == local.as_ref())
                             && let Some(kind) = definition.kind
                         {
-                            return Some(NativeValueType::new(kind.kind, kind.nullable));
+                            return Some(ExprType::new(kind.kind, kind.nullable));
                         }
                         known(name)
                             .filter(|kind| *kind != ValueKind::Null)
-                            .map(|kind| NativeValueType::new(kind, false))
+                            .map(|kind| ExprType::new(kind, false))
                     };
-                    let mut options = NativeExprOptions {
-                        localization: self.source.native_localization.get(&file).map(Arc::as_ref),
-                        ..NativeExprOptions::default()
+                    let mut options = ExprOptions {
+                        localization: self.source.localization.get(&file).map(Arc::as_ref),
+                        ..ExprOptions::default()
                     };
                     if let Some(sandbox) = &self.sandbox {
                         options.max_filter_items = sandbox.policy.limits.max_for_items;
                         options.max_filter_bytes = sandbox.policy.limits.max_string_bytes;
                     }
                     entry
-                        .compile_with_native_options(
+                        .compile_with_options(
                             |path| {
                                 if let Some(name) = path.strip_prefix("@prompt-action:") {
                                     if let Some(action) =
@@ -691,7 +613,7 @@ impl CompiledModule {
                                     }
                                     return Err(crate::expr::PathAccessError::InvalidPath);
                                 }
-                                if matches!(mode, ExprMode::Native)
+                                if matches!(mode, ExprMode::Value)
                                     && (path.starts_with('@')
                                         || path.starts_with('&')
                                         || path.starts_with('$'))
@@ -715,7 +637,7 @@ impl CompiledModule {
                             },
                             declared,
                             options,
-                            |scrutinee| self.native_types.match_domain(entry.span, scrutinee),
+                            |scrutinee| self.type_tables.match_domain(entry.span, scrutinee),
                         )?
                         .expect("expression syntax")
                 };
@@ -772,7 +694,7 @@ impl CompiledModule {
         if let Some(local) = local {
             return self.path_kinds.get(local.as_ref()).copied();
         }
-        if self.source.native && self.local.contains(name) {
+        if self.local.contains(name) {
             return self.externs.get(name).map(|(contract, _)| contract.kind);
         }
         self.path_kinds.get(name).copied()
@@ -797,14 +719,14 @@ impl CompiledModule {
                 )
             };
             match op.tag.as_str() {
-                "let" if source.native => {
+                "let" => {
                     let value = op.require_arg(1)?;
                     self.compile_entry(value, scope)?;
                     check_reads(self, value, writes)?;
                     body.entry(self, source, value, &scope.locals, None)?;
                     scope.locals.push(op.name()?);
                 }
-                "event-if" if source.native => {
+                "event-if" => {
                     let test = op.require_arg(0)?;
                     self.compile_entry(test, scope)?;
                     check_reads(self, test, writes)?;
@@ -833,9 +755,7 @@ impl CompiledModule {
                     let value = op.require_arg(1)?;
                     self.compile_entry(value, scope)?;
                     check_reads(self, value, writes)?;
-                    if source.native
-                        && let Some(access) = access
-                    {
+                    if let Some(access) = access {
                         let name = self.symbols.resolve(access.base).unwrap_or_default();
                         let host = self.externs.contains_key(name);
                         let intent = op.tag == "write-intent";
@@ -877,7 +797,7 @@ impl CompiledModule {
                     }
                     if let Some(signature) = action
                         .as_str()
-                        .and_then(|name| self.native_action_signatures.get(name))
+                        .and_then(|name| self.action_signatures.get(name))
                     {
                         let arg = op.prop("arg");
                         let accepts = |entry: &Entry| {
@@ -947,7 +867,7 @@ impl CompiledModule {
                 continue;
             }
             self.compile_node(source, node, body, scope, depth)?;
-            if source.native && node.tag == "let" {
+            if node.tag == "let" {
                 scope.locals.push(node.name()?);
             }
         }
@@ -1003,15 +923,15 @@ impl CompiledModule {
             )?;
             node.span.ensure(
                 node.entries.len()
-                    == 1 + usize::from(source.native && node.flag("@pack-event"))
-                        + usize::from(source.native && node.prop("@event-binder").is_some())
+                    == 1 + usize::from(node.flag("@pack-event"))
+                        + usize::from(node.prop("@event-binder").is_some())
                     && !node.name()?.is_empty(),
                 "expected one event name",
             )?;
             let mut handler = scope.clone();
             if let Some(binder) = node.text("@event-binder") {
                 handler.locals.push(binder);
-                if let Some(ty) = self.native_types.get(node.span) {
+                if let Some(ty) = self.type_tables.get(node.span) {
                     let (kind, nullable) = ty.storage();
                     if let Some(kind) = kind {
                         handler.kinds.insert(binder, kind);
@@ -1039,7 +959,7 @@ impl CompiledModule {
             self.compile_entry_for(
                 entry,
                 scope,
-                source.native && node.tag == "rich_text" && entry.field() == "value",
+                node.tag == "rich_text" && entry.field() == "value",
             )?;
         }
         body.node_entries(
@@ -1151,7 +1071,7 @@ impl CompiledModule {
             };
             scope.loops.push((item, node));
             scope.locals.push(item);
-            if let Some(index) = loop_index(source.native, node) {
+            if let Some(index) = loop_index(node) {
                 scope.locals.push(index);
             }
         }
@@ -1235,6 +1155,9 @@ impl CompiledModule {
         node.text_selectable()?;
         node.text_edit_config()?;
         let custom_tag = self.custom_tag(&node.tag);
+        if node.tag.contains("::") && custom_tag.is_none() {
+            return Err(invalid(node.span, format!("unknown element `{}`", node.tag)).into());
+        }
         for entry in node.entries.iter() {
             if let Some(name) = entry.field().strip_prefix("@fact:") {
                 entry.span.ensure(
@@ -1252,9 +1175,7 @@ impl CompiledModule {
             spec.validate(self, node)?;
         }
         for entry in node.entries.iter() {
-            if self.source.native
-                && (native_node_metadata(entry.field()) || entry.field() == "@focus-unavailable")
-            {
+            if node_metadata(entry.field()) || entry.field() == "@focus-unavailable" {
                 continue;
             }
             let span = entry.span;
@@ -1609,7 +1530,7 @@ impl Expansion<'_> {
                 };
                 self.store.set_local_kind(path, authored);
                 self.store
-                    .set_local_type(path, self.program.native_types.get(node.span));
+                    .set_local_type(path, self.program.type_tables.get(node.span));
                 self.instances.insert(instance, name.into(), authored, path);
                 locals.values.push((name, Expr::Direct(path)));
                 locals.computed.push((entry, path));
@@ -1658,7 +1579,7 @@ impl Expansion<'_> {
             }
             self.store.set_local_kind(path, authored);
             self.store
-                .set_local_type(path, self.program.native_types.get(node.span));
+                .set_local_type(path, self.program.type_tables.get(node.span));
             self.instances.insert(instance, name.into(), kind, path);
             locals.values.push((name, Expr::Direct(path)));
         }
@@ -1815,7 +1736,7 @@ impl Expansion<'_> {
         template: &'a str,
     ) -> Checked<Vec<Desired>> {
         let mut out = Vec::new();
-        if self.program.source.native {
+        {
             root = Scope {
                 component: Some(template),
                 at_component_root: true,
@@ -2242,10 +2163,8 @@ impl Expansion<'_> {
         };
         pub(super) fn read(&mut self, scope: &Scope<'_>, entry: &Entry) -> Checked<UiValue> = {
             let expr = self.bind(scope, entry)?;
-            if self.program.source.native {
-                entry.span.ensure(expr.dependencies().all(|path| !self.store.is_diagnostic_redacted(path)),
-                    "secret expression cannot control public topology or effects")?;
-            }
+            entry.span.ensure(expr.dependencies().all(|path| !self.store.is_diagnostic_redacted(path)),
+                "secret expression cannot control public topology or effects")?;
             self.watched.extend(expr.dependencies());
             self.evaluate(&expr, entry.span)
         };
@@ -2314,13 +2233,13 @@ impl Expansion<'_> {
         nodes: &[Node],
     ) -> Checked<Vec<(SmolStr, PathId)>> {
         let mut outputs = Vec::new();
-        if scope.instance.is_none() || !self.program.source.native {
+        if scope.instance.is_none() {
             return Ok(outputs);
         }
-        for (node, conditional) in crate::native::types::block_handles(nodes) {
+        for (node, conditional) in crate::lowering::types::block_handles(nodes) {
             let handle = node.text("@handle").expect("handle was collected");
             if node.tag != "use" {
-                self.native_output_paths(scope, node, handle, conditional, &mut outputs)?;
+                self.output_paths(scope, node, handle, conditional, &mut outputs)?;
                 continue;
             }
             let callee = self.program.template_name(node.span.file_id, node.name()?);
@@ -2397,7 +2316,7 @@ impl Expansion<'_> {
                 };
                 &lexical
             };
-            if node.tag == "let" && program.source.native {
+            if node.tag == "let" {
                 let value = self.bind(scope, node.require_arg(1)?)?.read_only();
                 bindings.push((node.name()?, value));
                 continue;
@@ -2454,7 +2373,7 @@ impl Expansion<'_> {
                 continue;
             }
             let flow = is_flow(tag);
-            let explicit_key = if program.source.native && !flow {
+            let explicit_key = if !flow {
                 if let Some(entry) = node.prop("key") {
                     let value = self.read(scope, entry)?;
                     Some(match value {
@@ -2516,7 +2435,7 @@ impl Expansion<'_> {
                 {
                     child.theme = self.opener_theme(scope, node, &anchor)?;
                 }
-                if program.source.native {
+                {
                     child.forwarded = scope.forwarded;
                 }
                 child.theme = self.theme_scope(&child, Some(node), &node.children)?;
@@ -2542,11 +2461,11 @@ impl Expansion<'_> {
             };
             let children = node.children.as_slice();
             match tag {
-                "match" if program.source.native => {
+                "match" => {
                     child.inherit_root_properties(scope);
                     let scrutinee = self.read(scope, node.require_arg(0)?)?;
                     let selected = children.iter().find_map(|arm| {
-                        let pattern = program.native_types.pattern(arm.span)?;
+                        let pattern = program.type_tables.pattern(arm.span)?;
                         Some((arm, pattern.binding(), pattern.select(&scrutinee)?))
                     });
                     let (arm, binder, selection) = selected
@@ -2562,21 +2481,6 @@ impl Expansion<'_> {
                     );
                     child.locals = bindings.as_slice();
                     self.expand(&child, &arm.children, out, depth + 1)?;
-                    continue;
-                }
-                "match" => {
-                    child.inherit_root_properties(scope);
-                    let select = node.require_arg(0)?;
-                    let index = match self.read(scope, select)? {
-                        UiValue::I64(index) => usize::try_from(index).ok(),
-                        UiValue::U64(index) => usize::try_from(index).ok(),
-                        _ => None,
-                    };
-                    let arm = select.need(
-                        index.and_then(|index| children.get(index)),
-                        "match did not select an arm",
-                    )?;
-                    self.expand(&child, std::slice::from_ref(arm), out, depth + 1)?;
                     continue;
                 }
                 "if" | "else-if" | "else" => {
@@ -2691,19 +2595,6 @@ impl Expansion<'_> {
         let mut handlers = Vec::new();
         let merge = is_projected && node.flag("merge-props");
         if merge {
-            if !self.program.source.native {
-                let sites = children.iter().filter(|child| {
-                    projected_content(child) && !(slot.is_none() && child.slot_input())
-                });
-                let mut sites = sites.peekable();
-                let root = sites.next();
-                let span = slot.or(root).map_or(node.span, |root| root.span);
-                span.ensure(
-                    root.is_some_and(|root| !is_flow(&root.tag) || root.tag == "use")
-                        && sites.peek().is_none(),
-                    "a `merge-props` slot requires exactly one projected element",
-                )?;
-            }
             let owner = DeclaringScope {
                 scope,
                 inherited_binding: false,
@@ -2769,7 +2660,7 @@ impl Expansion<'_> {
         }
         let value = match self.read(scope, entry)? {
             Bool(value) => value,
-            Null if !self.program.source.native => false,
+
             _ => return Err(invalid(entry.span, "condition must resolve to a boolean").into()),
         };
         if let Some(links) = links {
@@ -2818,19 +2709,16 @@ impl Expansion<'_> {
         });
         let params = || template.iter().filter(|node| node.tag == "param");
         let explicit = params().next().is_some();
-        let rest = if self.program.source.native {
-            self.program
-                .templates
-                .get(&name)
-                .and_then(Template::index)
-                .is_some_and(|index| {
-                    self.program.source.declarations[index]
-                        .prop("@props-pack")
-                        .is_some()
-                })
-        } else {
-            template.iter().any(forwards_rest)
-        };
+        let rest = self
+            .program
+            .templates
+            .get(&name)
+            .and_then(Template::index)
+            .is_some_and(|index| {
+                self.program.source.declarations[index]
+                    .prop("@props-pack")
+                    .is_some()
+            });
         let mut arguments = Vec::<Forwarded<'_>>::new();
         let mut forwarded = Vec::<Forwarded<'_>>::new();
         let mut caller_classes = Vec::new();
@@ -2839,9 +2727,8 @@ impl Expansion<'_> {
             inherited_binding: false,
         };
         let pass_rest = forwards_rest(call);
-        let native = self.program.source.native;
         let mut command_context = Vec::new();
-        if native {
+        {
             command_context.extend(
                 call.entries
                     .iter()
@@ -2852,19 +2739,14 @@ impl Expansion<'_> {
             forwarded.extend(
                 call.entries
                     .iter()
-                    .filter(|entry| native_pack(entry))
+                    .filter(|entry| pack(entry))
                     .map(|entry| (entry.field(), entry, authored)),
             );
             if pass_rest {
                 forwarded.extend_from_slice(caller.forwarded);
             }
         }
-        let properties = call_properties(
-            call,
-            authored,
-            if native { &[] } else { caller.forwarded },
-            None,
-        );
+        let properties = call_properties(call, authored, &[], None);
         for (name, entry, mut declaring_scope) in properties {
             let parameter = parameter_name(name);
             if pass_rest && std::ptr::eq(caller, declaring_scope.scope) {
@@ -2889,7 +2771,7 @@ impl Expansion<'_> {
                 return Err(invalid(entry.span, format!("unknown argument `{name}`")).into());
             }
         }
-        if native && !forwarded.is_empty() {
+        if !forwarded.is_empty() {
             call.span.ensure(rest, "template has no Props receiver")?;
         }
         caller_classes.extend_from_slice(caller.caller_classes);
@@ -2909,7 +2791,7 @@ impl Expansion<'_> {
                 let value = self.bind(declaring_scope.scope, entry)?;
                 let binding =
                     entry.field().starts_with("bind:") || declaring_scope.inherited_binding;
-                let writer = if native && binding {
+                let writer = if binding {
                     Some(entry.need(value.path_access(), "parameter requires a writable route")?)
                 } else {
                     None
@@ -2925,10 +2807,8 @@ impl Expansion<'_> {
                 )?;
                 (value, writer, explicit.or(inherited))
             };
-            let binding = writer.is_some()
-                || !native
-                    && (entry.field().starts_with("bind:") || declaring_scope.inherited_binding);
-            if native && let Some(param) = param {
+            let binding = writer.is_some();
+            if let Some(param) = param {
                 entry.span.ensure(
                     !binding || param.flag("inout"),
                     "parameter does not accept a writable route",
@@ -2953,7 +2833,7 @@ impl Expansion<'_> {
         }
         for param in params() {
             let name = param.name()?;
-            if native && param.flag("inout-required") && !bound_parameters.contains(&name) {
+            if param.flag("inout-required") && !bound_parameters.contains(&name) {
                 return Err(invalid(
                     call.span,
                     format!("parameter `{name}` requires a writable route"),
@@ -2973,14 +2853,7 @@ impl Expansion<'_> {
             parameters.push((name, ParameterSupply::Omitted));
         }
         let mut handlers = Vec::new();
-        if !native
-            && call
-                .children
-                .iter()
-                .any(|node| node.tag == "on" && !node.flag("@pack-event"))
-        {
-            handlers.push((call, caller));
-        }
+
         handlers.extend_from_slice(caller.handlers);
         let mut pack_handlers = Vec::new();
         pack_handlers.extend(
@@ -3084,7 +2957,7 @@ impl Expansion<'_> {
             command_context: &command_context,
             caller_classes: &caller_classes,
             handlers: &handlers,
-            component_event: native.then_some((call, caller)),
+            component_event: Some((call, caller)),
             pack_handlers: &pack_handlers,
             merged: caller.merged,
             bound_parameters: &bound_parameters,
@@ -3137,9 +3010,7 @@ impl Expansion<'_> {
             Null => return Ok(()),
             _ => return Err(invalid(input.span, "`for` requires a list value").into()),
         };
-        if self.program.source.native
-            && let Some(max) = super::virtual_adapter::virtual_budget(node, "@bounded-max")?
-        {
+        if let Some(max) = super::virtual_adapter::virtual_budget(node, "@bounded-max")? {
             input.span.ensure(
                 rows.len() <= max as usize,
                 "loop exceeds its @bounded maximum",
@@ -3163,8 +3034,8 @@ impl Expansion<'_> {
             input
                 .span
                 .ensure(seen.insert(value.clone()), "duplicate row key")?;
-            let locals = loop_index(self.program.source.native, node)
-                .map(|name| (name, Expr::literal(UiValue::I64(index as i64))));
+            let locals =
+                loop_index(node).map(|name| (name, Expr::literal(UiValue::I64(index as i64))));
             let mut chain = scope.rows.clone();
             if scope.instance.is_some() {
                 chain.push(value.clone());
@@ -3296,12 +3167,7 @@ impl Expansion<'_> {
         } else if program.style_anchors {
             let mut state = NodeStyleState {
                 theme: scope.theme.clone(),
-                selector_id: if program.source.native {
-                    node.text("@handle")
-                } else {
-                    selector_key(node, &props)
-                }
-                .map(Into::into),
+                selector_id: node.text("@handle").map(Into::into),
                 rtl: self.rtl,
                 ..NodeStyleState::default()
             };
@@ -3394,12 +3260,7 @@ impl Expansion<'_> {
         }
         let mut style = NodeStyleState {
             theme: scope.theme.clone(),
-            selector_id: if self.program.source.native {
-                node.text("@handle")
-            } else {
-                selector_key(node, &effective)
-            }
-            .map(Into::into),
+            selector_id: node.text("@handle").map(Into::into),
             part: node.text("part").map(Into::into),
             rtl: self.rtl,
             ..NodeStyleState::default()
@@ -3468,7 +3329,7 @@ impl Expansion<'_> {
                 sandbox.policy.allowed_tags.require_material(entry.span)?;
             }
             if matches!(prop, "commit" | "theme" | "fallback" | "when")
-                || self.program.source.native && native_node_metadata(prop)
+                || node_metadata(prop)
                 || (prop == "key" || prop == "id" && node.tag != "render-slot")
                     && !self.program.selector_attrs.contains(prop)
                 || text_edit.is_some() && text_config::is_option(prop)
@@ -3484,13 +3345,10 @@ impl Expansion<'_> {
                     && std::ptr::eq(scope, declaring_scope.scope)
                     && component.passes_binding(self.program, prop, entry);
             let mut commit = commit;
-            if self.program.source.native
-                && let Some(policy) = entry.annotation.as_deref().and_then(commit_policy)
-            {
+            if let Some(policy) = entry.annotation.as_deref().and_then(commit_policy) {
                 commit = policy;
             }
-            if self.program.source.native
-                && binding
+            if binding
                 && let Some(inherited) = self
                     .parameter_route_for(declaring_scope.scope, entry)
                     .and_then(|route| route.policy)
@@ -3508,7 +3366,7 @@ impl Expansion<'_> {
             if let Some(pack_commit) = entry
                 .annotation
                 .as_deref()
-                .and_then(|value| value.strip_prefix("@native-pack:"))
+                .and_then(|value| value.strip_prefix("@args-pack:"))
             {
                 commit = commit_policy(pack_commit).unwrap_or_default();
             }
@@ -3658,16 +3516,15 @@ impl Expansion<'_> {
             }
         }
         rules.finish();
-        if program.source.native
-            && props
-                .iter()
-                .chain(&rules.props)
-                .any(|Property(_, value, _)| {
-                    matches!(
-                        value,
-                        PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
-                    )
-                })
+        if props
+            .iter()
+            .chain(&rules.props)
+            .any(|Property(_, value, _)| {
+                matches!(
+                    value,
+                    PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
+                )
+            })
         {
             for Property(_, value, span) in props.iter().chain(&rules.props) {
                 if let PropertyValue::Bound(binding) = value {
@@ -3680,7 +3537,7 @@ impl Expansion<'_> {
                 }
             }
         }
-        let outputs = self.native_outputs(scope, node, spec);
+        let outputs = self.outputs(scope, node, spec);
         let mut controller_outputs = Vec::new();
         for (path, output, default) in outputs
             .iter()
@@ -3698,7 +3555,7 @@ impl Expansion<'_> {
                 &output.key,
                 default.as_deref(),
             );
-            self.bind_native_output(
+            self.bind_output(
                 node.span,
                 &identity,
                 *path,
@@ -3709,7 +3566,7 @@ impl Expansion<'_> {
         }
         let event = EventConfig::read(self.program, self.store, &props, max_string_bytes, true)?;
         let handlers = self.element_handlers(scope, component, node, &props)?;
-        if program.source.native && (handlers.is_some() || !event.actions.is_empty()) {
+        if handlers.is_some() || !event.actions.is_empty() {
             for Property(name, value, span) in props.iter().chain(&rules.props) {
                 if !matches!(
                     name.as_str(),
@@ -3782,7 +3639,7 @@ impl Expansion<'_> {
             self.check_edge_bindings(rules.props.iter().chain(&props))?;
         }
         writes.sort_by(|(left, _), (right, _)| left.cmp(right));
-        let seeds = if max_string_bytes.is_some() || program.source.native {
+        let seeds = {
             self.settle_theme_tokens()?;
             rules
                 .props
@@ -3794,8 +3651,7 @@ impl Expansion<'_> {
                         match self.store.evaluate_binding(expr, max) {
                             Ok(value) => Ok(Some(value)),
                             Err(crate::expr::EvalError::Arithmetic(fault))
-                                if program.source.native
-                                    && presentation_fault_fallback(&node.tag, name) =>
+                                if presentation_fault_fallback(&node.tag, name) =>
                             {
                                 if expr
                                     .dependencies()
@@ -3805,7 +3661,7 @@ impl Expansion<'_> {
                                 }
                                 Ok(None)
                             }
-                            Err(crate::expr::EvalError::InvalidNativeOperand)
+                            Err(crate::expr::EvalError::InvalidOperand)
                                 if sandbox.is_none()
                                     && (name == "class"
                                         || presentation_fault_fallback(&node.tag, name)) =>
@@ -3821,11 +3677,9 @@ impl Expansion<'_> {
                     }
                     _ => Ok(None),
                 })
-                .collect::<Checked<_>>()?
-        } else {
-            Vec::new()
+                .collect::<Checked<Vec<_>>>()?
         };
-        if let Some(layout) = program.native_types.material_layout(&node.tag)
+        if let Some(layout) = program.type_tables.material_layout(&node.tag)
             && let Some((index, Property(_, property, span))) = rules
                 .props
                 .iter()
@@ -3862,7 +3716,7 @@ impl Expansion<'_> {
         self.has_links |= has_links;
         let conditional_before = self.conditional_parts;
         let controller_scope;
-        let scope = if program.source.native && spec.is_some_and(|spec| !spec.parts().is_empty()) {
+        let scope = if spec.is_some_and(|spec| !spec.parts().is_empty()) {
             let anchor_wrapper = if let Some(Property(_, value, span)) = props
                 .iter()
                 .find(|Property(name, ..)| name == "trigger-wrapper")
@@ -3883,19 +3737,16 @@ impl Expansion<'_> {
         } else {
             scope
         };
-        let public_key = if program.source.native {
-            node.text("key")
-                .or_else(|| node.text("id"))
-                .map(SmolStr::new)
-                .or_else(|| {
-                    (scope.row_key.is_some()
-                        && node.text("@handle").is_none()
-                        && identity.ordinal.is_none())
-                    .then(|| identity.key.clone())
-                })
-        } else {
-            identity.ordinal.is_none().then(|| identity.key.clone())
-        };
+        let public_key = node
+            .text("key")
+            .or_else(|| node.text("id"))
+            .map(SmolStr::new)
+            .or_else(|| {
+                (scope.row_key.is_some()
+                    && node.text("@handle").is_none()
+                    && identity.ordinal.is_none())
+                .then(|| identity.key.clone())
+            });
         let mut endpoint = super::attachments::Endpoint::default();
         if program.attachments.primary_site(node.span).is_some() {
             endpoint.handles.extend(attachment_handle(scope, node));
@@ -3937,7 +3788,7 @@ impl Expansion<'_> {
             .filter(|(_, output, _)| output.source != "root")
         {
             let value = self.part_output_value(&children, output)?;
-            self.bind_native_output(
+            self.bind_output(
                 node.span,
                 &identity,
                 *path,
@@ -4033,10 +3884,8 @@ impl Expansion<'_> {
                         payload_type: None,
                         span: entry.span,
                     }];
-                    if self.program.source.native {
-                        Handler::append_native(&mut handlers, kind, ops, true, entry.span)?;
-                    } else {
-                        Handler::append(&mut handlers, kind, ops);
+                    {
+                        Handler::append_checked(&mut handlers, kind, ops, true, entry.span)?;
                     }
                 }
             }
@@ -4047,16 +3896,14 @@ impl Expansion<'_> {
             {
                 let kind = fret_core::EventKind::named(handler.name()?);
                 let ops = self.bind_handler(scope, handler)?;
-                if self.program.source.native {
-                    Handler::append_native(
+                {
+                    Handler::append_checked(
                         &mut handlers,
                         kind,
                         ops,
                         owner.flag("merge-props"),
                         handler.span,
                     )?;
-                } else {
-                    Handler::append(&mut handlers, kind, ops);
                 }
             }
         }
@@ -4064,7 +3911,7 @@ impl Expansion<'_> {
             for &(handler, declaring) in component.pack_handlers {
                 let event = fret_core::EventKind::named(handler.name()?);
                 let ops = self.bind_operations(declaring, &handler.children)?;
-                Handler::append_native(&mut handlers, event, ops, false, handler.span)?;
+                Handler::append_checked(&mut handlers, event, ops, false, handler.span)?;
             }
         }
         self.finish_handlers(props, handlers, node.span)
@@ -4076,7 +3923,7 @@ impl Expansion<'_> {
         };
         let ty = self
             .program
-            .native_types
+            .type_tables
             .get(handler.span)
             .ok_or_else(|| invalid(handler.span, "unlinked event payload"))?;
         let instance = scope
@@ -4093,7 +3940,7 @@ impl Expansion<'_> {
         let mut ops = vec![Operation::Payload {
             path,
             ty,
-            codec: self.program.native_types.event_codec(handler.span),
+            codec: self.program.type_tables.event_codec(handler.span),
             span: handler.span,
         }];
         ops.extend(self.bind_operations(&lexical, &handler.children)?);
@@ -4114,7 +3961,7 @@ impl Expansion<'_> {
                 ..scope.clone()
             };
             if op.tag == "emit"
-                && let PropExpr::NativeExpression(action) = &op.require_arg(0)?.value
+                && let PropExpr::Expression(action) = &op.require_arg(0)?.value
                 && let Some(event) = action.strip_prefix("self::")
             {
                 let component = scope
@@ -4142,7 +3989,7 @@ impl Expansion<'_> {
                 } else {
                     None
                 };
-                if let Some(ty) = self.program.native_types.get(declaration.span) {
+                if let Some(ty) = self.program.type_tables.get(declaration.span) {
                     let entry = op
                         .prop("arg")
                         .ok_or_else(|| invalid(op.span, "template event requires a payload"))?;
@@ -4196,11 +4043,7 @@ impl Expansion<'_> {
                         target,
                         value: self.bind(&lexical, op.require_arg(1)?)?,
                         span: op.span,
-                        host_intent: self
-                            .program
-                            .source
-                            .native
-                            .then_some(op.tag == "write-intent"),
+                        host_intent: Some(op.tag == "write-intent"),
                     }
                 }
                 "event-if" => Operation::If {
@@ -4221,7 +4064,7 @@ impl Expansion<'_> {
                         .prop("arg")
                         .map(|entry| self.bind(&lexical, entry).map(Box::new))
                         .transpose()?,
-                    payload_type: self.program.native_types.get(op.span),
+                    payload_type: self.program.type_tables.get(op.span),
                     span: op.span,
                 },
             };
@@ -4283,7 +4126,7 @@ impl Expansion<'_> {
                 node_span,
             )?;
         }
-        if self.program.source.native {
+        {
             for handler in &handlers {
                 handler.validate_public_effects(self.store)?;
             }
@@ -4377,7 +4220,7 @@ impl Expansion<'_> {
                     return Ok(PropertyValue::Bound(expr.into()));
                 }
                 match self.evaluate(&expr, entry.span) {
-                    Err(issue) if self.program.source.native && presentation_fault_fallback(tag, name)
+                    Err(issue) if presentation_fault_fallback(tag, name)
                         && matches!(issue.kind, crate::ValidationKind::Arithmetic(_)) =>
                         return Ok(PropertyValue::Bound(expr.into())),
                     result => result?,
@@ -4509,7 +4352,7 @@ fn attachment_from(scope: &Scope<'_>, node: &Node) -> Option<super::attachments:
     })
 }
 
-pub(super) fn native_node_metadata(field: &str) -> bool {
+pub(super) fn node_metadata(field: &str) -> bool {
     super::portal::metadata(field)
         || field.starts_with("@export-part:")
         || field.starts_with("@fact:")
@@ -4535,11 +4378,11 @@ pub(super) fn forwards_rest(node: &Node) -> bool {
             && node.children.iter().any(forwards_rest)
 }
 
-pub(super) fn native_pack(entry: &Entry) -> bool {
+pub(super) fn pack(entry: &Entry) -> bool {
     entry
         .annotation
         .as_deref()
-        .is_some_and(|annotation| annotation.starts_with("@native-pack:"))
+        .is_some_and(|annotation| annotation.starts_with("@args-pack:"))
 }
 
 fn command_context_name(field: &str) -> Option<&str> {
@@ -4651,7 +4494,7 @@ pub(super) fn call_properties<'a, T: Copy + 'a>(
 ) -> impl Iterator<Item = CallProperty<'a, T>> {
     let own = node.entries.iter().filter_map(move |entry| {
         let field = entry.field();
-        if native_pack(entry) || command_context_name(field).is_some() {
+        if pack(entry) || command_context_name(field).is_some() {
             return None;
         }
         let name =
@@ -4735,10 +4578,6 @@ fn validate_flow_keys(nodes: &[Node]) -> Result<()> {
     Ok(())
 }
 
-fn loop_index(native: bool, node: &Node) -> Option<&str> {
-    if native {
-        node.text("@index")
-    } else {
-        Some("index")
-    }
+fn loop_index(node: &Node) -> Option<&str> {
+    node.text("@index")
 }

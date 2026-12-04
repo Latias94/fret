@@ -22,6 +22,7 @@ use fret_data::{
     sandbox::{BlueprintDraft, SandboxPolicy},
 };
 use fret_render::{DrawList, UiSurface};
+use fret_tooling::patch::PatchPreview;
 use fret_tooling::{Diagnostic, Severity, check_error, standard_tags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -369,7 +370,24 @@ pub(super) fn preview_blueprint(
     blueprint: &UiBlueprint,
     options: &PreviewOptions,
 ) -> CliResult<PreviewResult> {
-    preview_candidate(provider, uri, Candidate::Source(blueprint), options)
+    preview_candidate(provider, uri, Candidate::Source(blueprint), options, None)
+}
+
+pub(super) fn preview_patch_baseline(
+    provider: &mut dyn AssetProvider,
+    uri: &AssetUri,
+    blueprint: &UiBlueprint,
+    options: &PreviewOptions,
+) -> CliResult<(PreviewReport, Option<PatchPreview>)> {
+    let mut mount = None;
+    let result = preview_candidate(
+        provider,
+        uri,
+        Candidate::Source(blueprint),
+        options,
+        Some(&mut mount),
+    )?;
+    Ok((result.report, mount))
 }
 
 /// Mounts a loaded in-memory draft under the caller's policy. PNG bytes are returned in memory.
@@ -391,6 +409,7 @@ pub(super) fn preview_draft(
             namespace,
         },
         options,
+        None,
     )
 }
 
@@ -417,6 +436,7 @@ fn preview_candidate(
     uri: &AssetUri,
     candidate: Candidate<'_>,
     options: &PreviewOptions,
+    patch_mount: Option<&mut Option<PatchPreview>>,
 ) -> CliResult<PreviewResult> {
     let mut report = PreviewReport::new(uri, options)?;
     let tags = standard_tags();
@@ -432,7 +452,14 @@ fn preview_candidate(
                 Ok(manifest) => {
                     report.entry = Some(entry.to_owned());
                     report.phases.static_check = Status::Passed;
-                    render_entry(&mut report, candidate, &compiled, &manifest, options)?
+                    render_entry(
+                        &mut report,
+                        candidate,
+                        &compiled,
+                        &manifest,
+                        options,
+                        patch_mount,
+                    )?
                 }
                 Err(error) => {
                     report.blueprint_error(Phase::Static, &error, &tags);
@@ -482,6 +509,7 @@ fn render_entry(
     compiled: &Arc<CompiledModule>,
     manifest: &BlueprintManifest,
     options: &PreviewOptions,
+    patch_mount: Option<&mut Option<PatchPreview>>,
 ) -> CliResult<Option<Vec<u8>>> {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -583,13 +611,15 @@ fn render_entry(
             missing: &missing,
         },
     );
-    Ok(pixels::capture(
-        report,
-        surface,
-        &mut draw_list,
-        &text,
-        options.png,
-    ))
+    let png = pixels::capture(report, surface, &mut draw_list, &text, options.png);
+    if let Some(patch_mount) = patch_mount {
+        *patch_mount = Some(PatchPreview {
+            tree,
+            store,
+            mount: mounted,
+        });
+    }
+    Ok(png)
 }
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
@@ -718,7 +748,7 @@ mod tests {
                 caption,
                 AssetBytes::Static(
                     br#"@fret(1)
-            export template Caption { text &caption("Before") { width: 72px; height: 24px; } }
+            export template Caption { text &caption("Before") { key: "caption"; width: 72px; height: 24px; } }
         "#,
                 ),
             )
@@ -736,6 +766,7 @@ mod tests {
 
 export template Caption {
     text &caption {
+        key: "caption"
         value: "After"
         width: 96px
         height: 24px
@@ -785,7 +816,7 @@ export template Caption {
             parse_blueprint(
                 r#"@fret(1)
 
-extern host_caption: String @host-path("host.caption")
+extern host_caption: String = "host.caption"
 template Main {
     text &caption {
         value: host_caption

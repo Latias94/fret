@@ -55,6 +55,43 @@ fn cli_baseline(root: &Path, more: &[&str]) -> Value {
 }
 
 #[test]
+fn patch_reports_a_change_to_the_generated_nominal_type() {
+    let temp = tempfile::tempdir().unwrap();
+    let declaration = "export enum Mode { Idle, Running(u64) }";
+    let source = format!("@fret(1)\n{declaration}\ntemplate Entry {{ box &root }}\n");
+    fs::write(temp.path().join("entry.fret"), &source).unwrap();
+    let baseline = cli_baseline(temp.path(), &[]);
+    let operation = json!({
+        "op": "Replace",
+        "target": {"document": "entry.fret", "owner": "Mode", "kind": "enum-decl"},
+        "expect": {"kind": "enum-decl", "digest": fret_tooling::sha256(declaration.as_bytes())},
+        "replacement": "export enum Mode { Idle, Running(u64), Paused }"
+    });
+    let request = serde_json::to_vec(&batch(&baseline, operation)).unwrap();
+    let output = command(
+        temp.path(),
+        &["patch", "entry.fret", "--ops", "-", "--format=json"],
+        &request,
+    );
+    let report = output_json(&output);
+    let abi = &report["impact"]["bindgen_abi"];
+    let changed = abi
+        .as_array()
+        .unwrap_or_else(|| panic!("{}", report["impact"]));
+    assert_eq!(changed[0]["symbol"], "type:Mode");
+    assert!(
+        changed[0]["change"]["after"]
+            .as_str()
+            .unwrap()
+            .contains("Paused")
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("entry.fret")).unwrap(),
+        source
+    );
+}
+
+#[test]
 fn patch_pins_import_revisions_and_commits_localized_source_only() {
     let temp = tempfile::tempdir().unwrap();
     project(temp.path());
@@ -81,6 +118,12 @@ fn patch_pins_import_revisions_and_commits_localized_source_only() {
     let report = output_json(&preview);
     assert_eq!(report["status"], "sandboxed");
     assert!(!report["diff"]["semantics"].as_array().unwrap().is_empty());
+    let impact = &report["impact"];
+    let survivors = impact["survivors"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing patch impact: {impact}"));
+    assert!(survivors.iter().any(|node| node["decision"] == "preserve"));
+    assert_eq!(impact["bindgen_abi"], json!([]));
     assert!(temp.path().join("preview.png").is_file());
     assert_eq!(
         fs::read_to_string(temp.path().join("entry.fret")).unwrap(),
@@ -148,7 +191,7 @@ fn patch_rejects_remapped_imports_and_keeps_mock_data_out_of_source() {
     let source = r#"@fret(1)
 
 import "@demo/skin/index.fret"
-extern greeting: String @host-path("greeting") @read-only()
+extern readonly greeting: String = "greeting"
 state name: String = "Old"
 template Entry {
     Screen(name: f"{greeting}, {name}")

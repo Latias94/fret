@@ -1,23 +1,25 @@
 use std::fmt::Write;
 
+use fret_core::layout::{Length, SafeEdge};
+
 use crate::{
     ActionId, ActionInterner, UiValue, ValueKind,
     blueprint::{Parsed, invalid},
-    native::types::LinkedType,
+    lowering::types::LinkedType,
     schema::canonical_json::{JsonValue, canonical_u64, parse_json, quote},
 };
 
 const MAX_WIRE_DEPTH: usize = 126;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NativeCodec {
+pub(crate) enum WireCodec {
     MaterialId,
     LengthText,
     LogicalPx,
     FilterText,
 }
 
-impl NativeCodec {
+impl WireCodec {
     pub(crate) fn named(name: &str) -> Option<Self> {
         Some(match name {
             "registered-material-id" => Self::MaterialId,
@@ -37,7 +39,6 @@ impl NativeCodec {
     }
 
     pub(crate) fn decode(self, value: &UiValue) -> Option<UiValue> {
-        use fret_core::layout::Length;
         let decoded = match self {
             Self::MaterialId => {
                 let id = match value {
@@ -78,6 +79,61 @@ impl NativeCodec {
         };
         crate::value::value_is_finite(&decoded).then_some(decoded)
     }
+
+    fn decode_action(self, value: &UiValue) -> Option<UiValue> {
+        match value {
+            UiValue::Null => Some(UiValue::Null),
+            UiValue::Length(Length::Calc(_)) => None,
+            _ => self.decode(value),
+        }
+    }
+
+    fn encode_action(self, value: UiValue) -> Option<UiValue> {
+        match (self, value) {
+            (_, UiValue::Null) => Some(UiValue::Null),
+            (Self::LengthText, value @ UiValue::Length(_)) => {
+                length_text(value.length()?).map(UiValue::from)
+            }
+            (Self::LogicalPx, UiValue::Length(Length::Px(px))) if px.is_finite() => {
+                Some(UiValue::F64(f64::from(px)))
+            }
+            (Self::MaterialId, value @ UiValue::I64(_)) => self.decode(&value),
+            (Self::MaterialId, UiValue::F64(number)) => {
+                let id = number as u32;
+                (number == f64::from(id)).then_some(UiValue::I64(i64::from(id)))
+            }
+            (Self::FilterText, value) => self.decode(&value),
+            _ => None,
+        }
+    }
+}
+
+fn length_text(length: Length) -> Option<String> {
+    let (number, unit) = match length {
+        Length::Px(number) => (number, "px"),
+        Length::Percent(number) => (number, "%"),
+        Length::Vw(number) => (number, "vw"),
+        Length::Vh(number) => (number, "vh"),
+        Length::Vmin(number) => (number, "vmin"),
+        Length::Vmax(number) => (number, "vmax"),
+        Length::Rem(number) => (number, "rem"),
+        Length::Auto => return Some("auto".into()),
+        Length::MinContent => return Some("min-content".into()),
+        Length::MaxContent => return Some("max-content".into()),
+        Length::SafeInset(edge, offset) => {
+            let side = match edge {
+                SafeEdge::Top => "top",
+                SafeEdge::Right => "right",
+                SafeEdge::Bottom => "bottom",
+                SafeEdge::Left => "left",
+                SafeEdge::InlineStart => "start",
+                SafeEdge::InlineEnd => "end",
+            };
+            return Some(format!("safe-{side}{offset:+}"));
+        }
+        Length::Calc(_) => return None,
+    };
+    Some(format!("{number}{unit}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,9 +143,9 @@ pub enum ActionWirePayload {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct NativeActionSignature {
+pub(crate) struct ActionSignature {
     payload: Option<LinkedType>,
-    codec: Option<NativeCodec>,
+    codec: Option<WireCodec>,
 }
 
 pub(crate) fn valid_dynamic_payload(value: &UiValue, depth: usize) -> bool {
@@ -111,16 +167,14 @@ pub(crate) fn valid_dynamic_payload(value: &UiValue, depth: usize) -> bool {
         }
 }
 
-impl NativeActionSignature {
+impl ActionSignature {
     pub(crate) fn from_node(
         node: &crate::BlueprintNode,
         payload: Option<LinkedType>,
     ) -> Parsed<Self> {
         let codec = node
             .text("@codec")
-            .map(|name| {
-                NativeCodec::named(name).ok_or_else(|| invalid(node.span, "unknown Native codec"))
-            })
+            .map(|name| WireCodec::named(name).ok_or_else(|| invalid(node.span, "unknown codec")))
             .transpose()?;
         if let Some(codec) = codec
             && !payload
@@ -129,7 +183,7 @@ impl NativeActionSignature {
         {
             return Err(invalid(
                 node.span,
-                "Native codec is incompatible with the declared type",
+                "Codec is incompatible with the declared type",
             ));
         }
         Ok(Self { payload, codec })
@@ -139,8 +193,10 @@ impl NativeActionSignature {
         match (&self.payload, value) {
             (None, None) => true,
             (Some(ty), Some(value)) => match self.codec {
-                Some(codec) if *value != UiValue::Null => codec.decode(value).is_some(),
-                _ => ty.accepts(value),
+                Some(codec) => codec
+                    .decode_action(value)
+                    .is_some_and(|decoded| ty.accepts(&decoded)),
+                None => ty.accepts(value),
             },
             _ => false,
         }
@@ -158,13 +214,13 @@ impl NativeActionSignature {
             return payload.accepts_kind(actual);
         }
         match self.codec {
-            Some(NativeCodec::MaterialId) => matches!(actual, ValueKind::I64 | ValueKind::U64),
-            Some(NativeCodec::LengthText) => matches!(actual, ValueKind::Str | ValueKind::Length),
-            Some(NativeCodec::LogicalPx) => matches!(
+            Some(WireCodec::MaterialId) => matches!(actual, ValueKind::I64 | ValueKind::U64),
+            Some(WireCodec::LengthText) => matches!(actual, ValueKind::Str | ValueKind::Length),
+            Some(WireCodec::LogicalPx) => matches!(
                 actual,
                 ValueKind::I64 | ValueKind::U64 | ValueKind::F64 | ValueKind::Length
             ),
-            Some(NativeCodec::FilterText) => actual == ValueKind::Str,
+            Some(WireCodec::FilterText) => actual == ValueKind::Str,
             None => payload.accepts_kind(actual),
         }
     }
@@ -189,6 +245,18 @@ pub enum ActionWireError {
 }
 
 impl ActionWireEnvelope {
+    /// Normalizes a wire or runtime payload using the action's linked codec name.
+    /// An explicit null is preserved for the caller's linked type to validate.
+    pub fn decode_payload_with_codec(codec: &str, value: &UiValue) -> Option<UiValue> {
+        WireCodec::named(codec)?.decode_action(value)
+    }
+
+    /// Encodes a linked logical payload into the codec's canonical wire value.
+    /// The caller validates the logical type and whether it permits null.
+    pub fn encode_payload_with_codec(codec: &str, value: UiValue) -> Option<UiValue> {
+        WireCodec::named(codec)?.encode_action(value)
+    }
+
     pub fn from_action(
         interner: &ActionInterner,
         action: ActionId,
@@ -359,5 +427,39 @@ mod tests {
         ] {
             assert!(ActionWireEnvelope::from_json(malformed).is_err());
         }
+    }
+
+    #[test]
+    fn length_text_round_trips_every_portable_length_variant() {
+        for (length, text) in [
+            (Length::Auto, "auto"),
+            (Length::MinContent, "min-content"),
+            (Length::MaxContent, "max-content"),
+            (Length::Px(10.25), "10.25px"),
+            (Length::Percent(37.5), "37.5%"),
+            (Length::Vw(3.0), "3vw"),
+            (Length::Vh(3.0), "3vh"),
+            (Length::Vmin(3.0), "3vmin"),
+            (Length::Vmax(3.0), "3vmax"),
+            (Length::Rem(3.0), "3rem"),
+            (Length::SafeInset(SafeEdge::Top, 0.0), "safe-top+0"),
+            (Length::SafeInset(SafeEdge::InlineEnd, -0.5), "safe-end-0.5"),
+        ] {
+            let logical = UiValue::Length(length);
+            let encoded =
+                ActionWireEnvelope::encode_payload_with_codec("length-text", logical).unwrap();
+            assert_eq!(encoded.as_str(), Some(text));
+            assert_eq!(
+                ActionWireEnvelope::decode_payload_with_codec("length-text", &encoded),
+                Some(UiValue::Length(length)),
+            );
+        }
+        assert!(
+            ActionWireEnvelope::encode_payload_with_codec(
+                "length-text",
+                UiValue::Length(Length::Px(f32::INFINITY)),
+            )
+            .is_none(),
+        );
     }
 }

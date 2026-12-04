@@ -139,8 +139,8 @@ impl Scene {
 const NESTED: &str = r#"
 @fret(1)
 
-extern parent_open: Bool @host-path("parent_open")
-extern child_open: Bool @host-path("child_open")
+extern parent_open: Bool = "parent_open"
+extern child_open: Bool = "child_open"
 action request_parent(Bool) = "request_parent"
 template Main {
     box {
@@ -415,7 +415,7 @@ fn edge_overlays_hold_the_release_until_the_receipt() {
             r#"
 @fret(1)
 
-extern shown: Bool @host-path("shown")
+extern shown: Bool = "shown"
 action changes(Bool) = "changes"
 style (.panel) {{
     opacity: 1
@@ -799,7 +799,7 @@ fn nearest_tooltip_owns_dwell_and_does_not_warm_a_hover_card() {
 const POPOVER: &str = r#"
 @fret(1)
 
-extern shown: Bool @host-path("shown")
+extern shown: Bool = "shown"
 action request_open(Bool) = "request_open"
 template Main {
     box {
@@ -1163,7 +1163,7 @@ fn keyboard_blur_does_not_steal_the_new_focus() {
 const HOVER: &str = r#"
 @fret(1)
 
-extern shown: Bool @host-path("shown")
+extern shown: Bool = "shown"
 action request_hover(Bool) = "request_hover"
 template Main {
     box {
@@ -1393,7 +1393,7 @@ fn run_toasts(ops: &[ToastOp]) -> Result<(), &'static str> {
         r#"
         @fret(1)
 
-        extern expanded: Bool @host-path("expanded")
+        extern expanded: Bool = "expanded"
         style (.card) {
             opacity: 1
             @transition(opacity, 120.0ms, "linear")
@@ -1514,8 +1514,8 @@ fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
         r#"
         @fret(1)
 
-        extern shown: Bool @host-path("shown")
-        extern payload: String @host-path("payload")
+        extern shown: Bool = "shown"
+        extern payload: String = "payload"
         action completed() = "completed"
         keyframes leave {
             from {
@@ -1682,7 +1682,7 @@ fn reducing_capacity_never_evicts_accepted_toasts() {
         r#"
         @fret(1)
 
-        extern capacity: Int @host-path("capacity")
+        extern capacity: Int = "capacity"
         template Main {
             toast_viewport &deck {
                 key: "deck"

@@ -9,9 +9,9 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 const SOURCE: &str = r#"
 @fret(1)
 
-action clicked() @host-action("clicked")
-action picked() @host-action("picked")
-action renamed(Object) @host-action("renamed")
+action clicked() = "clicked"
+action picked() = "picked"
+action renamed(Object) = "renamed"
 template Row {
     state row_key: String = ""
     state label: String = ""

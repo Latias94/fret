@@ -1,15 +1,15 @@
 @fret(1)
 
 template Wrapper {
-    param ...rest: Props
-    box ...rest
+    forward root: Props<Layout>
+    box ...root
 }
 template Nested {
-    param ...rest: Props
-    Wrapper() ...rest
+    forward root: Props<Layout>
+    Wrapper ...root
 }
 template Main {
     if (false) {
-        Nested(width: true)
+        Nested { root { width: true } }
     }
 }

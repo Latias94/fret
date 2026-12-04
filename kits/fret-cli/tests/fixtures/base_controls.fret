@@ -1,7 +1,7 @@
 @fret(1)
 
-extern relay: Bool @host-path("relay") @read-only()
-action request_relay() @host-action("request_relay")
+extern readonly relay: Bool = "relay"
+action request_relay() = "request_relay"
 template Instrument {
     toggle {
         value: relay

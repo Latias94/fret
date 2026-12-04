@@ -2,9 +2,17 @@ const { workspace } = require("vscode");
 
 let client;
 
-async function activate() {
+async function activate(context) {
+    if (!workspace.isTrusted) {
+        context.subscriptions.push(workspace.onDidGrantWorkspaceTrust(start));
+        return;
+    }
+    await start();
+}
+
+async function start() {
     const config = workspace.getConfiguration("fret.lsp");
-    if (!workspace.isTrusted || !config.get("enabled")) {
+    if (client || !workspace.isTrusted || !config.get("enabled")) {
         return;
     }
 
@@ -21,7 +29,9 @@ async function activate() {
 }
 
 async function deactivate() {
-    await client?.dispose();
+    const running = client;
+    client = undefined;
+    await running?.dispose();
 }
 
 module.exports = { activate, deactivate };

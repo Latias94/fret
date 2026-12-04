@@ -7,8 +7,7 @@ use crate::{
 };
 use CompiledExpr::{Direct, Format, Localize, StackOps};
 use UiValue::{Bool, F64, I64, Null, Str, U64};
-use ops::{ExprOp, ExprOp::*, number, truthy};
-use parser::{Mode, Parser};
+use ops::{ExprOp, ExprOp::*, number};
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
@@ -21,20 +20,16 @@ use std::{
 };
 use thiserror::Error;
 
-mod native;
+mod compiler;
 mod ops;
-mod parser;
 mod path;
 pub(crate) mod wire;
 
-pub use native::{
-    NativeCatalogSignature, NativeEnumCase, NativeExprOptions, NativeLocalization,
-    NativeMatchDomain, NativePattern, NativePatternCase, NativePatternSelection, NativeValueType,
+pub use compiler::{
+    CatalogSignature, EnumCase, ExprOptions, ExprType, LocalizationProfile, MatchDomain,
+    PatternCase, PatternSelection, TypedPattern,
 };
-pub(crate) use native::{
-    decode_native_string, native_leaf_literal, native_query_path,
-    validate_native_expression_fragment,
-};
+pub(crate) use compiler::{decode_string, leaf_literal, query_path, validate_expression_fragment};
 pub use path::{PathAccess, PathAccessError, VectorChannel, resolve_path_access};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +43,6 @@ pub(crate) enum SelfMetric {
 }
 
 impl SelfMetric {
-    const PLACEMENT_NAMES: [&str; 2] = ["--available-width", "--available-height"];
-
     pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "$self.width" => Some(Self::Width),
@@ -127,7 +120,7 @@ pub struct LocalizeArgs {
     context: Option<SmolStr>,
     has_plural: bool,
     inline_count: usize,
-    native_range: Option<(u32, u32)>,
+    range: Option<(u32, u32)>,
 }
 
 /// Static metadata for a translation lookup in a compiled expression.
@@ -140,8 +133,8 @@ pub struct LocalizationCall<'a> {
     pub has_context: bool,
     pub has_plural: bool,
     pub inline_count: usize,
-    /// Absolute UTF-8 byte offsets (start, exclusive end) for a Native call.
-    pub native_range: Option<(u32, u32)>,
+    /// Absolute UTF-8 byte offsets (start, exclusive end) for a call.
+    pub range: Option<(u32, u32)>,
 }
 
 impl LocalizeArgs {
@@ -234,11 +227,11 @@ impl CompiledExpr {
                 _ => StackOps(ExprCode(Program::pack(ops, (), false))),
             }
         };
-        /// Compiles a bare or brace-wrapped expression with a whole-path resolver.
+        /// Compiles a source expression with a whole-path resolver.
         /// Use [`Self::compile_expr_with_access`] to resolve declared vector channels.
         pub fn compile_expr(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> =
             Self::compile_expr_with_access(source, |path| PathAccess::resolve(path, |_| None).map(|access| access.map_base(&mut resolve)));
-        /// Interpolates `{expr}` segments with a whole-path resolver and decodes doubled braces.
+        /// Compiles a format string or interpolation fragment using a whole-path resolver.
         pub fn compile_template(source: &str, mut resolve: impl FnMut(&str) -> PathId) -> Parsed<Self> =
             Self::compile_template_with_access(source, |path| PathAccess::resolve(path, |_| None).map(|access| access.map_base(&mut resolve)));
         /// Lists each static path once, including the locale revision for translations.
@@ -268,12 +261,12 @@ impl CompiledExpr {
             usize::MAX,
         )
         .map_err(|error| match error {
-            EvalError::Arithmetic(_) => EvalError::InvalidNativeOperand,
+            EvalError::Arithmetic(_) => EvalError::InvalidOperand,
             error => error,
         })
     }
 
-    /// Evaluates a Native expression while preserving nulls and domain faults.
+    /// Evaluates a expression while preserving nulls and domain faults.
     /// Resource limits and invalid runtime operands remain errors outside recovery.
     pub fn evaluate_outcome(
         &self,
@@ -293,26 +286,6 @@ impl CompiledExpr {
             Err(EvalError::Arithmetic(fault)) => Ok(EvalOutcome::Fault(fault)),
             Err(error) => Err(error),
         }
-    }
-
-    /// Compiles one expression using declaration-aware paths.
-    ///
-    /// The resolver receives whole dotted names and literal bracket accesses.
-    /// Use [`PathAccess::resolve`] to resolve names before interning their base.
-    /// An indexed non-vector (`PathAccessError::NotVector`) uses expression indexing.
-    pub fn compile_expr_with_access(
-        source: &str,
-        resolve: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
-    ) -> Parsed<Self> {
-        Parser::compile(source, resolve, Mode::Expression)
-    }
-
-    /// Compiles an interpolation using the same resolver as [`Self::compile_expr_with_access`].
-    pub fn compile_template_with_access(
-        source: &str,
-        resolve: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
-    ) -> Parsed<Self> {
-        Parser::compile(source, resolve, Mode::Template)
     }
 
     /// Creates an expression for an already-resolved path.
@@ -411,7 +384,7 @@ impl CompiledExpr {
                     has_context: args.context.is_some(),
                     has_plural: args.has_plural,
                     inline_count: args.inline_count,
-                    native_range: args.native_range,
+                    range: args.range,
                 });
                 &args.program.ops
             }
@@ -494,7 +467,7 @@ impl CompiledExpr {
         mut declared_kind: impl FnMut(PathId) -> Option<ValueKind>,
     ) -> Option<ValueKind> {
         self.infer_type(
-            &mut |path| declared_kind(path).map(NativeValueType::from_kind),
+            &mut |path| declared_kind(path).map(ExprType::from_kind),
             false,
         )
         .map(|ty| ty.kind)
@@ -502,19 +475,19 @@ impl CompiledExpr {
 
     pub(crate) fn infer_type(
         &self,
-        declared_type: &mut impl FnMut(PathId) -> Option<NativeValueType>,
-        native: bool,
-    ) -> Option<NativeValueType> {
+        declared_type: &mut impl FnMut(PathId) -> Option<ExprType>,
+        strict: bool,
+    ) -> Option<ExprType> {
         let ops = match self {
             Direct(path) => return declared_type(*path),
-            Format(_) | Localize { .. } => return Some(NativeValueType::from_kind(ValueKind::Str)),
+            Format(_) | Localize { .. } => return Some(ExprType::from_kind(ValueKind::Str)),
             StackOps(code) => &code.0.ops,
         };
-        let mut stack = SmallVec::<[Option<NativeValueType>; 8]>::new();
-        let mut joins = FxHashMap::<usize, Option<NativeValueType>>::default();
-        let join = |left: Option<NativeValueType>, right: Option<NativeValueType>| {
+        let mut stack = SmallVec::<[Option<ExprType>; 8]>::new();
+        let mut joins = FxHashMap::<usize, Option<ExprType>>::default();
+        let join = |left: Option<ExprType>, right: Option<ExprType>| {
             let (left, right) = (left?, right?);
-            if native {
+            if strict {
                 left.unify(right)
             } else {
                 (left.kind == right.kind).then_some(left)
@@ -529,18 +502,18 @@ impl CompiledExpr {
                 Path(path) => declared_type(*path),
                 MatchPayload(_, ty) => Some(*ty),
                 Try(_) => continue,
-                Metric(metric) => Some(NativeValueType::new(
+                Metric(metric) => Some(ExprType::new(
                     ValueKind::F64,
                     matches!(
                         metric,
                         SelfMetric::AvailableWidth | SelfMetric::AvailableHeight
                     ),
                 )),
-                Literal(value) => Some(NativeValueType::from_kind(value.into())),
-                Nested(expr) => expr.infer_type(declared_type, native),
+                Literal(value) => Some(ExprType::from_kind(value.into())),
+                Nested(expr) => expr.infer_type(declared_type, strict),
                 Match(table) => {
                     stack.pop()?;
-                    table.result_type(declared_type, native)
+                    table.result_type(declared_type, strict)
                 }
                 JumpIfFalse(_) => {
                     stack.pop()?;
@@ -553,7 +526,7 @@ impl CompiledExpr {
                         if kind.is_some_and(|ty| ty.kind == ValueKind::Null) {
                             continue;
                         }
-                        if native && let Some(ty) = &mut kind {
+                        if strict && let Some(ty) = &mut kind {
                             ty.nullable = false;
                         }
                     }
@@ -568,18 +541,20 @@ impl CompiledExpr {
                     let operands = &stack[start..];
                     let kinds: SmallVec<[_; 8]> =
                         operands.iter().map(|ty| ty.map(|ty| ty.kind)).collect();
-                    let kind = if native
-                        && matches!(op, NativeCall(native::Intrinsic::FilterContains { .. }))
-                    {
+                    let kind = if strict
+                        && matches!(
+                            op,
+                            IntrinsicCall(compiler::Intrinsic::FilterContains { .. })
+                        ) {
                         operands[0].map(|input| match input.kind {
                             ValueKind::Null => input,
-                            _ => NativeValueType::new(ValueKind::List, input.nullable),
+                            _ => ExprType::new(ValueKind::List, input.nullable),
                         })
                     } else {
                         op.result_kind(&kinds).map(|kind| {
-                            NativeValueType::new(
+                            ExprType::new(
                                 kind,
-                                native
+                                strict
                                     && matches!(op, Channel(_) | Coerce(_))
                                     && operands[0].is_some_and(|ty| {
                                         ty.nullable || ty.kind == ValueKind::Null
@@ -615,6 +590,10 @@ impl CompiledExpr {
             Jump(5),
             no.into_operand()
         ])
+    }
+
+    pub(crate) fn is_present(&self) -> Self {
+        Self::stack(smallvec![self.clone().into_operand(), Literal(Null), Ne])
     }
 
     pub(crate) fn coalesce_parts(&self) -> Option<(Self, Self)> {
@@ -743,7 +722,7 @@ impl CompiledExpr {
                     context: args.context.clone(),
                     has_plural: args.has_plural,
                     inline_count: args.inline_count,
-                    native_range: args.native_range,
+                    range: args.range,
                 }),
                 fallback: fallback.clone(),
             },
@@ -791,7 +770,7 @@ impl CompiledExpr {
 fn is_equality(op: &ExprOp) -> bool {
     matches!(
         op,
-        Eq | Ne | NativeCall(native::Intrinsic::Checked(Eq | Ne))
+        Eq | Ne | IntrinsicCall(compiler::Intrinsic::Checked(Eq | Ne))
     )
 }
 
@@ -848,9 +827,9 @@ pub enum EvalError {
     StringLimit,
     #[error("unsigned operand cannot be represented exactly as binary64")]
     InexactUnsigned,
-    #[error("invalid dynamic operand in Native expression")]
-    InvalidNativeOperand,
-    #[error("expression exceeded the Native list scan limit")]
+    #[error("invalid dynamic operand in expression")]
+    InvalidOperand,
+    #[error("expression exceeded the list scan limit")]
     ListScanLimit,
 }
 
@@ -1038,13 +1017,12 @@ impl EvalScratch {
     ) -> Result<(), EvalError> {
         let mut segments = ops.iter();
         while let Some(segment) = segments.next() {
-            let (op, precision, native) = match segment {
-                Precision(precision) | NativePrecision(precision) => (
+            let (op, precision) = match segment {
+                FormatPrecision(precision) => (
                     segments.next().ok_or(fmt::Error)?,
                     Some(usize::from(*precision)),
-                    matches!(segment, NativePrecision(_)),
                 ),
-                op => (op, None, false),
+                op => (op, None),
             };
             let value = self.operand(op, inputs, precision.is_none().then_some(end))?;
             let mut out = BoundedText {
@@ -1066,7 +1044,7 @@ impl EvalScratch {
                 (F64(value), None) if value.is_finite() => write!(out, "{value}"),
                 (Str(value), None) => out.write_str(value),
                 (Bool(value), None) => write!(out, "{value}"),
-                (_, Some(_)) if native => return Err(EvalError::InvalidNativeOperand),
+                (_, Some(_)) => return Err(EvalError::InvalidOperand),
                 _ => Ok(()),
             }?;
         }
@@ -1079,7 +1057,7 @@ impl EvalScratch {
             .rev()
             .nth(depth)
             .cloned()
-            .ok_or(EvalError::InvalidNativeOperand)
+            .ok_or(EvalError::InvalidOperand)
     }
 
     fn run(&mut self, ops: &[ExprOp], inputs: &EvalInputs<'_>) -> Result<(), EvalError> {
@@ -1088,8 +1066,10 @@ impl EvalScratch {
             cursor += 1;
             let value = match op {
                 JumpIfFalse(target) => {
-                    if !self.stack.pop().as_ref().is_some_and(truthy) {
-                        cursor = *target;
+                    match self.stack.pop() {
+                        Some(Bool(false)) => cursor = *target,
+                        Some(Bool(true)) => {}
+                        _ => return Err(EvalError::InvalidOperand),
                     }
                     continue;
                 }
@@ -1109,7 +1089,7 @@ impl EvalScratch {
                     let stack_base = self.stack.len();
                     let text_base = self.text.len();
                     let payload_base = self.payloads.len();
-                    let primary = ops.get(cursor).ok_or(EvalError::InvalidNativeOperand)?;
+                    let primary = ops.get(cursor).ok_or(EvalError::InvalidOperand)?;
                     match self.operand(primary, inputs, None) {
                         Ok(value) => {
                             cursor += 1;
@@ -1131,7 +1111,7 @@ impl EvalScratch {
                 Literal(value) => value.clone(),
                 Nested(expr) => self.eval(expr, inputs, None)?,
                 Match(table) => {
-                    let scrutinee = self.stack.pop().ok_or(EvalError::InvalidNativeOperand)?;
+                    let scrutinee = self.stack.pop().ok_or(EvalError::InvalidOperand)?;
                     let (branch, payload) = table.select(&scrutinee)?;
                     if let Some(payload) = payload {
                         self.payloads.push(payload.clone());
@@ -1144,9 +1124,9 @@ impl EvalScratch {
                 }
                 RequireBool => match self.stack.pop() {
                     Some(value @ Bool(_)) => value,
-                    _ => return Err(EvalError::InvalidNativeOperand),
+                    _ => return Err(EvalError::InvalidOperand),
                 },
-                NativeCall(call) => {
+                IntrinsicCall(call) => {
                     let start = self.stack.len() - call.arity();
                     let value =
                         call.evaluate(&self.stack[start..], inputs.max_bytes, &inputs.scan)?;
@@ -1204,7 +1184,7 @@ mod tests {
     #[test]
     fn retains_selector_after_result_coercion_unless_a_branch_reads_its_path() {
         let path = PathId(1);
-        let expr = CompiledExpr::compile_expr("1 == selected ? '#ffffff' : '#000000'", |_| path)
+        let expr = CompiledExpr::compile_expr("1 == selected ? #ffffff : #000000", |_| path)
             .unwrap()
             .coerce(ValueKind::Color);
         assert_eq!(expr.selector(), Some((path, ValueKey::I64(1))));
@@ -1220,28 +1200,6 @@ mod tests {
         let expr =
             CompiledExpr::compile_expr("selected == 1 ? 0 : selected + 1", |_| path).unwrap();
         assert!(expr.selector().is_none());
-
-        let native = CompiledExpr::compile_native_expr_with_access(
-            "1 == selected ? #ffffff : #000000",
-            |_| Ok(PathAccess::whole(path)),
-        )
-        .unwrap()
-        .coerce(ValueKind::Color);
-        assert_eq!(native.selector(), Some((path, ValueKey::I64(1))));
-        assert_eq!(
-            native.evaluate(&[Null, I64(1)], None, &mut scratch, None),
-            UiValue::Color(Color::WHITE)
-        );
-        assert_eq!(
-            native.evaluate(&[Null, I64(2)], None, &mut scratch, None),
-            UiValue::Color(Color::BLACK)
-        );
-        let native_dep = CompiledExpr::compile_native_expr_with_access(
-            "selected == 1 ? 0 : selected + 1",
-            |_| Ok(PathAccess::whole(path)),
-        )
-        .unwrap();
-        assert!(native_dep.selector().is_none());
     }
 
     #[test]

@@ -1,8 +1,7 @@
 //! Compiles declarative UI and reconciles edits against the live tree.
 //!
-//! Style blocks accept `transition bg "180ms" ease-out` and `animation pulse "1s" linear`.
-//! Timeline blocks use `keyframes pulse { at 0.0 { opacity 0; }; }`. Cues can be declared in
-//! styles or inline with `cue-click="audio/click.ogg" haptic=light`. `#null` clears a cue or animation.
+//! Style blocks accept `@transition(bg, 180ms, "ease-out")`. Define keyframes with
+//! `keyframes pulse { from { opacity: 0 }; to { opacity: 1 } }` and select them with `@animation`.
 
 mod admission;
 pub use admission::GpuAdmissionBudget;
@@ -47,7 +46,7 @@ pub use row_pool::{
     GuardedRowAction, GuardedVirtualDrop, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
 };
 pub use row_pool::{VirtualFieldSource, VirtualWriteScope};
-pub use style::Selector;
+pub use style::{CascadeTier, Selector};
 pub(crate) use style::{coerce_kind, valid_compositing_binding, valid_edge_length};
 pub use virtual_adapter::{
     VirtualAdapterError, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowLease, VirtualRowSize,
@@ -68,6 +67,7 @@ use fret_core::text::TextEditConfig;
 use fret_core::{ActionId, EventKind, NodeId, NodeKind, PseudoState, WriteBinding};
 use fret_core::{layout::Overflow, semantics::SemanticsNode};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Serialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
@@ -93,6 +93,17 @@ pub use submit::{SubmitGrant, SubmitReceipt, SubmitReceiptError};
 
 type ThemeStack = SmallVec<[SmolStr; 4]>;
 
+fn serialize_optional_reload_span<S: serde::Serializer>(
+    span: &Option<Span>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(transparent)]
+    struct Wire(#[serde(serialize_with = "crate::blueprint::SourceSpanWire::serialize")] Span);
+
+    span.map(Wire).serialize(serializer)
+}
+
 data_records! {
     /// Validated, store-independent declarations and expressions shared by mounted trees.
     [Default] pub struct CompiledModule {
@@ -106,19 +117,19 @@ data_records! {
         externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
         expressions: FxHashMap<(ExprMode, SmolStr, Span), Expr>, selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
         path_kinds: FxHashMap<SmolStr, ValueKind>,
-        native_externs: FxHashMap<(u32, SmolStr), SmolStr>,
-        native_parts: parts::PublicParts,
+        extern_aliases: FxHashMap<(u32, SmolStr), SmolStr>,
+        parts: parts::PublicParts,
         attachments: attachments::Topology,
-        native_types: Arc<crate::native::types::TypeGraph>,
+        type_tables: Arc<crate::lowering::types::TypeGraph>,
         virtual_sites: virtual_adapter::VirtualSites,
-        native_action_signatures: FxHashMap<SmolStr, crate::action_wire::NativeActionSignature>,
+        action_signatures: FxHashMap<SmolStr, crate::action_wire::ActionSignature>,
         attached_styles: style::AttachedStyles,
         manifest: manifest::ManifestGraph,
         portable_expressions: bool,
         choreography: choreography::Compiled,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
-    [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Code, Target, Text, Localize, Native }
+    [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Target, Value }
 }
 
 data_records! {
@@ -152,28 +163,35 @@ data_records! {
         /// Parents whose authored children changed order.
         pub reordered: Vec<NodeId>,
     }
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
     [Clone, Copy, PartialEq, Eq] pub enum ReloadResetReason {
         ContainerShift, OwnerBoundaryReset, RouteChanged,
     }
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
     [Clone, Copy, PartialEq, Eq] pub enum ReloadDecision {
         Preserve, Reset(ReloadResetReason), Remove,
     }
-    [Clone, PartialEq, Eq] pub struct ReloadSurvivor {
-        pub previous: NodeId, pub current: Option<NodeId>, pub site: Span,
+    [Clone, PartialEq, Eq, Serialize] pub struct ReloadSurvivor {
+        pub previous: NodeId, pub current: Option<NodeId>,
+        #[serde(serialize_with = "crate::blueprint::SourceSpanWire::serialize")]
+        pub site: Span,
+        #[serde(serialize_with = "serialize_optional_reload_span")]
         pub current_site: Option<Span>, pub evidence: ReloadEvidence,
         pub decision: ReloadDecision, pub resources: ReloadResources,
     }
-    [Clone, PartialEq, Eq] pub struct ReloadEvidence {
+    [Clone, PartialEq, Eq, Serialize] pub struct ReloadEvidence {
         pub key: Option<SmolStr>, pub handle: Option<SmolStr>,
         pub instance: Option<InstanceId>, pub ordinal: Option<usize>,
     }
-    [Clone, Copy, PartialEq, Eq] pub struct ReloadResources {
+    [Clone, Copy, PartialEq, Eq, Serialize] pub struct ReloadResources {
         pub retained_state: ReloadDecision, pub editor: ReloadDecision,
         pub ime: ReloadDecision, pub focus: ReloadDecision,
         pub capture: ReloadDecision, pub host_children: ReloadDecision,
         pub presence: ReloadDecision, pub event_route: ReloadDecision,
     }
-    [Default, Clone, PartialEq, Eq] pub struct PatchImpactReport {
+    [Default, Clone, PartialEq, Eq, Serialize] pub struct PatchImpactReport {
         pub survivors: Vec<ReloadSurvivor>, pub entering: Vec<NodeId>,
     }
     /// A Rust child attached directly to a blueprint container without a host slot.
@@ -202,7 +220,7 @@ data_records! {
         pseudo: PseudoState, classes: SmallVec<[SmolStr; 2]>, class_bits: u64, attrs: SmallVec<[(SmolStr, UiValue); 2]>, rtl: bool,
         theme: theme_scope::ThemeScope, selector_id: Option<SmolStr>, part: Option<SmolStr>, caller_class: Option<Arc<str>>,
         endpoints: Option<Arc<[parts::Endpoint]>>,
-        facts: Option<Arc<FxHashMap<crate::native::types::FactId, UiValue>>>,
+        facts: Option<Arc<FxHashMap<crate::lowering::types::FactId, UiValue>>>,
     }
     /// Configures instance-local state without mutating the compiled module.
     [Default] pub struct MountOptions {

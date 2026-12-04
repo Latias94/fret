@@ -1,6 +1,6 @@
 @fret(1)
 
-extern host_enabled: Bool @host-path("host.enabled")
+extern host_enabled: Bool = "host.enabled"
 style (.card) {
     opacity: host_enabled
 }

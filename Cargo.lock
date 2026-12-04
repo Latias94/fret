@@ -1418,6 +1418,7 @@ name = "fret-ui-assets"
 version = "0.2.0"
 dependencies = [
  "fret-data",
+ "fret-syntax",
  "serde",
  "serde_json",
 ]

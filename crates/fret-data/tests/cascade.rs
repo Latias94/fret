@@ -681,27 +681,3 @@ fn not_selector_inherits_outer_tag_for_attribute_aliases() {
     assert_eq!(width(&tree, children[0]), Length::Px(10.0));
     assert_eq!(width(&tree, children[1]), Length::Px(99.0));
 }
-
-#[test]
-fn hdr_darken_uses_raw_oklch_lightness_delta() {
-    use fret_data::{
-        PathId,
-        expr::{CompiledExpr, EvalScratch},
-    };
-    use fret_render::Color;
-
-    let expr = CompiledExpr::compile_expr("darken(hdr, 0.5)", |_| PathId(1)).unwrap();
-    let values = [
-        UiValue::Null,
-        UiValue::Color(Color::from_linear(8.0, 8.0, 8.0, 1.0)),
-    ];
-    let UiValue::Color(out) = expr.evaluate(&values, None, &mut EvalScratch::default(), None)
-    else {
-        panic!("expected color");
-    };
-    // Raw OKLCH lightness of linear (8, 8, 8) is 2.0; subtracting 0.5 yields L = 1.5 -> 1.5^3 = 3.375.
-    assert!((out.r - 3.375).abs() < 1e-3, "got {out:?}");
-    assert!((out.g - 3.375).abs() < 1e-3, "got {out:?}");
-    assert!((out.b - 3.375).abs() < 1e-3, "got {out:?}");
-    assert_eq!(out.a, 1.0);
-}

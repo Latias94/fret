@@ -12,11 +12,9 @@ use fret_data::{
 };
 use fret_tooling::{
     Source, SourceOverlay,
-    native::{
-        NativeDocumentIndex,
-        patch::{NativePatchBatch, NativePatchSnapshot, PatchImport},
-        plan_native_patch_checked, standard_descriptor_catalog,
-    },
+    catalog::{TagScope, standard_descriptor_catalog},
+    patch::{PatchBatch, PatchImport, PatchSnapshot, plan_patch_checked, preview_patch_impact},
+    semantic::DocumentIndex,
     sha256, standard_tags,
 };
 use serde_json::{Value, json};
@@ -39,7 +37,7 @@ pub(super) const USAGE: &str = "Usage: fret patch <entry.fret> [--ops <protocol-
 pub(super) struct Options<'a> {
     pub input: &'a Path,
     pub sources: &'a Sources,
-    pub batch: Option<&'a NativePatchBatch>,
+    pub batch: Option<&'a PatchBatch>,
     pub baseline: Option<&'a str>,
     pub approval: Option<&'a str>,
     pub writable: &'a [PathBuf],
@@ -156,6 +154,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             result.baseline
         );
         println!("{}", serde_json::to_string_pretty(&result.report["diff"])?);
+        if !result.report["impact"].is_null() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result.report["impact"])?
+            );
+        }
         if !result.success {
             println!(
                 "{}",
@@ -264,12 +268,12 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
     } else {
         &disk_snapshot
     };
-    let empty_batch = NativePatchBatch {
+    let empty_batch = PatchBatch {
         protocol: 2,
         baseline: snapshot.baseline(),
         ops: Vec::new(),
     };
-    let plan = plan_native_patch_checked(
+    let plan = plan_patch_checked(
         snapshot,
         options.batch.unwrap_or(&empty_batch),
         &standard_tags(),
@@ -292,8 +296,20 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
     }
     let mut before_options = options.preview.clone();
     before_options.png = false;
-    let before =
-        preview::preview_blueprint(&mut existing, &uri, blueprint, &before_options)?.report;
+    let (before, baseline_mount) =
+        preview::preview_patch_baseline(&mut existing, &uri, blueprint, &before_options)?;
+    let impact = baseline_mount
+        .filter(|_| !plan.drafts.is_empty())
+        .map(|mount| {
+            let bindgen = fret_bindgen::Options::default();
+            preview_patch_impact(snapshot, &plan, mount, |module| {
+                fret_bindgen::abi_signatures(module, &bindgen).map_err(|error| error.to_string())
+            })
+            .map_or_else(
+                |error| json!({"error": error.to_string()}),
+                |report| json!(report),
+            )
+        });
     current.extend(
         plan.drafts
             .iter()
@@ -389,6 +405,7 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
         "status": if !success { "failed" } else if options.commit { "committed" } else { "sandboxed" },
         "sources": current.keys().collect::<Vec<_>>(),
         "diff": diff,
+        "impact": impact,
         "preview": after.report,
     });
     Ok(ResultReport {
@@ -419,11 +436,11 @@ fn snapshot(
     entry: &AssetUri,
     blueprint: &UiBlueprint,
     backing: &BackingPaths,
-) -> CliResult<NativePatchSnapshot> {
-    let mut snapshot = NativePatchSnapshot {
+) -> CliResult<PatchSnapshot> {
+    let mut snapshot = PatchSnapshot {
         entry: entry.to_string(),
         catalog: standard_descriptor_catalog(),
-        ..NativePatchSnapshot::default()
+        ..PatchSnapshot::default()
     };
     let lock = files
         .root()
@@ -458,11 +475,11 @@ fn snapshot(
                 .package_uris
                 .insert(uri.to_string(), sha256(path.as_os_str().as_encoded_bytes()));
         }
-        let mut scope = fret_tooling::native::catalog::TagScope {
+        let mut scope = TagScope {
             package: uri.package_id().unwrap_or_default().to_owned(),
             ..Default::default()
         };
-        for import in NativeDocumentIndex::new(uri.as_str(), text).imports() {
+        for import in DocumentIndex::new(uri.as_str(), text).imports() {
             let target = provider
                 .package_roots()
                 .resolve_ref(uri, &fret_data::asset::AssetRef::new(&import.path)?)?;
@@ -549,7 +566,7 @@ fn load(provider: &mut dyn AssetProvider, uri: &AssetUri) -> CliResult<UiBluepri
     }
 }
 
-fn read_ops(path: &Path) -> CliResult<NativePatchBatch> {
+fn read_ops(path: &Path) -> CliResult<PatchBatch> {
     let bytes = if path == Path::new("-") {
         read_json(io::stdin().lock())?
     } else {

@@ -20,8 +20,8 @@ use fret_inspector::{
 };
 use fret_render::Color;
 
-#[path = "inspector/native.rs"]
-mod native;
+#[path = "inspector/model.rs"]
+mod model;
 
 const DOCUMENT: DocumentId = DocumentId(5);
 const A: TargetId = TargetId(1);
@@ -30,18 +30,18 @@ const B: TargetId = TargetId(2);
 const SKIN: &str = r#"
 @fret(1)
 
-action fret_inspector_fold(Value) = "fret.inspector.fold"
-action fret_inspector_optional(Value) = "fret.inspector.optional"
-action fret_inspector_list_add(Value) = "fret.inspector.list_add"
-action fret_inspector_list_remove(Value) = "fret.inspector.list_remove"
-action fret_inspector_list_up(Value) = "fret.inspector.list_up"
-action fret_inspector_map_remove(Value) = "fret.inspector.map_remove"
+action fret_inspector_fold(RowKey) = "fret.inspector.fold"
+action fret_inspector_optional(RowKey) = "fret.inspector.optional"
+action fret_inspector_list_add(RowKey) = "fret.inspector.list_add"
+action fret_inspector_list_remove(RowKey) = "fret.inspector.list_remove"
+action fret_inspector_list_up(RowKey) = "fret.inspector.list_up"
+action fret_inspector_map_remove(RowKey) = "fret.inspector.map_remove"
 style (.paper) {
     gap: 3px
 }
 template Ledger {
     state query: String = ""
-    state rows: Value = null
+    state rows: List<InspectorFieldRow>? = null
     reflection_inspector &ledger {
         key: "ledger"
         class: "paper"
@@ -119,7 +119,7 @@ template Ledger {
                     }
                     if (line.error != "" && line.error != null) {
                         text {
-                            value: line.error
+                            value: line.error ?? ""
                         }
                     }
                 }
@@ -338,11 +338,11 @@ fn target(target: TargetId) -> TargetRef {
     }
 }
 
-fn compile_legacy_skin(skin: &str) -> Arc<fret_data::patch::CompiledModule> {
-    let mut source = parse_blueprint(skin).unwrap();
-    // Exercise the KDL controller's heterogeneous flat-row port through legacy document IR.
-    source.native = false;
-    source.compile(&[InspectorParts::TAG_SPEC]).unwrap()
+fn compile_skin(skin: &str) -> Arc<fret_data::patch::CompiledModule> {
+    parse_blueprint(skin)
+        .unwrap()
+        .compile(&[InspectorParts::TAG_SPEC])
+        .unwrap()
 }
 
 struct Harness {
@@ -357,7 +357,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let (mut tree, mut store) = (UiTree::new(), DataStore::new());
-        let module = compile_legacy_skin(SKIN);
+        let module = compile_skin(SKIN);
         let mount = module
             .mount(&mut tree, &mut store, "Ledger", Default::default())
             .unwrap();
@@ -539,7 +539,7 @@ fn authored_skin_filters_and_remounts_with_its_own_layout_and_accessible_editors
         .replace("key: \"heading\"", "key: \"toolbar\"")
         .replace("class: \"paper\"", "class: \"clay\"");
     ui.mount.unmount(&mut ui.tree, &mut ui.store);
-    let module = compile_legacy_skin(&skin);
+    let module = compile_skin(&skin);
     ui.mount = module
         .mount(&mut ui.tree, &mut ui.store, "Cabinet", Default::default())
         .unwrap();

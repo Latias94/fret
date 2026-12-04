@@ -10,15 +10,17 @@ theme dark @theme(palette: "dark") {
 theme high_contrast @theme(contrast: true) {
     import "@fret-ui/app/themes/high-contrast.fret" as app
 }
-extern settings_profile: String @host-path("settings.profile")
-action settings_save() @host-action("settings.save")
+extern settings_profile: String = "settings.profile"
+action settings_save() = "settings.save"
 template Settings {
     box &panel {
         width: 100vw
         height: 100vh
         padding: 16px
         bg: $(app::surface.base)
-        app::Form &settings(width: "100%", label: "Settings", on_submit: "settings.save", submit_label: "Save settings") {
+        app::Form &settings(label: "Settings", show_submit: true, submit_label: "Save settings") {
+            root { width: 100% }
+            on submit => emit settings_save()
             app::Input &profile(label: "Profile name", value <=> settings_profile)
         }
     }

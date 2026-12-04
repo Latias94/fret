@@ -153,7 +153,7 @@ fn reports_exact_geometry_and_accessibility_failures_with_rtl_and_pseudo_text() 
         &source,
         r#"@fret(1)
 
-action activate() @host-action("activate")
+action activate() = "activate"
 template Main {
     box &panel {
         width: 100px
@@ -165,6 +165,7 @@ template Main {
             height: 10px
             clip-children: true
             box &overflow {
+                key: "overflow"
                 width: 30px
                 height: 10px
                 flex-shrink: 0
@@ -172,6 +173,7 @@ template Main {
             }
         }
         button &unnamed {
+            key: "unnamed"
             width: 40px
             height: 10px
             on click => emit activate()
@@ -230,17 +232,19 @@ fn missing_data_limits_only_the_accessible_names_that_use_it() {
     let source = temp.path().join("names.fret");
     let authored = r#"@fret(1)
 
-extern host_caption: String @host-path("host.caption")
+extern host_caption: String = "host.caption"
 computed caption: Value = host_caption
 template Main {
     box {
         flex-direction: "column"
         button &bound_label {
+            key: "bound_label"
             width: 100px
             height: 24px
             aria-label: host_caption
         }
         button &bound_text {
+            key: "bound_text"
             width: 100px
             height: 24px
             text {
@@ -270,7 +274,7 @@ template Main {
 
     let independent = authored.replace(
         "        button &bound_label",
-        "        button &static { width: 100px; height: 24px; }\n        button &bound_label",
+        "        button { key: \"static\"; width: 100px; height: 24px; }\n        button &bound_label",
     );
     fs::write(&source, independent).unwrap();
     let report = preview(&args, false);

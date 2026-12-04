@@ -1,25 +1,33 @@
 # fret-tooling
 
-Hostless authoring tools for `.fret` documents. Callers supply source buffers and a
-`fret_data::asset::AssetProvider`. The crate keeps diagnostics, formatting, live schema,
-and source edits shared between command-line tools and editor integrations.
+Hostless authoring tools for `@fret(1)` documents. Callers provide source buffers and
+assets. `Source` identifies a buffer by logical URI and SHA-256 content version.
+Spans and edits use UTF-8 byte offsets. Use `Source::position` and `Source::byte_offset`
+for UTF-16 editor coordinates. `Source::apply` checks the revision and edit boundaries.
 
-`Source` identifies a buffer by logical URI and SHA-256 content version. Diagnostic
-spans and edits use UTF-8 byte offsets. Use `Source::position` and `Source::byte_offset`
-at a UTF-16 editor boundary. `Source::apply` checks the version and every edit before
-returning a new buffer.
+Use `format::format_source` and `format::format_edits` to format valid modules while
+preserving comments, literal bytes, and balanced opaque directives. Use
+`semantic::DocumentIndex` for recovering syntax, symbols, references and rename plans.
+`diagnostics::projection_diagnostics` checks syntax and descriptor usage. The CLI and
+editor can both use `check_blueprint` and `check_error` for compiler diagnostics.
+`docs::symbol_docs` and `docs::minimal_skin` consume tag descriptors. `ProjectSchema`
+exposes project-wide declarations and manifests.
 
-Use `standard_tags`, `check_blueprint`, and `check_error` to share compiler and skin
-diagnostics with the CLI. `ProjectSchema` and `symbol_docs` expose the same descriptors
-and compiled entry contracts. `format_source` checks that the resulting KDL projects
-to the same declarations.
+`patch::plan_patch` checks physical addresses against a pinned `PatchSnapshot`, then
+returns edited buffers. `plan_patch_checked` validates the candidate with the shared
+compiler. The caller owns publication and supplies any project-wide validation and
+approval policy. Use `SourceOverlay` to serve draft buffers to an asset provider.
 
-Use `semantic::SemanticIndex` to index authored declarations and imports from `Source` buffers.
-It provides completion, hover, definitions, references, and rename plans in UTF-8 byte spans.
-The editor adapter owns buffer versions, workspace file discovery, and file operations.
+To insert or move a rich-text inline entry, address the record as
+`rich-text-inline-list` and use `rich-text-inline` for the entry. An ordinary
+`args` field can be addressed as `record-field` in a neighbor expectation or as
+an insertion anchor. Supply an insertion fragment without the separating comma.
 
-`patch::plan_patch_at_version` pins the loaded entry and imports, resolves typed
-`PatchOp` targets against that baseline, and returns the reparsed draft and changed
-source buffers. The caller chooses the writable URIs, validates the draft with its
-custom tags and mount policy, and owns filesystem publication. `SourceOverlay`
-can serve those candidate buffers to the caller's compiler and preview.
+`patch::preview_patch_impact` consumes a disposable baseline mount seeded with the
+preview model and policy. The mount must have the snapshot's ordered source URIs,
+bytes, and import projections. The preview runs the regular reload path and reports
+survivor and resource decisions, changes to cascade provenance, tiers and winners,
+bindgen ABI changes, and changes to the restricted mount's GPU reservation. Pass the
+same ABI projection function and engine manifest used for code generation. The
+report implements `serde::Serialize`. Node and instance IDs are local to the
+preview mount.

@@ -1076,12 +1076,14 @@ mod tests {
                             padding: 10px
                             gap: 10px
                             viewport &curve {
+                                key: "curve"
                                 width: 195px
                                 height: 92px
                                 interactive: true
                                 focusable: true
                             }
                             viewport &gradient {
+                                key: "gradient"
                                 width: 195px
                                 height: 92px
                                 interactive: true

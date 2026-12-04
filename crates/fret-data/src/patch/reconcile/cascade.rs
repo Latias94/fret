@@ -12,19 +12,19 @@ use crate::blueprint::{BlueprintEntry, SourceSpan, invalid};
 use crate::motion::Effect;
 use crate::patch::semantics::VisualLink;
 use crate::patch::style::{shorthand_overrides, valid_edge_length};
-use crate::patch::{CompiledModule, Desired, MountedNode, Property, PropertyValue};
+use crate::patch::{CascadeTier, CompiledModule, Desired, MountedNode, Property, PropertyValue};
 use crate::sandbox::{Checked, SandboxLimit};
 use crate::schema::edge_targets;
 use crate::store::{BindingExpr, DataStore};
 use crate::value::{PathId, PathOrigin};
 
-/// Checks the expanded links of a restricted Native candidate before publication.
+/// Checks the expanded links of a restricted candidate before publication.
 pub(super) fn validate_visual_subscribers(
     program: &CompiledModule,
     roots: &[Desired],
     source_name: fn(&VisualLink) -> &str,
 ) -> Checked<()> {
-    if !program.source.native || program.sandbox.is_none() {
+    if program.sandbox.is_none() {
         return Ok(());
     }
 
@@ -86,7 +86,8 @@ pub struct CascadeDeclarationTrace {
     /// Omitted for inline and transition values.
     pub selector: Option<SmolStr>,
     pub layer: Option<SmolStr>,
-    pub specificity: (usize, usize, usize),
+    /// The highest matching tier for a style rule.
+    pub tier: Option<CascadeTier>,
     pub source: Option<SourceSpan>,
     /// Whether the candidate matched the mounted node's last resolved selector state.
     pub matches: bool,
@@ -121,36 +122,17 @@ impl MountedBlueprint {
         {
             return Vec::new();
         }
-        let legacy = if self.program.source.native {
-            smallvec::SmallVec::new()
-        } else {
-            self.program.matching_style_rules(
-                &mounted.tag,
-                mounted.span.file_id,
-                &mounted.style,
-                &self.themes,
-            )
-        };
-        let stylesheet = legacy
-            .iter()
-            .flat_map(|(_, rule, _)| rule.properties.iter().map(move |_| Some(*rule)))
-            .chain(std::iter::repeat(None));
         let declarations = mounted
             .rules
             .props
             .iter()
-            .zip(stylesheet)
             .enumerate()
-            .map(|(index, (property, rule))| {
-                let (selector, layer) = mounted.rules.native_provenance(index);
-                let provenance = rule.map_or((selector, layer, (0, 0, 0)), |rule| {
-                    (
-                        Some(&rule.selector_text),
-                        rule.layer_name.as_ref(),
-                        rule.selector.specificity,
-                    )
-                });
-                (property, provenance, mounted.rules.applies(index))
+            .map(|(index, property)| {
+                (
+                    property,
+                    mounted.rules.provenance(index),
+                    mounted.rules.applies(index),
+                )
             })
             .chain(
                 mounted
@@ -158,7 +140,7 @@ impl MountedBlueprint {
                     .iter()
                     .chain(&mounted.active)
                     .filter(|Property(name, ..)| !name.starts_with("@fact:"))
-                    .map(|property| (property, (None, None, (0, 0, 0)), true)),
+                    .map(|property| (property, (None, None, None), true)),
             );
         let shorthands: BTreeSet<_> = declarations
             .clone()
@@ -174,7 +156,7 @@ impl MountedBlueprint {
                 .unwrap_or_default(),
         };
         let mut properties = BTreeMap::new();
-        for (property @ Property(name, value, source), (selector, layer, specificity), matches) in
+        for (property @ Property(name, value, source), (selector, layer, tier), matches) in
             declarations
         {
             let binding = match value {
@@ -185,7 +167,7 @@ impl MountedBlueprint {
                 property: name.clone(),
                 selector: selector.cloned(),
                 layer: layer.cloned(),
-                specificity,
+                tier,
                 source: *source,
                 matches,
                 token_dependencies: binding.map_or_else(Vec::new, |expr| tokens.dependencies(expr)),

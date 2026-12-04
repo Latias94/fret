@@ -29,8 +29,6 @@ pub(super) struct ManifestBody {
     row_templates: Vec<(u32, SmolStr)>,
     parameters: SmallVec<[Parameter; 4]>,
     state: FxHashMap<SmolStr, Span>,
-    native: bool,
-    implicit_parameters: bool,
     forwards_rest: bool,
     rest_nodes: SmallVec<[usize; 4]>,
     action_scopes: actions::Scopes,
@@ -142,7 +140,7 @@ type IncomingCalls = FxHashMap<usize, SmallVec<[Incoming; 2]>>;
 #[derive(Clone, Copy)]
 enum ManifestScope {
     Entry(usize),
-    LegacyDocument(Option<usize>),
+    SourceDocument(Option<usize>),
     Document,
 }
 
@@ -154,10 +152,7 @@ impl ManifestGraph {
         index: usize,
         template: Option<&str>,
     ) -> Parsed<()> {
-        let mut body = ManifestBody {
-            native: source.native,
-            ..ManifestBody::default()
-        };
+        let mut body = ManifestBody::default();
         if let Some(name) = template {
             body.template = Some(site(name, node.span));
         } else {
@@ -256,7 +251,6 @@ impl ManifestBody {
         {
             self.state.insert(node.name()?.into(), node.span);
         }
-        self.implicit_parameters = self.parameters.is_empty() && !forwards_rest;
         self.forwards_rest = forwards_rest;
         if forwards_rest {
             self.index_rest_nodes(template);
@@ -300,8 +294,7 @@ impl ManifestBody {
     }
 
     fn receives(&self, name: &str) -> bool {
-        !self.native && (self.implicit_parameters || name == "class")
-            || self.parameter(name).is_some()
+        self.parameter(name).is_some()
     }
 
     pub(super) fn action(&mut self, name: &str, span: Span) {
@@ -338,7 +331,7 @@ impl ManifestBody {
             name.split_once(':').map(|(prefix, _)| prefix),
             Some("@slot" | "@slot_has_output" | "@provided" | "@connected" | "@local_route")
         ) || name == "$self.checked"
-            || source.native && name.starts_with('&')
+            || name.starts_with('&')
         {
             return None;
         }
@@ -601,7 +594,7 @@ impl CompiledModule {
         let root = self.templates.get("Main").and_then(Template::index);
         self.describe(
             0..self.manifest.bodies.len(),
-            ManifestScope::LegacyDocument(root),
+            ManifestScope::SourceDocument(root),
         )
     }
 
@@ -627,7 +620,7 @@ impl CompiledModule {
             assets: self.manifest.imports.clone(),
             ..BlueprintManifest::default()
         };
-        if matches!(scope, ManifestScope::LegacyDocument(_)) {
+        if matches!(scope, ManifestScope::SourceDocument(_)) {
             out.templates.extend(
                 self.manifest
                     .bodies

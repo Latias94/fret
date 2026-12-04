@@ -355,12 +355,12 @@ fn valid_separate_nullable(kind: &str, d: &TagDescriptor) -> bool {
 }
 
 fn valid_codec(codec: &str) -> bool {
-    crate::action_wire::NativeCodec::named(codec).is_some()
+    crate::action_wire::WireCodec::named(codec).is_some()
 }
 
 fn codec_matches(codec: &str, kind: &str) -> bool {
-    use crate::action_wire::NativeCodec::*;
-    match crate::action_wire::NativeCodec::named(codec) {
+    use crate::action_wire::WireCodec::*;
+    match crate::action_wire::WireCodec::named(codec) {
         Some(MaterialId) => matches!(kind, "Material" | "Int" | "I64"),
         Some(LengthText | LogicalPx) => kind == "Length",
         Some(FilterText) => matches!(kind, "Filter" | "String"),
@@ -385,7 +385,7 @@ fn valid_default(p: &PropertyDescriptor, value: &WireValue, d: &TagDescriptor) -
 }
 
 fn codec_accepts(codec: &str, value: &WireValue) -> bool {
-    let Some(codec) = crate::action_wire::NativeCodec::named(codec) else {
+    let Some(codec) = crate::action_wire::WireCodec::named(codec) else {
         return false;
     };
     let value: crate::UiValue = match value {
@@ -572,7 +572,7 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
     let mut claimed = BTreeSet::new();
     for p in &properties {
         require(
-            !effective::is_legacy_property(&p.key)
+            !effective::is_reserved_property(&p.key)
                 && super::canonical_property(&d.key, &p.key) == p.key,
             "noncanonical property ID",
         )?;
@@ -582,7 +582,7 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
         )?;
         for alias in &p.aliases {
             require(
-                !effective::is_legacy_property(alias) && claimed.insert(alias.as_str()),
+                !effective::is_reserved_property(alias) && claimed.insert(alias.as_str()),
                 "colliding effective property alias",
             )?;
             let normalized = super::canonical_property(&d.key, alias);
@@ -1084,9 +1084,9 @@ impl TagDescriptor {
         super::sha256::digest(self.canonical_json().as_bytes())
     }
 
-    /// Resolves native aliases against the merged common and tag-local slots.
+    /// Resolves property aliases against the merged common and tag-local slots.
     pub fn effective_property(&self, name: &str) -> Option<Cow<'_, PropertyDescriptor>> {
-        if effective::is_legacy_property(name) {
+        if effective::is_reserved_property(name) {
             return None;
         }
         let canonical = super::canonical_property(&self.key, name);
@@ -1307,9 +1307,9 @@ fn project_property(tag: &str, prop: PropSpec) -> PropertyDescriptor {
     let nullable = matches!(prop.kind, PropType::Any);
     let mut kind = property_kind(prop.kind);
     let mut codec = None;
-    if let Some(native) = effective::native_lowering_type(tag, prop.name) {
-        kind = native.into();
-        if native == "Length" {
+    if let Some(source_type) = effective::lowering_type(tag, prop.name) {
+        kind = source_type.into();
+        if source_type == "Length" {
             codec = Some("logical-px".into());
         }
     }
@@ -1335,7 +1335,7 @@ impl TagSpec {
     pub fn descriptor(&self, package: &str, contract: u32, behavior: &str) -> TagDescriptor {
         let mut properties = self
             .properties()
-            .filter(|p| !effective::is_legacy_property(p.name))
+            .filter(|p| !effective::is_reserved_property(p.name))
             .map(|p| project_property(self.tag, p))
             .collect::<Vec<_>>();
         let locals = properties
@@ -1348,7 +1348,7 @@ impl TagSpec {
                 .map(|p| project_property(self.tag, p)),
         );
         for name in ["hold-duration", "delay"] {
-            if effective::native_lowering_type(self.tag, name).is_some() && !locals.contains(name) {
+            if effective::lowering_type(self.tag, name).is_some() && !locals.contains(name) {
                 properties.push(project_property(
                     self.tag,
                     PropSpec::new(name, PropType::Scalar),
@@ -1403,9 +1403,20 @@ impl TagSpec {
                 });
             }
         }
+        // Core text editors settle writes in the mount and have no controller registration.
+        let text_value_port = (package == "fret-data"
+            && matches!(
+                self.tag,
+                "text_input" | "text-input" | "text_area" | "text-area"
+            ))
+        .then_some(super::ControlPortSpec {
+            default_prop: None,
+            ..super::ControlPortSpec::value(PortKind::String)
+        });
         let ports = self
             .ports()
             .iter()
+            .chain(text_value_port.iter())
             .filter(|p| p.kind != PortKind::Action)
             .filter_map(|port| {
                 let property = properties.iter_mut().find(|p| p.key == port.name)?;
@@ -1434,13 +1445,21 @@ impl TagSpec {
                     default: port.default_prop.map(str::to_owned),
                     request: port.request_action.map(str::to_owned),
                     phase: port.phase,
-                    commit: self.port_commit_policies(port.name).map_or_else(
-                        || {
-                            port.request_action
-                                .map_or_else(Vec::new, |_| vec![CommitPolicy::Change])
-                        },
-                        <[CommitPolicy]>::to_vec,
-                    ),
+                    commit: if text_value_port.as_ref() == Some(port) {
+                        vec![
+                            CommitPolicy::Change,
+                            CommitPolicy::Blur,
+                            CommitPolicy::Enter,
+                        ]
+                    } else {
+                        self.port_commit_policies(port.name).map_or_else(
+                            || {
+                                port.request_action
+                                    .map_or_else(Vec::new, |_| vec![CommitPolicy::Change])
+                            },
+                            <[CommitPolicy]>::to_vec,
+                        )
+                    },
                 })
             })
             .collect();

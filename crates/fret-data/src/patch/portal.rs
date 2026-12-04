@@ -59,9 +59,6 @@ impl Endpoint {
         scope: usize,
         opener: Option<UiValue>,
     ) -> Parsed<Option<Box<Self>>> {
-        if !program.source.native {
-            return Ok(None);
-        }
         let name = node.text("@handle").map(SmolStr::new);
         let host = if let Some(space) = node.prop("@portal-host-space") {
             space.span.ensure(

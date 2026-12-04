@@ -128,13 +128,13 @@ fn mount_with_cues(
         @fret(1)
 
         {imports}
-        extern options: List<Value> @host-path("options")
-        action choose(Value) @host-action("choose")
-        action activate(Value) @host-action("activate")
-        action browse() @host-action("browse")
-        action track(Value) @host-action("track")
-        action aim(Value) @host-action("aim")
-        action request_step(Value) @host-action("step")
+        extern options: List<Value> = "options"
+        action choose(Value) = "choose"
+        action activate(Value) = "activate"
+        action browse() = "browse"
+        action track(Value) = "track"
+        action aim(Value) = "aim"
+        action request_step(Value) = "step"
         state page: Int = 1
         state open: Bool = false
         state query: String = ""
@@ -455,10 +455,10 @@ fn color_picker_skins_keep_hdr_swatches_and_reject_stale_samples() {
     let minimal = r#"
     @fret(1)
 
-    action cancel() @host-action("cancel")
-    action sample() @host-action("sample")
-    action save() @host-action("save")
-    action saved(Value) @host-action("saved")
+    action cancel() = "cancel"
+    action sample() = "sample"
+    action save() = "save"
+    action saved(Value) = "saved"
     template MinimalPicker {
         state picker_view: Value = null
         state picker_swatches: Value = null
@@ -481,26 +481,25 @@ fn color_picker_skins_keep_hdr_swatches_and_reject_stale_samples() {
             button &save_swatch @part(save-swatch) {
                 value: "Save swatch"
                 height: 24px
-                on-click: save
+                on click => emit save()
             }
             button &eyedropper @part(eyedropper) {
                 value: "Eyedropper"
                 height: 24px
-                on-click: sample
+                on click => emit sample()
             }
-            if (picker_view.sampling == true) @branch("sampling") {
+            if (picker_view.sampling == true) @key("sampling") {
                 button &cancel_eyedropper @part(cancel-eyedropper) {
                     value: "Cancel eyedropper"
                     height: 24px
-                    on-click: cancel
+                    on click => emit cancel()
                 }
             }
-            for swatch in (picker_swatches.saved) key (swatch.id) @branch("saved-swatches") {
+            for swatch in (picker_swatches.saved) key (swatch.id) @key("saved-swatches") {
                 button &saved_swatch @part(saved-swatch) {
                     height: 24px
                     aria-label: swatch.label
-                    on-click: saved
-                    arg: swatch.color
+                    on click => emit saved(swatch.color)
                 }
             }
         }
@@ -726,6 +725,7 @@ fn outliner_skins_expose_the_same_visible_indent_guide_slots() {
             height: 100%
             flex-direction: "column"
             host_slot &outline_content @part(content) {
+                key: "outline_content"
                 flex-direction: "column"
             }
         }
@@ -752,7 +752,7 @@ fn outliner_skins_expose_the_same_visible_indent_guide_slots() {
                 box @part(item) {
                     height: 24px
                     box @part(indent) {
-                        host_slot &indent_guides @part(guides)
+                        host_slot &indent_guides @part(guides) { key: "indent_guides" }
                     }
                     box @part(trigger) {
                         width: 16px
@@ -931,7 +931,7 @@ fn devtools_skins_pick_from_the_surface_and_publish_accessibility() {
     let minimal = r#"
     @fret(1)
 
-    action fret_devtools_pick() @host-action("fret.devtools.pick")
+    action fret_devtools_pick() = "fret.devtools.pick"
     template Panel {
         state view: String = "elements"
         state elements: Value = null
@@ -952,6 +952,7 @@ fn devtools_skins_pick_from_the_surface_and_publish_accessibility() {
             box @part(elements) {
                 flex-direction: "column"
                 host_slot &nodes @part(element-rows) {
+                    key: "nodes"
                     scroll-axis: "vertical"
                     width: 180px
                     height: 64px
@@ -1000,6 +1001,7 @@ fn devtools_skins_pick_from_the_surface_and_publish_accessibility() {
             "",
             r#"
             host_slot &tools_host {
+                key: "tools_host"
                 width: 380px
                 height: 385px
             }
@@ -1157,7 +1159,7 @@ fn hud_pointer_and_gamepad_agree_without_stealing_the_other_seat() {
                 width: 264px
                 height: 264px
                 value: null
-                on-change: aim
+                on change(value) => emit aim(value)
                 box @part(item) {
                     aria-label: "First"
                     item-key: "first"
@@ -1607,7 +1609,7 @@ fn app_requests_remain_host_owned_and_carousel_is_bounded() {
             &format!(
                 r#"
             {imports}
-            extern current: String @host-path("current")
+            extern current: String = "current"
             "#
             ),
             body,
@@ -2072,7 +2074,7 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
 
     import "@fret-ui/studio/components/workbench_inspector.fret" as studio
     import "@fret-ui/studio/themes/dark.fret" as studio
-    extern editor_sv_material: Int @host-path("editor.sv_material")
+    extern editor_sv_material: Int = "editor.sv_material"
     "#;
     let official = r#"
     box {
@@ -2098,7 +2100,7 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
             box @part(sections) {
                 flex-direction: "column"
                 for row in (rows) key (row.id) {
-                    if (row.kind == "enum") @branch("field") {
+                    if (row.kind == "enum") @key("field") {
                         select &select {
                             value <=> row.value
                             button &select_trigger @part(trigger) {

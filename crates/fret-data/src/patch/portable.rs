@@ -13,11 +13,11 @@ use crate::{
     BlueprintNode, MountId, SandboxPolicy, SourceSpan, UiBlueprint, UiValue,
     blueprint::{PropExpr, source_span},
     expr::{
-        CompiledExpr, NativeValueType, VectorChannel,
+        CompiledExpr, ExprType, VectorChannel,
         wire::{Expression, portable_literal},
     },
     sandbox::Sandbox,
-    schema::{EngineRegistryPins, EngineSchemaManifest, native_property_effects, sha256},
+    schema::{EngineRegistryPins, EngineSchemaManifest, resolve_property_effects, sha256},
 };
 
 const MAGIC: &[u8; 8] = b"FRETB\0\r\n";
@@ -26,7 +26,7 @@ const IR_SCHEMA: u32 = 3;
 const HEADER_BYTES: usize = 8 + 4 + 4 + 4 + 64;
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 type Route = (u32, SmolStr, SmolStr, Option<VectorChannel>);
-type ActionTypes<'a> = BTreeMap<&'a str, Option<crate::native::types::LinkedType>>;
+type ActionTypes<'a> = BTreeMap<&'a str, Option<crate::lowering::types::LinkedType>>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FretbError {
@@ -116,8 +116,7 @@ struct Proof {
 impl CompiledModule {
     /// Extracts executable records and a separately owned map to authoring sites.
     pub fn compiled_ir(&self) -> Result<(CompiledIr, DebugMap), FretbError> {
-        if !self.source.native || !self.source.dependencies.is_empty() || self.portable_expressions
-        {
+        if !self.source.dependencies.is_empty() || self.portable_expressions {
             return Err(FretbError::Unsupported);
         }
         let mut map = DebugMap {
@@ -162,12 +161,12 @@ impl CompiledModule {
                         Operand::Literal(value.clone())
                     }
                     PropExpr::Token(path) => Operand::ReadToken(path.clone()),
-                    PropExpr::Expression(_) if entry.field().starts_with("bind:") => {
+                    PropExpr::WriteTarget(_) if entry.field().starts_with("bind:") => {
                         Operand::Binding(encode(
                             self.expression(entry).ok_or(FretbError::Unsupported)?,
                         )?)
                     }
-                    PropExpr::NativeExpression(_) => Operand::Eval(encode(
+                    PropExpr::Expression(_) => Operand::Eval(encode(
                         self.expression(entry).ok_or(FretbError::Unsupported)?,
                     )?),
                     _ => return Err(FretbError::Unsupported),
@@ -296,17 +295,14 @@ impl CompiledIr {
             proof: Proof::default(),
             site: 0,
         };
-        let mut blueprint = UiBlueprint {
-            native: true,
-            ..Default::default()
-        };
+        let mut blueprint = UiBlueprint::default();
         for node in &self.declarations {
             blueprint
                 .declarations
                 .push(verifier.node(node, Context::Document, 1)?);
         }
-        verifier.seed.native_types =
-            crate::native::types::portable_link(&blueprint).map_err(invalid)?;
+        verifier.seed.type_tables =
+            crate::lowering::types::portable_link(&blueprint).map_err(invalid)?;
         verifier.validate_dataflow(&blueprint)?;
         Ok((blueprint, verifier.seed, verifier.proof))
     }
@@ -433,7 +429,7 @@ impl Verifier<'_> {
                         if property.starts_with("on-") || matches!(property, "cue" | "haptic") {
                             return Err(FretbError::Unsupported);
                         }
-                        let effects = native_property_effects(&node.tag, property, self.tags)
+                        let effects = resolve_property_effects(&node.tag, property, self.tags)
                             .ok_or(FretbError::Unsupported)?;
                         self.proof.effects.push((id, effects));
                     }
@@ -468,8 +464,8 @@ impl Verifier<'_> {
                 }
                 Operand::Eval(expression) => {
                     let reference: SmolStr = format!("ir:{}", span.start).into();
-                    self.expression(expression, ExprMode::Native, reference.clone(), span)?;
-                    PropExpr::NativeExpression(reference)
+                    self.expression(expression, ExprMode::Value, reference.clone(), span)?;
+                    PropExpr::Expression(reference)
                 }
                 Operand::Binding(expression)
                     if element
@@ -484,7 +480,7 @@ impl Verifier<'_> {
                     if linked.path_access().is_none() {
                         return Err(invalid("IR binding must resolve to a path"));
                     }
-                    PropExpr::Expression(reference)
+                    PropExpr::WriteTarget(reference)
                 }
                 Operand::Target(path, expression)
                     if index == 0 && matches!(node.tag.as_str(), "set" | "write-intent") =>
@@ -567,15 +563,12 @@ impl Verifier<'_> {
                 "extern" | "state" | "computed" => {
                     let link = self
                         .seed
-                        .native_types
+                        .type_tables
                         .get(node.span)
                         .ok_or_else(|| invalid("unlinked IR declaration"))?;
                     let (kind, nullable) = link.storage();
                     let kind = kind.ok_or(FretbError::Unsupported)?;
-                    if types
-                        .insert(name, NativeValueType::new(kind, nullable))
-                        .is_some()
-                    {
+                    if types.insert(name, ExprType::new(kind, nullable)).is_some() {
                         return Err(invalid("duplicate IR path"));
                     }
                     if node.prop("@secret").is_some() {
@@ -592,7 +585,7 @@ impl Verifier<'_> {
                 }
                 "action"
                     if actions
-                        .insert(name, self.seed.native_types.get(node.span))
+                        .insert(name, self.seed.type_tables.get(node.span))
                         .is_some() =>
                 {
                     return Err(invalid("duplicate IR action"));
@@ -689,13 +682,9 @@ impl Verifier<'_> {
         }
     }
 
-    fn kind(
-        &self,
-        entry: &Entry,
-        types: &BTreeMap<&str, NativeValueType>,
-    ) -> Option<NativeValueType> {
+    fn kind(&self, entry: &Entry, types: &BTreeMap<&str, ExprType>) -> Option<ExprType> {
         if let Some(value) = entry.literal() {
-            return Some(NativeValueType::new((&value).into(), false));
+            return Some(ExprType::new((&value).into(), false));
         }
         if let PropExpr::Token(name) = &entry.value {
             return system_type(name);
@@ -765,7 +754,7 @@ impl Verifier<'_> {
                 )),
                 "if" | "else-if" | "event-if" => {
                     if self.kind(node.require_arg(0).map_err(invalid)?, types)
-                        != Some(NativeValueType::new(crate::ValueKind::Bool, false))
+                        != Some(ExprType::new(crate::ValueKind::Bool, false))
                     {
                         return Err(invalid("IR branch requires a non-null Boolean"));
                     }
@@ -779,10 +768,8 @@ impl Verifier<'_> {
                         (None, None) => (),
                         (Some(ty), Some(arg)) => {
                             let (kind, nullable) = ty.storage();
-                            let expected = NativeValueType::new(
-                                kind.ok_or(FretbError::Unsupported)?,
-                                nullable,
-                            );
+                            let expected =
+                                ExprType::new(kind.ok_or(FretbError::Unsupported)?, nullable);
                             if self
                                 .kind(arg, types)
                                 .is_none_or(|actual| !type_accepts(expected, actual))
@@ -837,16 +824,13 @@ impl Verifier<'_> {
 }
 
 struct Dataflow<'a> {
-    types: &'a BTreeMap<&'a str, NativeValueType>,
+    types: &'a BTreeMap<&'a str, ExprType>,
     private: &'a BTreeSet<&'a str>,
     actions: &'a ActionTypes<'a>,
     mutation: &'a BTreeMap<&'a str, &'static str>,
 }
 
-fn route_type(
-    base: NativeValueType,
-    channel: Option<VectorChannel>,
-) -> Result<NativeValueType, FretbError> {
+fn route_type(base: ExprType, channel: Option<VectorChannel>) -> Result<ExprType, FretbError> {
     use crate::ValueKind::*;
 
     let Some(channel) = channel else {
@@ -861,10 +845,10 @@ fn route_type(
     if channel.index() >= width {
         return Err(invalid("IR route channel is outside the declared vector"));
     }
-    Ok(NativeValueType::new(F64, false))
+    Ok(ExprType::new(F64, false))
 }
 
-fn system_type(name: &str) -> Option<NativeValueType> {
+fn system_type(name: &str) -> Option<ExprType> {
     use crate::ValueKind::*;
 
     let kind = match name {
@@ -875,17 +859,17 @@ fn system_type(name: &str) -> Option<NativeValueType> {
         "$env.bp" | "$locale.dir" | "$locale.tag" | "ui.input.device" => Str,
         "$locale.rev" => I64,
         "$env.high-contrast" | "$env.reduced-transparency" | "$env.reduced-motion" => Bool,
-        "$env.color-scheme" => return Some(NativeValueType::new(Str, true)),
+        "$env.color-scheme" => return Some(ExprType::new(Str, true)),
         input => match input.strip_prefix("$input.")?.rsplit('.').next()? {
             "device" | "glyph-family" => Str,
             "engaged" => Bool,
             _ => return None,
         },
     };
-    Some(NativeValueType::new(kind, false))
+    Some(ExprType::new(kind, false))
 }
 
-fn type_accepts(expected: NativeValueType, actual: NativeValueType) -> bool {
+fn type_accepts(expected: ExprType, actual: ExprType) -> bool {
     expected.nullable && actual.kind == crate::ValueKind::Null
         || expected.kind == actual.kind && (expected.nullable || !actual.nullable)
 }

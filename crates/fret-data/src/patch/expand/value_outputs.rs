@@ -47,7 +47,7 @@ impl Expansion<'_> {
             .and_then(|sites| sites.key(node));
         let key = format_smolstr!("{site:?}:{:?}:{name}", scope.rows);
         let path = self.scoped_local(
-            scope.instance.expect("native output scope"),
+            scope.instance.expect("component output scope"),
             "out",
             &key,
             node.span,
@@ -63,7 +63,7 @@ impl Expansion<'_> {
         Ok(())
     }
 
-    pub(super) fn native_output_paths(
+    pub(super) fn output_paths(
         &mut self,
         scope: &Scope<'_>,
         node: &Node,
@@ -83,13 +83,13 @@ impl Expansion<'_> {
         Ok(())
     }
 
-    pub(super) fn native_outputs(
+    pub(super) fn outputs(
         &self,
         scope: &Scope<'_>,
         node: &Node,
         spec: TagSpec,
     ) -> Vec<(PathId, OutputDescriptor, Option<String>)> {
-        let Some(handle) = node.text("@handle").filter(|_| self.program.source.native) else {
+        let Some(handle) = node.text("@handle").filter(|_| true) else {
             return Vec::new();
         };
         let Some(descriptor) = spec.map(descriptor) else {
@@ -111,7 +111,7 @@ impl Expansion<'_> {
             .collect()
     }
 
-    pub(super) fn bind_native_output(
+    pub(super) fn bind_output(
         &mut self,
         span: Span,
         identity: &Identity,
@@ -142,7 +142,7 @@ impl Expansion<'_> {
             controller_outputs.push((SmolStr::new(&output.key), sample));
             // A sample object distinguishes an accepted null from an unattached controller.
             let sample = Expr::Direct(sample);
-            value = Expr::select(sample.clone(), sample.project("value"), value);
+            value = Expr::select(sample.is_present(), sample.project("value"), value);
         }
         self.queue_scoped_computed(path, value, span)
     }
@@ -156,10 +156,10 @@ impl Expansion<'_> {
         let mut source = None;
         while let Some(child) = pending.pop() {
             if child.node.style.part.as_deref() == Some(&output.source) {
-                child.node.span.ensure(
-                    source.is_none(),
-                    "ambiguous native value output source part",
-                )?;
+                child
+                    .node
+                    .span
+                    .ensure(source.is_none(), "ambiguous value output source part")?;
                 source = Some(&child.node);
             }
             if !self

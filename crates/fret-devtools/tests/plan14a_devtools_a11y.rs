@@ -292,7 +292,7 @@ fn conditionally_mounted_disabled_details_rebind_and_project() {
                         value: elements.accessibility.role ?? ""
                     }
                 }"#,
-        r#"if (element_query == "box") @branch("has-details") {
+        r#"if (element_query == "box") {
                     box &details @part(accessibility-details) {
                         key: "details"
                         disabled: true
@@ -457,7 +457,7 @@ fn studio_skin_wires_pick_and_renders_accessibility_details() {
         component
             .trim_start()
             .strip_prefix("@fret(1)")
-            .expect("the Studio DevTools skin must use Native Fret"),
+            .expect("the Studio DevTools skin must declare @fret(1)"),
     ]
     .join("\n");
     assert_skin_wires_pick_and_renders_accessibility_details(

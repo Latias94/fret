@@ -22,10 +22,10 @@ use fret_ui_assets::BuiltinAssetProvider;
 
 const APP: &str = r#"
 @fret(1)
-action choose(Value) @host-action("choose")
+action choose(Value) = "choose"
 
-action move() @host-action("move")
-action zoom() @host-action("zoom")
+action move() = "move"
+action zoom() = "zoom"
 import "@fret-ui/app/components/menu.fret" as skin
 import "@fret-ui/app/components/toolbar.fret" as skin
 import "@fret-ui/app/themes/dark.fret"
@@ -86,7 +86,7 @@ template Main {
 
 const STUDIO: &str = r#"
 @fret(1)
-action choose(Value) @host-action("choose")
+action choose(Value) = "choose"
 
 import "@fret-ui/studio/index.fret" as skin
 import "@fret-ui/studio/themes/dark.fret"
@@ -142,7 +142,7 @@ template Main {
 
 const INDEPENDENT: &str = r#"
 @fret(1)
-action choose(Value) @host-action("choose")
+action choose(Value) = "choose"
 
 template Main {
     box {
@@ -168,14 +168,12 @@ template Main {
                         menu_item @part(entry) {
                             aria-label: "Copy"
                             height: 28px
-                            on-select: choose
-                            arg: "copy"
+                            on select => emit choose("copy")
                         }
                         menu_item_checkbox @part(entry) {
                             aria-label: "Snap"
                             height: 28px
-                            on-click: choose
-                            arg: "snap"
+                            on click => emit choose("snap")
                             box @part(indicator) {
                                 width: 10px
                                 height: 10px
@@ -186,8 +184,7 @@ template Main {
                             aria-label: "Linear"
                             height: 28px
                             default-value: true
-                            on-click: choose
-                            arg: "linear"
+                            on click => emit choose("linear")
                             box @part(indicator) {
                                 width: 10px
                                 height: 10px
@@ -197,8 +194,7 @@ template Main {
                             group: "scale"
                             aria-label: "Log"
                             height: 28px
-                            on-click: choose
-                            arg: "log"
+                            on click => emit choose("log")
                             box @part(indicator) {
                                 width: 10px
                                 height: 10px
@@ -217,8 +213,7 @@ template Main {
                                     aria-label: "Nested"
                                     width: 100px
                                     height: 28px
-                                    on-select: choose
-                            arg: "nested"
+                                    on select => emit choose("nested")
                                 }
                             }
                         }

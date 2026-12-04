@@ -19,7 +19,7 @@ fn path(name: &str) -> PathId {
         "b" | "$env.safe-top" => PathId(2),
         "$color-500" => PathId(3),
         "$space.2" => PathId(4),
-        "$2d::size" => PathId(5),
+        "$design2d::size" => PathId(5),
         "$space.lg" | "items" | "vector" => PathId(6),
         "$font.size-md" | "obj.flag" => PathId(7),
         "$design::palette.gray-500" | "$font.size-2xl" => PathId(8),
@@ -47,8 +47,11 @@ fn text(value: &str) -> UiValue {
 fn evaluates_rpn_with_static_dependencies_and_exact_numeric_equality() {
     use UiValue::{Bool, F64, I64, Null};
 
-    assert_eq!(expression("$env.safe-top"), CompiledExpr::Direct(PathId(2)));
-    let expr = expression("{ !(2 * a + a < b) && a != b ? clamp(max(a, 4), 1, 5) : round(b / 2) }");
+    assert_eq!(
+        expression("$(env.safe-top)"),
+        CompiledExpr::Direct(PathId(2))
+    );
+    let expr = expression("!(2 * a + a < b) && a != b ? clamp(max(a, 4), 1, 5) : round(b / 2)");
     assert!(expr.dependencies().eq([PathId(1), PathId(2)]));
     assert_eq!(evaluate(&expr, &[Null, I64(2), I64(6)]), I64(4));
     assert_eq!(evaluate(&expr, &[Null, I64(2), I64(9)]), F64(5.0));
@@ -58,7 +61,7 @@ fn evaluates_rpn_with_static_dependencies_and_exact_numeric_equality() {
         ("min(5, 3) % 2", I64(1)),
         ("12 - 4 - 3", I64(5)),
         ("true ? 1 : false ? 2 : 3", I64(1)),
-        ("false || true && true ? (- .5e+1) : 3", F64(-5.0)),
+        ("false || true && true ? (-0.5e+1) : 3.0", F64(-5.0)),
         ("clamp(1, 9007199254740993, 9007199254740992)", Null),
         ("3 == 3.0", Bool(true)),
         ("9007199254740993 == 9007199254740992.0", Bool(false)),
@@ -73,43 +76,49 @@ fn evaluates_rpn_with_static_dependencies_and_exact_numeric_equality() {
 }
 
 #[test]
-fn distinguishes_expression_wrappers_from_template_text() {
+fn distinguishes_format_strings_from_literal_text_and_expressions() {
     let values = [UiValue::Null, text("Ada")];
     for (source, expected) in [
-        ("'{name}'", "'Ada'"),
-        ("\"{name}\"", "\"Ada\""),
-        (" {name} ", " Ada "),
-        (" {name}{name} ", " AdaAda "),
-        (" raw text ", " raw text "),
-        ("{'a {literal}'}", "a {literal}"),
+        (r#"f"'{name}'""#, "'Ada'"),
+        (r#"f"\"{name}\"""#, "\"Ada\""),
+        (r#"f" {name} ""#, " Ada "),
+        (r#"f" {name}{name} ""#, " AdaAda "),
+        (r#"" raw text ""#, " raw text "),
+        (r#"f"{"a {literal}"}""#, "a {literal}"),
     ] {
         assert_eq!(evaluate(&template(source), &values), text(expected));
     }
-    assert_eq!(template("{name}"), CompiledExpr::Direct(PathId(1)));
-    assert_eq!(expression("  {name} \n"), CompiledExpr::Direct(PathId(1)));
-    assert_eq!(evaluate(&expression("'{name}'"), &[]), text("{name}"));
+    assert_eq!(evaluate(&template("{name}"), &values), text("Ada"));
+    assert_eq!(expression("  (name) \n"), CompiledExpr::Direct(PathId(1)));
+    assert_eq!(evaluate(&expression(r#""{name}""#), &[]), text("{name}"));
     assert!(CompiledExpr::compile_expr("{name} {name}", path).is_err());
     assert!(CompiledExpr::compile_expr("hi {name}", |_| PathId(1)).is_err());
 }
 
 #[test]
 fn accepts_digits_in_token_segments_without_changing_numeric_subtraction() {
-    let expr = expression("{$color-500+$space.2 - a-1}");
+    let expr = expression(r#"$(color-500)+$(space["2"]) - a-1"#);
     assert!(expr.dependencies().eq([PathId(3), PathId(4), PathId(1)]));
     use UiValue::{I64, Null};
     assert_eq!(
         evaluate(&expr, &[Null, I64(2), Null, I64(5), I64(1)]),
         I64(3)
     );
-    assert_eq!(template("{$color-500}"), CompiledExpr::Direct(PathId(3)));
-    assert_eq!(template("{$space.2}"), CompiledExpr::Direct(PathId(4)));
-    assert_eq!(expression("$2d::size"), CompiledExpr::Direct(PathId(5)));
+    assert_eq!(expression("$(color-500)"), CompiledExpr::Direct(PathId(3)));
     assert_eq!(
-        template("{$design::palette.gray-500}"),
+        expression(r#"$(space["2"])"#),
+        CompiledExpr::Direct(PathId(4))
+    );
+    assert_eq!(
+        expression("$(design2d::size)"),
+        CompiledExpr::Direct(PathId(5))
+    );
+    assert_eq!(
+        expression("$(design::palette.gray-500)"),
         CompiledExpr::Direct(PathId(8))
     );
     assert_eq!(
-        template("{$font.size-2xl}"),
+        expression("$(font.size-2xl)"),
         CompiledExpr::Direct(PathId(8))
     );
 }
@@ -121,40 +130,45 @@ fn subtracts_from_dotted_tokens_and_preserves_length_units() {
     let mut values = vec![Null; 8];
     values[6] = Measure(Length::Px(12.0));
     values[7] = Measure(Length::Px(6.0));
-    assert_eq!(expression("$font.size-md"), CompiledExpr::Direct(PathId(7)));
+    assert_eq!(
+        expression("$(font.size-md)"),
+        CompiledExpr::Direct(PathId(7))
+    );
     for (source, expected) in [
-        ("{$space.lg -4}", Measure(Length::Px(8.0))),
-        ("$space.lg- 2.5", Measure(Length::Px(9.5))),
-        ("$space.lg + $font.size-md", Measure(Length::Px(18.0))),
-        ("$space.lg / $font.size-md", F64(2.0)),
-        ("$space.lg % $font.size-md", Measure(Length::Px(0.0))),
-        ("$space.lg / 0", Null),
+        ("$(space.lg) -4px", Measure(Length::Px(8.0))),
+        ("$(space.lg)- 2.5px", Measure(Length::Px(9.5))),
+        ("$(space.lg) + $(font.size-md)", Measure(Length::Px(18.0))),
+        ("$(space.lg) / $(font.size-md)", F64(2.0)),
+        ("$(space.lg) % $(font.size-md)", Measure(Length::Px(0.0))),
+        ("$(space.lg) / 0", Null),
     ] {
         assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
     }
     values[6] = Measure(Length::Rem(1.5));
     for (source, expected) in [
-        ("$space.lg * 3", Measure(Length::Rem(4.5))),
-        ("2 * $space.lg", Measure(Length::Rem(3.0))),
-        ("-$space.lg / 3", Measure(Length::Rem(-0.5))),
-        ("$space.lg + $font.size-md", Null),
-        ("$space.lg - 4", Null),
+        ("$(space.lg) * 3", Measure(Length::Rem(4.5))),
+        ("2 * $(space.lg)", Measure(Length::Rem(3.0))),
+        ("-$(space.lg) / 3", Measure(Length::Rem(-0.5))),
+        ("$(space.lg) + $(font.size-md)", text("calc(1.5rem + 6px)")),
+        ("$(space.lg) - 4", Null),
     ] {
         assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
     }
     values[6] = Measure(Length::Auto);
-    assert_eq!(evaluate(&expression("$space.lg * 2"), &values), Null);
+    assert_eq!(evaluate(&expression("$(space.lg) * 2"), &values), Null);
 }
 
 #[test]
 fn interpolates_escaped_braces_and_decimal_formats() {
     let values = [UiValue::Null, UiValue::F64(1.375), UiValue::I64(i64::MAX)];
     for (source, expected) in [
-        ("  {{name}}  ", "  {name}  "),
-        ("{{{a:.2}}} / {b:.2}", "{1.38} / 9223372036854775807.00"),
+        (r#"f"  {{name}}  ""#, "  {name}  "),
+        (
+            r#"f"{{{a:.2}}} / {b:.2}""#,
+            "{1.38} / 9223372036854775807.00",
+        ),
         ("{a:.0}", "1"),
-        ("{a > 0 ? a : 0:.3}", "1.375"),
-        ("{null:.2} {{}}", " {}"),
+        ("{a > 0 ? a : 0.0:.3}", "1.375"),
     ] {
         assert_eq!(
             evaluate(&template(source), &values),
@@ -162,8 +176,14 @@ fn interpolates_escaped_braces_and_decimal_formats() {
             "{source}"
         );
     }
-    assert_eq!(template("{{name}}").dependencies().count(), 0);
-    for source in ["{{}", "{a:2}", "{a:.}", "{a:.999999999999}"] {
+    assert_eq!(template(r#"f"{{name}}""#).dependencies().count(), 0);
+    for source in [
+        r#"f"{{}""#,
+        "{a:2}",
+        "{a:.}",
+        "{a:.999999999999}",
+        "{null:.2}",
+    ] {
         assert!(
             CompiledExpr::compile_template(source, path).is_err(),
             "{source}"
@@ -172,7 +192,7 @@ fn interpolates_escaped_braces_and_decimal_formats() {
 }
 
 #[test]
-fn evaluates_utility_functions_and_null_truthiness() {
+fn evaluates_utility_functions_and_explicit_null_handling() {
     use UiValue::{Bool, F64, I64, Length as Measure, Null};
 
     let values = [
@@ -181,41 +201,44 @@ fn evaluates_utility_functions_and_null_truthiness() {
         Measure(Length::Percent(20.0)),
     ];
     for (source, expected) in [
-        ("null ? 1 : 2", I64(2)),
-        ("!null && !0 && !''", Bool(true)),
-        ("null || 'present'", Bool(true)),
+        ("(null ?? false) ? 1 : 2", I64(2)),
+        (r#"a != null && len(a) > 0 && "" == """#, Bool(true)),
         ("null ?? null ?? 1", I64(1)),
         ("false ?? true", Bool(false)),
         ("0 ?? 1", I64(0)),
-        ("'' ?? 'missing'", text("")),
-        ("len('aé') + len(a)", I64(4)),
-        ("len(null)", Null),
+        (r#""" ?? "missing""#, text("")),
+        (r#"len("aé") + len(a)"#, I64(4)),
+        ("len(null)", I64(0)),
         ("abs(-17)", I64(17)),
         ("abs(-9223372036854775808)", Null),
         ("floor(-3.1) + ceil(1.1)", F64(-2.0)),
-        ("lerp(1, 5, .25)", F64(2.0)),
-        ("lerp(b, b * 2, .5)", Measure(Length::Percent(30.0))),
-        ("pct(5 * 10) + b", Measure(Length::Percent(70.0))),
-        ("px(-2.5) + 4", Measure(Length::Px(1.5))),
-        ("px(1e40)", Null),
-        ("pct(b)", Null),
-        ("lower(trim('  CAFÉ\u{2003}'))", text("café")),
-        ("contains(lower('CAFÉ'), 'fé')", Bool(true)),
-        ("contains('CAFÉ', 'fé')", Bool(false)),
-        ("contains('é', '')", Bool(true)),
-        ("contains(a, '1')", Null),
+        ("lerp(1, 5, 0.25)", F64(2.0)),
+        ("lerp(b, b * 2, 0.5)", Measure(Length::Percent(30.0))),
+        ("50% + b", Measure(Length::Percent(70.0))),
+        ("-2.5px + 4px", Measure(Length::Px(1.5))),
+        ("lower(trim(\"  CAFÉ\u{2003}\"))", text("café")),
+        (r#"contains(lower("CAFÉ"), "fé")"#, Bool(true)),
+        (r#"contains("CAFÉ", "fé")"#, Bool(false)),
+        (r#"contains("é", "")"#, Bool(true)),
+        (r#"contains(a, "1")"#, Null),
         ("trim(null)", Null),
         (
-            "alpha('#ff000080', .25)",
+            "alpha(#ff000080, 0.25)",
             UiValue::Color(Color::from_linear(1.0, 0.0, 0.0, 32.0 / 255.0)),
         ),
         (
-            "mix('#ff000000', '#0000ff', .5)",
+            "mix(#ff000000, #0000ff, 0.5)",
             UiValue::Color(Color::from_linear(0.0, 0.0, 1.0, 0.5)),
         ),
-        ("alpha('invalid', .5)", Null),
+        (r#"alpha("invalid", 0.5)"#, Null),
     ] {
         assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
+    }
+    for source in ["null ? 1 : 2", "!0", r#"false || "present""#] {
+        assert!(
+            CompiledExpr::compile_expr(source, path).is_err(),
+            "{source}"
+        );
     }
 }
 
@@ -224,12 +247,12 @@ fn color_functions_distinguish_relative_and_absolute_opacity() {
     let base = Color::from_linear(2.0, -0.25, 0.4, 0.4);
     let values = [UiValue::Null, UiValue::Color(base)];
     for (source, alpha) in [
-        ("alpha(a, .5)", 0.2),
+        ("alpha(a, 0.5)", 0.2),
         ("alpha(a, 12)", 0.4),
-        ("alpha(a, -.5)", 0.0),
-        ("with_alpha(a, .5)", 0.5),
+        ("alpha(a, -0.5)", 0.0),
+        ("with_alpha(a, 0.5)", 0.5),
         ("with_alpha(a, 12)", 1.0),
-        ("with_alpha(a, -.5)", 0.0),
+        ("with_alpha(a, -0.5)", 0.0),
     ] {
         let expr = expression(source);
         assert_eq!(
@@ -248,28 +271,25 @@ fn color_functions_distinguish_relative_and_absolute_opacity() {
 fn mix_interpolates_premultiplied_oklab_and_canonicalizes_zero_alpha() {
     let mixed = |source| evaluate(&expression(source), &[]).as_color().unwrap();
     assert_eq!(
-        mixed("mix(rgba(255, 0, 0, 0.0), rgba(0, 0, 255, 1.0), 0.5)"),
+        mixed("mix(linear_rgba(1, 0, 0, 0), linear_rgba(0, 0, 1, 1), 0.5)"),
         Color::from_linear(0.0, 0.0, 1.0, 0.5),
     );
+    assert_eq!(mixed("mix(#ff000000, #0000ff00, 0.4)"), Color::TRANSPARENT);
+    assert_eq!(mixed("mix(#ff000000, #0000ff, -1)"), Color::TRANSPARENT);
     assert_eq!(
-        mixed("mix('#ff000000', '#0000ff00', .4)"),
-        Color::TRANSPARENT
-    );
-    assert_eq!(mixed("mix('#ff000000', '#0000ff', -1)"), Color::TRANSPARENT);
-    assert_eq!(
-        mixed("mix('#ff000000', '#0000ff', 4)"),
+        mixed("mix(#ff000000, #0000ff, 4)"),
         Color::from_srgb8(0, 0, 255, 255)
     );
-    for (actual, expected) in mixed("mix('#ff0000', '#0000ff', .5)")
+    for (actual, expected) in mixed("mix(#ff0000, #0000ff, 0.5)")
         .to_array()
         .into_iter()
         .zip([0.263734, 0.086572, 0.362824, 1.0])
     {
         assert!((actual - expected).abs() < 1e-5);
     }
-    let opaque = mixed("mix('#ff0000', '#0000ff', .75)");
+    let opaque = mixed("mix(#ff0000, #0000ff, 0.75)");
     assert_eq!(
-        mixed("mix(rgba(255, 0, 0, .25), rgba(0, 0, 255, .75), .5)"),
+        mixed("mix(linear_rgba(1, 0, 0, 0.25), linear_rgba(0, 0, 1, 0.75), 0.5)"),
         Color { a: 0.5, ..opaque },
     );
     let signed_hdr = [
@@ -277,7 +297,7 @@ fn mix_interpolates_premultiplied_oklab_and_canonicalizes_zero_alpha() {
         UiValue::Color(Color::from_linear(-3.0, 2.0, 0.0, 0.5)),
         UiValue::Color(Color::from_linear(-24.0, 16.0, 0.0, 1.0)),
     ];
-    let hdr = evaluate(&expression("mix(a, b, .5)"), &signed_hdr)
+    let hdr = evaluate(&expression("mix(a, b, 0.5)"), &signed_hdr)
         .as_color()
         .unwrap();
     let scale = (5.0_f32 / 3.0).powi(3);
@@ -291,60 +311,13 @@ fn mix_interpolates_premultiplied_oklab_and_canonicalizes_zero_alpha() {
 }
 
 #[test]
-fn lightness_changes_preserve_alpha_and_gamut_map_sdr_and_hdr() {
-    let change = |source, base| {
-        evaluate(&expression(source), &[UiValue::Null, UiValue::Color(base)])
-            .as_color()
-            .unwrap()
-    };
-    let gray = Color::from_linear(0.125, 0.125, 0.125, 0.3);
-    for (source, expected) in [("lighten(a, .1)", 0.216), ("darken(a, .1)", 0.064)] {
-        let color = change(source, gray);
-        assert_eq!(color.a, gray.a);
-        for channel in [color.r, color.g, color.b] {
-            assert!((channel - expected).abs() < 1e-6);
-        }
-    }
-    assert_eq!(change("lighten(a, -2)", gray), gray);
-    assert_eq!(
-        change("darken(a, 2)", gray),
-        Color {
-            a: gray.a,
-            ..Color::BLACK
-        }
-    );
-    let red = Color::from_linear(1.0, 0.0, 0.0, 0.2);
-    let light_red = change("lighten(a, .15)", red);
-    assert_eq!(light_red.a, red.a);
-    assert!((0.999..=1.0).contains(&light_red.r));
-    assert!(light_red.r > light_red.g && light_red.g > light_red.b && light_red.b > 0.0);
-    let dark_red = change("darken(a, .15)", red);
-    assert!(dark_red.r < red.r && dark_red.r > dark_red.g && dark_red.r > dark_red.b);
-    assert!(dark_red.g >= 0.0 && dark_red.b >= 0.0);
-
-    let hdr = Color::from_linear(4.0, 1.0, -0.5, 0.75);
-    for source in ["lighten(a, .05)", "darken(a, .05)"] {
-        let color = change(source, hdr);
-        assert_eq!(color.a, hdr.a);
-        assert!(
-            [color.r, color.g, color.b]
-                .into_iter()
-                .all(|channel| (0.0..=4.0).contains(&channel))
-        );
-        assert!(color.r > 1.0 && color.r > color.g && color.g > color.b);
-    }
-}
-
-#[test]
 fn color_functions_reject_nonfinite_parameters() {
     for amount in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let values = [UiValue::Null, UiValue::F64(amount)];
         for source in [
-            "alpha('#ff0000', a)",
-            "with_alpha('#ff0000', a)",
-            "mix('#ff0000', '#0000ff', a)",
-            "lighten('#ff0000', a)",
-            "darken('#ff0000', a)",
+            "alpha(#ff0000, a)",
+            "with_alpha(#ff0000, a)",
+            "mix(#ff0000, #0000ff, a)",
         ] {
             assert_eq!(
                 evaluate(&expression(source), &values),
@@ -370,15 +343,15 @@ fn infers_arithmetic_and_nested_branch_result_kinds() {
         ("a + b", Some(F64)),
         ("floor(b) + 1", Some(F64)),
         ("lerp(a, a, b)", Some(F64)),
-        ("px(a) * b", Some(Length)),
-        ("px(a) / px(b)", Some(F64)),
-        ("a ? 2 : (b ? 3 : 4)", Some(I64)),
-        ("(a ? 2 : 0) * (b ? 1.0 : 2.0)", Some(F64)),
-        ("!a || b && a", Some(Bool)),
-        ("null ?? (a ? 'yes' : 'no')", Some(Str)),
+        ("10px * b", Some(Length)),
+        ("12px / 6px", Some(F64)),
+        ("a > 0 ? 2 : (b > 0.0 ? 3 : 4)", Some(I64)),
+        ("(a > 0 ? 2 : 0) * (b > 0.0 ? 1.0 : 2.0)", Some(F64)),
+        ("!(a > 0) || b > 0.0 && a > 1", Some(Bool)),
+        (r#"null ?? (a > 0 ? "yes" : "no")"#, Some(Str)),
         ("(a ?? 0) * 2", Some(I64)),
-        ("a ? 2 : 3.0", None),
-        ("a ? 2 : items", None),
+        ("a > 0 ? 2 : 3.0", None),
+        ("a > 0 ? 2 : items", None),
     ] {
         assert_eq!(expression(source).static_kind(kind), expected, "{source}");
     }
@@ -449,7 +422,7 @@ fn indexes_and_projects_before_prefix_operators() {
         ("-items[a].w", F64(-4.0)),
         ("(items)[4 / 2][0]", I64(9)),
         ("items[-1]", Null),
-        ("items[.5]", Null),
+        ("items[0.5]", Null),
         ("items[3]", Null),
         ("!obj.flag", Bool(false)),
     ] {
@@ -502,7 +475,7 @@ fn declared_flat_key_wins_and_bracket_selects_the_vector_channel() {
     for (source, base, channel, value, value_kind) in [
         ("transform.pos.x", PathId(2), None, I64(99), ValueKind::I64),
         (
-            "{transform.pos [ 0 ]}",
+            "transform.pos[0]",
             PathId(1),
             Some(X),
             F64(1.0),
@@ -531,7 +504,7 @@ fn declared_flat_key_wins_and_bracket_selects_the_vector_channel() {
     }
 
     let template = CompiledExpr::compile_template_with_access(
-        "{transform.pos[0] + transform.pos.y}:{transform.pos.x}:{items[0]}",
+        r#"f"{transform.pos[0] + transform.pos.y}:{transform.pos.x}:{items[0]}""#,
         resolve,
     )
     .unwrap();
@@ -557,7 +530,7 @@ fn declared_flat_key_wins_and_bracket_selects_the_vector_channel() {
             .eq([access_x, access_y, flat, PathAccess::whole(PathId(3))])
     );
     let localized = CompiledExpr::compile_expr_with_access(
-        "t('outer', label=t('inner', value=transform.pos[0]), plural=transform.pos.y, fallback=transform.pos.x)",
+        r#"t("outer", args: {label: t("inner", args: {value: transform.pos[0]}), count: transform.pos.y, raw: transform.pos.x})"#,
         resolve,
     )
     .unwrap();
@@ -572,13 +545,19 @@ fn declared_flat_key_wins_and_bracket_selects_the_vector_channel() {
             .dependencies()
             .eq([PathId::LOCALE_REV, PathId(1), PathId(2)])
     );
-    for source in ["transform.pos.w", "transform.pos[3]", "transform.pos[-1]"] {
+    for source in ["transform.pos.w", "transform.pos[3]"] {
         assert_eq!(
             PathAccess::resolve(source, kind),
             Err(PathAccessError::ChannelOutOfRange)
         );
         assert!(CompiledExpr::compile_expr_with_access(source, resolve).is_err());
     }
+    assert_eq!(
+        PathAccess::resolve("transform.pos[-1]", kind),
+        Err(PathAccessError::ChannelOutOfRange)
+    );
+    let negative = CompiledExpr::compile_expr_with_access("transform.pos[-1]", resolve).unwrap();
+    assert_eq!(evaluate(&negative, &values), Null);
     assert_eq!(
         PathAccess::resolve("items[0]", kind),
         Err(PathAccessError::NotVector)
@@ -629,7 +608,7 @@ fn resolves_has_slot_through_the_static_path_resolver() {
         PathId(1)
     };
     let expr =
-        CompiledExpr::compile_expr("has_slot('footer') ? 'filled' : 'empty'", resolve).unwrap();
+        CompiledExpr::compile_expr(r#"has_slot("footer") ? "filled" : "empty""#, resolve).unwrap();
     assert!(expr.dependencies().eq([PathId(1)]));
     assert_eq!(
         evaluate(&expr, &[UiValue::Null, UiValue::Bool(true)]),
@@ -639,7 +618,11 @@ fn resolves_has_slot_through_the_static_path_resolver() {
         evaluate(&expr, &[UiValue::Null, UiValue::Bool(false)]),
         text("empty")
     );
-    for source in ["has_slot(a)", "has_slot('')", "has_slot('footer', 'aside')"] {
+    for source in [
+        "has_slot(a)",
+        r#"has_slot("")"#,
+        r#"has_slot("footer", "aside")"#,
+    ] {
         assert!(
             CompiledExpr::compile_expr(source, |_| PathId(1)).is_err(),
             "{source}"
@@ -649,11 +632,11 @@ fn resolves_has_slot_through_the_static_path_resolver() {
 
 #[test]
 fn reports_source_byte_offsets() {
-    for (source, offset) in [("é {a + }", 8), ("{a", 2), ("a }", 2)] {
+    for (source, offset) in [(r#"f"é {a + }""#, 10), ("{a", 2), ("a }", 2)] {
         let error = CompiledExpr::compile_template(source, path).unwrap_err();
         assert_eq!(error.offset, offset, "{source}");
     }
-    for (source, offset) in [("round(,)", 6), ("  {a} \nmore", 7), ("t(\"\")", 2)] {
+    for (source, offset) in [("round(,)", 6), ("  (a) \nmore", 7), ("t(\"\")", 2)] {
         let error = CompiledExpr::compile_expr(source, path).unwrap_err();
         assert_eq!(error.offset, offset, "{source}");
     }
@@ -690,7 +673,9 @@ impl Localizer for Messages {
 
 #[test]
 fn localizes_template_segments_and_reuses_stable_formatting() {
-    let mut expr = template("It's {a+b}, {a}, {t('inv.items', count=b, attr='short', alias=b)}");
+    let mut expr = template(
+        r#"f"It's {a+b}, {a}, {t("inv.items", attr: "short", args: {count: b, alias: b})}""#,
+    );
     assert!(
         expr.dependencies()
             .eq([PathId(1), PathId(2), PathId::LOCALE_REV])
@@ -705,16 +690,16 @@ fn localizes_template_segments_and_reuses_stable_formatting() {
     };
     assert!(Arc::ptr_eq(&previous, &next));
     assert_eq!(evaluate(&expr, &values), text("It's 7, 2, no items"));
-    assert_eq!(
-        expr.evaluate(&[], Some(&Messages), &mut scratch, None),
-        text("It's , , no items")
+    assert!(
+        expr.try_evaluate(&[], Some(&Messages), &mut scratch)
+            .is_err()
     );
     expr.set_fallback(None);
     assert_eq!(evaluate(&expr, &values), text("It's 7, 2, inv.items"));
 }
 
 #[test]
-fn localization_metadata_and_plural_use_static_dependencies_and_lazy_fallback() {
+fn localization_metadata_and_count_keep_exact_values_and_literal_fallback() {
     struct Counts;
 
     impl Localizer for Counts {
@@ -730,19 +715,18 @@ fn localization_metadata_and_plural_use_static_dependencies_and_lazy_fallback() 
 
         fn format(&self, req: &L10nRequest<'_>, out: &mut String) -> bool {
             assert_eq!((req.key, req.attr), ("items", Some("short")));
-            assert_eq!(
-                (req.domain, req.context),
-                (Some("inventory"), Some("toolbar"))
-            );
-            assert_eq!(req.plural, Some(&UiValue::I64(9_007_199_254_740_993)));
-            assert!(req.args().eq([("label", &text("Apples"))]));
+            assert_eq!(req.domain, Some("inventory"));
+            assert!(req.args().eq([
+                ("label", &text("Apples")),
+                ("count", &UiValue::I64(9_007_199_254_740_993)),
+            ]));
             out.push_str("localized");
             true
         }
     }
 
     let expr = expression(
-        "t('items', domain='inventory', context='toolbar', attr='short', label=b, plural=a+1, fallback=t('backup'))",
+        r#"t("items", domain: "inventory", attr: "short", args: {label: b, count: a+1}, fallback: "offline")"#,
     );
     assert!(
         expr.dependencies()
@@ -759,31 +743,19 @@ fn localization_metadata_and_plural_use_static_dependencies_and_lazy_fallback() 
         expr.evaluate(&values, Some(&Counts), &mut scratch, None),
         text("localized")
     );
+    assert_eq!(evaluate(&expr, &values), text("offline"));
     for source in [
-        "t('items', plural='invalid', fallback='offline')",
-        "t('items', plural=a, fallback='offline')",
-    ] {
-        assert_eq!(
-            expression(source).evaluate(&[], Some(&Counts), &mut scratch, None),
-            text("offline")
-        );
-    }
-    for source in [
-        "t('items', domain='')",
-        "t('items', context=b)",
-        "t('items', domain='x', domain='y')",
-        "t('items', context='x', context='y')",
-        "t('items', plural=a, plural=b)",
+        r#"t("items", domain: "")"#,
+        r#"t("items", args: b)"#,
+        r#"t("items", domain: "x", domain: "y")"#,
+        r#"t("items", args: {count: a, count: b})"#,
+        r#"t("items", fallback: t("backup"))"#,
     ] {
         assert!(
             CompiledExpr::compile_expr(source, path).is_err(),
             "{source}"
         );
     }
-    assert_eq!(
-        CompiledExpr::localize_literal("items"),
-        expression("t('items')")
-    );
 }
 
 struct BoundMessages;
@@ -835,16 +807,13 @@ impl Localizer for BoundMessages {
 }
 
 #[test]
-fn localizes_nested_expressions_and_only_evaluates_the_chosen_fallback() {
+fn localizes_nested_expressions_and_discards_partial_failed_messages() {
     let mut expr = template(
-        "<{t('outer', label = t('inner', count = a + 2), fallback = t('backup', fallback=b))}>",
+        r#"f"<{t("outer", args: {label: t("inner", args: {count: a + 2})}, fallback: "offline")}>""#,
     );
     expr.set_fallback(Some("node fallback"));
-    assert!(
-        expr.dependencies()
-            .eq([PathId::LOCALE_REV, PathId(1), PathId(2)])
-    );
-    let values = [UiValue::Null, UiValue::I64(5), text("offline")];
+    assert!(expr.dependencies().eq([PathId::LOCALE_REV, PathId(1)]));
+    let values = [UiValue::Null, UiValue::I64(5)];
     let mut scratch = EvalScratch::default();
     assert_eq!(
         expr.evaluate(&values, Some(&NestedMessages), &mut scratch, None),
@@ -854,7 +823,7 @@ fn localizes_nested_expressions_and_only_evaluates_the_chosen_fallback() {
         expr.evaluate(&values, None, &mut scratch, None),
         text("<offline>")
     );
-    let missing = expression("t('missing', fallback = t('inner', count = a))");
+    let missing = expression(r#"t("missing", fallback: "5 items")"#);
     assert_eq!(
         missing.evaluate(&values, Some(&NestedMessages), &mut scratch, None),
         text("5 items")
@@ -909,12 +878,12 @@ fn skips_unselected_operands_but_keeps_static_dependencies() {
     let values = [Null, I64(7)];
     let mut scratch = EvalScratch::default();
     for (source, expected) in [
-        ("false && t('unreachable')", Bool(false)),
-        ("true || t('unreachable')", Bool(true)),
-        ("null ? t('unreachable') : a", I64(7)),
-        ("a ?? t('unreachable')", I64(7)),
-        ("(false || a) && (null ?? true)", Bool(true)),
-        ("null ?? t('inner', count = a)", text("7 items")),
+        (r#"false && t("unreachable") != """#, Bool(false)),
+        (r#"true || t("unreachable") != """#, Bool(true)),
+        (r#"(null ?? false) ? len(t("unreachable")) : a"#, I64(7)),
+        (r#"a ?? len(t("unreachable"))"#, I64(7)),
+        ("(false || a > 0) && (null ?? true)", Bool(true)),
+        (r#"null ?? t("inner", args: {count: a})"#, text("7 items")),
     ] {
         let expr = expression(source);
         assert_eq!(
@@ -923,7 +892,7 @@ fn skips_unselected_operands_but_keeps_static_dependencies() {
             "{source}"
         );
     }
-    let expr = expression("a ?? t('unreachable', label = b)");
+    let expr = expression(r#"a ?? len(t("unreachable", args: {label: b}))"#);
     assert!(
         expr.dependencies()
             .eq([PathId(1), PathId::LOCALE_REV, PathId(2)])
@@ -1118,7 +1087,7 @@ fn unsigned_arithmetic_and_comparison_preserve_adjacent_large_values() {
         ("b + 1", UiValue::U64(u64::MAX)),
         ("a == -1", UiValue::Bool(false)),
         ("a - b == 1", UiValue::Bool(true)),
-        ("a > 9223372036854775808", UiValue::Bool(true)),
+        ("a > 9223372036854775808u64", UiValue::Bool(true)),
     ] {
         assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
     }

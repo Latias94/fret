@@ -1775,21 +1775,26 @@ mod tests {
                         width: 320px
                         height: 240px
                         select &picker {
+                            key: "picker"
                             width: 180px
                             box &opener @part(trigger) {
+                                key: "opener"
                                 width: 100px
                                 height: 30px
                                 aria-label: "Pick"
                             }
                             box &popup @part(content) {
+                                key: "popup"
                                 width: 100px
                                 flex-direction: "column"
                                 text &one @part(option) {
+                                    key: "one"
                                     value: "One"
                                     item-key: "one"
                                     height: 24px
                                 }
                                 text &two @part(option) {
+                                    key: "two"
                                     value: "Two"
                                     item-key: "two"
                                     height: 24px

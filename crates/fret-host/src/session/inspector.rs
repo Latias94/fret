@@ -351,18 +351,20 @@ mod tests {
             r#"
             @fret(1)
 
-            extern amount: Number @host-path("amount")
+            extern amount: Number = "amount"
             template Scrubber {
                 box {
                     width: 120px
                     height: 32px
                     drag_number &number {
+                        key: "number"
                         value <=> amount
                         min: 0
                         max: 100
                         width: 120px
                         height: 32px
                         box &handle @part(handle) {
+                            key: "handle"
                             width: 60px
                             height: 32px
                         }

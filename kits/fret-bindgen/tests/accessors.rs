@@ -58,7 +58,15 @@ fn instance_and_vector_handles_are_generated_and_work_on_the_live_store() {
             .iter()
             .copied()
             .find(|&node| tree.key(node) == Some(key))
-            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {key}; keys: {:?}",
+                    children
+                        .iter()
+                        .map(|&node| tree.key(node))
+                        .collect::<Vec<_>>()
+                )
+            })
     };
     let a = mounted.instance(by_key("a")).unwrap();
     let b = mounted.instance(by_key("b")).unwrap();
@@ -233,7 +241,7 @@ fn overrides_for_channels_reject_non_numeric_codecs() {
 fn a_flat_path_can_use_a_reserved_override_prefix() {
     let source = r#"@fret(1)
 
-extern local_a_choice: Int @host-path("local:A::choice")
+extern local_a_choice: Int = "local:A::choice"
 template A {
     state choice: Int = 0
     box

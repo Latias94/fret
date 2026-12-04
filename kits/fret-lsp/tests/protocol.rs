@@ -305,7 +305,7 @@ async fn quick_fixes_use_current_diagnostics_when_clients_omit_data() {
 }
 
 #[tokio::test]
-async fn legacy_edit_clients_receive_no_document_changes() {
+async fn clients_without_document_edits_receive_no_document_changes() {
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("main.fret"));
     let mut lsp = Session::with_capabilities(
@@ -1207,9 +1207,14 @@ template Entry {
     }
     for (offset, (text, code, hint)) in [
         (
-            "@fret(1)\nstyle (::part(option)) { opacity: 0.5 }\n",
+            "@fret(1)\nstyle (::part (option)) { opacity: 0.5 }\n",
             "syntax.invalid-selector",
-            "selector",
+            "trivia in part endpoint",
+        ),
+        (
+            "@fret(1)\nstyle (::part(option)) { opacity: 0.5 }\n",
+            "E000_COMPILER",
+            "part selector requires a bound public endpoint",
         ),
         (
             "@fret(1)\ntemplate Entry { text { font-siz: 10px } }\n",
@@ -1235,7 +1240,7 @@ template Entry {
 
 #[tokio::test]
 async fn formatting_returns_minimal_utf16_edits_and_preserves_comments() {
-    use fret_tooling::{Source, TextEdit, native::format_native_source};
+    use fret_tooling::{Source, TextEdit, format::format_source};
 
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("format.fret"));
@@ -1273,7 +1278,7 @@ async fn formatting_returns_minimal_utf16_edits_and_preserves_comments() {
             .iter()
             .all(|edit| edit.start > 0 && edit.end - edit.start < input.len())
     );
-    let expected = format_native_source(input).unwrap();
+    let expected = format_source(input).unwrap();
     assert_eq!(
         source.apply(source.version(), &edits).unwrap().text(),
         expected
@@ -1294,7 +1299,7 @@ async fn hover_reuses_schema_docs_and_reads_live_authored_declarations() {
     let library = "@fret(1)\nexport template Card { box }\n";
     let text = r#"@fret(1)
 import "shared.fret" as ui
-extern host_enabled: Bool @host-path("host.enabled")
+extern host_enabled: Bool = "host.enabled"
 state active: Bool = true
 computed enabled: Bool = active && host_enabled
 template Main {
@@ -1337,4 +1342,257 @@ template Main {
         .request("textDocument/hover", hover("ui::Card", 5))
         .await;
     assert!(result.is_null(), "{result}");
+}
+
+#[tokio::test]
+async fn hover_reports_the_linked_type_source_docs_default_and_property_effects() {
+    let root = tempfile::tempdir().unwrap();
+    let uri = uri(&root.path().join("hover.fret"));
+    let source = r#"@fret(1)
+/// The maximum exact unsigned counter.
+state counter: u64 = 18446744073709551615u64
+template Main { row { opacity: 1 } }
+"#;
+    let mut lsp = Session::new(root.path()).await;
+    lsp.open(&uri, 1, source).await;
+    assert!(lsp.diagnostics(&uri, Some(1)).await.is_empty());
+    for (word, expected) in [
+        (
+            "counter:",
+            &[
+                "Resolved type: u64",
+                "maximum exact unsigned counter",
+                "18446744073709551615u64",
+            ][..],
+        ),
+        ("opacity:", &["Effects: ", "Paint"][..]),
+    ] {
+        let result = lsp
+            .request(
+                "textDocument/hover",
+                at(&uri, source, source.find(word).unwrap() + 1),
+            )
+            .await;
+        let contents = result["contents"]["value"].as_str().unwrap();
+        for needle in expected {
+            assert!(contents.contains(needle), "{contents}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn engine_manifest_mismatch_is_reported_for_the_open_revision() {
+    use fret_data::schema::{DescriptorCatalog, EngineRegistryPins, EngineSchemaManifest};
+
+    let root = tempfile::tempdir().unwrap();
+    let uri = uri(&root.path().join("manifest.fret"));
+    let pin = "0".repeat(64);
+    let manifest = EngineSchemaManifest::from_catalog(
+        1,
+        &DescriptorCatalog::default(),
+        EngineRegistryPins {
+            intrinsics: pin.clone(),
+            codecs: pin.clone(),
+            directives: pin.clone(),
+            capabilities: pin.clone(),
+            reflection: pin,
+        },
+    )
+    .unwrap();
+    let mut lsp = Session::with_options(
+        root.path(),
+        json!({}),
+        json!({"engineSchemaManifest": manifest}),
+    )
+    .await;
+    let source = "@fret(1)\nstate count: u64 = 1u64\ntemplate Main { row }\n";
+    lsp.open(&uri, 3, source).await;
+    let issues = lsp.diagnostics(&uri, Some(3)).await;
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue["code"] == "schema.manifest-mismatch"),
+        "{issues:?}"
+    );
+    let hover = lsp
+        .request(
+            "textDocument/hover",
+            at(&uri, source, source.find("count").unwrap()),
+        )
+        .await;
+    let contents = hover["contents"]["value"].as_str().unwrap();
+    assert!(contents.contains("1u64"));
+    assert!(!contents.contains("Resolved type:"));
+}
+
+#[tokio::test]
+async fn future_revision_gets_token_tree_outline_and_versioned_diagnostics() {
+    let root = tempfile::tempdir().unwrap();
+    let uri = uri(&root.path().join("future.fret"));
+    let source = "\u{feff}@fret(18446744073709551616)\r\n// 🦊\r\nfuture Card(settings) { f\"{value}\" }\r\n";
+    let mut lsp = Session::new(root.path()).await;
+    lsp.open(&uri, 8, source).await;
+    let diagnostics = lsp.diagnostics(&uri, Some(8)).await;
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(
+        diagnostics[0]["code"],
+        "syntax.unsupported-grammar-revision"
+    );
+    assert_eq!(
+        diagnostics[0]["range"]["start"],
+        position(source, source.find("1844").unwrap())
+    );
+    let doc = json!({"textDocument": {"uri": uri}});
+    let outline = lsp
+        .request("textDocument/documentSymbol", doc.clone())
+        .await;
+    assert_eq!(outline[0]["name"], "future Card");
+    assert_eq!(
+        outline[0]["selectionRange"]["start"],
+        position(source, source.find("future").unwrap())
+    );
+    assert!(
+        lsp.request(
+            "textDocument/formatting",
+            json!({"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": true}})
+        )
+        .await
+        .is_null()
+    );
+    assert!(
+        lsp.request(
+            "textDocument/completion",
+            at(&uri, source, source.find("Card").unwrap())
+        )
+        .await
+        .is_null()
+    );
+    assert!(
+        lsp.request(
+            "textDocument/prepareRename",
+            at(&uri, source, source.find("Card").unwrap())
+        )
+        .await
+        .is_null()
+    );
+    let known = "@fret(1)\nexport enum Status { Idle, Failed(String) }\n";
+    lsp.change(&uri, 9, json!([{"text": known}])).await;
+    assert!(lsp.diagnostics(&uri, Some(9)).await.is_empty());
+    let outline = lsp.request("textDocument/documentSymbol", doc).await;
+    assert_eq!(outline[0]["name"], "Status");
+    assert_eq!(outline[0]["children"][1]["name"], "Failed");
+}
+
+#[tokio::test]
+async fn completion_keeps_names_in_their_language_context() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("types.fret"),
+        r#"@fret(1)
+export enum Outcome { Idle, Failed(String) }
+export struct Request { label: String = "Default"; count: u64 }
+@tokens { export space.small: Length = 8px; hidden: 5px }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("barrel.fret"),
+        "@fret(1)\nexport import \"types.fret\" as types\n",
+    )
+    .unwrap();
+    let uri = uri(&root.path().join("complete.fret"));
+    let declarations = r#"@fret(1)
+import "barrel.fret" as ui
+@style-facts { editing: Bool }
+export template Card {
+    param inout label: String = "Label"
+    param inout! writer: String
+    event activated(String)
+    slot footer
+    text("Footer") export @part(caption)
+}
+"#;
+    let mut lsp = Session::new(root.path()).await;
+    lsp.open(&uri, 1, declarations).await;
+    for (version, (input, label, replacement, absent)) in [
+        (
+            "state status: ui::types::Outcome = ui::types::Outcome::|",
+            "ui::types::Outcome::Failed",
+            "ui::types::Outcome::Failed()",
+            "Card",
+        ),
+        (
+            "state request: ui::types::Request = { co| }",
+            "count",
+            "count: ",
+            "Card",
+        ),
+        (
+            "template App { box { width: $(ui::types::space.|) } }",
+            "ui::types::space.small",
+            "ui::types::space.small",
+            "ui::types::hidden",
+        ),
+        (
+            "template App { box @fact(ed|, true) }",
+            "editing",
+            "editing",
+            "Card",
+        ),
+        (
+            "template App { Card(wr|) }",
+            "writer",
+            "writer <=> ",
+            "width",
+        ),
+        ("template App { Card(la|) }", "label", "label: ", "layout"),
+        (
+            "template App { Card { on act| => emit self::activate() } }",
+            "activated",
+            "activated",
+            "action",
+        ),
+        (
+            "template App { Card { slot fo| } }",
+            "footer",
+            "footer",
+            "focus",
+        ),
+        (
+            "style (Card::part(ca|)) { opacity: 1 }",
+            "caption",
+            "caption",
+            "Card",
+        ),
+        (
+            "template App { Card &card; style (&card::part(ca|)) { opacity: 1 } }",
+            "caption",
+            "caption",
+            "Card",
+        ),
+        ("template App { ro| }", "row", "row", "box"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let marked = format!("{declarations}{input}\n");
+        let byte = marked.find('|').unwrap();
+        let source = marked.replacen('|', "", 1);
+        let version = version as i32 + 2;
+        lsp.change(&uri, version, json!([{"text": source}])).await;
+        lsp.diagnostics(&uri, Some(version)).await;
+        let result = lsp
+            .request("textDocument/completion", at(&uri, &source, byte))
+            .await;
+        let items = result.as_array().unwrap();
+        let selected = items
+            .iter()
+            .find(|item| item["label"] == label)
+            .unwrap_or_else(|| panic!("{input}: {result}"));
+        assert_eq!(selected["textEdit"]["newText"], replacement, "{input}");
+        assert!(
+            !items.iter().any(|item| item["label"] == absent),
+            "{input}: {result}"
+        );
+    }
 }

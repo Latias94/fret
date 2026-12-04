@@ -17,8 +17,8 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 const QUARRY: &str = r#"
 @fret(1)
 
-action request_gate(Bool) @host-action("request_gate")
-action seal_record() @host-action("seal_record")
+action request_gate(Bool) = "request_gate"
+action seal_record() = "seal_record"
 style (.stone[data-state="open"]) {
     opacity: 0.9
 }
@@ -229,8 +229,8 @@ template Quarry {
 const TIDEPOOL: &str = r#"
 @fret(1)
 
-action steer_hatch(Bool) @host-action("steer_hatch")
-action confirm_marker() @host-action("confirm_marker")
+action steer_hatch(Bool) = "steer_hatch"
+action confirm_marker() = "confirm_marker"
 style (.ripple[data-state="open"]) {
     opacity: 0.85
 }

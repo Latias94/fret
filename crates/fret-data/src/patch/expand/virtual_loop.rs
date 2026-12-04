@@ -110,7 +110,7 @@ impl Expansion<'_> {
             item: node
                 .text("item")
                 .ok_or_else(|| invalid(node.span, "missing virtual row name"))?,
-            index: loop_index(program.source.native, node),
+            index: loop_index(node),
             plan,
             generation: snapshot.generation(),
             loop_site: format_smolstr!(
@@ -355,7 +355,7 @@ impl VirtualExpansion<'_> {
             };
             let ty = expansion
                 .program
-                .native_types
+                .type_tables
                 .get(span)
                 .ok_or_else(|| invalid(span, "missing linked virtual adapter payload type"))?;
             span.ensure(

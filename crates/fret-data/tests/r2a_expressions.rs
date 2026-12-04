@@ -3,15 +3,15 @@ use fret_core::layout::Length;
 use fret_data::{
     PathId, UiValue, ValueKind,
     expr::{
-        CompiledExpr, EvalError, EvalScratch, NativeEnumCase, NativeExprOptions, NativeMatchDomain,
-        NativePattern, NativePatternCase, NativeValueType, PathAccess, PathAccessError,
+        CompiledExpr, EnumCase, EvalError, EvalScratch, ExprOptions, ExprType, MatchDomain,
+        PathAccess, PathAccessError, PatternCase, TypedPattern,
     },
 };
 use fret_syntax::{SyntaxKind, SyntaxNode};
 use std::sync::Arc;
 
 fn compile(source: &str) -> CompiledExpr {
-    CompiledExpr::compile_native_expr_with_access(source, |_| Err(PathAccessError::InvalidPath))
+    CompiledExpr::compile_expr_with_access(source, |_| Err(PathAccessError::InvalidPath))
         .unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 
@@ -22,10 +22,8 @@ fn eval(expr: &CompiledExpr, values: &[UiValue]) -> UiValue {
 
 fn reject(source: &str) {
     assert!(
-        CompiledExpr::compile_native_expr_with_access(source, |_| Err(
-            PathAccessError::InvalidPath
-        ))
-        .is_err(),
+        CompiledExpr::compile_expr_with_access(source, |_| Err(PathAccessError::InvalidPath))
+            .is_err(),
         "{source}"
     );
 }
@@ -38,7 +36,7 @@ fn signed_and_unsigned_magnitudes_are_exact() {
         "-9223372036854775809",
     ] {
         assert!(
-            CompiledExpr::compile_native_expr_with_match_domains(
+            CompiledExpr::compile_expr_with_match_domains(
                 source,
                 |_| Err(PathAccessError::InvalidPath),
                 |_| None,
@@ -88,7 +86,7 @@ fn recovery_is_lazy_and_distinguishes_null_from_fault() {
     }
     assert_eq!(
         compile("0 / 0 ?? 9").try_evaluate(&[], None, &mut EvalScratch::default()),
-        Err(EvalError::InvalidNativeOperand)
+        Err(EvalError::InvalidOperand)
     );
     reject(r#"("bad" + 1) recover 0"#);
     reject(r#"1 recover "bad""#);
@@ -96,11 +94,11 @@ fn recovery_is_lazy_and_distinguishes_null_from_fault() {
 
 #[test]
 fn recovery_cannot_catch_scan_limits() {
-    let expr = CompiledExpr::compile_native_expr_with_options(
+    let expr = CompiledExpr::compile_expr_with_options(
         r#"filter_contains([{name: "hello"}], "name", "h") recover []"#,
         |_| Err(PathAccessError::InvalidPath),
         |_| None,
-        NativeExprOptions {
+        ExprOptions {
             max_filter_items: 0,
             ..Default::default()
         },
@@ -135,33 +133,33 @@ fn scalar_or_patterns_accept_negative_units_and_reject_overlap() {
     }
 }
 
-fn domain() -> NativeMatchDomain {
-    NativeMatchDomain::Enum {
+fn domain() -> MatchDomain {
+    MatchDomain::Enum {
         name: "Reading".into(),
         nullable: true,
         cases: vec![
-            NativeEnumCase {
+            EnumCase {
                 name: "Missing".into(),
                 payload: None,
             },
-            NativeEnumCase {
+            EnumCase {
                 name: "First".into(),
-                payload: Some(NativeValueType::new(ValueKind::U64, false)),
+                payload: Some(ExprType::new(ValueKind::U64, false)),
             },
-            NativeEnumCase {
+            EnumCase {
                 name: "Second".into(),
-                payload: Some(NativeValueType::new(ValueKind::U64, false)),
+                payload: Some(ExprType::new(ValueKind::U64, false)),
             },
-            NativeEnumCase {
+            EnumCase {
                 name: "Note".into(),
-                payload: Some(NativeValueType::new(ValueKind::Str, false)),
+                payload: Some(ExprType::new(ValueKind::Str, false)),
             },
         ],
     }
 }
 
 fn compile_enum(source: &str) -> Result<CompiledExpr, fret_data::expr::ExprError> {
-    CompiledExpr::compile_native_expr_with_match_domains(
+    CompiledExpr::compile_expr_with_match_domains(
         source,
         |path| match path {
             "reading" => Ok(PathAccess::whole(PathId(1))),
@@ -249,12 +247,12 @@ fn structural_pattern_reports_matched_alternative_and_borrowed_payload() {
     let tree = fret_syntax::parse_expr("match (reading) { First(v) | Second(v) => v, _ => 0 }");
     assert!(tree.diagnostics().is_empty());
     let pattern =
-        NativePattern::parse(&find_pattern(&tree.root()).unwrap(), Some(&domain())).unwrap();
+        TypedPattern::parse(&find_pattern(&tree.root()).unwrap(), Some(&domain())).unwrap();
     let value = variant("Second", U64(u64::MAX));
     let selected = pattern.select(&value).unwrap();
     assert_eq!(
         selected.alternative,
-        &NativePatternCase::Variant {
+        &PatternCase::Variant {
             name: "Second".into(),
             payload: true
         }
@@ -262,29 +260,27 @@ fn structural_pattern_reports_matched_alternative_and_borrowed_payload() {
     assert_eq!(selected.payload, Some(&U64(u64::MAX)));
     assert_eq!(
         pattern.binding(),
-        Some(("v", NativeValueType::new(ValueKind::U64, false)))
+        Some(("v", ExprType::new(ValueKind::U64, false)))
     );
     assert!(pattern.select(&Str("Second".into())).is_none());
     let tree = fret_syntax::parse_expr("match (-10px) { -10px => 0, _ => 1 }");
-    let scalar = NativePattern::parse(&find_pattern(&tree.root()).unwrap(), None).unwrap();
+    let scalar = TypedPattern::parse(&find_pattern(&tree.root()).unwrap(), None).unwrap();
     assert_eq!(
         scalar.alternatives(),
-        &[NativePatternCase::Scalar(UiValue::Length(Length::Px(
-            -10.0
-        )))]
+        &[PatternCase::Scalar(UiValue::Length(Length::Px(-10.0)))]
     );
 }
 
 #[test]
 fn linked_literal_union_covers_each_value() {
     let compile = |source| {
-        CompiledExpr::compile_native_expr_with_match_domains(
+        CompiledExpr::compile_expr_with_match_domains(
             source,
             |_| Ok(PathAccess::whole(PathId(1))),
             |_| None,
             Default::default(),
             |_| {
-                Some(NativeMatchDomain::Literals {
+                Some(MatchDomain::Literals {
                     values: vec![Str("on".into()), Str("off".into())],
                     nullable: true,
                 })
@@ -299,7 +295,7 @@ fn linked_literal_union_covers_each_value() {
 
 #[test]
 fn payload_values_support_record_projection_and_format_interpolation() {
-    let expr = CompiledExpr::compile_native_expr_with_match_domains(
+    let expr = CompiledExpr::compile_expr_with_match_domains(
         r#"match (reading) { Consensus::Same(row) => f"{row.label}", Mixed => "mixed" }"#,
         |path| {
             assert_eq!(path, "reading");
@@ -308,15 +304,15 @@ fn payload_values_support_record_projection_and_format_interpolation() {
         |_| None,
         Default::default(),
         |_| {
-            Some(NativeMatchDomain::Enum {
+            Some(MatchDomain::Enum {
                 name: "Consensus".into(),
                 nullable: false,
                 cases: vec![
-                    NativeEnumCase {
+                    EnumCase {
                         name: "Same".into(),
-                        payload: Some(NativeValueType::new(ValueKind::Object, false)),
+                        payload: Some(ExprType::new(ValueKind::Object, false)),
                     },
-                    NativeEnumCase {
+                    EnumCase {
                         name: "Mixed".into(),
                         payload: None,
                     },
@@ -341,7 +337,7 @@ fn payload_values_support_record_projection_and_format_interpolation() {
 
 #[test]
 fn reference_output_reads_resolve_the_complete_path() {
-    let expr = CompiledExpr::compile_native_expr_with_access("&form.valid", |path| {
+    let expr = CompiledExpr::compile_expr_with_access("&form.valid", |path| {
         assert_eq!(path, "&form.valid");
         Ok(PathAccess::whole(PathId(1)))
     })

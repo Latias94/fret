@@ -5,16 +5,21 @@ use std::{
 
 use fret_data::{
     BlueprintError, UiBlueprint,
-    asset::{AssetProvider, AssetRef, AssetUri, LoadOutcome, load_blueprint},
+    asset::{
+        AssetProvider, AssetRef, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
+    },
     patch::{CompiledModule, CustomTagSpec},
+    schema::DescriptorCatalog,
 };
 use fret_tooling::{
-    Diagnostic, ProjectSchema, Severity, Source, SourceOverlay, apply_fixes, check_blueprint,
-    check_error,
-    native::{
-        NativeDiagnostic, NativeDocumentIndex, catalog::TagScope, native_diagnostics,
-        native_projection_diagnostics, semantic::NativeProjection, standard_descriptor_catalog,
+    Diagnostic, ProjectSchema, Severity, Source, SourceOverlay, apply_fixes,
+    catalog::{TagScope, standard_descriptor_catalog},
+    check_blueprint, check_error,
+    diagnostics::{
+        SourceDiagnostic, distinct_compiler_diagnostics, projection_diagnostics, source_diagnostics,
     },
+    semantic::{DocumentIndex, Projection},
+    sha256,
 };
 
 use crate::{
@@ -145,7 +150,12 @@ pub(super) fn inspect(
         if project && imported.contains(uri.as_str()) {
             continue;
         }
-        match load_blueprint(provider, uri) {
+        let mut assets = CheckAssets {
+            provider,
+            fetched: BTreeMap::new(),
+            recovery: None,
+        };
+        match load_blueprint(&mut assets, uri) {
             Ok(LoadOutcome::Ready(blueprint)) => {
                 let files: BTreeSet<_> = blueprint
                     .declarations
@@ -166,7 +176,7 @@ pub(super) fn inspect(
                 uri.as_str(),
                 "waiting for an imported asset",
             )),
-            Err(error) => diagnostics.extend(load_diagnostics(&error, uri, tags)),
+            Err(error) => diagnostics.extend(assets.recover(&error, uri, tags)),
         }
     }
     let mut schema = schema.then(|| ProjectSchema::new(tags));
@@ -223,27 +233,141 @@ pub(super) fn load_diagnostics(
     tags: &[CustomTagSpec],
 ) -> Vec<Diagnostic> {
     let catalog = standard_descriptor_catalog();
-    let mut checked = BTreeSet::new();
-    let mut diagnostics = Vec::new();
-    for item in &error.diagnostics {
-        let uri = item.uri.as_deref().unwrap_or(uri.as_str());
-        if checked.insert(uri)
-            && let Ok(text) = std::str::from_utf8(item.source().bytes())
-        {
-            let index = NativeDocumentIndex::new(uri, text);
-            if !index.parse().is_ok() {
-                diagnostics.extend(
-                    native_diagnostics(&index, &catalog, &TagScope::default())
-                        .into_iter()
-                        .map(adapt_native),
-                );
-            }
-        }
-    }
+    let diagnostics = load_syntax_diagnostics(error, uri, &catalog);
     if diagnostics.is_empty() {
         check_error(error, uri.as_str(), tags)
     } else {
         diagnostics
+    }
+}
+
+fn load_syntax_diagnostics(
+    error: &BlueprintError,
+    uri: &AssetUri,
+    catalog: &DescriptorCatalog,
+) -> Vec<Diagnostic> {
+    let mut checked = BTreeSet::new();
+    let mut diagnostics = Vec::new();
+    for item in &error.diagnostics {
+        let uri = item.uri.as_deref().unwrap_or(uri.as_str());
+        if checked.insert(uri) {
+            diagnostics.extend(syntax_diagnostics(uri, item.source().bytes(), catalog));
+        }
+    }
+    diagnostics
+}
+
+fn syntax_diagnostics(uri: &str, bytes: &[u8], catalog: &DescriptorCatalog) -> Vec<Diagnostic> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let index = DocumentIndex::new(uri, text);
+    if index.parse().is_ok() {
+        return Vec::new();
+    }
+    // An oversized source gives the parser an empty snapshot for its limit diagnostic.
+    let revision = (index.source().len() != bytes.len()).then(|| sha256(bytes));
+    source_diagnostics(&index, catalog, &TagScope::default())
+        .into_iter()
+        .map(|item| {
+            let mut diagnostic = item.into_diagnostic();
+            if let Some(revision) = &revision {
+                diagnostic.version = Some(revision.clone());
+            }
+            diagnostic
+        })
+        .collect()
+}
+
+struct CheckAssets<'a> {
+    provider: &'a mut dyn AssetProvider,
+    fetched: BTreeMap<String, AssetStatus>,
+    recovery: Option<SyntaxRecovery>,
+}
+
+struct SyntaxRecovery {
+    catalog: DescriptorCatalog,
+    damaged: BTreeSet<String>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl CheckAssets<'_> {
+    fn recover(
+        &mut self,
+        error: &BlueprintError,
+        uri: &AssetUri,
+        tags: &[CustomTagSpec],
+    ) -> Vec<Diagnostic> {
+        let catalog = standard_descriptor_catalog();
+        let diagnostics = load_syntax_diagnostics(error, uri, &catalog);
+        if diagnostics.is_empty() {
+            return check_error(error, uri.as_str(), tags);
+        }
+        self.recovery = Some(SyntaxRecovery {
+            damaged: diagnostics.iter().map(|item| item.uri.clone()).collect(),
+            catalog,
+            diagnostics,
+        });
+        // The same loader counts damaged sources as pending projections and keeps its graph limits.
+        let outcome = load_blueprint(self, uri);
+        let SyntaxRecovery {
+            damaged,
+            mut diagnostics,
+            ..
+        } = self.recovery.take().expect("active syntax recovery");
+        match outcome {
+            Err(error) => diagnostics.extend(check_error(&error, uri.as_str(), tags)),
+            Ok(LoadOutcome::Pending { uris, .. })
+                if uris.iter().any(|uri| !damaged.contains(uri.as_str())) =>
+            {
+                diagnostics.push(Diagnostic::unresolved(
+                    uri.as_str(),
+                    "waiting for an imported asset",
+                ));
+            }
+            Ok(_) => {}
+        }
+        diagnostics
+    }
+}
+
+impl AssetProvider for CheckAssets<'_> {
+    fn package_roots(&self) -> &PackageRoots {
+        self.provider.package_roots()
+    }
+
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        self.provider.supports_scheme(scheme)
+    }
+
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        if let Some(status) = self.fetched.get(uri) {
+            if self
+                .recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.damaged.contains(uri))
+            {
+                return AssetStatus::Pending;
+            }
+            return status.clone();
+        }
+        let status = self.provider.fetch(uri);
+        self.fetched.insert(uri.to_owned(), status.clone());
+        if let Some(recovery) = &mut self.recovery
+            && let AssetStatus::Ready { bytes, .. } = &status
+        {
+            let diagnostics = syntax_diagnostics(uri, bytes.as_ref(), &recovery.catalog);
+            if !diagnostics.is_empty() {
+                recovery.damaged.insert(uri.to_owned());
+                recovery.diagnostics.extend(diagnostics);
+                return AssetStatus::Pending;
+            }
+        }
+        status
+    }
+
+    fn revision(&self, uri: &str) -> Option<u64> {
+        self.provider.revision(uri)
     }
 }
 
@@ -259,7 +383,7 @@ pub(super) fn inspect_blueprint(
             let uri = snapshot.uri().map_or("<source>", AssetUri::as_str);
             documents
                 .entry(uri)
-                .or_insert_with(|| NativeDocumentIndex::new(uri, text));
+                .or_insert_with(|| DocumentIndex::new(uri, text));
         }
     }
     let projections: Vec<_> = documents
@@ -278,49 +402,23 @@ pub(super) fn inspect_blueprint(
                     Some((import.path.clone(), target.to_string()))
                 })
                 .collect();
-            NativeProjection { index, imports }
+            Projection { index, imports }
         })
         .collect();
-    let (compiled, mut diagnostics) = check_blueprint(blueprint, provider, tags);
+    let (compiled, compiler) = check_blueprint(blueprint, provider, tags);
+    let mut diagnostics = Vec::new();
     for projection in &projections {
-        let scope = TagScope {
-            package: AssetUri::new(projection.index.uri())
-                .ok()
-                .and_then(|uri| uri.package_id().map(str::to_owned))
-                .unwrap_or_default(),
-            ..TagScope::default()
-        };
-        let items = native_projection_diagnostics(projection, &projections, &catalog, &scope);
-        let native = items
-            .into_iter()
-            .filter(|item| {
-                diagnostics.iter().any(|compiler| {
-                    compiler.uri == item.uri
-                        && compiler.severity == Severity::Error
-                        && compiler.span.start < item.primary.bytes.end
-                        && item.primary.bytes.start < compiler.span.end
-                })
-            })
-            .map(adapt_native)
-            .collect::<Vec<_>>();
-        diagnostics.extend(native);
+        let scope = TagScope::for_document(projection.index, &catalog, |path| {
+            AssetUri::new(projection.imports.get(path)?).ok()
+        });
+        diagnostics.extend(
+            projection_diagnostics(projection, &projections, &catalog, &scope)
+                .into_iter()
+                .map(SourceDiagnostic::into_diagnostic),
+        );
     }
+    diagnostics.extend(distinct_compiler_diagnostics(&diagnostics, compiler));
     (compiled, diagnostics)
-}
-
-fn adapt_native(item: NativeDiagnostic) -> Diagnostic {
-    let mut result = Diagnostic::unresolved(&item.uri, item.message);
-    result.code = item.code.as_str();
-    result.severity = item.severity;
-    result.version = Some(item.revision);
-    result.span = item.primary.bytes;
-    result.line = item.primary.start.line + 1;
-    result.column = item.primary.start.character + 1;
-    if let Some(fix) = item.fixes.into_iter().next() {
-        result.fix = Some(fix.title);
-        result.edits = fix.edits;
-    }
-    result
 }
 
 fn fix(

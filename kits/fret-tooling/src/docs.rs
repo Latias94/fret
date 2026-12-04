@@ -1,434 +1,401 @@
-use std::fmt::Write as _;
+//! Descriptor documentation and minimal Fret skin examples.
 
-use fret_core::semantics::SemanticsRole;
-use fret_data::{
-    BlueprintEntry, BlueprintNode, PathId, PropExpr, UiBlueprint, UiValue,
-    expr::CompiledExpr,
-    patch::CustomTagSpec,
-    schema::{PartPlacement, PartSpec, canonical_property, property_kind},
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
+
+use fret_data::schema::{
+    BindingMode, DescriptorCatalog, PartDescriptor, PayloadDescriptor, Placement,
+    PropertyDescriptor, TagDescriptor,
 };
-use serde_json::{Value, json};
 
-/// The semantic token contract shared by the official palettes.
-pub const SEMANTIC_TOKENS: [&str; 36] = [
-    "surface.base",
-    "surface.raised",
-    "surface.elevated",
-    "surface.overlay",
-    "surface.input",
-    "text.primary",
-    "text.secondary",
-    "text.muted",
-    "text.disabled",
-    "text.on-accent",
-    "accent.primary",
-    "accent.hover",
-    "accent.active",
-    "accent.subtle",
-    "border.subtle",
-    "border.default",
-    "border.strong",
-    "border.focus",
-    "status.info",
-    "status.success",
-    "status.warning",
-    "status.danger",
-    "space.xs",
-    "space.sm",
-    "space.md",
-    "space.lg",
-    "space.xl",
-    "radius.sm",
-    "radius.md",
-    "radius.lg",
-    "radius.pill",
-    "font.ui",
-    "font.mono",
-    "font.size-sm",
-    "font.size-md",
-    "font.size-lg",
-];
+use super::catalog::{
+    TagScope, canonical_descriptor_property, presence_port, standard_catalog, validate_descriptor,
+};
 
-// The runtime's expression descriptor is private. Keep each documentation candidate paired
-// with a compiler probe so only signatures that compile are exposed by the tools.
-pub(crate) fn expression_docs() -> Vec<Value> {
-    const EXPRESSIONS: &[(&str, &str, &str)] = &[
-        ("abs", "abs(value)", "abs(1)"),
-        ("alpha", "alpha(color, factor)", "alpha(c, 0.5)"),
-        ("ceil", "ceil(value)", "ceil(1)"),
-        ("clamp", "clamp(value, low, high)", "clamp(2, 0, 1)"),
-        ("darken", "darken(color, amount)", "darken(c, 0.2)"),
-        ("floor", "floor(value)", "floor(1)"),
-        ("len", "len(value)", "len('x')"),
-        ("lighten", "lighten(color, amount)", "lighten(c, 0.2)"),
-        ("lerp", "lerp(from, to, amount)", "lerp(0, 1, 0.5)"),
-        ("max", "max(a, b)", "max(0, 1)"),
-        ("min", "min(a, b)", "min(0, 1)"),
-        ("mix", "mix(a, b, amount)", "mix(c, c, 0.5)"),
-        ("rgba", "rgba(r, g, b, a)", "rgba(1, 0, 0, 1)"),
-        ("round", "round(value)", "round(1)"),
-        (
-            "with_alpha",
-            "with_alpha(color, opacity)",
-            "with_alpha(c, 0.2)",
-        ),
-        ("pct", "pct(number)", "pct(50)"),
-        ("px", "px(number)", "px(16)"),
-        ("contains", "contains(text, query)", "contains('ab', 'a')"),
-        ("lower", "lower(text)", "lower('AB')"),
-        ("trim", "trim(text)", "trim(' AB ' )"),
-        (
-            "filter_contains",
-            "filter_contains(list, field, query)",
-            "filter_contains(rows, 'label', 'x')",
-        ),
-        ("has_slot", "has_slot(name)", "has_slot('label')"),
-        (
-            "t",
-            "t(key, label=value, fallback=message)",
-            "t('example.label', label='X', fallback='X')",
-        ),
-    ];
-    EXPRESSIONS
-        .iter()
-        .filter_map(|&(name, signature, probe)| {
-            CompiledExpr::compile_expr(&format!("{{{probe}}}"), |_| PathId(0)).ok()?;
-            Some(json!({"name": name, "signature": signature}))
-        })
-        .collect()
-}
-
-/// Resolves a symbol against the same schema emitted by `check --schema-json`.
-pub fn symbol_docs(
-    schema: &crate::ProjectSchema,
-    symbol: &str,
-    tags: &[CustomTagSpec],
-) -> Option<String> {
-    let query = symbol.strip_prefix('$').unwrap_or(symbol);
-    if query == "tokens" {
-        return Some(
-            SEMANTIC_TOKENS
-                .iter()
-                .map(|name| format!("${name}\n"))
-                .collect(),
-        );
-    }
-    if query == "expressions" {
-        return Some(
-            expression_docs()
-                .iter()
-                .filter_map(|item| item["signature"].as_str())
-                .map(|signature| format!("{signature}\n"))
-                .collect(),
-        );
-    }
-    if query == "extern" {
-        return Some(
-            schema
-                .extern_entries()
-                .map(|entry| format!("{}\n", extern_line(entry)))
-                .collect(),
-        );
-    }
-    if let Some(entry) = schema.extern_entries().find(|entry| entry["name"] == query) {
-        return Some(format!("{}\n", extern_line(entry)));
-    }
-    if SEMANTIC_TOKENS.contains(&query) {
-        return Some(format!("${query} · semantic design token\n"));
-    }
-    if let Some(item) = expression_docs()
-        .into_iter()
-        .find(|item| item["name"] == query)
-    {
-        return Some(format!("{}\n", item["signature"].as_str()?));
-    }
-    if let Some(tag) = schema.tag(query) {
-        let mut output = format!("{}\n", tag["name"].as_str()?);
-        for (section, key) in [
-            ("Properties", "properties"),
-            ("Parts", "parts"),
-            ("Ports", "ports"),
-            ("Projected states and attributes", "projections"),
-        ] {
-            let entries = tag[key].as_array()?;
-            if entries.is_empty() {
-                continue;
-            }
-            writeln!(output, "\n{section}").ok()?;
-            for entry in entries {
-                let line = match key {
-                    "properties" => prop_line(entry)?,
-                    "parts" => {
-                        let placement = entry["placement"].as_str()?;
-                        let parent = entry["parent_part"]
-                            .as_str()
-                            .map_or_else(String::new, |parent| format!(" part={parent}"));
-                        format!(
-                            "{} ({placement}{parent}, min {}, max {})",
-                            entry["name"].as_str()?,
-                            entry["min_count"],
-                            entry["max_count"]
-                                .as_u64()
-                                .map_or_else(|| "unbounded".to_owned(), |max| max.to_string())
-                        )
-                    }
-                    "ports" => format!("{} ({})", entry["name"].as_str()?, entry["kind"].as_str()?),
-                    _ => format!(
-                        "{}: {} | {} | {}",
-                        entry["part"].as_str().unwrap_or("root"),
-                        entry["role"].as_str()?,
-                        words(&entry["pseudo_states"]),
-                        words(&entry["state_attrs"])
-                    ),
-                };
-                writeln!(output, "- {line}").ok()?;
-            }
-        }
-        let tag = tag["name"].as_str()?;
-        if let Some(spec) = tags.iter().find(|spec| spec.tag == tag) {
-            writeln!(output, "\nMinimal skin\n\n{}", skin(spec)).ok()?;
-        }
-        return Some(output);
-    }
-    if let Some(property) = schema.property(query) {
-        return Some(format!("{}\n", prop_line(property)?));
-    }
-    let declarations = schema.authored(query);
-    authored_docs(&declarations)
-}
-
-pub(crate) fn property_docs(tag: &str, name: &str, tags: &[CustomTagSpec]) -> Option<String> {
-    let canonical = canonical_property(tag, name);
-    let (kind, values) = crate::schema::property_type(property_kind(tag, canonical, tags)?);
-    Some(property_line(canonical, &kind, &values.join(", ")))
-}
-
-pub(crate) fn part_docs(tag: &str, part: &PartSpec) -> String {
-    let placement = match part.placement {
-        PartPlacement::Descendant => "descendant".to_owned(),
-        PartPlacement::DescendantOf(parent) => format!("descendant-of part={parent}"),
-        PartPlacement::DirectChild => "direct-child".to_owned(),
-        PartPlacement::DirectChildOrChildOf(parent) => {
-            format!("direct-child-or-child-of part={parent}")
-        }
-    };
-    let max = part
-        .max_count
-        .map_or_else(|| "unbounded".to_owned(), |max| max.to_string());
-    format!(
-        "{} part={} ({placement}, min {}, max {max})",
-        tag, part.name, part.min_count
-    )
-}
-
-pub(crate) fn declaration_docs(
-    blueprint: &UiBlueprint,
-    node: &BlueprintNode,
-    name: &str,
-    source: &str,
-    token: bool,
-) -> Option<String> {
-    if token {
-        return authored_docs(&[json!({
-            "name": format!("${name}"), "source_uri": source,
-            "value": node.arg(0).map(|entry| crate::schema::entry_value(blueprint, entry)),
-        })]);
-    }
-    let kind = node.prop("type").and_then(BlueprintEntry::as_str);
-    let suffix = kind.map_or_else(String::new, |kind| format!(": {kind}"));
-    match node.tag.as_str() {
-        "template" => {
-            let namespace = name
-                .rsplit_once("::")
-                .map_or("", |(namespace, _)| namespace);
-            authored_docs(&[crate::schema::template_entry(
-                blueprint,
-                node,
-                name,
-                Some(source),
-                namespace,
-            )])
-        }
-        "extern" => Some(extern_line(&json!({
-            "name": name, "kind": node.arg(1).and_then(BlueprintEntry::as_str),
-            "writable": !node.prop("read-only").is_some_and(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true)))),
-        }))),
-        "state" | "computed" | "param" | "slot" | "for" | "consume" => {
-            Some(format!("{} {name}{suffix}", node.tag))
-        }
-        "style" => Some(format!("style {}", node.arg(0)?.as_str()?)),
-        _ => None,
-    }
-}
-
-fn authored_docs<T: serde::Serialize>(declarations: &[T]) -> Option<String> {
-    if declarations.is_empty() {
-        return None;
-    }
-    serde_json::to_string_pretty(declarations)
-        .ok()
-        .map(|output| output + "\n")
-}
-
-fn extern_line(entry: &Value) -> String {
-    let name = entry["name"].as_str().unwrap_or_default();
-    let kind = entry["kind"].as_str().unwrap_or_default();
-    let access = if entry["writable"] == true {
-        "read/write"
-    } else {
-        "read-only"
-    };
-    format!("extern {name}: {kind} ({access})")
-}
-
-fn prop_line(property: &Value) -> Option<String> {
-    let values = words(&property["enum_values"]);
-    let kind = property["kind"].as_str()?;
-    let name = property["name"].as_str()?;
-    Some(property_line(name, kind, &values))
-}
-
-fn property_line(name: &str, kind: &str, values: &str) -> String {
-    if values.is_empty() {
-        format!("{name} ({kind})")
-    } else {
-        format!("{name} ({kind}: {values})")
-    }
-}
-
-fn words(value: &Value) -> String {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn skin(spec: &CustomTagSpec) -> String {
-    match spec.tag {
-        "select" => return r#"template Skin {
-    select default-value=first flex-direction=column {
-        button part=trigger label="Choose an option" width=160 height=28
-        box part=content width=160 flex-direction=column {
-            text "First" part=option item-key=first height=24
-            text "Second" part=option item-key=second height=24
-        }
-    }
-}"#.into(),
-        "tree_view" => return r#"template Skin {
-    tree_view row-template=Row aria-label="Items" width=180 height=128 {
-        scroll_view width="100%" height="100%" scroll-axis=vertical {
-            host_slot part=content id=rows
-        }
-    }
-}
-template Row {
-    state row_key: string = ""
-    state label: string = ""
-    box part=item {
-        text "{label}"
-    }
-}"#.into(),
-        "tabs" => return r#"template Skin {
-    tabs default-value=first aria-label="Sections" flex-direction=column width=160 {
-        button label="First" part=tab item-key=first height=28
-        box part=panel item-key=first { text "First panel" height=24; }
-    }
-}"#.into(),
-        "slider" => return r##"template Skin {
-    slider min=0 max=100 default-value=50 width=160 height=28 {
-        box part=track width="100%" height=4 align-self=center bg="#566277" {
-            box part=thumb width=12 height=18 aria-label="Value" bg="#d6e1f2"
-        }
-    }
-}"##.into(),
-        "asset_picker" => return r#"extern model object
-template Skin {
-    asset_picker model="{model}" aria-label="Assets" width=180 flex-direction=column {
-        combobox part=search width="100%" flex-direction=column {
-            text_input part=input aria-label="Find an asset" height=28
-            box part=content width="100%" min-height=24
-        }
-        tree_view part=results aria-label="Asset results" width="100%" height=96 {
-            scroll_view width="100%" height="100%" scroll-axis=vertical {
-                host_slot part=content id=results
-            }
-        }
-    }
-}"#.into(),
-        "hdr_color_picker" => return r#"extern picker_view object
-template Skin {
-    hdr_color_picker picker-view="{picker_view}" aria-label="Color" width=180 flex-direction=column {
-        box part=plane width=180 height=96 focusable=#true aria-label="Saturation and value"
-        box part=hue-track width=180 height=24 focusable=#true aria-label="Hue"
-        box part=alpha-track width=180 height=24 focusable=#true aria-label="Opacity"
-    }
-}"#.into(),
-        _ => {}
-    }
+/// Render Markdown for an already resolved tag from any descriptor catalog.
+pub fn symbol_docs(tag: &TagDescriptor) -> String {
     let mut output = format!(
-        "template Skin {{\n    {} aria-label=\"Control\" width=160 min-height=32 flex-direction=column {{\n",
-        spec.tag
+        "# `{}::{}`\n\nContract {} - `{}`\n\nSHA-256 `{}`\n",
+        tag.package,
+        tag.key,
+        tag.contract,
+        tag.behavior,
+        tag.digest()
     );
-    if spec
-        .parts()
-        .iter()
-        .any(|part| part.name == "trigger" && part.min_count == 0)
-        && spec.presence_property().is_some()
-    {
-        skin_part(&mut output, spec, "trigger", 2);
+    section(
+        &mut output,
+        "Capabilities",
+        tag.capabilities.iter().map(|item| format!("`{item}`")),
+    );
+    section(
+        &mut output,
+        "Properties",
+        tag.properties.iter().map(|property| {
+            let mut text = format!(
+                "`{}` - `{}` - {:?}",
+                property.key,
+                source_type(property),
+                property.modes
+            );
+            if property.required {
+                text.push_str(" - required");
+            }
+            if property.forward {
+                text.push_str(" - forwardable");
+            }
+            if !property.aliases.is_empty() {
+                let _ = write!(text, " - aliases {:?}", property.aliases);
+            }
+            if let Some(codec) = &property.codec {
+                let _ = write!(text, " - codec `{codec}`");
+            }
+            if let Some(default) = &property.default {
+                let _ = write!(
+                    text,
+                    " - default `{}`",
+                    serde_json::to_string(default).expect("wire value serializes")
+                );
+            }
+            text
+        }),
+    );
+    section(
+        &mut output,
+        "Ports",
+        tag.ports.iter().map(|port| {
+            let mut text = format!(
+                "`{}` - {:?} - property `{}`",
+                port.id, port.phase, port.property
+            );
+            if let Some(default) = &port.default {
+                let _ = write!(text, " - default `{default}`");
+            }
+            if let Some(request) = &port.request {
+                let _ = write!(text, " - request `{request}` - commit {:?}", port.commit);
+            }
+            text
+        }),
+    );
+    section(
+        &mut output,
+        "Parts",
+        tag.parts.iter().map(|part| {
+            let max = part
+                .max
+                .map_or_else(|| "profile limit".into(), |max| max.to_string());
+            let mut text = format!(
+                "`{}` - {:?} - {} to {max}",
+                part.id, part.placement, part.min
+            );
+            for (label, target) in [
+                ("parent", &part.parent),
+                ("required with", &part.required_when),
+                ("key", &part.key),
+                ("paired with", &part.pair),
+            ] {
+                if let Some(target) = target {
+                    let _ = write!(text, " - {label} `{target}`");
+                }
+            }
+            text
+        }),
+    );
+    section(
+        &mut output,
+        "Events",
+        tag.events.iter().map(|event| {
+            let payload = match &event.payload {
+                PayloadDescriptor::None {} => "no payload".into(),
+                PayloadDescriptor::Value {
+                    kind,
+                    nullable,
+                    codec,
+                } => {
+                    let suffix = if *nullable { "?" } else { "" };
+                    let codec = codec
+                        .as_ref()
+                        .map_or_else(String::new, |codec| format!(" - codec `{codec}`"));
+                    format!("`{kind}{suffix}`{codec}")
+                }
+            };
+            format!("`{}` - owner `{}` - {payload}", event.key, event.owner)
+        }),
+    );
+    section(
+        &mut output,
+        "Outputs",
+        tag.outputs.iter().map(|item| {
+            format!(
+                "`{}` - `{}` from `{}` - {:?} - {:?} - {:?}",
+                item.key, item.kind, item.source, item.owner, item.visibility, item.usage
+            )
+        }),
+    );
+    let _ = writeln!(
+        output,
+        "\n## Focus\n\nOwner `{}` - parked input `{}`",
+        tag.focus.owner, tag.focus.parked_input
+    );
+    if let Some(part) = &tag.active_descendant {
+        let _ = writeln!(output, "\nActive descendant `{part}`");
     }
-    for part in spec
-        .parts()
-        .iter()
-        .filter(|part| part.min_count > 0 && part.required_when.is_none())
-    {
-        if matches!(part.placement, PartPlacement::DescendantOf(_)) {
-            continue;
-        }
-        skin_part(&mut output, spec, part.name, 2);
+    section(
+        &mut output,
+        "Public Parts",
+        tag.public_parts.iter().map(|item| {
+            format!(
+                "`{}` - `{}` - {:?} - style groups {:?}",
+                item.key, item.part, item.cardinality, item.style_groups
+            )
+        }),
+    );
+    section(
+        &mut output,
+        "Directives",
+        tag.directives.iter().map(|item| {
+            format!(
+                "`@{}` - `{}` - owners {:?} - capabilities {:?} - dependencies {:?}",
+                item.key, item.payload, item.owners, item.capabilities, item.dependencies
+            )
+        }),
+    );
+    if let Ok(skin) = minimal_skin(tag) {
+        let _ = writeln!(output, "\n## Minimal Skin\n\n```fret\n{skin}```");
     }
-    output.push_str("    }\n}");
     output
 }
 
-fn skin_part(output: &mut String, spec: &CustomTagSpec, name: &'static str, depth: usize) {
-    let children = || {
-        spec.parts().iter().filter(move |part| {
-            part.min_count > 0 && part.placement == PartPlacement::DescendantOf(name)
-        })
-    };
-    let role = spec
-        .projections()
-        .iter()
-        .find(|projection| projection.part.is_some_and(|part| part.0 == name))
-        .map(|projection| projection.role);
-    let (tag, props) = match (name, role) {
-        (_, Some(SemanticsRole::ScrollView)) => ("scroll_view", " scroll-axis=vertical"),
-        ("input", _) => ("text_input", " aria-label=\"Value\""),
-        (_, Some(SemanticsRole::ComboBox)) => ("button", " label=\"Open\" aria-label=\"Open\""),
-        (_, Some(SemanticsRole::CheckBox | SemanticsRole::Switch)) => {
-            ("button", " label=\"Toggle\" aria-label=\"Toggle\"")
+fn section(output: &mut String, title: &str, entries: impl Iterator<Item = String>) {
+    let mut entries = entries.peekable();
+    if entries.peek().is_some() {
+        let _ = writeln!(output, "\n## {title}\n");
+        for entry in entries {
+            let _ = writeln!(output, "- {entry}");
         }
-        ("item" | "tab", _) | (_, Some(SemanticsRole::Button)) => ("button", " label=\"Activate\""),
-        _ => ("box", ""),
-    };
-    let indent = "    ".repeat(depth);
-    let name_hint = match role {
-        Some(SemanticsRole::Splitter) => " aria-label=\"Resize panes\"",
-        Some(SemanticsRole::ScrollBar) => " aria-label=\"Scroll\"",
-        _ => "",
-    };
-    let header = format!("{indent}{tag} part={name}{props}{name_hint} min-width=24 min-height=24");
-    if children().next().is_none() || depth > 6 {
-        let _ = writeln!(output, "{header}");
-    } else {
-        let _ = writeln!(output, "{header} flex-direction=column {{");
-        for part in children() {
-            skin_part(output, spec, part.name, depth + 1);
-        }
-        let _ = writeln!(output, "{indent}}}");
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SkinError {
+    #[error("invalid skin descriptor: {0}")]
+    InvalidDescriptor(#[from] fret_data::schema::DescriptorError),
+    #[error("cannot satisfy the part placement or cardinality for `{0}`")]
+    UnsatisfiablePart(String),
+    #[error("generated skin fails Fret validation: {0}")]
+    InvalidSource(String),
+}
+
+/// Generate a syntax- and descriptor-validated skin for the descriptor's package.
+/// Required inputs become template parameters supplied by the caller.
+pub fn minimal_skin(tag: &TagDescriptor) -> Result<String, SkinError> {
+    fret_data::schema::validate_descriptor(tag)?;
+    let counts = validate_descriptor(tag)?;
+    let catalog = skin_catalog(tag)?;
+    let scope = TagScope {
+        package: tag.package.clone(),
+        ..Default::default()
+    };
+    let child_tag = scope
+        .resolve(&catalog, "box")
+        .map_err(|error| SkinError::InvalidSource(error.to_string()))?
+        .ok_or_else(|| SkinError::InvalidSource("missing descriptor for box".into()))?;
+    let mut children: BTreeMap<&str, Vec<(&PartDescriptor, u32)>> = BTreeMap::new();
+    let mut root = None;
+    for (part, count) in tag
+        .parts
+        .iter()
+        .zip(counts)
+        .filter(|(_, count)| *count != 0)
+    {
+        match part.placement {
+            Placement::Root if count == 1 && root.is_none() => root = Some(part),
+            Placement::Root => return Err(SkinError::UnsatisfiablePart(part.id.clone())),
+            Placement::DescendantOf => children
+                .entry(part.parent.as_deref().unwrap_or("root"))
+                .or_default()
+                .push((part, count)),
+            _ => children.entry("root").or_default().push((part, count)),
+        }
+    }
+
+    let template = if tag.key == "MinimalSkin" {
+        "ControlSkin"
+    } else {
+        "MinimalSkin"
+    };
+    let mut output = format!("@fret(1)\n\ntemplate {template} {{\n");
+    let mut properties = String::new();
+    for (index, property) in tag
+        .properties
+        .iter()
+        .enumerate()
+        .filter(|(_, property)| property.required)
+    {
+        let ty = source_type(property);
+        let input = format!("skin_input_{index}");
+        let _ = writeln!(output, "    param {input}: {ty}");
+        if property.modes.contains(&BindingMode::Read)
+            || property.modes.contains(&BindingMode::Fixed)
+        {
+            let _ = writeln!(properties, "        {}: {input}", property.key);
+        } else {
+            let state = format!("skin_value_{index}");
+            let _ = writeln!(output, "    state {state}: {ty} = {input}");
+            let _ = writeln!(properties, "        {} <=> {state}", property.key);
+        }
+    }
+    if let Some(port) = presence_port(tag)
+        && !canonical_descriptor_property(tag, &port.property)
+            .is_some_and(|property| property.required)
+        && let Some(property) =
+            canonical_descriptor_property(tag, port.default.as_deref().unwrap_or(&port.property))
+        && !property.required
+        && property.modes.contains(&BindingMode::Fixed)
+    {
+        let _ = writeln!(properties, "        {}: true", property.key);
+    }
+    let _ = write!(output, "    {} &control", tag.key);
+    if let Some(part) = root {
+        let _ = write!(output, " @part({})", part.id);
+        if let Some(key) = &part.key
+            && !canonical_descriptor_property(tag, key).is_some_and(|property| property.required)
+        {
+            write_part_key(&mut properties, tag, tag, key, 0, "        ")?;
+        }
+    }
+    output.push_str(" {\n");
+    output.push_str(&properties);
+    write_parts(&mut output, tag, child_tag, &children, "root", 2)?;
+    if let Some(part) = root.filter(|part| part.id != "root") {
+        write_parts(&mut output, tag, child_tag, &children, &part.id, 2)?;
+    }
+    output.push_str("    }\n}\n");
+    let index = super::semantic::DocumentIndex::new("generated-skin.fret", &output);
+    if let Some(diagnostic) =
+        super::diagnostics::source_diagnostics(&index, &catalog, &scope).first()
+    {
+        return Err(SkinError::InvalidSource(diagnostic.message.clone()));
+    }
+    let control = index
+        .parse()
+        .root()
+        .descendants()
+        .find(|node| node.kind() == fret_syntax::SyntaxKind::Node)
+        .ok_or_else(|| SkinError::InvalidSource("missing control root".into()))?;
+    super::parts::validate_control_parts(&control, tag, &catalog, &scope)
+        .map_err(SkinError::InvalidSource)?;
+    Ok(output)
+}
+
+fn skin_catalog(tag: &TagDescriptor) -> Result<Cow<'static, DescriptorCatalog>, SkinError> {
+    let standard = standard_catalog();
+    if standard.get(&tag.package, &tag.key) == Some(tag) {
+        return Ok(Cow::Borrowed(standard));
+    }
+    let mut catalog = DescriptorCatalog::default();
+    for builtin in standard
+        .iter()
+        .filter(|other| other.package != tag.package || other.key != tag.key)
+    {
+        catalog.register(builtin.clone())?;
+    }
+    catalog.register(tag.clone())?;
+    Ok(Cow::Owned(catalog))
+}
+
+fn source_type(property: &PropertyDescriptor) -> String {
+    let kind = match property.kind.as_str() {
+        "Any" | "Null" => "Value",
+        "I64" => "Int",
+        "U64" => "u64",
+        "Scalar" | "F64" => "Number",
+        "Object" => "Map<Value>",
+        "List" => "List<Value>",
+        kind => kind,
+    };
+    format!("{kind}{}", if property.nullable { "?" } else { "" })
+}
+
+fn write_parts(
+    output: &mut String,
+    tag: &TagDescriptor,
+    child_tag: &TagDescriptor,
+    children: &BTreeMap<&str, Vec<(&PartDescriptor, u32)>>,
+    parent: &str,
+    depth: usize,
+) -> Result<(), SkinError> {
+    let Some(parts) = children.get(parent) else {
+        return Ok(());
+    };
+    if depth >= 128 {
+        return Err(SkinError::UnsatisfiablePart(parent.into()));
+    }
+    let indent = "    ".repeat(depth);
+    for &(part, count) in parts {
+        for occurrence in 0..count {
+            if output.len() >= fret_syntax::ParseLimits::default().max_bytes as usize {
+                return Err(SkinError::InvalidSource(
+                    "source byte limit exceeded".into(),
+                ));
+            }
+            let _ = write!(output, "{indent}box @part({})", part.id);
+            let has_children = occurrence == 0 && children.contains_key(part.id.as_str());
+            if has_children || part.key.is_some() {
+                output.push_str(" {\n");
+                if let Some(key) = &part.key {
+                    write_part_key(
+                        output,
+                        tag,
+                        child_tag,
+                        key,
+                        occurrence,
+                        &format!("{indent}    "),
+                    )?;
+                }
+                if has_children {
+                    write_parts(output, tag, child_tag, children, &part.id, depth + 1)?;
+                }
+                let _ = writeln!(output, "{indent}}}");
+            } else {
+                output.push('\n');
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_part_key(
+    output: &mut String,
+    tag: &TagDescriptor,
+    owner: &TagDescriptor,
+    key: &str,
+    occurrence: u32,
+    indent: &str,
+) -> Result<(), SkinError> {
+    let error = || {
+        SkinError::InvalidSource(format!(
+            "part key `{key}` cannot be expressed on `{}`",
+            owner.key
+        ))
+    };
+    let expected = canonical_descriptor_property(tag, key).ok_or_else(error)?;
+    let property = canonical_descriptor_property(owner, key)
+        .filter(|property| property.modes.contains(&BindingMode::Fixed))
+        .ok_or_else(error)?;
+    let supports = |kind: &str, literal: &str| match kind {
+        "RowKey" | "Any" | "Value" => true,
+        "Int" | "I64" => literal == "Int",
+        "u64" | "U64" => literal == "u64",
+        _ => kind == literal,
+    };
+    let literal = ["String", "u64", "Int"]
+        .into_iter()
+        .find(|literal| supports(&expected.kind, literal) && supports(&property.kind, literal))
+        .ok_or_else(error)?;
+    let value = match literal {
+        "String" => format!("\"part-{occurrence}\""),
+        "u64" => format!("{occurrence}u64"),
+        _ => occurrence.to_string(),
+    };
+    let _ = writeln!(output, "{indent}{key}: {value}");
+    Ok(())
 }

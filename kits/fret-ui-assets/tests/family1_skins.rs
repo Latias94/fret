@@ -31,9 +31,9 @@ import "@fret-ui/app/components/form.fret"
 import "@fret-ui/app/components/scroll_area.fret"
 import "@fret-ui/studio/themes/dark.fret" as studio
 import "@fret-ui/studio/components/split_panel.fret" as studio
-extern issue: String @host-path("issue")
+extern issue: String = "issue"
 state title: String = "Origin"
-action save() @host-action("save")
+action save() = "save"
 template Main {
     box {
         width: 350px
@@ -85,9 +85,9 @@ template Main {
 const INDEPENDENT: &str = r##"
 @fret(1)
 
-extern issue: String @host-path("issue")
+extern issue: String = "issue"
 state title: String = "Origin"
-action save() @host-action("save")
+action save() = "save"
 template Main {
     box {
         width: 350px
@@ -95,7 +95,7 @@ template Main {
         flex-direction: "column"
         gap: 10px
         form &form {
-            on-submit: save
+            on submit => emit save()
             flex-direction: "column"
             text &heading @part(label) {
                 value: "Project settings"

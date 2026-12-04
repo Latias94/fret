@@ -185,8 +185,8 @@ impl DroppedMounts {
 data_records! {
     [Clone, PartialEq, Eq] pub(crate) struct Extern {
         pub kind: ValueKind, pub read_only: bool, pub secret: bool,
-        pub codec: Option<crate::action_wire::NativeCodec>, pub nullable: bool,
-        pub linked: Option<crate::native::types::LinkedType>,
+        pub codec: Option<crate::action_wire::WireCodec>, pub nullable: bool,
+        pub linked: Option<crate::lowering::types::LinkedType>,
     }
     /// Work performed during one call to [`DataStore::flush`].
     [Default, Clone, Copy, PartialEq, Eq] pub struct FlushStats {
@@ -200,7 +200,7 @@ data_records! {
     [PartialEq] pub(crate) struct Computed { pub expr: Expr, pub max_string_bytes: usize, pub span: SourceSpan, pub authored: bool }
     [Clone, Default] pub(crate) struct PathState {
         computed: Option<Arc<Computed>>, revision: u64, rank: u32, origin: PathOrigin,
-        initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>, local_kind: Option<LocalKind>, local_type: Option<crate::native::types::LinkedType>,
+        initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>, local_kind: Option<LocalKind>, local_type: Option<crate::lowering::types::LinkedType>,
         state_default: Option<Arc<Expr>>, state_edited: bool, input_generation: u64, pub(crate) fault: Option<crate::expr::EvalFault>,
     }
     [] struct Binding {
@@ -287,7 +287,7 @@ pub(crate) enum StagedEvalError {
     StringLimit(usize),
     NonFinite,
     InexactUnsigned,
-    InvalidNativeOperand,
+    InvalidOperand,
     ListScanLimit,
     Arithmetic(crate::expr::EvalFault),
 }
@@ -881,7 +881,7 @@ impl DataStore {
         )
     }
 
-    /// Sets the shared GPU ceiling for restricted Native mounts in this store.
+    /// Sets the shared GPU ceiling for restricted mounts in this store.
     /// The host supplies their available capacity after accounting for its other leases.
     pub fn set_gpu_device_limits(
         &mut self,
@@ -1710,7 +1710,7 @@ impl DataStore {
             let Some(index) = self.state.interner.index(path) else { return; };
             if self.state.paths[index].local_kind != kind { self.touch(path); self.state.paths[index].local_kind = kind; }
         };
-        pub(crate) fn set_local_type(&mut self, path: PathId, ty: Option<crate::native::types::LinkedType>) -> () = {
+        pub(crate) fn set_local_type(&mut self, path: PathId, ty: Option<crate::lowering::types::LinkedType>) -> () = {
             let Some(index) = self.state.interner.index(path) else { return; };
             if self.state.paths[index].local_type != ty { self.touch(path); self.state.paths[index].local_type = ty; }
         };
@@ -1758,7 +1758,7 @@ impl DataStore {
         fn accepts(&self, path: PathId, kind: ValueKind) -> bool = self.slot(path).is_some_and(|slot|
             slot.extern_refs.as_ref().is_none_or(|(contract, _)| contract.linked.as_ref().map_or_else(|| contract.kind == kind || contract.nullable && kind == ValueKind::Null, |linked| linked.accepts_kind(kind)))
                 && slot.local_type.as_ref().map_or_else(|| slot.local_kind.is_none_or(|local| local.accepts(kind)), |ty| ty.accepts_kind(kind)));
-        fn extern_codec(&self, path: PathId) -> Option<crate::action_wire::NativeCodec> =
+        fn extern_codec(&self, path: PathId) -> Option<crate::action_wire::WireCodec> =
             self.slot(path)?.extern_refs.as_ref()?.0.codec;
         fn accepts_value(&self, path: PathId, value: &UiValue) -> bool = self.slot(path).is_some_and(|slot|
             slot.extern_refs.as_ref().is_none_or(|(contract, _)| contract.accepts_value(value))
@@ -3812,7 +3812,7 @@ impl StoreState {
         .map_err(|error| match error {
             EvalError::StringLimit => StagedEvalError::StringLimit(max_bytes),
             EvalError::InexactUnsigned => StagedEvalError::InexactUnsigned,
-            EvalError::InvalidNativeOperand => StagedEvalError::InvalidNativeOperand,
+            EvalError::InvalidOperand => StagedEvalError::InvalidOperand,
             EvalError::ListScanLimit => StagedEvalError::ListScanLimit,
             EvalError::Arithmetic(fault) => StagedEvalError::Arithmetic(fault),
         })

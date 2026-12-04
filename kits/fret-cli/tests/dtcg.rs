@@ -68,7 +68,7 @@ fn nested_groups_inherit_types_and_preserve_metadata_and_alias_tiers() {
 }
 
 #[test]
-fn primitive_types_use_native_literals_and_keep_their_dtcg_shape() {
+fn primitive_types_use_fret_literals_and_keep_their_dtcg_shape() {
     let tokens = json!({
         "black": { "$type": "color", "$value": { "colorSpace": "srgb", "components": [0, "none", 0] } },
         "legacy": { "$type": "color", "$value": "#129aAF" },
@@ -261,7 +261,7 @@ fn escaped_paths_root_tokens_and_whole_token_pointers_are_reversible() {
 }
 
 #[test]
-fn exports_native_quoted_and_annotated_values_from_selected_layers() {
+fn exports_fret_quoted_and_annotated_values_from_selected_layers() {
     let source = r#"@fret(1)
         @tokens { primitive.blue: #0011ff80; size: 12px; turns: 2; style-name: "solid"; }
         @tokens { size: 14; delay: 0.125s; label: "$size"; annotated-length: 2.5rem; }
@@ -499,7 +499,7 @@ fn imported_text_is_verbatim_in_the_store_and_hyphenated_paths_compile() {
     let source = assert_round_trip(&tokens);
     let source = format!(
         r#"{source}
-        template Main {{ box &sample {{ width: $(palette.gray-500) - 2; height: $(palette.size-2xl) + $(dtcg-x2d6e756d65726963); }} }}
+        template Main {{ box {{ key: "sample"; width: $(palette.gray-500) - 2; height: $(palette.size-2xl) + $(dtcg-x2d6e756d65726963); }} }}
     "#
     );
     let mut tree = UiTree::new();
@@ -764,7 +764,7 @@ fn a_red_edit_preserves_unmodified_components_alpha_and_exact_extension_numbers(
 }
 
 #[test]
-fn wide_gamut_and_linear_srgb_project_into_native_colors() {
+fn wide_gamut_and_linear_srgb_project_into_fret_colors() {
     let tokens = json!({
         "fallback": { "$type": "color", "$value": { "colorSpace": "display-p3", "components": [1, 0, 0], "hex": "#123456", "alpha": 0.25 } },
         "gamut": { "$type": "color", "$value": { "colorSpace": "display-p3", "components": [1, 0.4, 0.2] } },

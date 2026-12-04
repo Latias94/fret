@@ -107,9 +107,6 @@ fn capture_projection(tester: &FretTester, name: &str) {
 
 #[test]
 fn studio_property_projection_reveals_actions_without_retargeting_focus() {
-    let mut store = DataStore::new();
-    let selected = store.path("selected");
-    assert!(store.set(selected, false.into()));
     let mut ui = mount(
         "studio",
         "light",
@@ -117,14 +114,16 @@ fn studio_property_projection_reveals_actions_without_retargeting_focus() {
         @fret(1)
 
         import "@fret-ui/studio/components/property_row.fret"
-        action select_exposure(Value) @host-action("select_exposure")
-        action reset_exposure(Value) @host-action("reset_exposure")
-        action key_exposure(Value) @host-action("key_exposure")
+        action reset_exposure(String)
+        action key_exposure(String)
         "#,
         r#"
-        PropertyRow(label: "Exposure", selected: selected, overridden: true, on_reset: reset_exposure, on_keyframe: key_exposure, action_arg: "exposure") ...{ on-click: select_exposure; arg: "exposure"; } {
+        PropertyRow(label: "Exposure", overridden: true, can_reset: true, can_keyframe: true) {
+            on reset => emit reset_exposure("exposure")
+            on keyframe => emit key_exposure("exposure")
             slot control {
                 button &editor {
+                    key: "editor"
                     value: "Edit"
                     width: 70px
                     height: 22px
@@ -132,10 +131,11 @@ fn studio_property_projection_reveals_actions_without_retargeting_focus() {
             }
         }
         "#,
-        store,
+        DataStore::new(),
     );
     ui.pump(Duration::ZERO).unwrap();
     let editor = keyed(&ui, "editor");
+    let property = keyed(&ui, "property");
     let reset = keyed(&ui, "reset");
     let keyframe = keyed(&ui, "keyframe");
     let opacity =
@@ -163,14 +163,16 @@ fn studio_property_projection_reveals_actions_without_retargeting_focus() {
             })
             .collect::<Vec<_>>()
     };
-    assert!(ui.store.set(selected, true.into()));
+    ui.tree
+        .set_pseudo_state(property, PseudoState::SELECTED, true);
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(tap(&mut ui, reset), ["reset_exposure"]);
     assert_eq!(tap(&mut ui, keyframe), ["key_exposure"]);
-    assert!(ui.store.set(selected, false.into()));
+    ui.tree
+        .set_pseudo_state(property, PseudoState::SELECTED, false);
     ui.pump(Duration::ZERO).unwrap();
     ui.tree.set_focus(Some(editor));
-    let point = center(&ui, keyed(&ui, "property"));
+    let point = center(&ui, property);
     ui.dispatch(PointerPhase::Move([8.0, 0.0]).at(PointerId::Mouse, point));
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(opacity(&ui), [1.0; 2]);
@@ -179,10 +181,12 @@ fn studio_property_projection_reveals_actions_without_retargeting_focus() {
     ui.dispatch(InputEvent::PointerLeave {
         id: PointerId::Mouse,
     });
-    assert!(ui.store.set(selected, true.into()));
+    ui.tree
+        .set_pseudo_state(property, PseudoState::SELECTED, true);
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(opacity(&ui), [1.0; 2]);
-    assert!(ui.store.set(selected, false.into()));
+    ui.tree
+        .set_pseudo_state(property, PseudoState::SELECTED, false);
     key(&mut ui, KeyCode::Tab);
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.focused(), Some(reset));

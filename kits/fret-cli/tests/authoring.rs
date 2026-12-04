@@ -27,6 +27,129 @@ fn diagnostics(output: &Output) -> Vec<Value> {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[test]
+fn check_reports_damaged_sibling_and_transitive_imports_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("nested")).unwrap();
+    let first = "@fret(9)\n";
+    let second = "@fret(1)\nstyle (::part (option)) { opacity: 0.5 }\n";
+    for (path, source) in [
+        (
+            "entry.fret",
+            "@fret(1)\nimport \"first.fret\" as first\nimport \"nested/bridge.fret\" as bridge\nimport \"first.fret\" as again\n",
+        ),
+        ("first.fret", first),
+        ("nested/bridge.fret", "@fret(1)\nimport \"second.fret\"\n"),
+        ("nested/second.fret", second),
+    ] {
+        fs::write(root.join(path), source).unwrap();
+    }
+    let output = fret(root, &["check", "entry.fret", "--format=json"]);
+    assert!(!output.status.success());
+    let items = diagnostics(&output);
+    assert_eq!(items.len(), 2, "{items:?}");
+    for (item, (uri, code, source, marked)) in items.iter().zip([
+        (
+            "first.fret",
+            "syntax.unsupported-grammar-revision",
+            first,
+            "9",
+        ),
+        ("nested/second.fret", "syntax.invalid-selector", second, "("),
+    ]) {
+        assert_eq!(item["uri"], uri);
+        assert_eq!(item["code"], code);
+        assert_eq!(item["severity"], "error");
+        assert_eq!(item["version"], fret_tooling::sha256(source.as_bytes()));
+        let span = item["span"]["start"].as_u64().unwrap() as usize
+            ..item["span"]["end"].as_u64().unwrap() as usize;
+        assert_eq!(&source[span], marked);
+    }
+}
+
+#[test]
+fn check_preserves_loader_errors_after_a_damaged_import() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("damaged.fret"), "@fret(9)\n").unwrap();
+    fs::write(root.join("invalid-utf8.fret"), [0xff]).unwrap();
+    for (import, message) in [
+        ("missing.fret", "asset `missing.fret` not found"),
+        ("invalid-utf8.fret", "invalid utf-8 sequence"),
+        ("entry.fret", "import cycle"),
+    ] {
+        fs::write(
+            root.join("entry.fret"),
+            format!("@fret(1)\nimport \"damaged.fret\"\nimport \"{import}\"\n"),
+        )
+        .unwrap();
+        let output = fret(root, &["check", "entry.fret", "--format=json"]);
+        assert!(!output.status.success());
+        let items = diagnostics(&output);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(items.iter().any(|item| item["uri"] == "damaged.fret"
+            && item["code"] == "syntax.unsupported-grammar-revision"));
+        assert!(
+            items
+                .iter()
+                .any(|item| item["message"].as_str().unwrap().contains(message)),
+            "{items:?}"
+        );
+    }
+}
+
+#[test]
+fn check_keeps_loader_graph_limits_during_syntax_recovery() {
+    for (limit, count) in [("depth", 32), ("file", 256), ("projection", 512)] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("damaged.fret"), "@fret(9)\n").unwrap();
+        let mut entry = "@fret(1)\nimport \"damaged.fret\"\n".to_owned();
+        match limit {
+            "depth" => {
+                entry.push_str("import \"node0.fret\"\n");
+                for i in 0..count {
+                    fs::write(
+                        root.join(format!("node{i}.fret")),
+                        format!("@fret(1)\nimport \"node{}.fret\"\n", i + 1),
+                    )
+                    .unwrap();
+                }
+            }
+            "file" => {
+                for i in 0..count {
+                    fs::write(root.join(format!("node{i}.fret")), "@fret(1)\n").unwrap();
+                    entry.push_str(&format!("import \"node{i}.fret\"\n"));
+                }
+            }
+            "projection" => {
+                for i in 0..count {
+                    entry.push_str(&format!("import \"damaged.fret\" as alias{i}\n"));
+                }
+            }
+            _ => unreachable!(),
+        }
+        fs::write(root.join("entry.fret"), entry).unwrap();
+        let output = fret(root, &["check", "entry.fret", "--format=json"]);
+        assert!(!output.status.success());
+        let items = diagnostics(&output);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(
+            items
+                .iter()
+                .any(|item| item["code"] == "syntax.unsupported-grammar-revision")
+        );
+        assert!(
+            items.iter().any(|item| item["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("import {limit}"))),
+            "{items:?}"
+        );
+    }
+}
+
 fn minimal_skin(docs: &str) -> Option<&str> {
     let (_, block) = docs.split_once("## Minimal Skin\n\n```fret\n")?;
     block.split_once("```").map(|(source, _)| source)
@@ -101,7 +224,7 @@ fn fix_leaves_the_original_source_when_the_candidate_does_not_compile() {
 }
 
 #[test]
-fn native_errors_and_property_hints_do_not_rewrite_source() {
+fn syntax_errors_and_property_hints_do_not_rewrite_source() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
     for (text, code, hints) in [
@@ -131,7 +254,7 @@ fn native_errors_and_property_hints_do_not_rewrite_source() {
             &[],
         ),
         (
-            "@fret(1)\n\ntemplate Entry {\n    text {\n        font-siz: 10\n    }\n}\n",
+            "@fret(1)\n\ntemplate Entry {\n    text {\n        font-siz: \"not a length\"\n    }\n}\n",
             "E021_UNKNOWN_PROP",
             &["did you mean `font-size`?"],
         ),
@@ -157,6 +280,25 @@ fn native_errors_and_property_hints_do_not_rewrite_source() {
 }
 
 #[test]
+fn check_and_fmt_report_the_same_unsupported_revision_code() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("entry.fret");
+    let source = "@fret(999999999999999999999999)\nfuture [item { here }]\n";
+    fs::write(&path, source).unwrap();
+    let code = "syntax.unsupported-grammar-revision";
+
+    let checked = fret(temp.path(), &["check", "entry.fret", "--format=json"]);
+    assert!(!checked.status.success());
+    let items = diagnostics(&checked);
+    assert!(items.iter().any(|item| item["code"] == code), "{items:?}");
+
+    let formatted = fret(temp.path(), &["fmt", "entry.fret"]);
+    assert!(!formatted.status.success());
+    assert!(String::from_utf8_lossy(&formatted.stderr).contains(code));
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
 fn skin_lints_use_the_controller_contract_and_keep_working_drag_editors() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
@@ -177,7 +319,7 @@ template Entry {
         drag_number { text &plain_text @part(input); }
     }
 }
-action close_tab(Value) @host-action("close-tab")
+action close_tab(Value) = "close-tab"
 "#,
     )
     .unwrap();
@@ -280,7 +422,7 @@ fn tree_row_rename_reports_a_write_bound_editor() {
     let path = temp.path().join("entry.fret");
     let source = r#"@fret(1)
 
-extern caption: String @host-path("caption")
+extern caption: String = "caption"
 template Row {
     box @part(item) {
         text_input @part(input) {
@@ -293,7 +435,7 @@ template Entry {
         row-template: "Row"
         scroll_view {
             scroll-axis: "vertical"
-            host_slot &rows @part(content)
+            host_slot &rows @part(content) { key: "rows" }
         }
     }
 }
@@ -326,7 +468,7 @@ template Entry {
 fn docs_and_fmt_use_the_compiler_contract() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("entry.fret");
-    fs::write(&path, "// authored\n@fret(1)\nextern name: String @host-path(\"name\") @read-only()\ntemplate Entry { text { value: name; } /* keep */ }\n").unwrap();
+    fs::write(&path, "// authored\n@fret(1)\nextern readonly name: String\ntemplate Entry { text { value: name; } /* keep */ }\n").unwrap();
     assert!(
         !fret(temp.path(), &["fmt", "entry.fret", "--check"])
             .status
@@ -340,7 +482,7 @@ fn docs_and_fmt_use_the_compiler_contract() {
     assert_success(&docs);
     assert_eq!(
         String::from_utf8_lossy(&docs.stdout),
-        "extern name: string (read-only)\n"
+        "extern name: String (read-only)\n"
     );
     let docs = fret(temp.path(), &["docs", "select"]);
     assert_success(&docs);

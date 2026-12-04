@@ -1,5 +1,8 @@
 @fret(1)
 
+@style-facts {
+    variant: String
+}
 @tokens {
     primary: #282830
 }
@@ -13,13 +16,12 @@ layer components {
         bg: $(primary)
     }
 }
-action panel_open() @host-action("panel.open")
+action panel_open() = "panel.open"
 export template Panel {
     param label: String = "Open"
-    button {
+    button @fact(variant, "outline") {
         value: label
         class: "panel"
-        variant: "outline"
         on click => emit panel_open()
         @cue(click, "panel-open.ogg")
     }

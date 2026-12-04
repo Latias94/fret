@@ -80,13 +80,13 @@ template ControlledTest {
 template AutomaticTest {
     tabs &automatic {
         value: tab_selection
-        on-change: select
+        on change(value) => emit select(value)
         box @part(strip) {
             box &tab_a @part(tab) {
                 item-key: "a"
                 width: 80px
                 height: 24px
-                on-click: close
+                on click => emit close("a")
             }
             box &tab_b @part(tab) {
                 item-key: "b"
@@ -98,7 +98,7 @@ template AutomaticTest {
                 width: 80px
                 height: 24px
                 forward-focus: "#destination"
-                on-click: close
+                on click => emit close("c")
                 button &destination {
                     value: "Destination"
                     width: 80px
@@ -211,7 +211,7 @@ template TabsTest {
             value <=> tab_selection
             activation: "manual"
             orientation: "vertical"
-            on-close: close
+            on close(value) => emit close(value)
             box &tabs_list @part(strip) {
                 flex-direction: "column"
                 text &tab_a @part(tab) {
@@ -323,8 +323,7 @@ template ButtonsTest {
                 value: "Save"
                 width: 96px
                 height: 36px
-                on-press: press_payload
-                arg: "save"
+                on press => emit press_payload("save")
             }
         }
         hold_button {
@@ -333,8 +332,7 @@ template ButtonsTest {
                 height: 42px
                 width: 110px
                 aria-label: "Commit"
-                on-press: press_payload
-                arg: "commit"
+                on press => emit press_payload("commit")
                 box {
                     align-items: "center"
                     text &caption {
@@ -440,26 +438,26 @@ template ChoicesTest {
 
 const CONTRACT: &str = r#"
 
-extern rows: List<Value> @host-path("rows")
-extern dock_rows: List<Value> @host-path("dock_rows")
+extern rows: List<Value> = "rows"
+extern dock_rows: List<Value> = "dock_rows"
 state accordion_value: Value = "c"
 state button_action: Value = "press"
-extern expanded: List<Value> @host-path("expanded")
-extern multiple: Bool @host-path("multiple")
-extern tab_selection: String @host-path("tab_selection")
-extern first_key: String @host-path("first_key")
-extern middle: Bool @host-path("middle")
-extern blocked: Bool @host-path("blocked")
-extern radio_selection: String @host-path("radio_selection")
-extern initial_checks: List<Value> @host-path("initial_checks")
+extern expanded: List<Value> = "expanded"
+extern multiple: Bool = "multiple"
+extern tab_selection: String = "tab_selection"
+extern first_key: String = "first_key"
+extern middle: Bool = "middle"
+extern blocked: Bool = "blocked"
+extern radio_selection: String = "radio_selection"
+extern initial_checks: List<Value> = "initial_checks"
 state disclosure_open: Bool = false
 state pressed: Bool = false
 state toggles: String = "a"
 state checked: Value = null
 state checks: Value = initial_checks
-action press_payload(Value) @host-action("press")
-action close(Value) @host-action("close")
-action select(Value) @host-action("select")
+action press_payload(Value) = "press"
+action close(Value) = "close"
+action select(Value) = "select"
 "#;
 
 fn mount(source: &str, template: &str) -> FretTester {

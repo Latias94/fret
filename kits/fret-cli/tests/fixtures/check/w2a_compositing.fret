@@ -1,9 +1,9 @@
 @fret(1)
 
-extern graphics_slot: Int @host-path("graphics.slot")
-extern graphics_clip: String @host-path("graphics.clip")
-extern graphics_fit: String @host-path("graphics.fit")
-extern graphics_depth: Length @host-path("graphics.depth")
+extern graphics_slot: Int = "graphics.slot"
+extern graphics_clip: String = "graphics.clip"
+extern graphics_fit: String = "graphics.fit"
+extern graphics_depth: Length = "graphics.depth"
 keyframes lean {
     from {
         skew-x: 0
@@ -30,8 +30,8 @@ style (.projected) {
 template Preview {
     param slot_id: Int
     param mask: String
-    param ...rest: Props
-    render_slot &external ...rest {
+    render_slot {
+        key: "external"
         id: slot_id
         clip-path: mask
     }
@@ -58,5 +58,5 @@ template Main {
         id: 4294967295
     }
     Preview &preview(slot_id: graphics_slot, mask: graphics_clip)
-    host_slot &overlay
+    host_slot &overlay { key: "overlay" }
 }

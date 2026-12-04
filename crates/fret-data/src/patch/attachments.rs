@@ -71,7 +71,7 @@ impl Topology {
         claims: &mut FxHashSet<(SourceSpan, &'a str)>,
     ) -> Parsed<()> {
         let mut declared = VisibleHandles::default();
-        for (node, _) in crate::native::types::block_handles(nodes) {
+        for (node, _) in crate::lowering::types::block_handles(nodes) {
             let handle = node.text("@handle").expect("collected handle");
             declared
                 .entry(handle)

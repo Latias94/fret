@@ -1,9 +1,9 @@
 @fret(1)
 
-extern pos: Vec3 @host-path("pos")
-extern pos_x: Int @host-path("pos.x")
-extern locked: Vec2 @host-path("locked") @read-only()
-extern initial: Vec2 @host-path("initial")
+extern pos: Vec3 = "pos"
+extern pos_x: Int = "pos.x"
+extern readonly locked: Vec2 = "locked"
+extern initial: Vec2 = "initial"
 @tokens {
     caption: "base"
 }
@@ -31,9 +31,10 @@ template Switch {
 template A {
     state choice: Int = 1
     state pos: Vec2 = initial
-    state on_hit: Action<Value> = null
+    state on_hit: Action<Value>? = null
     state host_only: Int = 4
     text &a {
+        key: "a"
         value: choice
     }
     text {
@@ -43,6 +44,7 @@ template A {
 template B {
     state choice: Int = 2
     text &b {
+        key: "b"
         value: choice
     }
 }
@@ -76,6 +78,7 @@ export template Main {
             width: $(env.vw)
         }
         text &named @theme(apply: "banner") {
+            key: "named"
             value: $(caption)
         }
         box {

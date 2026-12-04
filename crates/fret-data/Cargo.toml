@@ -8,9 +8,9 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 documentation = "https://docs.rs/fret-data"
-keywords = ["ui", "kdl", "declarative", "data-binding"]
+keywords = ["ui", "declarative", "data-binding"]
 categories = ["gui", "game-development"]
-description = "Declarative .fret KDL asset parser, PathId reactive DataStore, CompiledExpr, and UiSchema reflection bridge."
+description = "Declarative .fret asset compiler, PathId reactive DataStore, CompiledExpr, and UiSchema reflection bridge."
 exclude = ["/tests/"]
 
 [lints]

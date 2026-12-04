@@ -461,10 +461,12 @@ template Main {
         height: 96px
         flex-direction: "column"
         host_slot &curve {
+            key: "curve"
             width: 96px
             height: 64px
         }
         button &peer {
+            key: "peer"
             label: "Peer"
             width: 96px
             height: 24px

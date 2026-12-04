@@ -100,7 +100,7 @@ impl Kind {
 
                 import "@fret-ui/{package}/index.fret" as official
                 import "@fret-ui/{package}/themes/dark.fret"
-                extern options: List<Value> @host-path("options")
+                extern options: List<Value> = "options"
                 template Main {{
                     state selected: String = ""
                     state query: String = ""
@@ -110,6 +110,7 @@ impl Kind {
                         height: 100%
                         official::{template} &widget({params})
                         button &after {{
+                            key: "after"
                             value: "After"
                             height: 24px
                         }}
@@ -120,27 +121,32 @@ impl Kind {
         }
         let rows = r#"
         text &first @part(option) {
+            key: "first"
             value: "Aster"
             height: 24px
         }
         text &blocked @part(option) {
+            key: "blocked"
             value: "Birch"
             disabled: true
             height: 24px
         }
         text &last @part(option) {
+            key: "last"
             value: "Cedar"
             height: 24px
         }
         "#;
         let input = r#"
         text_input &search @part(input) {
+            key: "search"
             height: 24px
             width: 140px
         }
         "#;
         let trigger = r#"
         box &launcher @part(trigger) {
+            key: "launcher"
             height: 24px
             width: 140px
         }
@@ -149,6 +155,7 @@ impl Kind {
             Self::Listbox if official => format!(
                 r#"
                 listbox &custom_list {{
+                    key: "custom_list"
                     box @part(content) {{
                         flex-direction: "column"
                         {rows}
@@ -159,6 +166,7 @@ impl Kind {
             Self::Listbox => format!(
                 r#"
             listbox &custom_list {{
+                key: "custom_list"
                 flex-direction: "column"
                 {rows}
             }}
@@ -235,6 +243,7 @@ impl Kind {
                     flex-direction: "column"
                     {control}
                     button &after {{
+                        key: "after"
                         value: "After"
                         height: 24px
                     }}

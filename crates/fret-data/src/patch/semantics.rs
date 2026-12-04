@@ -171,25 +171,17 @@ impl VisualLink {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        use fret_core::PseudoState as P;
         let mut terms = text.split_ascii_whitespace();
         let source = terms
             .next()?
             .strip_prefix('#')
             .filter(|id| !id.is_empty())?;
-        let mut states = P::empty();
+        let mut states = fret_core::PseudoState::empty();
         for name in terms {
-            states |= match name {
-                "hover" => P::HOVERED,
-                "focus-within" => P::FOCUS_WITHIN,
-                "focus-visible-within" => P::FOCUS_VISIBLE_WITHIN,
-                "selected" => P::SELECTED,
-                "open" => P::OPEN,
-                "invalid" => P::INVALID,
-                "disabled" => P::DISABLED,
-                "active" => P::ACTIVE,
-                _ => return None,
-            };
+            let (_, state) = crate::schema::VISUAL_PROJECTION_STATES
+                .iter()
+                .find(|(key, _)| *key == name)?;
+            states |= *state;
         }
         (!states.is_empty()).then(|| Self {
             source: source.into(),

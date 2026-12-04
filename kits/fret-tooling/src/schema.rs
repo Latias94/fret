@@ -158,10 +158,11 @@ impl ProjectSchema {
             general_props,
             patterned_props: PATTERNED_PROPS
                 .iter()
+                .filter(|spec| spec.name != "on-*")
                 .map(|spec| property("", *spec))
                 .collect(),
             tags: tags.into_values().collect(),
-            expressions: crate::docs::expression_docs(),
+            expressions: crate::project_docs::expression_docs(),
             semantic_tokens: &crate::SEMANTIC_TOKENS,
             externs: BTreeMap::new(),
             templates: BTreeMap::new(),
@@ -181,7 +182,7 @@ impl ProjectSchema {
             let Some(name) = node.arg(0).and_then(BlueprintEntry::as_str) else {
                 continue;
             };
-            let Some(kind) = node.arg(1).and_then(BlueprintEntry::as_str) else {
+            let Some(kind) = node.prop("@type").and_then(BlueprintEntry::as_str) else {
                 continue;
             };
             let read = manifest
@@ -459,9 +460,8 @@ pub(crate) fn template_entry(
         .map(|param| {
             json!({
                 "name": param.arg(0).and_then(BlueprintEntry::as_str),
-                "type": param.prop("type").and_then(BlueprintEntry::as_str),
-                "default": param.arg(1).or_else(|| param.prop("default"))
-                    .map(|entry| entry_value(blueprint, entry)),
+                "type": param.prop("@type").and_then(BlueprintEntry::as_str),
+                "default": param.arg(1).map(|entry| entry_value(blueprint, entry)),
             })
         })
         .collect();
@@ -477,7 +477,7 @@ fn collect_slots<'a>(nodes: &'a [BlueprintNode], slots: &mut BTreeSet<&'a str>) 
     for node in nodes {
         if let Some(name) = match node.tag.as_str() {
             "slot" => node.arg(0),
-            "host_slot" => node.prop("id"),
+            "host_slot" => node.prop("key"),
             _ => None,
         }
         .and_then(BlueprintEntry::as_str)
@@ -530,15 +530,12 @@ pub(crate) fn entry_value(blueprint: &UiBlueprint, entry: &BlueprintEntry) -> Va
             };
             ("literal", value)
         }
-        PropExpr::Expression(value) | PropExpr::NativeExpression(value) => {
-            ("expression", json!(value.as_str()))
-        }
-        PropExpr::Binding(value) => ("binding", json!(value.as_str())),
+        PropExpr::Expression(value) => ("expression", json!(value.as_str())),
+        PropExpr::WriteTarget(value) => ("binding", json!(value.as_str())),
         PropExpr::Token(value) => (
             "token",
             json!(blueprint.canonical_token(entry.span.file_id, value)),
         ),
-        PropExpr::Localize(value) => ("localize", json!(value.as_str())),
         PropExpr::Asset(value) => ("asset", json!(value.as_str())),
     };
     json!({"kind": result.0, "value": result.1, "annotation": entry.annotation.as_deref()})

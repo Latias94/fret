@@ -26,16 +26,25 @@ The host provides content, viewport dimensions, scroll offsets, and the visual s
 | `sticky-headers` | `Bool` | Enables responsive category push-off. Defaults to `true`. |
 | `anchor-end` | `Bool` | Follows the vertical end during extent changes when already at the end. Defaults to `false`. |
 
-```kdl
+```fret
+@fret(1)
+
 template AssetGrid {
-    data_grid id=assets class=asset-grid tile-width=96 tile-height=80 header-height=24 clip-children=#true focusable=#true {
-        slot "default"
+    data_grid {
+        key: "assets"
+        class: "asset-grid"
+        tile-width: 96px
+        tile-height: 80px
+        header-height: 24px
+        clip-children: true
+        focusable: true
+        slot default
     }
 }
 ```
 
 Configure the viewport size on the skin's box and give an empty drop target
-`pointer-filter=pass`. Use `GridMounts::get_mut` with its `NodeId`, then call
+`pointer-filter: "pass"`. Use `GridMounts::get_mut` with its `NodeId`, then call
 `Grid::set_sections` with `GridSection` values for the asset list. Each section
 can carry a `GridCategory { key, label }`. Use `Grid::insert_cell` for matrix items.
 Items and categories use the shared `RowKey`; for example, use `"oak".into()`

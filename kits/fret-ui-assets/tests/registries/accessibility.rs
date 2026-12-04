@@ -377,14 +377,14 @@ fn progress_and_alerts_publish_numeric_values_and_explicit_live_priority() {
         box {
             flex-direction: "column"
             ProgressBar(label: "Export", value: progress)
-            Alert(title: "Export rejected", tone: "danger") ...{ test-id: "danger"; }
-            Alert(title: "Export queued", tone: "info") ...{ test-id: "info"; }
+            Alert(title: "Export rejected", tone: "danger")
+            Alert(title: "Export queued", tone: "info")
         }
         "#,
     );
     let bar = one(&ui, Finder::Key("progress_bar"));
-    let danger = one(&ui, Finder::TestId("danger"));
-    let info = one(&ui, Finder::TestId("info"));
+    let danger = one(&ui, Finder::Role(SemanticsRole::Alert));
+    let info = one(&ui, Finder::Role(SemanticsRole::Status));
     let mut a11y = bridge();
     let update = project(&mut a11y, &ui);
     let determinate = published(&update, &ui, bar);

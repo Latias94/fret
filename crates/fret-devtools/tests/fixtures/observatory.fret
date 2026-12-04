@@ -99,7 +99,7 @@ template Observatory {
                 key: "reset_state"
                 value: "Hard Reset State"
                 on click => emit fret_devtools_hard_reset_state();
-                disabled: !elements.can_reset_state
+                disabled: elements.can_reset_state != true
             }
             host_slot &visible_rows @part(element-rows) {
                 key: "visible_rows"
@@ -160,7 +160,7 @@ template Observatory {
         box @part(perf) {
             text &timing_status {
                 key: "timing_status"
-                value: perf.available ? "Timing available" : "Timing unavailable"
+                value: perf.available == true ? "Timing available" : "Timing unavailable"
             }
             box @part(perf-plot) {
                 width: 180px

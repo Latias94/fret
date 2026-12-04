@@ -69,6 +69,7 @@ fn surface_routes_the_same_delta_to_tables_and_grids() {
 template Main {
     if (visible) {
         data_table &table {
+            key: "table"
             row-height: height
             width: 120px
             height: 60px
@@ -164,6 +165,7 @@ fn table_row_height_catches_up_when_a_later_mount_reveals_its_host_slot() {
 
 template Parent {
     host_slot &table {
+        key: "table"
         display: display
     }
 }

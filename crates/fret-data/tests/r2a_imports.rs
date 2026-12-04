@@ -1,7 +1,7 @@
 use fret_core::UiTree;
 use fret_data::asset::{
     AssetBytes, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider, PackageRoots,
-    load_native_blueprint,
+    load_blueprint,
 };
 use fret_data::patch::mount_blueprint;
 use fret_data::{DataStore, UiBlueprint};
@@ -17,7 +17,7 @@ fn catalog(roots: PackageRoots, files: &[(&str, &'static str)]) -> MemoryAssetPr
 }
 
 fn root(provider: &mut MemoryAssetProvider) -> UiBlueprint {
-    let result = load_native_blueprint(provider, &AssetUri::new("root.fret").unwrap()).unwrap();
+    let result = load_blueprint(provider, &AssetUri::new("root.fret").unwrap()).unwrap();
     let LoadOutcome::Ready(blueprint) = result else {
         panic!("expected ready source graph");
     };
@@ -59,7 +59,7 @@ template Main { ui::style::Button; box { key: "painted"; class: "leaf"; } }
     assert_eq!(leaf.namespace, "ui::style");
     assert_eq!(leaf.uri.as_str(), "leaf.fret");
     for (dep, exported) in blueprint.dependencies.iter().zip([false, true, true]) {
-        assert_eq!(dep.native.as_ref().unwrap().imports[0].exported, exported);
+        assert_eq!(dep.projection.imports[0].exported, exported);
     }
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -130,7 +130,7 @@ fn public_conflicts_report_both_definitions_after_deduplicating_a_diamond() {
             AssetBytes::Static(b"@fret(1)\nexport import \"other.fret\"\n"),
         )
         .unwrap();
-    let error = load_native_blueprint(&mut provider, &uri).unwrap_err();
+    let error = load_blueprint(&mut provider, &uri).unwrap_err();
     assert_eq!(error.message, "ambiguous imported template `Button`");
     assert_eq!(error.diagnostics[0].uri.as_deref(), Some("other.fret"));
     assert_eq!(error.diagnostics[1].uri.as_deref(), Some("leaf.fret"));
@@ -161,8 +161,7 @@ fn public_aliases_are_unique_even_for_disjoint_symbols() {
             ("right.fret", "@fret(1)\nexport template Right {}\n"),
         ],
     );
-    let error =
-        load_native_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap()).unwrap_err();
+    let error = load_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap()).unwrap_err();
     assert_eq!(error.message, "ambiguous import alias `ui`");
     assert_eq!(error.diagnostics.len(), 2);
 }
@@ -184,8 +183,7 @@ fn enum_and_struct_exports_share_a_type_namespace() {
             ),
         ],
     );
-    let error =
-        load_native_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap()).unwrap_err();
+    let error = load_blueprint(&mut provider, &AssetUri::new("root.fret").unwrap()).unwrap_err();
     assert_eq!(error.message, "ambiguous imported type `Mode`");
     assert_eq!(error.diagnostics[0].uri.as_deref(), Some("right.fret"));
     assert_eq!(error.diagnostics[1].uri.as_deref(), Some("left.fret"));
@@ -212,7 +210,7 @@ fn injected_library_role_validates_effective_public_layers() {
         ("@fret(1)\nexport style (.x) { opacity: 0.5; }\n", false),
     ] {
         let mut provider = catalog(roots.clone(), &[(uri.as_str(), source)]);
-        let result = load_native_blueprint(&mut provider, &uri);
+        let result = load_blueprint(&mut provider, &uri);
         if rejected {
             let error = result.unwrap_err();
             assert!(error.message.contains("`overrides`"));
@@ -242,7 +240,7 @@ fn library_role_survives_provider_composition_and_checks_barrel_exports() {
         )],
     );
     let mut provider = CompositeAssetProvider::new(primary, fallback).unwrap();
-    let error = load_native_blueprint(
+    let error = load_blueprint(
         &mut provider,
         &AssetUri::new("@library/index.fret").unwrap(),
     )

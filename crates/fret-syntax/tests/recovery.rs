@@ -529,7 +529,7 @@ fn adversarial_nested_blocks_and_expression_spines() {
 
 #[test]
 fn malformed_syntax_mutations_are_bounded_and_lossless() {
-    // Generated valid UTF-8, including characters invalid in native syntax.
+    // Generated valid UTF-8, including characters invalid in Fret syntax.
     let symbols = [
         "a", "\r", "\n", "😀", "中", "\"", "\\", "{", "}", "[", "]", "(", ")", "?", ":", "-", "@",
         "/", "*", "#", "f\"", "r#\"", "$(", "...", "1e-", "&", "\u{202e}",

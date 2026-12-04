@@ -1,7 +1,7 @@
 @fret(1)
 
-action icon_click(Value) @host-action("icon.click")
-extern host_size: Int @host-path("host.size")
+action icon_click(Value) = "icon.click"
+extern host_size: Int = "host.size"
 template Icon {
     param size: Number = 16
     button {

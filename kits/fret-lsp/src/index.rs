@@ -4,22 +4,26 @@ use fret_data::{
     asset::{AssetRef, AssetUri, PackageRoots},
     schema::DescriptorCatalog,
 };
+use fret_syntax::SyntaxKind as K;
 use fret_tooling::{
     ByteSpan, Source,
-    native::{
-        NativeDocumentIndex,
-        catalog::TagScope,
-        semantic::{
-            NativeProjection, NativeReference, NativeReferenceKind as Ref, NativeSymbol,
-            NativeSymbolKind as Symbol,
-        },
+    catalog::TagScope,
+    semantic::{
+        DocumentIndex, Projection, Reference, ReferenceKind as Ref, Symbol as Declaration,
+        SymbolKind as Symbol,
     },
 };
+
+use crate::syntax::{ancestors, context};
+
+// Apply the asset loader's projection and depth bounds to recovering documents.
+const MAX_IMPORT_DEPTH: usize = 32;
+const MAX_IMPORT_PROJECTIONS: usize = 512;
 
 #[derive(Debug)]
 struct Document {
     source: Source,
-    index: NativeDocumentIndex,
+    index: DocumentIndex,
     imports: Vec<(AssetUri, ByteSpan)>,
 }
 
@@ -49,13 +53,22 @@ impl Index {
         Some(&self.documents.get(uri)?.source)
     }
 
-    pub(crate) fn native(&self, uri: &AssetUri) -> Option<&NativeDocumentIndex> {
+    pub(crate) fn semantic(&self, uri: &AssetUri) -> Option<&DocumentIndex> {
+        let index = self.document(uri)?;
+        (index.parse().revision() == Some("1")).then_some(index)
+    }
+
+    pub(crate) fn document(&self, uri: &AssetUri) -> Option<&DocumentIndex> {
         Some(&self.documents.get(uri)?.index)
     }
 
     pub(crate) fn insert(&mut self, uri: AssetUri, source: Source) {
         self.remove(&uri);
-        let index = NativeDocumentIndex::new(uri.as_str(), source.text());
+        let mut tree = fret_syntax::parse(source.text());
+        if tree.revision() != Some("1") {
+            tree = fret_syntax::index_token_tree(source.text());
+        }
+        let index = DocumentIndex::from_parse(uri.as_str(), tree);
         let imports: Vec<_> = index
             .imports()
             .iter()
@@ -161,71 +174,94 @@ impl Index {
 
     pub(crate) fn visible_imports<'a>(
         &'a self,
-        uri: &'a AssetUri,
+        uri: &AssetUri,
         byte: usize,
-    ) -> impl Iterator<Item = (Option<&'a str>, &'a NativeDocumentIndex)> {
-        self.native(uri).into_iter().flat_map(move |index| {
-            index.imports().iter().filter_map(move |import| {
-                if !hits(import.scope, byte) {
-                    return None;
-                }
-                let target = self.resolve(uri, &import.path)?;
-                Some((import.alias.as_deref(), self.native(&target)?))
+    ) -> Vec<(Option<String>, &'a DocumentIndex)> {
+        let Some(root) = self.semantic(uri) else {
+            return Vec::new();
+        };
+        let mut pending: Vec<_> = root
+            .imports()
+            .iter()
+            .rev()
+            .filter(|import| hits(import.scope, byte))
+            .filter_map(|import| {
+                Some((
+                    self.resolve(uri, &import.path)?,
+                    import.alias.clone(),
+                    vec![uri.clone()],
+                ))
             })
-        })
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut visible = Vec::new();
+        while let Some((uri, prefix, mut path)) = pending.pop() {
+            if visible.len() == MAX_IMPORT_PROJECTIONS {
+                break;
+            }
+            if path.len() == MAX_IMPORT_DEPTH
+                || path.contains(&uri)
+                || !seen.insert((uri.clone(), prefix.clone()))
+            {
+                continue;
+            }
+            let Some(index) = self.semantic(&uri) else {
+                continue;
+            };
+            path.push(uri.clone());
+            visible.push((prefix.clone(), index));
+            pending.extend(index.imports().iter().rev().filter_map(|import| {
+                let head = context(index, import.span.bytes.start);
+                let declaration = ancestors(&head).find(|node| node.kind() == K::Import)?;
+                crate::syntax::has_export(declaration).then_some(())?;
+                let target = self.resolve(&uri, &import.path)?;
+                let alias = crate::syntax::identifiers(declaration)
+                    .skip_while(|token| token.text() != "as")
+                    .nth(1)
+                    .map(|token| token.text().to_owned());
+                let prefix = match (&prefix, &alias) {
+                    (Some(parent), Some(alias)) => Some(format!("{parent}::{alias}")),
+                    (None, alias) | (alias, None) => alias.clone(),
+                };
+                Some((target, prefix, path.clone()))
+            }));
+        }
+        visible
     }
 
-    pub(crate) fn projection(&self, uri: &AssetUri) -> Option<NativeProjection<'_>> {
-        let index = self.native(uri)?;
+    pub(crate) fn projection(&self, uri: &AssetUri) -> Option<Projection<'_>> {
+        let index = self.document(uri)?;
         let imports = index
             .imports()
             .iter()
             .filter_map(|import| {
                 let target = self.resolve(uri, &import.path)?;
-                let target = self.native(&target)?;
+                let target = self.document(&target)?;
                 Some((import.path.clone(), target.uri().to_owned()))
             })
             .collect();
-        Some(NativeProjection { index, imports })
+        Some(Projection { index, imports })
     }
 
-    pub(crate) fn projections(&self) -> impl Iterator<Item = (&AssetUri, NativeProjection<'_>)> {
+    pub(crate) fn projections(&self) -> impl Iterator<Item = (&AssetUri, Projection<'_>)> {
         self.documents
             .keys()
+            .filter(|uri| self.semantic(uri).is_some())
             .filter_map(|uri| Some((uri, self.projection(uri)?)))
     }
 
     pub(crate) fn scope(&self, uri: &AssetUri, catalog: &DescriptorCatalog) -> TagScope {
-        let mut scope = TagScope {
-            package: uri.package_id().unwrap_or_default().to_owned(),
-            ..TagScope::default()
-        };
-        if let Some(index) = self.native(uri) {
-            for import in index.imports() {
-                let Some(target) = self.resolve(uri, &import.path) else {
-                    continue;
-                };
-                let Some(package) = target.package_id() else {
-                    continue;
-                };
-                if !catalog.iter().any(|tag| tag.package == package) {
-                    continue;
-                }
-                scope
-                    .import_packages
-                    .insert(import.path.clone(), package.to_owned());
-                if let Some(alias) = &import.alias {
-                    scope.aliases.insert(alias.clone(), package.to_owned());
-                } else if !scope.imports.iter().any(|item| item == package) {
-                    scope.imports.push(package.to_owned());
-                }
-            }
-        }
-        scope
+        self.semantic(uri).map_or_else(
+            || TagScope {
+                package: uri.package_id().unwrap_or_default().to_owned(),
+                ..TagScope::default()
+            },
+            |index| TagScope::for_document(index, catalog, |path| self.resolve(uri, path)),
+        )
     }
 
     pub(crate) fn site(&self, uri: &AssetUri, byte: usize) -> Option<(&str, ByteSpan)> {
-        let index = self.native(uri)?;
+        let index = self.semantic(uri)?;
         index
             .symbols()
             .iter()
@@ -296,8 +332,8 @@ impl Index {
         result
     }
 
-    fn symbol_at(&self, uri: &AssetUri, byte: usize) -> Option<Location> {
-        let index = self.native(uri)?;
+    pub(crate) fn symbol_at(&self, uri: &AssetUri, byte: usize) -> Option<Location> {
+        let index = self.semantic(uri)?;
         if let Some(symbol) = index
             .symbols()
             .iter()
@@ -314,8 +350,8 @@ impl Index {
         )
     }
 
-    fn resolve_symbol(&self, uri: &AssetUri, reference: &NativeReference) -> Option<Location> {
-        let doc = self.native(uri)?;
+    fn resolve_symbol(&self, uri: &AssetUri, reference: &Reference) -> Option<Location> {
+        let doc = self.semantic(uri)?;
         let byte = reference.span.bytes.start;
         if reference.kind == Ref::Param {
             let (_, invocation) = doc
@@ -333,7 +369,7 @@ impl Index {
                 })
                 .min_by_key(|(width, _)| *width)?;
             let target = self.resolve_symbol(uri, invocation)?;
-            let index = self.native(&target.uri)?;
+            let index = self.semantic(&target.uri)?;
             let template = index.symbols().iter().find(|symbol| {
                 symbol.kind == Symbol::Template && symbol.span.bytes == target.span
             })?;
@@ -348,7 +384,7 @@ impl Index {
                 .is_none()
                 .then(|| location(&target.uri, param.span.bytes));
         }
-        let matches = |symbol: &&NativeSymbol| {
+        let matches = |symbol: &&Declaration| {
             symbol.name == reference.name && matches_role(reference.kind, symbol.kind)
         };
         if reference.qualifier.is_none() {
@@ -359,7 +395,7 @@ impl Index {
                 .filter(|symbol| hits(symbol.scope, byte));
             if let Some(first) = candidates.next() {
                 let (best, unique) = candidates.fold((first, true), |(best, unique), next| {
-                    let width = |symbol: &NativeSymbol| symbol.scope.end - symbol.scope.start;
+                    let width = |symbol: &Declaration| symbol.scope.end - symbol.scope.start;
                     match width(next).cmp(&width(best)) {
                         std::cmp::Ordering::Less => (next, true),
                         std::cmp::Ordering::Equal => (best, false),
@@ -370,22 +406,16 @@ impl Index {
             }
         }
         let mut result = None;
-        for import in doc
-            .imports()
-            .iter()
-            .filter(|import| import.alias == reference.qualifier && hits(import.scope, byte))
-        {
-            let Some(target) = self.resolve(uri, &import.path) else {
+        for (qualifier, index) in self.visible_imports(uri, byte) {
+            if qualifier != reference.qualifier {
                 continue;
-            };
-            let Some(index) = self.native(&target) else {
-                continue;
-            };
+            }
+            let target = self.roots.resolve(index.uri()).ok()?;
             for symbol in index
                 .symbols()
                 .iter()
                 .filter(matches)
-                .filter(|symbol| symbol.exported || symbol.kind == Symbol::Token)
+                .filter(|symbol| is_exported(index, symbol))
             {
                 let next = location(&target, symbol.span.bytes);
                 if result.as_ref().is_some_and(|previous| previous != &next) {
@@ -409,6 +439,14 @@ fn hits(span: ByteSpan, byte: usize) -> bool {
     span.start <= byte && byte <= span.end
 }
 
+fn is_exported(index: &DocumentIndex, symbol: &Declaration) -> bool {
+    if symbol.kind != Symbol::Token {
+        return symbol.exported;
+    }
+    let node = context(index, symbol.span.bytes.start);
+    ancestors(&node).any(|node| node.kind() == K::TokenExport)
+}
+
 fn matches_role(reference: Ref, symbol: Symbol) -> bool {
     let value = matches!(
         symbol,
@@ -426,6 +464,7 @@ fn matches_role(reference: Ref, symbol: Symbol) -> bool {
         Ref::Call | Ref::Action => value || symbol == Symbol::Action,
         Ref::Handle => symbol == Symbol::Handle,
         Ref::Token => symbol == Symbol::Token,
-        Ref::Type | Ref::Param | Ref::PublicPart | Ref::PartExport => false,
+        Ref::Type => matches!(symbol, Symbol::Enum | Symbol::Record),
+        Ref::Param | Ref::PublicPart | Ref::PartExport => false,
     }
 }

@@ -275,7 +275,7 @@ impl Windowed {
         let window = Arc::new(
             event_loop.create_window(
                 Window::default_attributes()
-                    .with_title("Fret · Field operations")
+                    .with_title("Fret | Field operations")
                     .with_inner_size(LogicalSize::new(800.0, 550.0))
                     .with_min_inner_size(LogicalSize::new(576.0, 464.0)),
             )?,

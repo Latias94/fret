@@ -35,17 +35,20 @@ overlay when replacing files in an embedded package.
 
 The catalog exports named SVG paths and the `Icon` template. Icons default to 16 logical
 pixels, with a 1.5-unit stroke inside a 24 × 24 view box and round caps and joins. Set
-`color` with a token or a `(color)"#rrggbb"` literal, or override `icon.default-color` in
+`color` with a token or a color literal such as `#2563eb`, or override `icon.default-color` in
 a subtree. Imports with aliases qualify both the template and the corresponding tokens.
 
-```kdl
-import "@fret-ui/icons/index.fret"
+```fret
+@fret(1)
+
+import "@fret-ui/icons/index.fret" as icons
 
 template Main {
-    use Icon path=$icon.search
-    box {
-        tokens { icon.default-color "#2563eb"; }
-        use Icon path=$icon.check size=24.0 aria-label="Complete"
+    row {
+        icons::Icon(path: $(icons::icon.search))
+        icons::Icon(path: $(icons::icon.check), size: 24px, color: #2563eb) {
+            root { aria-label: "Complete" }
+        }
     }
 }
 ```

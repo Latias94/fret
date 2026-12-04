@@ -54,9 +54,24 @@ fn output_matches_compiled_fixture() {
 
 #[test]
 fn compositing_bindings_are_typed_paths_and_render_slots_are_not_host_slots() {
-    let blueprint = parse_blueprint(include_str!(
-        "../../fret-cli/tests/fixtures/check/w2a_compositing.fret"
-    ))
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+extern graphics_slot: Int = "graphics.slot"
+extern graphics_clip: String = "graphics.clip"
+extern graphics_fit: String = "graphics.fit"
+extern graphics_depth: Length = "graphics.depth"
+template Main {
+    render_slot {
+        id: graphics_slot
+        clip-path: graphics_clip
+        translate-z: graphics_depth
+    }
+    viewport { fit: graphics_fit; }
+    render_slot { id: 4294967295; }
+    host_slot { id: "overlay"; }
+}
+"#,
+    )
     .unwrap();
     let result = generate(&blueprint, &Options::default()).unwrap();
     for (field, ty, path) in [
@@ -166,7 +181,7 @@ fn entry_bindings_include_literal_row_template_dependencies_in_the_declaring_nam
             "kit.fret",
             AssetBytes::Static(
                 br#"@fret(1)
-            action select() @host-action("row.select")
+            action select() = "row.select"
             export template View { tree_view { row-template: "Row"; } }
             export template Row { Detail(); }
             template Detail { button(row.caption) { on click => emit select(); } }
@@ -280,15 +295,12 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
     assert_eq!(store.get_typed(paths.hud_zoom), None);
     assert_eq!(store.get_typed(paths.player_score), None);
     let button = tree.children(mount.root())[2];
-    assert_eq!(store.origin(paths.draft), Some(PathOrigin::Local));
-    assert_eq!(
-        store.get(paths.draft).and_then(UiValue::as_str),
-        Some("Draft")
-    );
+    assert_eq!(store.origin(paths.draft.id()), Some(PathOrigin::Local));
+    assert_eq!(store.get_typed_ref(paths.draft), Some("Draft"));
     assert_eq!(store.resolve_path(paths.host_message), Some("host.message"));
     let draft_token = paths.token_draft.id(&store, &mount).unwrap();
     assert_eq!(store.origin(draft_token), Some(PathOrigin::Token));
-    assert_ne!(paths.draft, draft_token);
+    assert_ne!(paths.draft.id(), draft_token);
     assert_eq!(
         paths
             .token_draft
@@ -353,6 +365,14 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
             unreachable!();
         };
         *actual = payload;
+        if !matches!(expected, ActionWirePayload::NoPayload) {
+            assert!(bindings.decode_action(&event).is_none());
+            assert!(matches!(
+                bindings.action_envelope(&store, &event),
+                Err(fret_data::ActionWireError::InvalidValue),
+            ));
+            continue;
+        }
         let wire = bindings.action_envelope(&store, &event).unwrap().unwrap();
         assert_eq!(wire.action, "hud.cast");
         assert_eq!(wire.payload, expected);
@@ -380,13 +400,13 @@ fn emitted_handles_share_types_and_ids_with_the_runtime_store() {
 }
 
 #[test]
-fn native_unsigned_paths_and_action_identifiers_keep_their_contracts() {
+fn unsigned_paths_and_action_identifiers_keep_their_contracts() {
     let blueprint = parse_blueprint(
         r#"@fret(1)
-extern counter: u64 @host-path("counter")
-action do_2d() @host-action("do_2d")
-action do2d() @host-action("do2d")
-action gen() @host-action("gen")
+extern counter: u64 = "counter"
+action do_2d() = "do_2d"
+action do2d() = "do2d"
+action gen() = "gen"
 template Main { text { value: counter; } }
 "#,
     )
@@ -456,12 +476,12 @@ fn distinct_manifest_names_with_the_same_identifier_require_an_override() {
     let blueprint = parse_blueprint(
         r#"@fret(1)
 
-extern panel_value: Bool @host-path("panel.value")
-extern panel_count: Int @host-path("panel-value")
-action panel_open() @host-action("panel.open")
-action panel_open_alt() @host-action("panel-open")
-action panel_value() @host-action("panel.value")
-action value_9_steps() @host-action("9\"steps")
+extern panel_value: Bool = "panel.value"
+extern panel_count: Int = "panel-value"
+action panel_open() = "panel.open"
+action panel_open_alt() = "panel-open"
+action panel_value() = "panel.value"
+action value_9_steps() = "9\"steps"
 "#,
     )
     .unwrap();
@@ -567,10 +587,9 @@ fn extern_contract_conflicts_keep_both_spans_and_normalize_aliases() {
         ("Int", "u64"),
         ("Number", "Int"),
         ("List<Value>", "Map<Value>"),
-        ("Bool", "Bool @read-only()"),
     ] {
         let source = format!(
-            "@fret(1)\nextern first: {first} @host-path(\"host.x\")\nextern second: {second} @host-path(\"host.x\")\n"
+            "@fret(1)\nextern first: {first} = \"host.x\"\nextern second: {second} = \"host.x\"\n"
         );
         let blueprint = parse_blueprint(&source).unwrap();
         assert!(matches!(
@@ -580,7 +599,15 @@ fn extern_contract_conflicts_keep_both_spans_and_normalize_aliases() {
                     && second == blueprint.declarations[1].span
         ));
     }
-    let source = "@fret(1)\n\nextern first: Int @host-path(\"host.x\")\nextern second: Int @host-path(\"host.x\")\n";
+    let directions = parse_blueprint(
+        "@fret(1)\nextern first: Bool = \"host.x\"\nextern readonly second: Bool = \"host.x\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        generate(&directions, &Options::default()),
+        Err(Error::ConflictingExtern { .. })
+    ));
+    let source = "@fret(1)\n\nextern first: Int = \"host.x\"\nextern second: Int = \"host.x\"\n";
     let result = generate(&parse_blueprint(source).unwrap(), &Options::default()).unwrap();
     assert_eq!(result.code.matches("pub host_x:").count(), 1);
 }
@@ -590,7 +617,7 @@ fn paths_intern_keeps_its_arity_for_empty_global_and_scoped_manifests() {
     for (source, namespace) in [
         ("@fret(1)\n", "_namespace"),
         (
-            "@fret(1)\n\nextern host_x: Int @host-path(\"host.x\")\n",
+            "@fret(1)\n\nextern host_x: Int = \"host.x\"\n",
             "_namespace",
         ),
         ("@fret(1)\n\nstate local_x: Int = 0\n", "namespace"),
@@ -610,13 +637,13 @@ fn entry_and_module_options_do_not_change_host_path_access() {
         r#"@fret(1)
 
 template Editor {
-    param value: Value @inout()
+    param inout! value: Value
     text_input {
         value <=> value
     }
 }
 template Main {
-    Editor(value: model.draft)
+    Editor(value <=> model.draft)
     text {
         value: model.label
     }
@@ -657,7 +684,7 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
                 "root.fret" => ROOT,
                 "@kit/widget.fret" if self.pending => return AssetStatus::Pending,
                 "@kit/widget.fret" => {
-                    "@fret(1)\n\nimport \"parts/common.fret\"\nextern host_ready: Bool @host-path(\"host.ready\")\nstate open: Bool = false\naction kit_open() @host-action(\"kit.open\")\n"
+                    "@fret(1)\n\nimport \"parts/common.fret\"\nextern host_ready: Bool = \"host.ready\"\nstate open: Bool = false\naction kit_open() = \"kit.open\"\n"
                 }
                 "@kit/parts/common.fret" => "@fret(1)\n\ntheme dark {\n}\n",
                 _ => return AssetStatus::NotFound,
@@ -688,12 +715,20 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
     let Generated {
         code: output,
         dependencies,
+        manifest,
     } = generate_with_provider(&mut provider, &root, &options)
         .unwrap()
         .unwrap();
     assert!(output.contains("pub const HOST_READY: &str = \"host.ready\";"));
     assert!(output.contains("pub const WIDGETS_DARK: &str = \"widgets::dark\";"));
     assert!(output.contains("pub const KIT_OPEN: &str = \"kit.open\";"));
+    assert!(
+        manifest
+            .dependencies
+            .iter()
+            .any(|pin| pin.namespace == "widgets")
+    );
+    assert_eq!(manifest.dependencies[0].uri, root);
     assert_eq!(
         dependencies
             .iter()

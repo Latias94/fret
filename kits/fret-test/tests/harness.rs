@@ -15,7 +15,7 @@ use fret_test::{Budget, Finder, FretTester, TestError, check_a11y_invariants, dd
 
 const SOURCE: &str = r#"@fret(1)
 
-action test_save() @host-action("test.save")
+action test_save() = "test.save"
 style (.save) {
     bg: #235180
     @cue(click, "sound/save", haptic: "light")
@@ -169,12 +169,15 @@ fn a11y_allows_public_password_relations_and_rejects_secret_data_and_targets() {
 template Test {
     box {
         text &label {
+            key: "label"
             value: "Passphrase"
         }
         text &hint {
+            key: "hint"
             value: "Enter your passphrase"
         }
         text_input &entry {
+            key: "entry"
             value: "private draft"
             secret: true
             labelled-by: "#label"
@@ -532,9 +535,11 @@ fn text_reshape_tracking_is_opt_in_and_flags_truncated_samples() {
 template Test {
     box {
         text &first {
+            key: "first"
             value: "A"
         }
         text &second {
+            key: "second"
             value: "B"
         }
     }
@@ -706,7 +711,7 @@ style (.save) {
 fn pump_until_settled_steps_an_entrance_started_by_initial_placement() {
     let source = r#"@fret(1)
 
-action settled() @host-action("settled")
+action settled() = "settled"
 keyframes entrance {
     from {
         opacity: 0

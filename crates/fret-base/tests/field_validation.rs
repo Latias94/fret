@@ -11,7 +11,7 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 const FORM: &str = r#"
 @fret(1)
 
-action save() @host-action("save")
+action save() = "save"
 template Editor {
     form &form { key: "form";
         on submit => emit save()

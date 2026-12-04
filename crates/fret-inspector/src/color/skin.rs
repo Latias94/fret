@@ -559,7 +559,7 @@ impl ColorPickerController {
     }
 
     /// Routes part actions before `DataStore::route_action`. Returns whether this picker owns
-    /// the action. Resolve Native handlers with [`DataStore::resolve_authored_events`] before
+    /// the action. Resolve authored handlers with [`DataStore::resolve_authored_events`] before
     /// draining the tree's actions. The source part selects the picker command.
     pub fn handle_action(
         &mut self,

@@ -114,15 +114,14 @@ fn collect_calls(
     while let Some(node) = nodes.pop() {
         nodes.extend(node.children.iter().rev());
         for entry in node.entries.iter() {
-            let expr = match &entry.value {
-                PropExpr::NativeExpression(code) => {
-                    CompiledExpr::compile_native_expr_with_access(code, |path| {
-                        PathAccess::resolve(path, |_| None)
-                            .map(|access| access.map_base(|_| PathId::LOCALE_REV))
-                    })
-                }
-                _ => continue,
-            }
+            let PropExpr::Expression(code) = &entry.value else {
+                continue;
+            };
+            // Extraction only visits localization calls. Runtime reads, including
+            // linked outputs and capability probes, all use an untyped placeholder.
+            let expr = CompiledExpr::compile_expr_with_access(code, |_| {
+                Ok(PathAccess::whole(PathId::LOCALE_REV))
+            })
             .map_err(|error| format!("{}: {error}", source_location(blueprint, uri, entry.span)))?;
             expr.visit_localizations(|usage| {
                 let parameters: BTreeSet<_> = usage.names.iter().map(ToString::to_string).collect();

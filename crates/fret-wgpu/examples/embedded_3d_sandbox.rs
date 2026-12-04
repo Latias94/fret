@@ -1523,7 +1523,7 @@ mod native {
                 event_loop
                     .create_window(
                         Window::default_attributes()
-                            .with_title("Fret · Embedded 3D sandbox")
+                            .with_title("Fret | Embedded 3D sandbox")
                             .with_inner_size(LogicalSize::new(960.0, 600.0))
                             .with_min_inner_size(LogicalSize::new(820.0, 540.0)),
                     )

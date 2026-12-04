@@ -454,10 +454,10 @@ fn read_literal(
             (Dimension, value)
         }
         PropExpr::Literal(UiValue::I64(number)) => {
-            native_number((*number).into(), expected, original)
+            number_token((*number).into(), expected, original)
         }
         PropExpr::Literal(UiValue::U64(number)) => {
-            native_number((*number).into(), expected, original)
+            number_token((*number).into(), expected, original)
         }
         PropExpr::Literal(UiValue::F64(number)) => {
             if let Some(quantity) = literal_unit(source, entry, &["ms", "s"])? {
@@ -467,7 +467,7 @@ fn read_literal(
                     .and_then(|source| source.parse::<serde_json::Number>().ok())
                     .or_else(|| serde_json::Number::from_f64(*number))
                     .ok_or_else(|| invalid(path, "expected a finite number"))?;
-                native_number(number, expected, original)
+                number_token(number, expected, original)
             }
         }
         _ => {
@@ -495,7 +495,7 @@ fn read_literal(
     Ok((kind, value))
 }
 
-fn native_number(number: Number, kind: Option<Kind>, original: Option<&Value>) -> (Kind, Value) {
+fn number_token(number: Number, kind: Option<Kind>, original: Option<&Value>) -> (Kind, Value) {
     match kind {
         Some(Kind::Dimension) => (Kind::Dimension, json!({ "value": number, "unit": "px" })),
         Some(Kind::Duration) => (Kind::Duration, json!({ "value": number, "unit": "ms" })),
@@ -558,7 +558,7 @@ fn quote(output: &mut String, text: &str) {
     output.push('"');
 }
 
-fn native_name(name: &str) -> bool {
+fn valid_token_segment(name: &str) -> bool {
     name.starts_with(|ch: char| ch.is_ascii_lowercase())
         && name.split('-').all(|part| {
             !part.is_empty()
@@ -569,7 +569,7 @@ fn native_name(name: &str) -> bool {
 }
 
 fn encoded_segment(name: &str, reserved_root: bool) -> bool {
-    !native_name(name)
+    !valid_token_segment(name)
         || name.starts_with(ESCAPED_NAME)
         || name == METADATA
         || reserved_root && matches!(name, "env" | "locale")

@@ -507,14 +507,17 @@ fn host_veto_leaves_modal_open_and_acceptance_settles_its_base_port() {
             state shown: Bool = true
             template Main {
                 dialog &dialog {
+                    key: "dialog"
                     open <=> shown
                     button &trigger @part(trigger) {
                         value: "Open"
                     }
                     box &panel @part(content) {
+                        key: "panel"
                         width: 180px
                         height: 100px
                         text_input &editor {
+                            key: "editor"
                             width: 120px
                             height: 30px
                             autofocus: true

@@ -164,13 +164,19 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
     }
     for (pattern, kind) in [
         ("class:*", "bool"),
-        ("on-*", "text"),
         ("cue-*", "asset"),
         ("material-param.float.*", "scalar"),
         ("material-param.vec4.*", "vec4"),
     ] {
         assert_eq!(named("patterned_props", pattern)["kind"], kind);
     }
+    assert!(
+        schema["patterned_props"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["name"] != "on-*")
+    );
     assert!(
         named("general_props", "pointer-filter")["enum_values"]
             .as_array()
@@ -201,7 +207,7 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
     let panel = named("templates", "Panel");
     assert_eq!(panel["source_uri"], "valid.fret");
     assert_eq!(panel["exported"], true);
-    assert_eq!(panel["params"][0]["type"], "string");
+    assert_eq!(panel["params"][0]["type"], "String");
     assert_eq!(panel["params"][0]["default"]["value"], "Open");
     assert_eq!(panel["slots"][0], "body");
     assert_eq!(named("tokens", "$primary")["themes"][0], "brand");
@@ -439,7 +445,10 @@ fn shared_validation_reports_utf8_snippets_and_checks_hidden_branches() {
     for (file, expected) in [
         ("missing_part.fret", "thumb"),
         ("hidden_argument.fret", "unknown argument `lable`"),
-        ("typed_default.fret", "requires `bool`"),
+        (
+            "typed_default.fret",
+            "value does not match its declared type",
+        ),
         (
             "wrong_inline_type.fret",
             "invalid value for `box` property `width`",

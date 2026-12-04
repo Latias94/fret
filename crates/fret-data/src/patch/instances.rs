@@ -14,11 +14,11 @@ pub(super) struct Definition {
     pub entry: BlueprintEntry,
     pub computed: bool,
     pub kind: Option<LocalKind>,
-    pub linked: Option<crate::native::types::LinkedType>,
+    pub linked: Option<crate::lowering::types::LinkedType>,
 }
 
 /// Identifies one live template or projected slot instance. IDs are never reused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct InstanceId(pub(super) u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -175,8 +175,7 @@ impl AuthoredSites {
                     node.tag.as_str(),
                     "state" | "computed" | "out" | "provide" | "tokens" | "on" | "@choreography"
                 ) || node.prop("theme").is_some()
-                    || program.source.native
-                        && node.text("@handle").is_some()
+                    || node.text("@handle").is_some()
                         && program
                             .custom_tag(&node.tag)
                             .map(super::expand::value_outputs::descriptor)

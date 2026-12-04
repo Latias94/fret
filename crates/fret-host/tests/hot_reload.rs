@@ -88,7 +88,8 @@ mod native {
             .insert(
                 labels.as_str(),
                 AssetBytes::Static(
-                    br#"@fret(1); export template Status { text &status { value: "Before" } }"#,
+                    br#"@fret(1)
+export template Status { text &status { value: "Before" } }"#,
                 ),
             )
             .unwrap();
@@ -105,7 +106,8 @@ mod native {
             .insert(
                 labels.as_str(),
                 AssetBytes::Static(
-                    br#"@fret(1); export template Status { text &status { value: "After" } }"#,
+                    br#"@fret(1)
+export template Status { text &status { value: "After" } }"#,
                 ),
             )
             .unwrap();
@@ -132,12 +134,14 @@ mod native {
         fs::create_dir_all(&nested).unwrap();
         fs::write(
             root.join("hud.fret"),
-            r#"@fret(1); import "fragments/panel.fret""#,
+            r#"@fret(1)
+import "fragments/panel.fret""#,
         )
         .unwrap();
         fs::write(
             root.join("fragments/panel.fret"),
-            r#"@fret(1); import "deeper/colors.fret""#,
+            r#"@fret(1)
+import "deeper/colors.fret""#,
         )
         .unwrap();
         let (mut assets, wake) = watched(root);
@@ -146,7 +150,12 @@ mod native {
         assert!(load_blueprint(&mut assets, &hud).is_err());
         let missing_rev = assets.revision(colors).unwrap();
 
-        fs::write(root.join(colors), r#"@fret(1); state color: Int = 1"#).unwrap();
+        fs::write(
+            root.join(colors),
+            r#"@fret(1)
+state color: Int = 1"#,
+        )
+        .unwrap();
         wait_for(&mut assets, &wake, &[colors]);
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &hud).unwrap() else {
             panic!("the missing import should now be ready");
@@ -155,13 +164,18 @@ mod native {
         assert_eq!(blueprint.dependencies[2].rev, missing_rev + 1);
 
         let mut temp = tempfile::NamedTempFile::new_in(&nested).unwrap();
-        let saved = b"@fret(1); state color: Int = 2\n";
+        let saved = b"@fret(1)\nstate color: Int = 2\n";
         temp.write_all(saved).unwrap();
         temp.persist(root.join(colors)).unwrap();
         wait_for(&mut assets, &wake, &[colors]);
         assert_eq!(ready_bytes(&mut assets, colors, saved), missing_rev + 2);
 
-        fs::write(root.join(colors), r#"@fret(1); state color: Int = 3"#).unwrap();
+        fs::write(
+            root.join(colors),
+            r#"@fret(1)
+state color: Int = 3"#,
+        )
+        .unwrap();
         wait_for(&mut assets, &wake, &[colors]);
         assert_eq!(assets.revision(colors), Some(missing_rev + 3));
 
@@ -256,7 +270,8 @@ template Main {
         assets.save(root_uri.as_str(), root_source);
         assets.save(
             original.as_str(),
-            r#"@fret(1); export template Status { text &status { value: "Before" } }"#,
+            r#"@fret(1)
+export template Status { text &status { value: "Before" } }"#,
         );
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root_uri).unwrap() else {
             panic!("expected ready blueprint");
@@ -303,7 +318,7 @@ template Main {
             ),
             (
                 "@fret(1)\n// 另一次\u{2028}插入一行\nstate second: String = \"第二次修订\" 90ms",
-                4,
+                3,
                 32,
                 "expected leaf end",
             ),
@@ -333,14 +348,16 @@ export template Status {
 
 export template Status {
     text &status {
+        key: "status"
         value: "第一"
     }
-    text &status {
+    text &duplicate_status {
+        key: "status"
         value: "重复"
     }
 }
 "#,
-                9,
+                10,
                 5,
                 "duplicate sibling key",
             ),
@@ -377,11 +394,7 @@ export template Status {
                 .first()
                 .expect("expected a source diagnostic");
             assert_eq!(diagnostic.message, message);
-            let snippet = source
-                .lines()
-                .flat_map(|line| line.split('\u{2028}'))
-                .nth(line - 1)
-                .unwrap();
+            let snippet = source.lines().nth(line - 1).unwrap();
             assert_eq!(
                 diagnostic.location().to_string(),
                 format!("{imported}:{line}:{column}")
@@ -423,7 +436,8 @@ export template Status {
 
         assets.save(
             imported,
-            r#"@fret(1); export template Status { text &status { value: "After" } }"#,
+            r#"@fret(1)
+export template Status { text &status { value: "After" } }"#,
         );
         assert_eq!(
             live.reload(

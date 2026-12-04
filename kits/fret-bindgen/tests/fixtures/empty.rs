@@ -27,9 +27,29 @@ pub struct PathWriter<'a> {
 }
 
 #[allow(dead_code)]
-#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy)]
-#[derive(::core::cmp::PartialEq, ::core::cmp::Eq)]
+#[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::marker::Copy, ::core::cmp::PartialEq, ::core::cmp::Eq)]
 pub enum Action {
+}
+
+#[allow(dead_code)]
+impl Action {
+    /// Decodes a known host action with its declared payload contract.
+    pub fn from_envelope(envelope: &::fret_data::ActionWireEnvelope) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {
+        let payload = match &envelope.payload {
+            ::fret_data::ActionWirePayload::NoPayload => None,
+            ::fret_data::ActionWirePayload::Payload(value) => Some(value),
+        };
+        Self::decode(&envelope.action, payload)
+    }
+
+    fn decode(name: &str, _payload: ::core::option::Option<&::fret_data::UiValue>) -> ::core::result::Result<Self, ::fret_data::ActionWireError> {
+        let _ = name;
+        Err(::fret_data::ActionWireError::UnknownAction)
+    }
+
+    pub fn into_envelope(self) -> ::core::result::Result<::fret_data::ActionWireEnvelope, ::fret_data::ActionWireError> {
+        match self {}
+    }
 }
 
 #[allow(dead_code)]
@@ -43,8 +63,16 @@ impl Actions {
         Self {}
     }
 
-    pub fn decode(&self, _id: ::fret_data::ActionId) -> ::core::option::Option<Action> {
-        ::core::option::Option::None
+    pub fn decode(&self, id: ::fret_data::ActionId) -> ::core::option::Option<Action> {
+        self.decode_payload(id, None)
+    }
+
+    pub fn decode_payload(&self, id: ::fret_data::ActionId, payload: ::core::option::Option<&::fret_data::UiValue>) -> ::core::option::Option<Action> {
+        Action::decode(self.name(id)?, payload).ok()
+    }
+
+    fn name(&self, _id: ::fret_data::ActionId) -> ::core::option::Option<&'static str> {
+        None
     }
 }
 
@@ -66,7 +94,7 @@ impl Bindings {
 
     pub fn decode_action(&self, action: &::fret_data::UiAction) -> ::core::option::Option<Action> {
         match action {
-            ::fret_data::UiAction::Trigger { action, .. } => self.actions.decode(*action),
+            ::fret_data::UiAction::Trigger { action, payload, .. } => self.actions.decode_payload(*action, payload.as_ref()),
             _ => ::core::option::Option::None,
         }
     }
@@ -76,15 +104,16 @@ impl Bindings {
         store: &::fret_data::DataStore,
         action: &::fret_data::UiAction,
     ) -> ::core::result::Result<::core::option::Option<::fret_data::ActionWireEnvelope>, ::fret_data::ActionWireError> {
-        match action {
-            ::fret_data::UiAction::Trigger { action, payload, .. }
-                if self.actions.decode(*action).is_some() =>
-            {
-                ::fret_data::ActionWireEnvelope::from_action(store.action_interner(), *action, payload.clone())
-                    .map(::core::option::Option::Some)
-            }
-            _ => ::core::result::Result::Ok(::core::option::Option::None),
+        let ::fret_data::UiAction::Trigger { action, payload, .. } = action else {
+            return Ok(None);
+        };
+        let Some(name) = self.actions.name(*action) else {
+            return Ok(None);
+        };
+        if store.action_interner().resolve(*action) != Some(name) {
+            return Err(::fret_data::ActionWireError::UnknownAction);
         }
+        Action::decode(name, payload.as_ref())?.into_envelope().map(Some)
     }
 }
 

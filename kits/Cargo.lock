@@ -643,6 +643,7 @@ version = "0.2.0"
 dependencies = [
  "dunce",
  "fret-data",
+ "fret-syntax",
  "fret-tooling",
  "fret-ui-assets",
  "serde",
@@ -735,6 +736,7 @@ dependencies = [
  "fret-grid",
  "fret-inspector",
  "fret-render",
+ "fret-syntax",
  "fret-table",
  "fret-test",
  "serde",

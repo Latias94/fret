@@ -21,12 +21,12 @@ template Main {
         width: 220px
         height: 220px
         hold_button {
-            hold-ms: 80
+            hold-duration: 80ms
             on press => emit held()
             box @part(trigger) { key: "first"; width: 90px; height: 30px }
         }
         hold_button {
-            hold-ms: 80
+            hold-duration: 80ms
             on press => emit held()
             box @part(trigger) { key: "second"; width: 90px; height: 30px }
         }

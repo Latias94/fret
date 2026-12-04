@@ -1,6 +1,6 @@
 @fret(1)
 
-extern receiver_band: String @host-path("receiver.band")
+extern receiver_band: String = "receiver.band"
 export template RecordCabinet {
     param caption: String = "Signal log"
     provide "cabinet.band" <=> receiver_band
@@ -12,10 +12,12 @@ export template RecordCabinet {
         flex-direction: "column"
         bg: #202a37
         text &ledger_title {
+            key: "ledger_title"
             value: caption
             height: 24px
         }
         text &ledger_hint {
+            key: "ledger_hint"
             value: "Archived receiver results"
             height: 20px
         }

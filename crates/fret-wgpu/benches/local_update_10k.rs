@@ -48,7 +48,7 @@ mod native {
         let source = parse_blueprint(
             r#"
             @fret(1)
-            extern width: Int @read-only()
+            extern readonly width: Int
             template Main {
                 box { display: "grid"; width: width }
             }

@@ -7,15 +7,12 @@ use std::{
 
 use fret_data::{
     asset::{AssetProvider, AssetUri},
-    schema::DescriptorCatalog,
+    schema::{DescriptorCatalog, EngineSchemaManifest},
 };
 use fret_tooling::{
     ByteSpan, Diagnostic as Issue, Severity, Source, TextEdit, apply_fixes,
-    native::{
-        plan_native_rename_with_catalog,
-        semantic::{NativeRenameDocument, NativeRenameError},
-        standard_descriptor_catalog,
-    },
+    catalog::standard_descriptor_catalog,
+    semantic::{RenameDocument, RenameError, plan_rename_with_catalog},
 };
 use serde_json::json;
 use tower_lsp_server::{
@@ -33,7 +30,7 @@ use crate::{
     files::{BuiltinSources, canonical_path, is_source, lock_path, raw_file_path},
     index::Location as SymbolLocation,
     positions::{apply_changes, document_edit, offset, range, span},
-    project::{Overlays, Project, locate_file},
+    project::{Issue as ProjectIssue, Overlays, Project, locate_file},
 };
 
 #[derive(Debug)]
@@ -54,6 +51,7 @@ pub(crate) struct Workspace {
     published: BTreeMap<Uri, Report>,
     builtin_sources: Arc<BuiltinSources>,
     pub(crate) catalog: DescriptorCatalog,
+    engine_manifest: Option<EngineSchemaManifest>,
     generation: u64,
     capabilities: EditCapabilities,
 }
@@ -87,14 +85,21 @@ impl Workspace {
             published: BTreeMap::new(),
             builtin_sources: Arc::default(),
             catalog: standard_descriptor_catalog(),
+            engine_manifest: None,
             generation: 0,
             capabilities: EditCapabilities::default(),
         }
     }
 
-    pub(crate) fn configure(&mut self, folders: Vec<Uri>, capabilities: EditCapabilities) {
+    pub(crate) fn configure(
+        &mut self,
+        folders: Vec<Uri>,
+        capabilities: EditCapabilities,
+        engine_manifest: Option<EngineSchemaManifest>,
+    ) {
         self.folders = folders.iter().filter_map(workspace_folder).collect();
         self.capabilities = capabilities;
+        self.engine_manifest = engine_manifest;
     }
 
     pub(crate) fn folders(&mut self, added: Vec<Uri>, removed: Vec<Uri>) -> Vec<Publication> {
@@ -237,6 +242,20 @@ impl Workspace {
                 let Some(uri) = project.files.logical(&open.path).filter(|_| !open.desynced) else {
                     continue;
                 };
+                if project
+                    .index
+                    .source(&uri)
+                    .is_some_and(|indexed| indexed.version() != open.source.version())
+                {
+                    if self.published.remove(client_uri).is_some() {
+                        results.push(Publication {
+                            uri: client_uri.clone(),
+                            version: Some(open.version),
+                            diagnostics: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
                 let traced = self
                     .published
                     .get(client_uri)
@@ -244,13 +263,19 @@ impl Workspace {
                 if !initial && !affected.contains(&uri) && !traced {
                     continue;
                 }
-                let (issues, dependencies) =
-                    project.inspect(&uri, &open.source, &overlays, &self.catalog);
+                let (issues, dependencies) = project.inspect(
+                    &uri,
+                    &open.source,
+                    &overlays,
+                    &self.catalog,
+                    self.engine_manifest.as_ref(),
+                );
                 let mut diagnostics = Vec::new();
                 let mut fixes = Vec::new();
                 self.generation += 1;
-                for issue in issues {
-                    let mut diagnostic = convert_diagnostic(project, &uri, &open.source, &issue);
+                for report in issues {
+                    let mut diagnostic = convert_diagnostic(project, &uri, &open.source, &report);
+                    let issue = report.diagnostic;
                     if self.capabilities.diagnostic_data
                         && issue.uri == uri.as_str()
                         && !issue.edits.is_empty()
@@ -354,22 +379,29 @@ impl Workspace {
                     .projects
                     .get_mut(&root)
                     .expect("active document project");
-                let (issues, _) = project.inspect(&entry, &source, &overlays, &self.catalog);
+                let (issues, _) = project.inspect(
+                    &entry,
+                    &source,
+                    &overlays,
+                    &self.catalog,
+                    self.engine_manifest.as_ref(),
+                );
                 issues
                     .into_iter()
-                    .filter_map(|issue| {
+                    .filter_map(|fresh_issue| {
+                        let issue = &fresh_issue.diagnostic;
                         if issue.uri != entry.as_str() || issue.edits.is_empty() {
                             return None;
                         }
                         let diagnostic = report
                             .fixes
                             .iter()
-                            .find(|(_, cached)| *cached == issue)
+                            .find(|(_, cached)| cached == issue)
                             .map_or_else(
-                                || convert_diagnostic(project, &entry, &source, &issue),
+                                || convert_diagnostic(project, &entry, &source, &fresh_issue),
                                 |(diagnostic, _)| diagnostic.clone(),
                             );
-                        Some((diagnostic, issue))
+                        Some((diagnostic, fresh_issue.diagnostic))
                     })
                     .collect::<Vec<_>>()
             });
@@ -545,7 +577,7 @@ impl Workspace {
                     .ok_or_else(Error::content_modified)?;
                 let index = project
                     .index
-                    .native(uri)
+                    .semantic(uri)
                     .ok_or_else(Error::content_modified)?;
                 let import = index
                     .imports()
@@ -612,10 +644,10 @@ impl Workspace {
         uri: &AssetUri,
         byte: usize,
         name: &str,
-    ) -> Result<Vec<NativeRenameDocument>> {
+    ) -> Result<Vec<RenameDocument>> {
         let index = project
             .index
-            .native(uri)
+            .semantic(uri)
             .ok_or_else(Error::content_modified)?;
         let position = index.position(byte).ok_or_else(Error::content_modified)?;
         let (scopes, projections): (Vec<_>, Vec<_>) = project
@@ -623,7 +655,7 @@ impl Workspace {
             .projections()
             .map(|(uri, projection)| (project.index.scope(uri, &self.catalog), projection))
             .unzip();
-        plan_native_rename_with_catalog(
+        plan_rename_with_catalog(
             &projections,
             &self.catalog,
             &scopes,
@@ -633,7 +665,7 @@ impl Workspace {
             name,
         )
         .map_err(|error| match error {
-            NativeRenameError::Stale(_) => Error::content_modified(),
+            RenameError::Stale(_) => Error::content_modified(),
             _ => Error::invalid_params(error.to_string()),
         })
     }
@@ -709,12 +741,13 @@ fn convert_diagnostic(
     project: &Project,
     uri: &AssetUri,
     source: &Source,
-    issue: &Issue,
+    report: &ProjectIssue,
 ) -> Diagnostic {
+    let issue = &report.diagnostic;
     let foreign = (issue.uri != uri.as_str())
         .then(|| project.files.package_roots().resolve(&issue.uri).ok())
         .flatten();
-    let related_information = foreign.as_ref().and_then(|uri| {
+    let primary = foreign.as_ref().and_then(|uri| {
         let location = lsp_location(
             project,
             SymbolLocation {
@@ -722,11 +755,30 @@ fn convert_diagnostic(
                 span: issue.span,
             },
         )?;
-        Some(vec![DiagnosticRelatedInformation {
+        Some(DiagnosticRelatedInformation {
             location,
             message: issue.message.clone(),
-        }])
+        })
     });
+    let related_information: Vec<_> = primary
+        .into_iter()
+        .chain(report.related.iter().filter_map(|related| {
+            let uri = project.files.package_roots().resolve(&related.uri).ok()?;
+            let source = project.index.source(&uri)?;
+            (source.version() == related.revision).then_some(())?;
+            let location = lsp_location(
+                project,
+                SymbolLocation {
+                    uri,
+                    span: related.span.bytes,
+                },
+            )?;
+            Some(DiagnosticRelatedInformation {
+                location,
+                message: "Related source".into(),
+            })
+        }))
+        .collect();
     let span = if let Some(foreign) = &foreign {
         project.index.import_span(uri, foreign).unwrap_or_default()
     } else {
@@ -760,7 +812,7 @@ fn convert_diagnostic(
         code: Some(NumberOrString::String(issue.code.to_owned())),
         source: Some("fret".to_owned()),
         message,
-        related_information,
+        related_information: (!related_information.is_empty()).then_some(related_information),
         ..Diagnostic::default()
     }
 }

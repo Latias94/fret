@@ -97,7 +97,7 @@ use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 const SOURCE: &str = r#"
 @fret(1)
 
-action file_sample() @host-action("file_sample")
+action file_sample() = "file_sample"
 style (.paper) {
     opacity: 0.9
 }
@@ -461,8 +461,8 @@ impl Harness {
 fn controlled_menus() -> Harness {
     let source = SOURCE
         .replacen(
-            r#"action file_sample() @host-action("file_sample")"#,
-            r#"action file_sample() @host-action("file_sample"); action menu_open(Bool) @host-action("menu_open")"#,
+            r#"action file_sample() = "file_sample""#,
+            r#"action file_sample() = "file_sample"; action menu_open(Bool) = "menu_open""#,
             1,
         )
         .replace(
@@ -1131,7 +1131,7 @@ fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
 #[test]
 fn dock_tabs_request_close_from_middle_click_and_close_button() {
     let source = SOURCE
-        .replace(r#"action file_sample() @host-action("file_sample")"#, r#"action file_sample() @host-action("file_sample"); action close_page(RowKey) @host-action("close_page")"#)
+        .replace(r#"action file_sample() = "file_sample""#, r#"action file_sample() = "file_sample"; action close_page(RowKey) = "close_page""#)
         .replace("tabs &seasons { key: \"seasons\";", "tabs &seasons { key: \"seasons\";\n            on close(request) => emit close_page(request.key)")
         .replace(
             "text &spring_tab @part(tab) { key: \"spring_tab\";\n                    value: \"Spring\"",
@@ -1178,8 +1178,8 @@ fn dock_tabs_request_close_from_middle_click_and_close_button() {
 fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
     let source = SOURCE
         .replace(
-            r#"action file_sample() @host-action("file_sample")"#,
-            r#"action file_sample() @host-action("file_sample"); action close_page(RowKey) @host-action("close_page")"#,
+            r#"action file_sample() = "file_sample""#,
+            r#"action file_sample() = "file_sample"; action close_page(RowKey) = "close_page""#,
         )
         .replace(
             "tabs &seasons { key: \"seasons\";",
@@ -1305,7 +1305,7 @@ fn menu_hover_switch_ignores_touch_slides_and_keyboard_jitter() {
 #[test]
 fn controlled_menu_group_uses_the_latest_hover_at_the_close_receipt() {
     let source = SOURCE
-        .replace(r#"action file_sample() @host-action("file_sample")"#, r#"action file_sample() @host-action("file_sample"); action menu_open(Bool) @host-action("menu_open")"#)
+        .replace(r#"action file_sample() = "file_sample""#, r#"action file_sample() = "file_sample"; action menu_open(Bool) = "menu_open""#)
         .replace("menu_bar &bench", "box &bench")
         .replace("menu &tools @part(entry) { key: \"tools\";", "menu &tools { key: \"tools\";\n                menu-group: \"workbench\"\n                open: tools_open\n                on open-change(open) => emit menu_open(open)")
         .replace("menu &plants @part(entry) { key: \"plants\";", "menu &plants { key: \"plants\";\n                menu-group: \"workbench\"")

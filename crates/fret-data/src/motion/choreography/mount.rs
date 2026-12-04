@@ -67,7 +67,7 @@ impl Compiled {
             let targets = Targets::index(&template.children, |node| {
                 let proved = match node.tag.as_str() {
                     "if" | "else-if" | "else" | "match" => sites.is_structurally_keyed(node),
-                    "match-arm" => module.native_types.pattern(node.span).is_some(),
+                    "match-arm" => module.type_tables.pattern(node.span).is_some(),
                     _ => node.prop("when").is_none() || node.key().is_some(),
                 };
                 proved.then(|| sites.key(node)).flatten().cloned()
@@ -80,7 +80,7 @@ impl Compiled {
                     "duplicate choreography name",
                 )?;
                 let domain = module
-                    .native_types
+                    .type_tables
                     .choreography_domain(declaration.span)
                     .ok_or_else(|| {
                         invalid(

@@ -45,11 +45,11 @@ template Main { text { value: "Copy me"; selectable: true } }"#,
         ("text_area", false),
         ("text-area", false),
     ] {
-        let native_tag = tag.replace('-', "_");
+        let source_tag = tag.replace('-', "_");
         let sample = |name, value| {
             coverage.record(Property::Tag(tag, name));
             Fixture::new(&format!(
-                "@fret(1)\ntemplate Main {{ {native_tag} {{ {name}: {value} }} }}"
+                "@fret(1)\ntemplate Main {{ {source_tag} {{ {name}: {value} }} }}"
             ))
         };
         observe_fields!(sample, |scene: &Fixture| scene.tree.text_edit(scene.node()).unwrap().config().unwrap();

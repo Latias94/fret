@@ -1,7 +1,7 @@
 use super::window::{VirtualAxisSize, VirtualAxisWindow, VirtualKeyOracle, VirtualRevision};
 use super::*;
 use crate::patch::{CustomTagSpec, MountOptions};
-use crate::{DataStore, parse_native_blueprint};
+use crate::{DataStore, parse_blueprint};
 use fret_core::{NodeKind, UiTree};
 
 #[derive(Debug)]
@@ -115,7 +115,7 @@ fn grid(revision: u64, columns: Range<usize>, bad_value: bool) -> VirtualWindowS
 
 #[test]
 fn grid_mount_uses_ordered_business_keys_and_frozen_regions() {
-    let program = parse_native_blueprint(r#"@fret(1)
+    let program = parse_blueprint(r#"@fret(1)
     template Main {
         grid_viewport @virtual(adapter: "grid", frozen-rows: 1, frozen-cols: 1) {
             key: "viewport"
@@ -232,7 +232,7 @@ fn deferred_drop_revalidates_both_virtual_occupants_across_surfaces() {
         input::{ChangeSource, DragKindId, DragPayload, DropDestination, DropZone, SurfaceOrigin},
     };
 
-    let program = parse_native_blueprint(
+    let program = parse_blueprint(
         r#"@fret(1)
         template Main {
             bounded_viewport @virtual(adapter: "bounded") {
@@ -343,7 +343,7 @@ fn positioned_virtual_grid_clips_layout_and_hits_at_frozen_edges() {
     use fret_core::{NodeId, layout::ViewportMetrics, text::TextLayoutCache};
     use fret_render::Rect;
 
-    let program = parse_native_blueprint(
+    let program = parse_blueprint(
         r#"@fret(1)
         template Main {
             grid_viewport @virtual(adapter: "grid", frozen-rows: 1, frozen-cols: 1) {
@@ -535,7 +535,7 @@ fn writable_row_scope_tracks_a_key_and_source_lifetime() {
         UiAction,
         input::{ChangeSource, CommitPolicy, EditMode, EditPhase, InputEvent, ValueEdit},
     };
-    let program = parse_native_blueprint(
+    let program = parse_blueprint(
         r#"@fret(1)
     template Main {
         bounded_viewport @virtual(adapter: "bounded") {
@@ -721,7 +721,7 @@ fn check_deferred_virtual_write(grid: bool) {
     } else {
         (row_source, vector_rows_descriptor as fn() -> _)
     };
-    let program = parse_native_blueprint(source)
+    let program = parse_blueprint(source)
         .unwrap()
         .compile(&[
             CustomTagSpec::new("bounded_viewport", &[]).with_authoring_descriptor(descriptor)
@@ -855,12 +855,9 @@ fn bounded_nested_loop_checks_actual_length_before_recycle() {
         CustomTagSpec::new("bounded_viewport", &[]).with_authoring_descriptor(rows_descriptor),
         CustomTagSpec::new("audit_control", &[]).with_authoring_descriptor(reset_control),
     ];
-    let program = parse_native_blueprint(source)
-        .unwrap()
-        .compile(&tags)
-        .unwrap();
+    let program = parse_blueprint(source).unwrap().compile(&tags).unwrap();
     assert!(
-        parse_native_blueprint(&source.replace(" @bounded(max: 2)", ""))
+        parse_blueprint(&source.replace(" @bounded(max: 2)", ""))
             .unwrap()
             .compile(&tags)
             .unwrap_err()
@@ -869,7 +866,7 @@ fn bounded_nested_loop_checks_actual_length_before_recycle() {
     );
     let no_reset = [tags[0], CustomTagSpec::new("audit_control", &[])];
     assert!(
-        parse_native_blueprint(source)
+        parse_blueprint(source)
             .unwrap()
             .compile(&no_reset)
             .unwrap_err()

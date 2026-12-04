@@ -41,7 +41,7 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
         r#"
         @fret(1)
 
-        action choose() @host-action("choose")
+        action choose() = "choose"
         template Row {
             state title: String = ""
             box {

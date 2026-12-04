@@ -59,7 +59,7 @@ fn cli_bindgen_output_keeps_the_existing_mtime_when_bytes_match() {
         );
         assert!(result.stdout.is_empty());
     };
-    let document = "@fret(1)\n\naction save() @host-action(\"save\")\ntemplate Feature {\n    button {\n        width: 100px\n        on click => emit save()\n    }\n}\n";
+    let document = "@fret(1)\n\naction save() = \"save\"\ntemplate Feature {\n    button {\n        width: 100px\n        on click => emit save()\n    }\n}\n";
     fs::write(&source, document).unwrap();
     run("-o");
     let original = fs::read(&output).unwrap();
@@ -74,11 +74,7 @@ fn cli_bindgen_output_keeps_the_existing_mtime_when_bytes_match() {
     run("--output");
     assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), time);
     assert_eq!(fs::read(&output).unwrap(), original);
-    fs::write(
-        &source,
-        document.replace("host-action(\"save\")", "host-action(\"apply\")"),
-    )
-    .unwrap();
+    fs::write(&source, document.replace("= \"save\"", "= \"apply\"")).unwrap();
     run("-o");
     assert_ne!(fs::read(&output).unwrap(), original);
     assert_ne!(fs::metadata(&output).unwrap().modified().unwrap(), time);

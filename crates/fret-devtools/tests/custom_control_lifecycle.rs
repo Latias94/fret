@@ -15,7 +15,7 @@ use cookbook::{
 const SOURCE: &str = r#"
     @fret(1)
 
-    extern key_time: Number @host-path("key_time")
+    extern key_time: Number = "key_time"
     template Timeline {
         timeline &track {
             key: "track"

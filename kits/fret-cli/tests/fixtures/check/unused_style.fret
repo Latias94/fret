@@ -9,14 +9,14 @@ style (.misspelled) {
 export style (.exported) {
     opacity: 0.7
 }
-style (.forwarded[variant="outline"]) {
+style (.forwarded) {
     opacity: 0.6
 }
 template Wrapper {
-    param ...rest: Props
-    box ...rest
+    forward root: Props<Paint>
+    box ...root { class: "forwarded" }
 }
 template Main {
-    box @class(correct, active)
-    Wrapper(class: "forwarded", variant: "outline")
+    box @class(correct, true)
+    Wrapper { root { class: "caller" } }
 }

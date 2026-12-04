@@ -87,9 +87,10 @@ fn replacement_chrome_preserves_pointer_focus_actions_and_accessibility() {
             r#"
 @fret(1)
 
-action select() @host-action("select")
+action select() = "select"
 template TabRail {
     button &tab {
+        key: "tab"
         value: "Document"
         class: "rail-tab"
         width: 80px
@@ -105,7 +106,7 @@ template TabRail {
             r#"
                 @fret(1)
 
-                action select() @host-action("select")
+                action select() = "select"
                 template PanelBar {
                     box {
                         class: "panel-bar"
@@ -113,6 +114,7 @@ template TabRail {
                         box {
                             class: "button-wrap"
                             button &entry {
+                                key: "entry"
                                 value: "Document"
                                 class: "panel-entry"
                                 width: 120px
@@ -182,8 +184,8 @@ fn property_row_custom_slot_keeps_the_control_labelled() {
         import "@fret-ui/studio/components/property_row.fret"
         template Inspector {
             PropertyRow(label: "Exposure") {
-                slot label { text &custom_label { value: "EV" } }
-                slot control(label_ref) { text_input &editor { labelled-by: label_ref } }
+                slot label { text &custom_label { key: "custom_label"; value: "EV" } }
+                slot control(label_ref) { text_input &editor { key: "editor"; labelled-by: label_ref } }
             }
         }
         "#;
@@ -204,7 +206,10 @@ fn property_row_custom_slot_keeps_the_control_labelled() {
         .mount(&mut tree, &mut store, "Inspector", Default::default())
         .unwrap();
     let root = mount.root();
-    let column = tree.find_by_key(root, "label_column").unwrap();
+    let column = mount
+        .live_nodes()
+        .find(|&node| mount.part(node) == Some("label-column"))
+        .unwrap();
     let custom = tree.find_by_key(root, "custom_label").unwrap();
     let editor = tree.find_by_key(root, "editor").unwrap();
     assert_eq!(tree.parent(custom), Some(column));
@@ -258,12 +263,14 @@ struct HostedAccessibility {
 
 impl HostedAccessibility {
     fn new(body: &str) -> Self {
+        Self::with_actions("", body)
+    }
+
+    fn with_actions(actions: &str, body: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut controls = BaseRuntime::default();
-        let source = format!(
-            r#"@fret(1); template Surface {{ box {{ flex-direction: "column"; {body} }} }}"#
-        );
+        let source = format!("@fret(1)\n{actions}\ntemplate Surface {{ col {{ {body} }} }}");
         let mount = controls
             .mount(
                 &mut tree,
@@ -335,7 +342,7 @@ impl HostedAccessibility {
     }
 
     fn assert_trigger(&mut self, target: NodeId, name: &str, argument: Option<&str>) {
-        let actions = self.ui.tree.drain_actions().collect::<Vec<_>>();
+        let actions = self.ui.store.drain_actions(&mut self.ui.tree);
         let [
             UiAction::Trigger {
                 source,
@@ -365,17 +372,17 @@ impl TreeChangeHandler for IgnoreAccessibilityChanges {
 
 #[test]
 fn native_hold_click_wakes_an_idle_surface_and_confirms_once_after_a_tick() {
-    let mut surface = HostedAccessibility::new(
+    let mut surface = HostedAccessibility::with_actions(
+        "action seal()",
         r#"
-        hold_button &hold {
-            hold-ms: 250
-            on-press: "seal"
-            box &trigger @part(trigger) { width: 100px; height: 34px; aria-label: "Seal" }
+        hold_button {
+            hold-duration: 250ms
+            on press => emit seal()
+            box &trigger @part(trigger) { key: "trigger"; width: 100px; height: 34px; aria-label: "Seal" }
         }
         "#,
     );
     let trigger = surface.node("trigger");
-    let hold = surface.node("hold");
     surface.tick(0.0);
     let snapshot = surface.publish();
     assert!(node(&snapshot, access_id(trigger)).supports_action(Action::Click));
@@ -389,9 +396,11 @@ fn native_hold_click_wakes_an_idle_surface_and_confirms_once_after_a_tick() {
     assert!(surface.ui.tree.take_anim_frame_request());
     assert!(surface.ui.tree.pending_actions().is_empty());
 
-    surface.tick(0.125);
-    assert!(surface.ui.tree.take_anim_frame_request());
-    surface.tick(0.125);
+    for _ in 0..4 {
+        surface.tick(0.05);
+        assert!(surface.ui.tree.take_anim_frame_request());
+    }
+    surface.tick(0.05);
     assert_eq!(
         surface.ui.tree.state_attr(trigger, "data-state"),
         Some("ready")
@@ -400,7 +409,7 @@ fn native_hold_click_wakes_an_idle_surface_and_confirms_once_after_a_tick() {
     surface.publish();
 
     surface.send(trigger, Action::Click, None);
-    surface.assert_trigger(hold, "seal", None);
+    surface.assert_trigger(trigger, "seal", None);
     assert_eq!(
         surface.ui.tree.state_attr(trigger, "data-state"),
         Some("idle")
@@ -416,12 +425,13 @@ fn native_edits_open_and_refilter_editable_collections_in_the_published_tree() {
         let mut surface = HostedAccessibility::new(&format!(
             r#"
             {kind} {{
-                text_input &editor @part(input) {{ width: 160px; height: 24px; aria-label: "Tree species" }}
+                text_input &editor @part(input) {{ key: "editor"; width: 160px; height: 24px; aria-label: "Tree species" }}
                 box &popup @part(content) {{
+                    key: "popup"
                     width: 160px
                     flex-direction: "column"
-                    text &cedar @part(option) {{ value: "Cedar"; item-key: "cedar"; height: 24px }}
-                    text &maple @part(option) {{ value: "Maple"; item-key: "maple"; height: 24px }}
+                    text &cedar @part(option) {{ key: "cedar"; value: "Cedar"; item-key: "cedar"; height: 24px }}
+                    text &maple @part(option) {{ key: "maple"; value: "Maple"; item-key: "maple"; height: 24px }}
                 }}
             }}
             "#,
@@ -511,21 +521,24 @@ fn native_edits_open_and_refilter_editable_collections_in_the_published_tree() {
 
 #[test]
 fn native_select_click_delivers_the_closing_trigger_and_option_actions_once() {
-    let mut surface = HostedAccessibility::new(
+    let mut surface = HostedAccessibility::with_actions(
+        "action toggle_options()\naction pick_two()",
         r#"
         select &select {
+            key: "select"
             default-value: "one"
             button &trigger @part(trigger) {
+                key: "trigger"
                 value: "Options"
                 width: 100px
                 height: 24px
-                on-click: "toggle_options"
+                on click => emit toggle_options()
             }
             box @part(content) {
                 width: 100px
                 flex-direction: "column"
                 button @part(option) { value: "One"; item-key: "one"; height: 24px }
-                button &two @part(option) { value: "Two"; item-key: "two"; height: 24px; on-click: "pick_two" }
+                button &two @part(option) { key: "two"; value: "Two"; item-key: "two"; height: 24px; on click => emit pick_two() }
             }
         }
         "#,
@@ -584,7 +597,8 @@ fn native_select_click_delivers_the_closing_trigger_and_option_actions_once() {
 
 #[test]
 fn native_listbox_option_click_selects_and_delivers_the_authored_action_once() {
-    let mut surface = HostedAccessibility::new(
+    let mut surface = HostedAccessibility::with_actions(
+        "action pick_two()",
         r#"
         listbox &list {
             default-value: "one"
@@ -592,7 +606,7 @@ fn native_listbox_option_click_selects_and_delivers_the_authored_action_once() {
                 width: 100px
                 flex-direction: "column"
                 button @part(option) { value: "One"; item-key: "one"; height: 24px }
-                button &two @part(option) { value: "Two"; item-key: "two"; height: 24px; on-click: "pick_two" }
+                button &two @part(option) { key: "two"; value: "Two"; item-key: "two"; height: 24px; on click => emit pick_two() }
             }
         }
         "#,
@@ -607,21 +621,22 @@ fn native_listbox_option_click_selects_and_delivers_the_authored_action_once() {
 
 #[test]
 fn native_custom_palette_option_click_delivers_the_authored_action_once() {
-    let mut surface = HostedAccessibility::new(
+    let mut surface = HostedAccessibility::with_actions(
+        "action pick_command(String)",
         r#"
         command_palette &palette {
             authored-results: true
-            button &trigger @part(trigger) { value: "Commands"; width: 100px; height: 24px }
+            button &trigger @part(trigger) { key: "trigger"; value: "Commands"; width: 100px; height: 24px }
             box @part(content) {
                 width: 160px
                 flex-direction: "column"
                 text_input @part(input) { width: 160px; height: 24px }
                 box @part(results) {
                     button &run @part(option) {
+                        key: "run"
                         value: "Run"
                         item-key: "run"
-                        on-click: "pick_command"
-                        arg: "run"
+                        on click => emit pick_command("run")
                         height: 24px
                     }
                 }
@@ -643,12 +658,13 @@ fn native_custom_palette_option_click_delivers_the_authored_action_once() {
 fn native_show_context_menu_opens_and_relocates_the_same_menu() {
     let mut surface = HostedAccessibility::new(
         r#"
-        box &spacer { height: 24px; flex-shrink: 0 }
+        box &spacer { key: "spacer"; height: 24px; flex-shrink: 0 }
         context_menu {
             width: 180px
             height: 40px
-            box &trigger @part(trigger) { width: 180px; height: 40px; aria-label: "Scene" }
+            box &trigger @part(trigger) { key: "trigger"; width: 180px; height: 40px; aria-label: "Scene" }
             box &menu @part(content) {
+                key: "menu"
                 width: 110px
                 height: 32px
                 box @part(entry) { aria-label: "Rename"; width: 110px; height: 32px }
@@ -947,6 +963,7 @@ fn accessibility_can_close_an_open_select_via_only_its_trigger() {
                 r#"
     @fret(1)
 
+    action activate_peer() = "peer"
     template Surface {
         box {
             width: 200px
@@ -955,6 +972,7 @@ fn accessibility_can_close_an_open_select_via_only_its_trigger() {
             select {
                 default-value: "One"
                 button &trigger @part(trigger) {
+                    key: "trigger"
                     value: "Options"
                     width: 80px
                     height: 24px
@@ -972,8 +990,9 @@ fn accessibility_can_close_an_open_select_via_only_its_trigger() {
                 }
             }
             button &peer {
+                key: "peer"
                 value: "Peer"
-                on-click: "peer"
+                on click => emit activate_peer()
                 width: 80px
                 height: 24px
             }
@@ -1016,7 +1035,7 @@ fn accessibility_can_close_an_open_select_via_only_its_trigger() {
     assert!(ui.accessibility_action(SurfaceId(1), &mut app, &bridge, click(menu)));
     assert!(ui.tree.layers().top_overlay(ui.root).is_none());
     assert!(
-        matches!(ui.tree.pending_actions(), [UiAction::Trigger { source, .. }] if *source == peer)
+        matches!(ui.store.drain_actions(&mut ui.tree).as_slice(), [UiAction::Trigger { source, .. }] if *source == peer)
     );
     assert_eq!(
         app.requests.iter().map(|r| r.target).collect::<Vec<_>>(),
@@ -1045,6 +1064,7 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
                 height: 100px
                 step: 40
                 scroll_view &viewport @part(viewport) {
+                    key: "viewport"
                     width: 120px
                     height: 100px
                     scroll-axis: "vertical"
@@ -1058,6 +1078,7 @@ fn host_and_default_scrollbar_handler_use_live_signed_offsets_between_frames() {
                     width: 14px
                     height: 100px
                     box &thumb @part(thumb) {
+                        key: "thumb"
                         width: 14px
                         height: 12px
                         aria-label: "Scroll"

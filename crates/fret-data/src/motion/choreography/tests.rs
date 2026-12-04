@@ -1,8 +1,8 @@
 use fret_core::input::{ChangeSource, SeatId};
 
 use super::*;
-use crate::expr::{NativeEnumCase, NativeValueType};
-use crate::{ValueKind, native::parse_native_blueprint};
+use crate::expr::{EnumCase, ExprType};
+use crate::{ValueKind, parse_blueprint};
 
 const LIMITS: Limits = Limits {
     edge_slots: 20,
@@ -17,13 +17,13 @@ fn origin() -> Origin {
     }
 }
 
-fn domain() -> NativeMatchDomain {
-    NativeMatchDomain::Enum {
+fn domain() -> MatchDomain {
+    MatchDomain::Enum {
         name: "Mode".into(),
         nullable: false,
         cases: ["A", "B", "C", "D"]
             .into_iter()
-            .map(|name| NativeEnumCase {
+            .map(|name| EnumCase {
                 name: name.into(),
                 payload: None,
             })
@@ -31,12 +31,7 @@ fn domain() -> NativeMatchDomain {
     }
 }
 
-fn linked(
-    edges: &str,
-    frames: &str,
-    domain: &NativeMatchDomain,
-    limits: Limits,
-) -> Checked<Program> {
+fn linked(edges: &str, frames: &str, domain: &MatchDomain, limits: Limits) -> Checked<Program> {
     let source =
         format!("@fret(1)\n{frames}\ntemplate App {{ choreography flow(mode) {{\n{edges}\n}} }}");
     let parse = fret_syntax::parse(&source);
@@ -47,20 +42,20 @@ fn linked(
         .find(|node| node.kind() == fret_syntax::SyntaxKind::Choreo)
         .unwrap();
     let declaration = syntax::lower(&node, 0, |node, name| {
-        let literal = crate::expr::native_leaf_literal(node).unwrap();
+        let literal = crate::expr::leaf_literal(node).unwrap();
         Ok(Entry {
             name: name.map(Into::into),
             span: SourceSpan::default(),
             annotation: None,
-            value: literal.map_or_else(|| PropExpr::NativeExpression(node.text().into()), Literal),
+            value: literal.map_or_else(|| PropExpr::Expression(node.text().into()), Literal),
         })
     })?;
     assert_eq!(declaration.name()?, "flow");
     assert!(matches!(
         declaration.prop("observe").unwrap().value,
-        PropExpr::NativeExpression(_)
+        PropExpr::Expression(_)
     ));
-    let source = parse_native_blueprint(&format!("@fret(1)\n{frames}"))?;
+    let source = parse_blueprint(&format!("@fret(1)\n{frames}"))?;
     let frames = keyframes(&source, None)?;
     Program::link(
         &declaration,
@@ -538,10 +533,10 @@ fn reduced_motion_releases_leases_and_skips_decorative_markers() {
 #[test]
 fn invalid_domains_edges_and_writers_are_rejected_before_playback() {
     let mut payload = domain();
-    let NativeMatchDomain::Enum { cases, .. } = &mut payload else {
+    let MatchDomain::Enum { cases, .. } = &mut payload else {
         unreachable!()
     };
-    cases[0].payload = Some(NativeValueType::new(ValueKind::I64, false));
+    cases[0].payload = Some(ExprType::new(ValueKind::I64, false));
     assert!(linked("", "", &payload, LIMITS).is_err());
     assert!(
         linked(
@@ -573,7 +568,7 @@ fn invalid_domains_edges_and_writers_are_rejected_before_playback() {
 
 #[test]
 fn compiler_sites_admit_forward_handles_only_in_proved_singleton_scopes() {
-    let source = parse_native_blueprint(
+    let source = parse_blueprint(
         r#"@fret(1)
     template App {
         box &always

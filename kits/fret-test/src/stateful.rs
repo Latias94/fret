@@ -27,58 +27,71 @@ const MAX_FOLLOW_UP_FRAMES: usize = 4;
 const STEP: Duration = Duration::from_millis(16);
 const FIXTURE: &str = r#"@fret(1)
 
-action rename() @host-action("rename")
+extern amount: Number
+extern readonly caption: String
+action rename(Object)
 template Oracle {
     box &surface {
+        key: "surface"
         width: 100%
         height: 100%
         flex-direction: "column"
         drag_number &number {
+            key: "number"
             value <=> amount
             min: 0
             max: 100
             step: 1
             text_input &editor @part(input) {
+                key: "editor"
                 width: 100px
                 height: 24px
                 aria-label: "Amount"
             }
         }
         tree_view &outline {
+            key: "outline"
             row-height: 20
-            on-rename: rename
+            on rename(request) => emit rename(request)
             width: 164px
             height: 60px
             scroll_view &outline_scroll {
+                key: "outline_scroll"
                 width: 164px
                 height: 60px
                 scroll-axis: "vertical"
                 host_slot &outline_content @part(content) {
+                    key: "outline_content"
                     width: 164px
                 }
             }
         }
         scroll_view &list {
+            key: "list"
             width: 164px
             height: 55px
             scroll-axis: "vertical"
-            host_slot &list_content
+            host_slot &list_content { key: "list_content" }
         }
         box &panel {
+            key: "panel"
             width: 70%
             flex-direction: "row"
             align-items: "baseline"
             text &caption {
+                key: "caption"
                 text: caption
                 width: 65%
                 font-size: 14px
             }
             text &unit {
+                key: "unit"
                 value: "units"
                 font-size: 10px
             }
         }
         box &churn {
+            key: "churn"
             width: 164px
             height: 24px
         }

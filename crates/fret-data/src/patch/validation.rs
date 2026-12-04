@@ -7,8 +7,7 @@ use smol_str::SmolStr;
 use super::{
     CompiledModule, Desired, MountedNode, Template,
     expand::{
-        call_properties, forwards_rest, is_rest_marker, native_pack, projected_content,
-        slot_arguments,
+        call_properties, forwards_rest, is_rest_marker, pack, projected_content, slot_arguments,
     },
     is_flow,
 };
@@ -53,7 +52,7 @@ impl<'a> DeclaredType<'a> {
 
 type Locals<'a> = SmallVec<[(&'a str, Option<DeclaredType<'a>>); 8]>;
 
-fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node, native: bool) -> Parsed<()> {
+fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
     let (_, item, key) = node.loop_inputs()?;
     let name = node
         .prop("item-type")
@@ -114,11 +113,7 @@ fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node, native: bool) ->
         }
     }
     locals.push((item, declared));
-    if let Some(index) = if native {
-        node.text("@index")
-    } else {
-        Some("index")
-    } {
+    if let Some(index) = node.text("@index") {
         locals.push((
             index,
             Some(DeclaredType {
@@ -417,11 +412,11 @@ impl<'a> SourceValidation<'a> {
     }
 
     fn template(&mut self, template: &'a Node) -> Parsed<()> {
-        if self.source.native {
+        {
             self.check_slot_topology(&template.children)?;
             self.check_anchor_slots(&template.children, None)?;
         }
-        if self.source.native && template.prop("@props-pack").is_some() {
+        if template.prop("@props-pack").is_some() {
             let bounds = self.topology_bounds(
                 &template.children,
                 PartScope::default(),
@@ -468,7 +463,7 @@ impl<'a> SourceValidation<'a> {
             match node.tag.as_str() {
                 "param" | "event" => {}
                 "state" | "computed" | "out" => self.default(node, &locals)?,
-                "let" if self.source.native => self.bind_let(node, &mut locals)?,
+                "let" => self.bind_let(node, &mut locals)?,
                 _ => self.visit(node, &mut locals)?,
             }
         }
@@ -488,13 +483,9 @@ impl<'a> SourceValidation<'a> {
             && let Some(entry) = node.arg(1).or_else(|| node.prop("default"))
         {
             let name = node.name()?;
-            self.check_type(
-                entry,
-                locals,
-                expected,
-                self.source.native || node.tag == "param",
-                || format!("default of `{name}`"),
-            )?;
+            self.check_type(entry, locals, expected, true, || {
+                format!("default of `{name}`")
+            })?;
         }
         Ok(())
     }
@@ -710,7 +701,7 @@ impl<'a> SourceValidation<'a> {
             "use" => {
                 let index = self.callee(node)?;
                 self.check_call(node, index)?;
-                if self.source.native {
+                {
                     self.check_pack(node, index, locals)?;
                 }
                 for (_, entry, ()) in call_properties(node, (), &[], None) {
@@ -746,7 +737,7 @@ impl<'a> SourceValidation<'a> {
                             || !child.slot_input()
                                 && !matches!(child.tag.as_str(), "on" | "@root" | "style")
                     }) {
-                        if self.source.native && child.tag == "let" {
+                        if child.tag == "let" {
                             self.bind_let(child, locals)?;
                         } else {
                             self.visit(child, locals)?;
@@ -767,15 +758,15 @@ impl<'a> SourceValidation<'a> {
                         format!("`for` requires a `list`, got `{}`", kind_name(actual)),
                     );
                 }
-                add_loop_locals(locals, node, self.source.native)?;
+                add_loop_locals(locals, node)?;
             }
             "set" | "write-intent" => self.validate_write(node, locals)?,
             "param" | "state" | "computed" => {
                 return fail(node.span, "declaration must be a direct template child");
             }
             "on" | "emit" | "provide" | "consume" => {}
-            "event-if" | "event-arm" if self.source.native => {}
-            "style" | "@root" if self.source.native => return Ok(()),
+            "event-if" | "event-arm" => {}
+            "style" | "@root" => return Ok(()),
             _ if !is_flow(&node.tag) && (self.check_properties || node.tag == "render-slot") => {
                 self.element_properties(node, locals)?
             }
@@ -785,7 +776,7 @@ impl<'a> SourceValidation<'a> {
             _ => {}
         }
         for child in &node.children {
-            if self.source.native && child.tag == "let" {
+            if child.tag == "let" {
                 self.bind_let(child, locals)?;
             } else {
                 self.visit(child, locals)?;
@@ -797,7 +788,7 @@ impl<'a> SourceValidation<'a> {
 
     fn check_call(&self, call: &'a Node, index: usize) -> Parsed<()> {
         let signature = &self.signatures[&index];
-        if self.source.native {
+        {
             let mut handlers = FxHashSet::default();
             for handler in call
                 .children
@@ -816,11 +807,10 @@ impl<'a> SourceValidation<'a> {
                 }
             }
         }
-        if self.source.native
-            && call
-                .entries
-                .iter()
-                .any(|entry| crate::schema::context_slot_key(entry.field()).is_some())
+        if call
+            .entries
+            .iter()
+            .any(|entry| crate::schema::context_slot_key(entry.field()).is_some())
         {
             let scope = PartScope::default();
             let bounds = self.root_bounds(
@@ -829,15 +819,14 @@ impl<'a> SourceValidation<'a> {
             )?;
             call.span.ensure(
                 bounds == (1, 1),
-                "command-context requires exactly one native root",
+                "command-context requires exactly one concrete root",
             )?;
         }
-        if self.source.native
-            && call
-                .children
-                .iter()
-                .filter_map(|block| self.module.attached_styles.get(block.span))
-                .any(|rule| rule.targets_root())
+        if call
+            .children
+            .iter()
+            .filter_map(|block| self.module.attached_styles.get(block.span))
+            .any(|rule| rule.targets_root())
         {
             let scope = PartScope::default();
             let bounds = self.root_bounds(
@@ -846,7 +835,7 @@ impl<'a> SourceValidation<'a> {
             )?;
             call.span.ensure(
                 bounds == (1, 1),
-                "instance style requires exactly one native root",
+                "instance style requires exactly one concrete root",
             )?;
         }
         if !forwards_rest(call) {
@@ -862,8 +851,7 @@ impl<'a> SourceValidation<'a> {
                 }
             }
         }
-        if self.source.native
-            && !signature.slots.contains_key("default")
+        if !signature.slots.contains_key("default")
             && let Some(child) = call
                 .children
                 .iter()
@@ -888,42 +876,27 @@ impl<'a> SourceValidation<'a> {
                 && !input.is_some_and(|slot| slot.flag("@slot-relay"))
             {
                 let span = input.map_or(call.span, |input| input.span);
-                if self.source.native {
-                    let bounds = self.roots_with(
-                        children,
-                        PartScope {
-                            skip_named_slots: input.is_none(),
-                            ..Default::default()
-                        },
-                        &mut |root| {
-                            for merge in signature
-                                .merges
-                                .iter()
-                                .filter(|merge| merge.name().ok() == Some(name))
-                            {
-                                self.check_merge_attachment(merge, root)?;
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    span.ensure(
-                        bounds == (1, 1),
-                        "a merge slot requires exactly one native root on every branch",
-                    )?;
-                    continue;
-                }
-                let mut roots = children.iter().filter(|node| {
-                    projected_content(node) && !(input.is_none() && node.slot_input())
-                });
-                let root = roots.next();
-                if root.is_none_or(|node| is_flow(&node.tag) && node.tag != "use")
-                    || roots.next().is_some()
-                {
-                    return fail(
-                        span,
-                        "a `merge-props` slot requires exactly one projected element",
-                    );
-                }
+                let bounds = self.roots_with(
+                    children,
+                    PartScope {
+                        skip_named_slots: input.is_none(),
+                        ..Default::default()
+                    },
+                    &mut |root| {
+                        for merge in signature
+                            .merges
+                            .iter()
+                            .filter(|merge| merge.name().ok() == Some(name))
+                        {
+                            self.check_merge_attachment(merge, root)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                span.ensure(
+                    bounds == (1, 1),
+                    "a merge slot requires exactly one concrete root on every branch",
+                )?;
             }
         }
         Ok(())
@@ -1079,11 +1052,7 @@ impl<'a> SourceValidation<'a> {
     }
 
     fn check_pack(&self, call: &'a Node, index: usize, locals: &Locals<'a>) -> Parsed<()> {
-        let entries: SmallVec<[_; 4]> = call
-            .entries
-            .iter()
-            .filter(|entry| native_pack(entry))
-            .collect();
+        let entries: SmallVec<[_; 4]> = call.entries.iter().filter(|entry| pack(entry)).collect();
         let pack_events = call
             .children
             .iter()
@@ -1148,7 +1117,7 @@ impl<'a> SourceValidation<'a> {
                     };
                     entry.span.ensure(
                         groups.iter().any(|group| {
-                            crate::schema::native_forward_property_mode(
+                            crate::schema::forward_property_mode(
                                 &node.tag,
                                 field,
                                 group.id(),
@@ -1188,8 +1157,7 @@ impl<'a> SourceValidation<'a> {
         {
             return fail(node.span, format!("unknown element `{tag}`"));
         }
-        let contents =
-            self.source.native && node.prop("display").and_then(Entry::as_str) == Some("contents");
+        let contents = node.prop("display").and_then(Entry::as_str) == Some("contents");
         if contents {
             node.span.ensure(
                 tag == "box" && !node.children.iter().any(|child| child.tag == "on"),
@@ -1202,10 +1170,10 @@ impl<'a> SourceValidation<'a> {
                     entry.field(),
                     "display" | "id" | "key" | "class" | "flex-direction"
                 )
-                && !super::expand::native_node_metadata(entry.field())
+                && !super::expand::node_metadata(entry.field())
             {
                 entry.span.ensure(
-                    crate::schema::native_property_effects(
+                    crate::schema::resolve_property_effects(
                         tag,
                         entry.field(),
                         self.module.custom_tags(),
@@ -1222,16 +1190,13 @@ impl<'a> SourceValidation<'a> {
                     "property requires a layout or interaction box",
                 )?;
             }
-            if self.source.native
-                && (entry.field() == "@focus-unavailable"
-                    || super::configuration::focus_link(entry.field())
-                        && matches!(&entry.value, PropExpr::Literal(UiValue::Object(reference)) if reference.contains_key("@node-ref")))
+            if entry.field() == "@focus-unavailable"
+                || super::configuration::focus_link(entry.field())
+                    && matches!(&entry.value, PropExpr::Literal(UiValue::Object(reference)) if reference.contains_key("@node-ref"))
             {
                 continue;
             }
-            if is_rest_marker(entry)
-                || self.source.native && super::expand::native_node_metadata(entry.field())
-            {
+            if is_rest_marker(entry) || super::expand::node_metadata(entry.field()) {
                 continue;
             }
             let name = canonical_property(tag, entry.field());
@@ -1331,80 +1296,20 @@ impl<'a> SourceValidation<'a> {
         locals: &Locals<'a>,
     ) -> Parsed<()> {
         let parameter = parameter_name(name);
-        if self.source.native {
-            let Some(expected) = self.signatures[&index].params.get(parameter) else {
-                return fail(entry.span, format!("unknown argument `{name}`"));
-            };
-            if let Some(expected) = expected {
-                self.check_type(entry, locals, *expected, true, || {
-                    format!("argument `{name}`")
-                })?;
-            }
-            return Ok(());
-        }
-        let mut accepted = name == "class";
-        let mut pending: SmallVec<[usize; 4]> = smallvec::smallvec![index];
-        let mut seen = FxHashSet::default();
-        while let Some(index) = pending.pop() {
-            let signature = &self.signatures[&index];
-            if !seen.insert(index) {
-                continue;
-            }
-            let declared = signature.params.get(parameter);
-            if let Some(expected) = declared {
-                accepted = true;
-                if let Some(expected) = expected {
-                    self.check_type(entry, locals, *expected, true, || {
-                        format!("argument `{name}`")
-                    })?;
-                    // The wrapper's use site checks its declared, possibly widened type.
-                    continue;
-                }
-            }
-            if signature.params.is_empty() && signature.rest.is_empty() {
-                accepted = true;
-                continue;
-            }
-            for node in &signature.rest {
-                if node.tag == "use" {
-                    if (declared.is_none()
-                        || call_properties(node, (), &[], None).any(|(name, entry, ())| {
-                            parameter_name(name) == parameter
-                                && self.module.is_parameter_reference(entry, parameter)
-                        }))
-                        && let Ok(callee) = self.callee(node)
-                    {
-                        pending.push(callee);
-                    }
-                } else if declared.is_some() {
-                    continue;
-                } else if name == "bind:id" && node.tag == "render-slot" {
-                    return fail(entry.span, "use `id` for a render slot, not `bind:id`");
-                } else if let Some(kind) = property_kind(&node.tag, name, self.module.custom_tags())
-                {
-                    accepted = true;
-                    if self.check_properties {
-                        self.check_property(
-                            &node.tag,
-                            canonical_property(&node.tag, name),
-                            kind,
-                            entry,
-                            locals,
-                        )?;
-                    }
-                }
-            }
-        }
-        if !accepted {
+        let Some(expected) = self.signatures[&index].params.get(parameter) else {
             return fail(entry.span, format!("unknown argument `{name}`"));
+        };
+        if let Some(expected) = expected {
+            self.check_type(entry, locals, *expected, true, || {
+                format!("argument `{name}`")
+            })?;
         }
         Ok(())
     }
 
     fn call_locals(&self, index: usize, call: &'a Node, caller: &Locals<'a>) -> Parsed<Locals<'a>> {
         let signature = &self.signatures[&index];
-        let implicit =
-            !self.source.native && signature.params.is_empty() && signature.rest.is_empty();
+        let implicit = false;
         let mut locals = Locals::new();
         for (_, entry, ()) in call_properties(call, (), &[], None) {
             if let Some(name) = use_argument(entry).map(parameter_name)
@@ -1528,7 +1433,7 @@ impl<'a> SourceValidation<'a> {
         let mut branch_taken = false;
         let block_start = locals.len();
         for node in nodes {
-            if self.source.native && node.tag == "let" {
+            if node.tag == "let" {
                 self.bind_let(node, locals)?;
                 continue;
             }
@@ -1561,7 +1466,7 @@ impl<'a> SourceValidation<'a> {
                     }
                     continue;
                 }
-                "for" => add_loop_locals(locals, node, self.source.native)?,
+                "for" => add_loop_locals(locals, node)?,
                 "slot" => {
                     let bindings = self.slot_exports(node, locals);
                     let name = node.name()?;
@@ -1779,12 +1684,11 @@ impl<'a> SourceValidation<'a> {
             let count =
                 self.possible_parts(&node.children, &scope, PartParent::Controller, query)?;
             if count < part.min_count {
-                if self.source.native
-                    && spec
-                        .authoring_descriptor()
-                        .as_ref()
-                        .and_then(|descriptor| descriptor.part(part.name))
-                        .is_some_and(|part| part.role == crate::schema::PartRole::Decorator)
+                if spec
+                    .authoring_descriptor()
+                    .as_ref()
+                    .and_then(|descriptor| descriptor.part(part.name))
+                    .is_some_and(|part| part.role == crate::schema::PartRole::Decorator)
                 {
                     continue;
                 }
@@ -2394,7 +2298,7 @@ pub(super) fn validate_private_geometry<'a>(
         if binding
             .dependencies()
             .any(|path| store.is_diagnostic_redacted(path))
-            && crate::schema::native_property_effects(&node.tag, name, module.custom_tags())
+            && crate::schema::resolve_property_effects(&node.tag, name, module.custom_tags())
                 .is_some_and(|effects| {
                     [
                         PropertyEffect::Hit,

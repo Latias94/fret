@@ -775,15 +775,18 @@ fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
 
         template Outline {
             tree_view &outline {
+                key: "outline"
                 row-height: 20
                 width: 120px
                 height: 100px
                 scroll_view &viewport {
+                    key: "viewport"
                     scroll-axis: "vertical"
                     width: 120px
                     height: 100px
                     flex-direction: "column"
                     host_slot &rows @part(content) {
+                        key: "rows"
                         width: 120px
                         flex-shrink: 0
                     }

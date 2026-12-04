@@ -12,6 +12,7 @@ exclude = ["/tests/"]
 [dependencies]
 dunce = "1"
 fret-data.workspace = true
+fret-syntax.workspace = true
 fret-tooling.workspace = true
 fret-ui-assets.workspace = true
 serde.workspace = true

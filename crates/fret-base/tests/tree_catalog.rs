@@ -25,7 +25,7 @@ use fret_render::DrawList;
 const SCENE: &str = r#"
 @fret(1)
 
-action inscribe(Object) @host-action("inscribe")
+action inscribe(Object) = "inscribe"
 template SeedLedger {
     tree_view &ledger { key: "ledger";
         class: "specimen"
@@ -320,7 +320,7 @@ fn bind_selection(scene: &mut Scene, keys: &[&str]) {
 #[test]
 fn selected_tree_drag_carries_the_live_model_order_and_rejects_cycles_for_every_source() {
     let source = SCENE
-        .replace(r#"action inscribe(Object) @host-action("inscribe")"#, r#"action inscribe(Object) @host-action("inscribe"); action move_rows(Object) @host-action("move_rows")"#)
+        .replace(r#"action inscribe(Object) = "inscribe""#, r#"action inscribe(Object) = "inscribe"; action move_rows(Object) = "move_rows""#)
         .replace(
             "row-height: 20",
             "row-height: 20 ; selection-mode: \"multiple\" ; value <=> selection ; on drop(request) => emit move_rows(request)",
@@ -406,7 +406,7 @@ fn selected_tree_drag_carries_the_live_model_order_and_rejects_cycles_for_every_
 
 #[test]
 fn delete_never_falls_back_from_an_explicit_ineligible_selection() {
-    let source = SCENE.replace(r#"action inscribe(Object) @host-action("inscribe")"#, r#"action inscribe(Object) @host-action("inscribe"); action remove_rows(List<RowKey>) @host-action("remove_rows")"#).replace(
+    let source = SCENE.replace(r#"action inscribe(Object) = "inscribe""#, r#"action inscribe(Object) = "inscribe"; action remove_rows(List<RowKey>) = "remove_rows""#).replace(
         "row-height: 20", "row-height: 20 ; selection-mode: \"multiple\" ; value <=> selection ; on delete(keys) => emit remove_rows(keys)",
     );
     let mut scene = Scene::from_source(&source);
@@ -1053,7 +1053,7 @@ fn offscreen_tree_focus_reveals_the_key_before_projecting_it() {
 #[test]
 fn delete_during_offscreen_reveal_does_not_target_the_old_active_row() {
     let source = SCENE
-        .replace(r#"action inscribe(Object) @host-action("inscribe")"#, r#"action inscribe(Object) @host-action("inscribe"); action remove_rows(List<RowKey>) @host-action("remove_rows")"#)
+        .replace(r#"action inscribe(Object) = "inscribe""#, r#"action inscribe(Object) = "inscribe"; action remove_rows(List<RowKey>) = "remove_rows""#)
         .replace("row-height: 20", "row-height: 20 ; on delete(keys) => emit remove_rows(keys)");
     let mut scene = Scene::from_source(&source);
     scene.set_rows((0..16).map(|index| TreeRow::new(row_key(index), format!("Species {index}"))));
@@ -1713,7 +1713,7 @@ fn segment_sums_recover_small_bands_and_virtual_plans_follow_the_end() {
 
 #[test]
 fn authored_outliner_indents_pooled_rows_and_reports_multiple_selection() {
-    let source = SCENE.replace(r#"action inscribe(Object) @host-action("inscribe")"#, r#"action inscribe(Object) @host-action("inscribe"); action choose_rows(Value) @host-action("choose_rows")"#).replace(
+    let source = SCENE.replace(r#"action inscribe(Object) = "inscribe""#, r#"action inscribe(Object) = "inscribe"; action choose_rows(Value) = "choose_rows""#).replace(
         "row-height: 20",
         "row-height: 20 ; indentation: 12; drag-kind: 17 ; selection-mode: \"multiple\" ; on select(selection) => emit choose_rows(selection)",
     );

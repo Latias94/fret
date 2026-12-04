@@ -610,10 +610,10 @@ fn canonicalization_preserves_optional_member_presence() {
 }
 
 #[test]
-fn effective_properties_drive_root_grants_and_native_outputs() {
+fn effective_properties_drive_root_grants_and_outputs() {
     use fret_data::schema::{
-        OutputUse, PropertyEffect, native_forward_property, native_property_effects,
-        native_value_output, supports_display_contents, validate_descriptor,
+        OutputUse, PropertyEffect, forward_property, resolve_property_effects,
+        supports_display_contents, validate_descriptor, value_output,
     };
     let descriptor = locked_a();
     validate_descriptor(&descriptor).unwrap();
@@ -626,10 +626,10 @@ fn effective_properties_drive_root_grants_and_native_outputs() {
         [PropertyEffect::Layout, PropertyEffect::Paint].into()
     );
     assert_eq!(
-        native_property_effects("box", "pointer-filter", &[]),
+        resolve_property_effects("box", "pointer-filter", &[]),
         Some([PropertyEffect::Hit].into())
     );
-    assert_eq!(native_property_effects("box", "on-click", &[]), None);
+    assert_eq!(resolve_property_effects("box", "on-click", &[]), None);
     for (tag, prop, group) in [
         ("box", "width", "Layout"),
         ("box", "color", "Paint"),
@@ -637,18 +637,18 @@ fn effective_properties_drive_root_grants_and_native_outputs() {
         ("box", "opacity", "Motion"),
         ("Scrubber", "aria-label", "A11y"),
     ] {
-        assert!(native_forward_property(
+        assert!(forward_property(
             tag,
             prop,
             group,
             &[RUNTIME_TAG.with_authoring_descriptor(locked_a)]
         ));
     }
-    assert!(!native_forward_property("box", "id", "Layout", &[]));
-    assert!(!native_forward_property("box", "font-size", "Paint", &[]));
+    assert!(!forward_property("box", "id", "Layout", &[]));
+    assert!(!forward_property("box", "font-size", "Paint", &[]));
     assert!(supports_display_contents("box"));
     assert!(!supports_display_contents("button"));
-    let output = native_value_output(
+    let output = value_output(
         "Scrubber",
         "visible",
         &[RUNTIME_TAG.with_authoring_descriptor(locked_a)],

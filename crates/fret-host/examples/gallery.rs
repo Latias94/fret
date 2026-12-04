@@ -77,27 +77,20 @@ const EXPORT_JPEG: &str = "fret-ui-app.command.export-jpeg";
 const RENAME_ROW: &str = "fret-ui-studio.outliner.rename";
 const OPEN_STORY: &str = "showcase.story.";
 
-const GALLERY_CHROME: &str = concat!(
-    include_str!("gallery/chrome.fret"),
-    r#"
-action "showcase.view"
-action "showcase.theme"
-action "showcase.dir"
-"#,
-);
+const GALLERY_CHROME: &str = include_str!("gallery/chrome.fret");
 
 const STORY_CHROME: &str = r#"
 import "gallery_chrome.fret"
 import "@fret-ui/app/components/toast.fret" as app
-import "@fret-ui/stories/app/_command_palette.fret" as app
+import "@fret-ui/stories/app/_command_palette.fret" as commands
 theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
+    import "@fret-ui/app/themes/dark.fret" as app_theme
 }
 theme light @theme(palette: "light") {
-    import "@fret-ui/app/themes/light.fret" as app
+    import "@fret-ui/app/themes/light.fret" as app_theme
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high-contrast.fret" as app
+    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
 }
 style (.story-shell) {
     width: 100vw
@@ -110,7 +103,7 @@ style (.story-stage) {
     min-height: 0px
     flex-grow: 1
     flex-direction: "column"
-    bg: $(app::surface.base)
+    bg: $(app_theme::surface.base)
 }
 style (.story-scroll) {
     width: 100%
@@ -126,29 +119,30 @@ const APP_SHELL_FRET: &str = r#"
 
 import "gallery_chrome.fret"
 import "@fret-ui/app/gallery.fret" as app
-import "@fret-ui/app/themes/light.fret" as app
+import "@fret-ui/app/themes/light.fret" as app_theme
+extern readonly render_quality: String? = "gallery.render_quality"
 theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
+    import "@fret-ui/app/themes/dark.fret" as app_theme
 }
 theme light @theme(palette: "light") {
-    import "@fret-ui/app/themes/light.fret" as app
+    import "@fret-ui/app/themes/light.fret" as app_theme
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high-contrast.fret" as app
+    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
 }
 style (.showcase-root) {
     width: 100vw
     height: 100vh
     flex-direction: "column"
     clip-children: true
-    bg: $(app::surface.base)
+    bg: $(app_theme::surface.base)
 }
 template Showcase {
     box &showcase_root {
         class: "showcase-root"
         direction: $(locale.dir)
         ShowcaseBar &showcase_chrome(view: "app")
-        app::Gallery &gallery(hosted_collections: true, selected_render_quality: gallery.render_quality)
+        app::Gallery &gallery(hosted_collections: true, selected_render_quality: render_quality)
     }
 }
 "#;
@@ -158,18 +152,18 @@ const STUDIO_SHELL_FRET: &str = r#"
 
 import "gallery_chrome.fret"
 import "@fret-ui/studio/gallery.fret"
-import "@fret-ui/stories/app/_command_palette.fret" as app
+import "@fret-ui/stories/app/_command_palette.fret" as commands
 theme dark @theme(palette: "dark") {
     import "@fret-ui/studio/themes/dark.fret"
-    import "@fret-ui/app/themes/dark.fret" as app
+    import "@fret-ui/app/themes/dark.fret" as app_theme
 }
 theme light @theme(palette: "light") {
     import "@fret-ui/studio/themes/light.fret"
-    import "@fret-ui/app/themes/light.fret" as app
+    import "@fret-ui/app/themes/light.fret" as app_theme
 }
 theme high_contrast @theme(contrast: true) {
     import "@fret-ui/studio/themes/high-contrast.fret"
-    import "@fret-ui/app/themes/high-contrast.fret" as app
+    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
 }
 style (.showcase-root) {
     width: 100vw
@@ -193,7 +187,7 @@ template Showcase {
             class: "showcase-stage"
             Gallery &gallery()
         }
-        app::GalleryCommandPalette &palette()
+        commands::GalleryCommandPalette &palette()
     }
 }
 "#;
@@ -202,25 +196,32 @@ const DUAL_SHELL_FRET: &str = r#"
 @fret(1)
 
 import "gallery_chrome.fret"
-import "@fret-ui/stories/app/_command_palette.fret" as app
+import "@fret-ui/app/index.fret" as app
+import "@fret-ui/stories/app/_command_palette.fret" as commands
 import "@fret-ui/studio/gallery.fret" as studio
 theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app
-    import "@fret-ui/studio/themes/dark.fret" as studio
+    import "@fret-ui/app/themes/dark.fret" as app_theme
+    import "@fret-ui/studio/themes/dark.fret" as studio_theme
 }
 theme light @theme(palette: "light") {
-    import "@fret-ui/app/themes/light.fret" as app
-    import "@fret-ui/studio/themes/light.fret" as studio
+    import "@fret-ui/app/themes/light.fret" as app_theme
+    import "@fret-ui/studio/themes/light.fret" as studio_theme
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high-contrast.fret" as app
-    import "@fret-ui/studio/themes/high-contrast.fret" as studio
+    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
+    import "@fret-ui/studio/themes/high-contrast.fret" as studio_theme
 }
-action preview_settings_open() @host-action("preview.settings.open")
-action preview_settings_reload() @host-action("preview.settings.reload")
-action preview_settings_close() @host-action("preview.settings.close")
-action preview_settings_save() @host-action("preview.settings.save")
-action preview_settings_undo() @host-action("preview.settings.undo")
+action preview_settings_open() = "preview.settings.open"
+action preview_settings_reload() = "preview.settings.reload"
+action preview_settings_close() = "preview.settings.close"
+action preview_settings_save() = "preview.settings.save"
+action preview_settings_undo() = "preview.settings.undo"
+struct ShowcaseSettings {
+    name: String
+    samples: Int
+}
+extern readonly committed_settings: ShowcaseSettings = "showcase.settings"
+extern readonly settings_can_undo: Bool? = "showcase.settings_can_undo"
 state settings_open: Bool = false
 state settings_dirty: Bool = false
 state settings_stale: Bool = false
@@ -233,7 +234,7 @@ style (.showcase-root) {
     height: 100vh
     flex-direction: "column"
     clip-children: true
-    bg: $(studio::surface.base)
+    bg: $(studio_theme::surface.base)
 }
 style (.showcase-dual-stage) {
     width: 100%
@@ -245,30 +246,30 @@ style (.showcase-dual-stage) {
     align-items: "stretch"
 }
 style (.showcase-dual-app-pane) {
-    width: "clamp(230px, 28vw, 336px)"
+    width: clamp(230px, 28vw, 336px)
     flex-shrink: 0
     flex-direction: "column"
-    gap: $(app::space.md)
-    padding: $(app::space.md)
-    bg: $(app::surface.base)
+    gap: $(app_theme::space.md)
+    padding: $(app_theme::space.md)
+    bg: $(app_theme::surface.base)
     border-width: 1
-    border-color: $(app::border.subtle)
-    radius: $(app::radius.lg)
+    border-color: $(app_theme::border.subtle)
+    radius: $(app_theme::radius.lg)
 }
 style (.showcase-settings-body) {
     flex-direction: "column"
-    gap: $(app::space.md)
+    gap: $(app_theme::space.md)
 }
 style (.showcase-settings-summary) {
-    color: $(app::text.primary)
-    font-family: $(app::font.ui)
-    font-size: $(app::font.size-md)
+    color: $(app_theme::text.primary)
+    font-family: $(app_theme::font.ui)
+    font-size: $(app_theme::font.size-md)
     font-variant-numeric: "tabular"
 }
 style (.showcase-settings-warning) {
-    color: $(app::status.warning)
-    font-family: $(app::font.ui)
-    font-size: $(app::font.size-md)
+    color: $(app_theme::status.warning)
+    font-family: $(app_theme::font.ui)
+    font-size: $(app_theme::font.size-md)
 }
 style (.showcase-dual-studio-pane) {
     width: 0px
@@ -276,10 +277,10 @@ style (.showcase-dual-studio-pane) {
     height: 100%
     flex-grow: 1
     border-width: 1
-    border-color: $(studio::border.subtle)
-    radius: $(studio::radius.sm)
+    border-color: $(studio_theme::border.subtle)
+    radius: $(studio_theme::radius.sm)
     padding: 6px
-    bg: $(studio::surface.base)
+    bg: $(studio_theme::surface.base)
 }
 template Showcase {
     box &showcase_root {
@@ -295,29 +296,44 @@ template Showcase {
                         app::Badge &dual_badge(label: "Ready", tone: "success")
                         text &committed_name {
                             class: "showcase-settings-summary"
-                            value: f"Project: {showcase.settings["name"]}"
+                            value: f"Project: {committed_settings.name}"
                         }
                         text &committed_samples {
                             class: "showcase-settings-summary"
-                            value: f"Samples: {showcase.settings["samples"]}"
+                            value: f"Samples: {committed_settings.samples}"
                         }
-                        app::Switch &dual_sync(label: "Live preview sync", checked: live_sync)
-                        app::Dialog &settings(open: settings_open, title: "Project settings", trigger_label: "Edit project settings", confirm_label: "Save", on_open: "preview.settings.open", on_close: "preview.settings.close", on_confirm: "preview.settings.save") {
-                            slot body @branch("settings-form") {
+                        app::Switch &dual_sync(label: "Live preview sync", checked <=> live_sync)
+                        app::Dialog &settings(
+                            open: settings_open,
+                            title: "Project settings",
+                            trigger_label: "Edit project settings",
+                            confirm_label: "Save",
+                            request_open: true,
+                            request_dismiss: true,
+                            show_cancel: true,
+                            show_confirm: true,
+                        ) {
+                            on open => emit preview_settings_open()
+                            on close => emit preview_settings_close()
+                            on dismiss => emit preview_settings_close()
+                            on confirm => emit preview_settings_save()
+                            slot body {
                                 box &settings_fields {
                                     class: "showcase-settings-body"
-                                    if (settings_stale) @branch("has-conflict") {
+                                    if (settings_stale) {
                                         text &settings_conflict {
                                             role: "alert"
                                             aria-live: "assertive"
                                             class: "showcase-settings-warning"
                                             value: "Project settings changed elsewhere. Reload to edit the current values."
                                         }
-                                        app::Button &settings_reload(label: "Reload settings", variant: "outline", action: "preview.settings.reload", test_id: "settings-reload")
+                                        app::Button &settings_reload(label: "Reload settings", variant: outline, test_id: "settings-reload") {
+                                            on activate => emit preview_settings_reload()
+                                        }
                                     }
-                                    app::Input &settings_name(label: "Project name", value: draft_name, autofocus: true)
-                                    app::Input &settings_samples(label: "Samples", description: settings_error == "" ? "Range: 1–64 samples." : "", error: settings_error, value: draft_samples, numeric: true)
-                                    if (settings_dirty) @branch("has-draft-edits") {
+                                    app::Input &settings_name(label: "Project name", value <=> draft_name, autofocus: true)
+                                    app::Input &settings_samples(label: "Samples", description: settings_error == "" ? "Range: 1–64 samples." : "", error: settings_error, value <=> draft_samples, numeric: true)
+                                    if (settings_dirty) {
                                         text &settings_dirty {
                                             role: "status"
                                             class: "showcase-settings-summary"
@@ -327,7 +343,9 @@ template Showcase {
                                 }
                             }
                         }
-                        app::Button &settings_undo(part: "trigger", label: "Undo settings change", variant: "ghost", disabled: !showcase.settings_can_undo, action: "preview.settings.undo", test_id: "settings-undo")
+                        app::Button &settings_undo(part: "trigger", label: "Undo settings change", variant: ghost, disabled: !(settings_can_undo ?? false), test_id: "settings-undo") {
+                            on activate => emit preview_settings_undo()
+                        }
                     }
                 }
             }
@@ -336,7 +354,7 @@ template Showcase {
                 studio::Gallery &studio_content()
             }
         }
-        app::GalleryCommandPalette &palette()
+        commands::GalleryCommandPalette &palette()
     }
 }
 "#;
@@ -991,7 +1009,14 @@ impl HostApp for GalleryApp {
                     let submitted = ui
                         .tree
                         .parent(source)
-                        .and_then(|frame| find_node_by_key(&ui.tree, frame, "password-input"))
+                        .zip(self.mounts.get(&id))
+                        .and_then(|(frame, mount)| {
+                            ui.tree
+                                .children(frame)
+                                .iter()
+                                .copied()
+                                .find(|&child| mount.part(child) == Some("input"))
+                        })
                         .and_then(|input| ui.tree.text_edit(input))
                         .is_some_and(|editor| !editor.draft().is_empty());
                     self.status = if submitted {
@@ -1306,7 +1331,7 @@ template Showcase {{
         direction: $(locale.dir)
         ShowcaseBar &showcase_chrome(view: "story")
         box &story_stage {{ class: "story-stage"; {content} }}
-        app::GalleryCommandPalette &palette()
+        commands::GalleryCommandPalette &palette()
         app::ToastViewport &story_toasts()
     }}
 }}
@@ -2196,17 +2221,18 @@ mod tests {
                 r#"
                 @fret(1)
 
+                extern readonly button_x: Int? = "test.button_x"
+                action theme(String) = "showcase.theme"
                 template Showcase {
                     box &stage {
                         button &theme_light {
                             position: "absolute"
-                            inset-left: test.button_x
+                            inset-left: button_x ?? 0
                             inset-top: 10px
                             width: 48px
                             height: 28px
                             label: "Light"
-                            on-click: "showcase.theme"
-                            arg: "light"
+                            on click => emit theme("light")
                         }
                     }
                 }
@@ -2491,8 +2517,11 @@ mod tests {
             @fret(1)
             import "@fret-ui/app/index.fret"
             import "@fret-ui/app/themes/light.fret"
+            action submit() = "audit.submit"
             template Showcase {
-                PasswordInput(label: "Preview password", error: "Password is required", on_submit: "audit.submit")
+                PasswordInput(label: "Preview password", error: "Password is required", show_submit: true) {
+                    on submit => emit submit()
+                }
             }
         "#,
             ),
@@ -2511,8 +2540,16 @@ mod tests {
         );
         let mut text_cache = showcase_fonts(true);
         ui.step(frame, &mut text_cache, [&mut mount])?;
-        let input = verification::required(&ui, "password-input")?;
-        let submit = verification::required(&ui, "password-submit")?;
+        let find_part = |part| {
+            mount
+                .live_nodes()
+                .find(|&node| mount.part(node) == Some(part))
+        };
+        let input = mount
+            .live_nodes()
+            .find(|&node| mount.part(node) == Some("input") && ui.tree.text_edit(node).is_some())
+            .ok_or("missing password input part")?;
+        let submit = find_part("submit").ok_or("missing password submit part")?;
         assert!(ui.tree.set_focus_in(ui.root, input));
         let response = ui.controls.dispatch(
             &mut ui.tree,
@@ -2553,14 +2590,14 @@ mod tests {
                 && editor.value().is_none()
                 && editor.text_selection().is_none()
         );
-        let label = verification::required(&ui, "field-label")?;
-        let error = verification::required(&ui, "field-hint")?;
-        let label = AccessId(ui.tree.semantics_id(label));
-        let error = AccessId(ui.tree.semantics_id(error));
-        assert_eq!(editor.labelled_by(), &[label]);
-        assert_eq!(editor.described_by(), &[error]);
-        let label = published(label).ok_or("missing public password label")?;
-        let error = published(error).ok_or("missing public password error")?;
+        let [label] = editor.labelled_by() else {
+            return Err("expected one password label".into());
+        };
+        let [error] = editor.described_by() else {
+            return Err("expected one password error description".into());
+        };
+        let label = published(*label).ok_or("missing public password label")?;
+        let error = published(*error).ok_or("missing public password error")?;
         assert_eq!(label.label().or(label.value()), Some("Preview password"));
         assert_eq!(
             error.label().or(error.value()),

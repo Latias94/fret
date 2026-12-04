@@ -6,26 +6,26 @@ style (&keyed) {
 export style (Wrapper::part(exposed)) {
     bg: #123456
 }
-style (&forwarded_key) {
+export style (.forwarded-key) {
     width: 32px
 }
 template Child {
-    param ...rest: Props
-    box &keyed @part(internal) @export-part(endpoint = internal, cardinality: one) @class(active, false) ...rest {
+    forward root: Props<Paint>
+    box &keyed @class(active, false) ...root export @part(endpoint) {
         key: "keyed"
     }
 }
 template Wrapper {
-    param ...rest: Props
+    forward root: Props<Paint>
     if (true) {
-        Child() @export-part(exposed = endpoint, cardinality: optional) ...rest
+        Child ...root export @part(exposed = endpoint)
     }
 }
 template Unkeyed {
-    param ...rest: Props
-    box ...rest
+    forward root: Props<Layout>
+    box ...root
 }
 template Main {
-    Wrapper &outer(class: "caller", key: "outer-key") @class(active, true)
-    Unkeyed &forwarded_key(key: "forwarded-key")
+    Wrapper &outer { root { class: "caller active" } }
+    Unkeyed { root { class: "forwarded-key" } }
 }

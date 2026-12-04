@@ -4,7 +4,7 @@
 //! payload with a `(dtcg-json)` annotation. The transport escapes `%`, `{`, and `}`
 //! so the blueprint parser sees a literal instead of a binding. Named `dtcg-*`
 //! properties carry group metadata, explicit types, and any original scalar data
-//! that the native Fret representation would otherwise lose.
+//! that the Fret representation would otherwise lose.
 
 mod fret;
 mod group;

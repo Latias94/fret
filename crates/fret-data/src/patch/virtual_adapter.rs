@@ -57,7 +57,7 @@ pub enum VirtualAdapterError {
     InvalidWriteSource,
 }
 
-/// Identifies one logical occupant of a retained Native virtual row root.
+/// Identifies one logical occupant of a retained virtual row root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VirtualRowLease(pub(super) NodeId, pub(super) u64);
 
@@ -388,9 +388,6 @@ pub(super) fn virtual_budget(node: &Node, field: &str) -> Parsed<Option<u32>> {
 
 impl CompiledModule {
     pub(super) fn compile_virtual_sites(&mut self) -> Checked<()> {
-        if !self.source.native {
-            return Ok(());
-        }
         let mut pending: Vec<_> = self
             .source
             .declarations("template")

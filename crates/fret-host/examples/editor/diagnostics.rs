@@ -27,15 +27,15 @@ const OPEN_PATH: &str = "editor.devtools_open";
 const SKIN: &[u8] = br#"
     @fret(1)
     import "@fret-ui/studio/components/devtools.fret" as studio
-    import "@fret-ui/studio/themes/dark.fret" as studio
+    import "@fret-ui/studio/themes/dark.fret"
     theme dark @theme(palette: "dark") {
-        import "@fret-ui/studio/themes/dark.fret" as studio
+        import "@fret-ui/studio/themes/dark.fret"
     }
     theme light @theme(palette: "light") {
-        import "@fret-ui/studio/themes/light.fret" as studio
+        import "@fret-ui/studio/themes/light.fret"
     }
     theme high_contrast @theme(contrast: true) {
-        import "@fret-ui/studio/themes/high-contrast.fret" as studio
+        import "@fret-ui/studio/themes/high-contrast.fret"
     }
 "#;
 
@@ -333,21 +333,24 @@ mod tests {
                     r#"
                     @fret(1)
 
-                    action fixture_activate() @host-action("fixture.activate")
+                    extern readonly devtools_open: Bool? = "editor.devtools_open"
+                    action fixture_activate() = "fixture.activate"
                     template DiagnosticScene {
                         box {
                             width: 560px
                             height: 360px
                             flex-direction: "column"
                             button &subject {
+                                key: "subject"
                                 width: 112px
                                 height: 24px
                                 label: "Subject"
                                 on click => emit fixture_activate()
                             }
                             host_slot &devtools_slot {
+                                key: "devtools_slot"
                                 width: 100%
-                                display: editor.devtools_open == true ? "flex" : "none"
+                                display: devtools_open == true ? "flex" : "none"
                             }
                         }
                     }
@@ -530,9 +533,9 @@ mod tests {
             EventTrace::Route(RouteTrace { target: Some(route), kind: RouteKind::PointerCapture, .. }),
             EventTrace::Action { kind: ActionKind::Trigger(_), source: Some(source), .. },
         ] if *target == subject && *route == subject && *source == subject));
-        assert_eq!(scene.rendered_event_count(), "3 events · 0 dropped");
+        assert_eq!(scene.rendered_event_count(), "3 events / 0 dropped");
         scene.click("devtools-filter-routing");
-        assert_eq!(scene.rendered_event_count(), "1 events · 0 dropped");
+        assert_eq!(scene.rendered_event_count(), "1 events / 0 dropped");
 
         scene.click("devtools-pause");
         scene.diagnostics.record_action(&scene.ui.store, &action);

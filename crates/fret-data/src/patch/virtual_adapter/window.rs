@@ -208,7 +208,7 @@ pub enum VirtualItemKey {
     Cell { row: ValueKey, column: ValueKey },
 }
 
-/// The Native item binding for a two-dimensional window.
+/// The item binding for a two-dimensional window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualCell<T> {
     pub row_key: ValueKey,

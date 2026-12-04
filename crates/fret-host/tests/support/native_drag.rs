@@ -164,7 +164,7 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
                 r#"
                 @fret(1)
 
-                action test_cancel() @host-action("test.cancel")
+                action test_cancel() = "test.cancel"
                 template Main {
                     box {
                         draggable: true

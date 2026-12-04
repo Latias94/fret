@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fret_tooling::native::patch::NativePatchBatch;
+use fret_tooling::patch::PatchBatch;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -446,7 +446,7 @@ struct DocsArgs {
 #[serde(deny_unknown_fields)]
 struct PatchArgs {
     entry: PathBuf,
-    ops: Option<NativePatchBatch>,
+    ops: Option<PatchBatch>,
     baseline: Option<String>,
     #[serde(default)]
     writable: Vec<PathBuf>,

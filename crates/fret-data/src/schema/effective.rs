@@ -1,4 +1,4 @@
-//! The shared native property slots and the effects admitted by each style group.
+//! The shared property slots and the effects admitted by each style group.
 
 use std::collections::BTreeSet;
 
@@ -63,8 +63,8 @@ impl StyleGroup {
     }
 
     pub fn allows(self, name: &str, effects: &BTreeSet<PropertyEffect>) -> bool {
-        let (native_effects, native_groups) = property_effects("", name);
-        let belongs = if native_effects == [PropertyEffect::Control] {
+        let (schema_effects, groups) = property_effects("", name);
+        let belongs = if schema_effects == [PropertyEffect::Control] {
             match self {
                 Self::Layout => effects.contains(&PropertyEffect::Layout),
                 Self::Paint => effects.contains(&PropertyEffect::Paint),
@@ -72,7 +72,7 @@ impl StyleGroup {
                 Self::Typography | Self::Motion => false,
             }
         } else {
-            native_groups.contains(&self)
+            groups.contains(&self)
         };
         belongs
             && !effects.is_empty()
@@ -82,14 +82,14 @@ impl StyleGroup {
     }
 }
 
-pub(super) const fn is_legacy_property(name: &str) -> bool {
-    // These remain in the legacy schema. The native frontend uses event handlers.
+pub(super) const fn is_reserved_property(name: &str) -> bool {
+    // Event handlers and positional arguments are separate from authored properties.
     matches!(name.as_bytes(), b"arg" | [b'o', b'n', b'-', ..])
 }
 
 pub(super) fn common_properties(tag: &str) -> impl Iterator<Item = PropSpec> + '_ {
     GENERAL_PROPS.iter().copied().filter(move |property| {
-        !is_legacy_property(property.name)
+        !is_reserved_property(property.name)
             && canonical_property(tag, property.name) == property.name
             && !(tag == "rich_text" && property.name == "value")
     })
@@ -309,7 +309,7 @@ pub(crate) fn property_effects(
 }
 
 pub(super) fn effective_spec(tag: &str, name: &str, registered: &[TagSpec]) -> Option<PropSpec> {
-    if is_legacy_property(name) {
+    if is_reserved_property(name) {
         return None;
     }
     let name = canonical_property(tag, name);
@@ -319,8 +319,8 @@ pub(super) fn effective_spec(tag: &str, name: &str, registered: &[TagSpec]) -> O
         .or_else(|| common_properties(tag).find(|property| property.name == name))
 }
 
-/// Effective native effects, including explicitly registered tag-local declarations.
-pub fn native_property_effects(
+/// Effective property effects, including explicitly registered tag-local declarations.
+pub fn resolve_property_effects(
     tag: &str,
     name: &str,
     registered: &[TagSpec],
@@ -333,18 +333,18 @@ pub fn native_property_effects(
     }
     let canonical = canonical_property(tag, name);
     let (effects, _) = property_effects(tag, canonical);
-    (!is_legacy_property(name)
+    (!is_reserved_property(name)
         && (effects != [PropertyEffect::Control]
             || super::property_kind(tag, name, registered).is_some()))
     .then(|| effects.iter().copied().collect())
 }
 
 /// Whether a fixed caller root override can reach this effective property through the group.
-pub fn native_forward_property(tag: &str, name: &str, group: &str, registered: &[TagSpec]) -> bool {
-    native_forward_property_mode(tag, name, group, BindingMode::Fixed, registered)
+pub fn forward_property(tag: &str, name: &str, group: &str, registered: &[TagSpec]) -> bool {
+    forward_property_mode(tag, name, group, BindingMode::Fixed, registered)
 }
 
-pub(crate) fn native_forward_property_mode(
+pub(crate) fn forward_property_mode(
     tag: &str,
     name: &str,
     group: &str,
@@ -365,11 +365,7 @@ pub(crate) fn native_forward_property_mode(
     property_effects(tag, property.name).1.contains(&group)
 }
 
-pub fn native_value_output(
-    tag: &str,
-    name: &str,
-    registered: &[TagSpec],
-) -> Option<OutputDescriptor> {
+pub fn value_output(tag: &str, name: &str, registered: &[TagSpec]) -> Option<OutputDescriptor> {
     let spec = registered_tag(registered, tag).or_else(|| builtin_tag(tag))?;
     let descriptor = spec
         .authoring_descriptor()
@@ -377,8 +373,8 @@ pub fn native_value_output(
     descriptor.value_output(name).cloned()
 }
 
-/// The canonical property supplied by a single positional native argument.
-pub fn native_positional_property(tag: &str, registered: &[TagSpec]) -> Option<String> {
+/// The canonical property supplied by a single positional argument.
+pub fn positional_property(tag: &str, registered: &[TagSpec]) -> Option<String> {
     if let Some(descriptor) =
         registered_tag(registered, tag).and_then(TagSpec::authoring_descriptor)
     {
@@ -400,8 +396,8 @@ pub fn supports_display_contents(tag: &str) -> bool {
     matches!(tag, "box" | "row" | "col" | "grid" | "spacer")
 }
 
-/// Type used at the native authoring boundary before descriptor-owned conversions.
-pub fn native_lowering_type(tag: &str, name: &str) -> Option<&'static str> {
+/// Type used at the source boundary before descriptor-owned conversions.
+pub fn lowering_type(tag: &str, name: &str) -> Option<&'static str> {
     match (tag, name) {
         ("hold_button", "hold-duration") | ("hover_card" | "tooltip", "delay") => Some("Duration"),
         ("hold_button", "cancel-threshold") => Some("Length"),

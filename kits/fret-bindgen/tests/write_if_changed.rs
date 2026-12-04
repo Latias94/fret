@@ -10,8 +10,8 @@ use fret_data::parse_blueprint;
 fn visual_edits_preserve_generated_bytes_and_mtime_but_contract_edits_rewrite() {
     let source = r#"@fret(1)
 
-extern model_hp: Int @host-path("model.hp")
-action hud_cast() @host-action("hud.cast")
+extern model_hp: Int = "model.hp"
+action hud_cast() = "hud.cast"
 keyframes fade {
     from {
         opacity: 0
@@ -59,9 +59,9 @@ template Hud {
 
     let visual = source
         .replace("#114477", "#aa7700")
-        .replace("width=100", "width=160")
-        .replace("opacity 0", "opacity 0.25")
-        .replace("duration=\"1s\"", "duration=\"2s\"");
+        .replace("width: 100px", "width: 160px")
+        .replace("opacity: 0", "opacity: 0.25")
+        .replace("duration: 1000.0ms", "duration: 2000.0ms");
     let same = generate_for(&visual);
     assert_eq!(same.code, initial.code);
     assert!(!same.write_if_changed(&path).unwrap());

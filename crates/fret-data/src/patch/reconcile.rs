@@ -822,7 +822,7 @@ impl MountedBlueprint {
     ) -> bool {
         self.nodes.get(id).is_some_and(|node| {
             self.program
-                .native_types
+                .type_tables
                 .accepts_controller_output(node.span, name, value)
         }) && self.publish_controller_output(store, id, name, value)
     }
@@ -1422,15 +1422,8 @@ impl MountedBlueprint {
                 id,
                 values.iter().filter_map(|(name, value)| {
                     let key = context_slot_key(name)?;
-                    let masked = self
-                        .program
-                        .source
-                        .native
-                        .then(|| key.strip_prefix("@mask:"))
-                        .flatten();
-                    let value = if masked.is_some()
-                        || !self.program.source.native && *value == UiValue::Null
-                    {
+                    let masked = Some(key.strip_prefix("@mask:")).flatten();
+                    let value = if masked.is_some() {
                         ContextSlotValue::Mask
                     } else {
                         ContextSlotValue::Value(value.clone())
@@ -1756,8 +1749,8 @@ impl MountedBlueprint {
             if self.check_owner(tree, store).is_err() || store.mount_changes(self.token).is_none() || tree.kind(id).is_none() { return false; }
             let Some(node) = self.nodes.get_mut(id) else { return false };
             let prop = canonical_property(&node.tag, property);
-            if prop == "visual-from" || prop == "material" && self.program.native_types.material_layout(&node.tag).is_some() { return false; }
-            if self.program.source.native && self.program.sandbox.is_some()
+            if prop == "visual-from" || prop == "material" && self.program.type_tables.material_layout(&node.tag).is_some() { return false; }
+            if self.program.sandbox.is_some()
                 && value.as_ref().is_some_and(|value| !admission::override_fits(prop, value))
             { return false; }
             let position = node.active.iter().position(|Property(name, ..)| name == prop);
@@ -1835,7 +1828,7 @@ impl MountedBlueprint {
             {
                 let theme_only = themes.is_some() && replacement.is_none() && program.sites.is_none()
                     && !store.has_structural_reads(self.token) && store.mount_sources_mut(self.token).scoped_tokens.is_empty();
-                if presence.is_none() && program.source.native == self.program.source.native
+                if presence.is_none()
                     && (style_spans.is_some() || theme_only)
                 {
                     let stats = self.apply_styles(tree, store, replacement.map(|(program, _)| program), themes, style_spans)?;
@@ -1915,10 +1908,8 @@ impl MountedBlueprint {
                     let nodes = expansion.root_children(root, template, &self.template)?;
                     super::validation::validate_candidate_parts(program, &nodes)?;
                     cascade::validate_visual_subscribers(program, &nodes, semantics::VisualLink::source)?;
-                    if program.source.native {
-                        super::validation::validate_effect_ownership(program, expansion.store, &nodes)?;
-                        super::portal::validate_candidate(&nodes)?;
-                    }
+                    super::validation::validate_effect_ownership(program, expansion.store, &nodes)?;
+                    super::portal::validate_candidate(&nodes)?;
                     self.preflight_virtual_owners(tree)?;
                     let player = expansion.store.choreography.take(self.tree, self.token);
                     let choreography = player.prepare(tree, &mut expansion, self.root, &self.nodes, &nodes, replacement.is_some());
@@ -1933,7 +1924,7 @@ impl MountedBlueprint {
                         .collect();
                     derived += expansion.finish_theme_tokens(&retired_tokens)?;
                     let (gpu, overlays) = admission::preflight_gpu(program, &nodes, next_themes, retained)?;
-                    if let Some(sandbox) = &program.sandbox && program.source.native {
+                    if let Some(sandbox) = &program.sandbox {
                         self.preflight_overlays(tree, sandbox.policy.limits.max_overlays, overlays)?;
                     }
                     let total = gpu.combine(retained, Span::default())?;
@@ -2140,7 +2131,7 @@ impl MountedBlueprint {
                     Some((tree, id)),
                 )?;
                 rules.keep_attached(&node.rules, &node.tag, &next, Some((tree, id)));
-                if program.source.native {
+                {
                     super::validation::validate_private_geometry(
                         program,
                         expansion.store,
@@ -2197,8 +2188,7 @@ impl MountedBlueprint {
                     for (id, node) in &mut self.nodes {
                         if let Some(&span) = spans.get(&node.span) {
                             node.span = span;
-                            if (!self.program.source.native
-                                || tree.authored_semantics(id).is_some())
+                            if (tree.authored_semantics(id).is_some())
                                 && let Ok(mut node) = tree.node_mut(id)
                             {
                                 node.set_source_span(span);
@@ -2258,7 +2248,7 @@ impl MountedBlueprint {
         )
     }
 
-    /// The latest per-mount paint reservation for restricted Native content.
+    /// The latest per-mount paint reservation for restricted content.
     pub fn gpu_admission_budget(&self) -> GpuAdmissionBudget {
         // Both parts have been checked together before publication.
         self.gpu_live
@@ -2461,7 +2451,7 @@ impl MountedBlueprint {
             }
             !retiring
         });
-        let shifted = (program.source.native && resets.reload && !ancestor_reset)
+        let shifted = (resets.reload && !ancestor_reset)
             .then(|| self.match_shifted_containers(tree, &old, &desired));
         let reserved: FxHashSet<_> = shifted.iter().flatten().flatten().copied().collect();
         let prefix = old
@@ -2508,8 +2498,7 @@ impl MountedBlueprint {
                 .filter(|&i| {
                     self.nodes.get(old[i]).is_some_and(|old| {
                         (old.tag != "host_slot" || node.tag == "host_slot")
-                            && (!program.source.native
-                                || !resets.reload
+                            && (!resets.reload
                                 || old
                                     .style
                                     .selector_id
@@ -2795,7 +2784,7 @@ impl MountedBlueprint {
             {
                 store.mount_changes_mut(self.token).queue_configuration(id);
             }
-            if (!self.program.source.native || tree.authored_semantics(id).is_some())
+            if (tree.authored_semantics(id).is_some())
                 && let Ok(mut target) = tree.node_mut(id)
             {
                 target.set_source_span(node.span);
@@ -2830,9 +2819,8 @@ impl MountedBlueprint {
                     (program, children),
                     (
                         reset
-                            && !(program.source.native
-                                && resets.reasons.get(&id)
-                                    == Some(&super::ReloadResetReason::ContainerShift)),
+                            && !(resets.reasons.get(&id)
+                                == Some(&super::ReloadResetReason::ContainerShift)),
                         virtual_subtree,
                     ),
                     resets,
@@ -3264,6 +3252,11 @@ impl CompiledModule {
         &self.custom_tags
     }
 
+    /// Linked types used to admit and lower this module.
+    pub fn type_graph(&self) -> &crate::schema::TypeGraph {
+        &self.type_tables
+    }
+
     /// Pins the descriptors available to this compiled module and its injected registries.
     pub fn engine_schema_manifest(
         &self,
@@ -3292,7 +3285,8 @@ impl CompiledModule {
         self.reachable_manifest(template)
     }
 
-    pub(crate) fn documents(&self) -> &UiBlueprint {
+    /// Authored declarations and pinned source projections for this module.
+    pub fn documents(&self) -> &UiBlueprint {
         self.authored_source.as_deref().unwrap_or(&self.source)
     }
 
@@ -3307,7 +3301,7 @@ impl CompiledModule {
         self.mount_with_virtual_adapters(tree, store, template, options, VirtualAdapters::default())
     }
 
-    /// Mounts with the host snapshots needed by active Native virtual owners.
+    /// Mounts with the host snapshots needed by active virtual owners.
     pub fn mount_with_virtual_adapters(
         self: &Arc<Self>,
         tree: &mut UiTree,

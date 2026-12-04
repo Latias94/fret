@@ -4,7 +4,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue, ValueKind,
-    patch::{CascadePropertyTrace, MountedBlueprint},
+    patch::{CascadePropertyTrace, CascadeTier, MountedBlueprint},
     store::{InspectedValue, InspectionWriteError, PathInspection},
 };
 use fret_render::{Color, TextureId};
@@ -160,7 +160,6 @@ fn cascade_property(store: &DataStore, trace: CascadePropertyTrace) -> UiValue {
                     .into_iter()
                     .enumerate()
                     .map(|(index, declaration)| {
-                        let (ids, classes, tags) = declaration.specificity;
                         object([
                             ("id", count(index)),
                             ("property", declaration.property.into()),
@@ -173,8 +172,12 @@ fn cascade_property(store: &DataStore, trace: CascadePropertyTrace) -> UiValue {
                                 declaration.layer.map_or(UiValue::Null, UiValue::from),
                             ),
                             (
-                                "specificity",
-                                list([count(ids), count(classes), count(tags)]),
+                                "tier",
+                                match declaration.tier {
+                                    Some(CascadeTier::Base) => "base".into(),
+                                    Some(CascadeTier::Refined) => "refined".into(),
+                                    None => UiValue::Null,
+                                },
                             ),
                             (
                                 "source",
@@ -733,7 +736,7 @@ pub(crate) fn payload_path(payload: Option<&UiValue>) -> Option<PathId> {
 
 fn parse_draft(kind: Option<ValueKind>, text: &str) -> Option<UiValue> {
     let trimmed = text.trim();
-    if kind != Some(ValueKind::Str) && matches!(trimmed, "null" | "#null") {
+    if kind != Some(ValueKind::Str) && trimmed == "null" {
         return Some(UiValue::Null);
     }
     Some(match kind {
