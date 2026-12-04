@@ -24,9 +24,10 @@ Design a hostless, background-safe automation driver shared identically across `
 - **Hierarchical Action Ladder with native verification**:
   1. **Rung 1 (Structural / `element_token`, self-verifiable)**: Invoke semantic actions (`invoke`, `set_value`, `focus`, `expand`, `select`, `scroll_into_view`) via real `SemanticsProjection` / `BaseRuntime` paths and return structured post-action verification.
   2. **Rung 2 (Coordinate / InputEvent fallback, `capture_id`-guarded)**: Dispatch real `InputEvent`s (`click`, `drag`, `type_text`, `press_key`, `hotkey`, `scroll`, `ime_compose`) gated by a valid `capture_id`.
-- **Fail-fast targeting & structured diagnostics**:
+- **Fail-fast targeting, `RoutingTrace` & full-page interaction invariant oracles**:
   - Reject ambiguous/malformed targets before dispatch.
-  - Emit structured input-routing telemetry (`blockedBy`, `moved_target`, `clipped_target`), motion settlement diagnostics (`settled`, `reasons`), and deterministic work-count budgets (layout runs, text shaping calls, atlas rasterizations).
+  - Provide a zero-overhead opt-in `RoutingTrace` in `fret-core` (shared with `14b` DevTools Why-Not Inspector and `fret drive`) emitting exact decision chains (`hit -> scroll_target -> scroll_limit -> blockedBy/reason`) for Pointer, Wheel, Key, and Focus dispatch, plus motion settlement diagnostics (`settled`, `reasons`) and deterministic work-count budgets (layout runs, text shaping calls, atlas rasterizations).
+  - Run **8 Full-Page Interaction Invariant Oracles** automatically across every visible node in real Stories (`gallery`, `editor`) and upgrade the stateful fuzzer (`kits/fret-test` / `fuzz/`) from single controls to full-page chaos fuzzing with auto-shrinking: (1) zero-overflow non-overlay wheel passthrough, (2) mid-gesture trackpad non-hijack across nested scrollers, (3) clean pointer/drag/modifier/IME reset on `WindowBlur`, (4) IME preedit key protection and zero cross-input commit, (5) grapheme/BiDi/font-fallback zero vertical baseline jitter, (6) `overflow: auto` 1px boundary sweep zero-oscillation, (7) `fret-cpu` dirty-rect vs full-clear zero pixel diff on shadow/blur animations, and (8) modal focus trap/restore + static-pointer hover resync after scroll/mutation.
 - **Startup-locked bounded permission manifests**:
   - Lock capability & write scope at startup (`--permission-mode inspect-only | bounded | full` + static capability manifest for `fret drive` / `fret mcp`) — enforcing `Secret` redaction, surface/store allowlists, and zero runtime privilege escalation.
 

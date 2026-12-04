@@ -18,8 +18,10 @@ Eliminate `fret-host`'s structural bloat and unconditional GPU linkage, decouple
 ### Track `17a` — `fret-host` Structural Refactor & Truly Optional `backend-wgpu`
 - **Make `backend-wgpu` an optional (default-enabled) Cargo feature** in `crates/fret-host`:
   - Compiling with `--no-default-features --features backend-cpu` must strictly drop `wgpu`, `naga`, and `fret-wgpu` from the native dependency graph (verified via `tools/check_boundaries.py` transitive graph check and empirical stripped release binary size of `examples/settings-starter`).
-- **Decompose monolithic host modules**:
+- **Decompose monolithic host modules & clipboard/airspace contracts**:
   - Split `crates/fret-host/src/session/window.rs` (1,200+ lines) and `driver/drag.rs` (700+ lines) into focused cohesive modules (`presenter`, `ime`, `clipboard`, `window_seam`, `multiview_driver`) separated behind an explicit internal `PlatformWindowSeam` trait so future windowing backend swaps or a custom `winit` fork never leak through session orchestration.
+  - Upgrade the host `clipboard` seam beyond plain text to multi-MIME negotiation (`text/plain`, `text/html`, `image/*`, size-capped lazy retrieval) while preserving grapheme-safe truncation for text inputs.
+  - Document and enforce Fret's explicit **Airspace Firewall** for embedding external native content (WebView, hardware video decoders, 3D/map SDKs): composite through offscreen `TextureId` / `render_slot` / `Viewport` surfaces rather than injecting native OS child HWNDs inside retained UI layers, preventing unclippable z-order occlusion over menus, popovers, and toasts.
 
 ### Track `17b` — Full Native OS Multi-Viewport Plumbing (`dockspace` + `winit` Native Seam) & Native Popups
 - Wire `dockspace::host::native` (`NativeEffectOutbox`, `NativeWindowRequest`, `DockspaceClosePlan`, quiescence & recovery targets) to the dedicated `winit` fork / `dockspace_winit` native-host seam when prioritized:
