@@ -35,6 +35,7 @@ use crate::{
 const SAFE_ACTION: PartId = PartId("safe-action");
 const CLOSE: PartId = PartId("close");
 const OPEN: ControlPortSpec = ControlPortSpec {
+    phase: fret_data::schema::PortPhase::Presence,
     name: "open",
     kind: PortKind::Bool,
     default_prop: Some("default-open"),

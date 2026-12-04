@@ -55,6 +55,7 @@ use crate::{
 
 mod edits;
 pub use edits::{AuthoredEvent, CompletionStamps};
+pub use edits::{AuthoredInputRoute, InputRoleBinding};
 
 records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
@@ -666,6 +667,8 @@ records! {
         last_real_touch: Option<f64>, emulated_buttons: SmallVec<[pointer::EmulatedPress; 2]>,
         context_points: SparseSecondaryMap<NodeId, ContextMenuOpening>,
         pub(crate) activity: u64, pub(crate) root: Option<NodeId>, mouse_drift: [f32; 2],
+        device_projections: SparseSecondaryMap<NodeId, SmallVec<[(SeatId, ActiveInputDevice); 2]>>,
+        seat_generations: FxHashMap<SeatId, u64>,
         activation: Option<NodeId>, control_key: Option<NodeId>, navigation: Option<NavDirection>, pointer_lock: Option<bool>,
     }
 }
@@ -1109,6 +1112,7 @@ impl UiTree {
             self.retire_keymap_node(id);
             self.remove_wheel_scroll_target(id);
             self.input.nodes.remove(id);
+            self.input.device_projections.remove(id);
             self.input.control_pointer_focus.remove(id);
             self.input.control_focus_modes.remove(id);
             self.retire_authored_input(id);
@@ -1117,7 +1121,43 @@ impl UiTree {
             self.invalidate_drop_destination(id);
         };
     }
+    /// The device observed on this live presenting surface for the selected seat.
+    pub fn input_device_on(&self, surface: NodeId, seat: SeatId) -> ActiveInputDevice {
+        self.input
+            .device_projections
+            .get(surface)
+            .and_then(|entries| entries.iter().find(|(id, _)| *id == seat))
+            .map_or_else(ActiveInputDevice::default, |(_, device)| *device)
+    }
+
+    pub(crate) fn retire_input_seat(&mut self, seat: SeatId) {
+        let generation = self.input.seat_generations.entry(seat).or_default();
+        *generation += 1;
+        for (_, entries) in &mut self.input.device_projections {
+            entries.retain(|(id, _)| *id != seat);
+        }
+    }
+
+    pub fn input_seat_generation(&self, seat: SeatId) -> u64 {
+        self.input
+            .seat_generations
+            .get(&seat)
+            .copied()
+            .unwrap_or_default()
+    }
+
     fn switch_device(&mut self, seat: SeatId, device: ActiveInputDevice) {
+        if let Some((_, surface, _)) = self.input.action_origin
+            && self.kind(surface).is_some()
+            && let Some(entry) = self.input.device_projections.entry(surface)
+        {
+            let entries = entry.or_default();
+            if let Some((_, current)) = entries.iter_mut().find(|(id, _)| *id == seat) {
+                *current = device;
+            } else {
+                entries.push((seat, device));
+            }
+        }
         if seat == SeatId::PRIMARY {
             self.input.activity = crate::tree::next_identity();
             self.input.mouse_drift = [0.0; 2];

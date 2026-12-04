@@ -10,7 +10,7 @@ use fret_core::{
 use fret_data::{
     DataStore, PathId, PathOrigin, UiValue, ValueKind,
     patch::{CustomPropSpec, CustomTagSpec, MountDelta, MountedBlueprint},
-    schema::{ControlPortSpec, PartSpec, PortKind},
+    schema::{ControlPortSpec, PartSpec, PortKind, PortPhase, PropSpec, PropType},
     store::StoreId,
 };
 use fret_render::Color;
@@ -22,6 +22,7 @@ use super::{
 
 const VIEW: &str = "picker-view";
 const SWATCHES: &str = "picker-swatches";
+const LAYER_PROPS: &[PropSpec] = &[PropSpec::new("open", PropType::Bool)];
 const PROPS: &[CustomPropSpec] = &[
     CustomPropSpec {
         name: VIEW,
@@ -36,14 +37,23 @@ const PROPS: &[CustomPropSpec] = &[
 ];
 const PORTS: &[ControlPortSpec] = &[
     ControlPortSpec {
+        phase: PortPhase::Value,
         name: VIEW,
         kind: PortKind::Value,
         default_prop: None,
         request_action: None,
     },
     ControlPortSpec {
+        phase: PortPhase::Value,
         name: SWATCHES,
         kind: PortKind::Value,
+        default_prop: None,
+        request_action: None,
+    },
+    ControlPortSpec {
+        phase: PortPhase::Presence,
+        name: "open",
+        kind: PortKind::Bool,
         default_prop: None,
         request_action: None,
     },
@@ -117,6 +127,7 @@ impl ColorPickerParts {
 
     pub const fn tag(tag: &'static str) -> CustomTagSpec {
         CustomTagSpec::new(tag, PROPS)
+            .with_properties(LAYER_PROPS)
             .with_parts(Self::SPECS)
             .with_control_metadata(PORTS, &[])
     }

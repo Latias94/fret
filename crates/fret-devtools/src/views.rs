@@ -722,6 +722,7 @@ fn parse_draft(kind: Option<ValueKind>, text: &str) -> Option<UiValue> {
     Some(match kind {
         Some(ValueKind::Bool) => trimmed.parse::<bool>().ok()?.into(),
         Some(ValueKind::I64) => trimmed.parse::<i64>().ok()?.into(),
+        Some(ValueKind::U64) => trimmed.parse::<u64>().ok()?.into(),
         Some(ValueKind::F64) => trimmed.parse::<f64>().ok()?.into(),
         Some(ValueKind::Vec2) => UiValue::Vec2(components(trimmed)?),
         Some(ValueKind::Vec3) => UiValue::Vec3(components(trimmed)?),
@@ -753,6 +754,7 @@ fn format_draft(value: &UiValue) -> Option<String> {
         UiValue::Null => "null".into(),
         UiValue::Bool(value) => value.to_string(),
         UiValue::I64(value) => value.to_string(),
+        UiValue::U64(value) => value.to_string(),
         UiValue::F64(value) => value.to_string(),
         UiValue::Str(value) => value.to_string(),
         UiValue::Vec2(values) => format_components(*values),

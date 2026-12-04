@@ -65,6 +65,13 @@ const ROW_STATUS: &[&str] = &[
 const OPEN: P = P::OPEN.union(P::INVALID).union(P::READ_ONLY);
 const VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
 const TEXT_VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::String);
+const VISIBILITY: ControlPortSpec = ControlPortSpec {
+    name: "open",
+    kind: PortKind::Bool,
+    phase: fret_data::schema::PortPhase::Presence,
+    default_prop: None,
+    request_action: Some("open-change"),
+};
 const OPTION_PART: ControlPartSpec = ControlPartSpec::new(OPTION.0, Count::ZeroOrMore);
 const GROUP_PART: ControlPartSpec = ControlPartSpec::new(GROUP.0, Count::ZeroOrMore);
 const LABEL_PART: ControlPartSpec = ControlPartSpec::new(OPTION_LABEL.0, Count::ZeroOrMore);
@@ -152,9 +159,14 @@ pub(crate) const SELECT: ControlSpec = ControlSpec {
     kind: ControlKind::Select,
     sandbox_tag: SandboxTags::BOX,
     parts: &SELECT_PARTS,
-    ports: &value_ports(VALUE),
+    ports: &[value_ports(VALUE)[0], value_ports(VALUE)[1], VISIBILITY],
     schema_parts: &schema_parts(SELECT_PARTS),
-    properties: SELECTION_PROPERTIES,
+    properties: &[
+        SELECTION_PROPERTIES[0],
+        SELECTION_PROPERTIES[1],
+        SELECTION_PROPERTIES[2],
+        PropSpec::new("open", PropType::Bool),
+    ],
     focus_owner: Some(TRIGGER),
     active_descendant_target: Some(OPTION),
     keyed_parts: &[OPTION],
@@ -174,9 +186,17 @@ pub(crate) const COMBOBOX: ControlSpec = ControlSpec {
     kind: ControlKind::Combobox,
     sandbox_tag: SandboxTags::BOX,
     parts: &EDITOR_PARTS,
-    ports: &value_ports(TEXT_VALUE),
+    ports: &[
+        value_ports(TEXT_VALUE)[0],
+        value_ports(TEXT_VALUE)[1],
+        VISIBILITY,
+    ],
     schema_parts: &schema_parts(EDITOR_PARTS),
-    properties: &TEXT_VALUE.value_properties(),
+    properties: &[
+        TEXT_VALUE.value_properties()[0],
+        TEXT_VALUE.value_properties()[1],
+        PropSpec::new("open", PropType::Bool),
+    ],
     focus_owner: Some(INPUT),
     active_descendant_target: Some(OPTION),
     keyed_parts: &[OPTION],
@@ -203,7 +223,7 @@ pub(crate) const COMMAND_PALETTE: ControlSpec = ControlSpec {
     kind: ControlKind::CommandPalette,
     sandbox_tag: SandboxTags::BOX,
     parts: &PALETTE_PARTS,
-    ports: &[],
+    ports: &[VISIBILITY],
     schema_parts: &schema_parts(PALETTE_PARTS),
     properties: PALETTE_PROPERTIES,
     focus_owner: Some(INPUT),

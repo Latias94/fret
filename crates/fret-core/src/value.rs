@@ -1,6 +1,12 @@
 //! Values and path identifiers shared by bindings and input actions.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    hash::{Hash, Hasher},
+    mem::discriminant,
+    sync::Arc,
+};
 
 use fret_render::{Color, TextureId};
 use serde::{Deserialize, Serialize};
@@ -61,6 +67,7 @@ impl VectorChannel {
     pub fn merge(self, vector: &UiValue, scalar: &UiValue) -> Option<UiValue> {
         let value = match scalar {
             UiValue::I64(value) => *value as f32,
+            UiValue::U64(value) => *value as f32,
             UiValue::F64(value) => *value as f32,
             _ => return None,
         };
@@ -80,7 +87,7 @@ impl VectorChannel {
 }
 
 /// Value shared by action payloads, bindings, and the reflection bridge.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum UiValue {
     #[default]
     Null,
@@ -96,6 +103,99 @@ pub enum UiValue {
     Texture(TextureId),
     List(Arc<[UiValue]>),
     Object(Arc<BTreeMap<SmolStr, UiValue>>),
+    #[serde(rename = "$u64")]
+    U64(#[serde(with = "decimal_u64")] u64),
+}
+
+// Float identity normalizes signed zero and preserves the bit pattern of NaNs.
+fn f32_key(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+fn f64_key(value: f64) -> u64 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+fn length_key(value: Length) -> (Option<crate::layout::SafeEdge>, u32) {
+    match value {
+        Length::Px(v)
+        | Length::Percent(v)
+        | Length::Vw(v)
+        | Length::Vh(v)
+        | Length::Vmin(v)
+        | Length::Vmax(v)
+        | Length::Rem(v) => (None, f32_key(v)),
+        Length::SafeInset(edge, v) => (Some(edge), f32_key(v)),
+        _ => (None, 0),
+    }
+}
+
+impl PartialEq for UiValue {
+    fn eq(&self, other: &Self) -> bool {
+        use UiValue::*;
+        match (self, other) {
+            (Null, Null) => true,
+            (Bool(a), Bool(b)) => a == b,
+            (I64(a), I64(b)) => a == b,
+            (U64(a), U64(b)) => a == b,
+            (F64(a), F64(b)) => f64_key(*a) == f64_key(*b),
+            (Vec2(a), Vec2(b)) => a.map(f32_key) == b.map(f32_key),
+            (Vec3(a), Vec3(b)) => a.map(f32_key) == b.map(f32_key),
+            (Vec4(a), Vec4(b)) => a.map(f32_key) == b.map(f32_key),
+            (Color(a), Color(b)) => a.to_array().map(f32_key) == b.to_array().map(f32_key),
+            (Length(a), Length(b)) => match (a, b) {
+                (crate::layout::Length::Calc(a), crate::layout::Length::Calc(b)) => a == b,
+                _ => discriminant(a) == discriminant(b) && length_key(*a) == length_key(*b),
+            },
+            (Str(a), Str(b)) => a == b,
+            (Texture(a), Texture(b)) => a == b,
+            (List(a), List(b)) => a == b,
+            (Object(a), Object(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+impl Eq for UiValue {}
+impl Hash for UiValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        discriminant(self).hash(state);
+        match self {
+            Self::Null => {}
+            Self::Bool(value) => value.hash(state),
+            Self::I64(value) => value.hash(state),
+            Self::U64(value) => value.hash(state),
+            Self::F64(value) => f64_key(*value).hash(state),
+            Self::Vec2(value) => value.map(f32_key).hash(state),
+            Self::Vec3(value) => value.map(f32_key).hash(state),
+            Self::Vec4(value) => value.map(f32_key).hash(state),
+            Self::Color(value) => value.to_array().map(f32_key).hash(state),
+            Self::Length(value) => {
+                discriminant(value).hash(state);
+                if let Length::Calc(id) = value {
+                    id.hash(state);
+                } else {
+                    length_key(*value).hash(state);
+                }
+            }
+            Self::Str(value) => value.hash(state),
+            Self::Texture(value) => value.hash(state),
+            Self::List(value) => value.hash(state),
+            Self::Object(value) => value.hash(state),
+        }
+    }
+}
+
+impl fmt::Display for UiValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => formatter.write_str("null"),
+            Self::Bool(value) => value.fmt(formatter),
+            Self::I64(value) => value.fmt(formatter),
+            Self::U64(value) => value.fmt(formatter),
+            Self::F64(value) => value.fmt(formatter),
+            Self::Str(value) => formatter.write_str(value),
+            _ => fmt::Debug::fmt(self, formatter),
+        }
+    }
 }
 
 impl UiValue {
@@ -128,6 +228,7 @@ impl UiValue {
     pub(crate) fn pixel_scalar(&self) -> Option<f32> {
         let value = match self {
             Self::I64(value) => *value as f32,
+            Self::U64(value) => *value as f32,
             Self::F64(value) => *value as f32,
             Self::Length(Length::Px(value)) => *value,
             _ => return None,
@@ -165,12 +266,32 @@ macro_rules! value_accessors {
 }
 
 value_accessors! {
-    as_bool: bool = Bool, as_i64: i64 = I64, as_f64: f64 = F64, as_color: Color = Color,
+    as_bool: bool = Bool, as_u64: u64 = U64, as_color: Color = Color,
     as_vec2: [f32; 2] = Vec2, as_vec3: [f32; 3] = Vec3, as_vec4: [f32; 4] = Vec4,
     as_texture: TextureId = Texture, as_length: Length = Length,
 }
 
 impl UiValue {
+    /// Converts an unsigned integer only when the result is exactly representable.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::F64(value) => Some(*value),
+            Self::U64(value) => {
+                let float = *value as f64;
+                ((float as u128) == u128::from(*value)).then_some(float)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::I64(value) => Some(*value),
+            Self::U64(value) => i64::try_from(*value).ok(),
+            _ => None,
+        }
+    }
+
     /// Borrows the components of a `Vec2`, `Vec3`, or `Vec4` value.
     pub fn as_vector(&self) -> Option<&[f32]> {
         match self {
@@ -204,8 +325,8 @@ macro_rules! value_from {
     )+};
 }
 
-value_from!(I64: i32, u32);
-value_from!(F64: f32);
+value_from!(I64: i32, u32, i64);
+value_from!(F64: f32, f64);
 value_from!(Str: &str, String, SmolStr, Arc<str>);
 value_from!(List: Vec<UiValue>, Arc<[UiValue]>);
 value_from!(Object: BTreeMap<SmolStr, UiValue>, Arc<BTreeMap<SmolStr, UiValue>>);
@@ -224,4 +345,23 @@ pub(crate) fn update_str(slot: &mut SmolStr, value: &Arc<str>) -> bool {
     }
     *slot = SmolStr::from(Arc::clone(value));
     true
+}
+
+mod decimal_u64 {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.is_empty()
+            || (text.len() > 1 && text.starts_with('0'))
+            || !text.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(D::Error::custom("expected canonical unsigned decimal"));
+        }
+        text.parse().map_err(D::Error::custom)
+    }
 }

@@ -9,6 +9,77 @@ use fret_data::{
 use fret_render::Color;
 
 #[test]
+fn reduced_motion_is_scoped_per_surface_and_uses_tree_fallback() {
+    let program = parse_blueprint(
+        r#"template Main { text "motion={$env.reduced-motion}"; text "constant"; }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut first = program
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let mut second = program
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let mut environment = SurfaceEnvironment::new(ViewportMetrics::new([400.0, 300.0]), 1.0, 1.0);
+    environment.reduced_motion = Some(true);
+    store.set_surface_environment(&tree, first.root(), environment);
+    environment.reduced_motion = Some(false);
+    store.set_surface_environment(&tree, second.root(), environment);
+    assert_eq!(
+        first
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated,
+        1
+    );
+    assert_eq!(
+        second
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated,
+        0
+    );
+    assert_eq!(
+        tree.kind(tree.children(first.root())[0]),
+        Some(&NodeKind::Text("motion=true".into()))
+    );
+    assert_eq!(
+        tree.kind(tree.children(second.root())[0]),
+        Some(&NodeKind::Text("motion=false".into()))
+    );
+    tree.set_reduced_motion(true);
+    store.set_surface_metrics(
+        &tree,
+        second.root(),
+        SurfaceEnvironment::new(ViewportMetrics::new([500.0, 300.0]), 1.0, 1.0),
+    );
+    assert_eq!(
+        second
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated,
+        0
+    );
+    environment.reduced_motion = None;
+    store.set_surface_environment(&tree, second.root(), environment);
+    assert_eq!(
+        second
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated,
+        1
+    );
+    assert_eq!(
+        tree.kind(tree.children(second.root())[0]),
+        Some(&NodeKind::Text("motion=true".into()))
+    );
+}
+
+#[test]
 fn default_breakpoint_boundaries_update_the_authored_binding() {
     let program = parse_blueprint(r#"template Main { text "{$env.bp}"; }"#)
         .unwrap()

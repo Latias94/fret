@@ -23,7 +23,10 @@ pub use mounted_parts::MountedParts;
 pub use overlay::{DismissAttempt, DismissReason, OverlayOpenState};
 pub use port::{LocalSlotId, PortDelta, PortMode, ReadPort, ValuePort};
 pub use projector::{ControlProjector, Projection};
-pub use registry::{CONTROL_SPECS, CONTROL_TAGS, ControlId, PartBinding, PartDelta, PartOwner};
+pub use registry::{
+    CONTROL_SPECS, CONTROL_TAGS, ControlId, PartBinding, PartDelta, PartOwner,
+    builtin_descriptor_catalog,
+};
 pub use runtime::collection::{Collection, CollectionItem, CommandMatch};
 pub use runtime::form::{FieldValidationState, ValidationKey};
 pub use runtime::toasts::{Toast, ToastId, ToastPresentation, ToastTimer};
@@ -37,7 +40,7 @@ pub use runtime::{
 };
 pub use spec::{
     ControlKind, ControlMetadata, ControlPartSpec, ControlPortSpec, ControlSpec, PartCardinality,
-    PartId, PartPlacement, PortKind, ProjectionSpec,
+    PartId, PartPlacement, PortKind, PortPhase, ProjectionSpec,
 };
 pub use step::{ControlReadView, EditOrigin, EditProposal, EffectOp, StepOutput};
 pub use surface::UiSurfaceRuntime;

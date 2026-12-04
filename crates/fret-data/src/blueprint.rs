@@ -735,7 +735,7 @@ accessors! {
             (Name, _) => return fail(span, "expected a name"),
             (Code, _) => return need(string, span, "expected an expression").map(|text| Expression(text.into())),
             (Uri, _) => return parse_asset(need(string, span, "expected an asset URI")?, span),
-            (Value, RawKind::Integer(int)) => V::I64(i64::try_from(*int).map_err(|_| invalid(span, "integer outside i64 range"))?),
+            (Value, RawKind::Integer(int)) => i64::try_from(*int).map(V::I64).or_else(|_| u64::try_from(*int).map(V::U64)).map_err(|_| invalid(span, "integer outside supported range"))?,
             (Value, RawKind::Float(value)) => V::F64(*value),
             (Value, RawKind::Bool(value)) => V::Bool(*value),
             (Value, RawKind::Null) => V::Null,

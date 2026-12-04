@@ -1,4 +1,7 @@
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 
 use super::{
     ChangeReason, ChangeSource, CommandContext, EditMode, EditPhase, EventKind, SeatId,
@@ -21,6 +24,102 @@ pub struct AuthoredEvent {
     pub command_context: Option<Arc<CommandContext>>,
     pub entity: u64,
     pub transition_epoch: Option<u64>,
+    input_stamp: Option<InputStamp>,
+}
+
+#[derive(Debug)]
+pub struct InputRoleBinding(Mutex<(SeatId, u64)>);
+
+impl InputRoleBinding {
+    pub fn new(seat: SeatId) -> Self {
+        Self(Mutex::new((seat, 0)))
+    }
+
+    pub fn rebind(&self, seat: SeatId) -> bool {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.0 == seat {
+            return false;
+        }
+        *state = (seat, state.1 + 1);
+        true
+    }
+
+    fn snapshot(&self) -> (SeatId, u64) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn seat(&self) -> SeatId {
+        self.snapshot().0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthoredInputRoute {
+    pub surface_generation: Arc<AtomicU64>,
+    pub origin_seat: bool,
+    pub roles: SmallVec<[Arc<InputRoleBinding>; 2]>,
+}
+
+#[derive(Debug, Clone)]
+struct InputStamp {
+    surface_generation: (Arc<AtomicU64>, u64),
+    seat_generation: Option<u64>,
+    roles: SmallVec<[RoleStamp; 2]>,
+}
+
+#[derive(Debug, Clone)]
+struct RoleStamp {
+    role: Arc<InputRoleBinding>,
+    seat: SeatId,
+    role_generation: u64,
+    seat_generation: u64,
+}
+
+impl AuthoredInputRoute {
+    fn stamp(&self, tree: &UiTree, seat: SeatId) -> InputStamp {
+        InputStamp {
+            surface_generation: (
+                self.surface_generation.clone(),
+                self.surface_generation.load(Ordering::Relaxed),
+            ),
+            seat_generation: self.origin_seat.then(|| tree.input_seat_generation(seat)),
+            roles: self
+                .roles
+                .iter()
+                .map(|role| {
+                    let (seat, role_generation) = role.snapshot();
+                    RoleStamp {
+                        role: role.clone(),
+                        seat,
+                        role_generation,
+                        seat_generation: tree.input_seat_generation(seat),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+impl AuthoredEvent {
+    pub fn input_is_current(&self, tree: &UiTree) -> bool {
+        self.input_stamp.as_ref().is_none_or(|stamp| {
+            stamp.surface_generation.0.load(Ordering::Relaxed) == stamp.surface_generation.1
+                && tree.kind(self.surface.root).is_some()
+                && stamp
+                    .seat_generation
+                    .is_none_or(|generation| generation == tree.input_seat_generation(self.seat))
+                && stamp.roles.iter().all(|stamp| {
+                    stamp.role.snapshot() == (stamp.seat, stamp.role_generation)
+                        && tree.input_seat_generation(stamp.seat) == stamp.seat_generation
+                })
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +146,7 @@ type HandlerIds = SmallVec<[(EventKind, u64); 1]>;
 struct NodeHandlers {
     ids: HandlerIds,
     owner: Weak<()>,
+    input: SmallVec<[(u64, AuthoredInputRoute); 1]>,
 }
 
 pub type CompletionStamps = SmallVec<[(usize, NodeId, u64); 2]>;
@@ -384,6 +484,16 @@ impl UiTree {
         handlers: &[(EventKind, u64)],
         owner: Weak<()>,
     ) {
+        self.set_scoped_authored_event_handlers(node, handlers, owner, SmallVec::new());
+    }
+
+    pub fn set_scoped_authored_event_handlers(
+        &mut self,
+        node: NodeId,
+        handlers: &[(EventKind, u64)],
+        owner: Weak<()>,
+        input: SmallVec<[(u64, AuthoredInputRoute); 1]>,
+    ) {
         let before = [EventKind::Click, EventKind::ContextMenu]
             .map(|event| self.has_node_event(node, &event));
         if handlers.is_empty() {
@@ -394,6 +504,7 @@ impl UiTree {
                 NodeHandlers {
                     ids: handlers.iter().cloned().collect(),
                     owner,
+                    input,
                 },
             );
         }
@@ -438,6 +549,13 @@ impl UiTree {
             command_context.or_else(|| self.layer_selection_context(source, seat));
         let (surface, tx) = self.trigger_origin(source);
         let entity = self.semantics_id(source);
+        let input_stamp = self
+            .input
+            .handlers
+            .nodes
+            .get(source)
+            .and_then(|handlers| handlers.input.iter().find(|(id, _)| *id == handler))
+            .map(|(_, route)| route.stamp(self, seat));
         self.input.handlers.pending.push((
             self.input.actions.len(),
             AuthoredEvent {
@@ -451,6 +569,7 @@ impl UiTree {
                 entity,
                 command_context,
                 transition_epoch: None,
+                input_stamp,
             },
         ));
         true

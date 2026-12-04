@@ -278,8 +278,13 @@ fn integer_widths_and_f32_use_checked_canonical_values() {
         ("largest", i64::MAX),
         ("length", 64),
     ] {
-        assert!(model.set_field(path, UiValue::I64(number)), "{path}");
-        assert_eq!(model.get_field(path), Some(UiValue::I64(number)), "{path}");
+        let value = if matches!(path, "qword" | "length") {
+            UiValue::U64(number as u64)
+        } else {
+            UiValue::I64(number)
+        };
+        assert!(model.set_field(path, value.clone()), "{path}");
+        assert_eq!(model.get_field(path), Some(value), "{path}");
     }
     for (path, value) in [
         ("tiny", UiValue::I64(-128)),
@@ -309,7 +314,7 @@ fn integer_widths_and_f32_use_checked_canonical_values() {
     model.qword = u64::MAX;
     model.largest = u128::MAX;
     assert_eq!(model.get_field("wide"), None);
-    assert_eq!(model.get_field("qword"), None);
+    assert_eq!(model.get_field("qword"), Some(UiValue::U64(u64::MAX)));
     assert_eq!(model.get_field("largest"), None);
     assert!(model.set_field("gain", UiValue::F64(0.1)));
     assert_eq!(

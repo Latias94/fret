@@ -66,16 +66,16 @@ fn codecs_use_canonical_value_variants() {
 }
 
 #[test]
-fn unsigned_codec_rejects_values_outside_the_signed_storage_domain() {
+fn unsigned_codec_preserves_full_unsigned_storage_domain() {
     let mut store = DataStore::new();
     let key = store.try_key::<u64>("count").unwrap();
     assert!(store.set_typed(key, i64::MAX as u64));
-    assert!(!store.set_typed(key, i64::MAX as u64 + 1));
-    assert_eq!(store.get_typed(key), Some(i64::MAX as u64));
+    assert!(store.set_typed(key, u64::MAX));
+    assert_eq!(store.get_typed(key), Some(u64::MAX));
     assert_eq!(u64::decode(&UiValue::I64(-1)), None);
     assert_eq!(usize::decode(&UiValue::I64(-1)), None);
     if let Ok(value) = usize::try_from(u64::MAX) {
-        assert_eq!(value.encode(), None);
+        assert_eq!(value.encode(), Some(UiValue::U64(u64::MAX)));
     }
     assert_eq!(
         String::decode(&UiValue::from("count")),
@@ -94,4 +94,102 @@ fn locale_and_theme_paths_cannot_be_hidden_as_private_data() {
     assert!(!store.set_privacy(token, PathPrivacy::Secret));
     assert!(!store.set_privacy(PathId::LOCALE_REV, PathPrivacy::Secret));
     assert_eq!(store.get(token).and_then(UiValue::as_i64), Some(7));
+}
+
+#[test]
+fn unsigned_wire_values_and_keys_round_trip_without_narrowing() {
+    let mut store = DataStore::new();
+    let key = store.key::<u64>("unsigned");
+    for number in [u64::MAX, u64::MAX - 1, i64::MAX as u64 + 1] {
+        let value = UiValue::from(number);
+        assert_eq!(value.as_u64(), Some(number));
+        assert_eq!(value.as_i64(), None);
+        assert_eq!(ValueKey::try_from(&value), Ok(ValueKey::U64(number)));
+        assert_eq!(
+            serde_json::to_string(&value).unwrap(),
+            format!(r#"{{"$u64":"{number}"}}"#)
+        );
+        assert_eq!(
+            serde_json::from_str::<UiValue>(&serde_json::to_string(&value).unwrap()).unwrap(),
+            value
+        );
+        assert!(store.set_typed(key, number));
+        assert_eq!(store.get_typed(key), Some(number));
+    }
+    assert_ne!(UiValue::U64(u64::MAX), UiValue::U64(u64::MAX - 1));
+    assert_eq!(UiValue::U64(u64::MAX).as_f64(), None);
+    for invalid in [
+        r#"{"$u64":18446744073709551615}"#,
+        r#"{"$u64":"01"}"#,
+        r#"{"$u64":"18446744073709551616"}"#,
+        r#"{"$u64":"1","extra":0}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<UiValue>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn keyed_rows_reuse_exact_unsigned_identities_after_reorder() {
+    use fret_core::{NodeKind, UiTree};
+    use fret_data::{parse_blueprint, patch::mount_blueprint};
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let rows = store.path("rows");
+    let values = [u64::MAX, u64::MAX - 1, i64::MAX as u64 + 1].map(UiValue::U64);
+    assert!(store.set(rows, values.to_vec().into()));
+    let source = r#"template Main { for item=row item-type=u64 in="{rows}" key=self { text "ID: {row}"; }; }"#;
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let root = mount.root();
+    let original = tree.children(root).to_vec();
+    for (id, value) in original.iter().zip(&values) {
+        assert_eq!(
+            tree.kind(*id),
+            Some(&NodeKind::Text(format!("ID: {value}").into()))
+        );
+    }
+    assert!(store.set(rows, values.into_iter().rev().collect::<Vec<_>>().into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        tree.children(root),
+        original.into_iter().rev().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn direct_text_retains_all_unsigned_digits() {
+    use fret_core::{NodeKind, UiTree};
+    use fret_data::{parse_blueprint, patch::mount_blueprint};
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let count = store.key::<u64>("count");
+    assert!(store.set_typed(count, u64::MAX));
+    let mut mount = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(r#"template Main { text value="{count}"; }"#).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let label = tree.children(mount.root())[0];
+    assert_eq!(
+        tree.kind(label),
+        Some(&NodeKind::Text(u64::MAX.to_string().into()))
+    );
+    assert!(store.set_typed(count, u64::MAX - 1));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        tree.kind(label),
+        Some(&NodeKind::Text((u64::MAX - 1).to_string().into()))
+    );
 }

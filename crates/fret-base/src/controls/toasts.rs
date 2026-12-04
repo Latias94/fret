@@ -41,6 +41,7 @@ const TOAST_PARTS: [ControlPartSpec; 5] = [
     ControlPartSpec::new(TOAST_DISMISS.0, Count::ZeroOrMore),
 ];
 const EXPANDED: ControlPortSpec = ControlPortSpec {
+    phase: fret_data::schema::PortPhase::Value,
     name: "expanded",
     kind: PortKind::Bool,
     default_prop: Some("default-expanded"),

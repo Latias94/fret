@@ -163,6 +163,7 @@ impl NodeKind {
             ("value", Self::Text(text)) => match value {
                 V::Str(value) => update_str(text, value),
                 V::I64(value) => update(text, format_smolstr!("{value}")),
+                V::U64(value) => update(text, format_smolstr!("{value}")),
                 V::F64(value) => update(text, format_smolstr!("{value}")),
                 V::Bool(value) => update(text, format_smolstr!("{value}")),
                 _ => update(text, SmolStr::default()),

@@ -14,6 +14,7 @@ data_records! {
     [Clone, PartialEq] pub enum FieldKind {
         Bool,
         Int { min: Option<i64>, max: Option<i64> },
+        UInt { min: Option<u64>, max: Option<u64> },
         Float { min: Option<f64>, max: Option<f64>, drag_speed: f32 },
         Vec3 { drag_speed: f32 },
         /// A linear RGBA color with an editable alpha channel.
@@ -158,6 +159,7 @@ impl FieldKind {
         match (self, value) {
             (Self::Bool, UiValue::Bool(_))
             | (Self::Int { .. }, UiValue::I64(_))
+            | (Self::UInt { .. }, UiValue::U64(_))
             | (Self::Float { .. }, UiValue::F64(_))
             | (Self::Vec2 { .. }, UiValue::Vec2(_))
             | (Self::Vec3 { .. }, UiValue::Vec3(_))

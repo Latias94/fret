@@ -96,6 +96,7 @@ fn add_loop_locals<'a>(locals: &mut Locals<'a>, node: &'a Node) -> Parsed<()> {
             key_kind,
             Some(
                 ValueKind::I64
+                    | ValueKind::U64
                     | ValueKind::F64
                     | ValueKind::Str
                     | ValueKind::Bool
@@ -217,7 +218,7 @@ pub(super) fn validate_control_descriptors(tags: &[TagSpec]) -> Parsed<()> {
     for (index, tag) in tags.iter().enumerate() {
         if tags[..index]
             .iter()
-            .any(|prior| prior.tag == tag.tag && !prior.is_compatible_with(tag))
+            .any(|prior| prior.same_id(tag) && !prior.is_compatible_with(tag))
         {
             return fail(
                 Span::default(),
@@ -241,6 +242,17 @@ pub(super) fn validate_control_descriptors(tags: &[TagSpec]) -> Parsed<()> {
             .iter()
             .filter(|port| port.kind != PortKind::Action)
         {
+            if port.phase == crate::schema::PortPhase::Presence
+                && (port.kind != PortKind::Bool
+                    || !tag.property(port.name).is_some_and(|prop| {
+                        matches!(prop.kind, PropType::Bool | PropType::Value(ValueKind::Bool))
+                    }))
+            {
+                return fail(
+                    Span::default(),
+                    format!("`{}` has an invalid presence port `{}`", tag.tag, port.name),
+                );
+            }
             if let Some(name) = port.default_prop
                 && (name == port.name
                     || !tag
@@ -591,7 +603,7 @@ impl<'a> SourceValidation<'a> {
         if !BUILTIN_TAGS
             .iter()
             .chain(self.module.custom_tags())
-            .any(|spec| spec.tag == tag)
+            .any(|spec| spec.matches_name(tag))
         {
             return fail(node.span, format!("unknown element `{tag}`"));
         }
@@ -929,7 +941,7 @@ impl<'a> SourceValidation<'a> {
         let entry = node.require_arg(1)?;
         if access.channel.is_some() {
             if let Some(actual) = self.entry_kind(entry, locals)
-                && !matches!(actual, ValueKind::I64 | ValueKind::F64)
+                && !matches!(actual, ValueKind::I64 | ValueKind::U64 | ValueKind::F64)
             {
                 return fail(
                     entry.span,
@@ -1621,6 +1633,7 @@ fn kind_name(kind: ValueKind) -> &'static str {
         ValueKind::Null => "null",
         ValueKind::Bool => "bool",
         ValueKind::I64 => "int",
+        ValueKind::U64 => "u64",
         ValueKind::F64 => "float",
         ValueKind::Str => "string",
         ValueKind::Color => "color",

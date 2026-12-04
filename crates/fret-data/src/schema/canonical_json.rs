@@ -1,0 +1,476 @@
+use std::{collections::BTreeMap, fmt::Write};
+
+use serde::{Deserialize, Serialize, de, ser};
+
+mod parse;
+pub(crate) use parse::{JsonValue, parse_json};
+
+pub(super) fn from_str<T: de::DeserializeOwned>(source: &str) -> Result<T, Error> {
+    T::deserialize(parse_json(source)?)
+}
+
+/// A finite binary64 JSON number, with both zero signs treated alike.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct DescriptorNumber(f64);
+
+impl DescriptorNumber {
+    pub fn new(value: f64) -> Option<Self> {
+        value.is_finite().then_some(Self(value))
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl Eq for DescriptorNumber {}
+
+/// A data-only JSON wire value for a descriptor default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum WireValue {
+    Null,
+    Bool(bool),
+    Number(DescriptorNumber),
+    String(String),
+    Array(Vec<Self>),
+    Object(BTreeMap<String, Self>),
+}
+
+pub(crate) fn canonical_u64(value: &str) -> Option<u64> {
+    if value.is_empty()
+        || value.len() > 1 && value.starts_with('0')
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
+impl WireValue {
+    pub(super) fn valid_tags(&self) -> bool {
+        match self {
+            Self::Array(values) => values.iter().all(Self::valid_tags),
+            Self::Object(fields) => match fields.get("$u64") {
+                Some(Self::String(value)) => fields.len() == 1 && canonical_u64(value).is_some(),
+                Some(_) => false,
+                None => fields.values().all(Self::valid_tags),
+            },
+            _ => true,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WireValue {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = WireValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON wire value")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<WireValue, E> {
+                Ok(WireValue::Null)
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<WireValue, E> {
+                Ok(WireValue::Bool(value))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<WireValue, E> {
+                self.visit_f64(value as f64)
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<WireValue, E> {
+                self.visit_f64(value as f64)
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<WireValue, E> {
+                DescriptorNumber::new(value)
+                    .map(WireValue::Number)
+                    .ok_or_else(|| E::custom("nonfinite wire number"))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<WireValue, E> {
+                Ok(WireValue::String(value.into()))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<WireValue, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(WireValue::Array(values))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<WireValue, A::Error> {
+                let mut fields = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, WireValue>()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate wire object member"));
+                    }
+                }
+                let value = WireValue::Object(fields);
+                if !value.valid_tags() {
+                    return Err(de::Error::custom("invalid canonical $u64 value"));
+                }
+                Ok(value)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+pub(super) fn to_string(value: &impl Serialize) -> String {
+    value
+        .serialize(Json::VALUE)
+        .expect("descriptor JSON schema")
+}
+
+struct Json {
+    raw_string: bool,
+}
+
+impl Json {
+    const VALUE: Self = Self { raw_string: false };
+    const KEY: Self = Self { raw_string: true };
+}
+
+macro_rules! integer_methods {
+    ($($method:ident: $kind:ty),+ $(,)?) => {
+        $(fn $method(self, value: $kind) -> Result<Self::Ok, Self::Error> {
+            self.serialize_f64(value as f64)
+        })+
+    };
+}
+
+impl serde::Serializer for Json {
+    type Ok = String;
+    type Error = Error;
+    type SerializeSeq = Array;
+    type SerializeTuple = ser::Impossible<String, Error>;
+    type SerializeTupleStruct = ser::Impossible<String, Error>;
+    type SerializeTupleVariant = ser::Impossible<String, Error>;
+    type SerializeMap = Object;
+    type SerializeStruct = Object;
+    type SerializeStructVariant = ser::Impossible<String, Error>;
+
+    integer_methods!(serialize_i8: i8, serialize_i16: i16, serialize_i32: i32, serialize_i64: i64,
+        serialize_u8: u8, serialize_u16: u16, serialize_u32: u32, serialize_u64: u64);
+
+    fn serialize_f32(self, value: f32) -> Result<String, Error> {
+        self.serialize_f64(f64::from(value))
+    }
+
+    fn serialize_f64(self, value: f64) -> Result<String, Error> {
+        if !value.is_finite() {
+            return Err(Error("nonfinite wire number".into()));
+        }
+        Ok(number(value))
+    }
+
+    fn serialize_bool(self, value: bool) -> Result<String, Error> {
+        Ok(value.to_string())
+    }
+
+    fn serialize_char(self, value: char) -> Result<String, Error> {
+        self.serialize_str(value.encode_utf8(&mut [0; 4]))
+    }
+
+    fn serialize_str(self, value: &str) -> Result<String, Error> {
+        if self.raw_string {
+            return Ok(value.into());
+        }
+        let mut output = String::new();
+        quote(value, &mut output);
+        Ok(output)
+    }
+
+    fn serialize_unit(self) -> Result<String, Error> {
+        Ok("null".into())
+    }
+
+    fn serialize_none(self) -> Result<String, Error> {
+        self.serialize_unit()
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<String, Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        variant: &'static str,
+    ) -> Result<String, Error> {
+        self.serialize_str(variant)
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<String, Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_seq(self, _: Option<usize>) -> Result<Array, Error> {
+        Ok(Array("[".into()))
+    }
+
+    fn serialize_struct(self, _: &'static str, len: usize) -> Result<Object, Error> {
+        self.serialize_map(Some(len))
+    }
+
+    fn serialize_map(self, len: Option<usize>) -> Result<Object, Error> {
+        Ok(Object {
+            fields: Vec::with_capacity(len.unwrap_or_default()),
+            key: None,
+        })
+    }
+
+    fn serialize_bytes(self, _: &[u8]) -> Result<String, Error> {
+        Err(Error::unsupported())
+    }
+
+    fn serialize_unit_struct(self, _: &'static str) -> Result<String, Error> {
+        Err(Error::unsupported())
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<String, Error> {
+        Err(Error::unsupported())
+    }
+
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Error> {
+        Err(Error::unsupported())
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Error> {
+        Err(Error::unsupported())
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Error> {
+        Err(Error::unsupported())
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Error> {
+        Err(Error::unsupported())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Error(String);
+
+impl Error {
+    fn unsupported() -> Self {
+        Self("unsupported descriptor JSON type".into())
+    }
+}
+
+impl ser::Error for Error {
+    fn custom<T: std::fmt::Display>(message: T) -> Self {
+        Self(message.to_string())
+    }
+}
+
+impl de::Error for Error {
+    fn custom<T: std::fmt::Display>(message: T) -> Self {
+        Self(message.to_string())
+    }
+}
+
+struct Array(String);
+
+impl ser::SerializeSeq for Array {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        if self.0.len() > 1 {
+            self.0.push(',');
+        }
+        self.0.push_str(&value.serialize(Json::VALUE)?);
+        Ok(())
+    }
+
+    fn end(mut self) -> Result<String, Error> {
+        self.0.push(']');
+        Ok(self.0)
+    }
+}
+
+struct Object {
+    fields: Vec<(String, String)>,
+    key: Option<String>,
+}
+
+impl ser::SerializeMap for Object {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Error> {
+        self.key = Some(key.serialize(Json::KEY)?);
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        let key = self.key.take().ok_or_else(Error::unsupported)?;
+        self.fields.push((key, value.serialize(Json::VALUE)?));
+        Ok(())
+    }
+
+    fn end(mut self) -> Result<String, Error> {
+        self.fields.sort_unstable_by(|(left, _), (right, _)| {
+            left.encode_utf16().cmp(right.encode_utf16())
+        });
+        let mut output = String::from("{");
+        for (key, value) in self.fields {
+            if output.len() > 1 {
+                output.push(',');
+            }
+            quote(&key, &mut output);
+            output.push(':');
+            output.push_str(&value);
+        }
+        output.push('}');
+        Ok(output)
+    }
+}
+
+impl ser::SerializeStruct for Object {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        self.fields
+            .push((key.into(), value.serialize(Json::VALUE)?));
+        Ok(())
+    }
+
+    fn end(self) -> Result<String, Error> {
+        ser::SerializeMap::end(self)
+    }
+}
+
+pub(crate) fn quote(value: &str, output: &mut String) {
+    output.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\u{0008}' => output.push_str("\\b"),
+            '\t' => output.push_str("\\t"),
+            '\n' => output.push_str("\\n"),
+            '\u{000c}' => output.push_str("\\f"),
+            '\r' => output.push_str("\\r"),
+            '\u{0000}'..='\u{001f}' => write!(output, "\\u{:04x}", ch as u32).unwrap(),
+            _ => output.push(ch),
+        }
+    }
+    output.push('"');
+}
+
+fn number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    let absolute = value.abs();
+    let shortest = format!("{absolute:e}");
+    let (significand, _) = shortest.split_once('e').unwrap();
+    let precision = significand.bytes().filter(u8::is_ascii_digit).count() - 1;
+    let rounded = format!("{absolute:.precision$e}");
+    let canonical = if rounded.parse::<f64>() == Ok(absolute) {
+        &rounded
+    } else {
+        &shortest
+    };
+    let (significand, exponent) = canonical.split_once('e').unwrap();
+    let exponent: i32 = exponent.parse().unwrap();
+    let digits = significand.replace('.', "");
+    let digits = digits.trim_end_matches('0');
+    let mut output = String::new();
+    if value.is_sign_negative() {
+        output.push('-');
+    }
+    if !(-6..21).contains(&exponent) {
+        output.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            output.push('.');
+            output.push_str(&digits[1..]);
+        }
+        write!(output, "e{exponent:+}").unwrap();
+    } else if exponent < 0 {
+        output.push_str("0.");
+        output.extend(std::iter::repeat_n('0', (-1 - exponent) as usize));
+        output.push_str(digits);
+    } else {
+        let point = (exponent + 1) as usize;
+        if digits.len() <= point {
+            output.push_str(digits);
+            output.extend(std::iter::repeat_n('0', point - digits.len()));
+        } else {
+            output.push_str(&digits[..point]);
+            output.push('.');
+            output.push_str(&digits[point..]);
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::number;
+
+    #[test]
+    fn rfc_8785_number_vectors() {
+        for (bits, expected) in [
+            (0x8000_0000_0000_0000, "0"),
+            (0x0000_0000_0000_0001, "5e-324"),
+            (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
+            (0x4340_0000_0000_0000, "9007199254740992"),
+            (0x4430_0000_0000_0000, "295147905179352830000"),
+            (0x44b5_2d02_c7e1_4af5, "9.999999999999997e+22"),
+            (0x44b5_2d02_c7e1_4af6, "1e+23"),
+            (0x44b5_2d02_c7e1_4af7, "1.0000000000000001e+23"),
+            (0x444b_1ae4_d6e2_ef4e, "999999999999999700000"),
+            (0x444b_1ae4_d6e2_ef4f, "999999999999999900000"),
+            (0x444b_1ae4_d6e2_ef50, "1e+21"),
+            (0x3eb0_c6f7_a0b5_ed8c, "9.999999999999997e-7"),
+            (0x3eb0_c6f7_a0b5_ed8d, "0.000001"),
+            (0x4314_3ff3_c1cb_0959, "1424953923781206.2"),
+        ] {
+            assert_eq!(number(f64::from_bits(bits)), expected, "{bits:x}");
+        }
+    }
+}

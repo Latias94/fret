@@ -37,6 +37,7 @@ pub(crate) enum Shape<'a> {
 pub(crate) enum Leaf {
     Bool,
     Int(Ident, Bounds<i64>),
+    UInt(Ident, Bounds<u64>),
     Float {
         narrow: bool,
         bounds: Bounds<f64>,
@@ -234,6 +235,16 @@ impl<'a> Shape<'a> {
         let primitive = primitive(ty);
         let leaf = match primitive.as_deref() {
             Some("bool") => Some(Leaf::Bool),
+            Some(name @ ("u64" | "usize")) => {
+                let bounds = Bounds::parse(opts, |lit| match lit {
+                    Lit::Int(number) => number.base10_parse(),
+                    _ => Err(Error::new_spanned(
+                        lit,
+                        "expected an unsigned integer literal",
+                    )),
+                })?;
+                Some(Leaf::UInt(format_ident!("{name}"), bounds))
+            }
             Some(name) if integer_limits(name).is_some() => {
                 let (least, most) = integer_limits(name).expect("integer type");
                 let bounds = Bounds::parse(opts, |lit| {
@@ -293,7 +304,7 @@ impl<'a> Shape<'a> {
         };
         validate_numeric_options(
             opts,
-            matches!(leaf, Leaf::Int(..) | Leaf::Float { .. }),
+            matches!(leaf, Leaf::Int(..) | Leaf::UInt(..) | Leaf::Float { .. }),
             matches!(leaf, Leaf::Float { .. } | Leaf::Vector { .. }),
         )?;
         Ok(Self::Leaf { ty, leaf })
@@ -447,6 +458,15 @@ impl Leaf {
         let kind = quote!(#data::FieldKind);
         match self {
             Self::Bool => quote!(#kind::Bool),
+            Self::UInt(native, bounds) => {
+                let native = quote!(::core::primitive::#native);
+                let min = optional(bounds.min);
+                let max = optional(bounds.max);
+                let check = bounds.min.into_iter().chain(bounds.max).map(|bound| quote! {
+                    ::core::assert!(((#bound) as #native) as ::core::primitive::u64 == #bound, "integer bound is outside the target field range");
+                });
+                quote!({ const { #(#check)* } #kind::UInt { min: #min, max: #max } })
+            }
             Self::Int(native, bounds) => {
                 let native = quote!(::core::primitive::#native);
                 let min = optional(bounds.min);
@@ -491,6 +511,11 @@ impl Leaf {
         let value = quote!(#data::UiValue);
         let body = match self {
             Self::Bool => quote!(#value::Bool(*subject)),
+            Self::UInt(native, ..) => {
+                quote!(#value::U64(::core::result::Result::ok(
+                <::core::primitive::u64 as ::core::convert::TryFrom<::core::primitive::#native>>::try_from(*subject)
+            )?))
+            }
             Self::Int(native, ..) => quote!(#value::I64(::core::result::Result::ok(
                 <::core::primitive::i64 as ::core::convert::TryFrom<::core::primitive::#native>>::try_from(*subject)
             )?)),
@@ -526,6 +551,14 @@ impl Leaf {
         let value = quote!(#data::UiValue);
         match self {
             Self::Bool => quote!(#value::as_bool(incoming)),
+            Self::UInt(native, bounds) => {
+                let check = bounds.check();
+                quote!({
+                    let next = #value::as_u64(incoming)?;
+                    #check
+                    ::core::result::Result::ok(<::core::primitive::#native as ::core::convert::TryFrom<::core::primitive::u64>>::try_from(next))
+                })
+            }
             Self::Int(native, bounds) => {
                 let check = bounds.check();
                 quote!({

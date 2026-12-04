@@ -12,7 +12,7 @@ use crate::blueprint::{Parsed, PropExpr, SpanCheck, invalid};
 use crate::expr::{CompiledExpr, PathAccess};
 use crate::sandbox::{Checked, SandboxLimit};
 use crate::store::{DataStore, MountToken, StagedEvalError, StagedWrites, next_id};
-use crate::{BlueprintEntry, BlueprintNode, PathId, PathOrigin, PathPrivacy, SourceSpan, UiValue};
+use crate::{BlueprintEntry, BlueprintNode, PathId, PathOrigin, PathPrivacy, SourceSpan};
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Handler {
@@ -72,6 +72,16 @@ impl RegisteredEvents {
     }
 }
 
+impl Operation {
+    fn reads(&self) -> impl Iterator<Item = &CompiledExpr> {
+        let (value, arg) = match self {
+            Self::Set { value, .. } => (value, None),
+            Self::Emit { action, arg, .. } => (action, arg.as_deref()),
+        };
+        std::iter::once(value).chain(arg)
+    }
+}
+
 type ActionInterceptor<'a> = dyn FnMut(&UiTree, &DataStore, &UiAction) -> bool + 'a;
 
 impl DataStore {
@@ -109,7 +119,17 @@ impl DataStore {
             .iter()
             .map(|(id, handler)| (handler.event.clone(), *id))
             .collect();
-        tree.set_authored_event_handlers(node, &ids, Arc::downgrade(lifetime));
+        let input = handlers
+            .iter()
+            .filter_map(|(id, handler)| {
+                self.authored_input_route(
+                    mount,
+                    handler.blocks.iter().flatten().flat_map(Operation::reads),
+                )
+                .map(|route| (*id, route))
+            })
+            .collect();
+        tree.set_scoped_authored_event_handlers(node, &ids, Arc::downgrade(lifetime), input);
         self.events.insert(
             key,
             RegisteredEvents {
@@ -142,7 +162,19 @@ impl DataStore {
                 .iter()
                 .map(|(id, handler)| (handler.event.clone(), *id))
                 .collect();
-            tree.set_authored_event_handlers(node, &ids, Arc::downgrade(lifetime));
+            let routes = &self.events[&(tree.id(), node)];
+            let input = routes
+                .handlers
+                .iter()
+                .filter_map(|(id, handler)| {
+                    self.authored_input_route(
+                        routes.mount,
+                        handler.blocks.iter().flatten().flat_map(Operation::reads),
+                    )
+                    .map(|route| (*id, route))
+                })
+                .collect();
+            tree.set_scoped_authored_event_handlers(node, &ids, Arc::downgrade(lifetime), input);
         }
     }
 
@@ -233,10 +265,10 @@ impl DataStore {
                     Some(epoch) => live && tree.transition_epoch(event.source) == Some(epoch),
                     None => live,
                 };
-                if current && let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) {
+                if current && event.input_is_current(tree) && let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) {
                     for block in &handler.blocks {
                         let checkpoint = self.action_interner().checkpoint();
-                        if let Ok(prepared) = Prepared::evaluate(self, tree, &routes.program, block, &event, &mut confirm) {
+                        if let Ok(prepared) = Prepared::evaluate(self, tree, &routes.program, block, &event, &mut confirm, routes.mount) {
                             self.publish_staged_writes(prepared.locals);
                             for action in prepared.actions.into_iter().filter_map(|action| deliver(self, action, false)) {
                                 append(action, event.transition_epoch.map(|epoch| (event.source, epoch)));
@@ -283,6 +315,7 @@ impl Prepared {
         block: &[Operation],
         event: &AuthoredEvent,
         confirm: &mut impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
+        mount: MountToken,
     ) -> Checked<Self> {
         let mut locals = StagedWrites::default();
         let mut hosts = StagedWrites::default();
@@ -300,7 +333,13 @@ impl Prepared {
                     access(store, program, path, false, span)?;
                 }
                 let value = store
-                    .evaluate_staged(expr, &locals, &host_writes, max)
+                    .evaluate_staged(
+                        expr,
+                        &locals,
+                        &host_writes,
+                        max,
+                        (mount, tree, event.seat, event.surface.root),
+                    )
                     .map_err(|error| match error {
                         StagedEvalError::HostReadAfterWrite => {
                             invalid(span, "handler reads a host path after writing it").into()
@@ -310,6 +349,10 @@ impl Prepared {
                         }
                         StagedEvalError::NonFinite => {
                             invalid(span, "computed event value must be finite").into()
+                        }
+                        StagedEvalError::InexactUnsigned => {
+                            invalid(span, crate::expr::EvalError::InexactUnsigned.to_string())
+                                .into()
                         }
                     })?;
                 span.ensure(value.strings_fit(max), "event value exceeds string limit")?;
@@ -352,11 +395,7 @@ impl Prepared {
                 Operation::Emit { action, arg, span } => {
                     let span = *span;
                     let value = evaluate(action, span)?;
-                    let payload = arg
-                        .as_ref()
-                        .map(|arg| evaluate(arg, span))
-                        .transpose()?
-                        .filter(|arg| *arg != UiValue::Null);
+                    let payload = arg.as_ref().map(|arg| evaluate(arg, span)).transpose()?;
                     if let Some((action, required)) = program.resolve_action(store, &value, span)? {
                         if required {
                             let prompt = program

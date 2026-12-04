@@ -96,7 +96,10 @@ data_records! {
         control_metadata: ControlMetadata,
         default_kind: Option<fn() -> NodeKind>, default_focusable: Option<bool>,
         default_semantics: Option<fn() -> SemanticsNode>, default_overflow: Option<[Overflow; 2]>,
-        checked_scope: bool,
+        checked_scope: bool, authoring: Option<fn() -> crate::schema::TagDescriptor>,
+        package: Option<&'static str>, contract: Option<u32>,
+        commit_policies: &'static [(&'static str, &'static [crate::schema::CommitPolicy])],
+        value_events: &'static [(&'static str, &'static str)],
     }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
     [Clone, Copy, PartialEq, Eq] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
@@ -123,8 +126,9 @@ data_records! {
         identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
         style: NodeStyleState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
-        event: EventConfig, button_container: bool,
+        event: EventConfig, button_container: bool, presence: Option<PresenceProperties>,
     }
+    [Clone, Copy, PartialEq, Eq] struct PresenceProperties { primary: &'static str, default: Option<&'static str>, }
     [Clone, Default, PartialEq] struct NodeStyleState {
         pseudo: PseudoState, classes: SmallVec<[SmolStr; 2]>, class_bits: u64, attrs: SmallVec<[(SmolStr, UiValue); 2]>, rtl: bool,
         theme: theme_scope::ThemeScope, selector_id: Option<SmolStr>, part: Option<SmolStr>, caller_class: Option<Arc<str>>,
@@ -137,6 +141,10 @@ data_records! {
         /// Defaults to `false`. Effective properties and tree updates are available with either setting.
         pub track_changes: bool,
         pub environment: EnvironmentScope,
+        /// Seat used by unqualified input reads during presentation.
+        pub presentation_seat: fret_core::SeatId,
+        /// Named seat roles supplied by the host for this mount.
+        pub input_roles: Vec<(SmolStr, fret_core::SeatId)>,
     }
 }
 
@@ -190,6 +198,11 @@ impl TagSpec {
             && self.default_focusable == other.default_focusable
             && self.default_overflow == other.default_overflow
             && self.checked_scope == other.checked_scope
+            && self.package == other.package
+            && self.contract == other.contract
+            && self.commit_policies == other.commit_policies
+            && self.value_events == other.value_events
+            && same_factory(self.authoring, other.authoring)
     }
     pub const fn new(tag: &'static str, props: &'static [CustomPropSpec]) -> Self {
         Self {
@@ -206,7 +219,81 @@ impl TagSpec {
             default_semantics: None,
             default_overflow: None,
             checked_scope: false,
+            authoring: None,
+            package: None,
+            contract: None,
+            commit_policies: &[],
+            value_events: &[],
         }
+    }
+
+    /// Supplies the same data-only contract distributed to authoring tools.
+    pub const fn with_authoring_descriptor(
+        mut self,
+        descriptor: fn() -> crate::schema::TagDescriptor,
+    ) -> Self {
+        self.authoring = Some(descriptor);
+        self
+    }
+
+    pub fn authoring_descriptor(&self) -> Option<crate::schema::TagDescriptor> {
+        self.authoring.map(|describe| describe()).or_else(|| {
+            let package = self.package?;
+            Some(self.descriptor(package, self.contract?, &format!("{package}.{}", self.tag)))
+        })
+    }
+
+    pub const fn with_projected_contract(mut self, package: &'static str, contract: u32) -> Self {
+        self.package = Some(package);
+        self.contract = Some(contract);
+        self
+    }
+
+    pub(super) fn qualify(mut self, package: &'static str) -> Self {
+        self.package = Some(package);
+        self
+    }
+
+    pub(crate) fn matches_name(&self, name: &str) -> bool {
+        name.split_once("::")
+            .map_or(self.tag == name, |(package, key)| {
+                self.package == Some(package) && self.tag == key
+            })
+    }
+
+    pub(super) fn same_id(&self, other: &Self) -> bool {
+        self.tag == other.tag && self.package == other.package
+    }
+
+    pub const fn with_port_commit_policies(
+        mut self,
+        policies: &'static [(&'static str, &'static [crate::schema::CommitPolicy])],
+    ) -> Self {
+        self.commit_policies = policies;
+        self
+    }
+
+    pub(crate) fn port_commit_policies(
+        &self,
+        name: &str,
+    ) -> Option<&'static [crate::schema::CommitPolicy]> {
+        self.commit_policies
+            .iter()
+            .find_map(|(port, policies)| (*port == name).then_some(*policies))
+    }
+
+    pub const fn with_value_events(
+        mut self,
+        events: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        self.value_events = events;
+        self
+    }
+
+    pub(crate) fn event_payload_kind(&self, name: &str) -> Option<&'static str> {
+        self.value_events
+            .iter()
+            .find_map(|(event, kind)| (*event == name).then_some(*kind))
     }
 
     /// Describes properties consumed by the tag in addition to general properties.
@@ -233,6 +320,13 @@ impl TagSpec {
 
     pub const fn ports(&self) -> &'static [ControlPortSpec] {
         self.ports
+    }
+
+    pub fn presence_property(&self) -> Option<&'static str> {
+        self.ports
+            .iter()
+            .find(|port| port.phase == crate::schema::PortPhase::Presence)
+            .map(|port| port.name)
     }
 
     pub const fn projections(&self) -> &'static [ProjectionSpec] {

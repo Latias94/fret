@@ -2,6 +2,12 @@
 
 use fret_core::{PseudoState, behaviors::MaterialParam, semantics::SemanticsRole};
 
+pub(crate) mod canonical_json;
+mod descriptor;
+mod sha256;
+pub use canonical_json::{DescriptorNumber, WireValue};
+pub use descriptor::*;
+
 use crate::ValueKind;
 pub use crate::patch::TagSpec;
 use crate::sandbox::SandboxTags;
@@ -56,8 +62,17 @@ pub enum PortKind {
     Action,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortPhase {
+    #[serde(rename = "payload")]
+    Value,
+    Presence,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlPortSpec {
+    pub phase: PortPhase,
     pub name: &'static str,
     pub kind: PortKind,
     pub default_prop: Option<&'static str>,
@@ -68,6 +83,7 @@ impl ControlPortSpec {
     pub const fn value(kind: PortKind) -> Self {
         Self {
             name: "value",
+            phase: PortPhase::Value,
             kind,
             default_prop: Some("default-value"),
             request_action: Some("change"),
@@ -522,9 +538,20 @@ pub fn property_kind(tag: &str, name: &str, registered: &[TagSpec]) -> Option<Pr
 }
 
 fn tag_property_kind(tags: &[TagSpec], tag: &str, name: &str) -> Option<PropType> {
-    tags.iter()
-        .filter(|spec| tag.is_empty() || spec.tag == tag)
-        .find_map(|spec| spec.property(name).map(|prop| prop.kind))
+    if tag.is_empty() {
+        return tags
+            .iter()
+            .find_map(|spec| spec.property(name).map(|prop| prop.kind));
+    }
+    registered_tag(tags, tag)?
+        .property(name)
+        .map(|prop| prop.kind)
+}
+
+pub(crate) fn registered_tag<'a>(tags: &'a [TagSpec], name: &str) -> Option<&'a TagSpec> {
+    let mut matches = tags.iter().filter(|spec| spec.matches_name(name));
+    let first = matches.next()?;
+    matches.all(|spec| spec.same_id(first)).then_some(first)
 }
 
 fn patterned_kind(name: &str) -> Option<PropType> {

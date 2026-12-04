@@ -1,5 +1,6 @@
 //! Reactive data, declarative KDL blueprints, and reflection for Fret.
 
+mod action_wire;
 pub mod asset;
 #[cfg(feature = "atlas")]
 pub mod atlas;
@@ -18,6 +19,7 @@ pub mod sandbox;
 pub mod schema;
 pub mod store;
 pub mod value;
+pub use action_wire::{ActionWireEnvelope, ActionWireError, ActionWirePayload};
 pub use asset::{ResourceStatus, TextureResolution};
 pub use blueprint::{
     BlueprintEntry, BlueprintError, BlueprintNode, Diagnostic, PropExpr, SourceSnapshot,

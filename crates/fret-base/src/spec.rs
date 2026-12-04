@@ -6,7 +6,7 @@ use fret_data::{
 };
 
 pub use fret_data::schema::{
-    ControlMetadata, ControlPortSpec, PartId, PartPlacement, PortKind, ProjectionSpec,
+    ControlMetadata, ControlPortSpec, PartId, PartPlacement, PortKind, PortPhase, ProjectionSpec,
 };
 
 pub(crate) const fn schema_parts<const COUNT: usize>(
@@ -37,6 +37,7 @@ pub(crate) const fn project(
 
 pub(crate) const fn action_port(name: &'static str) -> ControlPortSpec {
     ControlPortSpec {
+        phase: fret_data::schema::PortPhase::Value,
         name,
         kind: PortKind::Action,
         default_prop: None,
@@ -177,18 +178,26 @@ impl ControlSpec {
     }
 
     pub const fn to_custom_tag_spec(&self) -> CustomTagSpec {
-        CustomTagSpec::new(self.tag, &[])
+        let tag = CustomTagSpec::new(self.tag, &[])
             .with_sandbox_tag(self.sandbox_tag)
             .with_parts(self.schema_parts)
             .with_properties(self.properties)
             .with_control_metadata(self.ports, self.projections)
             .with_control_behavior(self.control_metadata())
+            .with_projected_contract("fret-base", 1);
+        match self.kind {
+            ControlKind::TreeView => tag.with_value_events(&[("rename", "Object")]),
+            _ => tag,
+        }
     }
 
     pub(crate) fn value_port(&self) -> Option<ControlPortSpec> {
         self.ports
             .iter()
-            .find(|port| port.kind != PortKind::Action)
+            .find(|port| {
+                port.kind != PortKind::Action
+                    && (port.phase == PortPhase::Value || port.default_prop.is_some())
+            })
             .copied()
     }
 }

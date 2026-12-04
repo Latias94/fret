@@ -4,7 +4,7 @@ use fret_core::{
     input::{CueTrigger, HapticKind},
 };
 use fret_data::{
-    DataStore, MountId, PathOrigin, UiValue, parse_blueprint,
+    DataStore, MountId, UiValue, parse_blueprint,
     patch::{MountedBlueprint, mount_blueprint, patch_blueprint},
     store::FlushStats,
 };
@@ -322,7 +322,7 @@ fn placed_popover_exposes_selector_state_and_accepts_reactive_pivots() {
 }
 
 #[test]
-fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
+fn mount_input_is_scoped_before_expansion_and_binding_flush() {
     let source = r#"
         computed pad "ui.input.device == 'gamepad'"
         state saved "{$env.reduced-motion}"
@@ -345,14 +345,21 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
         Default::default(),
     );
     tree.set_reduced_motion(true);
-    let mut mounted = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(source).unwrap(),
-        "Main",
-        Some(MountId("hud".into())),
-    )
-    .unwrap();
+    let mut mounted = parse_blueprint(source)
+        .unwrap()
+        .compile(&[])
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            fret_data::patch::MountOptions {
+                namespace: Some(MountId("hud".into())),
+                environment: fret_data::patch::EnvironmentScope::Shared(root),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let [prompt, hint, motion] = tree.children(mounted.root()).try_into().unwrap();
     assert_eq!(tree.kind(prompt), Some(&NodeKind::Text("gamepad".into())));
     assert_eq!(tree.kind(hint), Some(&NodeKind::Text("Press A".into())));
@@ -361,12 +368,7 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
         store.get(store.find_path("hud.saved").unwrap()),
         Some(&UiValue::Bool(true))
     );
-    for path in ["ui.input.device", "$env.reduced-motion"] {
-        assert_eq!(
-            store.origin(store.find_path(path).unwrap()),
-            Some(PathOrigin::Token)
-        );
-    }
+    assert!(store.find_path("ui.input.device").is_none());
 
     let _ = tree.dispatch(
         root,
@@ -384,8 +386,7 @@ fn tree_tokens_are_mirrored_before_expansion_and_binding_flush() {
         )
         .is_err()
     );
-    let device = store.find_path("ui.input.device").unwrap();
-    assert_eq!(store.get(device).and_then(UiValue::as_str), Some("gamepad"));
+    assert!(store.find_path("ui.input.device").is_none());
     assert_eq!(tree.children(mounted.root()), &[prompt, hint, motion]);
     patch_blueprint(
         &mut tree,
@@ -2143,4 +2144,335 @@ fn reactive_box_shadow_without_longhand_overrides_updates_keyframe_base_without_
         tree.style(id).unwrap().decoration.unwrap().shadows[0].offset[1],
         12.0
     );
+}
+
+#[test]
+fn custom_presence_freezes_payload_and_rejects_structurally_invalid_close() {
+    use fret_data::{
+        patch::{CustomTagSpec, mount_blueprint_with_tags},
+        schema::{ControlPortSpec, PortKind, PortPhase, PropSpec, PropType},
+    };
+    const TAG: CustomTagSpec = CustomTagSpec::new("overlay", &[])
+        .with_properties(&[PropSpec::new("visible", PropType::Bool)])
+        .with_control_metadata(
+            &[ControlPortSpec {
+                name: "visible",
+                kind: PortKind::Bool,
+                phase: PortPhase::Presence,
+                default_prop: None,
+                request_action: None,
+            }],
+            &[],
+        );
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let [visible, title, rows, ordinary] =
+        ["visible", "title", "rows", "ordinary"].map(|name| store.path(name));
+    assert!(store.set(visible, true.into()));
+    assert!(store.set(title, "old title".into()));
+    assert!(store.set(rows, vec![UiValue::I64(1)].into()));
+    assert!(store.set(ordinary, true.into()));
+    let source = r#"
+        computed derived "{len(rows)}"
+        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
+        style ".overlay" { exit leave "1s" linear; }
+        template Main {
+            overlay id=overlay layer=modal class=overlay visible="{visible}" {
+                text id=title "{title}"
+                button id=focus "Focus"
+            }
+            box id=ordinary open="{ordinary}"
+            text id=derived "{derived}"
+            for item=row in="{rows}" key=self { text "{row}"; }
+        }
+    "#;
+    let mut mount = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+        &[TAG],
+    )
+    .unwrap();
+    let root = mount.root();
+    let overlay = tree.find_by_key(root, "overlay").unwrap();
+    let text = tree.find_by_key(overlay, "title").unwrap();
+    assert_eq!(tree.layer_surface(overlay), Some(root));
+    assert!(store.set(ordinary, false.into()));
+    mount
+        .flush_with_presence(&mut tree, &mut store, |_, _, _, nodes| {
+            panic!("ordinary property settled as presence: {nodes:?}")
+        })
+        .unwrap();
+    let epoch = tree.transition_epoch(overlay);
+    let focus = tree.find_by_key(overlay, "focus").unwrap();
+    tree.set_focus(Some(focus));
+    assert!(tree.capture_pointer(fret_core::input::PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: focus,
+        pointer_lock: false,
+        cancel_on_escape: true,
+    }));
+    let capture = tree.pointer_capture(PointerId::Mouse);
+    let derived = store
+        .find_path(&mount.namespace().qualify("derived"))
+        .unwrap();
+    let revision = store.revision(derived);
+    store.set_system_locale(Some("ar"), fret_core::layout::Direction::Rtl);
+    let locale = tree.root_locale().map(str::to_owned);
+    let direction = tree.root_direction();
+    tree.clear_dirty();
+    assert!(store.set(visible, false.into()));
+    assert!(store.set(title, UiValue::Null));
+    assert!(store.set(rows, vec![UiValue::I64(1), UiValue::I64(1)].into()));
+    let value_revision = store.value_revision();
+    assert!(mount.flush(&mut tree, &mut store).is_err());
+    assert_eq!(store.get(derived), Some(&UiValue::I64(1)));
+    assert_eq!(store.revision(derived), revision);
+    assert_eq!(store.value_revision(), value_revision);
+    assert_eq!(tree.root_locale(), locale.as_deref());
+    assert_eq!(tree.root_direction(), direction);
+    assert!(tree.dirty_nodes().is_empty());
+    assert_eq!(tree.focused(), Some(focus));
+    assert!(tree.pointer_capture(PointerId::Mouse) == capture);
+    assert_eq!(tree.layer_surface(overlay), Some(root));
+    assert_eq!(tree.transition_epoch(overlay), epoch);
+    assert!(!tree.pseudo_state(overlay).contains(PseudoState::EXITING));
+    assert_eq!(tree.kind(text), Some(&NodeKind::Text("old title".into())));
+    assert!(store.set(rows, vec![UiValue::I64(1), UiValue::I64(2)].into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.pseudo_state(overlay).contains(PseudoState::EXITING));
+    assert_eq!(tree.kind(text), Some(&NodeKind::Text("old title".into())));
+    assert!(tree.tick_animations(0.25));
+    assert!(store.set(visible, true.into()));
+    assert!(store.set(title, "new title".into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(!tree.pseudo_state(overlay).contains(PseudoState::EXITING));
+    assert_eq!(tree.kind(text), Some(&NodeKind::Text("new title".into())));
+}
+
+const VISIBLE_OVERLAY: fret_data::patch::CustomTagSpec =
+    fret_data::patch::CustomTagSpec::new("overlay", &[])
+        .with_properties(&[
+            fret_data::schema::PropSpec::new("visible", fret_data::schema::PropType::Bool),
+            fret_data::schema::PropSpec::new("default-visible", fret_data::schema::PropType::Bool),
+        ])
+        .with_control_metadata(
+            &[fret_data::schema::ControlPortSpec {
+                name: "visible",
+                kind: fret_data::schema::PortKind::Bool,
+                phase: fret_data::schema::PortPhase::Presence,
+                default_prop: Some("default-visible"),
+                request_action: None,
+            }],
+            &[],
+        );
+
+const EXIT_STYLE: &str = r#"
+    keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
+    style ".overlay" { exit leave "1s" linear; }
+"#;
+
+#[test]
+fn sandbox_binding_budget_fails_before_overlay_retirement() {
+    use fret_data::{BlueprintDraft, SandboxPolicy, patch::MountOptions};
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let visible = store.path("visible");
+    let title = store.path("title");
+    assert!(store.set(visible, true.into()));
+    assert!(store.set(title, "short".into()));
+    let source = format!(
+        r#"{EXIT_STYLE}
+        template Main {{
+            overlay id=overlay layer=modal class=overlay visible="{{visible}}"
+            text id=sibling value="{{title}}"
+        }}"#
+    );
+    let namespace = MountId("mod.overlay".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.allow_read("visible");
+    policy.allow_read("title");
+    policy.limits.max_string_bytes = 32;
+    let mut mount = BlueprintDraft::new(parse_blueprint(&source).unwrap())
+        .mount_with_tags(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                namespace: Some(namespace),
+                ..Default::default()
+            },
+            &policy,
+            &[VISIBLE_OVERLAY],
+        )
+        .unwrap();
+    let overlay = tree.children(mount.root())[0];
+    let epoch = tree.transition_epoch(overlay);
+    assert!(store.set(visible, false.into()));
+    assert!(store.set(title, "x".repeat(33).as_str().into()));
+    assert!(
+        mount
+            .flush_with_presence(&mut tree, &mut store, |_, _, _, _| panic!(
+                "retired before validation"
+            ))
+            .is_err()
+    );
+    assert_eq!(tree.layer_surface(overlay), Some(mount.root()));
+    assert_eq!(tree.transition_epoch(overlay), epoch);
+    assert!(!tree.pseudo_state(overlay).contains(PseudoState::EXITING));
+}
+
+#[test]
+fn layout_presence_closes_before_clearing_payload() {
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
+    use fret_data::patch::mount_blueprint_with_tags;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let title = store.path("title");
+    assert!(store.set(title, "before".into()));
+    let source = format!(
+        r#"{EXIT_STYLE}
+        template Main {{ overlay layer=modal class=overlay width=140 visible="{{$self.width < 100}}" {{ text "{{title}}"; }} }}"#
+    );
+    let mut mount = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint(&source).unwrap(),
+        "Main",
+        None,
+        &[VISIBLE_OVERLAY],
+    )
+    .unwrap();
+    let root = mount.root();
+    let overlay = tree.children(root)[0];
+    let title_node = tree.children(overlay)[0];
+    assert_eq!(tree.layer_surface(overlay), Some(root));
+    tree.layout(LayoutPass::new(ViewportMetrics::new([400.0, 300.0])));
+    assert!(store.set(title, UiValue::Null));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.pseudo_state(overlay).contains(PseudoState::EXITING));
+    assert_eq!(
+        tree.kind(title_node),
+        Some(&NodeKind::Text("before".into()))
+    );
+}
+
+#[test]
+fn reopening_reconciles_rows_deferred_during_exit() {
+    use fret_data::patch::mount_blueprint_with_tags;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let visible = store.path("visible");
+    let rows = store.path("rows");
+    assert!(store.set(visible, true.into()));
+    assert!(store.set(rows, vec![UiValue::from("A")].into()));
+    let source = format!(
+        r#"{EXIT_STYLE}
+        template Main {{ overlay layer=modal class=overlay visible="{{visible}}" {{ for item=row in="{{rows}}" key=self {{ text "{{row}}"; }} }} }}"#
+    );
+    let mut mount = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint(&source).unwrap(),
+        "Main",
+        None,
+        &[VISIBLE_OVERLAY],
+    )
+    .unwrap();
+    let overlay = tree.children(mount.root())[0];
+    let old = tree.children(overlay)[0];
+    assert!(store.set(visible, false.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(store.set(rows, vec![UiValue::from("B")].into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.children(overlay), &[old]);
+    assert!(store.set(visible, true.into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.kind(old).is_none());
+    assert_eq!(
+        tree.kind(tree.children(overlay)[0]),
+        Some(&NodeKind::Text("B".into()))
+    );
+    assert!(!tree.pseudo_state(overlay).contains(PseudoState::EXITING));
+}
+
+#[test]
+fn plain_open_on_an_external_modal_is_not_presence() {
+    use fret_data::{
+        patch::{CustomTagSpec, mount_blueprint_with_tags},
+        schema::{PropSpec, PropType},
+    };
+    const TAG: CustomTagSpec = CustomTagSpec::new("external", &[])
+        .with_properties(&[PropSpec::new("open", PropType::Bool)]);
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let open = store.path("open");
+    assert!(store.set(open, true.into()));
+    let mut mount = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        parse_blueprint(r#"template Main { external layer=modal open="{open}"; }"#).unwrap(),
+        "Main",
+        None,
+        &[TAG],
+    )
+    .unwrap();
+    let node = tree.children(mount.root())[0];
+    assert!(store.set(open, false.into()));
+    mount
+        .flush_with_presence(&mut tree, &mut store, |_, _, _, _| {
+            panic!("plain open is not a presence port")
+        })
+        .unwrap();
+    assert_eq!(tree.layer_surface(node), Some(mount.root()));
+    assert_eq!(mount.presence_value(&store, node), None);
+}
+
+#[test]
+fn null_presence_is_rejected_at_mount_and_flush() {
+    use fret_data::patch::mount_blueprint_with_tags;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let visible = store.path("visible");
+    let default = store.path("default_visible");
+    assert!(store.set(default, true.into()));
+    let program = || {
+        parse_blueprint(r#"template Main { overlay layer=modal visible="{visible}" default-visible="{default_visible}"; }"#).unwrap()
+    };
+    let _ = store.set(visible, UiValue::Null);
+    assert!(
+        mount_blueprint_with_tags(
+            &mut tree,
+            &mut store,
+            program(),
+            "Main",
+            None,
+            &[VISIBLE_OVERLAY]
+        )
+        .is_err()
+    );
+    assert!(store.set(visible, true.into()));
+    let mut mount = mount_blueprint_with_tags(
+        &mut tree,
+        &mut store,
+        program(),
+        "Main",
+        None,
+        &[VISIBLE_OVERLAY],
+    )
+    .unwrap();
+    let node = tree.children(mount.root())[0];
+    let epoch = tree.transition_epoch(node);
+    assert!(store.set(default, UiValue::Null));
+    assert!(mount.flush(&mut tree, &mut store).is_err());
+    assert_eq!(tree.layer_surface(node), Some(mount.root()));
+    assert_eq!(tree.transition_epoch(node), epoch);
+    assert!(store.set(default, true.into()));
+    assert!(store.set(visible, UiValue::Null));
+    assert!(mount.flush(&mut tree, &mut store).is_err());
+    assert_eq!(tree.layer_surface(node), Some(mount.root()));
+    assert_eq!(tree.transition_epoch(node), epoch);
 }

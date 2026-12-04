@@ -695,3 +695,355 @@ fn vector_set_uses_the_base_permission_and_rejects_a_followup_host_read() {
     assert!(store.drain_actions(&mut tree).is_empty());
     assert_eq!(store.get(path), Some(&UiValue::Vec3([1., 2., 3.])));
 }
+
+#[test]
+fn trigger_payload_distinguishes_omission_explicit_null_and_null_target() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let payload = store.path("host.payload");
+    let target = store.path("host.action");
+    assert!(store.set(payload, "before".into()));
+    assert!(store.set(payload, UiValue::Null));
+    assert!(store.set(target, "save".into()));
+    assert!(store.set(target, UiValue::Null));
+    let source = r#"
+        action save
+        template Main {
+            button id=absent on-click=save
+            button id=literal on-click=save arg=#null
+            button id=dynamic on-click=save arg="{host.payload}"
+            button id=value on-click=save arg=18446744073709551615
+            button id=no_target on-click="{host.action}" arg=#null
+            button id=emit_absent { on click { emit save; } }
+            button id=emit_literal { on click { emit save arg=#null; } }
+            button id=emit_dynamic { on click { emit save arg="{host.payload}"; } }
+            button id=emit_value { on click { emit save arg="{18446744073709551615}"; } }
+            button id=emit_no_target { on click { emit "{host.action}" arg=#null; } }
+        }
+    "#;
+    let mount = compiled(source)
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    for (id, expected) in [
+        ("absent", None),
+        ("literal", Some(UiValue::Null)),
+        ("dynamic", Some(UiValue::Null)),
+        ("value", Some(UiValue::U64(u64::MAX))),
+        ("emit_absent", None),
+        ("emit_literal", Some(UiValue::Null)),
+        ("emit_dynamic", Some(UiValue::Null)),
+        ("emit_value", Some(UiValue::U64(u64::MAX))),
+    ] {
+        let node = find(&tree, mount.root(), id);
+        let _ = tree.trigger(node, &EventKind::Click, ChangeSource::Programmatic);
+        assert!(
+            matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { payload, .. }] if payload == &expected),
+            "{id}"
+        );
+    }
+    for id in ["no_target", "emit_no_target"] {
+        let node = find(&tree, mount.root(), id);
+        let _ = tree.trigger(node, &EventKind::Click, ChangeSource::Programmatic);
+        assert!(store.drain_actions(&mut tree).is_empty(), "{id}");
+    }
+}
+
+#[test]
+fn event_input_reads_originating_seat_while_presentation_roles_remain_scoped() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = r#"
+        action save
+        template Main {
+            text id=primary "{$input.device}"
+            text id=player "{$input.player.device}"
+            button id=shorthand on-click=save arg="{$input.device}"
+            button id=block { on click { emit save arg="{$input.device}"; } }
+        }
+    "#;
+    let module = compiled(source);
+    assert!(
+        module
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .is_err()
+    );
+    let mut mount = module
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                input_roles: vec![("player".into(), SeatId(1))],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let root = mount.root();
+    let _ = tree.dispatch(
+        root,
+        InputEvent::Confirm {
+            seat: SeatId::PRIMARY,
+            device: ActiveInputDevice::Keyboard,
+        },
+        Default::default(),
+    );
+    let _ = tree.dispatch(
+        root,
+        InputEvent::Confirm {
+            seat: SeatId(1),
+            device: ActiveInputDevice::Gamepad,
+        },
+        Default::default(),
+    );
+    mount.flush(&mut tree, &mut store).unwrap();
+    let primary = find(&tree, root, "primary");
+    let player = find(&tree, root, "player");
+    assert_eq!(tree.kind(primary), Some(&NodeKind::Text("keyboard".into())));
+    assert_eq!(tree.kind(player), Some(&NodeKind::Text("gamepad".into())));
+    for id in ["shorthand", "block"] {
+        let node = find(&tree, root, id);
+        assert!(tree.set_focus_for_seat(root, SeatId(1), node));
+        let _ = tree.dispatch(
+            root,
+            InputEvent::Confirm {
+                seat: SeatId(1),
+                device: ActiveInputDevice::Gamepad,
+            },
+            Default::default(),
+        );
+        assert!(
+            matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { payload: Some(value), seat: SeatId(1), .. }] if value.as_str() == Some("gamepad")),
+            "{id}"
+        );
+    }
+    mount
+        .set_input_role(&tree, &mut store, "player", SeatId::PRIMARY)
+        .unwrap();
+    assert!(
+        mount
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated
+            >= 1
+    );
+    assert_eq!(tree.kind(primary), Some(&NodeKind::Text("keyboard".into())));
+    assert_eq!(tree.kind(player), Some(&NodeKind::Text("keyboard".into())));
+    assert!(store.find_path("$input.device").is_none());
+}
+
+#[test]
+fn input_surface_transfer_reuses_nodes_and_refreshes_derived_conditions() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let surface = tree.spawn(NodeKind::Box, Default::default());
+    let program = compiled(
+        r#"
+        computed gamepad "{$input.device == 'gamepad'}"
+        template Main {
+            text id=device "{$input.device}"
+            if "{gamepad}" { text id=gamepad "pad"; }
+        }
+    "#,
+    );
+    let mut mount = program
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let root = mount.root();
+    let label = find(&tree, root, "device");
+    for (root, device) in [
+        (root, ActiveInputDevice::Keyboard),
+        (surface, ActiveInputDevice::Gamepad),
+    ] {
+        let _ = tree.dispatch(
+            root,
+            InputEvent::Confirm {
+                seat: SeatId::PRIMARY,
+                device,
+            },
+            Default::default(),
+        );
+    }
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("keyboard".into())));
+    mount
+        .set_presentation_surface(&mut tree, &mut store, surface)
+        .unwrap();
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("gamepad".into())));
+    assert_eq!(tree.children(root).len(), 2);
+    mount
+        .set_presentation_surface(&mut tree, &mut store, root)
+        .unwrap();
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("keyboard".into())));
+    assert_eq!(tree.children(root), &[label]);
+    mount.unmount(&mut tree, &mut store);
+    assert!(
+        mount
+            .set_presentation_seat(&tree, &mut store, SeatId::PRIMARY)
+            .is_err()
+    );
+    assert!(
+        mount
+            .set_input_role(&tree, &mut store, "player", SeatId::PRIMARY)
+            .is_err()
+    );
+    assert!(
+        mount
+            .set_presentation_surface(&mut tree, &mut store, surface)
+            .is_err()
+    );
+}
+
+#[test]
+fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let program = compiled(
+        r#"
+        action save
+        template Main {
+            text "{$input.player.device}"
+            button id=save on-click=save arg="{$input.player.device}"
+        }
+    "#,
+    );
+    let first = SeatId(1);
+    let second = SeatId(2);
+    let mut mount = program
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions {
+                input_roles: vec![("player".into(), first)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let root = mount.root();
+    let button = find(&tree, root, "save");
+    let observe = |tree: &mut UiTree, seat| {
+        let _ = tree.dispatch(
+            root,
+            InputEvent::Confirm {
+                seat,
+                device: ActiveInputDevice::Gamepad,
+            },
+            Default::default(),
+        );
+    };
+    observe(&mut tree, first);
+    observe(&mut tree, second);
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    mount
+        .set_input_role(&tree, &mut store, "player", second)
+        .unwrap();
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        mount
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated
+            > 0
+    );
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    tree.disconnect_gamepad_seat(second);
+    observe(&mut tree, second);
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(
+        mount
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated
+            > 0
+    );
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    assert!(
+        matches!(store.drain_actions(&mut tree).as_slice(), [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("gamepad"))
+    );
+}
+
+#[test]
+fn inactive_branch_input_roles_are_checked_at_mount_and_reload() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let source = r#"template Main { if "{false}" { text "{$input.missing.device}"; } }"#;
+    assert!(
+        compiled(source)
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .is_err()
+    );
+    let mut mount = compiled(r#"template Main { text "live"; }"#)
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let live = tree.children(mount.root())[0];
+    assert!(
+        patch_blueprint(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(source).unwrap()
+        )
+        .is_err()
+    );
+    assert_eq!(tree.kind(live), Some(&NodeKind::Text("live".into())));
+
+    let themed = compiled(
+        r#"
+        theme gamepad { style "text" { opacity "{$input.hud.device == 'gamepad' ? 1 : 0.5}"; }; }
+        template Main { text "ready"; }
+    "#,
+    );
+    assert!(
+        themed
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .is_err()
+    );
+    let options = MountOptions {
+        input_roles: vec![("hud".into(), SeatId::PRIMARY)],
+        ..MountOptions::default()
+    };
+    themed
+        .mount(&mut tree, &mut store, "Main", options)
+        .unwrap();
+}
+
+#[test]
+fn failed_shorthand_argument_suppresses_dispatch_but_explicit_null_dispatches() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let argument = store.path("argument");
+    assert!(store.set(argument, "short".into()));
+    let mut policy = SandboxPolicy::for_mount(MountId("mod.editor".into()));
+    policy.allow_read("argument");
+    policy.allow_action("mod.editor.save", ActionPermission::default());
+    policy.limits.max_string_bytes = 32;
+    let draft = BlueprintDraft::new(
+        parse_blueprint(r#"template Main { button id=save on-click=save arg="{argument}"; }"#)
+            .unwrap(),
+    );
+    let mut mount = draft
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            Some(MountId("mod.editor".into())),
+            &policy,
+        )
+        .unwrap();
+    let button = find(&tree, mount.root(), "save");
+    assert!(store.set(argument, "x".repeat(33).as_str().into()));
+    mount.flush(&mut tree, &mut store).unwrap();
+    let _ = tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic);
+    assert!(store.drain_actions(&mut tree).is_empty());
+    assert!(store.set(argument, UiValue::Null));
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    assert!(matches!(
+        store.drain_actions(&mut tree).as_slice(),
+        [UiAction::Trigger {
+            payload: Some(UiValue::Null),
+            ..
+        }]
+    ));
+}

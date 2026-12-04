@@ -32,7 +32,7 @@ impl FieldKindId {
     pub fn of(kind: &FieldKind) -> Self {
         match kind {
             FieldKind::Bool => Self::Bool,
-            FieldKind::Int { .. } => Self::Int,
+            FieldKind::Int { .. } | FieldKind::UInt { .. } => Self::Int,
             FieldKind::Float { .. } => Self::Float,
             FieldKind::String => Self::String,
             FieldKind::Enum(_) => Self::Enum,
