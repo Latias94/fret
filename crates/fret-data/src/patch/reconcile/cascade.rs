@@ -68,29 +68,43 @@ impl MountedBlueprint {
         {
             return Vec::new();
         }
-        let rules = self.program.matching_style_rules(
-            &mounted.tag,
-            mounted.span.file_id,
-            &mounted.style,
-            &self.themes,
-        );
-        // Expansion emits one lowered property per declaration in this same order.
-        let stylesheet = rules
+        let legacy = if self.program.source.native {
+            smallvec::SmallVec::new()
+        } else {
+            self.program.matching_style_rules(
+                &mounted.tag,
+                mounted.span.file_id,
+                &mounted.style,
+                &self.themes,
+            )
+        };
+        let stylesheet = legacy
             .iter()
-            .flat_map(|(_, rule)| rule.properties.iter().map(move |_| Some(*rule)));
+            .flat_map(|(_, rule, _)| rule.properties.iter().map(move |_| Some(*rule)))
+            .chain(std::iter::repeat(None));
         let declarations = mounted
             .rules
             .props
             .iter()
             .zip(stylesheet)
             .enumerate()
-            .map(|(index, (property, rule))| (property, rule, mounted.rules.applies(index)))
+            .map(|(index, (property, rule))| {
+                let (selector, layer) = mounted.rules.native_provenance(index);
+                let provenance = rule.map_or((selector, layer, (0, 0, 0)), |rule| {
+                    (
+                        Some(&rule.selector_text),
+                        rule.layer_name.as_ref(),
+                        rule.selector.specificity,
+                    )
+                });
+                (property, provenance, mounted.rules.applies(index))
+            })
             .chain(
                 mounted
                     .props
                     .iter()
                     .chain(&mounted.active)
-                    .map(|property| (property, None, true)),
+                    .map(|property| (property, (None, None, (0, 0, 0)), true)),
             );
         let shorthands: BTreeSet<_> = declarations
             .clone()
@@ -106,16 +120,18 @@ impl MountedBlueprint {
                 .unwrap_or_default(),
         };
         let mut properties = BTreeMap::new();
-        for (property @ Property(name, value, source), rule, matches) in declarations {
+        for (property @ Property(name, value, source), (selector, layer, specificity), matches) in
+            declarations
+        {
             let binding = match value {
                 PropertyValue::Bound(expr) => Some(expr),
                 _ => None,
             };
             let trace = CascadeDeclarationTrace {
                 property: name.clone(),
-                selector: rule.map(|rule| rule.selector_text.clone()),
-                layer: rule.and_then(|rule| rule.layer_name.clone()),
-                specificity: rule.map_or((0, 0, 0), |rule| rule.selector.specificity),
+                selector: selector.cloned(),
+                layer: layer.cloned(),
+                specificity,
                 source: *source,
                 matches,
                 token_dependencies: binding.map_or_else(Vec::new, |expr| tokens.dependencies(expr)),

@@ -10,7 +10,8 @@ use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
 use fret_render::{TextureFit, UvRect};
 use rustc_hash::{FxHashMap, FxHashSet};
-use selector::{Selector, class_bit, runtime_attr};
+pub use selector::Selector;
+use selector::{AttributeValue, IndexKey, Tier, class_bit, runtime_attr};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
@@ -42,7 +43,13 @@ pub(in crate::patch) fn selector_variants(selector: &str) -> Option<Vec<(String,
             .positive
             .attrs
             .into_iter()
-            .map(|(name, value)| (name.to_string(), value.map(|value| value.to_string())))
+            .map(|(name, value)| {
+                let value = value.and_then(|value| match value {
+                    AttributeValue::Legacy(text) => Some(text.to_string()),
+                    AttributeValue::Native(_) => None,
+                });
+                (name.to_string(), value)
+            })
             .collect(),
     )
 }
@@ -133,6 +140,24 @@ struct RuleCondition {
     selector: Arc<Selector>,
     range: Range<usize>,
     matches: bool,
+    native: Option<NativeCondition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeCondition {
+    layer: usize,
+    class: SourceClass,
+    order: (usize, usize),
+    tier: Option<Tier>,
+    selector_text: SmolStr,
+    layer_name: Option<SmolStr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceClass {
+    Shared,
+    Local,
+    Instance,
 }
 
 impl StyleRules {
@@ -140,16 +165,74 @@ impl StyleRules {
         &mut self,
         start: usize,
         rule: &Rule,
+        selector: Arc<Selector>,
         tag: &str,
         state: &NodeStyleState,
         runtime: RuntimeAttrs<'_>,
     ) {
-        if start != self.props.len() && rule.selector.is_dynamic() {
+        if start == self.props.len() {
+            return;
+        }
+        if selector.is_native() {
+            let tier = selector.matching_tier(tag, state, runtime);
             self.conditions.push(RuleCondition {
-                selector: rule.selector.clone(),
+                selector,
                 range: start..self.props.len(),
-                matches: rule.selector.matches_dynamic(tag, state, runtime),
+                matches: tier.is_some(),
+                native: Some(NativeCondition {
+                    layer: rule.layer,
+                    class: rule.class,
+                    order: rule.order.unwrap_or((0, self.conditions.len())),
+                    tier,
+                    selector_text: rule.selector_text.clone(),
+                    layer_name: rule.layer_name.clone(),
+                }),
             });
+        } else if selector.is_dynamic() {
+            let matches = selector.matches_dynamic(tag, state, runtime);
+            self.conditions.push(RuleCondition {
+                selector,
+                range: start..self.props.len(),
+                matches,
+                native: None,
+            });
+        }
+    }
+
+    pub(super) fn finish(&mut self) {
+        if self
+            .conditions
+            .first()
+            .is_none_or(|rule| rule.native.is_none())
+        {
+            return;
+        }
+        let key = |rule: &RuleCondition| {
+            rule.native
+                .as_ref()
+                .map(|rule| (rule.layer, rule.class, rule.tier, rule.order))
+        };
+        if self.conditions.is_sorted_by_key(key) {
+            return;
+        }
+        self.conditions.sort_unstable_by_key(key);
+        let mut moves = vec![0; self.props.len()];
+        let mut next = 0;
+        for condition in &mut self.conditions {
+            let end = next + condition.range.len();
+            moves[condition.range.clone()]
+                .iter_mut()
+                .zip(next..end)
+                .for_each(|(target, position)| *target = position);
+            condition.range = next..end;
+            next = end;
+        }
+        for index in 0..moves.len() {
+            while moves[index] != index {
+                let target = moves[index];
+                self.props.swap(index, target);
+                moves.swap(index, target);
+            }
         }
     }
 
@@ -162,6 +245,64 @@ impl StyleRules {
             .is_none_or(|rule| index < rule.range.start || rule.matches)
     }
 
+    pub(super) fn native_provenance(&self, index: usize) -> (Option<&SmolStr>, Option<&SmolStr>) {
+        let next = self
+            .conditions
+            .partition_point(|rule| rule.range.end <= index);
+        let Some(rule) = self
+            .conditions
+            .get(next)
+            .filter(|rule| rule.range.contains(&index))
+            .and_then(|rule| rule.native.as_ref())
+        else {
+            return (None, None);
+        };
+        (
+            (!rule.selector_text.is_empty()).then_some(&rule.selector_text),
+            rule.layer_name.as_ref(),
+        )
+    }
+
+    pub(super) fn keep_attached(
+        &mut self,
+        previous: &Self,
+        tag: &str,
+        state: &NodeStyleState,
+        runtime: RuntimeAttrs<'_>,
+    ) {
+        for condition in &previous.conditions {
+            let Some(mut native) = condition
+                .native
+                .clone()
+                .filter(|rule| rule.class != SourceClass::Shared)
+            else {
+                continue;
+            };
+            let start = self.props.len();
+            self.props
+                .extend(previous.props[condition.range.clone()].iter().map(
+                    |Property(name, value, span)| {
+                        let value = match value {
+                            PropertyValue::Literal(value) => PropertyValue::Literal(value.clone()),
+                            PropertyValue::Bound(binding) => PropertyValue::Bound(binding.clone()),
+                            PropertyValue::Declaration(entries, effect) => {
+                                PropertyValue::Declaration(entries.clone(), effect.clone())
+                            }
+                        };
+                        Property(name.clone(), value, *span)
+                    },
+                ));
+            native.tier = condition.selector.matching_tier(tag, state, runtime);
+            self.conditions.push(RuleCondition {
+                selector: condition.selector.clone(),
+                range: start..self.props.len(),
+                matches: native.tier.is_some(),
+                native: Some(native),
+            });
+        }
+        self.finish();
+    }
+
     pub(super) fn sync(
         &mut self,
         tag: &str,
@@ -169,11 +310,21 @@ impl StyleRules {
         runtime: RuntimeAttrs<'_>,
     ) -> bool {
         let mut changed = false;
+        let mut tier_changed = false;
         for condition in &mut self.conditions {
-            let matches = condition.selector.matches_dynamic(tag, state, runtime);
+            let matches = if let Some(native) = &mut condition.native {
+                let next = condition.selector.matching_tier(tag, state, runtime);
+                tier_changed |= std::mem::replace(&mut native.tier, next) != next;
+                next.is_some()
+            } else {
+                condition.selector.matches_dynamic(tag, state, runtime)
+            };
             changed |= std::mem::replace(&mut condition.matches, matches) != matches;
         }
-        changed
+        if tier_changed {
+            self.finish();
+        }
+        changed || tier_changed
     }
 
     pub(super) fn watches(&self, states: PseudoState) -> bool {
@@ -205,22 +356,95 @@ data_records! {
         pub(super) selector_text: SmolStr, pub(super) layer_name: Option<SmolStr>,
         pub(super) span: SourceSpan,
         pub(super) properties: Vec<(Node, Option<Effect>)>,
+        class: SourceClass, order: Option<(usize, usize)>,
     }
     [Default] pub(super) struct Theme { pub(super) sheet: StyleSheet, pub(super) tokens: FxHashMap<SmolStr, Entry>, }
     [Default] pub(super) struct StyleSheet {
         pub(super) rules: Vec<Rule>, ids: FxHashMap<SmolStr, Vec<usize>>, classes: FxHashMap<SmolStr, Vec<usize>>,
-        tags: FxHashMap<SmolStr, Vec<usize>>, parts: FxHashMap<SmolStr, Vec<usize>>,
-        attrs: FxHashMap<SmolStr, Vec<usize>>, universal: Vec<usize>,
+        tags: FxHashMap<SmolStr, Vec<usize>>, parts: FxHashMap<SmolStr, Vec<usize>>, endpoints: FxHashMap<SmolStr, Vec<usize>>,
+        attrs: FxHashMap<SmolStr, Vec<usize>>, universal: Vec<usize>, multi_index: bool,
     }
 }
 
 impl Rule {
+    fn bind_endpoints(&mut self, program: &CompiledModule, callee: Option<&str>) -> Result<()> {
+        Arc::get_mut(&mut self.selector)
+            .expect("selectors are uniquely owned during compilation")
+            .bind_endpoints(
+                &|component, part| {
+                    let component = program.template_name(self.file, component);
+                    (callee.is_none_or(|callee| callee == component)
+                        && program.native_parts.contains(&component, part))
+                    .then_some(component)
+                },
+                self.span,
+            )?;
+        for (component, part) in self.selector.arms().filter_map(Selector::native_endpoint) {
+            for (property, effect) in &self.properties {
+                program.native_parts.validate_style(
+                    &program.source,
+                    component,
+                    part,
+                    property,
+                    effect.as_ref(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn targets_root(&self) -> bool {
+        self.selector
+            .arms()
+            .any(|arm| arm.native_endpoint().is_none())
+    }
+
+    pub(super) fn local_selector(&self) -> Arc<Selector> {
+        self.selector.clone()
+    }
+
+    pub(super) fn instance_selector(
+        &self,
+        root: bool,
+        component: &str,
+        invocation_scope: usize,
+        state: &NodeStyleState,
+    ) -> Option<Arc<Selector>> {
+        Selector::select_arms(&self.selector, |arm| {
+            arm.native_endpoint().map_or(root, |(_, part)| {
+                state
+                    .endpoints
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|endpoint| {
+                        endpoint.component == component
+                            && endpoint.name == part
+                            && endpoint.invocation_scope == invocation_scope
+                    })
+            })
+        })
+    }
+
     pub(super) fn visible_in(
         &self,
         program: &CompiledModule,
         file: u32,
         named_theme: bool,
     ) -> bool {
+        self.arm_visible_in(program, file, named_theme, &self.selector)
+    }
+
+    fn arm_visible_in(
+        &self,
+        program: &CompiledModule,
+        file: u32,
+        named_theme: bool,
+        arm: &Selector,
+    ) -> bool {
+        if arm.is_native() && arm.uses_own_handle() && self.file != file {
+            return false;
+        }
         self.file == file
             || self.exported
                 && (program.visible_from(file, self.file)
@@ -229,34 +453,108 @@ impl Rule {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct AttachedStyles {
+    rules: FxHashMap<SourceSpan, Rule>,
+}
+
+impl AttachedStyles {
+    pub(super) fn compile(program: &CompiledModule, keyframes: &Keyframes) -> Result<Self> {
+        let mut rules = FxHashMap::default();
+        let mut files = FxHashMap::default();
+        for declaration in &program.source.declarations {
+            let order = files.len();
+            files.entry(declaration.span.file_id).or_insert(order);
+        }
+        let mut pending: Vec<_> = program.source.declarations("template").collect();
+        while let Some(owner) = pending.pop() {
+            let instance = owner.tag == "use";
+            let callee = instance
+                .then(|| owner.name())
+                .transpose()?
+                .map(|name| program.template_name(owner.span.file_id, name));
+            for block in owner.children.iter().filter(|child| child.tag == "style") {
+                block.span.ensure(
+                    instance || !super::is_flow(&owner.tag) && owner.tag != "template",
+                    "Native attached style requires a node or component call",
+                )?;
+                let (mut selector, selector_text) = native_selector_list(block, false)?;
+                if let Some(callee) = &callee {
+                    selector.bind_instance_root(
+                        &|name| program.template_name(block.span.file_id, name) == *callee,
+                        block.span,
+                    )?;
+                }
+                let layer_name = block
+                    .prop("layer")
+                    .map(|entry| entry.require_text("expected a Native layer name"))
+                    .transpose()?;
+                let layer = native_layer(layer_name.unwrap_or("unlayered"), block.span)?;
+                let properties = rule_properties(
+                    &program.source,
+                    block,
+                    keyframes,
+                    &program.custom_tags,
+                    &selector,
+                    if instance { "" } else { &owner.tag },
+                )?;
+                let mut rule = Rule {
+                    selector: Arc::new(selector),
+                    file: block.span.file_id,
+                    exported: false,
+                    layer,
+                    selector_text,
+                    layer_name: layer_name.map(SmolStr::new),
+                    span: block.span,
+                    properties,
+                    class: if instance {
+                        SourceClass::Instance
+                    } else {
+                        SourceClass::Local
+                    },
+                    order: Some((files[&block.span.file_id], block.span.start)),
+                };
+                rule.bind_endpoints(program, callee.as_deref())?;
+                rules.insert(block.span, rule);
+            }
+            pending.extend(owner.children.iter().filter(|child| child.tag != "style"));
+        }
+        Ok(Self { rules })
+    }
+
+    pub(super) fn get(&self, span: SourceSpan) -> Option<&Rule> {
+        self.rules.get(&span)
+    }
+
+    pub(super) fn selector_facts(&self, attrs: &mut FxHashSet<SmolStr>, rtl: &mut bool) {
+        for rule in self.rules.values() {
+            attrs.extend(rule.selector.attributes().map(|(name, _)| name.clone()));
+            *rtl |= rule.selector.uses_rtl();
+        }
+    }
+}
+
+type MatchedRule<'a> = (usize, &'a Rule, Arc<Selector>);
+
 impl StyleSheet {
     fn push(&mut self, rule: Rule) {
         let index = self.rules.len();
-        let selector = &rule.selector.positive;
-        let primary = selector
-            .parts
-            .iter()
-            .find(|(is_id, _)| *is_id)
-            .or_else(|| selector.parts.first());
-        let bucket = if let Some(part) = &selector.part {
-            self.parts.entry(part.clone()).or_default()
-        } else {
-            match primary {
-                Some((true, name)) => self.ids.entry(name.clone()).or_default(),
-                Some((false, name)) => self.classes.entry(name.clone()).or_default(),
-                None if !selector.tag.is_empty() => {
-                    self.tags.entry(selector.tag.clone()).or_default()
-                }
-                None => selector
-                    .attrs
-                    .iter()
-                    .find(|(name, _)| !runtime_attr(name))
-                    .map_or(&mut self.universal, |(name, _)| {
-                        self.attrs.entry(name.clone()).or_default()
-                    }),
+        let mut inserted = false;
+        for key in rule.selector.index_keys() {
+            let bucket = match key {
+                IndexKey::Id(name) => self.ids.entry(name.clone()).or_default(),
+                IndexKey::Class(name) => self.classes.entry(name.clone()).or_default(),
+                IndexKey::Tag(name) => self.tags.entry(name.clone()).or_default(),
+                IndexKey::Part(name) => self.parts.entry(name.clone()).or_default(),
+                IndexKey::Endpoint(name) => self.endpoints.entry(name.clone()).or_default(),
+                IndexKey::Attribute(name) => self.attrs.entry(name.clone()).or_default(),
+                IndexKey::Universal => &mut self.universal,
+            };
+            if bucket.last() != Some(&index) {
+                bucket.push(index);
+                self.multi_index |= std::mem::replace(&mut inserted, true);
             }
-        };
-        bucket.push(index);
+        }
         self.rules.push(rule);
     }
 
@@ -264,19 +562,30 @@ impl StyleSheet {
         &'a self,
         tag: &str,
         node: &super::NodeStyleState,
-        visible: impl Fn(&Rule) -> bool,
+        select: impl Fn(&Rule) -> Option<Arc<Selector>>,
         order_offset: usize,
-        out: &mut SmallVec<[(usize, &'a Rule); 8]>,
+        out: &mut SmallVec<[MatchedRule<'a>; 8]>,
     ) {
+        let mut seen = FxHashSet::default();
         let mut visit = |ids: Option<&Vec<usize>>| {
             out.extend(ids.into_iter().flatten().filter_map(|&index| {
                 let rule = &self.rules[index];
-                (visible(rule) && rule.selector.potentially_matches(tag, node))
-                    .then_some((order_offset + index, rule))
+                if self.multi_index && !seen.insert(index) {
+                    return None;
+                }
+                let selector = select(rule)?;
+                selector.potentially_matches(tag, node).then_some((
+                    order_offset + index,
+                    rule,
+                    selector,
+                ))
             }));
         };
         visit(node.selector_id.as_ref().and_then(|key| self.ids.get(key)));
         visit(node.part.as_ref().and_then(|key| self.parts.get(key)));
+        for endpoint in node.endpoints.as_deref().unwrap_or_default() {
+            visit(self.endpoints.get(&endpoint.name));
+        }
         visit(self.tags.get(tag));
         visit(Some(&self.universal));
         for class in &node.classes {
@@ -295,6 +604,13 @@ impl StyleSheet {
         );
     }
 
+    pub(super) fn bind_endpoints(&mut self, program: &CompiledModule) -> Result<()> {
+        for rule in &mut self.rules {
+            rule.bind_endpoints(program, None)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn has_selector_attribute(
         &self,
         tag: &str,
@@ -303,7 +619,7 @@ impl StyleSheet {
     ) -> bool {
         self.rules.iter().any(|rule| {
             visible(rule)
-                && (rule.selector.tag().is_empty() || rule.selector.tag() == tag)
+                && rule.selector.targets_tag(tag)
                 && rule.selector.attributes().any(|(attr, _)| attr == name)
         })
     }
@@ -320,7 +636,7 @@ impl CompiledModule {
         file: u32,
         state: &NodeStyleState,
         themes: &[SmolStr],
-    ) -> SmallVec<[(usize, &Rule); 8]> {
+    ) -> SmallVec<[MatchedRule<'_>; 8]> {
         let scoped: SmallVec<[_; 4]> = state.theme.names().collect();
         let names = themes
             .iter()
@@ -334,17 +650,35 @@ impl CompiledModule {
             sheet.sheet.matching(
                 tag,
                 state,
-                |rule| rule.visible_in(self, file, named),
+                |rule| {
+                    Selector::select_arms(&rule.selector, |arm| {
+                        rule.arm_visible_in(self, file, named, arm)
+                            || arm.native_endpoint().is_some_and(|(component, name)| {
+                                state.endpoints.as_deref().unwrap_or_default().iter().any(
+                                    |endpoint| {
+                                        endpoint.component == component
+                                            && endpoint.name == name
+                                            && rule.arm_visible_in(
+                                                self,
+                                                endpoint.scope_file,
+                                                named,
+                                                arm,
+                                            )
+                                    },
+                                )
+                            })
+                    })
+                },
                 source_order,
                 &mut rules,
             );
             source_order += sheet.sheet.rules.len();
         }
-        rules.sort_unstable_by_key(|&(index, rule)| {
+        rules.sort_unstable_by_key(|&(index, rule, ref selector)| {
             (
                 rule.layer,
-                rule.selector.specificity,
-                rule.selector.uses_caller_class(state),
+                selector.specificity,
+                selector.uses_caller_class(state),
                 index,
             )
         });
@@ -376,7 +710,12 @@ impl Theme {
             "style" => self.add_rule(source, node, keyframes, custom_tags, (usize::MAX, None)),
             "layer" => {
                 let name = node.name()?;
-                let layer = (layers[name], Some(name));
+                let layer = (
+                    *layers
+                        .get(name)
+                        .ok_or_else(|| invalid(node.span, "unknown style layer"))?,
+                    Some(name),
+                );
                 for child in &node.children {
                     child
                         .span
@@ -389,55 +728,59 @@ impl Theme {
         }
     }
 
-    fn add_rule(
+    fn add_rule<'a>(
         &mut self,
         source: &UiBlueprint,
-        node: &Node,
+        node: &'a Node,
         keyframes: &Keyframes,
         custom_tags: &[CustomTagSpec],
-        (layer, layer_name): (usize, Option<&str>),
+        (mut layer, mut layer_name): (usize, Option<&'a str>),
     ) -> Result<()> {
-        let name = node.name()?;
-        let selector = Selector::from_text(name)
-            .ok_or_else(|| invalid(node.span, format!("invalid style selector `{name}`")))?;
-        for (name, _) in selector.attributes() {
-            validate_authored_name(name, node.span)?;
-        }
-        let custom_tag = custom_tags
-            .iter()
-            .copied()
-            .find(|tag| tag.tag == selector.tag());
-        let properties = node
-            .children
-            .iter()
-            .map(|node| {
-                let name = canonical_property(selector.tag(), &node.tag);
-                validate_authored_property(name, node.span, custom_tag)?;
-                if name == "visual-from" {
-                    return fail(node.span, "visual-from is an inline-only property");
-                }
-                let effect = Effect::style(node, source, keyframes)?;
-                if effect.is_none() {
-                    if property_kind(selector.tag(), name, custom_tags).is_none() {
-                        return fail(node.span, format!("unknown style property `{}`", node.tag));
-                    }
-                    node.require_arg(0)?;
-                }
-                Ok((node.clone(), effect))
-            })
-            .collect::<Result<_>>()?;
+        let (selector, selector_text) = if source.native {
+            layer = NATIVE_LAYERS.len() - 1;
+            if let Some(name) = layer_name {
+                layer = native_layer(name, node.span)?;
+            }
+            if let Some(entry) = node.prop("layer") {
+                let name = entry.require_text("expected a Native layer name")?;
+                let explicit = native_layer(name, entry.span)?;
+                entry.span.ensure(
+                    layer_name.is_none_or(|parent| parent == name),
+                    "conflicting Native style layer",
+                )?;
+                layer = explicit;
+                layer_name = Some(name);
+            }
+            native_selector_list(node, true)?
+        } else {
+            let name = node.name()?;
+            let selector = Selector::from_text(name)
+                .ok_or_else(|| invalid(node.span, format!("invalid style selector `{name}`")))?;
+            (selector, name.into())
+        };
+        let properties = rule_properties(
+            source,
+            node,
+            keyframes,
+            custom_tags,
+            &selector,
+            selector.tag(),
+        )?;
         self.sheet.push(Rule {
             selector: Arc::new(selector),
             file: node.span.file_id,
             exported: node.exported,
             layer,
-            selector_text: name.into(),
+            selector_text,
             layer_name: layer_name.map(SmolStr::new),
             span: node.span,
             properties,
+            class: SourceClass::Shared,
+            order: None,
         });
         Ok(())
     }
+
     fn add_token(&mut self, source: &UiBlueprint, node: &Node) -> Result<()> {
         if node.tag == "tokens" {
             return node
@@ -459,7 +802,64 @@ impl Theme {
     }
 }
 
+fn rule_properties(
+    source: &UiBlueprint,
+    node: &Node,
+    keyframes: &Keyframes,
+    custom_tags: &[CustomTagSpec],
+    selector: &Selector,
+    tag: &str,
+) -> Result<Vec<(Node, Option<Effect>)>> {
+    for (name, _) in selector.attributes() {
+        validate_authored_name(name, node.span)?;
+    }
+    let custom_tag = custom_tags
+        .iter()
+        .copied()
+        .find(|spec| spec.matches_name(tag));
+    let mut properties = Vec::new();
+    for node in &node.children {
+        let names = if source.native && node.tag == "padding-inline" {
+            &["padding-start", "padding-end"][..]
+        } else {
+            &[node.tag.as_str()][..]
+        };
+        for authored in names {
+            let name = canonical_property(tag, authored);
+            validate_authored_property(name, node.span, custom_tag)?;
+            if name == "visual-from" {
+                return fail(node.span, "visual-from is an inline-only property");
+            }
+            let effect = Effect::style(node, source, keyframes)?;
+            if source.native {
+                validate_native_style_property(selector, node, name, effect.as_ref())?;
+            }
+            if effect.is_none() {
+                if property_kind(tag, name, custom_tags).is_none() {
+                    return fail(node.span, format!("unknown style property `{}`", node.tag));
+                }
+                node.require_arg(0)?;
+            }
+            let mut property = node.clone();
+            if names.len() > 1 {
+                property.tag = name.into();
+            }
+            properties.push((property, effect));
+        }
+    }
+    Ok(properties)
+}
+
 pub(super) type LayerOrder = FxHashMap<SmolStr, usize>;
+
+const NATIVE_LAYERS: [&str; 5] = ["reset", "base", "components", "overrides", "unlayered"];
+
+fn native_layer(name: &str, span: SourceSpan) -> Result<usize> {
+    NATIVE_LAYERS
+        .iter()
+        .position(|layer| *layer == name)
+        .ok_or_else(|| invalid(span, format!("unknown Native style layer `{name}`")))
+}
 
 pub(super) fn layer_order(source: &UiBlueprint) -> Result<LayerOrder> {
     let declarations = source
@@ -473,6 +873,20 @@ pub(super) fn layer_order(source: &UiBlueprint) -> Result<LayerOrder> {
             }
         })
         .filter(|node| node.tag == "layer");
+    if source.native {
+        for node in declarations {
+            node.span.ensure(
+                node.has_block && !node.exported && node.entries.len() == 1,
+                "expected one Native layer block",
+            )?;
+            native_layer(node.name()?, node.require_arg(0)?.span)?;
+        }
+        return Ok(NATIVE_LAYERS
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.into(), index))
+            .collect());
+    }
     let mut layers = LayerOrder::default();
     for blocks in [false, true] {
         for node in declarations.clone().filter(|node| node.has_block == blocks) {
@@ -493,6 +907,162 @@ pub(super) fn layer_order(source: &UiBlueprint) -> Result<LayerOrder> {
         }
     }
     Ok(layers)
+}
+
+fn native_selector_list(node: &Node, shared: bool) -> Result<(Selector, SmolStr)> {
+    let mut axes = FxHashMap::default();
+    for entry in node.entries.iter() {
+        if let Some(name) = entry
+            .name
+            .as_deref()
+            .and_then(|name| name.strip_prefix("@axis:"))
+        {
+            let crate::PropExpr::Literal(value) = &entry.value else {
+                return fail(entry.span, "expected a literal recipe axis value");
+            };
+            entry.span.ensure(
+                axes.insert(name, value).is_none(),
+                "duplicate recipe axis predicate",
+            )?;
+        }
+    }
+    let mut selectors = node.args().map(|entry| -> Result<_> {
+        let text = entry.require_text("expected Native selector text")?;
+        let mut selector = Selector::from_native_fragment(text, entry.span)?;
+        if shared {
+            selector.admit_native_shared(entry.span)?;
+        }
+        for (name, value) in &axes {
+            selector.add_axis(name, (*value).clone());
+        }
+        Ok((selector, text))
+    });
+    let Some((mut selector, first)) = selectors.next().transpose()? else {
+        return if shared {
+            fail(node.span, "expected a shared Native selector")
+        } else {
+            Ok((Selector::native_inline(), SmolStr::default()))
+        };
+    };
+    let mut text = first.to_owned();
+    for alternative in selectors {
+        let (alternative, authored) = alternative?;
+        selector.add_alternative(alternative);
+        text.push_str(", ");
+        text.push_str(authored);
+    }
+    Ok((selector, text.into()))
+}
+
+fn validate_native_style_property(
+    selector: &Selector,
+    node: &Node,
+    name: &str,
+    effect: Option<&Effect>,
+) -> Result<()> {
+    let property = match effect {
+        Some(Effect::Transition(..)) => canonical_property("", node.name()?),
+        _ => name,
+    };
+    node.span.ensure(
+        !selector
+            .attributes()
+            .any(|(attribute, _)| attribute == property)
+            && !property.starts_with("data-visual-")
+            && !matches!(property, "id" | "key" | "part" | "class")
+            && !property.starts_with("class:")
+            && !property.starts_with("bind:")
+            && !node.tag.starts_with("bind:"),
+        "Native style cannot write selector facts or identity",
+    )?;
+    if selector
+        .attributes()
+        .any(|(attribute, _)| attribute.starts_with("data-visual-"))
+    {
+        node.span.ensure(
+            matches!(effect, None | Some(Effect::Transition(..)))
+                && native_visual_property(property),
+            "visual projection can only drive paint or compositing properties",
+        )?;
+    } else if selector
+        .watched_states()
+        .intersects(PseudoState::HOVERED | PseudoState::ACTIVE | PseudoState::DRAG_OVER)
+    {
+        node.span.ensure(
+            !matches!(
+                effect,
+                Some(Effect::Layout(..) | Effect::Exit(..) | Effect::Animation(..))
+            ) && !is_layout_length(property)
+                && edge_targets(property).is_none()
+                && !matches!(
+                    property,
+                    "display"
+                        | "visibility"
+                        | "pointer-filter"
+                        | "hit-slop"
+                        | "overflow"
+                        | "overflow-x"
+                        | "overflow-y"
+                        | "transform"
+                        | "scale"
+                        | "translate-x"
+                        | "translate-y"
+                        | "rotation"
+                        | "z-index"
+                        | "focus-mode"
+                ),
+            "pointer-dependent style cannot drive hit geometry or layout",
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn property_group(name: &str) -> &str {
+    if name.starts_with("aria-") || matches!(name, "role" | "label" | "description") {
+        return "semantics";
+    }
+    if name.starts_with("font-")
+        || name.starts_with("text-") && name != "text-color" && name != "text-shadow"
+    {
+        return "typography";
+    }
+    if edge_targets(name).is_some() || is_layout_length(name) || name.starts_with("flex-") {
+        return "layout";
+    }
+    if native_visual_property(name) || name.starts_with("border-") || name.starts_with("shadow-") {
+        return "paint";
+    }
+    match name {
+        "radius" | "gradient" | "texture" | "tint" | "background-clip" => "paint",
+        "align-items" | "align-self" | "align-content" | "justify-content" | "display"
+        | "overflow" | "overflow-x" | "overflow-y" | "direction" | "aspect-ratio" => "layout",
+        "pointer-filter" | "hit-slop" | "focus-mode" | "cursor" | "transform" | "scale"
+        | "translate-x" | "translate-y" | "rotation" | "z-index" | "visibility" => "hit",
+        "secret" => "privacy",
+        "blend-mode" | "backdrop-blur" | "isolate-layer" | "backdrop-saturation" => "compositing",
+        _ => name,
+    }
+}
+
+fn native_visual_property(name: &str) -> bool {
+    matches!(
+        name,
+        "opacity"
+            | "background"
+            | "background-image"
+            | "text-color"
+            | "border-color"
+            | "ring-color"
+            | "ring-width"
+            | "ring-offset"
+            | "shadow"
+            | "box-shadow"
+            | "text-shadow"
+            | "outline-color"
+            | "outline-width"
+            | "outline-offset"
+            | "filter"
+    )
 }
 type Resolved = (UiValue, Option<BindingExpr>);
 impl PropertyValue {
@@ -750,6 +1320,10 @@ pub(crate) fn valid_compositing_binding(name: &str, value: &UiValue, render_slot
         }
         _ => true,
     }
+}
+
+pub(crate) fn valid_filter(value: &UiValue) -> bool {
+    gpu::valid("filter", value) == Some(true)
 }
 
 pub(super) fn valid_authored_value(name: &str, value: &UiValue) -> bool {

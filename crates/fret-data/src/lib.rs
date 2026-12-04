@@ -13,6 +13,7 @@ pub mod hot_reload;
 pub mod i18n;
 mod macros;
 mod motion;
+pub mod native;
 pub mod patch;
 pub mod reflect;
 pub mod sandbox;
@@ -28,6 +29,9 @@ pub use blueprint::{
 pub use environment::{Breakpoints, ColorScheme, SurfaceEnvironment};
 pub use fret_core::{ActionId, ActionInterner, UiAction};
 pub use handles::{ChannelPath, ChannelScalar, ReadChannelPath, ReadScopedPath};
+pub use native::{
+    parse_native_blueprint, parse_native_blueprint_document, parse_native_blueprint_with_file_id,
+};
 pub use patch::{
     GuardedRowAction, InstanceId, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
 };

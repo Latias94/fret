@@ -9,7 +9,10 @@ pub use source::{SourceSnapshot, SourceStore};
 
 use crate::{
     asset::{AssetDependency, AssetRef, AssetUri, PackageRoots},
-    expr::{CompiledExpr as Expr, PathAccess, PathAccessError, VectorChannel},
+    expr::{
+        CompiledExpr as Expr, NativeExprOptions, NativeLocalization, NativeValueType, PathAccess,
+        PathAccessError, VectorChannel,
+    },
     macros::{accessors, data_records},
     patch::extract_manifest,
     schema::{PropSchema, PropType, edge_group, edges, property_kind},
@@ -23,6 +26,7 @@ use fret_core::{
     layout::{Length, SafeEdge},
 };
 use fret_render::Color;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -53,6 +57,10 @@ data_records! {
         pub source_snapshots: Vec<Arc<SourceSnapshot>>,
         /// Package boundaries used when resolving assets in this source.
         pub package_roots: PackageRoots,
+        /// Selects native compilation and validation for this document and its edits.
+        pub native: bool,
+        /// Host-supplied localization profiles indexed by the declaring file's projection ID.
+        pub native_localization: FxHashMap<u32, Arc<NativeLocalization>>,
     }
     [Clone, PartialEq, Eq] pub struct ManifestEntry {
         pub name: SmolStr, pub span: SourceSpan,
@@ -69,6 +77,7 @@ data_records! {
     }
     [Clone, PartialEq, Serialize, Deserialize] pub enum PropExpr {
         Literal(UiValue), Expression(SmolStr), Binding(SmolStr), Token(SmolStr), Localize(SmolStr), Asset(AssetRef),
+        NativeExpression(SmolStr),
     }
 }
 pub(crate) trait SpanCheck {
@@ -94,9 +103,11 @@ impl BlueprintEntry {
         pub(crate) fn require_text(&self, message: &'static str) -> Parsed<&str> = self.need(self.as_str(), message);
         pub(crate) fn need<T>(&self, value: Option<T>, message: &'static str) -> Parsed<T> = need(value, self.span, message);
     }
-    pub(crate) fn compile(
+    pub(crate) fn compile_with_native_options(
         &self,
         mut resolve: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
+        declared_type: impl FnMut(&str) -> Option<NativeValueType>,
+        options: NativeExprOptions<'_>,
     ) -> Parsed<Option<Expr>> {
         let expr = match &self.value {
             Literal(_) | Asset(_) => return Ok(None),
@@ -112,6 +123,9 @@ impl BlueprintEntry {
                     .map_err(|error| invalid(self.span, error.to_string()));
             }
             Expression(code) => Expr::compile_expr_with_access(code, resolve),
+            NativeExpression(code) => {
+                Expr::compile_native_document_expr(code, resolve, declared_type, options)
+            }
             Binding(code) => Expr::compile_template_with_access(code, resolve),
             Token(token) => {
                 return resolve(token)
@@ -121,13 +135,23 @@ impl BlueprintEntry {
             }
             Localize(key) => Ok(Expr::localize_literal(key.clone())),
         };
-        expr.map(Some)
-            .map_err(|error| invalid(self.span, error.to_string()))
+        expr.map(Some).map_err(|error| {
+            let span = if matches!(self.value, NativeExpression(_)) {
+                source_span(
+                    self.span.file_id,
+                    self.span.start + error.offset.min(self.span.len),
+                    self.span.len.saturating_sub(error.offset),
+                )
+            } else {
+                self.span
+            };
+            invalid(span, error.to_string())
+        })
     }
 }
 accessors! {
     pub(crate) fn use_argument(entry: &BlueprintEntry) -> Option<&str> = entry.name.as_deref()
-        .filter(|name| !matches!(*name, "id" | "key" | "theme" | "fallback" | "when" | "merge-props"));
+        .filter(|name| !name.starts_with('@') && !matches!(*name, "id" | "key" | "theme" | "fallback" | "when" | "merge-props"));
 }
 
 pub(crate) fn parameter_name(argument: &str) -> &str {
@@ -166,6 +190,12 @@ impl BlueprintNode {
     }
 }
 impl UiBlueprint {
+    /// Supplies Native localization options for a source file or one of its projections.
+    pub fn with_native_localization(mut self, file_id: u32, profile: NativeLocalization) -> Self {
+        self.native_localization.insert(file_id, Arc::new(profile));
+        self
+    }
+
     accessors! {
         pub fn declarations(&self, tag: &str) -> impl Iterator<Item = &BlueprintNode> =
             self.declarations.iter().filter(move |node| node.tag == tag);
@@ -178,8 +208,15 @@ impl UiBlueprint {
         pub(crate) fn asset_uri(&self, span: SourceSpan, reference: &AssetRef) -> Parsed<AssetUri> = self.source(span.file_id)
             .map_or_else(|| self.package_roots.resolve(reference.as_str()), |source| self.package_roots.resolve_ref(&source.uri, reference))
             .map_err(|error| invalid(span, error.to_string()));
-        pub(crate) fn qualified<'a>(&self, node: &'a BlueprintNode) -> Parsed<Cow<'a, str>> =
-            Ok(self.canonical_name(node.span.file_id, node.name()?));
+        pub(crate) fn qualified<'a>(&self, node: &'a BlueprintNode) -> Parsed<Cow<'a, str>> = {
+            let name = node.name()?;
+            let file = node.span.file_id;
+            Ok(if matches!(node.tag.as_str(), "state" | "computed") && !node.exported {
+                self.private_local_name(file, name).unwrap_or_else(|| self.canonical_name(file, name))
+            } else {
+                self.canonical_name(file, name)
+            })
+        };
         /// Qualifies a declaration or a reference in its source namespace.
         pub fn canonical_name<'a>(&self, file_id: u32, name: &'a str) -> Cow<'a, str> =
             qualify(self.namespace(file_id), "", name, name);
@@ -188,15 +225,53 @@ impl UiBlueprint {
             .strip_prefix('$').filter(|_| !is_system_token(token))
             .map_or(Cow::Borrowed(token), |name| qualify(self.namespace(file_id), "$", name, token));
         pub(crate) fn path_name<'a>(
-            &self, file: u32, name: &'a str, is_local: impl FnOnce(&str) -> bool,
+            &self, file: u32, name: &'a str, is_local: impl Fn(&str) -> bool,
         ) -> (Cow<'a, str>, PathOrigin) = {
             if is_asset_path(name) { return (Cow::Borrowed(name), PathOrigin::Asset); }
             if token_path(name) {
                 return (self.canonical_token(file, name), PathOrigin::Token);
             }
-            let local = self.canonical_name(file, name);
-            if is_local(&local) { (local, PathOrigin::Local) } else { (Cow::Borrowed(name), PathOrigin::Host) }
+            if let Some(local) = self.local_name(file, name, is_local) {
+                (local, PathOrigin::Local)
+            } else {
+                (Cow::Borrowed(name), PathOrigin::Host)
+            }
         };
+    }
+
+    fn private_local_name(&self, file: u32, name: &str) -> Option<Cow<'static, str>> {
+        let source = self.source(file).filter(|_| self.native && file != 0)?;
+        let projection = source.native.as_ref()?;
+        let activation = projection.activation.and_then(|span| {
+            self.declarations
+                .iter()
+                .find(|node| node.span == span && node.tag == "theme")
+        });
+        let activation = activation.and_then(|theme| {
+            Some((
+                self.source(theme.span.file_id)?.uri.as_str(),
+                self.qualified(theme).ok()?,
+            ))
+        });
+        Some(Cow::Owned(format!(
+            "@local:{:?}:{:?}:{activation:?}::{name}",
+            source.uri.as_str(),
+            source.namespace
+        )))
+    }
+
+    pub(crate) fn local_name<'a>(
+        &self,
+        file: u32,
+        name: &'a str,
+        exists: impl Fn(&str) -> bool,
+    ) -> Option<Cow<'a, str>> {
+        self.private_local_name(file, name)
+            .filter(|private| exists(private))
+            .or_else(|| {
+                let qualified = self.canonical_name(file, name);
+                exists(&qualified).then_some(qualified)
+            })
     }
 
     /// Stable owner name for instance-local state. Imported private templates include

@@ -295,7 +295,11 @@ impl ManifestBody {
         locals: &[&str],
     ) -> Option<PathSite> {
         let name = program.symbol(access.base);
-        if name.starts_with("@slot:") || name == "$self.checked" {
+        if matches!(
+            name.split_once(':').map(|(prefix, _)| prefix),
+            Some("@slot" | "@slot_has_output" | "@provided" | "@connected" | "@local_route")
+        ) || name == "$self.checked"
+        {
             return None;
         }
         let (canonical, _) =

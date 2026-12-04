@@ -5,6 +5,7 @@ use crate::{
     PathPrivacy, PropExpr, SourceSpan as Span, UiBlueprint, UiValue,
     asset::{AssetUri, PackageRoots, binding_uri, valid_scheme},
     blueprint::{SourceSpanWire, invalid, namespace_segment},
+    expr::validate_native_expression_fragment,
     macros::{accessors, data_records},
     patch::{
         CompiledModule, CustomTagSpec, MountOptions, MountedBlueprint, canonical_property, is_flow,
@@ -14,6 +15,7 @@ use crate::{
     value::{is_asset_path, is_system_token, token_path},
 };
 use fret_core::UiTree;
+use fret_syntax::ParseLimits;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
@@ -46,7 +48,7 @@ data_records! {
     [Clone, Default] pub struct ActionPermission { pub confirmation: Option<SmolStr>, }
     /// Capabilities apply to a single mount.
     [Clone, Default] pub struct SandboxPolicy {
-        pub limits: SandboxLimits, pub allowed_tags: SandboxTags, allowed_namespaces: FxHashSet<MountId>,
+        pub limits: SandboxLimits, pub allowed_tags: SandboxTags, parse_limits: ParseLimits, allowed_namespaces: FxHashSet<MountId>,
         readable_host_paths: Grants, writable_host_paths: Grants,
         allowed_actions: Grants, action_prompts: Grants<SmolStr>,
         /// Canonical local and package-qualified assets granted to this mount.
@@ -237,6 +239,19 @@ fn update_prompt(
 }
 
 impl SandboxPolicy {
+    /// Bounds Native source parsing and Native computed replacement fragments.
+    pub fn with_parse_limits(mut self, limits: ParseLimits) -> Self {
+        self.parse_limits = limits;
+        self
+    }
+
+    pub(crate) fn native_parse_limits(&self) -> ParseLimits {
+        ParseLimits {
+            max_depth: self.parse_limits.max_depth.min(self.limits.max_depth),
+            ..self.parse_limits
+        }
+    }
+
     accessors! {
         /// Grants the given namespace. Host paths, actions, and assets require their own grants.
         pub fn for_mount(namespace: MountId) -> Self = Self {
@@ -413,6 +428,7 @@ impl Sandbox {
         next.action_prompts
             .prefixes
             .extend(policy.action_prompts.prefixes.clone());
+        next.parse_limits = intersect_parse_limits(next.parse_limits, policy.parse_limits);
         let previous = &mut next.limits;
         let current = policy.limits;
         previous.max_nodes = previous.max_nodes.min(current.max_nodes);
@@ -508,6 +524,14 @@ impl Sandbox {
             }
             Ok(())
         };
+    }
+}
+
+pub(crate) fn intersect_parse_limits(left: ParseLimits, right: ParseLimits) -> ParseLimits {
+    ParseLimits {
+        max_bytes: left.max_bytes.min(right.max_bytes),
+        max_depth: left.max_depth.min(right.max_depth),
+        max_errors: left.max_errors.min(right.max_errors),
     }
 }
 #[derive(Clone, Copy)]
@@ -626,7 +650,7 @@ impl Scan<'_> {
             let text = match &entry.value {
                 PropExpr::Literal(value) => return self.value(value, depth, span),
                 PropExpr::Asset(uri) => uri.as_str(),
-                PropExpr::Binding(text) | PropExpr::Expression(text) | PropExpr::Localize(text) | PropExpr::Token(text) => {
+                PropExpr::Binding(text) | PropExpr::Expression(text) | PropExpr::NativeExpression(text) | PropExpr::Localize(text) | PropExpr::Token(text) => {
                     self.bindings += 1;
                     self.limits.check(SandboxLimit::Bindings, self.bindings, span)?;
                     text.as_str()
@@ -682,11 +706,15 @@ impl BlueprintDraft {
                 if ops.peek().is_none() { return Ok(()); }
                 let mut candidate = self.source.as_ref().clone();
                 let mut writes = FxHashSet::default();
+                let parse_limits = sandbox.as_ref().map_or_else(
+                    || policy.parse_limits,
+                    |sandbox| sandbox.policy.native_parse_limits(),
+                );
                 for (index, op) in ops {
                     if let Some(sandbox) = &sandbox {
                         sandbox.policy.limits.check(SandboxLimit::PatchOpsPerBatch, index + 1, Span::default())?;
                     }
-                    edit(&mut candidate, op, &mut writes)?;
+                    edit(&mut candidate, op, &mut writes, parse_limits)?;
                 }
                 let candidate = Arc::new(candidate);
                 patch_draft(tree, store, mounted, candidate.clone(), sandbox, &writes)?;
@@ -698,7 +726,12 @@ impl BlueprintDraft {
     }
 }
 
-fn edit(source: &mut UiBlueprint, op: PatchOp, writes: &mut FxHashSet<SmolStr>) -> Checked<()> {
+fn edit(
+    source: &mut UiBlueprint,
+    op: PatchOp,
+    writes: &mut FxHashSet<SmolStr>,
+    parse_limits: ParseLimits,
+) -> Checked<()> {
     match op {
         PatchOp::UpsertNode { parent, node } => {
             let path = find(source, &parent)?;
@@ -761,7 +794,14 @@ fn edit(source: &mut UiBlueprint, op: PatchOp, writes: &mut FxHashSet<SmolStr>) 
         }
         PatchOp::SetComputed { path, expression } => {
             writes.remove(&path);
-            definition(source, &path, "computed", PropExpr::Expression(expression))?;
+            let value = if source.native {
+                validate_native_expression_fragment(&expression, parse_limits)
+                    .map_err(|error| invalid(Span::default(), error.to_string()))?;
+                PropExpr::NativeExpression(expression)
+            } else {
+                PropExpr::Expression(expression)
+            };
+            definition(source, &path, "computed", value)?;
         }
     }
     Ok(())

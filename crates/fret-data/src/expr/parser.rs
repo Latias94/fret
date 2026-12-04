@@ -269,12 +269,12 @@ impl<'a, R: FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>> Parser<'
         }
         let op = name.map(ExprOp::named).transpose()?;
         self.expression(ops, 0, depth)?;
-        for _ in 1..op.as_ref().map_or(1, ExprOp::arity) {
+        for _ in 1..op.map_or(1, ExprOp::arity) {
             self.expect(",", "expected `,`")?;
             self.expression(ops, 0, depth)?;
         }
         self.expect(")", "expected `)`")?;
-        Ok(op)
+        Ok(op.cloned())
     }
 
     fn access(&mut self, start: &'a str, name: &str) -> Syntax<PathAccess<PathId>> {
@@ -348,6 +348,7 @@ impl<'a, R: FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>> Parser<'
                 domain,
                 context,
                 has_plural,
+                native_range: None,
             }),
             fallback: None,
         })
