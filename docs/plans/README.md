@@ -22,7 +22,8 @@ flowchart TD
   P10 --> P12["12 State-Machine Hardening, Stateful Oracle Fuzzing & Cookbook<br/>(Parallel alongside 11)"]
   P11 --> P13["13 Kernel Projection & Presence, fret-base Exemplar & 6-Family Audits<br/>(Gate 13a -> 13b -> 6 Parallel Family Tracks)"]
   P12 --> P13
-  P13 --> P14["14 Component Library Expansion, Vertical Studio & Game Suites, Catalog & Skin DX<br/>(14a -> Hardening -> Parallel 14b | 14c | 14d | 14e)"]
+  P13 --> R0["DSL Clean-Slate Freeze Gate (Stage R0-R4)<br/>(@fret(1) Spec, Syntax, Runtime, Tooling, Registries)"]
+  R0 --> P14["14 Component Library Expansion, Vertical Studio & Game Suites, Catalog & Skin DX<br/>(14a -> Hardening -> Parallel 14b | 14c | 14d | 14e)"]
   P14 --> P15["15 Embedded 3D Engine & Game Runtime Production Depth<br/>(Parallel 15a | 15b | 15c)"]
   P14 --> P16["16 Deterministic Driver (fret drive), Pro Input & Cross-OS Benchmarks<br/>(Parallel 16a | 16b | 16c)"]
   P14 --> P17["17 fret-host Modularity, Native OS Multiview & Mobile Ergonomics<br/>(17a -> 17b | 17c)"]
@@ -63,7 +64,8 @@ flowchart TD
 - **Plan 12 (Done).** `12a` Kernel, GPU, and host hardening plus the cookbook (Done) → `12b` Stateful
   oracle fuzzer and dual-tier goldens (Done).
 - **Plan 13 (Done).** `13a` Kernel projection, unified Presence, LayerStack graph & multimodal normalization (Done) → `13b` `fret-base` canonical exemplar & public authoring seam (Done) → `13c` 6 parallel family reference audits & official skin convergence (Done).
-- **Plan 14 (In Progress).** `14a` Retire `fret-dock` for `dockspace` + `kits/fret-dockspace`, Studio pillars hardening, quick-win registry additions, HUD recipes, single-source stories & canonical `fret-lock.json` (In Progress) → Post-Cutover UI Visual, Interaction & Base FSM Hardening Gate → parallel `14b` (`fret-base` extensions, `kits/fret-datetime` on `jiff`, theme/skin DX) | `14c` (`kits/fret-graph` & `kits/fret-timeline`) | `14d` (Browser Playground, Native CST transactional `fret diff`/`fret upgrade` & Zero-Prior AI Tooling) | `14e` (Game UI Mechanics Kit `kits/fret-game` & Tactical Whitebox Registry `@fret-ui/game`).
+- **Clean-Slate `@fret(1)` DSL Freeze Gate (In Progress, `feat/dsl-clean-slate`).** Stage R0 authoritative spec (`docs/fret-language-spec.md`) + 3-lane adversarial red-team audit (Done) -> Stage R0.5 spec closure (built-in `row`/`col`/`grid`/`spacer`, explicit `for item, idx`, single-payload `export enum`, 1D/2D `@virtual`, module-private `@style-facts`/`@fact`, closed `TagDescriptor` `schema: 1`, and LL(2) lexer/parser hardening) -> Stage R1 (`fret-syntax`) -> Stage R2 (`fret-data`/`fret-core`/`fret-base`/`fret-wgpu` unified linked type graph, single `on` route table, Phase A commit & W3C overscroll fix) -> Stage R3 (zero-legacy KDL deletion, `fret-lsp`/`fret-bindgen`/`fret-tooling` cutover) -> Stage R4 (116 real `.fret` registries/stories rewrite, docs/ADRs/skill & full GPU verification).
+- **Plan 14 (In Progress).** `14a` Retire `fret-dock` for `dockspace` + `kits/fret-dockspace`, Studio pillars hardening, quick-win registry additions, HUD recipes, single-source stories & canonical `fret-lock.json` (In Progress) -> Post-Cutover UI Visual, Interaction & Base FSM Hardening Gate (`14a-hardening`, including W3C `overscroll-behavior: contain` zero-overflow non-trapping, inline `TextArea` `overscroll=auto`, overlay `Layer` wheel containment, and per-gesture trackpad latching) -> parallel `14b` (`fret-base` extensions, `kits/fret-datetime` on `jiff`, theme/skin DX) | `14c` (`kits/fret-graph` & `kits/fret-timeline`) | `14d` (Browser Playground, Native CST transactional `fret diff`/`fret upgrade` & Zero-Prior AI Tooling) | `14e` (Game UI Mechanics Kit `kits/fret-game` & Tactical Whitebox Registry `@fret-ui/game`).
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 

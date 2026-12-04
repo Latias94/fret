@@ -163,10 +163,9 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
   - Owned by [Plan 14](plans/14-component-library-expansion-vertical-suites-catalog-and-dx.md) (`14a`/`14b`/`14d`): single-source standalone `.fret` stories powering native Gallery, WebGPU/Canvas2D Browser Playground, `fret theme init`, `fret tokens check`, `fret skin check --suite l1-l2`, and `fret diff`/`fret upgrade`.
   - Expand the reproducible cross-framework benchmark matrix to include `egui` with and without
     AccessKit and `bevy_ui`.
-- **`[PLANNED]` Optional Named Action Payload Schemas**
-  - Let applications declare a static payload schema for named `Action`s. Use the manifest to
-    validate statically known `arg` shapes and generate typed decoders while retaining the
-    `UiValue` ABI. Keep dynamic payload validation at the host boundary.
+- **`[PLANNED]` Optional Named Action Payload Schemas & Additive `@fret(1)` Ergonomics**
+  - Let applications declare static payload schemas for named `Action`s via `export enum` / `export struct` and `fret-bindgen` typed decoders while keeping dynamic host-boundary validation intact.
+  - Keep post-freeze `@fret(1)` language additions strictly corpus-driven and backward-compatible: bounded `choreography` `stagger` over named finite child sets, cascaded `@stop(track)` cancellation for infinite `@animation` tracks, static integer range `match` guards with overlap checking, and optional same-name field shorthand (`label` for `label: label`) once real `.fret` registries prove sustained boilerplate savings.
 
 ---
 
