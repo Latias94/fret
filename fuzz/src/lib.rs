@@ -42,11 +42,16 @@ pub fn asset_uri(input: &[u8]) -> Option<Result<AssetUri, InvalidAssetUri>> {
 pub fn patch_batch(input: &[u8]) -> Option<Result<(), Vec<ValidationIssue>>> {
     let ops: Vec<PatchOp> = serde_json::from_str(bounded_text(input)?).ok()?;
     let document = parse_blueprint(
-        r#"
-        state count 1
-        computed total "count"
-        template Main { text id=status value="{total}"; }
-        "#,
+        r#"@fret(1)
+
+state count: Int = 1
+computed total: Value = count
+template Main {
+    text &status {
+        value: total
+    }
+}
+"#,
     )
     .expect("the sandbox fixture must parse");
     let mut draft = BlueprintDraft::new(document);

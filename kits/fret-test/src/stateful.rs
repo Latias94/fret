@@ -25,26 +25,63 @@ use number::NumberEditor;
 const MAX_OPS: usize = 64;
 const MAX_FOLLOW_UP_FRAMES: usize = 4;
 const STEP: Duration = Duration::from_millis(16);
-const FIXTURE: &str = r#"
-action rename
+const FIXTURE: &str = r#"@fret(1)
+
+action rename() @host-action("rename")
 template Oracle {
-    box id=surface width="100%" height="100%" flex-direction=column {
-        drag_number id=number bind:value="{amount}" min=0 max=100 step=1 {
-            text_input id=editor part=input width=100 height=24 aria-label="Amount"
-        }
-        tree_view id=outline row-height=20 on-rename=rename width=164 height=60 {
-            scroll_view id=outline_scroll width=164 height=60 scroll-axis=vertical {
-                host_slot id=outline_content part=content width=164
+    box &surface {
+        width: 100%
+        height: 100%
+        flex-direction: "column"
+        drag_number &number {
+            value <=> amount
+            min: 0
+            max: 100
+            step: 1
+            text_input &editor @part(input) {
+                width: 100px
+                height: 24px
+                aria-label: "Amount"
             }
         }
-        scroll_view id=list width=164 height=55 scroll-axis=vertical {
-            host_slot id=list_content
+        tree_view &outline {
+            row-height: 20
+            on-rename: rename
+            width: 164px
+            height: 60px
+            scroll_view &outline_scroll {
+                width: 164px
+                height: 60px
+                scroll-axis: "vertical"
+                host_slot &outline_content @part(content) {
+                    width: 164px
+                }
+            }
         }
-        box id=panel width="70%" flex-direction=row align-items=baseline {
-            text id=caption text="{caption}" width="65%" font-size=14
-            text "units" id=unit font-size=10
+        scroll_view &list {
+            width: 164px
+            height: 55px
+            scroll-axis: "vertical"
+            host_slot &list_content
         }
-        box id=churn width=164 height=24
+        box &panel {
+            width: 70%
+            flex-direction: "row"
+            align-items: "baseline"
+            text &caption {
+                text: caption
+                width: 65%
+                font-size: 14px
+            }
+            text &unit {
+                value: "units"
+                font-size: 10px
+            }
+        }
+        box &churn {
+            width: 164px
+            height: 24px
+        }
     }
 }
 "#;
@@ -486,7 +523,7 @@ impl Oracle {
             )
         });
         let source = parse_blueprint(&format!(
-            "template Draft {{ box width={}; }}",
+            "@fret(1)\ntemplate Draft {{ box {{ width: {}px }} }}",
             40 + width % 110
         ))
         .unwrap();

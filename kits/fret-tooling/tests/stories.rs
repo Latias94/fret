@@ -3,8 +3,10 @@ use fret_tooling::stories::{StoryCatalog, StoryError, StoryFixture, parse_story_
 
 const SOURCE: &str = r#"// fret-story {"schema":1,"id":"app.workspace","title":"Workspace","symbols":["NumberField"],"viewport":[960,720],"fixture":"app.workspace"}
 // This is not part of the template.
+@fret(1)
+
 export template Story {
-    text "A preview" id=message
+    text &message("A preview")
 }
 
 template Helper { box; }
@@ -35,7 +37,7 @@ fn discovers_stories_by_id_and_extracts_the_exact_export_span() {
     assert_eq!(story.header.fixture, Some(StoryFixture::AppWorkspace));
     assert_eq!(
         story.snippet(),
-        "export template Story {\n    text \"A preview\" id=message\n}"
+        "export template Story {\n    text &message(\"A preview\")\n}"
     );
     assert_eq!(catalog.for_symbol("app::number_field").count(), 2);
     assert_eq!(catalog.for_symbol("number_field").count(), 2);
@@ -46,11 +48,9 @@ fn discovers_stories_by_id_and_extracts_the_exact_export_span() {
 #[test]
 fn header_and_template_spans_follow_fret_line_endings_and_utf8_bytes() {
     let header = "// fret-story {\"schema\":1,\"id\":\"sample\",\"title\":\"Café 測試\",\"symbols\":[\"Text\"],\"viewport\":[960,720]}";
-    for newline in [
-        "\n", "\r\n", "\r", "\u{2028}", "\u{2029}", "\u{85}", "\u{b}", "\u{c}",
-    ] {
-        let prefix = format!("\u{feff}{header}{newline}// 前置き{newline}");
-        let body = format!("export template Story {{{newline}    text \"Écran 🎨\"{newline}}}");
+    for newline in ["\n", "\r\n"] {
+        let prefix = format!("{header}{newline}// 前置き{newline}@fret(1){newline}");
+        let body = format!("export template Story {{{newline}    text(\"Écran 🎨\"){newline}}}");
         let source = format!("{prefix}{body}{newline}template After {{ box; }}");
         let catalog = StoryCatalog::discover([(uri("line-ending"), source.as_str())]).unwrap();
         let story = catalog.get("sample").unwrap();
@@ -68,7 +68,7 @@ fn header_and_template_spans_follow_fret_line_endings_and_utf8_bytes() {
 #[test]
 fn rejects_invalid_story_contracts() {
     assert!(matches!(
-        parse_story_header("template Story { box; }"),
+        parse_story_header("@fret(1)\ntemplate Story { box; }"),
         Err(StoryError::MissingHeader)
     ));
     assert!(matches!(

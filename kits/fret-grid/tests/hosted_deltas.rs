@@ -63,14 +63,28 @@ impl FrameState {
 
 #[test]
 fn surface_routes_the_same_delta_to_tables_and_grids() {
-    let blueprint = parse_blueprint(r#"
-        template Main {
-            if "visible" {
-                data_table id=table row-height="{height}" width=120 height=60
-                data_grid id=grid tile-width=24 tile-height=24 overscan="{overscan}" width=120 height=60
-            }
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+
+template Main {
+    if (visible) {
+        data_table &table {
+            row-height: height
+            width: 120px
+            height: 60px
         }
-    "#).unwrap();
+        data_grid &grid {
+            tile-width: 24
+            tile-height: 24
+            overscan: overscan
+            width: 120px
+            height: 60px
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
     let module = blueprint.compile(&[DATA_TABLE_TAG, DATA_GRID_TAG]).unwrap();
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
@@ -145,15 +159,32 @@ fn table_row_height_catches_up_when_a_later_mount_reveals_its_host_slot() {
     let height = store.key::<i64>("height");
     assert!(store.set(display, "flex".into()));
     assert!(store.set_typed(height, 22));
-    let mut parent =
-        parse_blueprint(r#"template Parent { host_slot id=table display="{display}"; }"#)
-            .unwrap()
-            .compile(&[])
-            .unwrap()
-            .mount(&mut tree, &mut store, "Parent", MountOptions::default())
-            .unwrap();
+    let mut parent = parse_blueprint(
+        r#"@fret(1)
+
+template Parent {
+    host_slot &table {
+        display: display
+    }
+}
+"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap()
+    .mount(&mut tree, &mut store, "Parent", MountOptions::default())
+    .unwrap();
     let mut child = parse_blueprint(
-        r#"template Child { data_table id=rows row-height="{height}" width=120 height=60; }"#,
+        r#"@fret(1)
+
+template Child {
+    data_table &rows {
+        row-height: height
+        width: 120px
+        height: 60px
+    }
+}
+"#,
     )
     .unwrap()
     .compile(&[DATA_TABLE_TAG])

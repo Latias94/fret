@@ -5,14 +5,14 @@
   },
   "brackets": [["{", "}"], ["(", ")"], ["[", "]"]],
   "autoClosingPairs": [
-    { "open": "{", "close": "}", "notIn": ["comment"] },
+    { "open": "{", "close": "}", "notIn": ["string", "comment"] },
     { "open": "(", "close": ")", "notIn": ["string", "comment"] },
     { "open": "[", "close": "]", "notIn": ["string", "comment"] },
     { "open": "\"", "close": "\"", "notIn": ["string", "comment"] }
   ],
   "surroundingPairs": [["{", "}"], ["(", ")"], ["[", "]"], ["\"", "\""]],
   "indentationRules": {
-    "increaseIndentPattern": "^(?:(?:[^\"/\\\\]|/(?![/*])|\\\\.|/\\*[^*]*(?:\\*(?!/)[^*]*)*\\*/)|\"(?:[^\"\\\\]|\\\\.)*\")*\\{\\s*(?://.*)?$",
-    "decreaseIndentPattern": "^\\s*}"
+    "increaseIndentPattern": "^\\s*(?!//).*[{(\\[]\\s*(?://.*)?$",
+    "decreaseIndentPattern": "^\\s*[})\\]]"
   }
 }

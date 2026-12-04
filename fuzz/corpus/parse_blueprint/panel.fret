@@ -1,6 +1,9 @@
+@fret(1)
+
 // A small panel with an authored width and a raw string.
 template Main {
-    box id=panel width=(pct)50 {
-        text value=#"Café — prêt"#
+    box &panel {
+        width: 50%
+        text(r#"Café — prêt"#)
     }
 }

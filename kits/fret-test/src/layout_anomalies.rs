@@ -332,32 +332,78 @@ mod tests {
     #[test]
     fn clean_layout_ignores_hidden_branches_zero_lengths_and_closed_reveals() {
         let mut tester = mount(
-            r#"
-            template Test {
-                box width=200 height=200 flex-direction=column {
-                    text "A label" width=100
-                    button label="Continue" width=100
-                    box width="0%" height=8
-                    box width=16 height="0px"
-                    box width=16 height=0 clip-children=#true {
-                        box width=12 height=10 flex-shrink=0
-                    }
-                    box display=none {
-                        box align-self=start
-                    }
-                    box opacity=0 {
-                        box align-self=start
-                    }
-                    box width=80 height=24 reveal-height=0 clip-children=#true {
-                        box align-self=start
-                        text "Covered by the reveal" width=20 height=14 wrap=#false
-                    }
-                    box width=80 height=24 reveal-width=0 clip-children=#true {
-                        box align-self=start
-                    }
-                }
+            r#"@fret(1)
+
+template Test {
+    box {
+        width: 200px
+        height: 200px
+        flex-direction: "column"
+        text {
+            value: "A label"
+            width: 100px
+        }
+        button {
+            label: "Continue"
+            width: 100px
+        }
+        box {
+            width: 0%
+            height: 8px
+        }
+        box {
+            width: 16px
+            height: 0px
+        }
+        box {
+            width: 16px
+            height: 0px
+            clip-children: true
+            box {
+                width: 12px
+                height: 10px
+                flex-shrink: 0
             }
-            "#,
+        }
+        box {
+            display: "none"
+            box {
+                align-self: "start"
+            }
+        }
+        box {
+            opacity: 0
+            box {
+                align-self: "start"
+            }
+        }
+        box {
+            width: 80px
+            height: 24px
+            reveal-height: 0
+            clip-children: true
+            box {
+                align-self: "start"
+            }
+            text {
+                value: "Covered by the reveal"
+                width: 20px
+                height: 14px
+                wrap: false
+            }
+        }
+        box {
+            width: 80px
+            height: 24px
+            reveal-width: 0
+            clip-children: true
+            box {
+                align-self: "start"
+            }
+        }
+    }
+}
+"#,
             DataStore::new(),
         );
         tester.layout();
@@ -367,15 +413,26 @@ mod tests {
     #[test]
     fn reports_each_unexpected_collapsed_axis_on_its_node() {
         let mut tester = mount(
-            r#"
-            template Test {
-                box width=200 height=200 flex-direction=column {
-                    box id=no-width height=20 align-self=start
-                    box id=no-height width=30
-                    box id=only-width-zero width=0
-                }
-            }
-            "#,
+            r#"@fret(1)
+
+template Test {
+    box {
+        width: 200px
+        height: 200px
+        flex-direction: "column"
+        box &no_width {
+            height: 20px
+            align-self: "start"
+        }
+        box &no_height {
+            width: 30px
+        }
+        box &only_width_zero {
+            width: 0px
+        }
+    }
+}
+"#,
             DataStore::new(),
         );
         tester.layout();
@@ -383,15 +440,15 @@ mod tests {
             tester.check_layout_anomalies(),
             [
                 LayoutAnomaly {
-                    node: node(&tester, "no-width"),
+                    node: node(&tester, "no_width"),
                     kind: ZeroWidth
                 },
                 LayoutAnomaly {
-                    node: node(&tester, "no-height"),
+                    node: node(&tester, "no_height"),
                     kind: ZeroHeight
                 },
                 LayoutAnomaly {
-                    node: node(&tester, "only-width-zero"),
+                    node: node(&tester, "only_width_zero"),
                     kind: ZeroHeight
                 },
             ]
@@ -401,18 +458,37 @@ mod tests {
     #[test]
     fn reports_clipped_descendant_but_not_content_in_a_scrolling_viewport() {
         let mut tester = mount(
-            r#"
-            template Test {
-                box id=clip width=100 height=100 border-width=4 clip-children=#true flex-direction=column {
-                    box id=scroller width=92 height=32 scroll-axis=vertical {
-                        box id=scroll-content width=80 height=160 flex-shrink=0
-                    }
-                    box width=92 height=40 {
-                        box id=protrudes width=94 height=20 flex-shrink=0
-                    }
-                }
+            r#"@fret(1)
+
+template Test {
+    box &clip {
+        width: 100px
+        height: 100px
+        border-width: 4
+        clip-children: true
+        flex-direction: "column"
+        box &scroller {
+            width: 92px
+            height: 32px
+            scroll-axis: "vertical"
+            box &scroll_content {
+                width: 80px
+                height: 160px
+                flex-shrink: 0
             }
-            "#,
+        }
+        box {
+            width: 92px
+            height: 40px
+            box &protrudes {
+                width: 94px
+                height: 20px
+                flex-shrink: 0
+            }
+        }
+    }
+}
+"#,
             DataStore::new(),
         );
         let scroller = node(&tester, "scroller");
@@ -439,7 +515,7 @@ mod tests {
             tester.check_layout_anomalies(),
             [
                 LayoutAnomaly {
-                    node: node(&tester, "scroll-content"),
+                    node: node(&tester, "scroll_content"),
                     kind: ChildOverflow {
                         container: scroller
                     },
@@ -464,22 +540,66 @@ mod tests {
         let policy = store.path("policy");
         assert!(store.set(policy, UiValue::from("clip")));
         let mut tester = mount(
-            r#"
-            style ".clipped" {
-                text-overflow clip
-            }
-            template Test {
-                box width=200 height=200 flex-direction=column {
-                    text id=long "A label" width=100 height=24 padding-x=42 wrap=#false
-                    text id=lines "Top\nBottom" width=100 height=56 max-lines=1
-                    text id=short "Tall" width=100 height=6 wrap=#false
-                    text "A long unwrapped label" class=clipped width=32 height=24 wrap=#false
-                    text "A long unwrapped label" text-overflow=ellipsis width=32 height=24 wrap=#false
-                    text "A long unwrapped label" text-overflow=middle-ellipsis width=32 height=24 wrap=#false
-                    text id=reactive "A long unwrapped label" text-overflow="{policy}" width=32 height=24 wrap=#false
-                }
-            }
-            "#,
+            r#"@fret(1)
+
+style (.clipped) {
+    text-overflow: "clip"
+}
+template Test {
+    box {
+        width: 200px
+        height: 200px
+        flex-direction: "column"
+        text &long {
+            value: "A label"
+            width: 100px
+            height: 24px
+            padding-x: 42px
+            wrap: false
+        }
+        text &lines {
+            value: "Top\nBottom"
+            width: 100px
+            height: 56px
+            max-lines: 1
+        }
+        text &short {
+            value: "Tall"
+            width: 100px
+            height: 6px
+            wrap: false
+        }
+        text {
+            value: "A long unwrapped label"
+            class: "clipped"
+            width: 32px
+            height: 24px
+            wrap: false
+        }
+        text {
+            value: "A long unwrapped label"
+            text-overflow: "ellipsis"
+            width: 32px
+            height: 24px
+            wrap: false
+        }
+        text {
+            value: "A long unwrapped label"
+            text-overflow: "middle-ellipsis"
+            width: 32px
+            height: 24px
+            wrap: false
+        }
+        text &reactive {
+            value: "A long unwrapped label"
+            text-overflow: policy
+            width: 32px
+            height: 24px
+            wrap: false
+        }
+    }
+}
+"#,
             store,
         );
         tester.pump(Duration::ZERO).unwrap();

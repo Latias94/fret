@@ -13,10 +13,18 @@ use fret_grid::{
     PoolChange, ScrollAnchor,
 };
 
-const SOURCE: &str = r#"
-    template AssetGrid {
-        data_grid id=assets tile-width="{tile}" tile-height=20 header-height=8 width=90 height=60 clip-children=#true
+const SOURCE: &str = r#"@fret(1)
+
+template AssetGrid {
+    data_grid &assets {
+        tile-width: tile
+        tile-height: 20
+        header-height: 8
+        width: 90px
+        height: 60px
+        clip-children: true
     }
+}
 "#;
 const TRACK_CHANGES: MountOptions = MountOptions {
     namespace: None,
@@ -28,11 +36,23 @@ const TRACK_CHANGES: MountOptions = MountOptions {
 
 #[test]
 fn prune_retires_only_removed_grids_and_recovers_from_expired_history() {
-    let source = r#"template Main {
-        data_grid id=first tile-width=20 tile-height=20
-        data_grid id=second tile-width=20 tile-height=20
-        data_grid id=survivor tile-width=20 tile-height=20
-    }"#;
+    let source = r#"@fret(1)
+
+template Main {
+    data_grid &first {
+        tile-width: 20
+        tile-height: 20
+    }
+    data_grid &second {
+        tile-width: 20
+        tile-height: 20
+    }
+    data_grid &survivor {
+        tile-width: 20
+        tile-height: 20
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = parse_blueprint(source)
@@ -164,7 +184,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     assert!(tree.pseudo_state(slot).contains(PseudoState::SELECTED));
     assert_eq!(tree.semantic_node(id).unwrap().size_of_set, Some(12));
 
-    let invalid = SOURCE.replace("tile-height=20", "tile-height=#true");
+    let invalid = SOURCE.replace("tile-height: 20", "tile-height: true");
     assert!(
         patch_blueprint(
             &mut tree,
@@ -187,7 +207,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
 
     let _ = store.set(tile, UiValue::F64(44.5));
     mounted.flush(&mut tree, &mut store).unwrap();
-    let changed = SOURCE.replace("tile-height=20", "tile-height=25");
+    let changed = SOURCE.replace("tile-height: 20", "tile-height: 25");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -218,7 +238,7 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
     );
     assert_eq!(store.flush(&mut tree).bindings_evaluated, 1);
 
-    let retagged = "template AssetGrid { box id=assets; }";
+    let retagged = "@fret(1)\n\ntemplate AssetGrid {\n    box &assets\n}\n";
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -243,11 +263,18 @@ fn tag_delta_reconfigures_in_place_and_reclaims_slots_when_retagged() {
 
 #[test]
 fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
-    let source = r#"
-        template Inventory {
-            data_grid id=inventory row-heights="{rows}" column-widths="{columns}" width=90 anchor-end=#true overscan="{overscan}"
-        }
-    "#;
+    let source = r#"@fret(1)
+
+template Inventory {
+    data_grid &inventory {
+        row-heights: rows
+        column-widths: columns
+        width: 90px
+        anchor-end: true
+        overscan: overscan
+    }
+}
+"#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let rows = store.path("rows");
@@ -291,7 +318,7 @@ fn matrix_bindings_preserve_runtime_sizes_and_reject_shrinking_over_items() {
     grid.set_options(options);
     assert_eq!(grid.content_size(), [42.0, 19.0]);
 
-    let changed = source.replace("width=90", "width=100");
+    let changed = source.replace("width: 90px", "width: 100px");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -392,11 +419,9 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = SOURCE
-        .replace("id=assets tile-width=\"{tile}\"", "tile-width=30")
-        .replace(
-            "clip-children=#true",
-            "clip-children=#true\n        box id=landing focusable=#true",
-        );
+        .replace(" &assets", "")
+        .replace("tile-width: tile", "tile-width: 30")
+        .replace("    }\n}", "    }\n    box &landing { focusable: true }\n}");
     let document = || parse_blueprint(&source).unwrap();
     let mut mount = document()
         .compile(&[DATA_GRID_TAG])
@@ -498,7 +523,7 @@ fn resetting_a_positional_grid_cancels_sessions_on_its_retained_slots() {
 fn delta_prunes_missing_roots_and_ignores_stale_spawned_nodes() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = SOURCE.replace("tile-width=\"{tile}\"", "tile-width=30");
+    let source = SOURCE.replace("tile-width: tile", "tile-width: 30");
     let mounted = parse_blueprint(&source)
         .unwrap()
         .compile(&[DATA_GRID_TAG])

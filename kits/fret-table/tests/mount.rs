@@ -19,12 +19,19 @@ use fret_table::{
     Tables, WindowRequest,
 };
 
-const SOURCE: &str = r#"
-    template Main {
-        data_table id=orders width=120 height=120 row-height="{row_height}" {
-            box id=divider width=8 height=20
+const SOURCE: &str = r#"@fret(1)
+
+template Main {
+    data_table &orders {
+        width: 120px
+        height: 120px
+        row-height: row_height
+        box &divider {
+            width: 8px
+            height: 20px
         }
     }
+}
 "#;
 
 #[test]
@@ -147,7 +154,7 @@ impl Fixture {
 
 #[test]
 fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
-    let source = SOURCE.replace("id=orders ", "");
+    let source = SOURCE.replace(" &orders", "");
     let mut ui = Fixture::from_source(&source);
     let style = ui.tree.style(ui.divider).unwrap();
     ui.divider = ui.tree.spawn(NodeKind::Box, style);
@@ -183,7 +190,7 @@ fn reusing_a_positional_table_cancels_its_rust_divider_resize() {
 
     let revised = source.replace(
         "template Main {",
-        "template Main { data_table width=120 height=120;",
+        "template Main { data_table { width: 120px; height: 120px }",
     );
     ui.patch(&revised);
     assert_eq!(ui.tree.children(ui.mounted.root())[0], ui.id);
@@ -205,10 +212,9 @@ fn reloading_a_table_resets_all_cell_subtrees_before_restoring_focus() {
         input::{CueId, CueSpec, CueTrigger, HapticKind},
     };
 
-    let source = SOURCE.replace("id=orders ", "").replace(
-        "        }\n",
-        "        }\n        box id=landing focusable=#true\n",
-    );
+    let source = SOURCE
+        .replace(" &orders", "")
+        .replace("    }\n}", "    }\n    box &landing { focusable: true }\n}");
     let mut ui = Fixture::from_source(&source);
     let landing = ui.tree.children(ui.mounted.root())[1];
     let table = ui.tables.get_mut(ui.id).unwrap();
@@ -477,13 +483,16 @@ fn focus_requests_are_independent_by_seat_and_revoke_on_filter_aba() {
 #[test]
 fn fixed_header_selection_and_pool_traversal_follow_the_current_table_order() {
     let mut ui = Fixture::from_source(
-        r#"
+        r#"@fret(1)
+
         template Main {
-            box role=table {
-                data_table role=box
-                box role=row {
-                    text role=columnheader value=Name
-                    text role=columnheader value=Rank
+            box {
+                role: "table"
+                data_table { role: "box" }
+                box {
+                    role: "row"
+                    text("Name") { role: "columnheader" }
+                    text("Rank") { role: "columnheader" }
                 }
             }
         }
@@ -701,7 +710,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
         DEFAULT_ROW_HEIGHT
     );
 
-    ui.patch(&SOURCE.replace("\"{row_height}\"", "31.5"));
+    ui.patch(&SOURCE.replace("row-height: row_height", "row-height: 31.5"));
     let table = ui.tables.get_mut(ui.id).unwrap();
     assert_eq!(table.table.row_height(), 31.5);
     assert_eq!(table.table.column("name").unwrap().size, 45.25);
@@ -717,7 +726,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     );
     assert_eq!(through_clip(&ui.tree, cell), Some(row));
 
-    let bad_source = SOURCE.replace("\"{row_height}\"", "#false");
+    let bad_source = SOURCE.replace("row-height: row_height", "row-height: false");
     let err = patch_blueprint(
         &mut ui.tree,
         &mut ui.store,
@@ -727,7 +736,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     .unwrap_err();
     assert!(err.message.contains("row-height"));
     assert_eq!(ui.mounted.tag(ui.id), Some("data_table"));
-    ui.patch(&SOURCE.replace(" row-height=\"{row_height}\"", ""));
+    ui.patch(&SOURCE.replace("        row-height: row_height\n", ""));
     assert_eq!(
         ui.tables.get(ui.id).unwrap().table.row_height(),
         DEFAULT_ROW_HEIGHT
@@ -748,7 +757,7 @@ fn reactive_configuration_and_hot_reload_keep_keyed_state_and_clean_retagged_nod
     ui.patch(
         &SOURCE
             .replace("data_table", "box")
-            .replace(" row-height=\"{row_height}\"", ""),
+            .replace("        row-height: row_height\n", ""),
     );
     assert_eq!(ui.mounted.tag(ui.id), Some("box"));
     assert!(ui.tables.get(ui.id).is_none());
@@ -1289,7 +1298,7 @@ fn divider_captures_outside_the_hit_area_clamps_and_cancels() {
     ui.patch(
         &SOURCE
             .replace("data_table", "box")
-            .replace(" row-height=\"{row_height}\"", ""),
+            .replace("        row-height: row_height\n", ""),
     );
     assert!(ui.tables.get(ui.id).is_none());
     assert!(ui.tree.pointer_capture(mouse).is_none());

@@ -9,16 +9,19 @@ use fret_data::{
     asset::{
         AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
     },
-    patch::CustomTagSpec,
+    schema::DescriptorCatalog,
 };
 use fret_tooling::{
-    Diagnostic, Source, check_blueprint, check_error, registry_lock::FRET_LOCK_FILE,
-    semantic::SemanticIndex,
+    Diagnostic, Source, check_blueprint, check_error,
+    native::{native_diagnostics, native_projection_diagnostics},
+    registry_lock::FRET_LOCK_FILE,
+    standard_tags,
 };
 use tower_lsp_server::ls_types::Uri;
 
 use crate::{
     files::{BuiltinSources, Files, canonical_path, raw_file_path},
+    index::Index,
     workspace::OpenDocument,
 };
 
@@ -27,7 +30,7 @@ pub(crate) type Overlays<'a> = BTreeMap<&'a Path, (&'a Uri, &'a OpenDocument)>;
 #[derive(Debug)]
 pub(crate) struct Project {
     pub(crate) files: Files,
-    pub(crate) index: SemanticIndex,
+    pub(crate) index: Index,
     opened: BTreeMap<PathBuf, Uri>,
     identities: BTreeMap<AssetUri, PathBuf>,
 }
@@ -35,7 +38,7 @@ pub(crate) struct Project {
 impl Project {
     pub(crate) fn new(root: PathBuf, builtin_sources: Arc<BuiltinSources>) -> Self {
         let files = Files::new(root, builtin_sources);
-        let index = SemanticIndex::new(files.package_roots().clone());
+        let index = Index::new(files.package_roots().clone());
         Self {
             files,
             index,
@@ -106,9 +109,8 @@ impl Project {
             pending.extend(
                 self.index
                     .import_targets(&uri)
-                    .cloned()
-                    .chain(self.index.companion_palettes(&uri))
-                    .filter(|target| !visited.contains(target)),
+                    .filter(|&target| !visited.contains(target))
+                    .cloned(),
             );
         }
     }
@@ -118,8 +120,46 @@ impl Project {
         entry: &AssetUri,
         source: &Source,
         overlays: &Overlays<'_>,
-        tags: &[CustomTagSpec],
+        catalog: &DescriptorCatalog,
     ) -> (Vec<Diagnostic>, BTreeSet<AssetUri>) {
+        let mut diagnostics = Vec::new();
+        let dependencies = self.index.dependencies(entry);
+        let documents: Vec<_> = dependencies
+            .iter()
+            .filter_map(|uri| self.index.projection(uri))
+            .collect();
+        let mut damaged = false;
+        for projection in &documents {
+            let Ok(uri) = self.files.package_roots().resolve(projection.index.uri()) else {
+                continue;
+            };
+            let scope = self.index.scope(&uri, catalog);
+            let native = if projection.imports.is_empty() {
+                native_diagnostics(projection.index, catalog, &scope)
+            } else {
+                native_projection_diagnostics(projection, &documents, catalog, &scope)
+            };
+            diagnostics.extend(native.into_iter().map(|native| {
+                let mut issue = Diagnostic::unresolved(&native.uri, native.message);
+                issue.code = native.code.as_str();
+                issue.span = native.primary.bytes;
+                issue.severity = native.severity;
+                issue.version = Some(native.revision.clone());
+                if let Some(fix) = native
+                    .fixes
+                    .into_iter()
+                    .find(|fix| fix.revision == native.revision)
+                {
+                    issue.fix = Some(fix.title);
+                    issue.edits = fix.edits;
+                }
+                issue
+            }));
+            damaged |= !projection.index.parse().is_ok();
+        }
+        if damaged {
+            return (diagnostics, dependencies);
+        }
         let mut provider = Tracking {
             files: &mut self.files,
             entry: (entry, source),
@@ -127,14 +167,27 @@ impl Project {
             identities: &mut self.identities,
             dependencies: BTreeSet::new(),
         };
-        let mut diagnostics = match load_blueprint(&mut provider, entry) {
-            Ok(LoadOutcome::Ready(blueprint)) => check_blueprint(&blueprint, &mut provider, tags).1,
+        let tags = standard_tags();
+        let compiled = match load_blueprint(&mut provider, entry) {
+            Ok(LoadOutcome::Ready(blueprint)) => {
+                check_blueprint(&blueprint, &mut provider, &tags).1
+            }
             Ok(LoadOutcome::Pending { .. }) => vec![Diagnostic::unresolved(
                 entry.as_str(),
                 "waiting for an imported asset",
             )],
-            Err(error) => check_error(&error, entry.as_str(), tags),
+            Err(error) => check_error(&error, entry.as_str(), &tags),
         };
+        for mut issue in compiled {
+            if diagnostics
+                .iter()
+                .any(|native| native.uri == issue.uri && native.span == issue.span)
+            {
+                continue;
+            }
+            issue.edits.clear();
+            diagnostics.push(issue);
+        }
         diagnostics.sort_by(|a, b| {
             (&a.uri, a.span, a.code, &a.message).cmp(&(&b.uri, b.span, b.code, &b.message))
         });
