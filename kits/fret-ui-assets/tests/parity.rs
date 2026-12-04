@@ -7,7 +7,7 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{
-    BlueprintError, DataStore, UiBlueprint,
+    BlueprintError, DataStore, UiBlueprint, UiValue,
     asset::{
         AssetBytes, AssetProvider, AssetStatus, CompositeAssetProvider, LoadOutcome,
         MemoryAssetProvider, load_blueprint,
@@ -65,6 +65,20 @@ fn embedded(assets: &mut BuiltinAssetProvider, uri: &str) -> (&'static [u8], u64
     }
 }
 
+fn story_store() -> DataStore {
+    let mut store = DataStore::new();
+    let tabs = store.path("gallery.dock_tabs");
+    let scene = UiValue::Object(Arc::new(
+        [
+            ("id".into(), "scene".into()),
+            ("label".into(), "Scene".into()),
+        ]
+        .into(),
+    ));
+    assert!(store.set(tabs, UiValue::List([scene].into())));
+    store
+}
+
 fn compare_tree(assets: &mut BuiltinAssetProvider, package: &PackageManifest, root: &Path) {
     fn walk(root: &Path, dir: &Path, uris: &mut BTreeSet<String>, package_id: &str) {
         for entry in fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
@@ -112,7 +126,12 @@ fn bundled_files_are_exact_copies() {
         let name = package.package_id[1..].replace('/', "-");
         compare_tree(&mut assets, package, &crate_root.join("assets").join(&name));
         if source.is_dir() {
-            compare_tree(&mut assets, package, &source.join(&name));
+            let relative = match package.package_id.as_str() {
+                "@fret-ui/stories" => "stories",
+                "@fret-ui/hud" => "recipes/hud",
+                _ => &name,
+            };
+            compare_tree(&mut assets, package, &source.join(relative));
         }
     }
     if source.is_dir() {
@@ -172,17 +191,27 @@ fn manifest_describes_the_static_bytes_and_revisions() {
         *manifest
     );
 
-    let packages = [
+    let mut packages = vec![
         (
             "@fret-ui/app",
             &["fret-base", "fret-grid", "fret-table"][..],
         ),
         ("@fret-ui/icons", &[][..]),
+        (
+            "@fret-ui/stories",
+            &["fret-base", "fret-grid", "fret-table"][..],
+        ),
         ("@fret-ui/studio", &["fret-grid"][..]),
     ];
+    if Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets/fret-ui-hud")
+        .is_dir()
+    {
+        packages.insert(1, ("@fret-ui/hud", &[][..]));
+    }
     assert_eq!(
         assets.package_roots().iter().collect::<Vec<_>>(),
-        packages.map(|(id, _)| id)
+        packages.iter().map(|&(id, _)| id).collect::<Vec<_>>()
     );
     assert_eq!(manifest.packages.len(), packages.len());
     for (package, (id, required_kits)) in manifest.packages.iter().zip(packages) {
@@ -224,6 +253,189 @@ fn manifest_describes_the_static_bytes_and_revisions() {
     let outside = "@fret-ui/icons/../app/index.fret";
     assert!(matches!(assets.fetch(outside), AssetStatus::Error(_)));
     assert_eq!(assets.revision(outside), None);
+}
+
+#[test]
+fn story_sources_are_executable_embedded_documents() {
+    let mut assets = BuiltinAssetProvider::new();
+    let sources = assets.story_sources().collect::<Vec<_>>();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|(uri, _)| uri.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "@fret-ui/stories/app/collections.fret",
+            "@fret-ui/stories/app/craft.fret",
+            "@fret-ui/stories/app/workspace.fret",
+            "@fret-ui/stories/studio/workspace.fret",
+        ]
+    );
+    let tags = tags();
+    for (uri, source) in sources {
+        assert!(std::ptr::eq(
+            source.as_bytes(),
+            embedded(&mut assets, uri.as_str()).0
+        ));
+        let program = load(&mut assets, uri.as_str())
+            .unwrap()
+            .compile(&tags)
+            .unwrap();
+        assert!(program.is_entry_template("Story"), "{uri}");
+        program
+            .mount(
+                &mut UiTree::new(),
+                &mut story_store(),
+                "Story",
+                MountOptions::default(),
+            )
+            .unwrap_or_else(|error| panic!("{uri}: {error}"));
+    }
+}
+
+#[test]
+fn story_palettes_follow_the_host_environment_without_remounting() {
+    use std::time::Duration;
+
+    use fret_data::{ColorScheme, SurfaceEnvironment};
+    use fret_test::FretTester;
+
+    let mut assets = overlay();
+    let tags = tags();
+    let stories = assets.fallback_mut().story_sources();
+    for ((uri, _), page) in stories.zip([
+        "collections-page",
+        "craft-page",
+        "workspace-page",
+        "studio-gallery",
+    ]) {
+        let shell = format!(
+            r#"import "{uri}"
+theme light color-scheme=light {{}}
+theme dark color-scheme=dark {{}}
+theme high-contrast high-contrast=#true {{}}
+template Shell {{ box id=shell {{ use Story; }} }}
+"#,
+        );
+        assets
+            .primary_mut()
+            .insert(
+                "shell.fret",
+                AssetBytes::Shared(Arc::from(shell.into_bytes())),
+            )
+            .unwrap();
+        let mut ui = FretTester::mount_with_options(
+            load(&mut assets, "shell.fret").unwrap(),
+            "Shell",
+            (1220., 860.),
+            &tags,
+            story_store(),
+            MountOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{uri}: {error}"));
+        let surface = ui.root();
+        let mut samples = Vec::new();
+        for (scheme, contrast) in [
+            (ColorScheme::Light, false),
+            (ColorScheme::Dark, false),
+            (ColorScheme::Dark, true),
+        ] {
+            let mut environment =
+                SurfaceEnvironment::new(ViewportMetrics::new([1220., 860.]), 1., 1.);
+            environment.color_scheme = Some(scheme);
+            environment.high_contrast = contrast;
+            ui.store
+                .set_surface_environment(&ui.tree, surface, environment);
+            ui.pump(Duration::ZERO)
+                .unwrap_or_else(|error| panic!("{uri}: {error}"));
+            let layout = ui.tree.find_by_key(surface, page).unwrap();
+            let title = if page == "studio-gallery" {
+                ui.tree.find_by_key(layout, "gallery-title").unwrap()
+            } else {
+                let heading = ui.tree.children(layout)[0];
+                ui.tree.children(heading)[0]
+            };
+            samples.push((layout, ui.tree.style(title).unwrap().text_color));
+        }
+        assert_eq!(samples[0].0, samples[1].0, "{uri}");
+        assert_eq!(samples[1].0, samples[2].0, "{uri}");
+        assert_ne!(samples[0].1, samples[1].1, "{uri}");
+        assert_ne!(samples[1].1, samples[2].1, "{uri}");
+    }
+}
+
+#[test]
+fn app_gallery_keeps_its_palette_and_flat_workspace_state() {
+    use std::time::Duration;
+
+    use fret_test::FretTester;
+
+    let mut assets = overlay();
+    assets
+        .primary_mut()
+        .insert(
+            "legacy.fret",
+            AssetBytes::Static(
+                br#"import "@fret-ui/app/themes/dark.fret" as=app
+import "@fret-ui/app/gallery.fret" as=app
+template Shell { box id=shell { use app::Gallery show_palette=#false; } }
+"#,
+            ),
+        )
+        .unwrap();
+    let mut store = DataStore::new();
+    let sections = store.path("gallery.sections");
+    assert!(
+        store.set(
+            sections,
+            UiValue::List(
+                ["workspace", "craft", "data"]
+                    .map(|name| {
+                        UiValue::Object(Arc::new(
+                            [("id".into(), name.into()), ("label".into(), name.into())].into(),
+                        ))
+                    })
+                    .into(),
+            ),
+        )
+    );
+    let mut ui = FretTester::mount_with_options(
+        load(&mut assets, "legacy.fret").unwrap(),
+        "Shell",
+        (1220., 860.),
+        &tags(),
+        store,
+        MountOptions::default(),
+    )
+    .unwrap();
+    let namespace = ui.mounted().unwrap().namespace();
+    let export_open = ui.store.find_path(&namespace.qualify("app::export_open"));
+    assert_eq!(
+        export_open.and_then(|key| ui.store.get(key)),
+        Some(&UiValue::Bool(false))
+    );
+    let tab = ui
+        .store
+        .find_path(&namespace.qualify("app::gallery_tab"))
+        .unwrap();
+    for (section, page) in [
+        ("workspace", "workspace-page"),
+        ("craft", "craft-page"),
+        ("data", "collections-page"),
+    ] {
+        if section != "workspace" {
+            assert!(ui.store.set(tab, section.into()));
+        }
+        ui.pump(Duration::ZERO).unwrap();
+        let page = ui.tree.find_by_key(ui.root(), page).unwrap();
+        let heading = ui.tree.children(page)[0];
+        let title = ui.tree.children(heading)[0];
+        assert_eq!(
+            ui.tree.style(title).unwrap().text_color,
+            Color::from_srgb8(245, 245, 245, 255),
+            "{section}"
+        );
+    }
 }
 
 #[test]

@@ -329,6 +329,9 @@ impl Workspace {
         let Some((project, entry, source)) = self.document(client_uri) else {
             return Vec::new();
         };
+        if project.files.disk_path(&entry).is_none() {
+            return Vec::new();
+        }
         let root = project.files.root.clone();
         let source = source.clone();
         let Some(selected) = span(&source, params.range) else {

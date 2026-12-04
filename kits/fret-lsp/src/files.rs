@@ -7,13 +7,14 @@ use std::{
 };
 
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, PackageRoots};
-use fret_tooling::sha256;
+use fret_tooling::{
+    registry_lock::{FRET_LOCK_FILE, read_package_mappings},
+    sha256,
+};
 use fret_ui_assets::BuiltinAssetProvider;
-use serde::Deserialize;
 use tempfile::TempDir;
 use tower_lsp_server::ls_types::Uri;
 
-pub(crate) const LOCKS: [&str; 2] = ["fret-lock.json", "fret-registry.lock.json"];
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LOCK_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -59,32 +60,17 @@ impl BuiltinSources {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct RegistryLock {
-    schema_version: u32,
-    packages: BTreeMap<String, PathBuf>,
-}
-
 impl Files {
     pub(crate) fn new(root: PathBuf, builtin_sources: Arc<BuiltinSources>) -> Self {
         let builtin = BuiltinAssetProvider::default();
         let mut roots = builtin.package_roots().clone();
         let mut packages = BTreeMap::new();
         let embedded = builtin_sources.root() == Some(root.as_path());
-        for lock in LOCKS.into_iter().filter(|_| !embedded) {
-            let Ok(bytes) = read(&root, &root.join(lock), MAX_LOCK_BYTES) else {
-                continue;
-            };
-            let Ok(lock) = serde_json::from_slice::<RegistryLock>(&bytes) else {
-                continue;
-            };
-            if lock.schema_version != 1 {
-                continue;
-            }
-            for (package, directory) in lock.packages {
-                if relative_name(&directory).is_none() {
-                    continue;
-                }
+        if !embedded
+            && let Ok(bytes) = read(&root, &root.join(FRET_LOCK_FILE), MAX_LOCK_BYTES)
+            && let Ok(mappings) = read_package_mappings(&bytes)
+        {
+            for (package, directory) in mappings {
                 let Ok(path) = dunce::canonicalize(root.join(directory)) else {
                     continue;
                 };
@@ -108,15 +94,17 @@ impl Files {
     }
 
     pub(crate) fn logical(&self, file: &Path) -> Option<AssetUri> {
-        let relative = file.strip_prefix(&self.root).ok()?;
-        if self
+        if let Some(relative) = self
             .builtin_sources
             .root()
-            .is_some_and(|root| file.starts_with(root))
-            && !self.embedded
+            .and_then(|root| file.strip_prefix(root).ok())
         {
-            return None;
+            let uri = self.roots.resolve(&relative_name(relative)?).ok()?;
+            return (self.builtin.revision(uri.as_str()).is_some()
+                && self.builtin_has_precedence(&uri))
+            .then_some(uri);
         }
+        let relative = file.strip_prefix(&self.root).ok()?;
         let package = self
             .packages
             .iter()
@@ -130,8 +118,7 @@ impl Files {
         } else {
             relative_name(relative)?
         };
-        let uri = self.roots.resolve(&name).ok()?;
-        (!self.embedded || self.builtin.revision(uri.as_str()).is_some()).then_some(uri)
+        self.roots.resolve(&name).ok()
     }
 
     fn base(&self, uri: &AssetUri) -> Option<&Path> {
@@ -149,23 +136,40 @@ impl Files {
     }
 
     pub(crate) fn source_path(&self, uri: &AssetUri) -> Option<PathBuf> {
-        let base = if self.embedded && self.builtin.revision(uri.as_str()).is_some() {
-            &self.root
-        } else {
-            self.base(uri)?
-        };
-        let relative = if self.embedded {
-            uri.as_str()
-        } else {
-            uri.rel_path()
-        };
-        let path = canonical_path(&base.join(relative))?;
+        let base = self.base(uri)?;
+        let path = canonical_path(&base.join(uri.rel_path()))?;
         (path.starts_with(base)
             && (path.is_file()
                 || path
                     .symlink_metadata()
                     .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)))
         .then_some(path)
+    }
+
+    fn builtin_has_precedence(&self, uri: &AssetUri) -> bool {
+        self.disk_path(uri).is_none_or(|path| {
+            self.source_path(uri)
+                .is_some_and(|source| !source.is_file())
+                && path
+                    .metadata()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+    }
+
+    pub(crate) fn overlay_path(
+        &self,
+        uri: &AssetUri,
+        is_open: impl Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        self.source_path(uri)
+            .filter(|path| is_open(path))
+            .or_else(|| {
+                let path = self.builtin_sources.root()?.join(uri.as_str());
+                (is_open(&path)
+                    && self.builtin.revision(uri.as_str()).is_some()
+                    && self.builtin_has_precedence(uri))
+                .then_some(path)
+            })
     }
 
     pub(crate) fn uri(&self, logical: &AssetUri, text: &str) -> Option<Uri> {
@@ -285,9 +289,7 @@ pub(crate) fn canonical_path(path: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn lock_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| LOCKS.contains(&name))
+    path.file_name().is_some_and(|name| name == FRET_LOCK_FILE)
 }
 
 fn relative_name(path: &Path) -> Option<String> {

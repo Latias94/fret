@@ -15,6 +15,29 @@ fn fret(args: &[&str]) -> String {
 }
 
 #[test]
+fn builtin_docs_show_the_canonical_story_source() {
+    let docs = fret(&["docs", "number_field"]);
+    assert!(docs.contains("@fret-ui/stories/app/workspace.fret"));
+    let provider = fret_ui_assets::BuiltinAssetProvider::new();
+    let catalog = fret_tooling::stories::StoryCatalog::discover(provider.story_sources()).unwrap();
+    let story = catalog.get("app.workspace").unwrap();
+    let snippet = docs
+        .split_once("```fret\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    assert!(snippet.contains("use NumberField"));
+    assert!(story.source.contains(snippet));
+    let unknown = Command::new(env!("CARGO_BIN_EXE_fret"))
+        .args(["docs", "missing::NumberField"])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+}
+
+#[test]
 fn disk_and_package_entries_have_the_same_identity() {
     for (command, tail) in [
         ("bindgen", &["--entry", "Gallery"][..]),

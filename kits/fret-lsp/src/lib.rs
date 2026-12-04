@@ -14,7 +14,9 @@ use std::{
     },
 };
 
-use fret_tooling::{ByteSpan, format_source, semantic::CompletionKind};
+use fret_tooling::{
+    ByteSpan, format_source, registry_lock::FRET_LOCK_FILE, semantic::CompletionKind,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tower_lsp_server::{
     Client, LanguageServer, LspService, Server,
@@ -182,9 +184,8 @@ impl LanguageServer for Backend {
         if self.watch_files.load(Ordering::Relaxed) {
             let client = self.client.clone();
             tokio::spawn(async move {
-                let watchers = ["**/*.fret".to_owned()]
+                let watchers = ["**/*.fret".to_owned(), format!("**/{FRET_LOCK_FILE}")]
                     .into_iter()
-                    .chain(files::LOCKS.map(|lock| format!("**/{lock}")))
                     .map(|pattern| FileSystemWatcher {
                         glob_pattern: pattern.into(),
                         kind: None,

@@ -271,6 +271,9 @@ fn builtin_manifest(
         let files = package
             .assets
             .iter()
+            // Gallery wrappers belong to the embedded catalog. Including them in component
+            // recipes would make the components depend on the stories that consume them.
+            .filter(|entry| entry.uri.strip_prefix(&package_prefix) != Some("gallery.fret"))
             .map(|entry| {
                 let path = entry
                     .uri
@@ -290,19 +293,23 @@ fn builtin_manifest(
                 .filter(|uri| !package.assets.iter().any(|asset| &asset.uri == *uri))
                 .cloned(),
         );
-        let dependencies = match id.as_str() {
-            "@fret-ui/app" | "@fret-ui/studio" => vec![Dependency {
-                recipe: "@fret-ui/icons".into(),
-                version: version.clone(),
-            }],
-            _ => Vec::new(),
+        let dependencies: &[&str] = match id.as_str() {
+            "@fret-ui/app" | "@fret-ui/studio" => &["@fret-ui/icons"],
+            "@fret-ui/stories" => &["@fret-ui/app", "@fret-ui/icons", "@fret-ui/studio"],
+            _ => &[],
         };
         recipes.push(Recipe {
             id: id.clone(),
             version: version.clone(),
             license: "MIT OR Apache-2.0".into(),
             entry: "index.fret".into(),
-            dependencies,
+            dependencies: dependencies
+                .iter()
+                .map(|&recipe| Dependency {
+                    recipe: recipe.into(),
+                    version: version.clone(),
+                })
+                .collect(),
             required_kits: package.required_kits.clone(),
             files,
         });

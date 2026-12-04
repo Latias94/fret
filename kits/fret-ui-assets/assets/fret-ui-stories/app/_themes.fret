@@ -1,0 +1,9 @@
+theme light {
+    import "@fret-ui/app/themes/light.fret"
+}
+theme dark {
+    import "@fret-ui/app/themes/dark.fret"
+}
+theme high-contrast {
+    import "@fret-ui/app/themes/high-contrast.fret"
+}

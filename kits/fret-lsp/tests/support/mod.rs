@@ -112,6 +112,14 @@ impl Session {
         response["result"].clone()
     }
 
+    pub async fn accept_registration(&mut self) -> Value {
+        let request = self.read().await;
+        assert_eq!(request["method"], "client/registerCapability");
+        self.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": null}))
+            .await;
+        request["params"]["registrations"].clone()
+    }
+
     pub async fn open(&mut self, uri: &Uri, version: i32, text: &str) {
         self.notify(
             "textDocument/didOpen",

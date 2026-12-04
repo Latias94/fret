@@ -1,12 +1,16 @@
 use std::{
     collections::BTreeSet,
     ffi::OsString,
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
 };
 
 use fret_data::asset::{AssetUri, LoadOutcome, load_blueprint};
-use fret_tooling::{ProjectSchema, format_source, standard_tags, symbol_docs};
+use fret_tooling::{
+    ProjectSchema, format_source, standard_tags, stories::StoryCatalog, symbol_docs,
+};
+use fret_ui_assets::BuiltinAssetProvider;
 
 use crate::{
     CliResult,
@@ -78,10 +82,8 @@ pub(super) fn docs(
     } else if template.is_some() {
         return Err("--template requires --entry".into());
     }
-    if let Some(text) = symbol_docs(&schema, symbol, &tags) {
-        return Ok(text);
-    }
-    if sources.builtin {
+    let mut text = symbol_docs(&schema, symbol, &tags);
+    if text.is_none() && sources.builtin {
         let (files, _) = sources.resolve(Path::new("@fret-ui/app/index.fret"))?;
         let mut provider = files.into_provider()?;
         for package in ["app", "studio", "icons"] {
@@ -91,8 +93,28 @@ pub(super) fn docs(
                 schema.add(&blueprint, &compiled.manifest_all()?);
             }
         }
+        text = symbol_docs(&schema, symbol, &tags);
     }
-    symbol_docs(&schema, symbol, &tags).ok_or_else(|| format!("unknown symbol {symbol:?}").into())
+    let assets = BuiltinAssetProvider::new();
+    let catalog = StoryCatalog::discover(assets.story_sources())?;
+    let mut examples = String::new();
+    for story in catalog.for_symbol(symbol) {
+        let Some(snippet) = story.snippet_for_symbol(symbol) else {
+            continue;
+        };
+        writeln!(
+            examples,
+            "\n{} ({})\n\n```fret\n{}\n```",
+            story.header.title, story.uri, snippet,
+        )?;
+    }
+    if !examples.is_empty() {
+        let text = text.get_or_insert_with(String::new);
+        // Keep the minimal skin at the end for callers that copy it into a `.fret` file.
+        let insert_at = text.find("\nMinimal skin\n\n").unwrap_or(text.len());
+        text.insert_str(insert_at, &examples);
+    }
+    text.ok_or_else(|| format!("unknown symbol {symbol:?}").into())
 }
 
 pub(super) fn fmt_run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
