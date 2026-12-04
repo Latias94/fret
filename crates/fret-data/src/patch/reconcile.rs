@@ -2591,10 +2591,16 @@ mod tests {
     fn structural_rebuilds_reuse_the_link_index_without_retiring_nodes() {
         let source = parse_blueprint(
             r##"
+            @fret(1)
+
             template Main {
-                if "{epoch >= 0}" {
-                    text "Caption" id=caption
-                    button id=target labelled-by="#caption"
+                if (epoch >= 0) {
+                    text &caption {
+                        value: "Caption"
+                    }
+                    button &target {
+                        labelled-by: "#caption"
+                    }
                 }
             }
         "##,

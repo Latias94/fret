@@ -1,6 +1,4 @@
-use std::sync::Arc;
-
-use fret_data::{BlueprintError, BlueprintNode, parse_blueprint};
+use fret_data::{BlueprintError, parse_blueprint};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
@@ -10,100 +8,10 @@ pub enum FormatError {
     MeaningChanged,
 }
 
-/// Formats structural whitespace while preserving literal spelling, comments, and slashdash.
+/// Formats Native Fret source while preserving comments and literal bytes.
 pub fn format_source(source: &str) -> Result<String, FormatError> {
-    let mut original = parse_blueprint(source)?;
-    let mut formatted = String::with_capacity(source.len());
-    let body = if let Some(body) = source.strip_prefix('\u{feff}') {
-        formatted.push('\u{feff}');
-        body
-    } else {
-        source
-    };
-    let mut previous = None;
-    let mut depth = 0_usize;
-    let mut at_start = true;
-    for token in tokens(body) {
-        match token.text {
-            ";" | "{" => {
-                if token.text == "{" {
-                    write_token(&mut formatted, token, previous, depth, at_start);
-                    depth += 1;
-                }
-                newline(
-                    &mut formatted,
-                    token.text == ";" && previous.is_some_and(continued),
-                );
-                at_start = true;
-            }
-            text if text.chars().next().is_some_and(is_newline) => {
-                newline(&mut formatted, previous.is_some_and(continued));
-                at_start = true;
-            }
-            "}" => {
-                depth = depth.saturating_sub(1);
-                if previous != Some("{") && !at_start {
-                    newline(&mut formatted, false);
-                    at_start = true;
-                }
-                write_token(&mut formatted, token, previous, depth, at_start);
-                at_start = false;
-            }
-            _ => {
-                write_token(&mut formatted, token, previous, depth, at_start);
-                at_start = continued(token.text);
-            }
-        }
-        previous = Some(token.text);
-    }
-    if !formatted.is_empty() && formatted != "\u{feff}" {
-        newline(&mut formatted, false);
-    }
-    let mut candidate = parse_blueprint(&formatted)?;
-    erase_spans(&mut original.declarations);
-    erase_spans(&mut candidate.declarations);
-    if original.declarations != candidate.declarations {
-        return Err(FormatError::MeaningChanged);
-    }
-    Ok(formatted)
-}
-
-fn write_token(
-    output: &mut String,
-    token: Token<'_>,
-    previous: Option<&str>,
-    depth: usize,
-    at_start: bool,
-) {
-    if at_start {
-        output.extend(std::iter::repeat_n(' ', depth * 4));
-    } else if !matches!(previous, Some("(" | ")" | "=")) && !matches!(token.text, ")" | "=") {
-        output.push(' ');
-    }
-    output.push_str(token.text);
-}
-
-fn continued(text: &str) -> bool {
-    text.starts_with('\\') && text.ends_with(is_newline)
-}
-
-fn newline(output: &mut String, after_continuation: bool) {
-    // The line ending inside a continuation token cannot terminate a node.
-    if after_continuation
-        || !output.is_empty() && output != "\u{feff}" && !output.ends_with(is_newline)
-    {
-        output.push('\n');
-    }
-}
-
-fn erase_spans(nodes: &mut [BlueprintNode]) {
-    for node in nodes {
-        node.span = Default::default();
-        for entry in Arc::make_mut(&mut node.entries) {
-            entry.span = Default::default();
-        }
-        erase_spans(&mut node.children);
-    }
+    let _ = parse_blueprint(source)?;
+    crate::native::format_native_source(source).map_err(|_| FormatError::MeaningChanged)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -239,38 +147,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_compact_nodes_with_comments_and_slashdash() {
-        let source = "// keep\ntemplate   UI{box width = 12 /- height=15 { /- box; /* keep /* nested */ */ text \"Hey\"; }}";
-        let output = format_source(source).unwrap();
-        assert_eq!(
-            output,
-            "// keep\ntemplate UI {\n    box width=12 /- height=15 {\n        /- box\n        /* keep /* nested */ */ text \"Hey\"\n    }\n}\n"
-        );
-        assert_eq!(format_source(&output).unwrap(), output);
-    }
-
-    #[test]
-    fn preserves_raw_literals_and_continued_comments() {
+    fn formats_compact_native_modules_with_comments() {
         let source =
-            "template Main { text value=#\"a \\\\ b // /*\"# \\ // keep\n color=\"#000000\"\n }\n";
+            "// keep\n@fret(1)\ntemplate UI{box{width:12px;/* keep */ text{value:\"Hey\"}}}\n";
         let output = format_source(source).unwrap();
-        assert!(output.contains("#\"a \\\\ b // /*\"# \\ // keep\n"));
+        assert!(output.contains("// keep"));
+        assert!(output.contains("/* keep */"));
         assert_eq!(format_source(&output).unwrap(), output);
     }
 
     #[test]
-    fn preserves_node_separator_after_a_continued_line_comment() {
-        for slashdash in ["", "/- "] {
-            let source =
-                format!("template Main {{\n{slashdash}text \"a\" \\ // keep\n\ntext \"b\"\n}}\n");
-            let output = format_source(&source).unwrap();
-            assert_eq!(
-                output,
-                format!(
-                    "template Main {{\n    {slashdash}text \"a\" \\ // keep\n\n    text \"b\"\n}}\n"
-                )
-            );
-            assert_eq!(format_source(&output).unwrap(), output);
-        }
+    fn preserves_raw_string_literals_across_formatting() {
+        let source =
+            "@fret(1)\ntemplate Main { text { value: r#\"a \\\\ b // /*\"#; color: #000000 } }\n";
+        let output = format_source(source).unwrap();
+        assert!(output.contains("r#\"a \\\\ b // /*\"#"));
+        assert_eq!(format_source(&output).unwrap(), output);
     }
 }

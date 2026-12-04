@@ -3418,7 +3418,9 @@ mod tests {
         let mut left = UiTree::new();
         let mut right = UiTree::new();
         let visible = store.path("visible");
-        let source = || parse_blueprint(r#"template Main { if "{visible}" { box; }; }"#).unwrap();
+        let source =
+            || parse_blueprint(r#"@fret(1); template Main { if (visible == true) { box } }"#)
+                .unwrap();
         let a = mount_blueprint(&mut left, &mut store, source(), "Main", None).unwrap();
         let b = mount_blueprint(&mut right, &mut store, source(), "Main", None).unwrap();
         assert!(store.trees.is_empty());

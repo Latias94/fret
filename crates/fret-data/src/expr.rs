@@ -688,9 +688,13 @@ impl CompiledExpr {
                 let (path, value) = expr.selector()?;
                 (!fallback.reads(path)).then_some((path, value))
             }
-            [Path(id), Literal(value), Eq | Ne, tail @ ..]
-            | [Literal(value), Path(id), Eq | Ne, tail @ ..]
-                if tail.is_empty() || selects(ops, *id) =>
+            [Nested(expr), JumpIfFalse(4), yes, Jump(5), no] => {
+                let (path, value) = expr.selector()?;
+                (!yes.reads(path) && !no.reads(path)).then_some((path, value))
+            }
+            [Path(id), Literal(value), op, tail @ ..]
+            | [Literal(value), Path(id), op, tail @ ..]
+                if is_equality(op) && (tail.is_empty() || selects(ops, *id)) =>
             {
                 Some((*id, ValueKey::selector_key(value).ok()?))
             }
@@ -710,6 +714,10 @@ impl CompiledExpr {
             Ok(value)
         };
     }
+}
+
+fn is_equality(op: &ExprOp) -> bool {
+    matches!(op, Eq | Ne | NativeCall(native::Intrinsic::Checked(Eq | Ne)))
 }
 
 fn selects(ops: &[ExprOp], path: PathId) -> bool {
@@ -1056,6 +1064,28 @@ mod tests {
         let expr =
             CompiledExpr::compile_expr("selected == 1 ? 0 : selected + 1", |_| path).unwrap();
         assert!(expr.selector().is_none());
+
+        let native = CompiledExpr::compile_native_expr_with_access(
+            "1 == selected ? #ffffff : #000000",
+            |_| Ok(PathAccess::whole(path)),
+        )
+        .unwrap()
+        .coerce(ValueKind::Color);
+        assert_eq!(native.selector(), Some((path, ValueKey::I64(1))));
+        assert_eq!(
+            native.evaluate(&[Null, I64(1)], None, &mut scratch, None),
+            UiValue::Color(Color::WHITE)
+        );
+        assert_eq!(
+            native.evaluate(&[Null, I64(2)], None, &mut scratch, None),
+            UiValue::Color(Color::BLACK)
+        );
+        let native_dep = CompiledExpr::compile_native_expr_with_access(
+            "selected == 1 ? 0 : selected + 1",
+            |_| Ok(PathAccess::whole(path)),
+        )
+        .unwrap();
+        assert!(native_dep.selector().is_none());
     }
 
     #[test]

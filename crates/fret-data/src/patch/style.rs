@@ -216,7 +216,7 @@ impl StyleRules {
             return;
         }
         self.conditions.sort_unstable_by_key(key);
-        let mut moves = vec![0; self.props.len()];
+        let mut moves = SmallVec::<[usize; 32]>::from_elem(0, self.props.len());
         let mut next = 0;
         for condition in &mut self.conditions {
             let end = next + condition.range.len();
@@ -314,7 +314,9 @@ impl StyleRules {
         for condition in &mut self.conditions {
             let matches = if let Some(native) = &mut condition.native {
                 let next = condition.selector.matching_tier(tag, state, runtime);
-                tier_changed |= std::mem::replace(&mut native.tier, next) != next;
+                if let Some(tier) = next {
+                    tier_changed |= native.tier.replace(tier) != Some(tier);
+                }
                 next.is_some()
             } else {
                 condition.selector.matches_dynamic(tag, state, runtime)
