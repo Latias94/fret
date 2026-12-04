@@ -30,10 +30,14 @@ Design a hostless, background-safe automation driver shared identically across `
 - **Startup-locked bounded permission manifests**:
   - Lock capability & write scope at startup (`--permission-mode inspect-only | bounded | full` + static capability manifest for `fret drive` / `fret mcp`) — enforcing `Secret` redaction, surface/store allowlists, and zero runtime privilege escalation.
 
-### Track `16b` — Pro Input, Shortcut Catalog & Keyed Table Scroll Anchors
+### Track `16b` — Pro Input, Shortcut Catalog, Keyed Table Scroll Anchors & 100k-Row Desktop A11y Anti-Freeze
 - **One-axis wheel delta folding**: Automatically fold perpendicular wheel deltas onto the active axis of single-axis `scroll_view` containers (horizontal timelines, tab strips, asset shelves) without interfering with 2D scroll containers.
 - **Unified keymap collision catalog & platform-native `Kbd`**: Merge built-in editing/navigation shortcuts with application `CommandRegistry` bindings to report deterministic chord collisions in `fret check` / DevTools, and render platform-native key legends in `Kbd`.
 - **Keyed `TableRowKey` scroll anchor stability (`kits/fret-table`)**: Preserve the first visible row and its exact intra-row pixel offset across prepend, sort, filter, and grouping mutations, with a tested deterministic fallback when the anchored key disappears.
+- **Viewport-windowed 100k-row AccessKit anti-freeze & 4-lane `A11yThrottleScheduler`**:
+  - Never materialize `> 500` skeleton stubs (preventing VoiceOver `NSArray` freezes, Linux AT-SPI D-Bus floods, and silent Windows `WM_GETOBJECT` wakeups).
+  - Stabilize virtualized A11y via: (1) logical `(ContainerSlot, LogicalItemKey)` AccessKit IDs (never recycled physical `VirtualRowPool` `NodeId`s); (2) 10–15 row overscan sentinels triggering boundary auto-scroll on `Action::Focus` / `ScrollIntoView`; (3) pinned offscreen `a11y_focused_item` + container total-count description; (4) single container `Node::transform` update during smooth scroll.
+  - Drive all AT emission through an external-`dt` 4-lane `A11yThrottleScheduler`: Lane 0 focus/discrete `0ms`; Lane 1 scroll `10Hz` + settle flush; Lane 2 telemetry default `OnFocusOnly` (`0` unfocused IPC) and progress/scrub `4Hz` or `5%` step + exact commit/cancel flush; Lane 3 single hidden `LivePoliteSummary` (`1000ms` collapse, `400ms` assertive) instead of per-row `Live::Polite`.
 
 ### Track `16c` — Real Cross-OS Visual/DPI Verification & Cross-Framework Benchmark Matrix
 - **Cross-OS real-host verification**:
@@ -49,6 +53,6 @@ Design a hostless, background-safe automation driver shared identically across `
 
 - `fret drive` / `.fret-test` / `fret mcp` pass end-to-end observation + Action Ladder + `StaleCapture` rejection + `Secret`-redaction + startup-locked permission-manifest tests with zero overhead in core crates.
 - Structured routing telemetry (`blockedBy`, `moved_target`, `clipped_target`), motion settlement (`settled`, `reasons`), and deterministic work-count budgets are verified against real App, Studio, and HUD scenarios.
-- Single-axis wheel folding, keymap collision detection, and `TableRowKey` prepend/sort/group anchor retention pass deterministic unit and stateful fuzz tests.
+- Single-axis wheel folding, keymap collision detection, `TableRowKey` prepend/sort/group anchor retention, and 100k-row viewport-windowed AccessKit + 4-lane `A11yThrottleScheduler` (`< 0.5ms` sync peak, zero `>500`-stub freeze) pass deterministic unit and stateful fuzz tests.
 - Real cross-OS glyph/DPI comparison receipts and reproducible cross-framework benchmark results are recorded in `benches/fret-bench/RESULTS.md`.
 - All [shared plan checks](README.md#shared-non-negotiable-invariants-every-plan) pass 100%.

@@ -21,17 +21,22 @@ Eliminate `fret-host`'s structural bloat and unconditional GPU linkage, decouple
 - **Decompose monolithic host modules**:
   - Split `crates/fret-host/src/session/window.rs` (1,200+ lines) and `driver/drag.rs` (700+ lines) into focused cohesive modules (`presenter`, `ime`, `clipboard`, `window_seam`, `multiview_driver`) separated behind an explicit internal `PlatformWindowSeam` trait so future windowing backend swaps or a custom `winit` fork never leak through session orchestration.
 
-### Track `17b` — Full Native OS Multi-Viewport Plumbing (`dockspace` + `winit` Native Seam)
+### Track `17b` — Full Native OS Multi-Viewport Plumbing (`dockspace` + `winit` Native Seam) & Native Popups
 - Wire `dockspace::host::native` (`NativeEffectOutbox`, `NativeWindowRequest`, `DockspaceClosePlan`, quiescence & recovery targets) to the dedicated `winit` fork / `dockspace_winit` native-host seam when prioritized:
+  - Explicit `SurfaceId` / `WindowId` split sharing one `wgpu::Device`, `GlyphAtlas`, and `TextSystem` across all host windows with zero cross-window asset duplication.
+  - Distinguish `TransientChild` native popups (menus/tooltips/selects that extend outside main-window chrome) from `IndependentHost` torn-off dock windows, backed by a per-window `HitTestCache`.
   - Cross-window z-order occlusion proofs (`PointerClearance::Unobstructed` / `Obstructed` — eliminating `Unknown` fallback on supported platforms).
-  - Reliable cross-window pointer passthrough and live outer-window drag moves without cursor/focus thrash.
-  - Global cursor tracking across 100%, 125%, 150%, and 200% mixed-DPI monitors on macOS, Windows, X11, and Wayland.
+  - Reliable cross-window pointer passthrough, ghost tear-off preview during outer-window drag moves without cursor/focus thrash, and atomic cross-window state/draft transfer.
+  - Physical OS global cursor tracking across 100%, 125%, 150%, and 200% mixed-DPI monitors on macOS, Windows, X11, and Wayland.
   - Wayland post-map fractional-scale synchronization and exact IME candidate rect + focus + first-frame preservation across tear-out and dock-back moves.
   - Persistent multi-window workspace restore & monitor-clamp recovery across disconnected displays.
 
-### Track `17c` — Mobile / Tablet Keyboard Occlusion & Rotation
-- Provide a clean host recipe injecting virtual keyboard occlusion insets and orientation changes directly into `SurfaceMapping` safe-area geometry.
-- Verify keyboard show/hide and 90-degree rotation during active IME preedit: zero preedit corruption, immediate reflow, and automatic scroll-into-view of the focused text input.
+### Track `17c` — Mobile / Tablet Keyboard Occlusion & WebGPU / WASM Browser Host Synchronization
+- **Mobile / tablet keyboard occlusion & rotation**: Provide a clean host recipe injecting virtual keyboard occlusion insets and orientation changes directly into `SurfaceMapping` safe-area geometry; verify keyboard show/hide and 90-degree rotation during active IME preedit (zero preedit corruption, immediate reflow, automatic scroll-into-view of the focused text input).
+- **WebGPU / WASM browser host (`fret-web` synchronization guardrails)**:
+  - **IME proxy**: Transparent `position: fixed` `textarea` placed at CSS logical caret rect (no `dpr` multiply, includes `visualViewport`, iOS `font-size: 16px` anti-zoom); synchronous `fret.hit_test` inside `pointerdown` to call `preventDefault() + focus({ preventScroll: true })` solely on text targets; 64-grapheme surrounding mirror + Safari `compositionend` trailing-Enter swallow lock; printable chars ingested solely from `beforeinput` / `input` / `composition*` (never `keydown`).
+  - **Dual-track Clipboard**: Native DOM `copy` / `paste` / `cut` events for keyboard shortcuts (zero browser permission prompt) + synchronous single-step Fret dispatch inside `pointerup` / `keydown` while `navigator.userActivation.isActive` holds.
+  - **Lazy ARIA Shadow DOM**: Zero DOM nodes materialized until `Tab` / assistive sentinel focus; real CSS `translate3d` geometry with `pointer-events: none` for mobile touch-explore; `is_reconciling_focus` re-entrancy guard merging TextField ARIA onto the IME `textarea`; stable `(container_id, stable_item_key)` virtual DOM rows.
 
 ---
 
@@ -40,5 +45,5 @@ Eliminate `fret-host`'s structural bloat and unconditional GPU linkage, decouple
 - `examples/settings-starter` built with `--no-default-features --features backend-cpu` has zero `wgpu`/`naga` crates in its resolved `cargo metadata` graph and demonstrates measurable stripped binary reduction recorded in `benches/fret-bench/RESULTS.md`.
 - `fret-host` windowing logic is isolated behind `PlatformWindowSeam` with zero monolithic >600-line orchestration files.
 - Native multiview tear-out, dock-back, mixed-DPI drag, close/defer/cancel/recovery, and cross-window IME handoff pass automated harness tests and real-window physical checks on macOS (`macbook`), Windows, and Wayland.
-- Mobile keyboard occlusion and rotation tests pass with active IME preedit preserved and focused caret kept inside the unobscured viewport.
+- Mobile keyboard occlusion/rotation tests and WebGPU/WASM browser host IME/clipboard/lazy-ARIA tests pass with active IME preedit preserved, Safari `compositionend` trailing-Enter guarded, and focused caret kept inside the unobscured viewport.
 - All [shared plan checks](README.md#shared-non-negotiable-invariants-every-plan) pass 100%.

@@ -22,7 +22,7 @@ flowchart TD
   P10 --> P12["12 State-Machine Hardening, Stateful Oracle Fuzzing & Cookbook<br/>(Parallel alongside 11)"]
   P11 --> P13["13 Kernel Projection & Presence, fret-base Exemplar & 6-Family Audits<br/>(Gate 13a -> 13b -> 6 Parallel Family Tracks)"]
   P12 --> P13
-  P13 --> P14["14 Component Library Expansion, Vertical Studio Suites, Catalog & Skin DX<br/>(14a -> Parallel 14b | 14c | 14d)"]
+  P13 --> P14["14 Component Library Expansion, Vertical Studio & Game Suites, Catalog & Skin DX<br/>(14a -> Hardening -> Parallel 14b | 14c | 14d | 14e)"]
   P14 --> P15["15 Embedded 3D Engine & Game Runtime Production Depth<br/>(Parallel 15a | 15b | 15c)"]
   P14 --> P16["16 Deterministic Driver (fret drive), Pro Input & Cross-OS Benchmarks<br/>(Parallel 16a | 16b | 16c)"]
   P14 --> P17["17 fret-host Modularity, Native OS Multiview & Mobile Ergonomics<br/>(17a -> 17b | 17c)"]
@@ -49,7 +49,7 @@ flowchart TD
 | **11** | [11-dx-lsp-ai-loop-open-registry-and-narrative.md](./11-dx-lsp-ai-loop-open-registry-and-narrative.md) | P1 | `11a` → `11b` → `11c` | Done | ADR-0003, ADR-0005, ADR-0010, ADR-0024, ADR-0025 |
 | **12** | [12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md](./12-state-machine-hardening-fuzzing-and-escape-hatch-cookbook.md) | P1 | `12a` → `12b`, alongside Plan 11 | Done | ADR-0001, ADR-0005, ADR-0011, ADR-0013, ADR-0014, ADR-0017, ADR-0018, ADR-0022 |
 | **13** | [13-kernel-projection-presence-base-exemplar-and-family-audits.md](./13-kernel-projection-presence-base-exemplar-and-family-audits.md) | P1 | `13a` → `13b` → 6 parallel family audits (`13c`) | Done | ADR-0004, ADR-0006, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0018, ADR-0019 |
-| **14** | [14-component-library-expansion-vertical-suites-catalog-and-dx.md](./14-component-library-expansion-vertical-suites-catalog-and-dx.md) | P1 | `14a` → Parallel (`14b` \| `14c` \| `14d`) | In Progress | ADR-0001, ADR-0002, ADR-0007, ADR-0012, ADR-0024, ADR-0025 |
+| **14** | [14-component-library-expansion-vertical-suites-catalog-and-dx.md](./14-component-library-expansion-vertical-suites-catalog-and-dx.md) | P1 | `14a` → UI Hardening → Parallel (`14b` \| `14c` \| `14d` \| `14e`) | In Progress | ADR-0001, ADR-0002, ADR-0007, ADR-0012, ADR-0024, ADR-0025 |
 | **15** | [15-embedded-3d-engine-and-game-runtime-production-depth.md](./15-embedded-3d-engine-and-game-runtime-production-depth.md) | P1 | Parallel (`15a` \| `15b` \| `15c`) | Planned | ADR-0001, ADR-0009, ADR-0016, ADR-0018, ADR-0022, ADR-0023 |
 | **16** | [16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md](./16-deterministic-driver-pro-input-and-cross-platform-benchmarks.md) | P1 | Parallel (`16a` \| `16b` \| `16c`) | Planned | ADR-0014, ADR-0017, ADR-0018, ADR-0023, ADR-0024 |
 | **17** | [17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md](./17-fret-host-modularity-native-multiview-and-mobile-ergonomics.md) | P2 | `17a` → (`17b` \| `17c`) | Planned | ADR-0001, ADR-0002, ADR-0018, ADR-0021 |
@@ -63,12 +63,12 @@ flowchart TD
 - **Plan 12 (Done).** `12a` Kernel, GPU, and host hardening plus the cookbook (Done) → `12b` Stateful
   oracle fuzzer and dual-tier goldens (Done).
 - **Plan 13 (Done).** `13a` Kernel projection, unified Presence, LayerStack graph & multimodal normalization (Done) → `13b` `fret-base` canonical exemplar & public authoring seam (Done) → `13c` 6 parallel family reference audits & official skin convergence (Done).
-- **Plan 14 (In Progress).** `14a` Retire `fret-dock` for `dockspace` + `kits/fret-dockspace`, Studio pillars hardening, quick-win registry additions, HUD recipes, single-source stories & canonical `fret-lock.json` (In Progress) → parallel `14b` (`fret-base` extensions, `kits/fret-datetime` on `jiff`, theme/skin DX) | `14c` (`kits/fret-graph` & `kits/fret-timeline`) | `14d` (Browser Playground & transactional `fret diff`/`fret upgrade`).
+- **Plan 14 (In Progress).** `14a` Retire `fret-dock` for `dockspace` + `kits/fret-dockspace`, Studio pillars hardening, quick-win registry additions, HUD recipes, single-source stories & canonical `fret-lock.json` (In Progress) → Post-Cutover UI Visual, Interaction & Base FSM Hardening Gate → parallel `14b` (`fret-base` extensions, `kits/fret-datetime` on `jiff`, theme/skin DX) | `14c` (`kits/fret-graph` & `kits/fret-timeline`) | `14d` (Browser Playground, Native CST transactional `fret diff`/`fret upgrade` & Zero-Prior AI Tooling) | `14e` (Game UI Mechanics Kit `kits/fret-game` & Tactical Whitebox Registry `@fret-ui/game`).
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 
 1. **Hostless layering**: Hostless crates never depend on `wgpu`, `winit`, `accesskit`, OS windowing SDKs, or any game engine; every new workspace crate registers its allowed/forbidden dependency edges in `tools/check_boundaries.py`.
-2. **Shader & safety discipline**: Every built-in `.wgsl` file in `crates/fret-wgpu` is registered in `BUILTIN_WGSL_MANIFEST` (`tools/check_boundaries.py`, ADR-0002 / ADR-0022: lazy optional pipelines, universal primitives only), `unsafe_code = "forbid"` workspace-wide, zero UI/RSX proc-macros in runtime crates.
+2. **Shader & safety discipline**: Built-in `.wgsl` modules in `crates/fret-wgpu` are modularized cleanly by responsibility (no arbitrary shader-count cap; build-time `.wesl` compiling to standard WGSL supported) and registered in `BUILTIN_WGSL_MANIFEST` (`tools/check_boundaries.py`, ADR-0002 / ADR-0022: lazy optional pipelines, universal primitives only); `unsafe_code = "forbid"` workspace-wide, zero UI/RSX proc-macros in runtime crates.
 3. **Binary, memory & steady-frame budgets**: `size_of::<DrawCmd>() <= 64`, `size_of::<NodeKind>() <= 48`, `GpuClip == 112 B`, `QuadInstance <= 64 B`, `GlyphInstance <= 48 B`, `authored_tree_heap <= 8.35 MB` pre-layout / `<= 8.60 MB` post-layout, warmed `B1` (`0` allocs, `<= 2` draws), warmed `B3` (`0` allocs).
 4. **Deterministic clocks & WASM readiness**: Zero `Instant::now()`, `SystemTime::now()`, or `std::fs` in hostless or GPU crates; all hostless + `fret-wgpu` crates compile for `wasm32-unknown-unknown`.
 5. **Mandatory verification before committing locally on `main`**:

@@ -18,21 +18,24 @@ Lock down Fret's public Rust APIs, `.fret` grammar/ABI, and `DrawList` binary la
 ### Track `19a` — Public API Surface Audit, `compile_fail` Boundary Guards & Safety Sign-Off
 - Audit every `pub` type, trait, method, and re-export across `fret-render`, `fret-core`, `fret-data`, `fret-base`, `fret-wgpu`, `fret-cpu`, `fret-canvas`, `fret-inspector`, `fret-devtools`, `fret-a11y`, and `fret-host`.
 - Demote accidental internal exports to `pub(crate)` / private, add `#[non_exhaustive]` on evolving enums/structs, enforce `#![warn(missing_docs)]` on public core crates, and add **`compile_fail` boundary contract doctests** (mirroring `dockspace::public_boundary_contracts`) ensuring internal reducers, patch internals, and private arena details stay inaccessible under all feature combinations.
-- Complete a human-verified line-by-line core audit confirming `#![forbid(unsafe_code)]`, ABI layout tests (`DrawList`, `QuadInstance`, `GlyphInstance`, `GpuClip`), and `.fret` KDL v2 grammar stability.
+- Complete a human-verified line-by-line core audit confirming `#![forbid(unsafe_code)]`, ABI layout tests (`DrawList`, `QuadInstance`, `GlyphInstance`, `GpuClip`), and Native `.fret` grammar/CST stability.
 
-### Track `19b` — Optional Typed Action Payload Schemas (`fret-bindgen` + `fret-lsp`)
-- Allow `.fret` files to declare optional static payload schemas for named `Action`s.
-- Validate statically known `arg` shapes at compile time in `fret-data` / `fret-tooling` / `fret-lsp`, and generate strongly-typed zero-overhead Rust decoders and dispatch enums in `kits/fret-bindgen` while keeping the underlying runtime `UiValue` ABI 100% compatible with dynamic hosts.
+### Track `19b` — Typed Action Wire Envelopes & Bindgen Decoders (`fret-bindgen` + `fret-lsp`)
+- Harden Native `.fret` typed `action` declarations and the exact `ActionWireEnvelope` contract (`NoPayload` vs `Payload(Null)` vs `Payload(value)` + `{"$u64": "..."}` exact unsigned wire encoding) end-to-end across `fret-data`, `fret-tooling`, `fret-lsp`, and `kits/fret-bindgen`.
+- Generate strongly-typed zero-overhead Rust decoders and dispatch enums in `kits/fret-bindgen` while preserving 100% dynamic `UiValue` host interoperability and identifier collision diagnostics.
 
-### Track `19c` — External Tier-1 Engine Bridges & Real Downstream Integration Receipt
+### Track `19c` — Non-`wgpu` C ABI (`fret-ffi`) & External Downstream Ecosystem Bridges
+- **Non-`wgpu` engine embedding (`fret-ffi` thin C ABI over DX12 / Vulkan / RDG)**:
+  - Expose a stateless 4-slice `FretRenderPacket` (zero OOP callbacks, RenderGraph Setup/Execute friendly): (1) shelf-merged `FretAtlasOp[]` with DX12 256-byte aligned `row_pitch` staging bytes; (2) `FretTransientDesc[]` with `[first_pass_idx, last_pass_idx]` aliasing lifetimes; (3) flat `FretPassDesc[]` separating `FRET_PASS_COPY_RECT` outside `FRET_PASS_GRAPHICS` + in-pass `FRET_CMD_HOST_RENDER_SLOT` 3D sandwich; (4) single `instance_ssbo` + build-time `naga` cross-compiled HLSL/SPIR-V/MSL module headers.
+  - Expose 3-channel 120Hz zero-copy FFI sync: Channel A `#[repr(C)]` shared telemetry + SIMD cache-line diff + `0.05px` deadzone writing `Transform2d` directly (bypassing Taffy); Channel B windowed virtual-row pull (`pull_virtual_rows`); Channel C binary TLV patch tape + 3-tier strings (`SymbolId(u32)` / Fret-formatted numbers / `simdutf8` + 64-bit hash short-circuit + `FrameStringArena`) + zero-alloc `Vec<FretActionPod>` + `action_str_tape`.
 - **Separate-repo `fret-bevy` bridge**: Build in an external repository depending strictly downward on Fret's public crates — sharing Bevy's `wgpu::Device`, `wgpu::Queue`, and HDR/MSAA targets with zero readback, bridging asset hot reload and reflection, and publishing an explicit adjacent-`wgpu` compatibility matrix.
-- **Public downstream trial & upgrade receipt**: Integrate Fret into a real non-trivial downstream application/workbench (outside Fret's repo), exercising first embed, custom controls, asset hot reload, `fret drive` verification, and a transactional `fret upgrade` — publishing an honest engineering receipt of every friction point discovered and folding fixes back into Fret.
+- **Public downstream trial & upgrade receipt**: Integrate Fret into a real non-trivial downstream application/workbench (outside Fret's repo), exercising first embed, custom controls, asset hot reload, `fret drive` verification, and a transactional Native CST `fret upgrade` — publishing an honest engineering receipt of every friction point discovered and folding fixes back into Fret.
 
 ---
 
 ## 2. Mandatory Acceptance Criteria
 
 - Every public core crate passes `#![warn(missing_docs)]`, `compile_fail` internal-boundary tests across `--all-features`, and static `DrawList` / POD ABI layout verification.
-- Optional Action Payload Schemas pass compile-time mismatch diagnostics in `fret check` / `fret-lsp`, round-trip `fret-bindgen` typed decode tests, and dynamic `UiValue` interoperability tests.
-- External `fret-bevy` bridge and real downstream integration receipt demonstrate clean downward-only dependency usage with zero private internals required.
+- Typed `ActionWireEnvelope` schemas pass compile-time mismatch diagnostics in `fret check` / `fret-lsp`, round-trip `fret-bindgen` typed decode tests (including `NoPayload`, `Payload(Null)`, and `u64`), and dynamic `UiValue` interoperability tests.
+- `fret-ffi` stateless `FretRenderPacket` & 3-channel 120Hz sync ABI pass C-header layout, DX12 256B row-pitch alignment, and zero-alloc telemetry tests; external `fret-bevy` bridge and real downstream integration receipt demonstrate clean downward-only dependency usage with zero private internals required.
 - All [shared plan checks](README.md#shared-non-negotiable-invariants-every-plan) and full `--locked` packaging smoke pass 100%.
