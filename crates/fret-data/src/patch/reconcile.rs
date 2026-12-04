@@ -24,9 +24,11 @@ use super::instances::{InstanceId, Instances};
 use super::semantics::{self, LinkIndex, SemanticProperty};
 use super::style::{self, find_prop, kind, patch_style_binding, selector_state};
 use super::theme_scope::ThemeScope;
+use super::virtual_adapter::{ViewportOwner, VirtualOccupancy};
 use super::{
     CompiledModule, CustomTagSpec, Desired, MountDelta, MountOptions, MountOwnership, MountedNode,
-    Property, PropertyValue, ThemeStack, canonical_property,
+    Property, PropertyValue, ThemeStack, VirtualAdapterError, VirtualAdapterSnapshot,
+    VirtualAdapters, VirtualRowLease, canonical_property,
 };
 use crate::asset::{ResourceStatus, binding_uri, texture_resolution};
 use crate::blueprint::{
@@ -336,6 +338,10 @@ data_records! {
         exit_paint: FxHashSet<NodeId>,
         deferred_presence: FxHashSet<NodeId>,
         dormant_children: FxHashSet<NodeId>,
+        virtual_adapters: VirtualAdapters,
+        virtual_viewports: FxHashMap<NodeId, (NodeId, ViewportOwner)>,
+        virtual_rows: FxHashMap<NodeId, VirtualOccupancy>,
+        virtual_dirty: bool,
     }
 }
 
@@ -699,6 +705,44 @@ impl MountedBlueprint {
         self.flush_with_presence(tree, store, |_, _, _, _| {})
     }
 
+    /// Stages an adapter revision for the next reconcile.
+    pub fn set_virtual_adapter(
+        &mut self,
+        id: impl Into<SmolStr>,
+        snapshot: VirtualAdapterSnapshot,
+    ) -> std::result::Result<(), VirtualAdapterError> {
+        self.virtual_adapters.insert(id, snapshot)?;
+        self.virtual_dirty = true;
+        Ok(())
+    }
+
+    /// Stages detachment. An active site must select another owner before this can publish.
+    pub fn remove_virtual_adapter(&mut self, id: &str) -> bool {
+        let changed = self.virtual_adapters.remove(id);
+        self.virtual_dirty |= changed;
+        changed
+    }
+
+    /// Returns the snapshot last published for an active host viewport.
+    pub fn virtual_viewport_snapshot(&self, viewport: NodeId) -> Option<&VirtualAdapterSnapshot> {
+        self.is_live_node(viewport).then_some(())?;
+        self.virtual_viewports.get(&viewport)?.1.snapshot.as_ref()
+    }
+
+    /// Captures the logical occupant of an authored virtual row before a deferred operation.
+    pub fn virtual_row_lease(&self, tree: &UiTree, root: NodeId) -> Option<VirtualRowLease> {
+        let occupancy = self.virtual_rows.get(&root)?;
+        (tree.id() == self.tree
+            && tree.parent(root) == Some(occupancy.parent)
+            && self.is_live_node(root))
+        .then_some(occupancy.lease)
+    }
+
+    /// Checks the captured occupant immediately before routing a deferred operation.
+    pub fn accepts_virtual_row_lease(&self, tree: &UiTree, lease: VirtualRowLease) -> bool {
+        self.virtual_row_lease(tree, lease.0) == Some(lease)
+    }
+
     /// Delivers changed presence ports before ordinary bindings can replace a closing layer's paint.
     pub fn flush_with_presence(
         &mut self,
@@ -946,12 +990,13 @@ impl MountedBlueprint {
                         &self.themes,
                         (self.tree, self.surface),
                     );
-                    let rules = expansion.style_properties(
+                    let mut rules = expansion.style_properties(
                         &node.tag,
                         node.span.file_id,
                         &state,
                         Some((tree, id)),
                     )?;
+                    rules.keep_attached(&node.rules, &node.tag, &state, Some((tree, id)));
                     expansion.finish_theme_tokens(&[])?;
                     expansion
                         .store
@@ -1049,12 +1094,20 @@ impl MountedBlueprint {
                 id,
                 values.iter().filter_map(|(name, value)| {
                     let key = context_slot_key(name)?;
-                    let value = if *value == UiValue::Null {
+                    let masked = self
+                        .program
+                        .source
+                        .native
+                        .then(|| key.strip_prefix("@mask:"))
+                        .flatten();
+                    let value = if masked.is_some()
+                        || !self.program.source.native && *value == UiValue::Null
+                    {
                         ContextSlotValue::Mask
                     } else {
                         ContextSlotValue::Value(value.clone())
                     };
-                    Some((key.into(), value))
+                    Some((masked.unwrap_or(key).into(), value))
                 }),
                 Arc::downgrade(&self.lifetime),
             );
@@ -1410,11 +1463,14 @@ impl MountedBlueprint {
             });
             if !self.nodes.is_empty() && program.sandbox.is_none()
                 && self.program.sandbox.is_none() && !program.style_links() && !self.program.style_links()
+                && !self.virtual_dirty
                 && !store.mount_changes(self.token).is_some_and(|changes| changes.structural_dirty)
             {
                 let theme_only = themes.is_some() && replacement.is_none() && program.sites.is_none()
                     && !store.has_structural_reads(self.token) && store.mount_sources_mut(self.token).scoped_tokens.is_empty();
-                if presence.is_none() && (style_spans.is_some() || theme_only) {
+                if presence.is_none() && !program.source.native && !self.program.source.native
+                    && (style_spans.is_some() || theme_only)
+                {
                     return self.apply_styles(tree, store, replacement.map(|(program, _)| program), themes, style_spans);
                 }
             }
@@ -1434,6 +1490,7 @@ impl MountedBlueprint {
                 let tokens = (themes.is_some() || replacement.is_some())
                     .then(|| program.install_tokens(next_themes, store, namespace, &sources.tokens)).transpose()?;
                 let mut expansion = Expansion::new(program, store, namespace, next_themes, (self.tree, self.surface));
+                expansion.virtual_adapters = Some(&self.virtual_adapters);
                 expansion.rtl = expansion.store.locale_direction().unwrap_or_else(|| tree.root_direction()).is_rtl();
                 let no_writes = FxHashSet::default();
                 let writes = if reset_state {
@@ -1452,7 +1509,7 @@ impl MountedBlueprint {
                 } else {
                     expansion.store.settle(definitions.as_ref().map(|defs| &defs.computed))?
                 };
-                let structural = reset_state || replacement.is_some() || completed_deferred
+                let structural = reset_state || replacement.is_some() || completed_deferred || self.virtual_dirty
                     || expansion.store.mount_changes(self.token).is_some_and(|changes| changes.structural_dirty)
                     || expansion.store.has_staged_structural_changes(self.token);
                 let mut rebuild = structural || presence.is_none() && themes.is_none() || themes.is_some() && style_rebuild;
@@ -1473,8 +1530,9 @@ impl MountedBlueprint {
                         expansion.instances.set_owner(instance, &self.template);
                         expansion.previous_instances = Some(&self.instances);
                     }
-                    let nodes = expansion.root_children(root, template)?;
+                    let nodes = expansion.root_children(root, template, &self.template)?;
                     super::validation::validate_candidate_parts(program, &nodes)?;
+                    self.preflight_virtual_owners(tree)?;
                     let retired_tokens: Vec<_> = sources.scoped_tokens
                         .difference(&expansion.scoped_tokens)
                         .copied()
@@ -1521,6 +1579,8 @@ impl MountedBlueprint {
                 self.node_instances.remove(id);
                 self.exit_paint.remove(&id);
                 self.dormant_children.remove(&id);
+                self.virtual_viewports.remove(&id);
+                self.virtual_rows.remove(&id);
                 false
             });
             let mut resets = SessionResets {
@@ -1531,7 +1591,8 @@ impl MountedBlueprint {
                 links.begin_rebuild();
             }
             let candidate = Arc::clone(program);
-            self.reconcile(tree, store, self.root, (&candidate, desired), false, &mut resets)?;
+            self.reconcile(tree, store, self.root, (&candidate, desired), (false, false), &mut resets)?;
+            self.virtual_dirty = false;
             if let Some(keymap) = keymap {
                 tree.install_owned_keymap(self.root, keymap, Arc::downgrade(&self.lifetime));
             }
@@ -1604,12 +1665,13 @@ impl MountedBlueprint {
                     (node.max_string_bytes, Some((tree.id(), id))),
                     &mut next,
                 );
-                let rules = expansion.style_properties(
+                let mut rules = expansion.style_properties(
                     &node.tag,
                     node.span.file_id,
                     &next,
                     Some((tree, id)),
                 )?;
+                rules.keep_attached(&node.rules, &node.tag, &next, Some((tree, id)));
                 if node.style != next
                     || node.rules != rules
                     || node
@@ -1657,7 +1719,9 @@ impl MountedBlueprint {
             for (id, node) in &mut self.nodes {
                 if let Some(&span) = spans.get(&node.span) {
                     node.span = span;
-                    if let Ok(mut node) = tree.node_mut(id) {
+                    if (!self.program.source.native || tree.authored_semantics(id).is_some())
+                        && let Ok(mut node) = tree.node_mut(id)
+                    {
                         node.set_source_span(span);
                     }
                 }
@@ -1711,13 +1775,46 @@ impl MountedBlueprint {
         Ok(self.flush_changes(tree, store, derived))
     }
 
+    fn preflight_virtual_owners(&self, tree: &UiTree) -> Result<()> {
+        let span = Span::default();
+        for (&viewport, (parent, owner)) in &self.virtual_viewports {
+            span.ensure(
+                tree.parent(viewport) == Some(*parent),
+                "virtual viewport is detached from its owner",
+            )?;
+            if !owner.is_adapter() {
+                span.ensure(
+                    tree.children(viewport)
+                        .iter()
+                        .all(|node| self.nodes.contains_key(*node)),
+                    "host rows attached to an authored viewport",
+                )?;
+            }
+        }
+        for (&row, occupancy) in &self.virtual_rows {
+            span.ensure(
+                tree.parent(row) == Some(occupancy.parent),
+                "virtual row is detached from its owner",
+            )?;
+            let mut pending = SmallVec::<[NodeId; 16]>::from_slice(tree.children(row));
+            while let Some(node) = pending.pop() {
+                span.ensure(
+                    self.nodes.contains_key(node),
+                    "virtual row contains a host child without a reset contract",
+                )?;
+                pending.extend_from_slice(tree.children(node));
+            }
+        }
+        Ok(())
+    }
+
     fn reconcile(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
         parent: NodeId,
         (program, desired): (&Arc<CompiledModule>, Vec<Desired>),
-        ancestor_reset: bool,
+        (ancestor_reset, virtual_subtree): (bool, bool),
         resets: &mut SessionResets,
     ) -> std::result::Result<(), PatchError> {
         tree.kind(parent).ok_or(PatchError::MissingNode(parent))?;
@@ -1742,13 +1839,47 @@ impl MountedBlueprint {
             .skip(prefix)
             .map(|(index, &id)| (self.nodes[id].identity.clone(), index))
             .collect();
+        let mut recycled = FxHashMap::<_, SmallVec<[usize; 4]>>::default();
+        if !self.virtual_rows.is_empty() && old.iter().any(|id| self.virtual_rows.contains_key(id))
+        {
+            let wanted: FxHashSet<_> = desired
+                .iter()
+                .filter_map(|item| item.virtual_row.as_deref())
+                .collect();
+            for (index, &id) in old.iter().enumerate().rev() {
+                if let Some(occupancy) = self.virtual_rows.get(&id)
+                    && occupancy.row.fixed
+                    && !wanted.contains(occupancy.row.as_ref())
+                {
+                    recycled
+                        .entry(occupancy.row.slot_class())
+                        .or_default()
+                        .push(index);
+                }
+            }
+        }
         let mut next = SmallVec::<[NodeId; 16]>::with_capacity(desired.len());
         for (index, mut item) in desired.into_iter().enumerate() {
             let mut node = item.node;
-            let previous = (index < prefix)
+            let mut previous = (index < prefix)
                 .then_some(index)
                 .or_else(|| keys.remove(&node.identity))
-                .filter(|&i| self.nodes[old[i]].tag != "host_slot" || node.tag == "host_slot");
+                .filter(|&i| {
+                    self.nodes
+                        .get(old[i])
+                        .is_some_and(|old| old.tag != "host_slot" || node.tag == "host_slot")
+                });
+            let mut recycled_slot = false;
+            if previous.is_none()
+                && let Some(row) = &item.virtual_row
+                && row.fixed
+                && let Some(slots) = recycled.get_mut(&row.slot_class())
+            {
+                previous = slots
+                    .pop()
+                    .filter(|&slot| self.nodes[old[slot]].tag == node.tag);
+                recycled_slot = previous.is_some();
+            }
             let spawned = previous.is_none();
             let mut reset = false;
             let id = if let Some(index) = previous {
@@ -1757,12 +1888,21 @@ impl MountedBlueprint {
                 if resumed {
                     tree.cancel_exit(id);
                 }
-                reset = self.nodes[id].session_compatibility(
-                    &node,
-                    ancestor_reset,
-                    item.positional,
-                    resets,
-                ) == SessionCompatibility::Reset
+                if recycled_slot {
+                    self.retire_virtual_children(tree, store, &[id]);
+                    tree.rotate_semantic_ids(id);
+                    if node.identity.ordinal.is_none() {
+                        let key = node.identity.key.clone();
+                        tree.node_mut(id).and_then(|mut node| node.set_key(key))?;
+                    }
+                }
+                reset = recycled_slot
+                    || self.nodes[id].session_compatibility(
+                        &node,
+                        ancestor_reset,
+                        item.positional,
+                        resets,
+                    ) == SessionCompatibility::Reset
                     || resumed;
                 if reset {
                     let focused: SmallVec<[_; 1]> = tree
@@ -1793,6 +1933,35 @@ impl MountedBlueprint {
                 }
                 id
             };
+            if let Some(row) = item.virtual_row.take() {
+                let lease = self
+                    .virtual_rows
+                    .get(&id)
+                    .filter(|occupancy| occupancy.row == row)
+                    .map_or_else(
+                        || VirtualRowLease(id, next_id()),
+                        |occupancy| occupancy.lease,
+                    );
+                self.virtual_rows
+                    .insert(id, VirtualOccupancy { parent, row, lease });
+            } else if !self.virtual_rows.is_empty() {
+                self.virtual_rows.remove(&id);
+            }
+            let previous_owner = self.virtual_viewports.get(&id).map(|(_, owner)| owner);
+            let replaced_owner = previous_owner != item.virtual_viewport.as_ref();
+            if let Some(owner) = item.virtual_viewport.take() {
+                self.virtual_viewports.insert(id, (parent, owner));
+            } else if !self.virtual_viewports.is_empty() {
+                self.virtual_viewports.remove(&id);
+            }
+            if replaced_owner && !spawned {
+                let roots = SmallVec::<[NodeId; 8]>::from_slice(tree.children(id));
+                self.retire_virtual_children(tree, store, &roots);
+                for root in roots {
+                    self.remove(tree, store, root);
+                }
+                resets.nodes.insert(id);
+            }
             let was_exiting = self.exit_paint.remove(&id);
             if was_exiting {
                 store.mount_changes_mut(self.token).part_changed(id);
@@ -1852,6 +2021,8 @@ impl MountedBlueprint {
                 }
                 reset
                     || retagged
+                    || old.host_container != node.host_container
+                    || replaced_owner
                     || old.button_container != node.button_container
                     || old.presence != node.presence
                     || old.text_selectable != node.text_selectable
@@ -1894,7 +2065,9 @@ impl MountedBlueprint {
             {
                 store.mount_changes_mut(self.token).queue_configuration(id);
             }
-            if let Ok(mut target) = tree.node_mut(id) {
+            if (!self.program.source.native || tree.authored_semantics(id).is_some())
+                && let Ok(mut target) = tree.node_mut(id)
+            {
                 target.set_source_span(node.span);
             }
             if writes_changed {
@@ -1920,12 +2093,26 @@ impl MountedBlueprint {
             {
                 self.deferred_presence.insert(id);
             } else {
-                self.reconcile(tree, store, id, (program, children), reset, resets)?;
+                let virtual_subtree = virtual_subtree || self.virtual_rows.contains_key(&id);
+                self.reconcile(
+                    tree,
+                    store,
+                    id,
+                    (program, children),
+                    (reset, virtual_subtree),
+                    resets,
+                )?;
             }
             next.push(id);
         }
         for id in old.into_iter().filter(|id| *id != NodeId::default()) {
-            if self.exiting.contains(&id) {
+            if virtual_subtree
+                || self.virtual_rows.contains_key(&id)
+                || self.virtual_viewports.contains_key(&id)
+            {
+                self.retire_virtual_children(tree, store, &[id]);
+                self.remove(tree, store, id);
+            } else if self.exiting.contains(&id) {
                 next.push(id);
             } else if tree.start_branch_exit(id) {
                 self.exiting.insert(id);
@@ -1939,16 +2126,17 @@ impl MountedBlueprint {
             let authored = |id| self.nodes.contains_key(id);
             let children = tree.children(parent).iter().copied();
             if self.is_host_container(parent) {
+                let mut merged = SmallVec::<[NodeId; 16]>::new();
                 let mut updated = next.into_iter();
-                next = children
-                    .map(|id| {
-                        if authored(id) {
-                            updated.next().ok_or(PatchError::MissingNode(id))
-                        } else {
-                            Ok(id)
-                        }
-                    })
-                    .collect::<std::result::Result<_, _>>()?;
+                for id in children {
+                    if authored(id) {
+                        merged.extend(updated.next());
+                    } else {
+                        merged.push(id);
+                    }
+                }
+                merged.extend(updated);
+                next = merged;
             } else {
                 next.extend(children.filter(|&id| !authored(id)));
             }
@@ -1964,6 +2152,21 @@ impl MountedBlueprint {
             tree.reorder_children(parent, &next)?;
         }
         Ok(())
+    }
+
+    fn retire_virtual_children(&self, tree: &mut UiTree, store: &mut DataStore, roots: &[NodeId]) {
+        if roots.is_empty() {
+            return;
+        }
+        tree.reset_interactive_subtrees(roots.iter().copied());
+        let mut retiring = FxHashSet::default();
+        let mut pending = SmallVec::<[NodeId; 16]>::from_slice(roots);
+        while let Some(id) = pending.pop() {
+            if retiring.insert(id) {
+                pending.extend_from_slice(tree.children(id));
+            }
+        }
+        store.cancel_mount_edits(tree, |id| retiring.contains(&id));
     }
 
     fn retire_exit_subtree(&mut self, tree: &mut UiTree, store: &mut DataStore, root: NodeId) {
@@ -2029,6 +2232,8 @@ impl MountedBlueprint {
             self.exit_paint.remove(&id);
             self.deferred_presence.remove(&id);
             self.dormant_children.remove(&id);
+            self.virtual_viewports.remove(&id);
+            self.virtual_rows.remove(&id);
             self.node_instances.remove(id);
             if let Some(links) = &mut self.links {
                 links.unregister(tree, id);
@@ -2075,10 +2280,10 @@ accessors! {
         if let Some(sandbox) = &sandbox { sandbox.validate_source(&source, custom_tags)?; }
         let program = Arc::new(CompiledModule::lower(source, custom_tags, sandbox)?);
         if let Some(sandbox) = &program.sandbox { sandbox.validate_module(&program, store, template)?; }
-        mount_compiled(tree, store, program, template, options)
+        mount_compiled(tree, store, program, template, options, VirtualAdapters::default())
     };
     fn mount_compiled(tree: &mut UiTree, store: &mut DataStore, program: Arc<CompiledModule>,
-        template: &str, options: MountOptions) -> Checked<MountedBlueprint> = {
+        template: &str, options: MountOptions, virtual_adapters: VirtualAdapters) -> Checked<MountedBlueprint> = {
         if !program.is_entry_template(template) {
             return Err(invalid(Span::default(), format!("unknown template `{template}`")).into());
         }
@@ -2125,6 +2330,10 @@ accessors! {
             root_theme: ThemeScope::default(),
             key_contexts: FxHashSet::default(),
             dormant_children: FxHashSet::default(),
+            virtual_adapters,
+            virtual_viewports: FxHashMap::default(),
+            virtual_rows: FxHashMap::default(),
+            virtual_dirty: false,
             lifetime: Arc::new(()),
         };
         let themes = mounted.next_theme_stack(&program, store, &[]);
@@ -2290,7 +2499,19 @@ impl CompiledModule {
         template: &str,
         options: MountOptions,
     ) -> Result<MountedBlueprint> {
-        mount_compiled(tree, store, self.clone(), template, options)
+        self.mount_with_virtual_adapters(tree, store, template, options, VirtualAdapters::default())
+    }
+
+    /// Mounts with the host snapshots needed by active Native virtual owners.
+    pub fn mount_with_virtual_adapters(
+        self: &Arc<Self>,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        template: &str,
+        options: MountOptions,
+        adapters: VirtualAdapters,
+    ) -> Result<MountedBlueprint> {
+        mount_compiled(tree, store, self.clone(), template, options, adapters)
             .map_err(|error| self.source.attach_error_source(error.into()))
     }
 }

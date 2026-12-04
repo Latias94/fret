@@ -1,9 +1,14 @@
 //! Logical asset names and synchronous provider polling for `.fret` imports.
 
+mod native;
 mod package;
 mod provider;
 mod resource;
 
+pub use native::{
+    AssetLoader, load_native_blueprint, load_native_blueprint_with_policy,
+    load_native_blueprint_with_sources, load_native_blueprint_with_sources_and_policy,
+};
 pub use package::{PackageRootError, PackageRoots};
 pub use provider::{CompositeAssetProvider, MemoryAssetProvider};
 pub use resource::{ResourceStatus, TextureResolution};
@@ -16,7 +21,7 @@ use crate::blueprint::{
 };
 use crate::macros::{accessors, data_records};
 use package::EMPTY_PACKAGE_ROOTS;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use std::{collections::hash_map::Entry, fmt, rc::Rc, sync::Arc};
@@ -31,6 +36,20 @@ data_records! {
     [Clone] pub enum AssetStatus { Ready { bytes: AssetBytes, rev: u64 }, Pending, NotFound, Error(SmolStr) }
     [Clone, PartialEq, Eq] pub struct AssetDependency {
         pub uri: AssetUri, pub rev: u64, pub file_id: u32, pub namespace: SmolStr,
+        /// Exact import edges and activation scope for a Native file projection.
+        pub native: Option<NativeProjection>,
+    }
+    [Clone, PartialEq, Eq] pub struct NativeProjection {
+        /// The projected theme declaration that owns this activation, if any.
+        pub activation: Option<SourceSpan>,
+        /// Resolved edges in authored order. In a pending load only ready targets have edges.
+        pub imports: Vec<NativeImport>,
+    }
+    [Clone, PartialEq, Eq] pub struct NativeImport {
+        pub directive: SourceSpan,
+        pub alias: Option<SmolStr>,
+        /// File ID of the exact target projection in this load.
+        pub target: u32,
     }
     [] pub enum LoadOutcome {
         Ready(UiBlueprint),
@@ -358,7 +377,7 @@ pub fn load_blueprint_with_sources(
     uri: &AssetUri,
     sources: &mut SourceStore,
 ) -> Result<LoadOutcome, BlueprintError> {
-    load(provider, uri, sources, None)
+    load(provider, uri, sources, None, None)
 }
 
 /// Loads an untrusted blueprint, authorizing the entry URI and each import before fetching.
@@ -377,7 +396,7 @@ pub fn load_blueprint_with_sources_and_policy(
     sources: &mut SourceStore,
     policy: &SandboxPolicy,
 ) -> Result<LoadOutcome, BlueprintError> {
-    load(provider, uri, sources, Some(policy))
+    load(provider, uri, sources, Some(policy), None)
 }
 
 fn load(
@@ -385,6 +404,7 @@ fn load(
     uri: &AssetUri,
     sources: &mut SourceStore,
     policy: Option<&SandboxPolicy>,
+    native: Option<native::Config<'_>>,
 ) -> Result<LoadOutcome, BlueprintError> {
     let uri = provider
         .package_roots()
@@ -393,6 +413,7 @@ fn load(
     sources.prune();
     let mut load = Load {
         policy,
+        native,
         ..Load::default()
     };
     load.visit(
@@ -412,7 +433,11 @@ fn load(
         error
     })?;
     if load.pending.is_empty() {
-        Ok(LoadOutcome::Ready(load.finish(provider.package_roots())))
+        let blueprint = load.finish(provider.package_roots());
+        if let Some(config) = native {
+            native::validate_scopes(&blueprint, config.custom_tags)?;
+        }
+        Ok(LoadOutcome::Ready(blueprint))
     } else {
         Ok(LoadOutcome::Pending {
             uris: load.pending,
@@ -424,6 +449,7 @@ fn load(
 #[derive(Default)]
 struct Load<'policy> {
     policy: Option<&'policy SandboxPolicy>,
+    native: Option<native::Config<'policy>>,
     visiting: Vec<AssetUri>,
     snapshots: FxHashMap<AssetUri, Snapshot>,
     dependencies: Vec<AssetDependency>,
@@ -435,7 +461,7 @@ struct Load<'policy> {
 
 struct Snapshot {
     document: Option<Document>,
-    projections: FxHashSet<(SmolStr, Option<SourceSpan>)>,
+    projections: FxHashMap<(SmolStr, Option<SourceSpan>), Option<u32>>,
     heights: [usize; 2],
 }
 
@@ -467,6 +493,7 @@ impl Document {
         uri: &AssetUri,
         file_id: u32,
         span: SourceSpan,
+        native: Option<native::Config<'_>>,
     ) -> Result<Option<Self>, BlueprintError> {
         let (bytes, rev) = match poll_asset(provider, uri) {
             AssetStatus::Ready { bytes, rev } => (bytes, rev),
@@ -481,7 +508,10 @@ impl Document {
             invalid(source_span(file_id, start, len), error.to_string())
                 .with_source(Arc::clone(&source))
         })?;
-        let parsed = parse_blueprint_document(text, file_id, Some(&source))?;
+        let parsed = match native {
+            Some(config) => native::parse(text, file_id, &source, config.limits)?,
+            None => parse_blueprint_document(text, file_id, Some(&source))?,
+        };
         let imports = parsed
             .declarations
             .iter()
@@ -528,7 +558,7 @@ impl Load<'_> {
         namespace: SmolStr,
         theme: Option<ThemeImport>,
         span: SourceSpan,
-    ) -> Result<usize, BlueprintError> {
+    ) -> Result<(usize, Option<u32>), BlueprintError> {
         if self.visiting.contains(uri) {
             let cycle = self.visiting.iter().chain([uri]).map(AssetUri::as_str);
             let cycle = cycle.collect::<Vec<_>>().join(" -> ");
@@ -544,8 +574,8 @@ impl Load<'_> {
             ));
         }
         let projection = (namespace.clone(), theme.map(|theme| theme.block));
-        if cached.is_some_and(|snapshot| snapshot.projections.contains(&projection)) {
-            return Ok(height);
+        if let Some(target) = cached.and_then(|snapshot| snapshot.projections.get(&projection)) {
+            return Ok((height, *target));
         }
         if self.projections == MAX_IMPORT_PROJECTIONS {
             return Err(invalid(
@@ -568,21 +598,23 @@ impl Load<'_> {
                 if let Some(policy) = self.policy {
                     policy.check_asset(uri.as_str(), span)?;
                 }
-                let document = Document::fetch(provider, sources, uri, file_id, span)?;
+                let document = Document::fetch(provider, sources, uri, file_id, span, self.native)?;
                 if document.is_none() {
                     self.pending.push(uri.clone());
                 }
                 entry.insert(Snapshot {
                     document,
-                    projections: FxHashSet::default(),
+                    projections: FxHashMap::default(),
                     heights: [1; 2],
                 })
             }
         };
         self.projections += 1;
-        snapshot.projections.insert(projection);
+        snapshot
+            .projections
+            .insert(projection, snapshot.document.as_ref().map(|_| file_id));
         let Some(document) = &snapshot.document else {
-            return Ok(1);
+            return Ok((1, None));
         };
         let imports = Rc::clone(&document.imports);
         self.source_snapshots.push(Arc::clone(&document.source));
@@ -591,11 +623,15 @@ impl Load<'_> {
             rev: document.rev,
             file_id,
             namespace: namespace.clone(),
+            native: self.native.map(|_| NativeProjection {
+                activation: theme.map(|theme| theme.block),
+                imports: Vec::new(),
+            }),
         });
         self.visiting.push(uri.clone());
         let mut height = 1;
         for import in imports.iter() {
-            if theme.is_some() && import.theme.is_some() {
+            if self.native.is_none() && theme.is_some() && import.theme.is_some() {
                 continue;
             }
             let scope = match &import.alias {
@@ -611,13 +647,25 @@ impl Load<'_> {
                 .target
                 .as_ref()
                 .map_err(|message| invalid(span, message.as_str()))?;
-            let theme = theme.or_else(|| {
-                import.theme.map(|block| ThemeImport {
+            let theme = import
+                .theme
+                .map(|block| ThemeImport {
                     block: SourceSpan { file_id, ..block },
                     directive: span,
                 })
-            });
-            height = height.max(1 + self.visit(provider, sources, target, scope, theme, span)?);
+                .or(theme);
+            let (child_height, target) =
+                self.visit(provider, sources, target, scope, theme, span)?;
+            height = height.max(1 + child_height);
+            if let (Some(projection), Some(target)) =
+                (&mut self.dependencies[file_id as usize].native, target)
+            {
+                projection.imports.push(NativeImport {
+                    directive: span,
+                    alias: import.alias.clone(),
+                    target,
+                });
+            }
         }
         self.visiting.pop();
         self.snapshots
@@ -625,7 +673,7 @@ impl Load<'_> {
             .expect("visited asset is cached")
             .heights[mode] = height;
         self.postorder.push((file_id, theme));
-        Ok(height)
+        Ok((height, Some(file_id)))
     }
 
     fn finish(mut self, package_roots: &PackageRoots) -> UiBlueprint {
@@ -640,6 +688,14 @@ impl Load<'_> {
             let document = snapshot.document.as_mut().expect("all assets are ready");
             let projection = (dependency.namespace.clone(), theme.map(|theme| theme.block));
             snapshot.projections.remove(&projection);
+            if theme.is_some_and(|theme| {
+                self.dependencies[theme.block.file_id as usize]
+                    .native
+                    .as_ref()
+                    .is_some_and(|owner| owner.activation.is_some())
+            }) {
+                continue;
+            }
             let mut nodes = if snapshot.projections.is_empty() {
                 let mut nodes = std::mem::take(&mut document.declarations);
                 if theme.is_some() {
@@ -671,12 +727,17 @@ impl Load<'_> {
             dependencies: self.dependencies,
             source_snapshots: self.source_snapshots,
             package_roots: package_roots.clone(),
+            native: self.native.is_some(),
+            native_localization: FxHashMap::default(),
         }
     }
 }
 
 fn theme_declaration(node: &BlueprintNode) -> bool {
-    matches!(node.tag.as_str(), "import" | "layer" | "style" | "tokens")
+    matches!(
+        node.tag.as_str(),
+        "import" | "layer" | "style" | "tokens" | "recipe"
+    )
 }
 
 fn splice_theme_imports(

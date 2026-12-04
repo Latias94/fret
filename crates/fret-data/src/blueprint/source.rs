@@ -14,7 +14,7 @@ pub struct SourceSnapshot {
 }
 
 impl SourceSnapshot {
-    pub(super) fn anonymous(text: &str) -> Self {
+    pub(crate) fn anonymous(text: &str) -> Self {
         Self {
             asset: None,
             bytes: AssetBytes::Shared(Arc::from(text.as_bytes())),

@@ -11,13 +11,16 @@ mod expand;
 mod instances;
 mod keymap;
 mod manifest;
+mod parts;
 mod reconcile;
 mod row_pool;
 mod semantics;
 mod style;
+pub(crate) use style::valid_filter;
 mod text_config;
 mod theme_scope;
 mod validation;
+mod virtual_adapter;
 
 pub use crate::handles::{LocalChannelPath, LocalPath, UntypedLocalPath};
 pub use crate::schema::canonical_property;
@@ -31,7 +34,11 @@ pub use reconcile::{
 };
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use row_pool::{GuardedRowAction, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError};
+pub use style::Selector;
 pub(crate) use style::{coerce_kind, valid_compositing_binding, valid_edge_length};
+pub use virtual_adapter::{
+    VirtualAdapterError, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowLease, VirtualRowSize,
+};
 
 pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
     style::selector_variants(selector)
@@ -77,10 +84,15 @@ data_records! {
         externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
         expressions: FxHashMap<(ExprMode, SmolStr, Span), Expr>, selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
         path_kinds: FxHashMap<SmolStr, ValueKind>,
+        native_externs: FxHashMap<(u32, SmolStr), SmolStr>,
+        native_parts: parts::PublicParts,
+        virtual_sites: virtual_adapter::VirtualSites,
+        native_action_signatures: FxHashMap<SmolStr, crate::action_wire::NativeActionSignature>,
+        attached_styles: style::AttachedStyles,
         manifest: manifest::ManifestGraph,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
-    [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Code, Target, Text, Localize }
+    [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Code, Target, Text, Localize, Native }
 }
 
 data_records! {
@@ -121,6 +133,8 @@ data_records! {
         link_scope: usize, explicit_id: bool, has_links: bool,
         visual: Option<semantics::VisualLink>,
         handlers: Option<Box<[events::Handler]>>, instance: Option<InstanceId>,
+        virtual_viewport: Option<virtual_adapter::ViewportOwner>,
+        virtual_row: Option<Box<virtual_adapter::VirtualRow>>,
     }
     [] struct MountedNode {
         identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
@@ -132,6 +146,7 @@ data_records! {
     [Clone, Default, PartialEq] struct NodeStyleState {
         pseudo: PseudoState, classes: SmallVec<[SmolStr; 2]>, class_bits: u64, attrs: SmallVec<[(SmolStr, UiValue); 2]>, rtl: bool,
         theme: theme_scope::ThemeScope, selector_id: Option<SmolStr>, part: Option<SmolStr>, caller_class: Option<Arc<str>>,
+        endpoints: Option<Arc<[parts::Endpoint]>>,
     }
     /// Configures instance-local state without mutating the compiled module.
     [Default] pub struct MountOptions {
@@ -436,5 +451,5 @@ type EventActions = SmallVec<[(EventKind, ActionId); 2]>;
 type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
 
 accessors! {
-    pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "else-if" | "else" | "for" | "slot" | "use");
+    pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "else-if" | "else" | "for" | "virtual-for" | "match" | "slot" | "use");
 }

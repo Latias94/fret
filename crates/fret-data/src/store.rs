@@ -138,7 +138,10 @@ impl DroppedMounts {
 }
 
 data_records! {
-    [Clone, Copy, PartialEq, Eq] pub(crate) struct Extern { pub kind: ValueKind, pub read_only: bool }
+    [Clone, Copy, PartialEq, Eq] pub(crate) struct Extern {
+        pub kind: ValueKind, pub read_only: bool,
+        pub codec: Option<crate::action_wire::NativeCodec>, pub nullable: bool,
+    }
     /// Work performed during one call to [`DataStore::flush`].
     [Default, Clone, Copy, PartialEq, Eq] pub struct FlushStats {
         pub derived_evaluated: usize, pub bindings_evaluated: usize, pub bindings_patched: usize,
@@ -226,6 +229,8 @@ pub(crate) enum StagedEvalError {
     StringLimit(usize),
     NonFinite,
     InexactUnsigned,
+    InvalidNativeOperand,
+    ListScanLimit,
 }
 
 impl RowProjection {
@@ -1255,20 +1260,28 @@ impl DataStore {
             if self.state.paths[index].local_kind != kind { self.touch(path); self.state.paths[index].local_kind = kind; }
         };
         pub(crate) fn can_set_value(&self, path: PathId, value: &UiValue) -> bool =
-            self.accepts(path, ValueKind::from(value)) && value_is_finite(value);
+            self.accepts(path, ValueKind::from(value)) && value_is_finite(value)
+                && (*value == Null || self.extern_codec(path).is_none_or(|codec| codec.decode(value).is_some()));
         pub(crate) fn path_kind(&self, path: PathId) -> Option<ValueKind> = {
             self.slot(path)?.declared_kind()
                 .or_else(|| self.public_value(path).map(ValueKind::from).filter(|kind| *kind != ValueKind::Null))
         };
         pub(crate) fn register_extern(&mut self, name: &str, contract: Extern) -> Result<PathId, StoreError> = {
             let path = self.path(name);
-            let valid = self.get(path).is_none_or(|v| *v == Null || ValueKind::from(v) == contract.kind);
+            let value = self.get(path).expect("interned extern path");
+            let decoded = if let Some(codec) = contract.codec && *value != Null {
+                Some(codec.decode(value).ok_or(StoreError::Extern(path))?)
+            } else {
+                None
+            };
+            let valid = *value == Null || ValueKind::from(decoded.as_ref().unwrap_or(value)) == contract.kind;
             self.touch(path);
             let index = self.state.interner.index(path).expect("interned extern path");
             let slot = &mut self.state.paths[index];
             let conflict = slot.extern_refs.is_some_and(|(active, _)| active != contract);
             if !valid || conflict || slot.origin != Host || slot.computed.is_some() { return Err(StoreError::Extern(path)); }
             slot.extern_refs.get_or_insert((contract, 0)).1 += 1;
+            if let Some(value) = decoded { self.write(path, value); }
             Ok(path)
         };
         pub(crate) fn release_extern(&mut self, path: PathId) -> () = {
@@ -1278,7 +1291,10 @@ impl DataStore {
             if let Some((_, refs)) = external { *refs -= 1; if *refs == 0 { *external = None; } }
         };
         fn accepts(&self, path: PathId, kind: ValueKind) -> bool = self.slot(path).is_some_and(|slot|
-            slot.extern_refs.is_none_or(|(contract, _)| contract.kind == kind) && slot.local_kind.is_none_or(|local| local.accepts(kind)));
+            slot.extern_refs.is_none_or(|(contract, _)| contract.kind == kind || contract.nullable && kind == ValueKind::Null)
+                && slot.local_kind.is_none_or(|local| local.accepts(kind)));
+        fn extern_codec(&self, path: PathId) -> Option<crate::action_wire::NativeCodec> =
+            self.slot(path)?.extern_refs?.0.codec;
         /// Interns a fully qualified path and declares its origin.
         pub fn path_with_origin(&mut self, path: &str, origin: PathOrigin) -> PathId = {
             self.reap_dropped_mounts();
@@ -1338,6 +1354,18 @@ impl DataStore {
         if let Some(journal) = &mut self.journal {
             journal.added.push(path);
         }
+    }
+
+    pub(crate) fn with_event_action_checkpoint<T>(
+        &mut self,
+        evaluate: impl FnOnce(&mut Self) -> Checked<T>,
+    ) -> Checked<T> {
+        let checkpoint = self.action_interner().checkpoint();
+        let result = evaluate(self);
+        if result.is_err() {
+            self.action_interner_mut().rollback(checkpoint);
+        }
+        result
     }
 
     /// Resolves the reads of an event operation, including queued and staged computed values.
@@ -1791,6 +1819,10 @@ impl DataStore {
     };
     fn set_source(&mut self, path: PathId, value: UiValue) -> bool = {
         let Some(index) = self.state.interner.index(path) else { return false; };
+        let value = if let Some(codec) = self.extern_codec(path) && value != Null {
+            let Some(decoded) = codec.decode(&value) else { return false; };
+            decoded
+        } else { value };
         if !self.accepts(path, ValueKind::from(&value)) || path == PathId::LOCALE_REV
             || self.state.paths[index].computed.is_some() || !value_is_finite(&value) { return false; }
         self.publish_source(path, index, value)
@@ -3183,6 +3215,8 @@ impl StoreState {
         .map_err(|error| match error {
             EvalError::StringLimit => StagedEvalError::StringLimit(max_bytes),
             EvalError::InexactUnsigned => StagedEvalError::InexactUnsigned,
+            EvalError::InvalidNativeOperand => StagedEvalError::InvalidNativeOperand,
+            EvalError::ListScanLimit => StagedEvalError::ListScanLimit,
         })
     }
 

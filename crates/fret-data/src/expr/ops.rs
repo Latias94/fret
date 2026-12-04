@@ -32,8 +32,9 @@ macro_rules! instructions {
         #[derive(Debug, Clone, PartialEq)]
         pub(super) enum ExprOp {
             Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
-            LengthOr(bool), ClassList(usize), Coerce(ValueKind), Precision(u8), Truthy,
+            LengthOr(bool), ClassList(usize), Coerce(ValueKind), Precision(u8), NativePrecision(u8), Truthy,
             JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize),
+            Match(Arc<super::native::MatchTable>), RequireBool, NativeCall(super::native::Intrinsic),
             $($($binary,)+)+ $($call,)+ $($unary,)+
         }
         pub(super) static BINARY: &[(&str, ExprOp, usize)] = &[$($(($token, ExprOp::$binary, $power),)+)+];
@@ -43,15 +44,16 @@ macro_rules! instructions {
                 match self {
                     Path(path) => slice::from_ref(path),
                     Nested(expr) => expr.paths(),
+                    Match(table) => &table.program.deps,
                     _ => &[],
                 }
             }
             pub(super) fn reads(&self, path: PathId) -> bool { self.paths().contains(&path) }
-            pub(super) fn named(name: &str) -> Syntax<Self> {
-                match name { $($name => Ok(Self::$call),)+ _ => Err("unknown function") }
+            pub(super) fn named(name: &str) -> Syntax<&'static Self> {
+                match name { $($name => Ok(&Self::$call),)+ _ => Err("unknown function") }
             }
             pub(super) fn arity(&self) -> usize {
-                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | Truthy => 1, _ => 2 }
+                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | Truthy | RequireBool | Match(_) => 1, NativeCall(call) => call.arity(), _ => 2 }
             }
             pub(super) fn evaluate(&self, args: &[UiValue]) -> UiValue {
                 match (self, args) {
@@ -191,7 +193,8 @@ impl ExprOp {
             {
                 Some(F64)
             }
-            (Eq | Ne | Lt | Le | Gt | Ge | Not | Truthy | Contains, _) => Some(Bool),
+            (Eq | Ne | Lt | Le | Gt | Ge | Not | Truthy | RequireBool | Contains, _) => Some(Bool),
+            (NativeCall(call), _) => call.result_kind(operands),
             (Lower | Trim | ClassList(_), _) => Some(Str),
             (FilterContains, _) => Some(List),
             (Len, _) => Some(I64),
@@ -301,9 +304,9 @@ fn len(value: &UiValue) -> Option<usize> {
     }
 }
 
-type LengthUnit = fn(f32) -> Length;
+pub(super) type LengthUnit = fn(f32) -> Length;
 
-fn dimension(length: Length) -> Option<(f64, LengthUnit)> {
+pub(super) fn dimension(length: Length) -> Option<(f64, LengthUnit)> {
     let (value, unit): (_, LengthUnit) = match length {
         Length::Px(value) => (value, Length::Px),
         Length::Percent(value) => (value, Length::Percent),

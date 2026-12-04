@@ -14,16 +14,23 @@ use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
 use std::{
     borrow::Cow,
+    cell::Cell,
     fmt::{self, Write},
     slice,
     sync::Arc,
 };
 use thiserror::Error;
 
+mod native;
 mod ops;
 mod parser;
 mod path;
 
+pub use native::{NativeCatalogSignature, NativeExprOptions, NativeLocalization, NativeValueType};
+pub(crate) use native::{
+    decode_native_string, native_leaf_literal, native_query_path,
+    validate_native_expression_fragment,
+};
 pub use path::{PathAccess, PathAccessError, VectorChannel, resolve_path_access};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,8 +52,8 @@ impl SelfMetric {
             "$self.height" => Some(Self::Height),
             "$self.content-width" => Some(Self::ContentWidth),
             "$self.content-height" => Some(Self::ContentHeight),
-            "--available-width" => Some(Self::AvailableWidth),
-            "--available-height" => Some(Self::AvailableHeight),
+            "$self.available-width" | "--available-width" => Some(Self::AvailableWidth),
+            "$self.available-height" | "--available-height" => Some(Self::AvailableHeight),
             _ => None,
         }
     }
@@ -115,6 +122,7 @@ pub struct LocalizeArgs {
     domain: Option<SmolStr>,
     context: Option<SmolStr>,
     has_plural: bool,
+    native_range: Option<(u32, u32)>,
 }
 
 /// Static metadata for a translation lookup in a compiled expression.
@@ -126,6 +134,8 @@ pub struct LocalizationCall<'a> {
     pub names: &'a [SmolStr],
     pub has_context: bool,
     pub has_plural: bool,
+    /// Absolute UTF-8 byte offsets (start, exclusive end) for a Native call.
+    pub native_range: Option<(u32, u32)>,
 }
 
 impl LocalizeArgs {
@@ -157,6 +167,7 @@ impl<A> Program<A> {
             let metrics = ops.iter().fold(0, |mask, op| mask | match op {
                 Metric(metric) => 1 << (*metric as u8),
                 Nested(expr) => expr.self_metrics(),
+                Match(table) => table.program.metrics,
                 _ => 0,
             });
             Self { ops, deps, names, metrics }
@@ -165,6 +176,7 @@ impl<A> Program<A> {
             Ops::from_iter(self.ops.iter().map(|op| match op {
                 Path(path) => map(*path).into_operand(),
                 Nested(expr) => expr.substitute(map).into_operand(),
+                Match(table) => Match(Arc::new(table.substitute(map))),
                 op => op.clone(),
             }));
     }
@@ -327,6 +339,9 @@ impl CompiledExpr {
                     },
                 }),
                 Nested(expr) => expr.collect_path_accesses(accesses),
+                Match(table) => table
+                    .branches()
+                    .for_each(|expr| expr.collect_path_accesses(accesses)),
                 _ => {}
             }
         }
@@ -351,13 +366,18 @@ impl CompiledExpr {
                     names: &args.program.names,
                     has_context: args.context.is_some(),
                     has_plural: args.has_plural,
+                    native_range: args.native_range,
                 });
                 &args.program.ops
             }
         };
         for op in ops {
-            if let Nested(expr) = op {
-                expr.walk_localizations(visit);
+            match op {
+                Nested(expr) => expr.walk_localizations(visit),
+                Match(table) => table
+                    .branches()
+                    .for_each(|expr| expr.walk_localizations(visit)),
+                _ => {}
             }
         }
     }
@@ -382,6 +402,10 @@ impl CompiledExpr {
                 Literal(Str(name)) => smallvec![ActionResult::Name(name)],
                 Literal(_) => SmallVec::new(),
                 Nested(expr) => expr.action_results(),
+                Match(table) => {
+                    stack.pop();
+                    table.branches().flat_map(Self::action_results).collect()
+                }
                 JumpIfFalse(_) => {
                     stack.pop();
                     continue;
@@ -423,48 +447,98 @@ impl CompiledExpr {
         &self,
         mut declared_kind: impl FnMut(PathId) -> Option<ValueKind>,
     ) -> Option<ValueKind> {
-        self.infer_kind(&mut declared_kind)
+        self.infer_type(
+            &mut |path| declared_kind(path).map(NativeValueType::from_kind),
+            false,
+        )
+        .map(|ty| ty.kind)
     }
 
-    fn infer_kind(
+    fn infer_type(
         &self,
-        declared_kind: &mut impl FnMut(PathId) -> Option<ValueKind>,
-    ) -> Option<ValueKind> {
+        declared_type: &mut impl FnMut(PathId) -> Option<NativeValueType>,
+        native: bool,
+    ) -> Option<NativeValueType> {
         let ops = match self {
-            Direct(path) => return declared_kind(*path),
-            Format(_) | Localize { .. } => return Some(ValueKind::Str),
+            Direct(path) => return declared_type(*path),
+            Format(_) | Localize { .. } => return Some(NativeValueType::from_kind(ValueKind::Str)),
             StackOps(code) => &code.0.ops,
         };
-        let mut stack = SmallVec::<[Option<ValueKind>; 8]>::new();
-        let mut joins = FxHashMap::<usize, Option<ValueKind>>::default();
+        let mut stack = SmallVec::<[Option<NativeValueType>; 8]>::new();
+        let mut joins = FxHashMap::<usize, Option<NativeValueType>>::default();
+        let join = |left: Option<NativeValueType>, right: Option<NativeValueType>| {
+            let (left, right) = (left?, right?);
+            if native {
+                left.unify(right)
+            } else {
+                (left.kind == right.kind).then_some(left)
+            }
+        };
         for (cursor, op) in ops.iter().enumerate() {
             if let Some(other) = joins.remove(&cursor) {
                 let kind = stack.last_mut()?;
-                *kind = common_kind(*kind, other);
+                *kind = join(*kind, other);
             }
             let kind = match op {
-                Path(path) => declared_kind(*path),
-                Metric(_) => Some(ValueKind::F64),
-                Literal(value) => Some(value.into()),
-                Nested(expr) => expr.infer_kind(declared_kind),
+                Path(path) => declared_type(*path),
+                Metric(metric) => Some(NativeValueType::new(
+                    ValueKind::F64,
+                    matches!(
+                        metric,
+                        SelfMetric::AvailableWidth | SelfMetric::AvailableHeight
+                    ),
+                )),
+                Literal(value) => Some(NativeValueType::from_kind(value.into())),
+                Nested(expr) => expr.infer_type(declared_type, native),
+                Match(table) => {
+                    stack.pop()?;
+                    table.result_type(declared_type, native)
+                }
                 JumpIfFalse(_) => {
                     stack.pop()?;
                     continue;
                 }
                 Jump(target) | JumpIfNotNull(target) => {
                     // Both branches have the same stack prefix and supply one result.
-                    let kind = stack.pop()?;
-                    if !matches!(op, JumpIfNotNull(_)) || kind != Some(ValueKind::Null) {
-                        joins
-                            .entry(*target)
-                            .and_modify(|other| *other = common_kind(*other, kind))
-                            .or_insert(kind);
+                    let mut kind = stack.pop()?;
+                    if matches!(op, JumpIfNotNull(_)) {
+                        if kind.is_some_and(|ty| ty.kind == ValueKind::Null) {
+                            continue;
+                        }
+                        if native && let Some(ty) = &mut kind {
+                            ty.nullable = false;
+                        }
                     }
+                    joins
+                        .entry(*target)
+                        .and_modify(|other| *other = join(*other, kind))
+                        .or_insert(kind);
                     continue;
                 }
                 op => {
                     let start = stack.len().checked_sub(op.arity())?;
-                    let kind = op.result_kind(&stack[start..]);
+                    let operands = &stack[start..];
+                    let kinds: SmallVec<[_; 8]> =
+                        operands.iter().map(|ty| ty.map(|ty| ty.kind)).collect();
+                    let kind = if native
+                        && matches!(op, NativeCall(native::Intrinsic::FilterContains { .. }))
+                    {
+                        operands[0].map(|input| match input.kind {
+                            ValueKind::Null => input,
+                            _ => NativeValueType::new(ValueKind::List, input.nullable),
+                        })
+                    } else {
+                        op.result_kind(&kinds).map(|kind| {
+                            NativeValueType::new(
+                                kind,
+                                native
+                                    && matches!(op, Channel(_) | Coerce(_))
+                                    && operands[0].is_some_and(|ty| {
+                                        ty.nullable || ty.kind == ValueKind::Null
+                                    }),
+                            )
+                        })
+                    };
                     stack.truncate(start);
                     kind
                 }
@@ -474,7 +548,7 @@ impl CompiledExpr {
         let kind = stack.pop()?;
         joins
             .remove(&ops.len())
-            .map_or(kind, |other| common_kind(kind, other))
+            .map_or(kind, |other| join(kind, other))
     }
 
     pub(crate) fn coalesce(primary: Self, fallback: Self) -> Self {
@@ -543,10 +617,18 @@ impl CompiledExpr {
             }
         };
         for op in ops {
-            if let Nested(expr) = op
-                && expr.paths().contains(&PathId::LOCALE_REV)
-            {
-                Arc::make_mut(expr).set_fallback(fallback);
+            match op {
+                Nested(expr) if expr.paths().contains(&PathId::LOCALE_REV) => {
+                    Arc::make_mut(expr).set_fallback(fallback);
+                }
+                Match(table) if table.program.deps.contains(&PathId::LOCALE_REV) => {
+                    for op in &mut Arc::make_mut(table).program.ops {
+                        if let Nested(expr) = op {
+                            Arc::make_mut(expr).set_fallback(fallback);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -560,6 +642,9 @@ impl CompiledExpr {
             sum.saturating_add(match op {
                 Path(path) => path_cost(*path),
                 Nested(expr) => expr.op_count(path_cost),
+                Match(table) => table.branches().fold(1usize, |cost, expr| {
+                    cost.saturating_add(expr.op_count(path_cost))
+                }),
                 _ => 1,
             })
         })
@@ -586,6 +671,7 @@ impl CompiledExpr {
                     domain: args.domain.clone(),
                     context: args.context.clone(),
                     has_plural: args.has_plural,
+                    native_range: args.native_range,
                 }),
                 fallback: fallback.clone(),
             },
@@ -617,17 +703,13 @@ impl CompiledExpr {
             self.evaluate_with_metrics(values, localizer, scratch, previous, (max_bytes, NodeMetrics::default()));
         pub(crate) fn evaluate_with_metrics(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
             scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, EvalError> = {
-            let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, metrics }, None);
+            let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, metrics, scan: Cell::default() }, None);
             if value.is_err() { scratch.text.clear(); scratch.stack.clear(); }
             let value = value?;
             if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(EvalError::StringLimit); }
             Ok(value)
         };
     }
-}
-
-fn common_kind(left: Option<ValueKind>, right: Option<ValueKind>) -> Option<ValueKind> {
-    left.filter(|&left| Some(left) == right)
 }
 
 fn selects(ops: &[ExprOp], path: PathId) -> bool {
@@ -650,6 +732,29 @@ struct EvalInputs<'a> {
     previous: Option<&'a UiValue>,
     max_bytes: usize,
     metrics: NodeMetrics,
+    scan: Cell<ScanCost>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScanCost {
+    items: usize,
+    bytes: usize,
+}
+
+impl ScanCost {
+    fn charge(&self, items: usize, bytes: usize, limits: Self) -> Result<Self, EvalError> {
+        let items = self
+            .items
+            .checked_add(items)
+            .filter(|&count| count <= limits.items)
+            .ok_or(EvalError::ListScanLimit)?;
+        let bytes = self
+            .bytes
+            .checked_add(bytes)
+            .filter(|&count| count <= limits.bytes)
+            .ok_or(EvalError::StringLimit)?;
+        Ok(Self { items, bytes })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -658,6 +763,10 @@ pub enum EvalError {
     StringLimit,
     #[error("unsigned operand cannot be represented exactly as binary64")]
     InexactUnsigned,
+    #[error("invalid dynamic operand in Native expression")]
+    InvalidNativeOperand,
+    #[error("expression exceeded the Native list scan limit")]
+    ListScanLimit,
 }
 
 impl From<fmt::Error> for EvalError {
@@ -803,12 +912,13 @@ impl EvalScratch {
     ) -> Result<(), EvalError> {
         let mut segments = ops.iter();
         while let Some(segment) = segments.next() {
-            let (op, precision) = match segment {
-                Precision(precision) => (
+            let (op, precision, native) = match segment {
+                Precision(precision) | NativePrecision(precision) => (
                     segments.next().ok_or(fmt::Error)?,
                     Some(usize::from(*precision)),
+                    matches!(segment, NativePrecision(_)),
                 ),
-                op => (op, None),
+                op => (op, None, false),
             };
             let value = self.operand(op, inputs, precision.is_none().then_some(end))?;
             let mut out = BoundedText {
@@ -824,10 +934,13 @@ impl EvalScratch {
                     write!(out, "{value}.{:0>precision$}", "")
                 }
                 (U64(value), _) => write!(out, "{value}"),
-                (F64(value), Some(precision)) => write!(out, "{value:.precision$}"),
-                (F64(value), None) => write!(out, "{value}"),
+                (F64(value), Some(precision)) if value.is_finite() => {
+                    write!(out, "{value:.precision$}")
+                }
+                (F64(value), None) if value.is_finite() => write!(out, "{value}"),
                 (Str(value), None) => out.write_str(value),
                 (Bool(value), None) => write!(out, "{value}"),
+                (_, Some(_)) if native => return Err(EvalError::InvalidNativeOperand),
                 _ => Ok(()),
             }?;
         }
@@ -861,6 +974,21 @@ impl EvalScratch {
                 Metric(metric) => metric.value(inputs.metrics),
                 Literal(value) => value.clone(),
                 Nested(expr) => self.eval(expr, inputs, None)?,
+                Match(table) => {
+                    let scrutinee = self.stack.pop().ok_or(EvalError::InvalidNativeOperand)?;
+                    self.eval(table.select(&scrutinee)?, inputs, None)?
+                }
+                RequireBool => match self.stack.pop() {
+                    Some(value @ Bool(_)) => value,
+                    _ => return Err(EvalError::InvalidNativeOperand),
+                },
+                NativeCall(call) => {
+                    let start = self.stack.len() - call.arity();
+                    let value =
+                        call.evaluate(&self.stack[start..], inputs.max_bytes, &inputs.scan)?;
+                    self.stack.truncate(start);
+                    value
+                }
                 op => {
                     let start = self.stack.len() - op.arity();
                     if op.inexact_unsigned_operand(&self.stack[start..]) {

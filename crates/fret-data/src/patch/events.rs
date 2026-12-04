@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_core::{
-    ActionId, AuthoredEvent, EditMode, EditPhase, EventKind, NodeId, UiAction, UiTree,
+    ActionId, AuthoredEvent, EditMode, EditPhase, EventKind, NodeId, UiAction, UiTree, UiValue,
     input::CompletionStamps,
 };
 use rustc_hash::FxHashSet;
@@ -21,6 +21,14 @@ pub(super) struct Handler {
 }
 
 impl Handler {
+    fn reads(&self) -> SmallVec<[&CompiledExpr; 8]> {
+        let mut reads = SmallVec::new();
+        for operation in self.blocks.iter().flatten() {
+            operation.visit_reads(&mut reads);
+        }
+        reads
+    }
+
     pub(super) fn append(handlers: &mut Vec<Self>, event: EventKind, ops: Vec<Operation>) {
         if let Some(handler) = handlers.iter_mut().find(|handler| handler.event == event) {
             handler.blocks.push(ops);
@@ -31,6 +39,25 @@ impl Handler {
             });
         }
     }
+
+    pub(super) fn append_native(
+        handlers: &mut Vec<Self>,
+        event: EventKind,
+        ops: Vec<Operation>,
+        observer: bool,
+        span: SourceSpan,
+    ) -> Checked<()> {
+        if let Some(previous) = handlers.iter().find(|handler| handler.event == event) {
+            span.ensure(observer, "duplicate event writer")?;
+            span.ensure(
+                !ops.iter().any(Operation::writes)
+                    || !previous.blocks.iter().flatten().any(Operation::writes),
+                "duplicate event writer",
+            )?;
+        }
+        Self::append(handlers, event, ops);
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -39,10 +66,17 @@ pub(super) enum Operation {
         target: PathAccess<PathId>,
         value: CompiledExpr,
         span: SourceSpan,
+        host_intent: Option<bool>,
     },
     Emit {
         action: CompiledExpr,
         arg: Option<Box<CompiledExpr>>,
+        span: SourceSpan,
+    },
+    If {
+        test: CompiledExpr,
+        yes: Vec<Self>,
+        no: Vec<Self>,
         span: SourceSpan,
     },
 }
@@ -73,12 +107,34 @@ impl RegisteredEvents {
 }
 
 impl Operation {
-    fn reads(&self) -> impl Iterator<Item = &CompiledExpr> {
-        let (value, arg) = match self {
-            Self::Set { value, .. } => (value, None),
-            Self::Emit { action, arg, .. } => (action, arg.as_deref()),
-        };
-        std::iter::once(value).chain(arg)
+    fn writes(&self) -> bool {
+        match self {
+            Self::Set { .. } => true,
+            Self::Emit { .. } => false,
+            Self::If { yes, no, .. } => yes.iter().chain(no).any(Self::writes),
+        }
+    }
+
+    fn span(&self) -> SourceSpan {
+        match self {
+            Self::Set { span, .. } | Self::Emit { span, .. } | Self::If { span, .. } => *span,
+        }
+    }
+
+    fn visit_reads<'a>(&'a self, reads: &mut SmallVec<[&'a CompiledExpr; 8]>) {
+        match self {
+            Self::Set { value, .. } => reads.push(value),
+            Self::Emit { action, arg, .. } => {
+                reads.push(action);
+                reads.extend(arg.as_deref());
+            }
+            Self::If { test, yes, no, .. } => {
+                reads.push(test);
+                for op in yes.iter().chain(no) {
+                    op.visit_reads(reads);
+                }
+            }
+        }
     }
 }
 
@@ -122,11 +178,8 @@ impl DataStore {
         let input = handlers
             .iter()
             .filter_map(|(id, handler)| {
-                self.authored_input_route(
-                    mount,
-                    handler.blocks.iter().flatten().flat_map(Operation::reads),
-                )
-                .map(|route| (*id, route))
+                self.authored_input_route(mount, handler.reads())
+                    .map(|route| (*id, route))
             })
             .collect();
         tree.set_scoped_authored_event_handlers(node, &ids, Arc::downgrade(lifetime), input);
@@ -167,20 +220,17 @@ impl DataStore {
                 .handlers
                 .iter()
                 .filter_map(|(id, handler)| {
-                    self.authored_input_route(
-                        routes.mount,
-                        handler.blocks.iter().flatten().flat_map(Operation::reads),
-                    )
-                    .map(|route| (*id, route))
+                    self.authored_input_route(routes.mount, handler.reads())
+                        .map(|route| (*id, route))
                 })
                 .collect();
             tree.set_scoped_authored_event_handlers(node, &ids, Arc::downgrade(lifetime), input);
         }
     }
 
-    /// Evaluates queued authored event blocks and admits each complete block in order. The caller
-    /// decides required confirmations before any of the block's local writes or actions are visible.
-    /// UI-local edits queued ahead of a block take effect before it evaluates.
+    /// Evaluates queued authored handlers in order. The caller decides required confirmations
+    /// before any local write or action from the whole handler chain is visible. UI-local edits
+    /// queued ahead of an event take effect before its handler evaluates.
     pub fn resolve_authored_events(
         &mut self,
         tree: &mut UiTree,
@@ -190,7 +240,7 @@ impl DataStore {
     }
 
     /// Drains actions while allowing controllers to claim their edits before local store routing.
-    /// Returning `true` consumes an action. A deferred authored block sees any earlier local
+    /// Returning `true` consumes an action. A deferred authored handler sees any earlier local
     /// writes that the controller leaves for the store.
     pub fn drain_actions_intercepting(
         &mut self,
@@ -266,15 +316,16 @@ impl DataStore {
                     None => live,
                 };
                 if current && event.input_is_current(tree) && let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) {
-                    for block in &handler.blocks {
-                        let checkpoint = self.action_interner().checkpoint();
-                        if let Ok(prepared) = Prepared::evaluate(self, tree, &routes.program, block, &event, &mut confirm, routes.mount) {
+                    let batch_size = if routes.program.source.native { handler.blocks.len().max(1) } else { 1 };
+                    for blocks in handler.blocks.chunks(batch_size) {
+                        let prepared = self.with_event_action_checkpoint(|store| {
+                            Prepared::evaluate(store, tree, &routes.program, blocks, &event, &mut confirm, routes.mount)
+                        });
+                        if let Ok(prepared) = prepared {
                             self.publish_staged_writes(prepared.locals);
                             for action in prepared.actions.into_iter().filter_map(|action| deliver(self, action, false)) {
                                 append(action, event.transition_epoch.map(|epoch| (event.source, epoch)));
                             }
-                        } else {
-                            self.action_interner_mut().rollback(checkpoint);
                         }
                     }
                 }
@@ -312,7 +363,7 @@ impl Prepared {
         store: &mut DataStore,
         tree: &UiTree,
         program: &CompiledModule,
-        block: &[Operation],
+        blocks: &[Vec<Operation>],
         event: &AuthoredEvent,
         confirm: &mut impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
         mount: MountToken,
@@ -326,8 +377,30 @@ impl Prepared {
             .sandbox
             .as_ref()
             .map_or(usize::MAX, |sandbox| sandbox.policy.limits.max_string_bytes);
+        let limits = program
+            .sandbox
+            .as_ref()
+            .map(|sandbox| sandbox.policy.limits);
+        let mut count = 0;
 
-        for op in block {
+        let mut top_level = blocks.iter().flatten();
+        let mut branches = SmallVec::<[std::slice::Iter<'_, Operation>; 4]>::new();
+        loop {
+            let op = if let Some(branch) = branches.last_mut() {
+                let Some(op) = branch.next() else {
+                    branches.pop();
+                    continue;
+                };
+                op
+            } else if let Some(op) = top_level.next() {
+                op
+            } else {
+                break;
+            };
+            count += 1;
+            if let Some(limits) = limits {
+                limits.check(SandboxLimit::EventOps, count, op.span())?;
+            }
             let mut evaluate = |expr: &CompiledExpr, span| {
                 for path in expr.dependencies() {
                     access(store, program, path, false, span)?;
@@ -354,6 +427,14 @@ impl Prepared {
                             invalid(span, crate::expr::EvalError::InexactUnsigned.to_string())
                                 .into()
                         }
+                        StagedEvalError::InvalidNativeOperand => invalid(
+                            span,
+                            crate::expr::EvalError::InvalidNativeOperand.to_string(),
+                        )
+                        .into(),
+                        StagedEvalError::ListScanLimit => {
+                            invalid(span, crate::expr::EvalError::ListScanLimit.to_string()).into()
+                        }
                     })?;
                 span.ensure(value.strings_fit(max), "event value exceeds string limit")?;
                 Ok::<_, crate::ValidationIssue>(value)
@@ -363,11 +444,22 @@ impl Prepared {
                     target,
                     value,
                     span,
+                    host_intent,
                 } => {
                     let span = *span;
                     let value = evaluate(value, span)?;
                     let path = target.base;
                     let (base, origin) = access(store, program, path, true, span)?;
+                    if let Some(host_intent) = host_intent {
+                        span.ensure(
+                            if *host_intent {
+                                origin == PathOrigin::Host
+                            } else {
+                                origin == PathOrigin::Local
+                            },
+                            "set requires a UI-local route and write_intent requires a host route",
+                        )?;
+                    }
                     let rejected = |_| invalid(span, "event target rejects the value");
                     if origin == PathOrigin::Host {
                         store
@@ -395,7 +487,19 @@ impl Prepared {
                 Operation::Emit { action, arg, span } => {
                     let span = *span;
                     let value = evaluate(action, span)?;
+                    if value == UiValue::Null || value.as_str() == Some("") {
+                        continue;
+                    }
                     let payload = arg.as_ref().map(|arg| evaluate(arg, span)).transpose()?;
+                    if let Some(signature) = value
+                        .as_str()
+                        .and_then(|name| program.native_action_signatures.get(name))
+                    {
+                        span.ensure(
+                            signature.accepts(payload.as_ref()),
+                            "action payload does not match its signature",
+                        )?;
+                    }
                     if let Some((action, required)) = program.resolve_action(store, &value, span)? {
                         if required {
                             let prompt = program
@@ -422,23 +526,33 @@ impl Prepared {
                         });
                     }
                 }
+                Operation::If {
+                    test,
+                    yes,
+                    no,
+                    span,
+                } => {
+                    let UiValue::Bool(condition) = evaluate(test, *span)? else {
+                        return Err(invalid(*span, "event condition must be a boolean").into());
+                    };
+                    branches.push(if condition { yes.iter() } else { no.iter() });
+                }
             }
         }
-        block_span(block).ensure(
-            actions.iter().all(|action| tree.accepts_action(action)),
-            "event output is unavailable",
-        )?;
+        blocks
+            .iter()
+            .flatten()
+            .next()
+            .map_or_else(SourceSpan::default, Operation::span)
+            .ensure(
+                actions.iter().all(|action| tree.accepts_action(action)),
+                "event output is unavailable",
+            )?;
         for (action, prompt, span) in confirmations {
             span.ensure(confirm(event, action, &prompt), "event action was declined")?;
         }
         Ok(Self { locals, actions })
     }
-}
-
-fn block_span(block: &[Operation]) -> SourceSpan {
-    block.first().map_or(SourceSpan::default(), |op| match op {
-        Operation::Set { span, .. } | Operation::Emit { span, .. } => *span,
-    })
 }
 
 fn access(
