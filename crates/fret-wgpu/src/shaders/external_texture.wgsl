@@ -140,6 +140,15 @@ fn external_sample(input: FretVertex, flags: u32) -> vec4<f32> {
             return fret_sample_raster_tile(image, image_sampler, uv * size, rect.xy * size, rect.zw * size,
                                            dx * size, dy * size);
         }
+        // Cropped isolated layers map back to the same physical pixel grid.
+        // Read the corresponding texel directly when the projection preserves it.
+        let pixel = uv * size;
+        let epsilon = vec2<f32>(0.0001);
+        if all(abs(dx * size - vec2<f32>(1.0, 0.0)) < epsilon) &&
+           all(abs(dy * size - vec2<f32>(0.0, 1.0)) < epsilon) &&
+           all(abs(fract(pixel) - 0.5) < epsilon) {
+            return textureLoad(image, vec2<i32>(pixel), 0);
+        }
     }
     return textureSampleGrad(image, image_sampler, uv, dx, dy);
 }

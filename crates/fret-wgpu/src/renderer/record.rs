@@ -8,8 +8,8 @@ use super::layers::RecordTarget;
 use super::snap::screen_plane;
 use super::uniforms::Globals;
 use super::{
-    BatchKey, BatchResources, Bounds, IDENTITY, Matrix, PassTargetKey, RenderError, TextureLease,
-    UiPassState, WgpuUiRenderer, mul, ortho_projection,
+    BatchKey, BatchResources, Bounds, IDENTITY, Matrix, PassTargetKey, RenderError, UiPassState,
+    WgpuUiRenderer, mul, ortho_projection,
 };
 use crate::atlas::GlyphPins;
 
@@ -104,14 +104,50 @@ pub struct UiRenderPass<'pass, 'encoder> {
 
 #[derive(Debug, Default)]
 struct PassResources {
-    uniforms: Vec<Arc<()>>,
-    glyphs: Vec<Arc<GlyphPins>>,
-    textures: Vec<TextureLease>,
+    uniforms: PassPins<()>,
+    glyphs: PassPins<GlyphPins>,
+    textures: PassPins<dyn std::any::Any + Send + Sync>,
 }
 
-fn retain<T: ?Sized>(list: &mut Vec<Arc<T>>, resource: Arc<T>) {
-    if !list.iter().any(|item| Arc::ptr_eq(item, &resource)) {
-        list.push(resource);
+#[derive(Debug)]
+struct PassPins<T: ?Sized> {
+    first: Option<Arc<T>>,
+    additional: Vec<Arc<T>>,
+}
+
+impl<T: ?Sized> Default for PassPins<T> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            additional: Vec::new(),
+        }
+    }
+}
+
+impl<T: ?Sized> PassPins<T> {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.additional.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    fn retain(&mut self, resource: Arc<T>) {
+        match &self.first {
+            None => self.first = Some(resource),
+            Some(first)
+                if !Arc::ptr_eq(first, &resource)
+                    && !self
+                        .additional
+                        .iter()
+                        .any(|item| Arc::ptr_eq(item, &resource)) =>
+            {
+                self.additional.push(resource);
+            }
+            Some(_) => {}
+        }
     }
 }
 
@@ -513,7 +549,7 @@ impl WgpuUiRenderer {
                         (&self.frame_layout, &state.frame_buffers),
                         globals,
                     )?;
-                retain(&mut retained.uniforms, Arc::clone(&range.pin));
+                retained.uniforms.retain(Arc::clone(&range.pin));
                 uniforms = Some(range);
             }
             if active_scissor != scissor {
@@ -535,7 +571,7 @@ impl WgpuUiRenderer {
                             continue;
                         };
                         if let Some(owner) = binding.owner {
-                            retain(&mut retained.textures, owner);
+                            retained.textures.retain(owner);
                         }
                         pass.set_bind_group(1, &binding.group, &[]);
                         pass.set_pipeline(
@@ -547,7 +583,7 @@ impl WgpuUiRenderer {
                         );
                     }
                     BatchResources::Glyph(binding) => {
-                        retain(&mut retained.glyphs, Arc::clone(&state.glyph_pins));
+                        retained.glyphs.retain(Arc::clone(&state.glyph_pins));
                         pass.set_pipeline(&pipelines[2]);
                         pass.set_bind_group(1, binding, &[]);
                     }
@@ -564,7 +600,7 @@ impl WgpuUiRenderer {
                             layer_blend = Some(blend);
                             let backdrop = state.backdrop.as_ref().expect("backdrop state");
                             let binding = backdrop.binding(*index);
-                            retain(&mut retained.uniforms, Arc::clone(&binding.pin));
+                            retained.uniforms.retain(Arc::clone(&binding.pin));
                             pass.set_bind_group(1, &binding.group, &[]);
                         }
                     }

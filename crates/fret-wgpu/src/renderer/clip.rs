@@ -16,6 +16,7 @@ pub(super) struct ClipState {
     pub(super) rect: Bounds,
     pub(super) chain: u32,
     pub(super) shaped_chain: u32,
+    pub(super) path_depth: u32,
 }
 
 impl ClipState {
@@ -29,6 +30,7 @@ impl ClipState {
             rect,
             chain: 0,
             shaped_chain: 0,
+            path_depth: 0,
         }
     }
 }
@@ -172,6 +174,7 @@ impl Geometry {
             rect,
             chain,
             shaped_chain: if shaped { chain } else { parent.shaped_chain },
+            path_depth: parent.path_depth + u32::from(polygon.is_some() || radii != [0.0; 4]),
         }
     }
 
