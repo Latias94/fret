@@ -21,14 +21,35 @@ fn changing_an_open_layers_scrim_and_placement_retains_the_session_and_dismissal
     assert!(store.set(name, UiValue::Str("Saved".into())));
     assert!(store.set(color, UiValue::Color(initial)));
     assert!(store.set(top, UiValue::I64(40)));
-    let source = parse_blueprint(r#"
+    let source = parse_blueprint(
+        r#"
+        @fret(1)
+
         template Main {
-            button "Open" id=trigger width=70 height=24
-            box id=settings layer=modal placement=viewport-top placement-inset="{modal_top}" scrim-color="{scrim}" bind:open="{settings_open}" width=120 height=70 {
-                text_input id=project bind:value="{project_name}" commit=enter width=90 height=24 autofocus=#true
+            button &trigger {
+                value: "Open"
+                width: 70px
+                height: 24px
+            }
+            box &settings {
+                layer: "modal"
+                placement: "viewport-top"
+                placement-inset: modal_top
+                scrim-color: scrim
+                open <=> settings_open
+                width: 120px
+                height: 70px
+                text_input &project {
+                    value <=> project_name using enter
+                    width: 90px
+                    height: 24px
+                    autofocus: true
+                }
             }
         }
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
     let mut mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
     let root = mount.root();
     let [trigger, modal]: [_; 2] = tree.children(root).try_into().unwrap();

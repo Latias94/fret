@@ -66,7 +66,7 @@ fn fixture() -> (
     controller.refresh(&targets);
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mount = parse_blueprint("template Panel { box id=picker; }")
+    let mount = parse_blueprint(r#"@fret(1); template Panel { box &picker }"#)
         .unwrap()
         .compile(&[])
         .unwrap()

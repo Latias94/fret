@@ -8,29 +8,48 @@ use smol_str::SmolStr;
 
 #[test]
 fn w2a_properties_mount_through_styles_and_templates_and_patch_in_place() {
-    let source = r##"
-        style "#panel" {
-            blend-mode darken
-            clip-path "polygon(0% 25%, 25% 0%, 75% 0%, 100% 25%, 100% 75%, 75% 100%, 25% 100%, 0% 75%)"
-        }
-        style "render-slot#pass" { blend-mode dst-in; }
-        style "viewport" { fit cover; }
-        template Pass {
-            param number: int
-            render-slot id="{number}" key=pass ...rest
-        }
-        template Depth { box ...rest; }
-        template Main {
-            box id=panel
-            box blend-mode=lighten clip-path=none
-            box blend-mode=subtract
-            use Pass id=instance number=4294967295 clip-path="polygon(0px 0px, 90px 0px, 0px 60px)"
-            render-slot id=4294967295
-            host_slot id=overlay
-            viewport id=scene
-            use Depth skew-x="30deg" skew-y=-0.25 rotate-x="0.3rad" rotate-y=0.4 translate-z="-16px" perspective="650px"
-        }
-    "##;
+    let source = r#"
+@fret(1)
+
+style (&panel) {
+    blend-mode: "darken"
+    clip-path: "polygon(0% 25%, 25% 0%, 75% 0%, 100% 25%, 100% 75%, 75% 100%, 25% 100%, 0% 75%)"
+}
+style (&pass) {
+    blend-mode: "dst-in"
+}
+style (viewport) {
+    fit: "cover"
+}
+template Pass {
+    param number: Int
+    param ...rest: Props
+    render_slot &pass ...rest {
+        id: number
+    }
+}
+template Depth {
+    param ...rest: Props
+    box ...rest
+}
+template Main {
+    box &panel
+    box {
+        blend-mode: "lighten"
+        clip-path: "none"
+    }
+    box {
+        blend-mode: "subtract"
+    }
+    Pass &instance(number: 4294967295) ...{ clip-path: "polygon(0px 0px, 90px 0px, 0px 60px)" }
+    render_slot {
+        id: 4294967295
+    }
+    host_slot &overlay
+    viewport &scene
+    Depth() ...{ skew-x: "30deg"; skew-y: -0.25; rotate-x: "0.3rad"; rotate-y: 0.4; translate-z: "-16px"; perspective: "650px" }
+}
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = mount_blueprint(
@@ -83,9 +102,9 @@ fn w2a_properties_mount_through_styles_and_templates_and_patch_in_place() {
     );
 
     let revised = source
-        .replace("number=4294967295", "number=0")
-        .replace("fit cover", "fit fill")
-        .replace(" perspective=\"650px\"", "");
+        .replace("number: 4294967295", "number: 0")
+        .replace("fit: \"cover\"", "fit: \"fill\"")
+        .replace("; perspective: \"650px\"", "");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -116,11 +135,27 @@ fn w2a_properties_mount_through_styles_and_templates_and_patch_in_place() {
 fn w2a_reactive_values_apply_and_invalid_updates_do_not_replace_them() {
     let source = parse_blueprint(
         r#"
-        style ".resized" { width 80; }
-        style "viewport" { transition rotate-y "1s" linear; }
+        @fret(1)
+
+        style (.resized) {
+            width: 80px
+        }
+        style (viewport) {
+            @transition(rotate-y, 1000.0ms, "linear")
+        }
         template Main {
-            render-slot key=pass class="{skin}" id="{slot}" blend-mode="{blend}" clip-path="{outline}" skew-x="{angle}" translate-z="{depth}"
-            viewport fit="{fit}" rotate-y="{turn}"
+            render_slot &pass {
+                class: skin
+                id: slot
+                blend-mode: blend
+                clip-path: outline
+                skew-x: angle
+                translate-z: depth
+            }
+            viewport {
+                fit: fit
+                rotate-y: turn
+            }
         }
     "#,
     )
@@ -226,37 +261,40 @@ fn w2a_reactive_values_apply_and_invalid_updates_do_not_replace_them() {
 #[test]
 fn w2a_invalid_values_produce_source_diagnostics() {
     for (element, property) in [
-        ("render-slot", "`id`"),
-        ("render-slot id=-1", "u32"),
-        ("render-slot id=4294967296", "u32"),
-        ("render-slot id=1.0", "u32"),
-        ("render-slot id=\"1\"", "u32"),
-        ("render-slot id=#null", "u32"),
-        ("render-slot id=#true", "u32"),
-        ("render-slot bind:id=\"slot\"", "`bind:id`"),
-        ("box blend-mode=overlay", "`blend-mode`"),
-        ("box blend-mode=1", "`blend-mode`"),
-        ("box clip-path=#true", "`clip-path`"),
-        ("box clip-path=\"polygon(0% 0%, 100% 0%)\"", "`clip-path`"),
+        ("render_slot", "`id`"),
+        ("render_slot { id: -1 }", "u32"),
+        ("render_slot { id: 4294967296 }", "u32"),
+        ("render_slot { id: 1.0 }", "u32"),
+        ("render_slot { id: \"1\" }", "u32"),
+        ("render_slot { id: null }", "u32"),
+        ("render_slot { id: true }", "u32"),
+        ("render_slot { id <=> slot }", "id"),
+        ("box { blend-mode: \"overlay\" }", "`blend-mode`"),
+        ("box { blend-mode: 1 }", "`blend-mode`"),
+        ("box { clip-path: true }", "`clip-path`"),
         (
-            "box clip-path=\"polygon(0% 0%, 100% 0%, 25% 25%, 100% 100%, 0% 100%)\"",
+            "box { clip-path: \"polygon(0% 0%, 100% 0%)\" }",
             "`clip-path`",
         ),
         (
-            "box clip-path=\"polygon(0px 0px, 100px 0px, 0px 100vw)\"",
+            "box { clip-path: \"polygon(0% 0%, 100% 0%, 25% 25%, 100% 100%, 0% 100%)\" }",
             "`clip-path`",
         ),
         (
-            "box clip-path=\"polygon(0% 25%, 25% 0%, 75% 0%, 100% 25%, 100% 75%, 75% 100%, 50% 110%, 25% 100%, 0% 75%)\"",
+            "box { clip-path: \"polygon(0px 0px, 100px 0px, 0px 100vw)\" }",
             "`clip-path`",
         ),
-        ("viewport fit=stretch", "`fit`"),
-        ("box skew-x=\"1turn\"", "`skew-x`"),
-        ("box rotate-x=\"2px\"", "`rotate-x`"),
-        ("box translate-z=\"50%\"", "`translate-z`"),
-        ("box perspective=\"4vw\"", "`perspective`"),
+        (
+            "box { clip-path: \"polygon(0% 25%, 25% 0%, 75% 0%, 100% 25%, 100% 75%, 75% 100%, 50% 110%, 25% 100%, 0% 75%)\" }",
+            "`clip-path`",
+        ),
+        ("viewport { fit: \"stretch\" }", "`fit`"),
+        ("box { skew-x: \"1turn\" }", "`skew-x`"),
+        ("box { rotate-x: \"2px\" }", "`rotate-x`"),
+        ("box { translate-z: \"50%\" }", "`translate-z`"),
+        ("box { perspective: \"4vw\" }", "`perspective`"),
     ] {
-        let source = parse_blueprint(&format!("template Main {{ {element}; }}")).unwrap();
+        let source = parse_blueprint(&format!("@fret(1); template Main {{ {element} }}")).unwrap();
         let error = mount_blueprint(
             &mut UiTree::new(),
             &mut DataStore::new(),
@@ -270,10 +308,19 @@ fn w2a_invalid_values_produce_source_diagnostics() {
     }
 
     let source = parse_blueprint(
-        r#"
-        template Pass { param number: int; render-slot id="{number}"; }
-        template Main { use Pass number=-1; }
-    "#,
+        r"
+@fret(1)
+
+template Pass {
+    param number: Int
+    render_slot {
+        id: number
+    }
+}
+template Main {
+    Pass(number: -1)
+}
+    ",
     )
     .unwrap();
     let error = mount_blueprint(
@@ -291,30 +338,42 @@ fn w2a_invalid_values_produce_source_diagnostics() {
 fn w2a_keyframes_interpolate_typed_values_and_restore_authored_bases() {
     let source = parse_blueprint(
         r#"
-        style ".animated" {
-            animation tilt "1s" linear
+        @fret(1)
+
+        style (.animated) {
+            @animation(track: "tilt", frames: "tilt", duration: 1000.0ms, curve: "linear")
         }
         keyframes tilt {
-            at 0 {
-                skew-x "0deg"
-                skew-y 0
-                rotate-x 0
-                rotate-y 0
-                translate-z "0px"
-                perspective "400px"
+            from {
+                skew-x: "0deg"
+                skew-y: 0
+                rotate-x: 0
+                rotate-y: 0
+                translate-z: 0px
+                perspective: 400px
             }
-            at 1 {
-                skew-x "30deg"
-                skew-y -0.2
-                rotate-x "0.8rad"
-                rotate-y 0.4
-                translate-z $depth
-                perspective "800px"
+            to {
+                skew-x: "30deg"
+                skew-y: -0.2
+                rotate-x: "0.8rad"
+                rotate-y: 0.4
+                translate-z: $(depth)
+                perspective: 800px
             }
         }
-        tokens { depth "80px"; }
+        @tokens {
+            depth: 80px
+        }
         template Main {
-            box class=animated skew-x=0.1 skew-y=0.2 rotate-x=0.3 rotate-y=0.4 translate-z="10px" perspective="900px"
+            box {
+                class: "animated"
+                skew-x: 0.1
+                skew-y: 0.2
+                rotate-x: 0.3
+                rotate-y: 0.4
+                translate-z: 10px
+                perspective: 900px
+            }
         }
     "#,
     )
@@ -352,7 +411,18 @@ fn w2a_keyframes_reject_wrong_units_and_non_finite_values() {
         ("perspective", "1e100"),
     ] {
         let source = parse_blueprint(&format!(
-            "keyframes invalid {{ at 0 {{ {name} {value}; }}; }}\ntemplate Main {{ box; }}"
+            r"
+@fret(1)
+
+keyframes invalid {{
+    from {{
+        {name}: {value}
+    }}
+}}
+template Main {{
+    box
+}}
+"
         ))
         .unwrap();
         let error = source.compile(&[]).unwrap_err();

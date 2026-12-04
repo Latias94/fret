@@ -44,8 +44,13 @@ fn environment_changes_restyle_a_mounted_surface_and_preserve_a_wayland_theme_ev
     let mut store = DataStore::new();
     let module = parse_blueprint(
         r##"
+        @fret(1)
+
         template Main {
-            box width="2rem" bg="{$env.color-scheme == 'dark' ? '#141418' : '#ffffff'}";
+            box {
+                width: 2rem
+                bg: $(env.color-scheme) == "dark" ? "#141418" : "#ffffff"
+            }
         }
     "##,
     )

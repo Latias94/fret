@@ -137,18 +137,43 @@ impl Scene {
 }
 
 const NESTED: &str = r#"
-extern parent_open bool
-extern child_open bool
-action request_parent
+@fret(1)
+
+extern parent_open: Bool @host-path("parent_open")
+extern child_open: Bool @host-path("child_open")
+action request_parent() @host-action("request_parent")
 template Main {
-    box width=480 height=360 {
-        dialog id=parent open="{parent_open}" on-open-change=request_parent {
-            button "Parent" part=trigger
-            box id=parent-panel part=content width=210 height=130 {
-                button "Cancel" id=parent-cancel part=close autofocus=#true
-                dialog id=child open="{child_open}" {
-                    button "Child" part=trigger
-                    box id=child-panel part=content width=125 height=72 { button "Stay"; }
+    box {
+        width: 480px
+        height: 360px
+        dialog &parent {
+            open: parent_open
+            on-open-change: "request_parent"
+            button @part(trigger) {
+                value: "Parent"
+            }
+            box @part(content) {
+                id: "parent-panel"
+                width: 210px
+                height: 130px
+                button @part(close) {
+                    id: "parent-cancel"
+                    value: "Cancel"
+                    autofocus: true
+                }
+                dialog &child {
+                    open: child_open
+                    button @part(trigger) {
+                        value: "Child"
+                    }
+                    box @part(content) {
+                        id: "child-panel"
+                        width: 125px
+                        height: 72px
+                        button {
+                            value: "Stay"
+                        }
+                    }
                 }
             }
         }
@@ -311,19 +336,38 @@ fn edge_overlays_hold_the_release_until_the_receipt() {
     for (tag, accept) in [("drawer", true), ("sheet", false)] {
         let mut scene = Scene::new(&format!(
             r#"
-            extern shown bool
-            action changes
-            style ".panel" {{ opacity 1; transition opacity "120ms" linear; }}
-            style ".panel:ending" {{ opacity 0; }}
-            template Main {{
-                box width=480 height=360 {{
-                    {tag} id=edge open="{{shown}}" on-open-change=changes swipe=#true side=bottom {{
-                        box id=panel part=content class=panel width=200 height=130 {{
-                            box id=handle part=handle width=180 height=30
-                        }}
-                    }}
+@fret(1)
+
+extern shown: Bool @host-path("shown")
+action changes() @host-action("changes")
+style (.panel) {{
+    opacity: 1
+    @transition(opacity, 120.0ms, "linear")
+}}
+style (.panel:ending) {{
+    opacity: 0
+}}
+template Main {{
+    box {{
+        width: 480px
+        height: 360px
+        {tag} &edge {{
+            open: shown
+            on-open-change: "changes"
+            swipe: true
+            side: "bottom"
+            box &panel @part(content) {{
+                class: "panel"
+                width: 200px
+                height: 130px
+                box &handle @part(handle) {{
+                    width: 180px
+                    height: 30px
                 }}
             }}
+        }}
+    }}
+}}
         "#
         ));
         scene.set("shown", true);
@@ -374,13 +418,31 @@ fn edge_overlays_hold_the_release_until_the_receipt() {
 fn drawer_hands_off_touch_scroll_only_at_its_dismiss_edge() {
     let mut scene = Scene::new(
         r#"
+        @fret(1)
+
         template Main {
-            box width=480 height=360 {
-                drawer id=drawer default-open=#true side=bottom {
-                    box id=panel part=content width=220 height=170 {
-                        box part=handle width=180 height=20
-                        scroll_view id=scroll scroll-axis=vertical width=200 height=120 {
-                            box height=420 flex-shrink=0 width=200
+            box {
+                width: 480px
+                height: 360px
+                drawer &drawer {
+                    default-open: true
+                    side: "bottom"
+                    box &panel @part(content) {
+                        width: 220px
+                        height: 170px
+                        box @part(handle) {
+                            width: 180px
+                            height: 20px
+                        }
+                        scroll_view &scroll {
+                            scroll-axis: "vertical"
+                            width: 200px
+                            height: 120px
+                            box {
+                                height: 420px
+                                flex-shrink: 0
+                                width: 200px
+                            }
                         }
                     }
                 }
@@ -428,17 +490,28 @@ fn pointer_up_can_be_the_only_fling_sample() {
         let overlay = tag != "toast_viewport";
         let source = if overlay {
             format!(
-                r#"{tag} id=owner default-open=#true side=bottom swipe=#true {{
-                box part=content width=180 height=120 {{ box id=grab part=handle width=150 height=40; }}
+                r#"{tag} &owner {{
+                default-open: true; side: "bottom"; swipe: true;
+                box @part(content) {{ width: 180px; height: 120px; box &grab @part(handle) {{ width: 150px; height: 40px }} }}
             }}"#
             )
         } else {
             String::from(
-                r#"toast_viewport id=owner { box id=grab part=item width=150 height=40; }"#,
+                r#"toast_viewport &owner { box &grab @part(item) { width: 150px; height: 40px } }"#,
             )
         };
         let mut scene = Scene::new(&format!(
-            "template Main {{ box width=480 height=360 {{ {source}; }}; }}"
+            r"
+@fret(1)
+
+template Main {{
+    box {{
+        width: 480px
+        height: 360px
+        {source}
+    }}
+}}
+"
         ));
         let owner = scene.control("owner");
         if !overlay {
@@ -470,20 +543,50 @@ fn pointer_up_can_be_the_only_fling_sample() {
 fn nearest_tooltip_owns_dwell_and_does_not_warm_a_hover_card() {
     let mut scene = Scene::new(
         r#"
+        @fret(1)
+
         template Main {
-            box width=480 height=360 flex-direction=column gap=60 {
-                tooltip id=outer warm-group=help delay-ms=70 {
-                    box id=outer-trigger part=trigger width=160 height=50 {
-                        tooltip id=inner warm-group=help delay-ms=70 {
-                            box id=inner-trigger part=trigger width=90 height=32
-                            text "Inner help" part=content
+            box {
+                width: 480px
+                height: 360px
+                flex-direction: "column"
+                gap: 60px
+                tooltip &outer {
+                    warm-group: "help"
+                    delay-ms: 70
+                    box @part(trigger) {
+                        id: "outer-trigger"
+                        width: 160px
+                        height: 50px
+                        tooltip &inner {
+                            warm-group: "help"
+                            delay-ms: 70
+                            box @part(trigger) {
+                                id: "inner-trigger"
+                                width: 90px
+                                height: 32px
+                            }
+                            text @part(content) {
+                                value: "Inner help"
+                            }
                         }
                     }
-                    text "Outer help" part=content
+                    text @part(content) {
+                        value: "Outer help"
+                    }
                 }
-                hover_card id=card warm-group=help delay-ms=70 {
-                    box id=card-trigger part=trigger width=90 height=45
-                    box part=content width=160 height=80
+                hover_card &card {
+                    warm-group: "help"
+                    delay-ms: 70
+                    box @part(trigger) {
+                        id: "card-trigger"
+                        width: 90px
+                        height: 45px
+                    }
+                    box @part(content) {
+                        width: 160px
+                        height: 80px
+                    }
                 }
             }
         }
@@ -503,19 +606,46 @@ fn nearest_tooltip_owns_dwell_and_does_not_warm_a_hover_card() {
 }
 
 const POPOVER: &str = r#"
-extern shown bool
-action request_open
+@fret(1)
+
+extern shown: Bool @host-path("shown")
+action request_open() @host-action("request_open")
 template Main {
-    box width=480 height=360 flex-direction=column {
-        scroll_view id=scroll width=180 height=68 {
-            box height=240 flex-shrink=0 flex-direction=column {
-                popover id=pop open="{shown}" on-open-change=request_open width=100 height=30 {
-                    button "Launch" id=anchor part=trigger width=90 height=28
-                    box id=panel part=content width=120 height=40 { button "Internal" autofocus=#true; }
+    box {
+        width: 480px
+        height: 360px
+        flex-direction: "column"
+        scroll_view &scroll {
+            width: 180px
+            height: 68px
+            box {
+                height: 240px
+                flex-shrink: 0
+                flex-direction: "column"
+                popover &pop {
+                    open: shown
+                    on-open-change: "request_open"
+                    width: 100px
+                    height: 30px
+                    button &anchor @part(trigger) {
+                        value: "Launch"
+                        width: 90px
+                        height: 28px
+                    }
+                    box &panel @part(content) {
+                        width: 120px
+                        height: 40px
+                        button {
+                            value: "Internal"
+                            autofocus: true
+                        }
+                    }
                 }
             }
         }
-        button "Outside" id=outside
+        button &outside {
+            value: "Outside"
+        }
     }
 }
 "#;
@@ -532,12 +662,33 @@ fn anchor_clip_restores_but_recycling_retires_the_opening() {
 fn layout_only_viewport_resize_restores_an_open_popover_anchor() {
     let mut scene = Scene::new(
         r#"
+        @fret(1)
+
         template Main {
-            box width="100%" height="100%" flex-direction=column {
-                box height=130 flex-shrink=0
-                popover id=pop open=#true height=30 flex-shrink=0 {
-                    button "Launch" part=trigger width=80 height=28
-                    box part=content width=100 height=36 { text "Details"; }
+            box {
+                width: 100%
+                height: 100%
+                flex-direction: "column"
+                box {
+                    height: 130px
+                    flex-shrink: 0
+                }
+                popover &pop {
+                    open: true
+                    height: 30px
+                    flex-shrink: 0
+                    button @part(trigger) {
+                        value: "Launch"
+                        width: 80px
+                        height: 28px
+                    }
+                    box @part(content) {
+                        width: 100px
+                        height: 36px
+                        text {
+                            value: "Details"
+                        }
+                    }
                 }
             }
         }
@@ -675,7 +826,7 @@ fn replacing_a_core_opening_retires_its_pending_close() {
 
 #[test]
 fn keyboard_blur_does_not_steal_the_new_focus() {
-    let mut scene = Scene::new(&POPOVER.replace("open=\"{shown}\"", "bind:open=\"{shown}\""));
+    let mut scene = Scene::new(&POPOVER.replace("open: shown", "open <=> shown"));
     scene.set("shown", true);
     scene.pump(0);
     let pop = scene.control("pop");
@@ -701,25 +852,62 @@ fn keyboard_blur_does_not_steal_the_new_focus() {
 }
 
 const HOVER: &str = r#"
-extern shown bool
-action request_hover
+@fret(1)
+
+extern shown: Bool @host-path("shown")
+action request_hover() @host-action("request_hover")
 template Main {
-    box width=480 height=360 flex-direction=column {
-        hover_card id=hover open="{shown}" on-open-change=request_hover delay-ms=0 side=right {
-            box id=trigger part=trigger width=80 height=35
-            box id=panel part=content width=120 height=60 {
-                hover_card id=middle delay-ms=0 side=right {
-                    box id=middle-trigger part=trigger width=50 height=35
-                    box part=content width=110 height=65 {
-                        hover_card id=leaf delay-ms=0 side=right {
-                            box id=leaf-trigger part=trigger width=50 height=35
-                            box id=leaf-panel part=content width=100 height=70
+    box {
+        width: 480px
+        height: 360px
+        flex-direction: "column"
+        hover_card &hover {
+            open: shown
+            on-open-change: "request_hover"
+            delay-ms: 0
+            side: "right"
+            box &trigger @part(trigger) {
+                width: 80px
+                height: 35px
+            }
+            box &panel @part(content) {
+                width: 120px
+                height: 60px
+                hover_card &middle {
+                    delay-ms: 0
+                    side: "right"
+                    box @part(trigger) {
+                        id: "middle-trigger"
+                        width: 50px
+                        height: 35px
+                    }
+                    box @part(content) {
+                        width: 110px
+                        height: 65px
+                        hover_card &leaf {
+                            delay-ms: 0
+                            side: "right"
+                            box @part(trigger) {
+                                id: "leaf-trigger"
+                                width: 50px
+                                height: 35px
+                            }
+                            box @part(content) {
+                                id: "leaf-panel"
+                                width: 100px
+                                height: 70px
+                            }
                         }
                     }
                 }
             }
         }
-        box id=outside position=absolute inset-bottom=0 width=120 height=30
+        box &outside {
+            position: "absolute"
+            inset-bottom: 0px
+            width: 120px
+            height: 30px
+        }
     }
 }
 "#;
@@ -888,13 +1076,33 @@ fn shrinkable_toast_sequences_preserve_order_and_retire_slot_identity() {
 fn run_toasts(ops: &[ToastOp]) -> Result<(), &'static str> {
     let mut scene = Scene::new(
         r#"
-        extern expanded bool
-        style ".card" { opacity 1; transition opacity "120ms" linear; }
-        style ".card:ending" { opacity 0; }
+        @fret(1)
+
+        extern expanded: Bool @host-path("expanded")
+        style (.card) {
+            opacity: 1
+            @transition(opacity, 120.0ms, "linear")
+        }
+        style (.card:ending) {
+            opacity: 0
+        }
         template Main {
-            toast_viewport id=toast queue-capacity=4 expanded="{expanded}" flex-direction=column {
-                box part=item class=card { text "" part=message; }
-                box part=item class=card { text "" part=message; }
+            toast_viewport &toast {
+                queue-capacity: 4
+                expanded: expanded
+                flex-direction: "column"
+                box @part(item) {
+                    class: "card"
+                    text @part(message) {
+                        value: ""
+                    }
+                }
+                box @part(item) {
+                    class: "card"
+                    text @part(message) {
+                        value: ""
+                    }
+                }
             }
         }
     "#,
@@ -988,16 +1196,35 @@ enum UiOp {
 fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
     let mut scene = Scene::new(
         r#"
-        extern shown bool
-        extern payload string
-        action completed
-        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
-        style ".panel" { exit leave "120ms"; }
+        @fret(1)
+
+        extern shown: Bool @host-path("shown")
+        extern payload: String @host-path("payload")
+        action completed() @host-action("completed")
+        keyframes leave {
+            from {
+                opacity: 1
+            }
+            to {
+                opacity: 0
+            }
+        }
+        style (.panel) {
+            @animation(track: "leave", frames: "leave", duration: 120.0ms, curve: "linear", phase: "exit")
+        }
         template Main {
-            dialog id=dialog open="{shown}" {
-                box id=panel part=content class=panel width=120 height=40 {
-                    text id=message value="{payload}"
-                    on animation-end { emit completed; }
+            dialog &dialog {
+                open: shown
+                box &panel @part(content) {
+                    class: "panel"
+                    width: 120px
+                    height: 40px
+                    text &message {
+                        value: payload
+                    }
+                    on animation-end => {
+                        emit completed()
+                    }
                 }
             }
         }
@@ -1134,10 +1361,17 @@ fn check_ops<Op: Copy + std::fmt::Debug>(
 fn reducing_capacity_never_evicts_accepted_toasts() {
     let mut scene = Scene::new(
         r#"
-        extern capacity int
+        @fret(1)
+
+        extern capacity: Int @host-path("capacity")
         template Main {
-            toast_viewport id=deck queue-capacity="{capacity}" {
-                box part=item { text "" part=message; }
+            toast_viewport &deck {
+                queue-capacity: capacity
+                box @part(item) {
+                    text @part(message) {
+                        value: ""
+                    }
+                }
             }
         }
     "#,

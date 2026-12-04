@@ -1768,13 +1768,32 @@ mod tests {
             &mut store,
             parse_blueprint(
                 r#"
+                @fret(1)
+
                 template Picker {
-                    box width=320 height=240 {
-                        select id=picker width=180 {
-                            box id=opener part=trigger width=100 height=30 aria-label=Pick
-                            box id=popup part=content width=100 flex-direction=column {
-                                text "One" id=one part=option item-key=one height=24
-                                text "Two" id=two part=option item-key=two height=24
+                    box {
+                        width: 320px
+                        height: 240px
+                        select &picker {
+                            width: 180px
+                            box &opener @part(trigger) {
+                                width: 100px
+                                height: 30px
+                                aria-label: "Pick"
+                            }
+                            box &popup @part(content) {
+                                width: 100px
+                                flex-direction: "column"
+                                text &one @part(option) {
+                                    value: "One"
+                                    item-key: "one"
+                                    height: 24px
+                                }
+                                text &two @part(option) {
+                                    value: "Two"
+                                    item-key: "two"
+                                    height: 24px
+                                }
                             }
                         }
                     }

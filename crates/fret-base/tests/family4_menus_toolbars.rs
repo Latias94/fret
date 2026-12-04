@@ -12,66 +12,193 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const SOURCE: &str = r#"
-action select_leaf
-action open_changed
-action radio_changed
+@fret(1)
+
+action select_leaf() @host-action("select_leaf")
+action open_changed() @host-action("open_changed")
+action radio_changed() @host-action("radio_changed")
 template Main {
-    box id=surface width=760 height=510 flex-direction=column {
-        button "Before" id=before width=80 height=32
-        menu_bar id=bar height=32 {
-            menu id=first part=entry {
-                text "File" id=first_trigger part=trigger aria-label=File width=88 height=32
-                box id=first_panel part=content width=132 height=100 flex-direction=column {
-                    menu id=second part=entry {
-                        box id=second_trigger part=trigger aria-label=Recent width=132 height=32
-                        box id=second_panel part=content width=132 height=96 flex-direction=column {
-                            menu id=third part=entry {
-                                box id=third_trigger part=trigger aria-label=Projects width=132 height=32
-                                box id=third_panel part=content width=138 height=76 flex-direction=column {
-                                    scroll_view id=scroll width=138 height=76 scroll-axis=vertical focusable=#false {
-                                        box width=138 flex-direction=column flex-shrink=0 {
-                                            menu_item id=leaf part=entry aria-label="Open project" on-select=select_leaf height=28 flex-shrink=0
-                                            box id=plain part=entry aria-label="Open archive" height=28 flex-shrink=0
-                                            box height=240 flex-shrink=0
+    box &surface {
+        width: 760px
+        height: 510px
+        flex-direction: "column"
+        button &before {
+            value: "Before"
+            width: 80px
+            height: 32px
+        }
+        menu_bar &bar {
+            height: 32px
+            menu &first @part(entry) {
+                text &first_trigger @part(trigger) {
+                    value: "File"
+                    aria-label: "File"
+                    width: 88px
+                    height: 32px
+                }
+                box &first_panel @part(content) {
+                    width: 132px
+                    height: 100px
+                    flex-direction: "column"
+                    menu &second @part(entry) {
+                        box &second_trigger @part(trigger) {
+                            aria-label: "Recent"
+                            width: 132px
+                            height: 32px
+                        }
+                        box &second_panel @part(content) {
+                            width: 132px
+                            height: 96px
+                            flex-direction: "column"
+                            menu &third @part(entry) {
+                                box &third_trigger @part(trigger) {
+                                    aria-label: "Projects"
+                                    width: 132px
+                                    height: 32px
+                                }
+                                box &third_panel @part(content) {
+                                    width: 138px
+                                    height: 76px
+                                    flex-direction: "column"
+                                    scroll_view &scroll {
+                                        width: 138px
+                                        height: 76px
+                                        scroll-axis: "vertical"
+                                        focusable: false
+                                        box {
+                                            width: 138px
+                                            flex-direction: "column"
+                                            flex-shrink: 0
+                                            menu_item &leaf @part(entry) {
+                                                aria-label: "Open project"
+                                                on-select: "select_leaf"
+                                                height: 28px
+                                                flex-shrink: 0
+                                            }
+                                            box &plain @part(entry) {
+                                                aria-label: "Open archive"
+                                                height: 28px
+                                                flex-shrink: 0
+                                            }
+                                            box {
+                                                height: 240px
+                                                flex-shrink: 0
+                                            }
                                         }
                                     }
                                 }
                             }
-                            box id=other part=item aria-label=Old height=32
+                            box &other @part(item) {
+                                aria-label: "Old"
+                                height: 32px
+                            }
                         }
                     }
-                    menu_item_checkbox id=check part=entry aria-label="Remember files" height=32
-                    box id=disabled part=item aria-label="Recent duplicates" disabled=#true height=32
+                    menu_item_checkbox &check @part(entry) {
+                        aria-label: "Remember files"
+                        height: 32px
+                    }
+                    box &disabled @part(item) {
+                        aria-label: "Recent duplicates"
+                        disabled: true
+                        height: 32px
+                    }
                 }
             }
-            menu id=edit part=entry {
-                text "Edit" id=edit_trigger part=trigger aria-label=Edit width=88 height=32
-                box id=edit_panel part=content width=120 height=60 flex-direction=column {
-                    menu_item_radio id=one part=entry group=mode aria-label=One value="{one}" height=28
-                    if "{show_two}" {
-                        menu_item_radio id=two part=entry group=mode aria-label=Two value="{two}" height=28
+            menu &edit @part(entry) {
+                text &edit_trigger @part(trigger) {
+                    value: "Edit"
+                    aria-label: "Edit"
+                    width: 88px
+                    height: 32px
+                }
+                box &edit_panel @part(content) {
+                    width: 120px
+                    height: 60px
+                    flex-direction: "column"
+                    menu_item_radio &one @part(entry) {
+                        group: "mode"
+                        aria-label: "One"
+                        value: one
+                        height: 28px
+                    }
+                    if (show_two) {
+                        menu_item_radio &two @part(entry) {
+                            group: "mode"
+                            aria-label: "Two"
+                            value: two
+                            height: 28px
+                        }
                     }
                 }
             }
         }
-        button "After" id=after width=80 height=32
-        context_menu id=context width=240 height=50 {
-            box id=context_trigger part=trigger width=240 height=50 aria-label=Scene
-            box id=context_panel part=content width=110 height=32 {
-                box part=entry aria-label=Rename width=110 height=32
+        button &after {
+            value: "After"
+            width: 80px
+            height: 32px
+        }
+        context_menu &context {
+            width: 240px
+            height: 50px
+            box &context_trigger @part(trigger) {
+                width: 240px
+                height: 50px
+                aria-label: "Scene"
+            }
+            box &context_panel @part(content) {
+                width: 110px
+                height: 32px
+                box @part(entry) {
+                    aria-label: "Rename"
+                    width: 110px
+                    height: 32px
+                }
             }
         }
-        if "{dial_visible}" {
-            radial_menu id=dial width=200 height=150 {
-                box part=item id=east item-key=east aria-label=East width=36 height=26
-                box part=item id=south item-key=south aria-label=South width=36 height=26
-                box part=item id=west item-key=west aria-label=West width=36 height=26
-                box part=item id=north item-key=north aria-label=North width=36 height=26
+        if (dial_visible) {
+            radial_menu &dial {
+                width: 200px
+                height: 150px
+                box &east @part(item) {
+                    item-key: "east"
+                    aria-label: "East"
+                    width: 36px
+                    height: 26px
+                }
+                box &south @part(item) {
+                    item-key: "south"
+                    aria-label: "South"
+                    width: 36px
+                    height: 26px
+                }
+                box &west @part(item) {
+                    item-key: "west"
+                    aria-label: "West"
+                    width: 36px
+                    height: 26px
+                }
+                box &north @part(item) {
+                    item-key: "north"
+                    aria-label: "North"
+                    width: 36px
+                    height: 26px
+                }
             }
         }
-        toolbar id=toolbar orientation=vertical width=130 height=80 flex-direction=column {
-            button "Create" part=item id=create height=28
-            button "Delete" part=item id=delete height=28
+        toolbar &toolbar {
+            orientation: "vertical"
+            width: 130px
+            height: 80px
+            flex-direction: "column"
+            button &create @part(item) {
+                value: "Create"
+                height: 28px
+            }
+            button &delete @part(item) {
+                value: "Delete"
+                height: 28px
+            }
         }
     }
 }
@@ -294,9 +421,9 @@ fn controlled_close_waits_for_all_three_receipts_and_rejects_a_stale_one() {
         .iter()
         .fold(SOURCE.to_owned(), |source, name| {
             source.replace(
-                &format!("menu id={name} part=entry"),
+                &format!("menu &{name} @part(entry) {{"),
                 &format!(
-                    "menu id={name} part=entry open=\"{{{name}_open}}\" on-open-change=open_changed"
+                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on-open-change: \"open_changed\""
                 ),
             )
         });
@@ -342,13 +469,13 @@ fn controlled_close_waits_for_all_three_receipts_and_rejects_a_stale_one() {
 fn programmatic_parent_close_retires_children_and_invalidates_old_open_requests() {
     for pending in [false, true] {
         let mut source = SOURCE.replace(
-            "menu id=second part=entry",
-            "menu id=second part=entry open=\"{second_open}\"",
+            "menu &second @part(entry) {",
+            "menu &second @part(entry) {\n                open: second_open",
         );
         if pending {
             source = source.replace(
-                "menu id=third part=entry",
-                "menu id=third part=entry open=\"{third_open}\" on-open-change=open_changed",
+                "menu &third @part(entry) {",
+                "menu &third @part(entry) {\n                open: third_open\n                on-open-change: \"open_changed\"",
             );
         }
         let mut ui = Ui::new(&source);
@@ -381,12 +508,14 @@ fn programmatic_parent_close_retires_children_and_invalidates_old_open_requests(
 #[test]
 fn sibling_hover_switches_a_locked_third_level() {
     let mut ui = Ui::new(&SOURCE.replace(
-        "box id=other part=item aria-label=Old height=32",
+        "box &other @part(item) {\n                                aria-label: \"Old\"\n                                height: 32px\n                            }",
         r#"
-        menu id=sibling part=entry {
-            box id=sibling_trigger part=trigger aria-label=Archive width=132 height=32
-            box id=sibling_panel part=content width=132 height=32 {
-                menu_item part=entry aria-label=Browse width=132 height=32
+        menu &sibling @part(entry) {
+            box &sibling_trigger @part(trigger) { aria-label: "Archive"; width: 132px; height: 32px }
+            box &sibling_panel @part(content) {
+                width: 132px
+                height: 32px
+                menu_item @part(entry) { aria-label: "Browse"; width: 132px; height: 32px }
             }
         }
     "#,
@@ -416,12 +545,12 @@ fn sibling_hover_switches_a_locked_third_level() {
 fn rejected_new_menubar_branch_does_not_restore_the_accepted_old_branch() {
     let source = SOURCE
         .replace(
-            "menu id=first part=entry",
-            "menu id=first part=entry open=\"{first_open}\" on-open-change=open_changed",
+            "menu &first @part(entry) {",
+            "menu &first @part(entry) {\n                open: first_open\n                on-open-change: \"open_changed\"",
         )
         .replace(
-            "menu id=edit part=entry",
-            "menu id=edit part=entry open=\"{edit_open ?? false}\" on-open-change=open_changed",
+            "menu &edit @part(entry) {",
+            "menu &edit @part(entry) {\n                open: edit_open ?? false\n                on-open-change: \"open_changed\"",
         );
     let mut ui = Ui::new(&source);
     ui.set("edit_open", false);
@@ -447,25 +576,25 @@ fn rejected_new_menubar_branch_does_not_restore_the_accepted_old_branch() {
 fn menubar_typeahead_and_tab_repair_follow_nested_trigger_replacement() {
     let source = SOURCE
         .replace(
-            "text \"File\" id=first_trigger part=trigger aria-label=File width=88 height=32",
+            "text &first_trigger @part(trigger) {\n                    value: \"File\"\n                    aria-label: \"File\"\n                    width: 88px\n                    height: 32px\n                }",
             r#"
-        if "{replace_trigger ?? false}" {
-            button "New File" id=replacement part=trigger width=88 height=32
-        }
-        else {
-            text "File" id=first_trigger part=trigger aria-label=File width=88 height=32
+        if (replace_trigger ?? false) {
+            button &replacement("New File") @part(trigger) { width: 88px; height: 32px }
+        } else {
+            text &first_trigger("File") @part(trigger) { aria-label: "File"; width: 88px; height: 32px }
         }
     "#,
         )
         .replace(
-            "menu id=edit part=entry {",
+            "menu &edit @part(entry) {",
             r#"
-            box aria-hidden=#true {
-                box id=hidden_item part=entry aria-label=Hidden width=80 height=32
+            box {
+                aria-hidden: true
+                box &hidden_item @part(entry) { aria-label: "Hidden"; width: 80px; height: 32px }
             }
-            box id=bare part=item aria-label=Search width=80 height=32
-            box id=bare_disabled part=entry aria-label=View disabled=#true width=80 height=32
-            menu id=edit part=entry {
+            box &bare @part(item) { aria-label: "Search"; width: 80px; height: 32px }
+            box &bare_disabled @part(entry) { aria-label: "View"; disabled: true; width: 80px; height: 32px }
+            menu &edit @part(entry) {
     "#,
         );
     let mut ui = Ui::new(&source);
@@ -494,8 +623,8 @@ fn menubar_typeahead_and_tab_repair_follow_nested_trigger_replacement() {
 #[test]
 fn controlled_hover_receipt_after_pointer_exit_cannot_open_or_take_focus() {
     let mut ui = Ui::new(&SOURCE.replace(
-        "menu id=third part=entry",
-        "menu id=third part=entry open=\"{third_open}\" on-open-change=open_changed",
+        "menu &third @part(entry) {",
+        "menu &third @part(entry) {\n                open: third_open\n                on-open-change: \"open_changed\"",
     ));
     for name in ["first", "second"] {
         ui.activate(&format!("{name}_trigger"), SeatId::PRIMARY)
@@ -518,8 +647,8 @@ fn controlled_hover_receipt_after_pointer_exit_cannot_open_or_take_focus() {
 #[test]
 fn delayed_menubar_open_cannot_capture_a_finished_press() {
     let source = SOURCE.replace(
-        "menu id=first part=entry",
-        "menu id=first part=entry open=\"{first_open}\" on-open-change=open_changed",
+        "menu &first @part(entry) {",
+        "menu &first @part(entry) {\n                open: first_open\n                on-open-change: \"open_changed\"",
     );
     for finish in [0, 1, 2] {
         let mut ui = Ui::new(&source);
@@ -622,8 +751,8 @@ fn radial_cancel_uses_explicit_seat_and_window_blur_clears_the_surface() {
 #[test]
 fn radio_publishes_loser_first_and_delayed_receipt_echo_cannot_reclaim_group() {
     let source = SOURCE.replace(
-        "group=mode aria-label",
-        "group=mode on-change=radio_changed aria-label",
+        "group: \"mode\"",
+        "group: \"mode\"; on-change: \"radio_changed\"",
     );
     for remove_winner in [false, true] {
         let mut ui = Ui::new(&source);
@@ -672,7 +801,10 @@ fn radio_publishes_loser_first_and_delayed_receipt_echo_cannot_reclaim_group() {
 
 #[test]
 fn keyboard_uses_current_rtl_panel_and_tab_leaves_the_bar() {
-    let mut ui = Ui::new(&SOURCE.replace("id=surface width", "id=surface direction=rtl width"));
+    let mut ui = Ui::new(&SOURCE.replace(
+        "box &surface {",
+        "box &surface {\n        direction: \"rtl\"",
+    ));
     ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
     ui.pump(0);
     let second = ui.node("second_trigger");
@@ -704,11 +836,11 @@ fn keyboard_uses_current_rtl_panel_and_tab_leaves_the_bar() {
 #[test]
 fn tab_waits_for_menu_close_receipt_and_does_not_override_new_focus() {
     let source = SOURCE.replace(
-        "menu id=first part=entry {",
-        r#"menu id=first part=entry open="{first_open}" on-open-change=open_changed {"#,
+        "menu &first @part(entry) {",
+        "menu &first @part(entry) {\n                open: first_open\n                on-open-change: \"open_changed\"",
     ).replace(
-        "box id=disabled part=item aria-label=\"Recent duplicates\" disabled=#true height=32",
-        "button \"Internal A\" id=inside_a height=18; button \"Internal B\" id=inside_b height=18",
+        "box &disabled @part(item) {\n                        aria-label: \"Recent duplicates\"\n                        disabled: true\n                        height: 32px\n                    }",
+        "button &inside_a(\"Internal A\") { height: 18px }\n                    button &inside_b(\"Internal B\") { height: 18px }",
     );
     for (backwards, override_focus, expected) in [
         (false, false, "after"),
@@ -784,8 +916,8 @@ fn radial_release_does_not_reelect_a_filtered_sector_by_angle() {
 #[test]
 fn menubar_drag_release_does_not_pick_up_a_filtered_item() {
     let source = SOURCE.replace(
-        "id=check part=entry aria-label=\"Remember files\" height=32",
-        "id=check part=entry aria-label=\"Remember files\" height=32 { box id=check_child width=40 height=24; }",
+        "menu_item_checkbox &check @part(entry) {",
+        "menu_item_checkbox &check @part(entry) {\n                        box &check_child { width: 40px; height: 24px }",
     );
     let mut ui = Ui::new(&source);
     let root = ui.root();
@@ -1160,12 +1292,12 @@ fn replay_panels(ops: &[PanelOp]) -> Result<(), &'static str> {
     let triggers = ["first_trigger", "second_trigger", "third_trigger"];
     let panels = ["first_panel", "second_panel", "third_panel"];
     let source = names.iter().fold(
-        SOURCE.replace("id=surface width", "id=surface direction=rtl width"),
+        SOURCE.replace("box &surface {", "box &surface {\n        direction: \"rtl\""),
         |source, name| {
             source.replace(
-                &format!("menu id={name} part=entry"),
+                &format!("menu &{name} @part(entry) {{"),
                 &format!(
-                    "menu id={name} part=entry open=\"{{{name}_open}}\" on-open-change=open_changed"
+                    "menu &{name} @part(entry) {{\n                open: {name}_open\n                on-open-change: \"open_changed\""
                 ),
             )
         },

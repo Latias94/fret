@@ -14,39 +14,51 @@ use fret_devtools::{
 use fret_render::DrawList;
 
 const SKIN: &str = r#"
-    template Panel {
-        state view "elements"
-        state elements #null type=any
-        state element_query ""
-        state cascade #null type=any
-        state store_model #null type=any
-        state store_query ""
-        state store_draft ""
-        state events #null type=any
-        state perf #null type=any
+    @fret(1)
 
+    template Panel {
+        state view: String = "elements"
+        state elements: Value = null
+        state element_query: String = ""
+        state cascade: Value = null
+        state store_model: Value = null
+        state store_query: String = ""
+        state store_draft: String = ""
+        state events: Value = null
+        state perf: Value = null
         devtools_panel {
-            box part=elements {
-                host_slot id=rows part=element-rows scroll-axis=vertical width=180 height=64
-                box id=details part=accessibility-details {
-                    text "{elements.accessibility.role ?? ''}"
+            box @part(elements) {
+                host_slot &rows @part(element-rows) {
+                    scroll-axis: "vertical"
+                    width: 180px
+                    height: 64px
+                }
+                box &details @part(accessibility-details) {
+                    text {
+                        value: elements.accessibility.role ?? ""
+                    }
                 }
             }
-            box part=cascade
-            box part=store
-            box part=events
-            box part=perf { box part=perf-plot; }
+            box @part(cascade)
+            box @part(store)
+            box @part(events)
+            box @part(perf) {
+                box @part(perf-plot)
+            }
         }
     }
-
     template Row {
-        state label ""
-        state depth 0
-        state branch #false
-        state expanded #false
-        state selected #false
-
-        devtools_element height=20 { text "{label}" part=item; }
+        state label: String = ""
+        state depth: Int = 0
+        state branch: Bool = false
+        state expanded: Bool = false
+        state selected: Bool = false
+        devtools_element {
+            height: 20px
+            text @part(item) {
+                value: label
+            }
+        }
     }
 "#;
 
@@ -272,8 +284,16 @@ fn accessibility_details_are_only_published_when_visible() {
 #[test]
 fn conditionally_mounted_disabled_details_rebind_and_project() {
     let skin = SKIN.replace(
-        "box id=details part=accessibility-details {\n                    text \"{elements.accessibility.role ?? ''}\"\n                }",
-        "if \"{element_query == 'box'}\" id=has-details {\n                    box id=details part=accessibility-details disabled=#true\n                }",
+        r#"box &details @part(accessibility-details) {
+                    text {
+                        value: elements.accessibility.role ?? ""
+                    }
+                }"#,
+        r#"if (element_query == "box") @branch("has-details") {
+                    box &details @part(accessibility-details) {
+                        disabled: true
+                    }
+                }"#,
     );
     let mut scene = Scene::new();
     scene.open(&skin);
@@ -415,83 +435,97 @@ fn pick_does_not_intercept_cancelling_a_secondary_capture() {
 }
 
 #[test]
-fn host_and_studio_skins_wire_pick_and_render_accessibility_details() {
+fn host_skin_wires_pick_and_renders_accessibility_details() {
+    assert_skin_wires_pick_and_renders_accessibility_details(
+        include_str!("../../fret-host/src/session/devtools.fret"),
+        "HostDevTools",
+        "HostDevToolsRow",
+        "pick",
+        "accessibility_details",
+    );
+}
+
+#[test]
+fn studio_skin_wires_pick_and_renders_accessibility_details() {
+    let component = include_str!("../../../registries/fret-ui-studio/components/devtools.fret");
     let studio = [
         include_str!("../../../registries/fret-ui-studio/themes/dark.fret"),
-        include_str!("../../../registries/fret-ui-studio/components/devtools.fret"),
+        component
+            .trim_start()
+            .strip_prefix("@fret(1)")
+            .expect("the Studio DevTools skin must use Native Fret"),
     ]
     .join("\n");
-    for (source, panel, row, pick, details) in [
-        (
-            include_str!("../../fret-host/src/session/devtools.fret"),
-            "HostDevTools",
-            "HostDevToolsRow",
-            "pick",
-            "accessibility-details",
-        ),
-        (
-            &studio,
-            "DevTools",
-            "DevToolsElement",
-            "devtools-pick",
-            "devtools-accessibility-details",
-        ),
-    ] {
-        let mut scene = Scene::new();
-        scene.open_skin(source, panel, row);
-        let root = scene.tools.root().unwrap();
-        let pick = scene.tree.find_by_key(root, pick).unwrap();
-        let details = scene.tree.find_by_key(root, details).unwrap();
-        assert!(scene.tree.is_available(details));
-        assert_eq!(field(scene.accessibility(), "role").as_str(), Some("Box"));
+    assert_skin_wires_pick_and_renders_accessibility_details(
+        &studio,
+        "DevTools",
+        "DevToolsElement",
+        "devtools_pick",
+        "devtools_accessibility_details",
+    );
+}
 
-        let trigger_pick = |scene: &mut Scene| {
-            assert!(
-                scene
-                    .tree
-                    .trigger(pick, &EventKind::Click, ChangeSource::Mouse)
-            );
-            let [action] = scene
-                .store
-                .drain_actions(&mut scene.tree)
-                .try_into()
-                .unwrap();
-            assert_eq!(
-                scene
-                    .tools
-                    .handle_action(&mut scene.tree, &mut scene.store, &mut [], &action)
-                    .unwrap(),
-                DevToolsAction::Handled
-            );
-            assert!(scene.tools.is_picking());
-            assert!(!scene.tree.is_available(details));
-        };
-        trigger_pick(&mut scene);
-        assert!(scene.input(InputEvent::KeyDown {
-            stroke: KeyStroke {
-                key: KeyCode::Escape,
-                modifiers: Default::default(),
-                physical_key: None
-            },
-            repeat: false,
-        }));
-        assert!(!scene.tools.is_picking());
+fn assert_skin_wires_pick_and_renders_accessibility_details(
+    source: &str,
+    panel: &str,
+    row: &str,
+    pick: &str,
+    details: &str,
+) {
+    let mut scene = Scene::new();
+    scene.open_skin(source, panel, row);
+    let root = scene.tools.root().unwrap();
+    let pick = scene.tree.find_by_key(root, pick).unwrap();
+    let details = scene.tree.find_by_key(root, details).unwrap();
+    assert!(scene.tree.is_available(details));
+    assert_eq!(field(scene.accessibility(), "role").as_str(), Some("Box"));
 
-        trigger_pick(&mut scene);
-        scene.sync();
-        let bounds = scene.tree.visual_bounds(scene.subject).unwrap();
-        let point = [bounds.x + 1.0, bounds.y + 1.0];
-        let id = PointerId::Mouse;
-        let button = PointerButton::Primary;
-        assert!(scene.input(InputEvent::PointerDown { id, button, point }));
-        assert!(scene.input(InputEvent::PointerUp { id, button, point }));
-        assert_eq!(scene.tools.selected(), Some(scene.subject));
-        assert!(!scene.tools.is_picking());
-        scene.sync();
-        let pane = scene.tools.parts().unwrap();
-        assert!(scene.tree.bounds(pane.element_rows).unwrap().height > 0.0);
-        assert!(scene.tree.bounds(details).unwrap().height > 0.0);
-    }
+    let trigger_pick = |scene: &mut Scene| {
+        assert!(
+            scene
+                .tree
+                .trigger(pick, &EventKind::Click, ChangeSource::Mouse)
+        );
+        let [action] = scene
+            .store
+            .drain_actions(&mut scene.tree)
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            scene
+                .tools
+                .handle_action(&mut scene.tree, &mut scene.store, &mut [], &action)
+                .unwrap(),
+            DevToolsAction::Handled
+        );
+        assert!(scene.tools.is_picking());
+        assert!(!scene.tree.is_available(details));
+    };
+    trigger_pick(&mut scene);
+    assert!(scene.input(InputEvent::KeyDown {
+        stroke: KeyStroke {
+            key: KeyCode::Escape,
+            modifiers: Default::default(),
+            physical_key: None
+        },
+        repeat: false,
+    }));
+    assert!(!scene.tools.is_picking());
+
+    trigger_pick(&mut scene);
+    scene.sync();
+    let bounds = scene.tree.visual_bounds(scene.subject).unwrap();
+    let point = [bounds.x + 1.0, bounds.y + 1.0];
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    assert!(scene.input(InputEvent::PointerDown { id, button, point }));
+    assert!(scene.input(InputEvent::PointerUp { id, button, point }));
+    assert_eq!(scene.tools.selected(), Some(scene.subject));
+    assert!(!scene.tools.is_picking());
+    scene.sync();
+    let pane = scene.tools.parts().unwrap();
+    assert!(scene.tree.bounds(pane.element_rows).unwrap().height > 0.0);
+    assert!(scene.tree.bounds(details).unwrap().height > 0.0);
 }
 
 struct HostObserver;

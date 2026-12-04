@@ -48,7 +48,6 @@ fn style(
 
 fn native_blueprint(body: &str, styles: impl IntoIterator<Item = BlueprintNode>) -> UiBlueprint {
     let mut blueprint = parse_blueprint(body).unwrap();
-    blueprint.native = true;
     blueprint.declarations.extend(styles);
     blueprint
 }
@@ -93,7 +92,7 @@ fn invalid_fragments_cannot_cross_node_boundaries() {
 #[test]
 fn predicate_count_does_not_increase_priority() {
     let blueprint = native_blueprint(
-        "template Main { box class=\"target armed\"; }",
+        "@fret(1); template Main { box { class: \"target armed\" } }",
         [
             style(
                 &[".target.armed:not(:disabled)"],
@@ -121,7 +120,7 @@ fn selector_list_uses_the_highest_currently_matching_tier() {
     let red = Color::from_hex("#ff0000").unwrap();
     let blue = Color::from_hex("#0000ff").unwrap();
     let blueprint = native_blueprint(
-        "template Main { box class=\"base refined\"; }",
+        "@fret(1); template Main { box { class: \"base refined\" } }",
         [
             style(&[".base.refined"], None, "bg", UiValue::Color(blue)),
             style(&[".base", ".base:hover"], None, "bg", UiValue::Color(red)),
@@ -152,7 +151,7 @@ fn layers_and_typed_axis_predicates_select_by_local_facts() {
     entries.push(entry(Some("@axis:variant"), "small"));
     recipe.entries = entries.into();
     let blueprint = native_blueprint(
-        "template Main { box class=\"target\" variant=\"small\"; box class=\"target\" variant=\"large\"; }",
+        "@fret(1); template Main { box { class: \"target\"; variant: \"small\" }; box { class: \"target\"; variant: \"large\" } }",
         [
             recipe,
             style(&[".target"], Some("base"), "opacity", UiValue::F64(0.2)),
@@ -169,7 +168,7 @@ fn layers_and_typed_axis_predicates_select_by_local_facts() {
 #[test]
 fn native_attribute_equality_preserves_type_and_false_presence() {
     let blueprint = native_blueprint(
-        "template Main { box class=\"target\" dirty=#false; box class=\"target\"; }",
+        "@fret(1); template Main { box { class: \"target\"; dirty: false }; box { class: \"target\" } }",
         [
             style(&[".target"], None, "opacity", 0.2),
             style(&[".target[dirty]"], None, "opacity", 0.4),
@@ -216,7 +215,7 @@ fn shared_styles_reject_unindexed_unbound_and_feedback_selectors() {
         ),
     ] {
         let blueprint = native_blueprint(
-            "template Main { box class=\"target\"; }",
+            "@fret(1); template Main { box { class: \"target\" } }",
             [style(&[selector], layer, property, UiValue::F64(0.5))],
         );
         let error = blueprint.compile(&[]).unwrap_err();

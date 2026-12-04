@@ -34,11 +34,26 @@ fn number_surface() -> (HostedSurface, NodeId, SurfaceCoordinates) {
             &mut store,
             parse_blueprint(
                 r#"
+    @fret(1)
+
     template Surface {
-        box flex-direction=column {
-            drag_number default-value=4.0 min=0 max=100 drag-speed=1 width=60 height=30 {
-                box id=handle part=handle width=30 height=30
-                text_input part=input width=30 height=30
+        box {
+            flex-direction: "column"
+            drag_number {
+                default-value: 4.0
+                min: 0
+                max: 100
+                drag-speed: 1
+                width: 60px
+                height: 30px
+                box &handle @part(handle) {
+                    width: 30px
+                    height: 30px
+                }
+                text_input @part(input) {
+                    width: 30px
+                    height: 30px
+                }
             }
         }
     }

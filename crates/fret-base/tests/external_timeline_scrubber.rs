@@ -57,11 +57,25 @@ const TAGS: &[CustomTagSpec] = &[
 ];
 
 const SOURCE: &str = r#"
+@fret(1)
+
 template Timeline {
-    timeline_scrubber id=timeline bind:value="{playback}" width=200 height=24 {
-        box id=track part=track width=100 height=24
-        box id=playhead part=playhead width=10 height=24
-        box id=handle part=handle width=90 height=24
+    timeline_scrubber &timeline {
+        value <=> playback
+        width: 200px
+        height: 24px
+        box &track @part(track) {
+            width: 100px
+            height: 24px
+        }
+        box &playhead @part(playhead) {
+            width: 10px
+            height: 24px
+        }
+        box &handle @part(handle) {
+            width: 90px
+            height: 24px
+        }
     }
 }
 "#;
@@ -534,7 +548,7 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
     assert_eq!(scrubber.port.edit_key(), Some(key));
     let rebound = SOURCE
         .replace("playback", "alternate")
-        .replace("id=handle", "id=new_handle");
+        .replace("&handle", "&new_handle");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -553,7 +567,7 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
     assert_eq!(scrubber.port.view().accepted, &UiValue::F64(70.0));
     assert_ne!(scrubber.parts.part(HANDLE), Some(handle));
 
-    let local = rebound.replace("bind:value=\"{alternate}\"", "default-value=5.0");
+    let local = rebound.replace("value <=> alternate", "default-value: 5.0");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -586,7 +600,7 @@ fn timeline_scrubber_uses_the_public_mount_projection_and_port_protocol() {
 fn external_edit_requires_owned_parts_and_a_current_part_session() {
     let source = SOURCE.replace(
         "    timeline_scrubber",
-        "    box id=foreign focusable=#true width=30 height=24\n    timeline_scrubber",
+        "    box &foreign { focusable: true; width: 30px; height: 24px }\n    timeline_scrubber",
     );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -743,8 +757,8 @@ fn external_edit_requires_owned_parts_and_a_current_part_session() {
 #[test]
 fn nested_boundary_retires_previously_owned_descendant_parts() {
     let source = SOURCE.replace(
-        "box id=handle part=handle width=90 height=24",
-        "box id=wrapper { box id=handle part=handle width=90 height=24; }",
+        "box &handle @part(handle) {\n            width: 90px\n            height: 24px\n        }",
+        "box &wrapper { box &handle @part(handle) { width: 90px; height: 24px } }",
     );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -780,7 +794,7 @@ fn nested_boundary_retires_previously_owned_descendant_parts() {
         FocusMode::All,
         ControlKeys::HORIZONTAL
     ));
-    let rebound = source.replace("box id=wrapper", "nested id=wrapper");
+    let rebound = source.replace("box &wrapper", "nested &wrapper");
     patch_blueprint(
         &mut tree,
         &mut store,

@@ -77,8 +77,9 @@ mod native {
                 root_uri.as_str(),
                 AssetBytes::Static(
                     br#"
-                import "parts/labels.fret" as=labels
-                template Main { use "labels::Status"; }
+                @fret(1)
+                import "parts/labels.fret" as labels
+                template Main { labels::Status() }
             "#,
                 ),
             )
@@ -86,7 +87,9 @@ mod native {
         assets
             .insert(
                 labels.as_str(),
-                AssetBytes::Static(br#"export template Status { text "Before" id=status; }"#),
+                AssetBytes::Static(
+                    br#"@fret(1); export template Status { text &status { value: "Before" } }"#,
+                ),
             )
             .unwrap();
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root_uri).unwrap() else {
@@ -101,7 +104,9 @@ mod native {
         assets
             .insert(
                 labels.as_str(),
-                AssetBytes::Static(br#"export template Status { text "After" id=status; }"#),
+                AssetBytes::Static(
+                    br#"@fret(1); export template Status { text &status { value: "After" } }"#,
+                ),
             )
             .unwrap();
 
@@ -125,10 +130,14 @@ mod native {
         let root = dir.path();
         let nested = root.join("fragments/deeper");
         fs::create_dir_all(&nested).unwrap();
-        fs::write(root.join("hud.fret"), "import \"fragments/panel.fret\"\n").unwrap();
+        fs::write(
+            root.join("hud.fret"),
+            r#"@fret(1); import "fragments/panel.fret""#,
+        )
+        .unwrap();
         fs::write(
             root.join("fragments/panel.fret"),
-            "import \"deeper/colors.fret\"\n",
+            r#"@fret(1); import "deeper/colors.fret""#,
         )
         .unwrap();
         let (mut assets, wake) = watched(root);
@@ -137,7 +146,7 @@ mod native {
         assert!(load_blueprint(&mut assets, &hud).is_err());
         let missing_rev = assets.revision(colors).unwrap();
 
-        fs::write(root.join(colors), "state \"color\" 1\n").unwrap();
+        fs::write(root.join(colors), r#"@fret(1); state color: Int = 1"#).unwrap();
         wait_for(&mut assets, &wake, &[colors]);
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &hud).unwrap() else {
             panic!("the missing import should now be ready");
@@ -146,15 +155,13 @@ mod native {
         assert_eq!(blueprint.dependencies[2].rev, missing_rev + 1);
 
         let mut temp = tempfile::NamedTempFile::new_in(&nested).unwrap();
-        temp.write_all(b"state \"color\" 2\n").unwrap();
+        let saved = b"@fret(1); state color: Int = 2\n";
+        temp.write_all(saved).unwrap();
         temp.persist(root.join(colors)).unwrap();
         wait_for(&mut assets, &wake, &[colors]);
-        assert_eq!(
-            ready_bytes(&mut assets, colors, b"state \"color\" 2\n"),
-            missing_rev + 2
-        );
+        assert_eq!(ready_bytes(&mut assets, colors, saved), missing_rev + 2);
 
-        fs::write(root.join(colors), "state \"color\" 3\n").unwrap();
+        fs::write(root.join(colors), r#"@fret(1); state color: Int = 3"#).unwrap();
         wait_for(&mut assets, &wake, &[colors]);
         assert_eq!(assets.revision(colors), Some(missing_rev + 3));
 
@@ -232,16 +239,24 @@ mod native {
         let original = AssetUri::new("panels/original.fret").unwrap();
         let imported = "panels/labels.fret";
         let uri = AssetUri::new(imported).unwrap();
-        let root_source = r#"import "panels/./original.fret" as=labels
+        let root_source = r#"
+@fret(1)
+
+import "panels/original.fret" as labels
 template Main {
-    text_input id=entry value="original" width=120 height=30
-    use "labels::Status"
-}"#;
+    text_input &entry {
+        value: "original"
+        width: 120px
+        height: 30px
+    }
+    labels::Status()
+}
+"#;
         let mut assets = SavedAssets::default();
         assets.save(root_uri.as_str(), root_source);
         assets.save(
             original.as_str(),
-            r#"export template Status { text "Before" id=status; }"#,
+            r#"@fret(1); export template Status { text &status { value: "Before" } }"#,
         );
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root_uri).unwrap() else {
             panic!("expected ready blueprint");
@@ -280,26 +295,54 @@ template Main {
         assert_eq!(initial_hit, Some(editor));
 
         let saves = [
-            ("// 首次\r\nstate \"第一版\" 180ms", 2, 13, None),
             (
-                "// 另一次\u{2028}// 插入一行\nstate \"第二次修订\" 90ms",
-                3,
-                15,
-                None,
+                "@fret(1)\r\nstate first: String = \"第一版\" 180ms",
+                2,
+                29,
+                "expected leaf end",
             ),
             (
-                "export template Status { text \"第一\" id=status; }\n\
-                 export template Status { text \"重复\" id=status; }",
-                2,
+                "@fret(1)\n// 另一次\u{2028}插入一行\nstate second: String = \"第二次修订\" 90ms",
+                4,
+                32,
+                "expected leaf end",
+            ),
+            (
+                r#"
+@fret(1)
+
+export template Status {
+    text &status {
+        value: "第一"
+    }
+}
+export template Status {
+    text &status {
+        value: "重复"
+    }
+}
+"#,
+                9,
                 1,
-                Some("duplicate template"),
+                "duplicate template `labels::Status`",
             ),
             (
-                "// 重复标识\n\
-                 export template Status { text \"第一\" id=status; text \"重复\" id=status; }",
-                2,
-                47,
-                Some("duplicate sibling key"),
+                r#"
+// 重复标识
+@fret(1)
+
+export template Status {
+    text &status {
+        value: "第一"
+    }
+    text &status {
+        value: "重复"
+    }
+}
+"#,
+                9,
+                5,
+                "duplicate sibling key",
             ),
         ];
         assert!(!live.watches(&uri));
@@ -333,10 +376,12 @@ template Main {
                 .diagnostics
                 .first()
                 .expect("expected a source diagnostic");
-            if let Some(message) = message {
-                assert_eq!(diagnostic.message, message);
-            }
-            let snippet = source.lines().last().unwrap();
+            assert_eq!(diagnostic.message, message);
+            let snippet = source
+                .lines()
+                .flat_map(|line| line.split('\u{2028}'))
+                .nth(line - 1)
+                .unwrap();
             assert_eq!(
                 diagnostic.location().to_string(),
                 format!("{imported}:{line}:{column}")
@@ -378,7 +423,7 @@ template Main {
 
         assets.save(
             imported,
-            r#"export template Status { text "After" id=status; }"#,
+            r#"@fret(1); export template Status { text &status { value: "After" } }"#,
         );
         assert_eq!(
             live.reload(
@@ -412,7 +457,7 @@ template Main {
             assert_eq!(diagnostic.source().bytes(), source.as_bytes());
             let summary = diagnostic.to_string();
             assert!(summary.contains(&format!("{imported}:{line}:{column}:")));
-            assert!(summary.contains(source.lines().last().unwrap()));
+            assert!(summary.contains(diagnostic.snippet.as_str()));
         }
     }
 

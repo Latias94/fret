@@ -8,10 +8,16 @@ use fret_base::{
 #[test]
 fn accordion_rejects_unmatched_and_duplicate_static_keys() {
     let source = r#"
+        @fret(1)
+
         template Main {
-            accordion id=fold {
-                box part=trigger item-key=one
-                box part=content item-key=one
+            accordion &fold {
+                box @part(trigger) {
+                    item-key: "one"
+                }
+                box @part(content) {
+                    item-key: "one"
+                }
             }
         }
     "#;
@@ -30,13 +36,13 @@ fn accordion_rejects_unmatched_and_duplicate_static_keys() {
     let root = mount.root();
     for (candidate, expected) in [
         (
-            source.replace("part=content item-key=one", "part=content item-key=two"),
+            source.replace("@part(content) {\n                    item-key: \"one\"", "@part(content) {\n                    item-key: \"two\""),
             "unmatched key",
         ),
         (
             source.replace(
-                "box part=trigger item-key=one",
-                "box part=trigger item-key=one\n                box part=trigger item-key=one",
+                "box @part(trigger) {\n                    item-key: \"one\"\n                }",
+                "box @part(trigger) { item-key: \"one\" }\n                box @part(trigger) { item-key: \"one\" }",
             ),
             "duplicate key",
         ),
@@ -53,8 +59,8 @@ fn accordion_rejects_unmatched_and_duplicate_static_keys() {
         assert_eq!(mount.root(), root);
     }
     let dynamic = source.replace(
-        "part=content item-key=one",
-        "part=content item-key=\"{dynamic_key}\"",
+        "@part(content) {\n                    item-key: \"one\"",
+        "@part(content) {\n                    item-key: dynamic_key",
     );
     runtime
         .reload(
@@ -64,7 +70,12 @@ fn accordion_rejects_unmatched_and_duplicate_static_keys() {
             fret_data::parse_blueprint(&dynamic).unwrap(),
         )
         .unwrap();
-    let conditional = source.replace("box part=content item-key=one", "box part=trigger item-key=two\n                box part=content item-key=one when=\"{true}\"\n                box part=content item-key=two when=\"{false}\"");
+    let conditional = source.replace(
+        "box @part(content) {\n                    item-key: \"one\"\n                }",
+        r#"box @part(trigger) { item-key: "two" }
+                if (true) { box @part(content) { item-key: "one" } }
+                if (false) { box @part(content) { item-key: "two" } }"#,
+    );
     runtime
         .reload(
             &mut tree,
@@ -84,65 +95,206 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const SOURCE: &str = r#"
-action file_sample
-style ".paper" { opacity 0.9; }
+@fret(1)
+
+action file_sample() @host-action("file_sample")
+style (.paper) {
+    opacity: 0.9
+}
 template Solarium {
-    box width=480 height=640 flex-direction=column {
-        collapsible id=ledger default-open=#true reveal-duration=100 {
-            box { text "Inventory" id=ledger_handle class=paper part=trigger width=140 height=24; }
-            box id=ledger_content part=content height=36 {
-                button "Inventory action" id=ledger_action width=140 height=26
-            }
-        }
-        accordion id=books multiple=#true reveal-duration=0 {
-            box flex-direction=column {
-                text "Seed" id=seed_button part=trigger item-key=seed height=22
-                box id=seed_details part=content item-key=seed height=20
-                text "Soil" id=soil_button part=trigger item-key=soil height=22
-                box id=soil_details part=content item-key=soil height=20
-            }
-        }
-        tabs id=seasons default-value=spring keep-lifecycle=destroy indicator-duration=100 {
-            box part=strip flex-direction=row width=320 height=36 {
-                text "Spring" id=spring_tab part=tab item-key=spring width=70
-                text "Summer" id=summer_tab part=tab item-key=summer width=90 disabled="{hide_summer}"
-                text "Autumn" id=autumn_tab part=tab item-key=autumn width=80
-                box id=marker part=indicator height=2
-            }
-            box flex-direction=column {
-                box part=panel item-key=spring height=24 { text "Buds" id=buds; }
-                box part=panel item-key=summer height=24 { text "Fruit" id=fruit; }
-                box part=panel item-key=autumn height=24 { text "Leaves" id=leaves; }
-            }
-        }
-        menu_bar id=bench flex-direction=row {
-            menu part=entry id=tools width=90 {
-                text "Tools" id=tools_tab part=trigger width=90 height=26
-                box id=tools_items part=content width=102 height=75 flex-direction=column {
-                    menu_item id=restricted part=entry disabled=#true aria-label="Restricted" height=25
-                    menu_item_checkbox id=wash part=entry aria-label="Wash" height=25
-                    menu_item id=file part=entry on-select=file_sample aria-label="File sample" height=25
+    box {
+        width: 480px
+        height: 640px
+        flex-direction: "column"
+        collapsible &ledger {
+            default-open: true
+            reveal-duration: 100
+            box {
+                text &ledger_handle @part(trigger) {
+                    value: "Inventory"
+                    class: "paper"
+                    width: 140px
+                    height: 24px
                 }
             }
-            menu part=entry id=plants width=100 {
-                text "Plants" id=plants_tab part=trigger width=100 height=26
-                box id=plants_items part=content width=108 height=55 flex-direction=column {
-                    menu_item_radio part=entry id=tree_choice group=species default-value=#true height=25
-                    menu_item_radio part=entry id=fern_choice group=species height=25
+            box &ledger_content @part(content) {
+                height: 36px
+                button &ledger_action {
+                    value: "Inventory action"
+                    width: 140px
+                    height: 26px
                 }
             }
         }
-        context_menu id=context {
-            box id=worktop part=trigger width=140 height=28
-            box id=context_items part=content width=102 height=44 {
-                text "Sample" part=item item-key=sample height=26
+        accordion &books {
+            multiple: true
+            reveal-duration: 0
+            box {
+                flex-direction: "column"
+                text &seed_button @part(trigger) {
+                    value: "Seed"
+                    item-key: "seed"
+                    height: 22px
+                }
+                box &seed_details @part(content) {
+                    item-key: "seed"
+                    height: 20px
+                }
+                text &soil_button @part(trigger) {
+                    value: "Soil"
+                    item-key: "soil"
+                    height: 22px
+                }
+                box &soil_details @part(content) {
+                    item-key: "soil"
+                    height: 20px
+                }
             }
         }
-        radial_menu id=dial width=160 height=160 deadzone=20 {
-            box part=item id=east item-key=east width=32 height=26
-            box part=item id=south item-key=south width=32 height=26
-            box part=item id=west item-key=west width=32 height=26
-            box part=item id=north item-key=north width=32 height=26
+        tabs &seasons {
+            default-value: "spring"
+            keep-lifecycle: "destroy"
+            indicator-duration: 100
+            box @part(strip) {
+                flex-direction: "row"
+                width: 320px
+                height: 36px
+                text &spring_tab @part(tab) {
+                    value: "Spring"
+                    item-key: "spring"
+                    width: 70px
+                }
+                text &summer_tab @part(tab) {
+                    value: "Summer"
+                    item-key: "summer"
+                    width: 90px
+                    disabled: hide_summer
+                }
+                text &autumn_tab @part(tab) {
+                    value: "Autumn"
+                    item-key: "autumn"
+                    width: 80px
+                }
+                box &marker @part(indicator) {
+                    height: 2px
+                }
+            }
+            box {
+                flex-direction: "column"
+                box @part(panel) {
+                    item-key: "spring"
+                    height: 24px
+                    text &buds {
+                        value: "Buds"
+                    }
+                }
+                box @part(panel) {
+                    item-key: "summer"
+                    height: 24px
+                    text &fruit {
+                        value: "Fruit"
+                    }
+                }
+                box @part(panel) {
+                    item-key: "autumn"
+                    height: 24px
+                    text &leaves {
+                        value: "Leaves"
+                    }
+                }
+            }
+        }
+        menu_bar &bench {
+            flex-direction: "row"
+            menu &tools @part(entry) {
+                width: 90px
+                text &tools_tab @part(trigger) {
+                    value: "Tools"
+                    width: 90px
+                    height: 26px
+                }
+                box &tools_items @part(content) {
+                    width: 102px
+                    height: 75px
+                    flex-direction: "column"
+                    menu_item &restricted @part(entry) {
+                        disabled: true
+                        aria-label: "Restricted"
+                        height: 25px
+                    }
+                    menu_item_checkbox &wash @part(entry) {
+                        aria-label: "Wash"
+                        height: 25px
+                    }
+                    menu_item &file @part(entry) {
+                        on-select: "file_sample"
+                        aria-label: "File sample"
+                        height: 25px
+                    }
+                }
+            }
+            menu &plants @part(entry) {
+                width: 100px
+                text &plants_tab @part(trigger) {
+                    value: "Plants"
+                    width: 100px
+                    height: 26px
+                }
+                box &plants_items @part(content) {
+                    width: 108px
+                    height: 55px
+                    flex-direction: "column"
+                    menu_item_radio &tree_choice @part(entry) {
+                        group: "species"
+                        default-value: true
+                        height: 25px
+                    }
+                    menu_item_radio &fern_choice @part(entry) {
+                        group: "species"
+                        height: 25px
+                    }
+                }
+            }
+        }
+        context_menu &context {
+            box &worktop @part(trigger) {
+                width: 140px
+                height: 28px
+            }
+            box &context_items @part(content) {
+                width: 102px
+                height: 44px
+                text @part(item) {
+                    value: "Sample"
+                    item-key: "sample"
+                    height: 26px
+                }
+            }
+        }
+        radial_menu &dial {
+            width: 160px
+            height: 160px
+            deadzone: 20
+            box &east @part(item) {
+                item-key: "east"
+                width: 32px
+                height: 26px
+            }
+            box &south @part(item) {
+                item-key: "south"
+                width: 32px
+                height: 26px
+            }
+            box &west @part(item) {
+                item-key: "west"
+                width: 32px
+                height: 26px
+            }
+            box &north @part(item) {
+                item-key: "north"
+                width: 32px
+                height: 26px
+            }
         }
     }
 }
@@ -309,30 +461,32 @@ impl Harness {
 fn controlled_menus() -> Harness {
     let source = SOURCE
         .replacen(
-            "action file_sample",
-            "action file_sample\naction menu_open",
+            r#"action file_sample() @host-action("file_sample")"#,
+            r#"action file_sample() @host-action("file_sample"); action menu_open() @host-action("menu_open")"#,
             1,
         )
         .replace(
-            "id=tools width",
-            "id=tools open=\"{tools_open}\" on-open-change=menu_open width",
+            "menu &tools @part(entry) {",
+            "menu &tools @part(entry) {\n                open: tools_open\n                on-open-change: \"menu_open\"",
         )
         .replace(
-            "id=plants width",
-            "id=plants open=\"{plants_open}\" on-open-change=menu_open width",
+            "menu &plants @part(entry) {",
+            "menu &plants @part(entry) {\n                open: plants_open\n                on-open-change: \"menu_open\"",
         );
     Harness::from_source(&source)
 }
 
 #[test]
 fn menu_store_close_freezes_payload_before_exit_motion() {
-    let source = SOURCE.replace(
-        "id=tools width",
-        "id=tools open=\"{tools_open}\" width",
-    ).replace(
-        "box id=tools_items part=content width=102 height=75 flex-direction=column {",
-        "box id=tools_items part=content width=102 height=75 flex-direction=column {\ntext id=title \"{caption}\"",
-    );
+    let source = SOURCE
+        .replace(
+            "menu &tools @part(entry) {",
+            "menu &tools @part(entry) {\n                open: tools_open",
+        )
+        .replace(
+            "box &tools_items @part(content) {",
+            "box &tools_items @part(content) {\n                    text &title(caption)",
+        );
     let mut ui = Harness::from_source(&source);
     for (path, value) in [("tools_open", true.into()), ("caption", "Tools".into())] {
         let key = ui.store.path(path);
@@ -361,12 +515,12 @@ fn menu_store_close_freezes_payload_before_exit_motion() {
 fn bound_menu_radios_project_one_selection_per_group() {
     let source = SOURCE
         .replace(
-            "group=species default-value=#true",
-            "group=species bind:value=\"{tree_checked}\"",
+            "group: \"species\"\n                        default-value: true",
+            "group: \"species\"\n                        value <=> tree_checked",
         )
         .replace(
-            "id=fern_choice group=species",
-            "id=fern_choice group=species bind:value=\"{fern_checked}\"",
+            "menu_item_radio &fern_choice @part(entry) {",
+            "menu_item_radio &fern_choice @part(entry) {\n                        value <=> fern_checked",
         );
     let mut ui = Harness::from_source(&source);
     assert!(ui.activate("plants_tab"));
@@ -511,13 +665,14 @@ fn menu_bar_arrows_skip_exiting_popups() {
 #[test]
 fn nested_drag_number_opens_its_context_menu_only_when_idle() {
     let source = SOURCE.replace(
-        "box id=worktop part=trigger width=140 height=28",
-        r#"box id=worktop part=trigger width=140 height=28 {
-            drag_number id=quantity default-value=4 flex-direction=row {
-                box id=scrub part=handle width=56 height=26
-                text_input id=number part=input width=70 height=26
-            }
-        }"#,
+        "box &worktop @part(trigger) {",
+        r#"box &worktop @part(trigger) {
+                drag_number &quantity {
+                    default-value: 4
+                    flex-direction: "row"
+                    box &scrub @part(handle) { width: 56px; height: 26px }
+                    text_input &number @part(input) { width: 70px; height: 26px }
+                }"#,
     );
     let mut ui = Harness::from_source(&source);
     let root = ui.mount.root();
@@ -619,14 +774,14 @@ fn tabs_keep_bindings_active_release_retained_state_and_destroy_inactive_childre
     for lifecycle in ["keep", "release", "destroy"] {
         let source = SOURCE
             .replace(
-                "keep-lifecycle=destroy",
-                &format!("keep-lifecycle={lifecycle}"),
+                "keep-lifecycle: \"destroy\"",
+                &format!("keep-lifecycle: \"{lifecycle}\""),
             )
             .replace(
-                "text \"Buds\" id=buds;",
+                "text &buds {\n                        value: \"Buds\"\n                    }",
                 r#"
-                text id=buds text="{caption}"
-                toggle id=tagged { box id=tag_switch part=trigger height=20; }
+                text &buds(caption)
+                toggle &tagged { box &tag_switch @part(trigger) { height: 20px } }
             "#,
             );
         let mut ui = Harness::from_source(&source);
@@ -910,7 +1065,7 @@ fn radial_capture_cannot_outlive_a_reloaded_control() {
             point: center,
         });
         assert_eq!(ui.tree.pointer_capture(id).unwrap().target, ui.node("dial"));
-        let removed = SOURCE.replace("radial_menu id=dial", "box id=dial");
+        let removed = SOURCE.replace("radial_menu &dial", "box &dial");
         for source in [&removed, SOURCE] {
             ui.runtime
                 .reload(
@@ -938,7 +1093,7 @@ fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
     let count = ui.tree.len();
     for (candidate, expected) in [
         (
-            SOURCE.replace("id=ledger_content part=content", "id=ledger_content"),
+            SOURCE.replace("&ledger_content @part(content)", "&ledger_content"),
             ControlAttachErrorKind::Missing {
                 minimum: 1,
                 actual: 0,
@@ -946,8 +1101,8 @@ fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
         ),
         (
             SOURCE.replace(
-                "box id=ledger_content",
-                "box part=content; box id=ledger_content",
+                "box &ledger_content",
+                "box @part(content)\n            box &ledger_content",
             ),
             ControlAttachErrorKind::Duplicate {
                 maximum: 1,
@@ -976,10 +1131,16 @@ fn invalid_disclosure_skin_keeps_existing_parts_without_fallback() {
 #[test]
 fn dock_tabs_request_close_from_middle_click_and_close_button() {
     let source = SOURCE
-        .replace("action file_sample", "action file_sample\naction close_page")
-        .replace("id=seasons default-value", "id=seasons on-close=close_page default-value")
-        .replace("text \"Spring\" id=spring_tab part=tab item-key=spring width=70", "box id=spring_tab part=tab item-key=spring width=70 closable=#true {\n                    text \"Spring\" width=44 pointer-filter=ignore-tree\n                    button id=close_spring part=close width=24 height=24\n                }")
-        .replace("id=autumn_tab part=tab", "id=autumn_tab closable=#false part=tab");
+        .replace(r#"action file_sample() @host-action("file_sample")"#, r#"action file_sample() @host-action("file_sample"); action close_page() @host-action("close_page")"#)
+        .replace("tabs &seasons {", "tabs &seasons {\n            on-close: \"close_page\"")
+        .replace(
+            "text &spring_tab @part(tab) {\n                    value: \"Spring\"",
+            r#"box &spring_tab @part(tab) {
+                    closable: true
+                    text("Spring") { width: 44px; pointer-filter: "ignore-tree" }
+                    button &close_spring @part(close) { width: 24px; height: 24px }"#,
+        )
+        .replace("text &autumn_tab @part(tab) {", "text &autumn_tab @part(tab) { closable: false;");
     let mut ui = Harness::from_source(&source);
     let mouse = PointerId::Mouse;
     for (node, button) in [
@@ -1017,14 +1178,14 @@ fn dock_tabs_request_close_from_middle_click_and_close_button() {
 fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
     let source = SOURCE
         .replace(
-            "action file_sample",
-            "action file_sample\naction close_page",
+            r#"action file_sample() @host-action("file_sample")"#,
+            r#"action file_sample() @host-action("file_sample"); action close_page() @host-action("close_page")"#,
         )
         .replace(
-            "id=seasons default-value",
-            "id=seasons on-close=close_page default-value",
+            "tabs &seasons {",
+            "tabs &seasons {\n            on-close: \"close_page\"",
         )
-        .replace("part=tab item-key=", "part=tab closable=#true item-key=");
+        .replace("@part(tab) {", "@part(tab) { closable: true;");
     let mut ui = Harness::from_source(&source);
     let point = |key| {
         let rect = ui.tree.bounds(ui.node(key)).unwrap();
@@ -1084,14 +1245,14 @@ fn middle_button_closes_only_the_tab_where_that_pointer_pressed() {
 #[test]
 fn sibling_menu_groups_switch_through_the_popup_shield() {
     let source = SOURCE
-        .replace("menu_bar id=bench", "box id=bench")
+        .replace("menu_bar &bench", "box &bench")
         .replace(
-            "menu part=entry id=tools",
-            "menu id=tools menu-group=workbench",
+            "menu &tools @part(entry) {",
+            "menu &tools {\n                menu-group: \"workbench\"",
         )
         .replace(
-            "menu part=entry id=plants",
-            "menu id=plants menu-group=workbench",
+            "menu &plants @part(entry) {",
+            "menu &plants {\n                menu-group: \"workbench\"",
         );
     let mut ui = Harness::from_source(&source);
     assert!(ui.activate("tools_tab"));
@@ -1144,19 +1305,23 @@ fn menu_hover_switch_ignores_touch_slides_and_keyboard_jitter() {
 #[test]
 fn controlled_menu_group_uses_the_latest_hover_at_the_close_receipt() {
     let source = SOURCE
-        .replace("action file_sample", "action file_sample\naction menu_open")
-        .replace("menu_bar id=bench", "box id=bench")
-        .replace("menu part=entry id=tools width", "menu id=tools menu-group=workbench open=\"{tools_open}\" on-open-change=menu_open width")
-        .replace("menu part=entry id=plants", "menu id=plants menu-group=workbench")
-        .replace("        }\n        context_menu id=context", r#"
-            menu id=seeds menu-group=workbench width=90 {
-                text "Seeds" id=seeds_tab part=trigger width=90 height=26
-                box id=seeds_items part=content width=90 height=26 {
-                    text "Sow" part=item height=26
+        .replace(r#"action file_sample() @host-action("file_sample")"#, r#"action file_sample() @host-action("file_sample"); action menu_open() @host-action("menu_open")"#)
+        .replace("menu_bar &bench", "box &bench")
+        .replace("menu &tools @part(entry) {", "menu &tools {\n                menu-group: \"workbench\"\n                open: tools_open\n                on-open-change: \"menu_open\"")
+        .replace("menu &plants @part(entry) {", "menu &plants {\n                menu-group: \"workbench\"")
+        .replace("        }\n        context_menu &context", r#"
+            menu &seeds {
+                menu-group: "workbench"
+                width: 90px
+                text &seeds_tab("Seeds") @part(trigger) { width: 90px; height: 26px }
+                box &seeds_items @part(content) {
+                    width: 90px
+                    height: 26px
+                    text("Sow") @part(item) { height: 26px }
                 }
             }
         }
-        context_menu id=context"#);
+        context_menu &context"#);
     for next in [Some("seeds_tab"), Some("ledger_handle"), None] {
         let mut ui = Harness::from_source(&source);
         assert!(ui.activate("tools_tab"));

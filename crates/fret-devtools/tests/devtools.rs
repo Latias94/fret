@@ -32,25 +32,62 @@ use fret_devtools::{
 use fret_render::{BatchBreakReason, Color, DrawList, Rect};
 
 const SKIN: &str = include_str!("fixtures/observatory.fret");
-const SUBJECT: &str = r##"
-    tokens { measure 58; alias $measure; }
-    layer defaults { style "#leaf" { width 30; height 20; } }
-    layer details { style ".sample" { width $alias; } }
-    style ".sample:hover" { height 25; }
-    style ".sample:focus-visible" { min-width 18; }
-    style ".sample:active" { opacity 0.6; }
-    style ".sample:disabled" { max-width 72; }
-    computed double "host.count * 2"
-    computed mirrored "host.credential"
+const SUBJECT: &str = r#"
+    @fret(1)
+
+    @tokens {
+        measure: 58
+        alias: $(measure)
+    }
+    layer base {
+        style (&leaf) {
+            width: 30px
+            height: 20px
+        }
+    }
+    layer components {
+        style (.sample) {
+            width: $(alias)
+        }
+    }
+    style (.sample:hover) {
+        bg: #ff0000
+    }
+    style (.sample:focus-visible) {
+        min-width: 18px
+    }
+    style (.sample:active) {
+        opacity: 0.6
+    }
+    style (.sample:disabled) {
+        max-width: 72px
+    }
+    extern host_count: Int @host-path("host.count")
+    extern host_credential: String @host-path("host.credential")
+    computed double: Value = host_count * 2
+    computed mirrored: Value = host_credential
     template Subject {
-        box id=specimens width=100 height=80 clip-children=#true flex-shrink=0 {
-            box id=leaf class=sample margin=2 padding=2 border-width=1 {
-                text id=readout "{double}"
+        box &specimens {
+            width: 100px
+            height: 80px
+            clip-children: true
+            flex-shrink: 0
+            box &leaf {
+                class: "sample"
+                margin: 2px
+                padding: 2px
+                border-width: 1
+                text &readout {
+                    value: double
+                }
             }
         }
-        host_slot id=tools width=260 height=280
+        host_slot &tools {
+            width: 260px
+            height: 280px
+        }
     }
-"##;
+"#;
 
 fn skin(source: &str) -> DevToolsSkin {
     let module = parse_blueprint(source)
@@ -226,11 +263,11 @@ fn independent_skin_mounts_replaces_and_switches_all_five_views() {
     assert_eq!(scene.tools.selected(), Some(scene.leaf));
 
     for (button, view, model) in [
-        ("show-cascade", DevToolsView::Cascade, "cascade"),
-        ("show-store", DevToolsView::Store, "store_model"),
-        ("show-events", DevToolsView::Events, "events"),
-        ("show-perf", DevToolsView::Perf, "perf"),
-        ("show-elements", DevToolsView::Elements, "elements"),
+        ("show_cascade", DevToolsView::Cascade, "cascade"),
+        ("show_store", DevToolsView::Store, "store_model"),
+        ("show_events", DevToolsView::Events, "events"),
+        ("show_perf", DevToolsView::Perf, "perf"),
+        ("show_elements", DevToolsView::Elements, "elements"),
     ] {
         scene.click(button);
         assert_eq!(scene.tools.view(), Some(view));
@@ -275,11 +312,17 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
     assert!(store.set(host, 48_i64.into()));
     let module = parse_blueprint(
         r#"
-        extern document_id i64
-        state page 1
+        @fret(1)
+
+        extern document_id: Int @host-path("document_id")
+        state page: Int = 1
         template Document {
-            state note "default"
-            text_input id=note bind:value="{note}" commit=blur width=120 height=24
+            state note: String = "default"
+            text_input &note {
+                value <=> note using blur
+                width: 120px
+                height: 24px
+            }
         }
         "#,
     )
@@ -326,7 +369,7 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
         .open(&mut tree, &mut store, root, root, &skin(SKIN))
         .unwrap();
     let reset = tree
-        .find_by_key(tools.root().unwrap(), "reset-state")
+        .find_by_key(tools.root().unwrap(), "reset_state")
         .unwrap();
     tools
         .sync(&mut tree, &mut store, &mut [&mut target, &mut sibling])
@@ -479,10 +522,11 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
             Some(scene.leaf),
         )
         .unwrap();
-    scene.click("force-hover");
+    let original_background = scene.tree.style(scene.leaf).unwrap().background;
+    scene.click("force_hover");
     assert_eq!(
-        scene.tree.style(scene.leaf).unwrap().height,
-        Length::Px(25.0)
+        scene.tree.style(scene.leaf).unwrap().background,
+        Color::from_srgb8(255, 0, 0, 255)
     );
     scene
         .tools
@@ -502,7 +546,7 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
     assert_eq!(style.opacity, 0.6);
     assert!(scene.tree.pseudo_state(scene.leaf).is_empty());
 
-    scene.click("show-cascade");
+    scene.click("show_cascade");
     let trace = scene.model("cascade");
     let properties = get(trace, "properties").as_list().unwrap();
     let width = properties
@@ -512,14 +556,14 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
     let [loser, winner] = get(width, "declarations").as_list().unwrap() else {
         panic!("expected two width rules");
     };
-    assert_eq!(get(loser, "layer"), &"defaults".into());
+    assert_eq!(get(loser, "layer"), &"base".into());
     assert_eq!(get(loser, "winner"), &false.into());
-    assert_eq!(get(winner, "layer"), &"details".into());
+    assert_eq!(get(winner, "layer"), &"components".into());
     assert_eq!(get(winner, "selector"), &".sample".into());
     assert_eq!(get(winner, "winner"), &true.into());
     assert_eq!(
         get(winner, "specificity").as_list().unwrap(),
-        &[0.into(), 1.into(), 0.into()]
+        &[0.into(), 0.into(), 0.into()]
     );
     assert!(get(get(winner, "source"), "length").as_i64().unwrap() > 0);
     let tokens = get(winner, "tokens").as_list().unwrap();
@@ -548,6 +592,7 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
     assert_eq!(style.opacity, 1.0);
     assert_eq!(style.max_width, Length::Auto);
     assert_eq!(style.height, Length::Px(20.0));
+    assert_eq!(style.background, original_background);
     assert!(scene.tree.observer().is_none());
 }
 
@@ -565,7 +610,7 @@ fn replacing_a_computed_expression_revokes_its_old_value_in_store_and_dag() {
         ])
         .unwrap();
     scene.open();
-    scene.click("show-store");
+    scene.click("show_store");
     scene.action(actions::SELECT_PATH, alias.0);
     let old = UiValue::from("private-credential");
     assert_eq!(
@@ -609,7 +654,7 @@ fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
     let mirror = scene.path("mirrored");
     let double = scene.path("double");
     scene.open();
-    scene.click("show-store");
+    scene.click("show_store");
     scene.action(actions::SELECT_PATH, count.0);
     let value = get(scene.model("store_model"), "selected");
     assert!(
@@ -728,7 +773,7 @@ fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
     assert_eq!(tap.records(EventFilter::All).count(), 5);
     assert!(!format!("{tap:?}").contains("private-credential"));
 
-    scene.click("show-events");
+    scene.click("show_events");
     assert!(!format!("{:?}", scene.model("events")).contains("private-credential"));
     scene.click("edits");
     assert_eq!(
@@ -808,9 +853,9 @@ fn theme_tokens_drive_overlays_and_cpu_gpu_sparklines_emit_canvas_draws() {
                 .any(|mark| matches!(mark.kind, OverlayKind::Batch { .. }))
         );
     }
-    scene.click("show-perf");
+    scene.click("show_perf");
     assert_eq!(
-        scene.tree.kind(scene.control("timing-status")),
+        scene.tree.kind(scene.control("timing_status")),
         Some(&NodeKind::Text("Timing unavailable".into()))
     );
     let mut canvas = Painter2D::new();
@@ -856,7 +901,7 @@ fn theme_tokens_drive_overlays_and_cpu_gpu_sparklines_emit_canvas_draws() {
     );
     scene.sync();
     assert_eq!(
-        scene.tree.kind(scene.control("timing-status")),
+        scene.tree.kind(scene.control("timing_status")),
         Some(&NodeKind::Text("Timing available".into()))
     );
     assert_eq!(

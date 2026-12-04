@@ -4,7 +4,7 @@ use fret_core::{
     input::{CueTrigger, HapticKind},
 };
 use fret_data::{
-    DataStore, MountId, UiValue, parse_blueprint,
+    BlueprintNode, DataStore, MountId, PropExpr, UiValue, parse_blueprint,
     patch::{MountedBlueprint, mount_blueprint, patch_blueprint},
     store::FlushStats,
 };
@@ -14,18 +14,51 @@ fn mount(source: &str, tree: &mut UiTree, store: &mut DataStore) -> MountedBluep
     mount_blueprint(tree, store, parse_blueprint(source).unwrap(), "Main", None).unwrap()
 }
 
+fn normalize_material_motion(nodes: &mut [BlueprintNode]) {
+    let material_property = |name: &str| match name {
+        "material-param-float-0" => Some("material-param.float.0"),
+        "material-param-vec4-16" => Some("material-param.vec4.16"),
+        _ => None,
+    };
+    for node in nodes {
+        if let Some(name) = material_property(&node.tag) {
+            node.tag = name.into();
+        }
+        if node.tag == "transition" {
+            let entry = &mut std::sync::Arc::make_mut(&mut node.entries)[0];
+            if let Some(name) = entry.as_str().and_then(material_property) {
+                entry.value = PropExpr::Literal(name.into());
+            }
+        }
+        normalize_material_motion(&mut node.children);
+    }
+}
+
 #[test]
 fn starting_and_ending_share_one_reversible_transition() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = mount(
         r#"
-        state present #true
-        style ".phase" { opacity 1; transition opacity "1s"; }
-        style ".phase:starting" { opacity 0; }
-        style ".phase:ending" { opacity 0; }
+        @fret(1)
+
+        state present: Bool = true
+        style (.phase) {
+            opacity: 1
+            @transition(opacity, 1000.0ms, "linear")
+        }
+        style (.phase:starting) {
+            opacity: 0
+        }
+        style (.phase:ending) {
+            opacity: 0
+        }
         template Main {
-            if "{present}" { box id=child class=phase; }
+            if (present) {
+                box &child {
+                    class: "phase"
+                }
+            }
         }
         "#,
         &mut tree,
@@ -85,17 +118,39 @@ fn named_tracks_and_stagger_use_the_reactive_row_scope() {
     assert!(store.set(rows, UiValue::List([1_i64.into(), 2_i64.into()].into())));
     let mut mounted = mount(
         r#"
-        keyframes fade { at 0 { opacity 0; }; at 1 { opacity 1; }; }
-        keyframes slide { at 0 { translate-x 0; }; at 1 { translate-x 20; }; }
-        style ".stagger" {
-            animation fade "200ms" track=fade fill=both
-            animation slide "200ms" track=slide fill=both
+        @fret(1)
+
+        keyframes fade {
+            from {
+                opacity: 0
+            }
+            to {
+                opacity: 1
+            }
+        }
+        keyframes slide {
+            from {
+                translate-x: 0
+            }
+            to {
+                translate-x: 20
+            }
+        }
+        style (.stagger) {
+            @animation(track: "fade", frames: "fade", duration: 200.0ms, curve: "linear", fill: "both")
+            @animation(track: "slide", frames: "slide", duration: 200.0ms, curve: "linear", fill: "both")
         }
         template Main {
-            for item=row in="{rows}" item-type=int key=self {
-                box class=stagger animation-delay="{index * stagger}ms"
+            for row in (rows) key (row.self) {
+                box {
+                    class: "stagger"
+                    animation-delay: f"{index * stagger}ms"
+                }
             }
-            box class=stagger animation-delay="{stagger}"
+            box {
+                class: "stagger"
+                animation-delay: stagger
+            }
         }
         "#,
         &mut tree,
@@ -131,21 +186,42 @@ fn named_tracks_and_stagger_use_the_reactive_row_scope() {
 }
 
 #[test]
-fn clearing_the_default_animation_leaves_named_tracks_at_their_playhead() {
+fn clearing_one_animation_leaves_other_tracks_at_their_playhead() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let clear = store.path("clear");
     assert!(store.set(clear, false.into()));
     let mut mounted = mount(
         r#"
-        keyframes fade { at 0 { opacity 0; }; at 1 { opacity 1; }; }
-        keyframes slide { at 0 { translate-x 0; }; at 1 { translate-x 40; }; }
-        style ".moving" {
-            animation fade "1s" fill=both
-            animation slide "1s" track=slide fill=both
+        @fret(1)
+
+        keyframes fade {
+            from {
+                opacity: 0
+            }
+            to {
+                opacity: 1
+            }
         }
-        style ".moving.clear" { animation #null; }
-        template Main { box class=moving class:clear="{clear}"; }
+        keyframes slide {
+            from {
+                translate-x: 0
+            }
+            to {
+                translate-x: 40
+            }
+        }
+        style (.moving:not(.clear)) {
+            @animation(track: "fade", frames: "fade", duration: 1000ms, curve: "linear", fill: "both")
+        }
+        style (.moving) {
+            @animation(track: "slide", frames: "slide", duration: 1000.0ms, curve: "linear", fill: "both")
+        }
+        template Main {
+            box @class(clear, clear) {
+                class: "moving"
+            }
+        }
         "#,
         &mut tree,
         &mut store,
@@ -172,15 +248,31 @@ fn popup_style_metrics_update_on_placement_and_clear_on_close() {
     let open = store.path("open");
     assert!(store.set(open, true.into()));
     let mut mounted = mount(
-        r##"
-        style ".popup" { max-height "{--available-height ?? 500}"; }
-        template Main {
-            box id=anchor width=40 height=20
-            box class=popup layer=popover anchor="#anchor" placement=below-start width=120 height=80 \
-                max-width="{--available-width ?? 500}" bind:open="{open}"
-            box max-width="{--available-width ?? 17}"
+        r#"
+        @fret(1)
+
+        style (.popup) {
+            max-height: $(self.available-height) ?? 500px
         }
-        "##,
+        template Main {
+            box &anchor {
+                width: 40px
+                height: 20px
+            }
+            box @anchor-to(&anchor) {
+                class: "popup"
+                layer: "popover"
+                placement: "below-start"
+                width: 120px
+                height: 80px
+                max-width: $(self.available-width) ?? 500px
+                open <=> open
+            }
+            box {
+                max-width: $(self.available-width) ?? 17px
+            }
+        }
+        "#,
         &mut tree,
         &mut store,
     );
@@ -237,18 +329,42 @@ fn placed_popover_exposes_selector_state_and_accepts_reactive_pivots() {
     let mut store = DataStore::new();
     let origin = store.path("pivot");
     let mut mounted = mount(
-        r##"
-        state open #false
-        style ".popup[data-side='bottom'][data-align='start'][data-popup-open]" { background "#406080"; }
-        style ".popup" { opacity 1; transition opacity "1s"; }
-        style ".popup:starting" { opacity 0; }
-        style ".popup:ending" { opacity 0; }
-        template Main {
-            button "Open" id=anchor width=20 height=20
-            box class=popup layer=popover anchor="#anchor" placement=below-start width=80 height=40 \
-                scale-x=0.5 scale-y=0.5 transform-origin="{pivot}" bind:open="{open}"
+        r#"
+        @fret(1)
+
+        state open: Bool = false
+        style (.popup[data-side="bottom"][data-align="start"][data-popup-open]) {
+            background: #406080
         }
-        "##,
+        style (.popup) {
+            opacity: 1
+            @transition(opacity, 1000.0ms, "linear")
+        }
+        style (.popup:starting) {
+            opacity: 0
+        }
+        style (.popup:ending) {
+            opacity: 0
+        }
+        template Main {
+            button &anchor {
+                value: "Open"
+                width: 20px
+                height: 20px
+            }
+            box @anchor-to(&anchor) {
+                class: "popup"
+                layer: "popover"
+                placement: "below-start"
+                width: 80px
+                height: 40px
+                scale-x: 0.5
+                scale-y: 0.5
+                transform-origin: pivot
+                open <=> open
+            }
+        }
+        "#,
         &mut tree,
         &mut store,
     );
@@ -324,12 +440,22 @@ fn placed_popover_exposes_selector_state_and_accepts_reactive_pivots() {
 #[test]
 fn mount_input_is_scoped_before_expansion_and_binding_flush() {
     let source = r#"
-        computed pad "ui.input.device == 'gamepad'"
-        state saved "{$env.reduced-motion}"
+        @fret(1)
+
+        computed pad: Value = ui.input.device == "gamepad"
+        state saved: Value = $(env.reduced-motion)
         template Main {
-            text id=prompt "{ui.input.device}"
-            if "{pad}" { text id=hint "Press A"; }
-            text id=motion "{$env.reduced-motion}"
+            text &prompt {
+                value: ui.input.device
+            }
+            if (pad) {
+                text &hint {
+                    value: "Press A"
+                }
+            }
+            text &motion {
+                value: $(env.reduced-motion)
+            }
         }
     "#;
     let mut tree = UiTree::new();
@@ -376,7 +502,7 @@ fn mount_input_is_scoped_before_expansion_and_binding_flush() {
         Default::default(),
     );
     tree.set_reduced_motion(false);
-    let rejected = source.replace("{pad}", "{ui.input.device}");
+    let rejected = source.replace("if (pad)", "if (ui.input.device)");
     assert!(
         patch_blueprint(
             &mut tree,
@@ -424,14 +550,19 @@ fn mount_input_is_scoped_before_expansion_and_binding_flush() {
 #[test]
 fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
     let source = r#"
-        style button {
-            cue-hover "audio/hover.ogg"
-            cue-focus "audio/focus.ogg" haptic=medium param=0.5
-            cue-click "audio/style.ogg"
-            cue-disabled "audio/disabled.ogg" haptic=heavy
+        @fret(1)
+
+        style (button) {
+            @cue(hover, "audio/hover.ogg")
+            @cue(focus, "audio/focus.ogg", haptic: "medium", param: 0.5)
+            @cue(click, "audio/style.ogg")
+            @cue(disabled, "audio/disabled.ogg", haptic: "heavy")
         }
         template Main {
-            button id=target label="Target" cue-click="@kit/audio/click.ogg" haptic=light param=0.75
+            button &target {
+                label: "Target"
+                @cue(click, "@kit/audio/click.ogg", haptic: "light", param: 0.75)
+            }
         }
     "#;
     let mut tree = UiTree::new();
@@ -518,8 +649,8 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
 
     tree.set_pseudo_state(target, PseudoState::DISABLED, false);
     let clear = source.replace(
-        r#"cue-click="@kit/audio/click.ogg" haptic=light param=0.75"#,
-        "cue-click=#null",
+        r#"@cue(click, "@kit/audio/click.ogg", haptic: "light", param: 0.75)"#,
+        "@cue(click, null)",
     );
     patch_blueprint(
         &mut tree,
@@ -538,19 +669,27 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
 #[test]
 fn transitions_retarget_both_axes_and_honor_reduced_motion() {
     let source = r#"
-        style box {
-            transition translate-x (ms)200 linear
-            transition translate-y "0.2s" linear
-            transition opacity duration="200ms" curve=linear
+        @fret(1)
+
+        style (box) {
+            @transition(translate-x, 200ms, "linear")
+            @transition(translate-y, 200.0ms, "linear")
+            @transition(opacity, 200.0ms, "linear")
         }
-        style "box:hover" { translate-x 20; translate-y 40; opacity 0; }
-        template Main { box id=target; }
+        style (box:focus) {
+            translate-x: 20
+            translate-y: 40
+            opacity: 0
+        }
+        template Main {
+            box &target
+        }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = mount(source, &mut tree, &mut store);
     let target = tree.children(mounted.root())[0];
-    tree.set_pseudo_state(target, PseudoState::HOVERED, true);
+    tree.set_pseudo_state(target, PseudoState::FOCUSED, true);
     assert!(!tree.tick_animations(0.0));
     mounted.flush(&mut tree, &mut store).unwrap();
     assert!(tree.has_active_animations());
@@ -567,7 +706,7 @@ fn transitions_retarget_both_axes_and_honor_reduced_motion() {
     tree.set_reduced_motion(true);
     assert_eq!(tree.transform(target).unwrap().translate, [20.0, 40.0]);
     assert_eq!(tree.style(target).unwrap().opacity, 0.0);
-    tree.set_pseudo_state(target, PseudoState::HOVERED, false);
+    tree.set_pseudo_state(target, PseudoState::FOCUSED, false);
     mounted.flush(&mut tree, &mut store).unwrap();
     assert!(tree.transform(target).is_none());
     assert_eq!(tree.style(target).unwrap().opacity, 1.0);
@@ -576,11 +715,20 @@ fn transitions_retarget_both_axes_and_honor_reduced_motion() {
 
 #[test]
 fn hover_enter_and_leave_before_the_first_tick_cancel_the_color_transition() {
-    let source = r##"
-        style box { bg "#000000"; transition bg "100ms" linear; }
-        style "box:hover" { bg "#ffffff"; }
-        template Main { box id=target; }
-    "##;
+    let source = r#"
+        @fret(1)
+
+        style (box) {
+            bg: #000000
+            @transition(bg, 100.0ms, "linear")
+        }
+        style (box:hover) {
+            bg: #ffffff
+        }
+        template Main {
+            box &target
+        }
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = mount(source, &mut tree, &mut store);
@@ -600,8 +748,16 @@ fn hover_enter_and_leave_before_the_first_tick_cancel_the_color_transition() {
 #[test]
 fn a_store_flush_starts_a_transition_after_an_idle_tick() {
     let source = r#"
-        style box { transition opacity "200ms" linear; }
-        template Main { box opacity="{alpha}"; }
+        @fret(1)
+
+        style (box) {
+            @transition(opacity, 200.0ms, "linear")
+        }
+        template Main {
+            box {
+                opacity: alpha
+            }
+        }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -623,29 +779,38 @@ fn a_store_flush_starts_a_transition_after_an_idle_tick() {
 
 #[test]
 fn keyframes_animate_outer_and_inset_shadows_in_the_same_stack() {
-    let source = r##"
-        tokens { bevel "#ffffff80"; }
-        style ".animated" { animation shadow-motion "1s" linear; }
-        keyframes shadow-motion {
-            at 0.0 {
-                shadow-blur 0
-                shadow-color "#000000"
-                shadow-offset-x "0px"
-                inset-shadow-offset-y "1px"
-                inset-shadow-color $bevel
+    let source = r#"
+        @fret(1)
+
+        @tokens {
+            bevel: #ffffff80
+        }
+        style (.animated) {
+            @animation(track: "shadow-motion", frames: "shadow_motion", duration: 1000ms, curve: "linear")
+        }
+        keyframes shadow_motion {
+            from {
+                shadow-blur: 0
+                shadow-color: #000000
+                shadow-offset-x: 0px
+                inset-shadow-offset-y: 1px
+                inset-shadow-color: $(bevel)
             }
-            at 1.0 {
-                shadow-blur "8px"
-                shadow-color "#ffffff"
-                shadow-offset-x "6px"
-                inset-shadow-offset-y "-1px"
-                inset-shadow-color "#ffffff00"
+            to {
+                shadow-blur: 8px
+                shadow-color: #ffffff
+                shadow-offset-x: 6px
+                inset-shadow-offset-y: -1px
+                inset-shadow-color: #ffffff00
             }
         }
         template Main {
-            box class=animated box-shadow="0 3px 2px #000, inset 0 1px #fff"
+            box {
+                class: "animated"
+                box-shadow: "0 3px 2px #000, inset 0 1px #fff"
+            }
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mounted = mount(source, &mut tree, &mut store);
@@ -670,16 +835,62 @@ fn keyframes_animate_outer_and_inset_shadows_in_the_same_stack() {
 #[test]
 fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
     let source = r#"
-        style ".pulse" { animation pulse "1s" linear iterations=infinite; transition opacity "200ms" linear; }
-        style ".essential" { animation pulse "1s" linear iterations=infinite essential=#true; }
-        keyframes pulse { at 1.0 { opacity 1; translate-x "20px"; }; at 0.0 { opacity 0; translate-x 0; }; }
-        template Main { box id=regular class=pulse opacity="{underlying}"; box id=essential class=essential; }
+        @fret(1)
+
+        style (.pulse) {
+            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", iterations: "infinite")
+            @transition(opacity, 200.0ms, "linear")
+        }
+        style (.essential) {
+            @animation(track: "essential", frames: "pulse", duration: 1000ms, curve: "linear", iterations: "infinite")
+        }
+        keyframes pulse {
+            to {
+                opacity: 1
+                translate-x: 20px
+            }
+            from {
+                opacity: 0
+                translate-x: 0
+            }
+        }
+        template Main {
+            box &regular {
+                class: "pulse"
+                opacity: underlying
+            }
+            box &essential {
+                class: "essential"
+            }
+        }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let base = store.key::<f64>("underlying");
     let _ = store.set_typed(base, 0.75);
-    let mut mounted = mount(source, &mut tree, &mut store);
+    let document = |source| {
+        let mut document = parse_blueprint(source).unwrap();
+        let animation = &mut document
+            .declarations
+            .iter_mut()
+            .find(|node| {
+                node.tag == "style"
+                    && node.arg(0).and_then(|arg| arg.as_str()) == Some(".essential")
+            })
+            .unwrap()
+            .children[0];
+        let mut entries = animation.entries.to_vec();
+        entries.push(fret_data::BlueprintEntry {
+            name: Some("essential".into()),
+            value: PropExpr::Literal(true.into()),
+            annotation: None,
+            span: animation.span,
+        });
+        animation.entries = entries.into();
+        document
+    };
+    let mut mounted =
+        mount_blueprint(&mut tree, &mut store, document(source), "Main", None).unwrap();
     let [regular, essential] = tree.children(mounted.root()).try_into().unwrap();
     let _ = tree.tick_animations(0.25);
     assert_eq!(tree.style(regular).unwrap().opacity, 0.25);
@@ -691,14 +902,8 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
         Some(UiValue::F64(0.625))
     );
     assert_eq!(tree.style(regular).unwrap().opacity, 0.25);
-    let modified = source.replace("class=pulse", "class=pulse width=120");
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mounted,
-        parse_blueprint(&modified).unwrap(),
-    )
-    .unwrap();
+    let modified = source.replace(r#"class: "pulse""#, "class: \"pulse\"; width: 120px");
+    patch_blueprint(&mut tree, &mut store, &mut mounted, document(&modified)).unwrap();
     assert_eq!(tree.style(regular).unwrap().opacity, 0.25);
     let _ = tree.tick_animations(0.25);
     assert_eq!(tree.style(regular).unwrap().opacity, 0.5);
@@ -711,16 +916,10 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
     assert_eq!(tree.style(essential).unwrap().opacity, 0.75);
 
     let removed = source.replace(
-        "animation pulse \"1s\" linear iterations=infinite;",
-        "animation #null;",
+        r#"@animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", iterations: "infinite")"#,
+        "",
     );
-    patch_blueprint(
-        &mut tree,
-        &mut store,
-        &mut mounted,
-        parse_blueprint(&removed).unwrap(),
-    )
-    .unwrap();
+    patch_blueprint(&mut tree, &mut store, &mut mounted, document(&removed)).unwrap();
     let _ = tree.tick_animations(0.101);
     assert_eq!(tree.style(regular).unwrap().opacity, 0.625);
     assert!(tree.transform(regular).is_none());
@@ -730,63 +929,79 @@ fn keyframes_stay_at_their_playhead_through_reload_and_can_be_removed() {
 fn invalid_motion_declarations_cannot_partially_patch_a_mount() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mounted = mount("template Main { box id=stable; }", &mut tree, &mut store);
+    let mut mounted = mount(
+        "@fret(1); template Main { box &stable }",
+        &mut tree,
+        &mut store,
+    );
     let id = tree.children(mounted.root())[0];
     mounted.take_delta(&mut store);
     for (declaration, message) in [
         (
-            r#"style box { transition width "180ms" linear; }"#,
+            r#"@fret(1); style (box) { @transition(width, 180.0ms, "linear") }"#,
             "unsupported motion property",
         ),
         (
-            r#"style box { transition opacity "180ms" steps 0 end; }"#,
+            r#"@fret(1); style (box) { @transition(opacity, 180.0ms, "steps") }"#,
             "invalid motion curve",
         ),
         (
-            r#"style box { animation missing (s)1; }"#,
+            r#"@fret(1); style (box) { @animation(track: "missing", frames: "missing", duration: 1000ms, curve: "linear") }"#,
             "unknown keyframes",
         ),
         (
-            r#"keyframes pulse { at 1.1 { opacity 0; }; }"#,
-            "offset in 0..=1",
+            "@fret(1); keyframes pulse { 110.00000000000001% { opacity: 0 } }",
+            "keyframe offset must be from, to or 0%..100%",
         ),
         (
-            r#"style box { cue-focus "audio/focus.ogg" haptic=strong; }"#,
+            r#"@fret(1); style (box) { @cue(focus, "audio/focus.ogg", haptic: "strong") }"#,
             "light, medium, or heavy",
         ),
         (
-            r#"style box { cue-navigate "audio/nav.ogg" param=1e40; }"#,
+            r#"@fret(1); style (box) { @cue(navigate, "audio/nav.ogg", param: 10000000000000000303786028427003666890752.0) }"#,
             "finite cue parameter",
         ),
         (
-            r#"keyframes marker { at 0.35 { emit "{action}"; }; }"#,
+            "@fret(1); keyframes marker { 35% { emit (action)() } }",
             "literal action name",
         ),
         (
-            "action allowed\nkeyframes marker { at 0.35 { emit undeclared; }; }",
+            r#"
+@fret(1)
+
+action allowed() @host-action("allowed")
+keyframes marker {
+    35% {
+        emit ("undeclared")()
+    }
+}
+"#,
             "action is not declared",
         ),
         (
-            r#"keyframes marker { at 0 { material-param.vec4.16 "1 2 3"; }; }"#,
+            r#"@fret(1); keyframes marker { from { material-param-vec4-16: "1 2 3" } }"#,
             "material parameter of the declared type",
         ),
     ] {
-        let source =
-            format!("{declaration}\nstate discarded 1\ntemplate Main {{ box id=replacement; }}");
-        let error = patch_blueprint(
-            &mut tree,
-            &mut store,
-            &mut mounted,
-            parse_blueprint(&source).unwrap(),
-        )
-        .unwrap_err();
+        let source = format!(
+            "{declaration}\nstate discarded: Int = 1\ntemplate Main {{ box &replacement }}"
+        );
+        let error = parse_blueprint(&source)
+            .and_then(|mut document| {
+                normalize_material_motion(&mut document.declarations);
+                patch_blueprint(&mut tree, &mut store, &mut mounted, document)
+            })
+            .unwrap_err();
         assert!(error.message.contains(message), "{error}");
         assert!(error.span.len > 0);
         assert_eq!(tree.children(mounted.root()), &[id]);
         assert!(store.find_path("discarded").is_none());
         assert_eq!(mounted.take_delta(&mut store), Default::default());
     }
-    assert!(parse_blueprint("style box { transition opacity 180; }").is_err());
+    assert!(
+        parse_blueprint(r#"@fret(1); style (box) { @transition(opacity, 180, "linear") }"#)
+            .is_err()
+    );
 }
 
 #[test]
@@ -797,7 +1012,7 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
     tree.set_cue_capacity(128);
     let mut store = DataStore::new();
     let mut mounted = mount(
-        r#"template Main { button id=field "Open"; }"#,
+        r#"@fret(1); template Main { button &field { value: "Open" } }"#,
         &mut tree,
         &mut store,
     );
@@ -819,7 +1034,8 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
     };
     let _ = tree.dispatch(root, confirm.clone(), Default::default());
     assert_eq!(tree.drain_cues().len(), 1);
-    let replacement = r#"template Main { button id=field "Open" cue-click=#null; }"#;
+    let replacement =
+        r#"@fret(1); template Main { button &field { value: "Open"; @cue(click, null) } }"#;
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -834,23 +1050,55 @@ fn authored_null_cue_clears_a_runtime_cue_on_a_retained_button() {
 
 #[test]
 fn delayed_keyframes_apply_all_fill_modes_and_yield_to_binding_updates() {
-    let source = r##"
-        tokens { tint "#ff0000"; }
+    let source = r#"
+        @fret(1)
+
+        @tokens {
+            tint: #ff0000
+        }
         keyframes pulse {
-            at 0 { opacity 0.2; bg "#ff000000"; origin-x 0.25; }
-            at 1 { opacity 0.8; bg $tint; origin-x 1; }
+            from {
+                opacity: 0.2
+                bg: #ff000000
+                origin-x: 0.25
+            }
+            to {
+                opacity: 0.8
+                bg: $(tint)
+                origin-x: 1
+            }
         }
-        style ".none" { animation pulse "1s" delay="250ms" iterations=2 direction=alternate; }
-        style ".forwards" { animation pulse "1s" delay="250ms" iterations=2 direction=alternate fill=forwards; }
-        style ".backwards" { animation pulse "1s" delay="250ms" iterations=2 direction=alternate fill=backwards; }
-        style ".both" { animation pulse "1s" delay="250ms" iterations=2 direction=alternate fill=both; }
+        style (.none) {
+            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate")
+        }
+        style (.forwards) {
+            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate", fill: "forwards")
+        }
+        style (.backwards) {
+            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate", fill: "backwards")
+        }
+        style (.both) {
+            @animation(track: "pulse", frames: "pulse", duration: 1000.0ms, curve: "linear", delay: 250.0ms, iterations: 2, direction: "alternate", fill: "both")
+        }
         template Main {
-            box class=none opacity="{base}"
-            box class=forwards opacity="{base}"
-            box class=backwards opacity="{base}"
-            box class=both opacity="{base}"
+            box {
+                class: "none"
+                opacity: base
+            }
+            box {
+                class: "forwards"
+                opacity: base
+            }
+            box {
+                class: "backwards"
+                opacity: base
+            }
+            box {
+                class: "both"
+                opacity: base
+            }
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let base = store.key::<f64>("base");
@@ -886,17 +1134,41 @@ fn delayed_keyframes_apply_all_fill_modes_and_yield_to_binding_updates() {
 fn authored_exits_keep_if_and_keyed_rows_inert_until_completion_or_reuse() {
     use fret_core::{UiAction, semantics::SemanticsFlags};
 
-    let source = r##"
-        state visible #true
-        keyframes leave { at 0 { opacity 0.8; }; at 1 { opacity 0; }; }
-        style ".leave" { exit leave "1s"; }
-        template Main {
-            if "{visible}" { button "If" id=branch class=leave opacity=0.8 on-animation-end="ended"; }
-            for item=row in="{rows}" key=id {
-                button "Row" class=leave opacity=0.8 on-animation-end="ended"
+    let source = r#"
+        @fret(1)
+
+        action ended() @host-action("ended")
+        state visible: Bool = true
+        keyframes leave {
+            from {
+                opacity: 0.8
+            }
+            to {
+                opacity: 0
             }
         }
-    "##;
+        style (.leave) {
+            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+        }
+        template Main {
+            if (visible) {
+                button &branch {
+                    value: "If"
+                    class: "leave"
+                    opacity: 0.8
+                    on animation-end => emit ended()
+                }
+            }
+            for row in (rows) key (row.id) {
+                button {
+                    value: "Row"
+                    class: "leave"
+                    opacity: 0.8
+                    on animation-end => emit ended()
+                }
+            }
+        }
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let rows = store.path("rows");
@@ -974,11 +1246,29 @@ fn if_exit_freezes_bound_text_when_starting_clears_before_the_same_flush() {
     assert!(store.set(message, "Last visible text".into()));
     let mut mounted = mount(
         r#"
-        keyframes leave { at 0 { opacity 0.8; }; at 1 { opacity 0; }; }
-        style ".message" { exit leave "1s"; }
-        style ".message:starting" { opacity 0.8; }
+        @fret(1)
+
+        keyframes leave {
+            from {
+                opacity: 0.8
+            }
+            to {
+                opacity: 0
+            }
+        }
+        style (.message) {
+            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+        }
+        style (.message:starting) {
+            opacity: 0.8
+        }
         template Main {
-            if "{present}" { text "{message}" id=message class=message; }
+            if (present) {
+                text &message {
+                    value: message
+                    class: "message"
+                }
+            }
         }
         "#,
         &mut tree,
@@ -1007,18 +1297,36 @@ fn exiting_overlay_keeps_projected_attributes_across_unrelated_structural_update
     assert!(store.set_typed(open, true));
     assert!(store.set_typed(show, false));
     let mut mounted = mount(
-        r##"
-        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
-        style ".overlay" { exit leave "1s"; }
-        style "[data-visual-selected]" { opacity 0.5; }
-        template Main {
-            box id=source
-            box id=overlay layer=modal class=overlay open="{open}" {
-                box id=part visual-from="#source selected"
+        r#"
+        @fret(1)
+
+        keyframes leave {
+            from {
+                opacity: 1
             }
-            if "{show}" { box id=unrelated; }
+            to {
+                opacity: 0
+            }
         }
-        "##,
+        style (.overlay) {
+            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+        }
+        style (box[data-visual-selected]) {
+            opacity: 0.5
+        }
+        template Main {
+            box &source
+            box &overlay {
+                layer: "modal"
+                class: "overlay"
+                open: open
+                box &part @visual-from(&source, selected)
+            }
+            if (show) {
+                box &unrelated
+            }
+        }
+        "#,
         &mut tree,
         &mut store,
     );
@@ -1056,15 +1364,16 @@ fn synchronous_if_exit_delivers_each_authored_end_after_removal() {
 
     for (delay, reduced) in [("0ms", true), ("-100ms", false)] {
         for handler in [
-            "on-animation-end=ended",
-            "{ on animation-end { emit ended; } }",
+            r#"on-animation-end: "ended""#,
+            "on animation-end => emit ended()",
         ] {
             let source = format!(
                 r#"
-                action ended
-                keyframes leave {{ at 0 {{ opacity 1; }}; at 1 {{ opacity 0; }}; }}
-                style ".leave" {{ exit leave "100ms" delay="{delay}"; }}
-                template Main {{ if "{{present}}" {{ box class=leave {handler}; }} }}
+                @fret(1)
+                action ended()
+                keyframes leave {{ from {{ opacity: 1 }} to {{ opacity: 0 }} }}
+                style (.leave) {{ @animation(track: "leave", frames: "leave", duration: 100ms, curve: "linear", delay: {delay}, phase: "exit") }}
+                template Main {{ if (present) {{ box {{ class: "leave"; {handler} }} }} }}
                 "#
             );
             let mut tree = UiTree::new();
@@ -1096,10 +1405,27 @@ fn canceled_layer_exit_reconciles_the_current_open_port() {
         assert!(store.set_typed(open, true));
         let mut mounted = mount(
             r#"
-            keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
-            style ".overlay" { exit leave "1s" linear; }
+            @fret(1)
+
+            action ended() @host-action("ended")
+            keyframes leave {
+                from {
+                    opacity: 1
+                }
+                to {
+                    opacity: 0
+                }
+            }
+            style (.overlay) {
+                @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+            }
             template Main {
-                box id=overlay layer=modal class=overlay open="{open}" on-animation-end=ended
+                box &overlay {
+                    layer: "modal"
+                    class: "overlay"
+                    open: open
+                    on animation-end => emit ended()
+                }
             }
             "#,
             &mut tree,
@@ -1144,15 +1470,32 @@ fn logically_deleted_exits_freeze_subscriptions_and_revoke_queued_descendant_han
     assert!(store.set(label, "Before exit".into()));
     let mut mounted = mount(
         r#"
-        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
-        style ".row" { exit leave "1s"; }
+        @fret(1)
+
+        action clicked() @host-action("clicked")
+        keyframes leave {
+            from {
+                opacity: 1
+            }
+            to {
+                opacity: 0
+            }
+        }
+        style (.row) {
+            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+        }
         template Main {
-            for item=row in="{rows}" key=self {
-                box class=row {
+            for row in (rows) key (row.self) {
+                box {
+                    class: "row"
                     box {
                         button {
-                            on click { emit "clicked"; }
-                            text "{label}"
+                            on click => {
+                                emit clicked()
+                            }
+                            text {
+                                value: label
+                            }
                         }
                     }
                 }
@@ -1206,11 +1549,27 @@ fn an_exiting_keyed_row_keeps_its_last_label_until_it_is_removed() {
     assert!(store.set(rows, row_value("Keep me")));
     let mut mounted = mount(
         r#"
-        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
-        style ".row" { exit leave "1s"; }
+        @fret(1)
+
+        keyframes leave {
+            from {
+                opacity: 1
+            }
+            to {
+                opacity: 0
+            }
+        }
+        style (.row) {
+            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+        }
         template Main {
-            for item=row in="{rows}" key=id {
-                box class=row { text "{row.label}"; }
+            for row in (rows) key (row.id) {
+                box {
+                    class: "row"
+                    text {
+                        value: row.label
+                    }
+                }
             }
         }
     "#,
@@ -1247,20 +1606,62 @@ fn an_exiting_keyed_row_keeps_its_last_label_until_it_is_removed() {
 fn closing_a_declarative_modal_restores_focus_and_reopening_restores_authored_paint() {
     use fret_core::layout::{LayoutPass, ViewportMetrics};
 
-    let source = r##"
-        state open #false
-        state title "Last title"
-        keyframes enter { at 0 { opacity 0; scale-x 0.96; }; at 1 { opacity 0.8; scale-x 1; }; }
-        keyframes leave { at 0 { opacity 0.8; scale-x 1; }; at 1 { opacity 0; scale-x 0.96; }; }
-        style ".modal" { animation enter "1s" linear; exit leave "1s" linear; }
-        template Main {
-            button "Open" id=trigger width=80 height=20
-            box id=dialog class=modal layer=modal anchor="#trigger" placement=below-start bind:open="{open}" opacity=0.8 width=80 height=40 {
-                button "OK" width=40 height=20
-                if "{title != ''}" { text id=title "{title}"; }
+    let source = r#"
+        @fret(1)
+
+        state open: Bool = false
+        state title: String = "Last title"
+        keyframes enter {
+            from {
+                opacity: 0
+                scale-x: 0.96
+            }
+            to {
+                opacity: 0.8
+                scale-x: 1
             }
         }
-    "##;
+        keyframes leave {
+            from {
+                opacity: 0.8
+                scale-x: 1
+            }
+            to {
+                opacity: 0
+                scale-x: 0.96
+            }
+        }
+        style (.modal) {
+            @animation(track: "enter", frames: "enter", duration: 1000.0ms, curve: "linear")
+            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+        }
+        template Main {
+            button &trigger {
+                value: "Open"
+                width: 80px
+                height: 20px
+            }
+            box &dialog @anchor-to(&trigger) {
+                class: "modal"
+                layer: "modal"
+                placement: "below-start"
+                open <=> open
+                opacity: 0.8
+                width: 80px
+                height: 40px
+                button {
+                    value: "OK"
+                    width: 40px
+                    height: 20px
+                }
+                if (title != "") {
+                    text &title {
+                        value: title
+                    }
+                }
+            }
+        }
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = mount(source, &mut tree, &mut store);
@@ -1344,19 +1745,35 @@ fn reopen_invalidates_resolved_and_unresolved_exit_completions() {
     for direct in [true, false] {
         for resolve_first in [true, false] {
             let handler = if direct {
-                "on-animation-end=completed"
+                r#"on-animation-end: "completed""#
             } else {
-                "{ on animation-end { emit completed; } }"
+                "on animation-end => emit completed()"
             };
             let source = format!(
                 r#"
-            action completed
-            state open #true
-            keyframes leave {{ at 0 {{ opacity 1; }}; at 1 {{ opacity 0; }}; }}
-            style ".fade" {{ exit leave "100ms"; }}
-            template Main {{
-                box id=overlay layer=modal class=fade open="{{open}}" {handler}
-            }}
+@fret(1)
+
+action completed() @host-action("completed")
+state open: Bool = true
+keyframes leave {{
+    from {{
+        opacity: 1
+    }}
+    to {{
+        opacity: 0
+    }}
+}}
+style (.fade) {{
+    @animation(track: "leave", frames: "leave", duration: 100.0ms, curve: "linear", phase: "exit")
+}}
+template Main {{
+    box &overlay {{
+        layer: "modal"
+        class: "fade"
+        open: open
+        {handler}
+    }}
+}}
             "#
             );
             let mut tree = UiTree::new();
@@ -1397,11 +1814,15 @@ fn synchronous_modal_exits_restore_base_paint_and_emit_one_end_action() {
     for (delay, reduced) in [("0ms", true), ("-100ms", false)] {
         let source = format!(
             r#"
-            state open #true
-            keyframes leave {{ at 0 {{ opacity 0.8; }}; at 1 {{ opacity 0; }}; }}
-            style ".modal" {{ exit leave "100ms" delay="{delay}"; }}
+            @fret(1)
+            state open: Bool = true
+            keyframes leave {{ from {{ opacity: 0.8 }} to {{ opacity: 0 }} }}
+            style (.modal) {{ @animation(track: "leave", frames: "leave", duration: 100ms, curve: "linear", delay: {delay}, phase: "exit") }}
             template Main {{
-                box id=dialog class=modal layer=modal bind:open="{{open}}" opacity=0.8 on-animation-end=ended
+                box &dialog {{
+                    class: "modal"; layer: "modal"; open <=> open; opacity: 0.8
+                    on-animation-end: "ended"
+                }}
             }}
             "#
         );
@@ -1440,15 +1861,28 @@ fn layout_transition_moves_visual_geometry_without_running_layout_again() {
         layout::{LayoutPass, ViewportMetrics},
     };
 
-    let source = r##"
-        style ".animated" { layout-transition "1s" linear; }
+    let source = r#"
+        @fret(1)
+
+        action settled() @host-action("settled")
         template Main {
-            box flex-direction=row width=200 height=20 {
-                box width="{offset}" height=20
-                box class=animated width=20 height=20 on-transition-end="settled"
+            box {
+                flex-direction: "row"
+                width: 200px
+                height: 20px
+                box {
+                    width: offset
+                    height: 20px
+                }
+                box {
+                    layout-transition: 1000ms
+                    width: 20px
+                    height: 20px
+                    on transition-end => emit settled()
+                }
             }
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let offset = store.path("offset");
@@ -1554,28 +1988,56 @@ fn timeline_markers_follow_crossings_and_preserve_source_order_on_reverse_passes
     let mut tree = UiTree::new();
     tree.set_cue_capacity(16);
     let mut store = DataStore::new();
-    let mounted = mount(
+    let mut document = parse_blueprint(
         r#"
+        @fret(1)
+
+        action ended() @host-action("ended")
+        action far_edge() @host-action("far-edge")
+        action impact() @host-action("impact")
+        action late() @host-action("late")
+        action near_edge() @host-action("near-edge")
+        action release() @host-action("release")
+        action started() @host-action("started")
         keyframes timeline {
-            at 1 { emit far-edge; }
-            at 0.75 { emit late; }
-            at 0 { emit near-edge; }
-            at 0.35 {
-                cue "sounds/impact.ogg" haptic=light param=0.4
-                emit impact
-                emit release
+            to {
+                emit far_edge()
+            }
+            75% {
+                emit late()
+            }
+            from {
+                emit near_edge()
+            }
+            35% {
+                @cue(marker, "sounds/impact.ogg", haptic: "light", param: 0.4)
+                emit impact()
+                emit release()
             }
         }
-        style ".pulse" {
-            animation timeline "1s" delay="125ms" iterations=2 direction=alternate curve=ease-in
+        style (.pulse) {
+            @animation(track: "timeline", frames: "timeline", duration: 1000.0ms, curve: "ease-in", delay: 125.0ms, iterations: 2, direction: "alternate")
         }
         template Main {
-            box class=pulse on-animation-start=started on-animation-end=ended
+            box {
+                class: "pulse"
+                on-animation-start: "started"
+                on-animation-end: "ended"
+            }
         }
     "#,
-        &mut tree,
-        &mut store,
-    );
+    )
+    .unwrap();
+    let cue = document
+        .declarations
+        .iter_mut()
+        .filter(|node| node.tag == "keyframes")
+        .flat_map(|node| &mut node.children)
+        .flat_map(|frame| &mut frame.children)
+        .find(|node| node.tag == "cue-marker")
+        .unwrap();
+    cue.tag = "cue".into();
+    let mounted = mount_blueprint(&mut tree, &mut store, document, "Main", None).unwrap();
     let id = tree.children(mounted.root())[0];
     let names = |tree: &mut UiTree, store: &mut DataStore| {
         tree.drain_actions()
@@ -1633,16 +2095,37 @@ fn focus_animation_lifecycle_and_markers_retain_the_gamepad_seat() {
     let mut store = DataStore::new();
     let mut mounted = mount(
         r#"
-        keyframes timeline { at 0.125 { emit crossed; }; }
-        style ".pulse:focus" { animation timeline "1s"; }
-        style ".pulse" {
-            cue-animation-start "sounds/start.ogg" param=0.25
-            cue-animation-cancel "sounds/cancel.ogg" param=0.75
+        @fret(1)
+
+        action cancelled() @host-action("cancelled")
+        action crossed() @host-action("crossed")
+        action started() @host-action("started")
+        keyframes timeline {
+            12.5% {
+                emit crossed()
+            }
+        }
+        style (.pulse:focus) {
+            @animation(track: "timeline", frames: "timeline", duration: 1000.0ms, curve: "linear")
+        }
+        style (.pulse) {
+            @cue(animation-start, "sounds/start.ogg", param: 0.25)
+            @cue(animation-cancel, "sounds/cancel.ogg", param: 0.75)
         }
         template Main {
-            box flex-direction=row {
-                button id=first width=60 height=30
-                button id=second class=pulse width=60 height=30 on-animation-start=started on-animation-cancel=cancelled
+            box {
+                flex-direction: "row"
+                button &first {
+                    width: 60px
+                    height: 30px
+                }
+                button &second {
+                    class: "pulse"
+                    width: 60px
+                    height: 30px
+                    on animation-start => emit started()
+                    on animation-cancel => emit cancelled()
+                }
             }
         }
     "#,
@@ -1707,12 +2190,34 @@ fn two_seats_change_the_same_buttons_animation_before_a_single_flush() {
     let mut store = DataStore::new();
     let mut mounted = mount(
         r#"
-        keyframes focus { at 0 { emit focused; }; }
-        keyframes engaged { at 0 { emit engaged; }; }
-        style "button:focus" { animation focus "1s"; }
-        style "button:engaged" { animation engaged "2s"; }
+        @fret(1)
+
+        action cancelled() @host-action("cancelled")
+        action engaged() @host-action("engaged")
+        action focused() @host-action("focused")
+        action play() @host-action("play")
+        keyframes focus {
+            from {
+                emit focused()
+            }
+        }
+        keyframes engaged {
+            from {
+                emit engaged()
+            }
+        }
+        style (button:focus) {
+            @animation(track: "pulse", frames: "focus", duration: 1000ms, curve: "linear")
+        }
+        style (button:engaged) {
+            @animation(track: "pulse", frames: "engaged", duration: 2000ms, curve: "linear")
+        }
         template Main {
-            button "Play" id=play on-click=play on-animation-cancel=cancelled
+            button &play {
+                value: "Play"
+                on click => emit play()
+                on-animation-cancel: "cancelled"
+            }
         }
     "#,
         &mut tree,
@@ -1776,18 +2281,30 @@ fn reloaded_timeline_resolves_new_declared_actions_before_reconciling_nodes() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = mount(
-        "action old\ntemplate Main { box id=live width=32; }",
+        r#"@fret(1); action old() @host-action("old"); template Main { box &live { width: 32px } }"#,
         &mut tree,
         &mut store,
     );
     let id = tree.children(mounted.root())[0];
-    let candidate = r##"
-        action old
-        action ready
-        keyframes timeline { at 0.25 { emit ready; }; }
-        style "#live" { animation timeline "1s"; }
-        template Main { box id=live width=48; }
-    "##;
+    let candidate = r#"
+        @fret(1)
+
+        action old() @host-action("old")
+        action ready() @host-action("ready")
+        keyframes timeline {
+            25% {
+                emit ready()
+            }
+        }
+        style (&live) {
+            @animation(track: "timeline", frames: "timeline", duration: 1000.0ms, curve: "linear")
+        }
+        template Main {
+            box &live {
+                width: 48px
+            }
+        }
+    "#;
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -1797,8 +2314,8 @@ fn reloaded_timeline_resolves_new_declared_actions_before_reconciling_nodes() {
     .unwrap();
     assert_eq!(tree.children(mounted.root()), &[id]);
     let bad = candidate
-        .replace("emit ready", "emit missing")
-        .replace("width=48", "width=72");
+        .replace("emit ready()", r#"emit ("missing")()"#)
+        .replace("width: 48px", "width: 72px");
     let error = patch_blueprint(
         &mut tree,
         &mut store,
@@ -1806,7 +2323,7 @@ fn reloaded_timeline_resolves_new_declared_actions_before_reconciling_nodes() {
         parse_blueprint(&bad).unwrap(),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("action is not declared"));
+    assert!(error.message.contains("action is not declared"), "{error}");
     assert_eq!(
         tree.style(id).unwrap().width,
         fret_core::layout::Length::Px(48.0)
@@ -1830,10 +2347,31 @@ fn placed_layer_starts_its_timeline_and_zero_offset_marker_after_layout() {
     let mut store = DataStore::new();
     let mounted = mount(
         r#"
-        keyframes entrance { at 0 { opacity 0; emit placed; }; at 1 { opacity 1; }; }
-        style ".entrance" { animation entrance "1s"; }
+        @fret(1)
+
+        action placed() @host-action("placed")
+        action started() @host-action("started")
+        keyframes entrance {
+            from {
+                opacity: 0
+                emit placed()
+            }
+            to {
+                opacity: 1
+            }
+        }
+        style (.entrance) {
+            @animation(track: "entrance", frames: "entrance", duration: 1000.0ms, curve: "linear")
+        }
         template Main {
-            box id=panel class=entrance layer=modal placement=viewport-center width=80 height=40 on-animation-start=started
+            box &panel {
+                class: "entrance"
+                layer: "modal"
+                placement: "viewport-center"
+                width: 80px
+                height: 40px
+                on animation-start => emit started()
+            }
         }
     "#,
         &mut tree,
@@ -1872,9 +2410,24 @@ fn popup_part_waits_for_placement_and_uses_the_opening_seat() {
     let mut store = DataStore::new();
     let mounted = mount(
         r#"
-        keyframes entrance { at 0 { emit opened; }; }
-        style "::part(popup)" { animation entrance "1s"; }
-        template Main { box part=popup width=80 height=40; }
+@fret(1)
+
+action opened() @host-action("opened")
+keyframes entrance {
+    from {
+        emit opened()
+    }
+}
+style (.popup) {
+    @animation(track: "entrance", frames: "entrance", duration: 1000.0ms, curve: "linear")
+}
+template Main {
+    box @part(popup) {
+        class: "popup"
+        width: 80px
+        height: 40px
+    }
+}
     "#,
         &mut tree,
         &mut store,
@@ -1908,9 +2461,23 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
 
     let source = parse_blueprint(
         r#"
-        keyframes timeline { at 0.35 { emit strike; cue "sounds/strike.ogg"; }; }
-        style ".anim" { animation timeline "1s"; }
-        template Main { box class=anim; }
+        @fret(1)
+
+        action strike() @host-action("strike")
+        keyframes timeline {
+            35% {
+                emit strike()
+                cue: "sounds/strike.ogg"
+            }
+        }
+        style (.anim) {
+            @animation(track: "timeline", frames: "timeline", duration: 1000.0ms, curve: "linear")
+        }
+        template Main {
+            box {
+                class: "anim"
+            }
+        }
     "#,
     )
     .unwrap();
@@ -1974,7 +2541,7 @@ fn sandbox_timeline_emits_only_granted_namespaced_actions_and_cues() {
     let cue = tree.drain_cues().next().unwrap();
     assert_eq!(cue.cue.0, "sounds/strike.ogg");
 
-    let style = parse_blueprint(r#"style ".anim" { animation timeline "2s"; }"#)
+    let style = parse_blueprint(r#"@fret(1); style (.anim) { @animation(track: "timeline", frames: "timeline", duration: 2000.0ms, curve: "linear") }"#)
         .unwrap()
         .declarations
         .remove(0);
@@ -2010,25 +2577,46 @@ fn authored_material_values_drive_transitions_and_restore_keyframe_bases() {
     let vector = store.key::<[f32; 4]>("vector");
     assert!(store.set_typed(amount, 2.0));
     assert!(store.set_typed(vector, [0.0, 1.0, 2.0, 3.0]));
-    let mut mounted = mount(
+    let mut document = parse_blueprint(
         r#"
+        @fret(1)
+
         keyframes sweep {
-            at 0 { material-param.float.0 0; material-param.vec4.16 "0 0 0 0"; }
-            at 1 { material-param.float.0 4; material-param.vec4.16 "4 8 12 16"; }
+            from {
+                material-param-float-0: 0
+                material-param-vec4-16: "0 0 0 0"
+            }
+            to {
+                material-param-float-0: 4
+                material-param-vec4-16: "4 8 12 16"
+            }
         }
-        style ".transition" {
-            transition material-param.float.0 "1s"
-            transition material-param.vec4.16 "1s"
+        style (.transition) {
+            @transition(material-param-float-0, 1000.0ms, "linear")
+            @transition(material-param-vec4-16, 1000.0ms, "linear")
         }
-        style ".sweep" { animation sweep "1s"; }
+        style (.sweep) {
+            @animation(track: "sweep", frames: "sweep", duration: 1000.0ms, curve: "linear")
+        }
         template Main {
-            custom material=1 class=transition width=20 height=20 material-param.float.0="{amount}" material-param.vec4.16="{vector}"
-            custom material=1 class=sweep width=20 height=20 material-param.float.0="{amount}" material-param.vec4.16="1 2 3 4"
+            custom {
+                @material(1, params: {float_0: amount, vec4_16: vector})
+                class: "transition"
+                width: 20px
+                height: 20px
+            }
+            custom {
+                @material(1, params: {float_0: amount, vec4_16: "1 2 3 4"})
+                class: "sweep"
+                width: 20px
+                height: 20px
+            }
         }
     "#,
-        &mut tree,
-        &mut store,
-    );
+    )
+    .unwrap();
+    normalize_material_motion(&mut document.declarations);
+    let mut mounted = mount_blueprint(&mut tree, &mut store, document, "Main", None).unwrap();
     let [transition, animation]: [_; 2] = tree.children(mounted.root()).try_into().unwrap();
     tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
     let mut text = TextLayoutCache::new();
@@ -2080,9 +2668,17 @@ fn late_bound_material_keeps_parameters_set_before_the_shader_arrives() {
     let shader = store.key::<i64>("shader");
     let glow = store.key::<f64>("glow");
     let mut mounted = mount(
-        r#"template Main {
-            box material="{shader}" width=20 height=20 material-param.float.0=0.75 material-param.float.4="{glow}"
-        }"#,
+        r#"
+            @fret(1)
+
+            template Main {
+                box {
+                    @material(shader, params: {float_0: 0.75, float_4: glow})
+                    width: 20px
+                    height: 20px
+                }
+            }
+            "#,
         &mut tree,
         &mut store,
     );
@@ -2113,13 +2709,26 @@ fn reactive_box_shadow_without_longhand_overrides_updates_keyframe_base_without_
     assert!(store.set(shadow, UiValue::Str("0 4px 8px #00000080".into())));
     let mut mounted = mount(
         r#"
+        @fret(1)
+
         keyframes lift {
-            at 0 { shadow-offset-y 0; }
-            at 1 { shadow-offset-y 20; }
+            from {
+                shadow-offset-y: 0
+            }
+            to {
+                shadow-offset-y: 20
+            }
         }
-        style ".card" { animation lift "1s" linear; }
+        style (.card) {
+            @animation(track: "lift", frames: "lift", duration: 1000.0ms, curve: "linear")
+        }
         template Main {
-            box class=card width=40 height=40 box-shadow="{shadow}"
+            box {
+                class: "card"
+                width: 40px
+                height: 40px
+                box-shadow: shadow
+            }
         }
         "#,
         &mut tree,
@@ -2173,17 +2782,43 @@ fn custom_presence_freezes_payload_and_rejects_structurally_invalid_close() {
     assert!(store.set(rows, vec![UiValue::I64(1)].into()));
     assert!(store.set(ordinary, true.into()));
     let source = r#"
-        computed derived "{len(rows)}"
-        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
-        style ".overlay" { exit leave "1s" linear; }
-        template Main {
-            overlay id=overlay layer=modal class=overlay visible="{visible}" {
-                text id=title "{title}"
-                button id=focus "Focus"
+        @fret(1)
+
+        computed derived: Value = len(rows)
+        keyframes leave {
+            from {
+                opacity: 1
             }
-            box id=ordinary open="{ordinary}"
-            text id=derived "{derived}"
-            for item=row in="{rows}" key=self { text "{row}"; }
+            to {
+                opacity: 0
+            }
+        }
+        style (.overlay) {
+            @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+        }
+        template Main {
+            overlay &overlay {
+                layer: "modal"
+                class: "overlay"
+                visible: visible
+                text &title {
+                    value: title
+                }
+                button &focus {
+                    value: "Focus"
+                }
+            }
+            box &ordinary {
+                open: ordinary
+            }
+            text &derived {
+                value: derived
+            }
+            for row in (rows) key (row.self) {
+                text {
+                    value: row
+                }
+            }
         }
     "#;
     let mut mount = mount_blueprint_with_tags(
@@ -2271,8 +2906,19 @@ const VISIBLE_OVERLAY: fret_data::patch::CustomTagSpec =
         );
 
 const EXIT_STYLE: &str = r#"
-    keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
-    style ".overlay" { exit leave "1s" linear; }
+    @fret(1)
+
+    keyframes leave {
+        from {
+            opacity: 1
+        }
+        to {
+            opacity: 0
+        }
+    }
+    style (.overlay) {
+        @animation(track: "leave", frames: "leave", duration: 1000.0ms, curve: "linear", phase: "exit")
+    }
 "#;
 
 #[test]
@@ -2287,8 +2933,8 @@ fn sandbox_binding_budget_fails_before_overlay_retirement() {
     let source = format!(
         r#"{EXIT_STYLE}
         template Main {{
-            overlay id=overlay layer=modal class=overlay visible="{{visible}}"
-            text id=sibling value="{{title}}"
+            overlay &overlay {{ layer: "modal"; class: "overlay"; visible: visible }}
+            text &sibling {{ value: title }}
         }}"#
     );
     let namespace = MountId("mod.overlay".into());
@@ -2335,7 +2981,12 @@ fn layout_presence_closes_before_clearing_payload() {
     assert!(store.set(title, "before".into()));
     let source = format!(
         r#"{EXIT_STYLE}
-        template Main {{ overlay layer=modal class=overlay width=140 visible="{{$self.width < 100}}" {{ text "{{title}}"; }} }}"#
+        template Main {{
+            overlay {{
+                layer: "modal"; class: "overlay"; width: 140px; visible: $(self.width) < 100
+                text {{ value: title }}
+            }}
+        }}"#
     );
     let mut mount = mount_blueprint_with_tags(
         &mut tree,
@@ -2371,7 +3022,12 @@ fn reopening_reconciles_rows_deferred_during_exit() {
     assert!(store.set(rows, vec![UiValue::from("A")].into()));
     let source = format!(
         r#"{EXIT_STYLE}
-        template Main {{ overlay layer=modal class=overlay visible="{{visible}}" {{ for item=row in="{{rows}}" key=self {{ text "{{row}}"; }} }} }}"#
+        template Main {{
+            overlay {{
+                layer: "modal"; class: "overlay"; visible: visible
+                for row in (rows) key (row.self) {{ text {{ value: row }} }}
+            }}
+        }}"#
     );
     let mut mount = mount_blueprint_with_tags(
         &mut tree,
@@ -2414,7 +3070,8 @@ fn plain_open_on_an_external_modal_is_not_presence() {
     let mut mount = mount_blueprint_with_tags(
         &mut tree,
         &mut store,
-        parse_blueprint(r#"template Main { external layer=modal open="{open}"; }"#).unwrap(),
+        parse_blueprint(r#"@fret(1); template Main { external { layer: "modal"; open: open } }"#)
+            .unwrap(),
         "Main",
         None,
         &[TAG],
@@ -2440,7 +3097,20 @@ fn null_presence_is_rejected_at_mount_and_flush() {
     let default = store.path("default_visible");
     assert!(store.set(default, true.into()));
     let program = || {
-        parse_blueprint(r#"template Main { overlay layer=modal visible="{visible}" default-visible="{default_visible}"; }"#).unwrap()
+        parse_blueprint(
+            r#"
+@fret(1)
+
+template Main {
+    overlay {
+        layer: "modal"
+        visible: visible
+        default-visible: default_visible
+    }
+}
+"#,
+        )
+        .unwrap()
     };
     let _ = store.set(visible, UiValue::Null);
     assert!(

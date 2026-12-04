@@ -30,18 +30,36 @@ fn structure_and_cascade(coverage: &mut Coverage) {
     coverage.general(&["id", "key", "class", "part", "when", "theme"]);
     coverage.pattern("class:*", "box", "class:wide");
     let mut scene = Fixture::new(
-        r##"
-        tokens { ink "#000000"; }
-        theme accent { ink "#ff0000"; }
-        style ".static" { width 19; }
-        style "::part(face)" { height 23; }
-        style ".wide" { width 31; }
-        template Main {
-            box id=identified class=static part=face theme=accent background=$ink;
-            box key=keyed class:wide="{show}";
-            box id=conditional when="{show}";
-        }
-    "##,
+        r#"
+@fret(1)
+
+@tokens {
+    ink: #000000
+}
+theme accent {
+    @tokens {
+        ink: #ff0000
+    }
+}
+style (.static) {
+    width: 19px
+}
+style (.wide) {
+    width: 31px
+}
+template Main {
+    box &identified @part(face) @theme(apply: "accent") {
+        class: "static"
+        background: $(ink)
+    }
+    box &keyed @class(wide, show) {
+        key: "keyed"
+    }
+    if (show == true) {
+        box &conditional
+    }
+}
+    "#,
     );
     let [identified, keyed] = scene.tree.children(scene.root()) else {
         panic!("expected two nodes before when=true")
@@ -50,7 +68,7 @@ fn structure_and_cascade(coverage: &mut Coverage) {
     assert_eq!(scene.find("keyed"), *keyed, "key");
     let style = scene.tree.style(*identified).unwrap();
     assert_eq!(style.width, Length::Px(19.0), "class");
-    assert_eq!(style.height, Length::Px(23.0), "part");
+    assert_eq!(scene.mount.part(*identified), Some("face"), "part");
     assert_eq!(style.background, Color::from_srgb8(255, 0, 0, 255), "theme");
     let keyed = *keyed;
     assert_eq!(scene.tree.style(keyed).unwrap().width, Length::Auto);
@@ -68,12 +86,27 @@ fn structure_and_cascade(coverage: &mut Coverage) {
     coverage.general(&["label", "value", "fallback"]);
     let mut scene = Fixture::new(
         r#"
+        @fret(1)
+
         template Main {
-            button label=Caption;
-            text value=Content;
-            text value=(t)"untranslated" fallback=Offline;
-            text text=Alias;
-            for item=entry in="{rows}" key=self { text "{entry}"; }
+            button {
+                label: "Caption"
+            }
+            text {
+                value: "Content"
+            }
+            text {
+                value: t("untranslated")
+                fallback: "Offline"
+            }
+            text {
+                text: "Alias"
+            }
+            for entry in (rows) key (entry.self) {
+                text {
+                    value: entry
+                }
+            }
         }
     "#,
     );
@@ -97,12 +130,12 @@ fn semantics(coverage: &mut Coverage) {
         Fixture::styled("text_input", "", name, value)
     };
     observe_fields!(styled, |scene: &Fixture| scene.tree.semantic_node(scene.node()).unwrap();
-        "role": "status" => role = SemanticsRole::Status;
-        "aria-label": "Name" => label = Some("Name".into());
-        "aria-live": "assertive" => live = Some(LiveRegion::Assertive);
-        "aria-orientation": "vertical" => orientation = Some(Orientation::Vertical);
-        "test-id": "entry" => test_id = Some("entry".into());
-        "placeholder": "Hint" => placeholder = Some("Hint".into());
+        "role": r#""status""# => role = SemanticsRole::Status;
+        "aria-label": r#""Name""# => label = Some("Name".into());
+        "aria-live": r#""assertive""# => live = Some(LiveRegion::Assertive);
+        "aria-orientation": r#""vertical""# => orientation = Some(Orientation::Vertical);
+        "test-id": r#""entry""# => test_id = Some("entry".into());
+        "placeholder": r#""Hint""# => placeholder = Some("Hint".into());
     );
     coverage.general(&[
         "aria-valuenow",
@@ -121,26 +154,37 @@ fn semantics(coverage: &mut Coverage) {
     ]);
     let scene = Fixture::new(
         r##"
-        style text_input {
-            aria-valuenow 47;
-            aria-valuetext "Nearly half";
-            aria-invalid #true;
-            aria-expanded #true;
-            aria-required #true;
-            aria-busy #true;
-            aria-sort descending;
-            aria-keyshortcuts "Control+E";
-            aria-current #true;
-            aria-errormessage "#hint";
-            labelled-by "#caption";
-            described-by "#hint";
+        @fret(1)
+
+        style (text_input) {
+            aria-valuenow: 47
+            aria-valuetext: "Nearly half"
+            aria-invalid: true
+            aria-expanded: true
+            aria-required: true
+            aria-busy: true
+            aria-sort: "descending"
+            aria-keyshortcuts: "Control+E"
+            aria-current: true
+            aria-errormessage: "#hint"
+            labelled-by: "#caption"
+            described-by: "#hint"
         }
-        style ".private" { secret #true; }
+        style (.private) {
+            secret: true
+        }
         template Main {
-            text_input id=field;
-            text "Caption" id=caption;
-            text "Hint" id=hint;
-            text_input id=private class=private value=hidden;
+            text_input &field
+            text &caption {
+                value: "Caption"
+            }
+            text &hint {
+                value: "Hint"
+            }
+            text_input &private {
+                class: "private"
+                value: "hidden"
+            }
         }
     "##,
     );
@@ -178,8 +222,9 @@ fn semantics(coverage: &mut Coverage) {
     assert!(private.properties.is_none());
 
     coverage.general(&["aria-hidden"]);
-    let mut scene =
-        Fixture::new("style button { aria-hidden #true; }\ntemplate Main { button id=entry; }");
+    let mut scene = Fixture::new(
+        r#"@fret(1); style (button) { aria-hidden: true } template Main { button &entry }"#,
+    );
     let button = scene.node();
     let root = scene.root();
     let hidden = scene.tree.semantic_node(button).unwrap();
@@ -191,7 +236,18 @@ fn semantics(coverage: &mut Coverage) {
         &mut scene.store,
         &mut scene.mount,
         parse_blueprint(
-            "style button { aria-hidden #true; }\ntemplate Main { button id=entry aria-hidden=#false; }",
+            r#"
+@fret(1)
+
+style (button) {
+    aria-hidden: true
+}
+template Main {
+    button &entry {
+        aria-hidden: false
+    }
+}
+"#,
         )
         .unwrap(),
     )
@@ -215,7 +271,7 @@ fn input_state(coverage: &mut Coverage) {
         ("read-only", PseudoState::READ_ONLY),
     ] {
         coverage.general(&[name]);
-        let scene = Fixture::styled("text_input", "", name, "#true");
+        let scene = Fixture::styled("text_input", "", name, "true");
         assert!(
             scene.tree.pseudo_state(scene.node()).contains(state),
             "{name}"
@@ -224,7 +280,7 @@ fn input_state(coverage: &mut Coverage) {
 
     coverage.general(&["commit"]);
     let mut scene =
-        Fixture::new(r#"template Main { text_input bind:value="{draft}" commit=enter; }"#);
+        Fixture::new(r#"@fret(1); template Main { text_input { value <=> draft using enter } }"#);
     scene.set("draft", "First");
     assert!(scene.tree.set_focus_in(scene.root(), scene.node()));
     let _ = scene.dispatch(InputEvent::TextCommit("!".into()));
@@ -242,7 +298,18 @@ fn input_state(coverage: &mut Coverage) {
 
     coverage.general(&["tooltip"]);
     let mut scene = Fixture::new(
-        r#"template Main { button "Info" tooltip="More details" width=40 height=20; }"#,
+        r#"
+@fret(1)
+
+template Main {
+    button {
+        value: "Info"
+        tooltip: "More details"
+        width: 40px
+        height: 20px
+    }
+}
+"#,
     );
     scene.layout();
     assert!(scene.tree.run_semantic_navigation(
@@ -265,9 +332,19 @@ fn commands_and_cues(coverage: &mut Coverage) {
     coverage.pattern("cue-*", "button", "cue-click");
     let mut scene = Fixture::new(
         r#"
-        style button { cue-click "sound/confirm.ogg" haptic=light param=0.5; }
+        @fret(1)
+
+        action save(Value) @host-action("save")
+        style (button) {
+            @cue(click, "sound/confirm.ogg", haptic: "light", param: 0.5)
+        }
         template Main {
-            button "Save" key-context=Editor context-slot:document=42 on-click=save arg=ready;
+            button {
+                value: "Save"
+                key-context: "Editor"
+                command-context { document: 42 }
+                on click => emit save("ready")
+            }
         }
     "#,
     );
@@ -336,7 +413,8 @@ fn assert_trigger(scene: &mut Fixture, name: &str, argument: Option<&str>) {
 fn asset_properties(coverage: &mut Coverage) {
     for name in ["font", "image"] {
         coverage.general(&[name]);
-        let source = format!(r#"template Main {{ box {name}="assets/probe.bin"; }}"#);
+        let source =
+            format!(r#"@fret(1); template Main {{ box {{ {name}: "assets/probe.bin"; }} }}"#);
         let manifest = parse_blueprint(&source)
             .unwrap()
             .extract_manifest()
@@ -352,7 +430,8 @@ fn asset_properties(coverage: &mut Coverage) {
     ] {
         coverage.general(&[name]);
         for tag in ["box", consumer] {
-            let source = format!(r#"template Main {{ {tag} {name}="assets/probe.bin"; }}"#);
+            let source =
+                format!(r#"@fret(1); template Main {{ {tag} {{ {name}: "assets/probe.bin"; }} }}"#);
             let error = parse_blueprint(&source)
                 .unwrap()
                 .compile(&[])
@@ -375,7 +454,7 @@ fn controller_ports(coverage: &mut Coverage) {
         let input = store.path("input");
         assert!(store.set(input, first.clone()));
         let mut scene = Fixture::mount(
-            &format!(r#"template Main {{ probe {name}="{{input}}"; }}"#),
+            &format!("@fret(1); template Main {{ probe {{ {name}: input; }} }}"),
             store,
             &[TagSpec::new("probe", &[])],
             MountOptions {
@@ -416,14 +495,36 @@ fn motion(coverage: &mut Coverage) {
     coverage.general(&["animation-delay", "layout-transition"]);
     let mut scene = Fixture::new(
         r#"
-        keyframes fade { at 0 { opacity 0; }; at 1 { opacity 1; }; }
-        style ".immediate" { animation fade duration="1s" fill=both; }
-        style ".delayed" { animation fade duration="1s" delay="500ms" fill=both; }
-        style ".staggered" { animation fade duration="1s" fill=both; animation-delay "250ms"; }
+        @fret(1)
+
+        keyframes fade {
+            from {
+                opacity: 0
+            }
+            to {
+                opacity: 1
+            }
+        }
+        style (.immediate) {
+            @animation(track: "fade", frames: "fade", duration: 1000.0ms, curve: "linear", fill: "both")
+        }
+        style (.delayed) {
+            @animation(track: "fade", frames: "fade", duration: 1000.0ms, curve: "linear", delay: 500.0ms, fill: "both")
+        }
+        style (.staggered) {
+            @animation(track: "fade", frames: "fade", duration: 1000.0ms, curve: "linear", fill: "both")
+            animation-delay: 250.0
+        }
         template Main {
-            box class=immediate;
-            box class=delayed;
-            box class=staggered;
+            box {
+                class: "immediate"
+            }
+            box {
+                class: "delayed"
+            }
+            box {
+                class: "staggered"
+            }
         }
     "#,
     );
@@ -442,11 +543,24 @@ fn motion(coverage: &mut Coverage) {
 
     let mut scene = Fixture::new(
         r#"
-        style ".moving" { layout-transition "1s" linear; }
+        @fret(1)
+
+        style (.moving) {
+            layout-transition: 1000ms
+        }
         template Main {
-            box width=200 height=20 {
-                box width="{offset}" height=20;
-                box id=child class=moving width=20 height=20;
+            box {
+                width: 200px
+                height: 20px
+                box {
+                    width: offset
+                    height: 20px
+                }
+                box &child {
+                    class: "moving"
+                    width: 20px
+                    height: 20px
+                }
             }
         }
     "#,

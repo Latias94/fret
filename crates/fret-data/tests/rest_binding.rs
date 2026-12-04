@@ -14,20 +14,25 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
     let blueprint = |forwarded| {
         parse_blueprint(&format!(
             r#"
-            extern a string
-            extern b string
+            @fret(1)
+            extern a: String
+            extern b: String
             template Field {{
-                text_input id=input bind:value="{{a}}" commit=change ...rest
+                param default_value: String @inout(required: true)
+                param ...rest: Props
+                text_input &input @forward(value, default_value, using: blur) {{ ...rest }}
             }}
             template Inner {{
-                param default_value
-                use Field id=field bind:value="{{default_value}}" commit=blur ...rest
+                param default_value: String @inout(required: true)
+                param ...rest: Props
+                Field &field(default_value <=> default_value) ...rest
             }}
             template Outer {{
-                use Inner id=inner default_value="{{a}}" ...rest
+                param ...rest: Props
+                Inner &inner(default_value <=> a) ...rest
             }}
             template Main {{
-                use Outer id=outer {forwarded}
+                Outer &outer ...{{ {forwarded} }}
             }}
             "#
         ))
@@ -41,7 +46,7 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
-        blueprint(r#"bind:value="{b}" commit=enter"#),
+        blueprint("value <=> b using enter"),
         "Main",
         None,
     )
@@ -108,7 +113,7 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
         &mut tree,
         &mut store,
         &mut mount,
-        blueprint(r#"text="Literal" commit=enter"#),
+        blueprint(r#"value: "Literal""#),
     )
     .unwrap();
     assert_eq!(tree.children(root), &[field]);
@@ -142,20 +147,21 @@ fn text_value_forwarded_through_wrappers_owns_its_subscription_write_target_and_
 
 #[test]
 fn bound_value_parameter_writes_back_to_the_document_on_enter() {
-    let blueprint = |arguments, inner_override| {
+    let blueprint = |arguments, inner| {
         parse_blueprint(&format!(
             r#"
-            extern document.name string
-            extern document.preview string
+            @fret(1)
+            extern name: String @host-path("document.name")
+            extern preview: String @host-path("document.preview")
             template Field {{
-                param value: string = "Default"
-                text_input id=input value="{{value}}" commit=change ...rest
+                param value: String = "Default" @inout()
+                text_input &input @forward(value, value, omitted: "default", using: enter)
             }}
             template Wrapper {{
-                param value: string
-                use Field id=field value="{{value}}" {inner_override} ...rest
+                param value: String @inout()
+                {inner}
             }}
-            template Main {{ use Wrapper id=wrapper {arguments}; }}
+            template Main {{ Wrapper &wrapper({arguments}) }}
             "#
         ))
         .unwrap()
@@ -165,13 +171,12 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
     let [name, preview] = ["document.name", "document.preview"].map(|path| store.path(path));
     assert!(store.set(name, "Original".into()));
     assert!(store.set(preview, "Preview".into()));
+    let writable = "value <=> name";
+    let forwarded = "Field &field @forward(value, value)";
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
-        blueprint(
-            r#"value="old" bind:value="{document.name}" commit=enter"#,
-            "",
-        ),
+        blueprint(writable, forwarded),
         "Main",
         None,
     )
@@ -213,32 +218,18 @@ fn bound_value_parameter_writes_back_to_the_document_on_enter() {
         Some("Original edited")
     );
 
-    let writable = r#"bind:value="{document.name}" commit=enter"#;
-    for (arguments, inner_override, display) in [
-        (
-            r#"bind:value="{document.name}" value="{document.preview}" commit=enter"#,
-            "",
-            "Preview",
-        ),
-        (
-            r#"bind:value="{document.name}" value="Literal" commit=enter"#,
-            "",
-            "Literal",
-        ),
-        (
-            r#"bind:value="{document.name}" text="Forwarded" commit=enter"#,
-            "",
-            "Forwarded",
-        ),
-        (writable, r#"value="{document.preview}""#, "Preview"),
-        (writable, r#"value="Literal""#, "Literal"),
+    for (arguments, inner, display) in [
+        ("value: preview", forwarded, "Preview"),
+        (r#"value: "Literal""#, forwarded, "Literal"),
+        (writable, "Field &field(value: preview)", "Preview"),
+        (writable, r#"Field &field(value: "Literal")"#, "Literal"),
     ] {
         tree.set_focus(None);
         patch_blueprint(
             &mut tree,
             &mut store,
             &mut mount,
-            blueprint(arguments, inner_override),
+            blueprint(arguments, inner),
         )
         .unwrap();
         assert_eq!(tree.children(root), &[field]);
@@ -264,17 +255,20 @@ fn typed_float_parameters_preserve_writable_vector_channels() {
     for template in ["Field", "Wrapper"] {
         let blueprint = parse_blueprint(&format!(
             r#"
-            extern point vec3
-            template Field {{
-                param value: float
-                text_input value="{{value}}" ...rest
-            }}
-            template Relay {{ use Field ...rest; }}
-            template Wrapper {{
-                param value: float
-                use Relay value="{{value}}" ...rest
-            }}
-            template Main {{ use {template} bind:value="{{point[0]}}"; }}
+@fret(1)
+
+extern point: Vec3 @host-path("point")
+template Field {{
+    param value: Number @inout(required: true)
+    text_input {{ value <=> value }}
+}}
+template Wrapper {{
+    param value: Number @inout(required: true)
+    Field(value <=> value)
+}}
+template Main {{
+    {template}(value <=> point[0])
+}}
             "#
         ))
         .unwrap();

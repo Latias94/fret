@@ -25,16 +25,17 @@ use super::{Result, set_value};
 const SOURCE: &str = "editor-devtools.fret";
 const OPEN_PATH: &str = "editor.devtools_open";
 const SKIN: &[u8] = br#"
-    import "@fret-ui/studio/components/devtools.fret" as=studio
-    import "@fret-ui/studio/themes/dark.fret" as=studio
-    theme dark color-scheme=dark {
-        import "@fret-ui/studio/themes/dark.fret" as=studio
+    @fret(1)
+    import "@fret-ui/studio/components/devtools.fret" as studio
+    import "@fret-ui/studio/themes/dark.fret" as studio
+    theme dark @theme(palette: "dark") {
+        import "@fret-ui/studio/themes/dark.fret" as studio
     }
-    theme light color-scheme=light {
-        import "@fret-ui/studio/themes/light.fret" as=studio
+    theme light @theme(palette: "light") {
+        import "@fret-ui/studio/themes/light.fret" as studio
     }
-    theme high-contrast high-contrast=#true {
-        import "@fret-ui/studio/themes/high-contrast.fret" as=studio
+    theme high_contrast @theme(contrast: true) {
+        import "@fret-ui/studio/themes/high-contrast.fret" as studio
     }
 "#;
 
@@ -330,11 +331,24 @@ mod tests {
                 &mut store,
                 parse_blueprint(
                     r#"
+                    @fret(1)
+
+                    action fixture_activate() @host-action("fixture.activate")
                     template DiagnosticScene {
-                        box width=560 height=360 flex-direction=column {
-                            button id=subject width=112 height=24 label="Subject" on-click=fixture.activate
-                            host_slot id=devtools-slot width="100%" \
-                                display="{editor.devtools_open == true ? 'flex' : 'none'}"
+                        box {
+                            width: 560px
+                            height: 360px
+                            flex-direction: "column"
+                            button &subject {
+                                width: 112px
+                                height: 24px
+                                label: "Subject"
+                                on click => emit fixture_activate()
+                            }
+                            host_slot &devtools_slot {
+                                width: 100%
+                                display: editor.devtools_open == true ? "flex" : "none"
+                            }
                         }
                     }
                     "#,
@@ -347,7 +361,7 @@ mod tests {
             let root = subject.root();
             let ui = HostedSurface::new(tree, store, fret_base::BaseRuntime::default(), root);
             let diagnostics =
-                Diagnostics::new(subject.host_slot("devtools-slot").unwrap()).unwrap();
+                Diagnostics::new(subject.host_slot("devtools_slot").unwrap()).unwrap();
             let mut scene = Self {
                 ui,
                 subject,

@@ -42,11 +42,30 @@ fn focus_scope(coverage: &mut Coverage) {
     ]);
     let mut scene = Fixture::new(
         r##"
+        @fret(1)
+
         template Main {
-            button "Outside" id=opener width=50 height=20;
-            box id=scope focus-scope=#true forward-focus="#field" width=160 height=40 {
-                button "Clear" id=clear clear-text="#field" width=60 height=20;
-                text_input id=field value=Draft width=70 height=20;
+            button &opener {
+                value: "Outside"
+                width: 50px
+                height: 20px
+            }
+            box &scope {
+                focus-scope: true
+                forward-focus: "#field"
+                width: 160px
+                height: 40px
+                button &clear {
+                    value: "Clear"
+                    clear-text: "#field"
+                    width: 60px
+                    height: 20px
+                }
+                text_input &field {
+                    value: "Draft"
+                    width: 70px
+                    height: 20px
+                }
             }
         }
     "##,
@@ -69,10 +88,22 @@ fn focus_scope(coverage: &mut Coverage) {
 
     let mut scene = Fixture::new(
         r##"
+        @fret(1)
+
         template Main {
-            button "Outside" id=opener width=50 height=20;
-            box id=scope trap-pointer=#true return-focus="#opener" {
-                button "Inside" id=child width=50 height=20;
+            button &opener {
+                value: "Outside"
+                width: 50px
+                height: 20px
+            }
+            box &scope {
+                trap-pointer: true
+                return-focus: "#opener"
+                button &child {
+                    value: "Inside"
+                    width: 50px
+                    height: 20px
+                }
             }
         }
     "##,
@@ -93,12 +124,18 @@ fn focus_scope(coverage: &mut Coverage) {
 fn visual_parts(coverage: &mut Coverage) {
     coverage.general(&["visual-from"]);
     let scene = Fixture::new(
-        r##"
+        r#"
+        @fret(1)
+
         template Main {
-            button id=source selected=#true
-            text "Decorative" id=target visual-from="#source selected"
+            button &source {
+                selected: true
+            }
+            text &target @visual-from(&source, selected) {
+                value: "Decorative"
+            }
         }
-    "##,
+    "#,
     );
     assert_eq!(
         scene
@@ -122,10 +159,25 @@ fn navigation(coverage: &mut Coverage) {
         coverage.general(&[name]);
         let mut scene = Fixture::new(&format!(
             r##"
-            template Main {{
-                button id=from {name}="#destination" position=absolute inset-left=80 inset-top=80 width=20 height=20;
-                button id=destination position=absolute inset-left={left} inset-top={top} width=20 height=20;
-            }}
+@fret(1)
+
+template Main {{
+    button &from {{
+        {name}: "#destination"
+        position: "absolute"
+        inset-left: 80px
+        inset-top: 80px
+        width: 20px
+        height: 20px
+    }}
+    button &destination {{
+        position: "absolute"
+        inset-left: {left}
+        inset-top: {top}
+        width: 20px
+        height: 20px
+    }}
+}}
         "##
         ));
         scene.layout();
@@ -141,12 +193,29 @@ fn navigation(coverage: &mut Coverage) {
     coverage.general(&["nav-trap"]);
     let mut scene = Fixture::new(
         r#"
+        @fret(1)
+
         template Main {
-            box focus-scope=#true nav-trap=horizontal {
-                button id=inside width=20 height=20;
+            box {
+                focus-scope: true
+                nav-trap: "horizontal"
+                button &inside {
+                    width: 20px
+                    height: 20px
+                }
             }
-            button id=right position=absolute inset-left=60 width=20 height=20;
-            button id=below position=absolute inset-top=60 width=20 height=20;
+            button &right {
+                position: "absolute"
+                inset-left: 60px
+                width: 20px
+                height: 20px
+            }
+            button &below {
+                position: "absolute"
+                inset-top: 60px
+                width: 20px
+                height: 20px
+            }
         }
     "#,
     );
@@ -166,20 +235,20 @@ fn navigation(coverage: &mut Coverage) {
 fn layers(coverage: &mut Coverage) {
     let style_layer = |name, value| {
         coverage.general(&[name]);
-        Fixture::styled("box", "layer=popover", name, value)
+        Fixture::styled("box", r#"layer: "popover""#, name, value)
     };
     let layer = |scene: &Fixture| scene.tree.surface_layers(scene.root()).next().unwrap();
     observe_fields!(style_layer, layer;
-        "placement-size": "match-anchor-width" => placement_size = PlacementSize::MATCH_ANCHOR_WIDTH;
-        "hide-when-detached": "#false" => hide_when_detached = false;
-        "safe-corridor": "#true" => safe_corridor = true;
-        "dismiss-on-escape": "#false" => dismiss_on_escape = false;
-        "dismiss-on-backdrop": "#false" => dismiss_on_backdrop = false;
-        "dismiss-on-blur": "#false" => dismiss_on_blur = false;
-        "dismiss-on-wheel": "#true" => dismiss_on_wheel = true;
-        "sloppy-outside-press": "#true" => outside_press = fret_core::behaviors::OutsidePressPolicy::Sloppy;
-        "block-shortcuts": "#true" => block_shortcuts = true;
-        "click-through-dismiss": "#true" => click_through_dismiss = true;
+        "placement-size": r#""match-anchor-width""# => placement_size = PlacementSize::MATCH_ANCHOR_WIDTH;
+        "hide-when-detached": "false" => hide_when_detached = false;
+        "safe-corridor": "true" => safe_corridor = true;
+        "dismiss-on-escape": "false" => dismiss_on_escape = false;
+        "dismiss-on-backdrop": "false" => dismiss_on_backdrop = false;
+        "dismiss-on-blur": "false" => dismiss_on_blur = false;
+        "dismiss-on-wheel": "true" => dismiss_on_wheel = true;
+        "sloppy-outside-press": "true" => outside_press = fret_core::behaviors::OutsidePressPolicy::Sloppy;
+        "block-shortcuts": "true" => block_shortcuts = true;
+        "click-through-dismiss": "true" => click_through_dismiss = true;
     );
 
     coverage.general(&[
@@ -194,12 +263,32 @@ fn layers(coverage: &mut Coverage) {
     ]);
     let mut scene = Fixture::new(
         r##"
-        style ".popover" { layer popover; anchor "#anchor"; placement right-end; }
-        style ".top" { placement viewport-top; placement-inset 7; scrim-color "#804020"; }
+        @fret(1)
+
+        style (.popover) {
+            layer: "popover"
+            anchor: "#anchor"
+            placement: "right-end"
+        }
+        style (.top) {
+            placement: "viewport-top"
+            placement-inset: 7
+            scrim-color: #804020
+        }
         template Main {
-            button id=anchor width=30 height=20;
-            box id=popover class=popover open="{show}";
-            box id=top layer=modal class=top open="{show}";
+            button &anchor {
+                width: 30px
+                height: 20px
+            }
+            box &popover {
+                class: "popover"
+                open: show
+            }
+            box &top {
+                layer: "modal"
+                class: "top"
+                open: show
+            }
         }
     "##,
     );
@@ -237,8 +326,18 @@ fn layers(coverage: &mut Coverage) {
     assert!(store.set(point, UiValue::Vec2([20.0, 30.0])));
     let scene = Fixture::mount(
         r#"
-        style box { placement point; placement-point "{point}"; interactive-tooltip #true; }
-        template Main { box layer=tooltip; }
+        @fret(1)
+
+        style (box) {
+            placement: "point"
+            placement-point: point
+            interactive-tooltip: true
+        }
+        template Main {
+            box {
+                layer: "tooltip"
+            }
+        }
         "#,
         store,
         &[],
@@ -270,10 +369,41 @@ fn drag(coverage: &mut Coverage) {
     ]);
     let mut scene = Fixture::new(
         r##"
+        @fret(1)
+
+        action cancelled() @host-action("cancelled")
+        action dropped() @host-action("dropped")
+        action ended() @host-action("ended")
+        action started() @host-action("started")
         template Main {
-            box draggable="{enabled}" drag-kind=17 drag-handle=51 drag-effect=copy drag-preview="#ghost" on-drag-start=started on-drag-end=ended on-drag-cancel=cancelled width=160 height=80 {
-                box id=ghost position=absolute inset-left=25 inset-top=10 width=22 height=16;
-                box id=target position=absolute inset-left=60 width=100 height=80 drop-kinds="{accepted}" drop-zones=vertical-inset drop-allow-ui-descendant=#true on-drop=dropped;
+            box {
+                draggable: enabled
+                drag-kind: 17
+                drag-handle: 51
+                drag-effect: "copy"
+                drag-preview: "#ghost"
+                on drag-start => emit started()
+                on drag-end => emit ended()
+                on drag-cancel => emit cancelled()
+                width: 160px
+                height: 80px
+                box &ghost {
+                    position: "absolute"
+                    inset-left: 25px
+                    inset-top: 10px
+                    width: 22px
+                    height: 16px
+                }
+                box &target {
+                    position: "absolute"
+                    inset-left: 60px
+                    width: 100px
+                    height: 80px
+                    drop-kinds: accepted
+                    drop-zones: "vertical-inset"
+                    drop-allow-ui-descendant: true
+                    on drop => emit dropped()
+                }
             }
         }
     "##,

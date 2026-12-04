@@ -10,28 +10,70 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const TABS: &str = r#"
-state first "a"
-state middle #true
-state disabled #false
-state active "b"
-action close
-action select
+@fret(1)
+
+state first: String = "a"
+state middle: Bool = true
+state disabled: Bool = false
+state active: String = "b"
+action close() @host-action("close")
+action select() @host-action("select")
 template Main {
-    box flex-direction=column {
-        button "Before" id=before width=100 height=30
-        tabs id=tabs activation=manual value="{active}" on-change=select on-close=close {
-            box part=strip height=30 {
-                box id=a part=tab item-key="{first}" width=80 height=30
-                box id=b part=tab item-key=b width=80 height=30 when="{middle}" disabled="{disabled}" {
-                    box id=close-b part=close item-key=b width=24 height=24
+    box {
+        flex-direction: "column"
+        button &before {
+            value: "Before"
+            width: 100px
+            height: 30px
+        }
+        tabs &tabs {
+            activation: "manual"
+            value: active
+            on-change: "select"
+            on-close: "close"
+            box @part(strip) {
+                height: 30px
+                box &a @part(tab) {
+                    item-key: first
+                    width: 80px
+                    height: 30px
                 }
-                box id=c part=tab item-key=c width=80 height=30
+                if (middle) {
+                    box &b @part(tab) {
+                        item-key: "b"
+                        width: 80px
+                        height: 30px
+                        disabled: disabled
+                        box @part(close) {
+                            id: "close-b"
+                            item-key: "b"
+                            width: 24px
+                            height: 24px
+                        }
+                    }
+                }
+                box &c @part(tab) {
+                    item-key: "c"
+                    width: 80px
+                    height: 30px
+                }
             }
-            box id=panel part=panel item-key=b when="{middle}" {
-                button "Inside" id=inside width=100 height=30
+            if (middle) {
+                box &panel @part(panel) {
+                    item-key: "b"
+                    button &inside {
+                        value: "Inside"
+                        width: 100px
+                        height: 30px
+                    }
+                }
             }
         }
-        button "After" id=after width=100 height=30
+        button &after {
+            value: "After"
+            width: 100px
+            height: 30px
+        }
     }
 }
 "#;
@@ -171,9 +213,16 @@ impl Ui {
 
 #[test]
 fn tab_removal_skips_an_unavailable_successor_and_supersedes_its_receipt() {
-    let source = format!("state removed #false\nstate blocked #false\n{TABS}").replace(
-        "box id=c part=tab item-key=c width=80 height=30",
-        "box id=c part=tab item-key=c when=\"{!removed}\" disabled=\"{blocked}\" width=80 height=30\n                box id=d part=tab item-key=d width=80 height=30",
+    let source = TABS.replace("@fret(1)", "@fret(1)\nstate removed: Bool = false\nstate blocked: Bool = false").replace(
+        "box &c @part(tab) {\n                    item-key: \"c\"\n                    width: 80px\n                    height: 30px\n                }",
+        r#"box &c @part(tab) {
+                    item-key: "c"
+                    when: !removed
+                    disabled: blocked
+                    width: 80px
+                    height: 30px
+                }
+                box &d @part(tab) { item-key: "d"; width: 80px; height: 30px }"#,
     );
     for unavailable in ["removed", "blocked"] {
         for sequential in [false, true] {
@@ -240,10 +289,10 @@ fn tab_removal_skips_an_unavailable_successor_and_supersedes_its_receipt() {
 
 #[test]
 fn tab_removal_does_not_request_fallback_when_selection_changes_or_tabs_retire() {
-    let source = format!("state alive #true\n{TABS}").replace(
-        "tabs id=tabs activation=manual",
-        "tabs id=tabs when=\"{alive}\" activation=manual",
-    );
+    let source = TABS
+        .replace("@fret(1)", "@fret(1)\nstate alive: Bool = true")
+        .replace("tabs &tabs {", "if (alive) { tabs &tabs {")
+        .replace("button &after {", "}\n        button &after {");
     for (path, value) in [("active", "a".into()), ("alive", false.into())] {
         let mut ui = Ui::new(&source);
         let middle = ui
@@ -263,10 +312,7 @@ fn tab_removal_does_not_request_fallback_when_selection_changes_or_tabs_retire()
 
 #[test]
 fn middle_click_uses_hit_targets_even_under_a_primary_capture() {
-    let source = TABS.replace(
-        "box id=a part=tab item-key=\"{first}\" width=80 height=30",
-        "box id=a part=tab item-key=\"{first}\" closable=#true width=80 height=30",
-    );
+    let source = TABS.replace("box &a @part(tab) {", "box &a @part(tab) { closable: true;");
     let mut ui = Ui::new(&source);
     let first = ui.node("a");
     ui.pointer("a", PointerButton::Primary, false);
@@ -283,12 +329,29 @@ fn middle_click_uses_hit_targets_even_under_a_primary_capture() {
 fn read_only_and_lost_focus_revoke_armed_button_gestures() {
     let mut ui = Ui::new(
         r#"
-state readonly #false
-action press
+@fret(1)
+
+state readonly: Bool = false
+action press() @host-action("press")
 template Main {
     box {
-        base_button { box id=button part=trigger on-press=press read-only="{readonly}" width=100 height=40; }
-        hold_button hold-ms=100 { box id=hold part=trigger on-press=press read-only="{readonly}" width=100 height=40; }
+        base_button {
+            box &button @part(trigger) {
+                on-press: "press"
+                read-only: readonly
+                width: 100px
+                height: 40px
+            }
+        }
+        hold_button {
+            hold-ms: 100
+            box &hold @part(trigger) {
+                on-press: "press"
+                read-only: readonly
+                width: 100px
+                height: 40px
+            }
+        }
     }
 }
 "#,
@@ -342,15 +405,35 @@ template Main {
 fn indicator_preserves_authored_thickness_and_insets_in_both_orientations() {
     let mut ui = Ui::new(
         r#"
-state axis "horizontal"
+@fret(1)
+
+state axis: String = "horizontal"
 template Main {
-    tabs id=tabs orientation="{axis}" default-value=b {
-        box part=strip flex-direction="{axis == 'horizontal' ? 'row' : 'column'}" width=180 height=96 padding=5 {
-            box part=tab item-key=a width=52 height=28
-            box part=tab item-key=b width=52 height=28
-            box id=marker part=indicator position=absolute width="{axis == 'vertical' ? 2 : 0}" \
-                height="{axis == 'horizontal' ? 2 : 0}" inset-left="{axis == 'vertical' ? 3 : 0}" \
-                inset-top="{axis == 'horizontal' ? 4 : 0}"
+    tabs &tabs {
+        orientation: axis
+        default-value: "b"
+        box @part(strip) {
+            flex-direction: axis == "horizontal" ? "row" : "column"
+            width: 180px
+            height: 96px
+            padding: 5px
+            box @part(tab) {
+                item-key: "a"
+                width: 52px
+                height: 28px
+            }
+            box @part(tab) {
+                item-key: "b"
+                width: 52px
+                height: 28px
+            }
+            box &marker @part(indicator) {
+                position: "absolute"
+                width: axis == "vertical" ? 2 : 0
+                height: axis == "horizontal" ? 2 : 0
+                inset-left: axis == "vertical" ? 3 : 0
+                inset-top: axis == "horizontal" ? 4 : 0
+            }
         }
     }
 }
@@ -420,42 +503,116 @@ fn roving_headers_are_accessible_and_close_is_out_of_tab_order() {
 }
 
 const CHOICES: &str = r#"
-state multiple #true
-state switch_value #true
-state radio_value "first"
-state readonly #true
-action press
+@fret(1)
+
+state multiple: Bool = true
+state switch_value: Bool = true
+state radio_value: String = "first"
+state readonly: Bool = true
+action press(Value) @host-action("press")
 template Main {
-    box flex-direction=column width=440 {
-        base_button id=button on-press=press arg="button" {
-            box id=button_hit part=trigger width=120 height=24
-        }
-        hold_button id=hold on-press=press hold-ms=60 arg="hold" {
-            box id=hold_hit part=trigger width=120 height=24 {
-                box id=hold_icon width=18 height=18
+    box {
+        flex-direction: "column"
+        width: 440px
+        base_button &button {
+            on-press: "press"
+            arg: "button"
+            box &button_hit @part(trigger) {
+                width: 120px
+                height: 24px
             }
         }
-        accordion id=fold multiple="{multiple}" collapsible=#false reveal-duration=0 {
-            box part=trigger id=first_fold item-key=first width=120 height=22
-            box part=content id=first_contents item-key=first width=120 height=22
-            box part=trigger id=second_fold item-key=second width=120 height=22
-            box part=content id=second_contents item-key=second width=120 height=22
+        hold_button &hold {
+            on-press: "press"
+            arg: "hold"
+            hold-ms: 60
+            box &hold_hit @part(trigger) {
+                width: 120px
+                height: 24px
+                box &hold_icon {
+                    width: 18px
+                    height: 18px
+                }
+            }
         }
-        switch id=switch value="{switch_value}" {
-            box id=switch_hit part=trigger width=120 height=24
+        accordion &fold {
+            multiple: multiple
+            collapsible: false
+            reveal-duration: 0
+            box &first_fold @part(trigger) {
+                item-key: "first"
+                width: 120px
+                height: 22px
+            }
+            box &first_contents @part(content) {
+                item-key: "first"
+                width: 120px
+                height: 22px
+            }
+            box &second_fold @part(trigger) {
+                item-key: "second"
+                width: 120px
+                height: 22px
+            }
+            box &second_contents @part(content) {
+                item-key: "second"
+                width: 120px
+                height: 22px
+            }
         }
-        checkbox_group id=checks {
-            box part=trigger id=checks_hit width=120 height=24
-            box part=item item-key=first id=check_first width=120 height=24
-            box part=item item-key=second id=check_second width=120 height=24
-            box part=item item-key=third id=check_third read-only="{readonly}" width=120 height=24
+        switch &switch {
+            value: switch_value
+            box &switch_hit @part(trigger) {
+                width: 120px
+                height: 24px
+            }
         }
-        button "Before radio" id=before_radio width=120 height=24
-        radio_group id=radios value="{radio_value}" activation=manual {
-            box part=item item-key=first id=radio_first width=120 height=24
-            box part=item item-key=second id=radio_second width=120 height=24
+        checkbox_group &checks {
+            box &checks_hit @part(trigger) {
+                width: 120px
+                height: 24px
+            }
+            box &check_first @part(item) {
+                item-key: "first"
+                width: 120px
+                height: 24px
+            }
+            box &check_second @part(item) {
+                item-key: "second"
+                width: 120px
+                height: 24px
+            }
+            box &check_third @part(item) {
+                item-key: "third"
+                read-only: readonly
+                width: 120px
+                height: 24px
+            }
         }
-        button "After radio" id=after_radio width=120 height=24
+        button &before_radio {
+            value: "Before radio"
+            width: 120px
+            height: 24px
+        }
+        radio_group &radios {
+            value: radio_value
+            activation: "manual"
+            box &radio_first @part(item) {
+                item-key: "first"
+                width: 120px
+                height: 24px
+            }
+            box &radio_second @part(item) {
+                item-key: "second"
+                width: 120px
+                height: 24px
+            }
+        }
+        button &after_radio {
+            value: "After radio"
+            width: 120px
+            height: 24px
+        }
     }
 }
 "#;
@@ -492,27 +649,28 @@ fn rebound_press_arguments_never_escape_old_space_or_hold_gestures() {
         let mut source = CHOICES
             .replace(
                 "state multiple",
-                "state payload button\nstate hold_arg hold\nstate delay 60\nstate multiple",
+                "state payload: String = \"button\"\nstate hold_arg: String = \"hold\"\nstate delay: Int = 60\nstate multiple",
             )
-            .replace("arg=\"button\"", "arg=\"{payload}\"")
+            .replace("arg: \"button\"", "arg: payload")
+            .replace("arg: \"hold\"", "arg: hold_arg")
             .replace(
-                "hold-ms=60 arg=\"hold\"",
-                "hold-ms=\"{delay}\" arg=\"{hold_arg}\"",
+                "hold-ms: 60",
+                "hold-ms: delay",
             );
         if on_trigger {
             source = source
-                .replace("id=button on-press=press arg=\"{payload}\"", "id=button")
+                .replace("base_button &button {\n            on-press: \"press\"\n            arg: payload", "base_button &button {")
                 .replace(
-                    "id=button_hit part=trigger",
-                    "id=button_hit part=trigger on-press=press arg=\"{payload}\"",
+                    "box &button_hit @part(trigger) {",
+                    "box &button_hit @part(trigger) { on-press: \"press\"; arg: payload;",
                 )
                 .replace(
-                    "id=hold on-press=press hold-ms=\"{delay}\" arg=\"{hold_arg}\"",
-                    "id=hold hold-ms=\"{delay}\"",
+                    "hold_button &hold {\n            on-press: \"press\"\n            arg: hold_arg\n            hold-ms: delay",
+                    "hold_button &hold { hold-ms: delay;",
                 )
                 .replace(
-                    "id=hold_hit part=trigger",
-                    "id=hold_hit part=trigger on-press=press arg=\"{hold_arg}\"",
+                    "box &hold_hit @part(trigger) {",
+                    "box &hold_hit @part(trigger) { on-press: \"press\"; arg: hold_arg;",
                 );
         }
         let mut ui = Ui::new(&source);
@@ -548,18 +706,41 @@ fn rebound_press_arguments_never_escape_old_space_or_hold_gestures() {
 fn invalid_group_values_are_rejected_before_writes_or_receipts() {
     let mut ui = Ui::new(
         r#"
-state picks "a"
-state opened #null
-action change
+@fret(1)
+
+state picks: String = "a"
+state opened: Value = null
+action change() @host-action("change")
 template Main {
     box {
-        toggle_group id=group bind:value="{picks}" allow-empty=#false {
-            box id=choice part=item item-key=a width=100 height=30
-            box part=item item-key=b width=100 height=30
+        toggle_group &group {
+            value <=> picks
+            allow-empty: false
+            box &choice @part(item) {
+                item-key: "a"
+                width: 100px
+                height: 30px
+            }
+            box @part(item) {
+                item-key: "b"
+                width: 100px
+                height: 30px
+            }
         }
-        accordion id=fold value="{opened}" on-change=change multiple=#true {
-            box id=reveal part=trigger item-key=a width=100 height=30
-            box part=content item-key=a width=100 height=30
+        accordion &fold {
+            value: opened
+            on-change: "change"
+            multiple: true
+            box &reveal @part(trigger) {
+                item-key: "a"
+                width: 100px
+                height: 30px
+            }
+            box @part(content) {
+                item-key: "a"
+                width: 100px
+                height: 30px
+            }
         }
     }
 }
@@ -634,13 +815,29 @@ fn disclosure_normalizes_mode_and_keeps_its_only_trigger_focusable() {
 fn a_content_shrink_does_not_change_the_first_closing_frame() {
     let mut ui = Ui::new(
         r#"
-        state open #true
+        @fret(1)
+
+        state open: Bool = true
         template Main {
-            collapsible open="{open}" reveal-duration=100 flex-direction=column {
-                box part=trigger width=120 height=24
-                box id=panel part=content width=120 flex-direction=column {
-                    box height=20
-                    box height=80 when="{open}"
+            collapsible {
+                open: open
+                reveal-duration: 100
+                flex-direction: "column"
+                box @part(trigger) {
+                    width: 120px
+                    height: 24px
+                }
+                box &panel @part(content) {
+                    width: 120px
+                    flex-direction: "column"
+                    box {
+                        height: 20px
+                    }
+                    if (open) {
+                        box {
+                            height: 80px
+                        }
+                    }
                 }
             }
         }

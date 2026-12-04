@@ -17,12 +17,26 @@ fn overflow(tree: &UiTree, id: NodeId) -> [Overflow; 2] {
 fn scroll_axis_and_child_clipping_keep_independent_cascade_winners() {
     let source = parse_blueprint(
         r#"
-        style ".panel" { scroll-axis "{axes}"; clip-children "{clips}"; }
-        style ".panel:hover" { scroll-axis horizontal; }
+        @fret(1)
+
+        style (.panel) {
+            scroll-axis: axes
+            clip-children: clips
+        }
+        style (.panel:hover) {
+            scroll-axis: "horizontal"
+        }
         template Main {
-            box scroll-axis=vertical
-            box class=panel
-            box class=panel scroll-axis=both
+            box {
+                scroll-axis: "vertical"
+            }
+            box {
+                class: "panel"
+            }
+            box {
+                class: "panel"
+                scroll-axis: "both"
+            }
         }
         "#,
     )
@@ -71,9 +85,20 @@ fn scroll_axis_and_child_clipping_keep_independent_cascade_winners() {
 fn authored_horizontal_scroll_keeps_vertical_overflow_open_until_clipped() {
     let source = parse_blueprint(
         r#"
+        @fret(1)
+
         template Main {
-            box scroll-axis=horizontal clip-children="{clip}" width=100 height=35 pointer-filter=ignore-self {
-                box width=200 height=90 flex-shrink=0
+            box {
+                scroll-axis: "horizontal"
+                clip-children: clip
+                width: 100px
+                height: 35px
+                pointer-filter: "ignore-self"
+                box {
+                    width: 200px
+                    height: 90px
+                    flex-shrink: 0
+                }
             }
         }
         "#,
@@ -105,12 +130,38 @@ fn authored_horizontal_scroll_keeps_vertical_overflow_open_until_clipped() {
 fn authored_pointer_filters_preserve_passive_hud_passthrough() {
     let source = parse_blueprint(
         r#"
+        @fret(1)
+
         template Main {
-            box width=100 height=80 flex-direction=column pointer-filter=ignore-self {
-                box height=20 pointer-filter=pass
-                box height=20 pointer-filter="{filter}"
-                box height=20 pointer-filter=ignore-tree { box width=60 height=20; }
-                box height=20 pointer-filter=ignore-self { box width=30 height=20; }
+            box {
+                width: 100px
+                height: 80px
+                flex-direction: "column"
+                pointer-filter: "ignore-self"
+                box {
+                    height: 20px
+                    pointer-filter: "pass"
+                }
+                box {
+                    height: 20px
+                    pointer-filter: filter
+                }
+                box {
+                    height: 20px
+                    pointer-filter: "ignore-tree"
+                    box {
+                        width: 60px
+                        height: 20px
+                    }
+                }
+                box {
+                    height: 20px
+                    pointer-filter: "ignore-self"
+                    box {
+                        width: 30px
+                        height: 20px
+                    }
+                }
             }
         }
         "#,
@@ -164,25 +215,40 @@ fn authored_pointer_filters_preserve_passive_hud_passthrough() {
 #[test]
 fn authored_logical_borders_and_grid_gaps_follow_direction_and_cascade() {
     let source = parse_blueprint(
-        r##"
-        style ".tiles" {
-            display grid
-            grid-template-columns "20px 20px"
-            grid-template-rows "10px 10px"
-            gap 7
-            row-gap "{row}"
-            column-gap "5px"
+        r#"
+        @fret(1)
+
+        style (.tiles) {
+            display: "grid"
+            grid-template-columns: "20px 20px"
+            grid-template-rows: "10px 10px"
+            gap: 7px
+            row-gap: row
+            column-gap: 5px
         }
-        style ".tiles:hover" { gap 3; }
+        style (.tiles.tight) {
+            gap: 3px
+        }
         template Main {
-            box direction="{direction}" {
-                box class=tiles width=100 height=80 border-color="#ffffff" border-width=2 \
-                    border-left-width=11 border-end-width="{end}" border-start-width=4 border-right-width=8 {
-                    box; box; box;
+            box {
+                direction: direction
+                box {
+                    class: tight ? "tiles tight" : "tiles"
+                    width: 100px
+                    height: 80px
+                    border-color: #ffffff
+                    border-width: 2
+                    border-left-width: 11
+                    border-end-width: end
+                    border-start-width: 4
+                    border-right-width: 8
+                    box
+                    box
+                    box
                 }
             }
         }
-        "##,
+        "#,
     )
     .unwrap();
     let mut tree = UiTree::new();
@@ -190,6 +256,8 @@ fn authored_logical_borders_and_grid_gaps_follow_direction_and_cascade() {
     let direction = store.key::<SmolStr>("direction");
     let row = store.key::<f32>("row");
     let end = store.key::<f32>("end");
+    let tight = store.key::<bool>("tight");
+    assert!(store.set_typed(tight, false));
     assert!(store.set_typed(direction, "rtl".into()));
     assert!(store.set_typed(row, 9.0));
     assert!(store.set_typed(end, 7.0));
@@ -223,7 +291,7 @@ fn authored_logical_borders_and_grid_gaps_follow_direction_and_cascade() {
         matches!(command, DrawCmd::SdfQuad { border_width, .. } if *border_width == BorderWidths([7.0, 8.0, 2.0, 2.0]))
     }));
 
-    tree.set_pseudo_state(grid, PseudoState::HOVERED, true);
+    assert!(store.set_typed(tight, true));
     assert!(store.set_typed(end, 6.0));
     assert!(store.set_typed(row, 12.0));
     mounted.flush(&mut tree, &mut store).unwrap();
@@ -235,7 +303,7 @@ fn authored_logical_borders_and_grid_gaps_follow_direction_and_cascade() {
         mounted.property_source(grid, "gap")
     );
 
-    tree.set_pseudo_state(grid, PseudoState::HOVERED, false);
+    assert!(store.set_typed(tight, false));
     assert!(store.set_typed(direction, "ltr".into()));
     mounted.flush(&mut tree, &mut store).unwrap();
     layout(&mut tree);
@@ -247,13 +315,34 @@ fn authored_logical_borders_and_grid_gaps_follow_direction_and_cascade() {
 fn line_height_multipliers_work_as_literals_tokens_and_bindings() {
     let source = parse_blueprint(
         r#"
-        tokens { leading (x)1.6; }
+        @fret(1)
+
+        @tokens {
+            leading: "1.6x"
+        }
         template Main {
-            text "Absolute" line-height=20
-            text "Annotation" line-height=(x)1.4
-            text "Quoted" line-height="1.5x"
-            text "Token" line-height=$leading
-            text "Binding" line-height="{leading}" font-variant-numeric="{numeric}" vertical-align="{align}"
+            text {
+                value: "Absolute"
+                line-height: 20px
+            }
+            text {
+                value: "Ratio"
+                line-height: "1.4x"
+            }
+            text {
+                value: "Quoted"
+                line-height: "1.5x"
+            }
+            text {
+                value: "Token"
+                line-height: $(leading)
+            }
+            text {
+                value: "Binding"
+                line-height: leading
+                font-variant-numeric: numeric
+                vertical-align: align
+            }
         }
         "#,
     )
@@ -303,8 +392,8 @@ fn retired_authored_names_report_their_canonical_replacement() {
         ("border-top-left-radius", "radius-top-left"),
     ] {
         for source in [
-            format!("template Main {{ box {property}=#null; }}"),
-            format!("style \".unused\" {{ {property} #null; }}\ntemplate Main {{ box; }}"),
+            format!("@fret(1); template Main {{ box {{ {property}: null }} }}"),
+            format!("@fret(1); style (.unused) {{ {property}: null }} template Main {{ box; }}"),
         ] {
             let source = parse_blueprint(&source).unwrap();
             let error = mount_blueprint(
@@ -327,18 +416,32 @@ fn retired_authored_names_report_their_canonical_replacement() {
 #[test]
 fn layout_cursor_and_typography_properties_reach_the_core_style_paths() {
     let source = parse_blueprint(
-        r##"
-        style "#content" {
-            min-width "25%"
-            min-height 12
-            max-width "30vw"
-            font-style italic
-            text-overflow ellipsis
+        r#"
+        @fret(1)
+
+        style (&content) {
+            min-width: 25%
+            min-height: 12px
+            max-width: 30vw
+            font-style: "italic"
+            text-overflow: "ellipsis"
         }
         template Main {
-            text "0123456789" id=content width=80 height=30 max-height="6rem" aspect-ratio="{ratio}" cursor="{cursor}" overscroll-behavior="{overscroll}" line-height="18px" letter-spacing="-0.25px" font-variant-numeric=tabular max-lines="{lines}"
+            text &content {
+                value: "0123456789"
+                width: 80px
+                height: 30px
+                max-height: 6rem
+                aspect-ratio: ratio
+                cursor: cursor
+                overscroll-behavior: overscroll
+                line-height: 18px
+                letter-spacing: -0.25px
+                font-variant-numeric: "tabular"
+                max-lines: lines
+            }
         }
-        "##,
+        "#,
     )
     .unwrap();
     let mut tree = UiTree::new();
@@ -392,13 +495,31 @@ fn layout_cursor_and_typography_properties_reach_the_core_style_paths() {
 
 #[test]
 fn template_lengths_and_live_aspect_ratio_reset_use_the_same_style_contract() {
-    let source = parse_blueprint(r#"
-        style "text" { aspect-ratio 2; }
-        style "text:invalid" { aspect-ratio auto; }
-        template Main {
-            text "Content" width=120 min-width="25%" max-width="60vw" min-height="8px" max-height="6rem" line-height="18px" letter-spacing="-1px"
+    let source = parse_blueprint(
+        r#"
+        @fret(1)
+
+        style (text) {
+            aspect-ratio: 2
         }
-    "#).unwrap();
+        style (text:invalid) {
+            aspect-ratio: "auto"
+        }
+        template Main {
+            text {
+                value: "Content"
+                width: 120px
+                min-width: 25%
+                max-width: 60vw
+                min-height: 8px
+                max-height: 6rem
+                line-height: 18px
+                letter-spacing: -1px
+            }
+        }
+    "#,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mounted = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
@@ -434,26 +555,38 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
     use fret_core::paint::{PaintCache, extract_draw_list};
     use fret_render::{BackgroundClip, BorderStyle, Color, DrawCmd, DrawList};
     let source = parse_blueprint(
-        r##"
-        style ".field" {
-            bg "#202020"
-            border-width 1
-            border-style dashed
-            border-color "#ffffff20"
-            background-clip padding-box
-            shadow-offset-y "2px"
-            shadow-blur 3
-            shadow-spread 1
-            shadow-color "#0000ff80"
-            inset-shadow-offset-y 1
-            inset-shadow-color "#ffffff40"
-            gradient-angle 1.5
-            gradient-start "#202020"
-            gradient-end "#404040"
+        r#"
+        @fret(1)
+
+        style (.field) {
+            bg: #202020
+            border-width: 1
+            border-style: "dashed"
+            border-color: #ffffff20
+            background-clip: "padding-box"
+            shadow-offset-y: 2px
+            shadow-blur: 3
+            shadow-spread: 1
+            shadow-color: #0000ff80
+            inset-shadow-offset-y: 1
+            inset-shadow-color: #ffffff40
+            gradient-angle: 1.5
+            gradient-start: #202020
+            gradient-end: #404040
         }
-        style ".field:invalid" { ring-width "2px"; ring-offset 1; ring-color "#ff0000"; }
-        template Main { box class=field width=120 height=36; }
-    "##,
+        style (.field:invalid) {
+            ring-width: 2px
+            ring-offset: 1
+            ring-color: #ff0000
+        }
+        template Main {
+            box {
+                class: "field"
+                width: 120px
+                height: 36px
+            }
+        }
+    "#,
     )
     .unwrap();
     let mut tree = UiTree::new();
@@ -524,24 +657,41 @@ fn authored_decorations_update_an_existing_quad_without_changing_layout() {
 fn shadow_lists_gradient_kinds_and_longhands_cascade_as_quad_paint() {
     use fret_render::{BackgroundClip, Color, Gradient, GradientColorSpace};
 
-    let source = parse_blueprint(r##"
-        tokens { bevel "#ffffff29"; }
-        style ".glass" {
-            shadow-blur 12
-            box-shadow "0 1px 2px -1px #0000000d, inset 0 1px 0 rgb(255, 255, 255, 0.1), inset 0 -1px #fff1"
-            inset-shadow-offset-x "1px"
-            inset-shadow-color $bevel
-            background-clip padding-box
-            gradient "linear-gradient(in linear, 90deg, #f00 20%, rgb(0 255 0), transparent, #00f 80%)"
+    let source = parse_blueprint(r#"
+        @fret(1)
+
+        @tokens {
+            bevel: #ffffff29
         }
-        style ".glass:invalid" { box-shadow none; gradient none; background-clip border-box; }
+        style (.glass) {
+            shadow-blur: 12
+            box-shadow: "0 1px 2px -1px #0000000d, inset 0 1px 0 rgb(255, 255, 255, 0.1), inset 0 -1px #fff1"
+            inset-shadow-offset-x: 1px
+            inset-shadow-color: $(bevel)
+            background-clip: "padding-box"
+            gradient: "linear-gradient(in linear, 90deg, #f00 20%, rgb(0 255 0), transparent, #00f 80%)"
+        }
+        style (.glass:invalid) {
+            box-shadow: "none"
+            gradient: "none"
+            background-clip: "border-box"
+        }
         template Main {
-            box class=glass
-            box gradient="radial-gradient(in srgb, at 25% 0.75, #000, rgb(50% 50% 50%), #fff)"
-            box gradient="conic-gradient(in oklab, from 0.25turn at 30% 70%, #f00, #0f0 50%, #00f)"
-            box box-shadow="{shadow_list}" gradient="{sweep}"
+            box {
+                class: "glass"
+            }
+            box {
+                gradient: "radial-gradient(in srgb, at 25% 0.75, #000, rgb(50% 50% 50%), #fff)"
+            }
+            box {
+                gradient: "conic-gradient(in oklab, from 0.25turn at 30% 70%, #f00, #0f0 50%, #00f)"
+            }
+            box {
+                box-shadow: shadow_list
+                gradient: sweep
+            }
         }
-    "##).unwrap();
+    "#).unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let shadows = store.key::<SmolStr>("shadow_list");
@@ -595,12 +745,22 @@ fn reactive_quad_shorthands_keep_later_longhand_overrides() {
     use fret_render::{Color, Gradient};
 
     let source = parse_blueprint(
-        r##"
+        r#"
+        @fret(1)
+
         template Main {
-            box box-shadow="{shadows}" inset-shadow-color="{bevel}" gradient="{gradient}" gradient-end="#00ffff"
-            box shadow-offset="{offset}" shadow-offset-x=3
+            box {
+                box-shadow: shadows
+                inset-shadow-color: bevel
+                gradient: gradient
+                gradient-end: #00ffff
+            }
+            box {
+                shadow-offset: offset
+                shadow-offset-x: 3
+            }
         }
-        "##,
+        "#,
     )
     .unwrap();
     let mut tree = UiTree::new();
@@ -682,9 +842,9 @@ fn authored_cursor_keeps_hidden_distinct_from_unset() {
         ("e-resize", CursorIcon::EResize),
         ("w-resize", CursorIcon::WResize),
     ];
-    let mut source = String::from("template Main {\n box;\n");
+    let mut source = String::from("@fret(1)\ntemplate Main {\n box;\n");
     for (name, _) in icons {
-        source.push_str(&format!("box cursor=\"{name}\";\n"));
+        source.push_str(&format!("box {{ cursor: {name:?} }}\n"));
     }
     source.push('}');
     let blueprint = parse_blueprint(&source).unwrap();

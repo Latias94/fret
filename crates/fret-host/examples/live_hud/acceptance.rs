@@ -174,7 +174,7 @@ pub(super) fn run(repository: &Path) -> Result<()> {
         &mut live,
         &wake,
         &blueprint_file,
-        b"template \"DifferentHud\" {}\n",
+        b"@fret(1)\ntemplate DifferentHud {}\n",
     )?;
     reject(rejected, "blueprint missing PlayerHud")?;
     output.draw(&mut live, now)?;
@@ -472,8 +472,8 @@ fn verify_inspector(
         return Err("DevTools did not describe all four box-model layers".into());
     }
     for (control, expected) in [
-        ("preview-hover", Color::from_srgb8(36, 65, 84, 255)),
-        ("preview-active", Color::from_srgb8(14, 89, 79, 255)),
+        ("preview_hover", Color::from_srgb8(36, 65, 84, 255)),
+        ("preview_active", Color::from_srgb8(14, 89, 79, 255)),
     ] {
         click_inspector(hud, control, now)?;
         if hud.tree.style(target).map(|style| style.background) != Some(expected) {
@@ -491,10 +491,10 @@ fn verify_inspector(
         return Err("DevTools did not disable batch tracing".into());
     }
     for (control, view) in [
-        ("show-cascade", DevToolsView::Cascade),
-        ("show-events", DevToolsView::Events),
-        ("show-perf", DevToolsView::Perf),
-        ("show-store", DevToolsView::Store),
+        ("show_cascade", DevToolsView::Cascade),
+        ("show_events", DevToolsView::Events),
+        ("show_perf", DevToolsView::Perf),
+        ("show_store", DevToolsView::Store),
     ] {
         click_inspector(hud, control, now)?;
         if hud.inspector().and_then(DevTools::view) != Some(view) {
@@ -506,7 +506,7 @@ fn verify_inspector(
         .store
         .find_path("hud.status")
         .ok_or("HUD status path missing")?;
-    let query = inspector_control(hud, "store-query")?;
+    let query = inspector_control(hud, "store_query")?;
     replace_text(hud, query, "hud.status", now)?;
     frame(hud)?;
     let panel = hud.inspector().unwrap().root().unwrap();
@@ -523,9 +523,9 @@ fn verify_inspector(
         .ok_or("HUD status path missing from Store view")?;
     click(hud, row.id, now)?;
     frame(hud)?;
-    let draft = inspector_control(hud, "store-draft")?;
+    let draft = inspector_control(hud, "store_draft")?;
     replace_text(hud, draft, "DevTools edit", now)?;
-    click_inspector(hud, "store-apply", now)?;
+    click_inspector(hud, "store_apply", now)?;
     if hud.store.get(path).and_then(UiValue::as_str) != Some("DevTools edit") {
         return Err("DevTools did not apply the Store edit".into());
     }

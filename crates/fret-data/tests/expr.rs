@@ -408,9 +408,18 @@ fn static_param_validation_uses_arithmetic_and_branch_inference() {
     for value in ["count / 2", "count > 0 ? count + 0.5 : count * 1.0"] {
         let source = format!(
             r#"
-            extern count int
-            template Meter {{ param value: int = 0; text "{{value}}"; }}
-            template Main {{ use Meter value="{{{value}}}"; }}
+@fret(1)
+
+extern count: Int @host-path("count")
+template Meter {{
+    param value: Int = 0
+    text {{
+        value: value
+    }}
+}}
+template Main {{
+    Meter(value: {value})
+}}
             "#
         );
         let error = parse_blueprint(&source).unwrap().compile(&[]).unwrap_err();
@@ -803,7 +812,7 @@ impl Localizer for BoundMessages {
                 write!(out, "{count} items").unwrap();
             }
             "outer" => {
-                assert_eq!((req.domain, req.context), (Some("test"), Some("card")));
+                assert_eq!(req.domain, Some("test"));
                 let arguments = args.by_ref().collect::<Vec<_>>();
                 let [
                     ("number", UiValue::I64(count)),
@@ -811,11 +820,12 @@ impl Localizer for BoundMessages {
                     ("message", UiValue::Str(message)),
                     ("name", UiValue::Str(name)),
                     ("missing", UiValue::Null),
+                    ("plural", UiValue::I64(plural)),
                 ] = arguments.as_slice()
                 else {
                     panic!("unexpected localization arguments: {arguments:?}");
                 };
-                assert_eq!(req.plural, Some(&UiValue::I64(count + 1)));
+                assert_eq!(*plural, count + 1);
                 write!(out, "{name}: {count}, {title}, {message}").unwrap();
             }
             key => panic!("unexpected message key {key}"),
@@ -923,12 +933,22 @@ fn skips_unselected_operands_but_keeps_static_dependencies() {
 #[test]
 fn substitutes_compiled_arguments_in_formats_stack_ops_and_localizations() {
     let source = r#"
+        @fret(1)
+
         template Card {
-            text value="[{t('outer', number=n, title=title, message=message, name=info.profile.name, missing=info.missing, domain='test', context='card', plural=n+1)}]";
-            text value="{title == 'item 3' ? message : info.profile.name}";
+            param n: Int
+            param title: String
+            param message: String
+            param info: Value
+            text {
+                value: f"[{t("outer", domain: "test", args: {number: n, title: title, message: message, name: info.profile.name, missing: info.missing, plural: n + 1})}]"
+            }
+            text {
+                value: title == "item 3" ? message : info.profile.name
+            }
         }
         template Main {
-            use Card n="{count + 2}" title="item {count}" message="{t('inner', count=count)}" info="{player}";
+            Card(n: count + 2, title: f"item {count}", message: t("inner", args: {count: count}), info: player)
         }
     "#;
     let mut tree = UiTree::new();
@@ -981,12 +1001,16 @@ fn substitutes_compiled_arguments_in_formats_stack_ops_and_localizations() {
 #[test]
 fn substituted_row_keys_select_only_two_bindings_with_dynamic_branches() {
     let source = r#"
+        @fret(1)
+
         template Item {
-            box opacity="{selected == row_id ? bright : dim}";
+            box {
+                opacity: selected == row_id ? bright : dim
+            }
         }
         template Main {
-            for item=row in="{rows}" key=self {
-                use Item row_id="{row}" bright="{on}" dim="{off + 0.125}";
+            for row in (rows) key (row.self) {
+                Item(row_id: row, bright: on, dim: off + 0.125)
             }
         }
     "#;

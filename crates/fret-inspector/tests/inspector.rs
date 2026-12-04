@@ -25,48 +25,98 @@ const A: TargetId = TargetId(1);
 const B: TargetId = TargetId(2);
 
 const SKIN: &str = r#"
-action fret.inspector.fold
-action fret.inspector.optional
-action fret.inspector.list_add
-action fret.inspector.list_remove
-action fret.inspector.list_up
-action fret.inspector.map_remove
-style ".paper" { gap 3; }
+@fret(1)
+
+action fret_inspector_fold(Value) @host-action("fret.inspector.fold")
+action fret_inspector_optional(Value) @host-action("fret.inspector.optional")
+action fret_inspector_list_add(Value) @host-action("fret.inspector.list_add")
+action fret_inspector_list_remove(Value) @host-action("fret.inspector.list_remove")
+action fret_inspector_list_up(Value) @host-action("fret.inspector.list_up")
+action fret_inspector_map_remove(Value) @host-action("fret.inspector.map_remove")
+style (.paper) {
+    gap: 3px
+}
 template Ledger {
-    state query ""
-    state rows #null
-    reflection_inspector id=ledger class=paper flex-direction=column {
-        box id=heading { text_input id=sieve part=filter bind:value="{query}" commit=change aria-label="Find in ledger" height=28; }
-        box id=sheet part=sections flex-direction=column {
-            for item=line in="{rows}" key=id {
-                box flex-direction=column {
-                    if "{line.role == 'section'}" {
-                        button label="{line.label}" on-click=fret.inspector.fold arg="{line.id}" height=24
-                    }
-                    if "{line.role == 'map-key'}" {
-                        text_input id=key-draft aria-label="Entry key" bind:value="{line.editor}" commit=change height=24
-                        if "{line.label == '1'}" {
-                            button "Delete entry" id=delete-one on-click=fret.inspector.map_remove arg="{line.id}"
+    state query: String = ""
+    state rows: Value = null
+    reflection_inspector &ledger {
+        class: "paper"
+        flex-direction: "column"
+        box &heading {
+            text_input &sieve @part(filter) {
+                value <=> query using change
+                aria-label: "Find in ledger"
+                height: 28px
+            }
+        }
+        box &sheet @part(sections) {
+            flex-direction: "column"
+            for line in (rows) key (line.id) {
+                box {
+                    flex-direction: "column"
+                    if (line.role == "section") {
+                        button {
+                            label: line.label
+                            on-click: "fret.inspector.fold"
+                            arg: line.id
+                            height: 24px
                         }
                     }
-                    if "{line.role == 'field' && line.kind == 'string'}" {
-                        text_input id=inscription aria-label="{line.label}" bind:value="{line.editor}" commit=change height=24
-                    }
-                    if "{line.optional == true}" {
-                        button "Toggle presence" id=presence {
-                            on click { emit fret.inspector.optional arg="{line.id}"; }
+                    if (line.role == "map-key") {
+                        text_input &key_draft {
+                            aria-label: "Entry key"
+                            value <=> line.editor using change
+                            height: 24px
+                        }
+                        if (line.label == "1") {
+                            button &delete_one {
+                                value: "Delete entry"
+                                on-click: "fret.inspector.map_remove"
+                                arg: line.id
+                            }
                         }
                     }
-                    if "{line.kind == 'list' && line.path == 'items'}" {
-                        button "Add item" id=add-sample on-click=fret.inspector.list_add arg="{line.id}"
+                    if (line.role == "field" && line.kind == "string") {
+                        text_input &inscription {
+                            aria-label: line.label
+                            value <=> line.editor using change
+                            height: 24px
+                        }
                     }
-                    if "{line.list_item == true && line.path == 'items[0]'}" {
-                        button "Remove first" id=remove-first on-click=fret.inspector.list_remove arg="{line.id}"
+                    if (line.optional == true) {
+                        button &presence {
+                            value: "Toggle presence"
+                            on click => {
+                                emit fret_inspector_optional(line.id)
+                            }
+                        }
                     }
-                    if "{line.list_item == true && line.path == 'items[2]'}" {
-                        button "Move third up" id=move-third on-click=fret.inspector.list_up arg="{line.id}"
+                    if (line.kind == "list" && line.path == "items") {
+                        button &add_sample {
+                            value: "Add item"
+                            on-click: "fret.inspector.list_add"
+                            arg: line.id
+                        }
                     }
-                    if "{line.error != '' && line.error != null}" { text value="{line.error}"; }
+                    if (line.list_item == true && line.path == "items[0]") {
+                        button &remove_first {
+                            value: "Remove first"
+                            on-click: "fret.inspector.list_remove"
+                            arg: line.id
+                        }
+                    }
+                    if (line.list_item == true && line.path == "items[2]") {
+                        button &move_third {
+                            value: "Move third up"
+                            on-click: "fret.inspector.list_up"
+                            arg: line.id
+                        }
+                    }
+                    if (line.error != "" && line.error != null) {
+                        text {
+                            value: line.error
+                        }
+                    }
                 }
             }
         }
@@ -469,9 +519,9 @@ fn authored_skin_filters_and_remounts_with_its_own_layout_and_accessible_editors
 
     let skin = SKIN
         .replace("template Ledger", "template Cabinet")
-        .replace("id=ledger", "id=cabinet")
-        .replace("id=heading", "id=toolbar")
-        .replace("class=paper", "class=clay");
+        .replace("&ledger", "&cabinet")
+        .replace("&heading", "&toolbar")
+        .replace("class: \"paper\"", "class: \"clay\"");
     ui.mount.unmount(&mut ui.tree, &mut ui.store);
     let module = parse_blueprint(&skin)
         .unwrap()
@@ -564,10 +614,10 @@ fn duplicate_and_invalid_map_renames_keep_the_same_focused_draft() {
 fn map_delete_precedes_queued_rename_and_authored_actions_keep_their_queue_position() {
     let mut ui = Harness::new();
     let editor = ui.editor("map-key", "1");
-    ui.queue_activation("delete-one");
+    ui.queue_activation("delete_one");
     ui.queue_input(editor, "3");
     ui.queue_activation("presence");
-    ui.queue_activation("add-sample");
+    ui.queue_activation("add_sample");
 
     let outcomes = ui.deliver_all();
     assert!(matches!(outcomes.as_slice(), [
@@ -953,7 +1003,7 @@ fn option_list_and_canvas_transactions_share_the_same_document_sink() {
         view_field(&ui, "maybe").presence,
         Some(Consensus::Same(false))
     );
-    for button in ["add-sample", "move-third", "remove-first"] {
+    for button in ["add_sample", "move_third", "remove_first"] {
         assert!(matches!(ui.activate(button), InspectorAction::Applied(_)));
     }
     assert_eq!(

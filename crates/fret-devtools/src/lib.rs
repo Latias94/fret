@@ -1030,36 +1030,51 @@ mod tests {
     #[test]
     fn numeric_details_churn_does_not_invalidate_the_inspected_hierarchy() {
         let source = r#"
+            @fret(1)
+
             template Panel {
-                state view "elements"
-                state elements #null type=any
-                state element_query ""
-                state cascade #null type=any
-                state store_model #null type=any
-                state store_query ""
-                state store_draft ""
-                state events #null type=any
-                state perf #null type=any
+                state view: String = "elements"
+                state elements: Value = null
+                state element_query: String = ""
+                state cascade: Value = null
+                state store_model: Value = null
+                state store_query: String = ""
+                state store_draft: String = ""
+                state events: Value = null
+                state perf: Value = null
                 devtools_panel {
-                    box part=elements {
-                        host_slot id=rows part=element-rows scroll-axis=vertical width=180 height=80
-                        box part=accessibility-details {
-                            if "{elements.accessibility.numeric != null}" { box id=numeric; }
+                    box @part(elements) {
+                        host_slot &rows @part(element-rows) {
+                            scroll-axis: "vertical"
+                            width: 180px
+                            height: 80px
+                        }
+                        box @part(accessibility-details) {
+                            if (elements.accessibility.numeric != null) {
+                                box &numeric
+                            }
                         }
                     }
-                    box part=cascade
-                    box part=store
-                    box part=events
-                    box part=perf { box part=perf-plot; }
+                    box @part(cascade)
+                    box @part(store)
+                    box @part(events)
+                    box @part(perf) {
+                        box @part(perf-plot)
+                    }
                 }
             }
             template Row {
-                state label ""
-                state depth 0
-                state branch #false
-                state expanded #false
-                state selected #false
-                devtools_element height=20 { text "{label}" part=item; }
+                state label: String = ""
+                state depth: Int = 0
+                state branch: Bool = false
+                state expanded: Bool = false
+                state selected: Bool = false
+                devtools_element {
+                    height: 20px
+                    text @part(item) {
+                        value: label
+                    }
+                }
             }
         "#;
         let module = parse_blueprint(source)

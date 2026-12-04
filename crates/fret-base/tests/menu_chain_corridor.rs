@@ -10,26 +10,65 @@ use fret_core::{
 use fret_data::{DataStore, parse_blueprint, patch::MountedBlueprint};
 
 const SOURCE: &str = r#"
+@fret(1)
+
 template MenuChain {
-    box width=400 height=160 flex-direction=column {
-        menu id=first height=24 flex-shrink=0 {
-            box id=first_trigger part=trigger width=72 height=24 aria-label=File
-            box id=first_panel part=content width=72 height=48 flex-direction=column {
-                menu id=second part=entry {
-                    box id=second_trigger part=trigger width=72 height=24 aria-label=Recent
-                    box id=second_panel part=content width=72 height=48 flex-direction=column {
-                        menu id=third part=entry {
-                            box id=third_trigger part=trigger width=72 height=24 aria-label=Projects
-                            box id=third_panel part=content width=72 height=48 {
-                                menu_item id=leaf part=entry width=72 height=24 aria-label=Open
+    box {
+        width: 400px
+        height: 160px
+        flex-direction: "column"
+        menu &first {
+            height: 24px
+            flex-shrink: 0
+            box &first_trigger @part(trigger) {
+                width: 72px
+                height: 24px
+                aria-label: "File"
+            }
+            box &first_panel @part(content) {
+                width: 72px
+                height: 48px
+                flex-direction: "column"
+                menu &second @part(entry) {
+                    box &second_trigger @part(trigger) {
+                        width: 72px
+                        height: 24px
+                        aria-label: "Recent"
+                    }
+                    box &second_panel @part(content) {
+                        width: 72px
+                        height: 48px
+                        flex-direction: "column"
+                        menu &third @part(entry) {
+                            box &third_trigger @part(trigger) {
+                                width: 72px
+                                height: 24px
+                                aria-label: "Projects"
+                            }
+                            box &third_panel @part(content) {
+                                width: 72px
+                                height: 48px
+                                menu_item &leaf @part(entry) {
+                                    width: 72px
+                                    height: 24px
+                                    aria-label: "Open"
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        scroll_view id=scroller width=400 height=136 scroll-axis=vertical focusable=#false {
-            box id=scroll_content width=400 height=360 flex-shrink=0
+        scroll_view &scroller {
+            width: 400px
+            height: 136px
+            scroll-axis: "vertical"
+            focusable: false
+            box &scroll_content {
+                width: 400px
+                height: 360px
+                flex-shrink: 0
+            }
         }
     }
 }

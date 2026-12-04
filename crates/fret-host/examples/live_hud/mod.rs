@@ -292,16 +292,16 @@ mod tests {
         assets.content.extend([
             (
                 "hud.fret",
-                "import \"./old.fret\" as=one\nimport \"old.fret\" as=two\n",
+                r#"@fret(1); import "old.fret" as one; import "old.fret" as two"#,
             ),
-            ("old.fret", "tokens { size 5; }"),
+            ("old.fret", r#"@fret(1); @tokens { size: 5 }"#),
         ]);
         let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &root).unwrap() else {
             panic!("expected the original blueprint");
         };
         let mut sources = BlueprintSources::new(root, &blueprint);
 
-        assets.set("hud.fret", r#"import "./abandoned.fret""#);
+        assets.set("hud.fret", r#"@fret(1); import "abandoned.fret""#);
         assert!(matches!(
             sources.load(&mut assets).unwrap(),
             LoadOutcome::Pending { uris, .. } if uris == std::slice::from_ref(&abandoned)
@@ -310,15 +310,15 @@ mod tests {
         assert!(sources.contains(&old));
         assert!(assets.released.is_empty());
 
-        assets.set("hud.fret", r#"import "lib/current.fret""#);
-        assets.set("lib/current.fret", "invalid declaration");
+        assets.set("hud.fret", r#"@fret(1); import "lib/current.fret""#);
+        assets.set("lib/current.fret", "@fret(1); template Broken {");
         assert!(sources.load(&mut assets).is_err());
         assert!(sources.contains(&replacement));
         assert!(!sources.contains(&abandoned));
         assert!(sources.contains(&old));
         assert_eq!(assets.released, std::slice::from_ref(&abandoned));
 
-        assets.set("lib/current.fret", r#"import "./nested.fret""#);
+        assets.set("lib/current.fret", r#"@fret(1); import "nested.fret""#);
         assert!(matches!(
             sources.load(&mut assets).unwrap(),
             LoadOutcome::Pending { uris, dependencies }
@@ -328,7 +328,7 @@ mod tests {
         assert!(sources.contains(&leaf));
         assert!(sources.contains(&old));
 
-        assets.set("lib/nested.fret", "template PlayerHud {}");
+        assets.set("lib/nested.fret", r#"@fret(1); template PlayerHud { }"#);
         assert!(matches!(
             sources.load(&mut assets).unwrap(),
             LoadOutcome::Ready(_)

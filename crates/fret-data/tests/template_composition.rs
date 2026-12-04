@@ -16,24 +16,32 @@ fn mount(source: &str) -> (UiTree, DataStore, fret_data::patch::MountedBlueprint
 }
 
 #[test]
-fn direct_bindings_resolve_hyphenated_template_parameters_without_changing_subtraction() {
+fn parameter_names_with_underscores_are_distinct_from_subtraction() {
     let (tree, _, mount) = mount(
         r#"
+        @fret(1)
+
         template Row {
-            param row-template "DefaultRow"
-            param row 42
-            param template 12
-            text id=name value="{row-template}"
-            box id=spaced width="{row - template}"
+            param row_template: String = "DefaultRow"
+            param row: Int = 42
+            param template: Int = 12
+            text &name {
+                value: row_template
+            }
+            box &spaced {
+                width: row - template
+            }
         }
         template Arithmetic {
-            param row 44
-            param template 12
-            box id=unspaced width="{row-template}"
+            param row: Int = 44
+            param template: Int = 12
+            box &unspaced {
+                width: row-template
+            }
         }
         template Main {
-            use Row row-template="CustomRow"
-            use Arithmetic
+            Row(row_template: "CustomRow")
+            Arithmetic()
         }
         "#,
     );
@@ -46,36 +54,58 @@ fn direct_bindings_resolve_hyphenated_template_parameters_without_changing_subtr
 }
 
 #[test]
-fn a_hyphenated_parameter_does_not_make_a_placement_metric_writable() {
-    let error = parse_blueprint(
-        r#"
+fn placement_metrics_are_not_writable_routes() {
+    let source = r#"
+        @fret(1)
+
         template Main {
-            param "--available-width" 100
-            text_input bind:value="{--available-width}"
+            param available_width: Int = 100
+            text_input {
+                value <=> $(self.available-width)
+            }
         }
-        "#,
-    )
-    .unwrap()
-    .compile(&[])
-    .unwrap_err();
-    assert!(error.message.contains("layout metrics are read-only"));
+        "#;
+    let error = parse_blueprint(source).unwrap_err();
+    assert!(source[error.span.start..].starts_with("$(self.available-width)"));
 }
 
 #[test]
 fn wrappers_accumulate_classes_and_forward_ordered_handlers() {
     let (mut tree, mut store, mut mount) = mount(
         r#"
-        state variant "outer"
-        style ".outer.middle.leaf" { width 93; }
-        style ".other.middle.leaf" { width 94; }
+        @fret(1)
+
+        action leaf() @host-action("leaf")
+        action middle() @host-action("middle")
+        action outer() @host-action("outer")
+        state variant: String = "outer"
+        style (.outer.middle.leaf) {
+            width: 93px
+        }
+        style (.other.middle.leaf) {
+            width: 94px
+        }
         template Leaf {
-            button "Run" class="leaf middle" on-click=leaf
+            param ...rest: Props
+            button {
+                value: "Run"
+                class: "leaf"
+                ...rest
+            }
         }
         template Wrapper {
-            use Leaf class=middle { on click=middle; }
+            param ...rest: Props
+            Leaf ...{ class: "middle" } ...rest
         }
         template Main {
-            use Wrapper class="middle {variant}" { on click { emit outer; }; }
+            Wrapper ...{
+                class: variant
+                on click => {
+                    emit leaf()
+                    emit middle()
+                    emit outer()
+                }
+            }
         }
         "#,
     );
@@ -100,31 +130,54 @@ fn wrappers_accumulate_classes_and_forward_ordered_handlers() {
 }
 
 #[test]
-fn forwarded_event_blocks_keep_independent_atomic_boundaries() {
+fn forwarded_event_block_keeps_all_effects_atomic() {
     use fret_core::EditMode;
     use fret_data::UiValue;
 
     let (mut tree, mut store, mounted) = mount(
         r#"
-        extern score int
+        @fret(1)
+
+        action checked(List<u64>)
+        action last() @host-action("last")
+        action snapshot(Value) @host-action("snapshot")
+        extern score: Int @host-path("score")
+        extern incoming: List<Value>
         template Button {
-            button "Run" { on click { set score "{7}"; }; }
+            param ...rest: Props
+            button("Run") { ...rest }
         }
         template Main {
-            use Button {
-                on click { emit snapshot arg="{score}"; }
-                on click { set score "{8}"; emit invalid arg="{score}"; }
-                on click { emit last; }
+            Button ...{
+                on click => {
+                    emit snapshot(score)
+                    emit write_intent(score, 7)
+                    emit checked(incoming)
+                    emit last()
+                }
             }
         }
         "#,
     );
     let score = store.path("score");
+    let incoming = store.path("incoming");
     assert!(store.set(score, 3_i64.into()));
     let button = tree.children(mounted.root())[0];
+    assert!(store.set(incoming, UiValue::List([UiValue::I64(-1)].into())));
+    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
+    assert!(store.drain_actions(&mut tree).is_empty());
+
+    let valid = UiValue::List([UiValue::U64(8)].into());
+    assert!(store.set(incoming, valid.clone()));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
     let actions = store.drain_actions(&mut tree);
     let [
+        UiAction::Trigger {
+            action: snapshot,
+            payload: Some(UiValue::I64(3)),
+            tx: snapshot_tx,
+            ..
+        },
         UiAction::SetPath {
             path,
             mode: EditMode::Absolute(UiValue::I64(7)),
@@ -132,9 +185,9 @@ fn forwarded_event_blocks_keep_independent_atomic_boundaries() {
             ..
         },
         UiAction::Trigger {
-            action: snapshot,
-            payload: Some(UiValue::I64(3)),
-            tx: snapshot_tx,
+            action: checked,
+            payload: Some(payload),
+            tx: checked_tx,
             ..
         },
         UiAction::Trigger {
@@ -148,8 +201,11 @@ fn forwarded_event_blocks_keep_independent_atomic_boundaries() {
     };
     assert_eq!(*path, score);
     assert_eq!(write_tx, snapshot_tx);
+    assert_eq!(checked_tx, snapshot_tx);
     assert_eq!(snapshot_tx, last_tx);
     assert_eq!(store.action_interner().resolve(*snapshot), Some("snapshot"));
+    assert_eq!(store.action_interner().resolve(*checked), Some("checked"));
+    assert_eq!(payload, &valid);
     assert_eq!(store.action_interner().resolve(*last), Some("last"));
 }
 
@@ -157,21 +213,34 @@ fn forwarded_event_blocks_keep_independent_atomic_boundaries() {
 fn manifest_traces_context_aliases_through_projected_slots_and_wrapper_calls() {
     let blueprint = parse_blueprint(
         r#"
+        @fret(1)
+
         template Edit {
-            consume shared as=value
-            button "Run" { on click { set value "{value + 1}"; }; }
+            consume "shared" as value: Value
+            button {
+                value: "Run"
+                on click => {
+                    set value = value + 1
+                }
+            }
         }
-        template Wrapper { use Edit; }
+        template Wrapper {
+            Edit()
+        }
         template Compound {
-            param target
-            provide shared "{target}" writable=#true
+            param target: Value
+            provide "shared" <=> target
             box {
-                provide shared "{unrelated}" writable=#true
+                provide "shared" <=> unrelated
                 slot actions
             }
         }
         template Main {
-            use Compound target="{score}" { slot actions { use Wrapper; }; }
+            Compound(target: score) {
+                slot actions {
+                    Wrapper()
+                }
+            }
         }
         "#,
     )
@@ -204,22 +273,34 @@ fn manifest_traces_context_aliases_through_projected_slots_and_wrapper_calls() {
 #[test]
 fn compile_checks_context_in_inactive_branches_and_projected_slots() {
     for body in [
-        r#"if "{false}" { use Reader; }"#,
-        r#"use Card { slot actions { if "{false}" { use Reader; }; }; }"#,
+        "if (false) { Reader }",
+        "Card { slot actions { if (false) { Reader } } }",
     ] {
         let source = format!(
             r#"
-            template Reader {{ consume missing; box; }}
-            template Card {{ box {{ provide missing "{{true}}"; slot actions; }}; }}
-            template Main {{ {body}; }}
+@fret(1)
+
+template Reader {{
+    consume "missing" as missing: Value
+    box
+}}
+template Card {{
+    box {{
+        provide "missing": true
+        slot actions
+    }}
+}}
+template Main {{
+    {body}
+}}
             "#,
         );
         let error = parse_blueprint(&source).unwrap().compile(&[]).unwrap_err();
         assert!(error.message.contains("no lexical provider for `missing`"));
-        assert!(source[error.span.start..].starts_with("consume missing"));
+        assert!(source[error.span.start..].starts_with("consume \"missing\""));
         let valid = source.replace(
             "template Main {",
-            "template Main { provide missing \"{true}\";",
+            "template Main { provide \"missing\": true;",
         );
         parse_blueprint(&valid).unwrap().compile(&[]).unwrap();
     }
@@ -231,13 +312,25 @@ fn writable_context_aliases_keep_vector_component_access() {
     use fret_data::UiValue;
 
     let source = r#"
-        extern position vec2
+        @fret(1)
+
+        extern position: Vec2 @host-path("position")
         template Edit {
-            consume shared as=point
-            button "Set" { on click { set point.x "{7}"; }; }
-            text_input bind:value="{point.x}"
+            consume "shared" as point: Vec2 @inout()
+            button {
+                value: "Set"
+                on click => {
+                    emit write_intent(point.x, 7)
+                }
+            }
+            text_input {
+                value <=> point.x
+            }
         }
-        template Main { provide shared "{position}" writable=#true; use Edit; }
+        template Main {
+            provide "shared" <=> position
+            Edit()
+        }
     "#;
     let (mut tree, mut store, mut mounted) = mount(source);
     let position = store.path("position");
@@ -293,17 +386,41 @@ fn writable_context_aliases_keep_vector_component_access() {
 }
 
 #[test]
-fn slot_merge_applies_bound_style_and_appends_click_handlers_to_the_button() {
+fn slot_merge_applies_bound_style_and_appends_click_observers_to_the_button() {
     let (mut tree, mut store, mut mount) = mount(
         r#"
-        state size 18
+        @fret(1)
+
+        action child() @host-action("child")
+        action projected_call() @host-action("projected_call")
+        action slot_block() @host-action("slot_block")
+        action slot_inline() @host-action("slot_inline")
+        state size: Int = 18
         template Trigger {
-            slot merge-props=#true role=button aria-label="Open dialog" width="{size}" on-click=slot_inline {
-                on click=slot_block
+            slot default(merge: true) {
+                role: "button"
+                aria-label: "Open dialog"
+                width: size
+                on click => {
+                    emit slot_inline()
+                    emit slot_block()
+                }
             }
         }
-        template Button { button "Open" on-click=child; }
-        template Main { use Trigger { use Button { on click=projected_call; }; }; }
+        template Button {
+            button {
+                value: "Open"
+                on click => {
+                    emit child()
+                    emit projected_call()
+                }
+            }
+        }
+        template Main {
+            Trigger() {
+                Button()
+            }
+        }
         "#,
     );
     let [button]: [_; 1] = tree.children(mount.root()).try_into().unwrap();
@@ -336,21 +453,53 @@ fn slot_merge_applies_bound_style_and_appends_click_handlers_to_the_button() {
 fn merging_a_slot_keeps_the_child_and_its_winning_write_binding() {
     let (mut tree, mut store, mut mount) = mount(
         r#"
-        state wrapper "default"
-        state caller "provided"
-        style ".control.custom[data-source='slot']::part(trigger)" { width 74; }
-        template Field {
-            slot trigger merge-props=#true role=textbox aria-label="Field label" part=trigger \
-                data-source=slot class=control bind:value="{wrapper}" height=20 {
-                text "Fallback"
+@fret(1)
+
+state wrapper: String = "default"
+state caller: String = "provided"
+style (.control.custom[data-source="slot"]) {
+    width: 74px
+}
+template Field {
+    slot trigger(merge: true, part: trigger) {
+        role: "textbox"
+        aria-label: "Field label"
+        data-source: "slot"
+        class: "control"
+        value <=> wrapper
+        height: 20px
+        text {
+            value: "Fallback"
+        }
+    }
+}
+template Main {
+    Field() {
+        slot trigger {
+            text_input {
+                class: "custom"
+                value <=> caller
+                height: 30px
             }
         }
-        template Main {
-            use Field { slot trigger { text_input class=custom bind:value="{caller}" height=30; }; }
-            use Field { slot trigger {} }
-            use Field { slot trigger { text_input; }; }
-            use Field { slot trigger { text_input value="literal"; }; }
+    }
+    Field() {
+        slot trigger {
         }
+    }
+    Field() {
+        slot trigger {
+            text_input
+        }
+    }
+    Field() {
+        slot trigger {
+            text_input {
+                value: "literal"
+            }
+        }
+    }
+}
         "#,
     );
     let [editor, fallback, inherited, literal]: [_; 4] =
@@ -387,30 +536,43 @@ fn merging_a_slot_keeps_the_child_and_its_winning_write_binding() {
 fn nested_compounds_export_only_their_declared_slot_context() {
     let (mut tree, mut store, mut mount) = mount(
         r#"
-        template Dialog.Root {
-            state open #false
-            provide "dialog.open" "{open}" writable=#true
-            computed caption "{open ? 'open' : 'closed'}"
+        @fret(1)
+
+        template DialogRoot {
+            state open: Bool = false
+            provide "dialog.open" <=> open
+            computed caption: Value = open ? "open" : "closed"
             box {
-                text "{caption}"
-                use Card { slot; }
+                text {
+                    value: caption
+                }
+                Card() {
+                    slot default
+                }
             }
         }
         template Card {
             box {
-                provide "dialog.open" "{true}"
-                slot
+                provide "dialog.open": true
+                slot default
             }
         }
-        template Dialog.Trigger {
-            consume "dialog.open" as=dialog_open
-            button "Open" { on click { set dialog_open "{!dialog_open}"; }; }
+        template DialogTrigger {
+            consume "dialog.open" as dialog_open: Value
+            button {
+                value: "Open"
+                on click => {
+                    set dialog_open = !dialog_open
+                }
+            }
         }
         template Main {
-            use Dialog.Root {
-                use Dialog.Trigger
-                use Dialog.Root { use Dialog.Trigger; }
-                use Dialog.Trigger
+            DialogRoot() {
+                DialogTrigger()
+                DialogRoot() {
+                    DialogTrigger()
+                }
+                DialogTrigger()
             }
         }
         "#,
@@ -442,32 +604,44 @@ fn nested_compounds_export_only_their_declared_slot_context() {
 #[test]
 fn malformed_template_calls_report_the_authored_location() {
     for (body, message, located) in [
-        ("use Field", "required argument `label`", "use Field"),
+        ("Field", "required argument `label`", "Field"),
         (
-            "use Field label=ok { slot missing { box; }; }",
+            r#"Field(label: "ok") { slot missing { box } }"#,
             "unknown slot `missing`",
             "slot missing",
         ),
         (
-            "use Field label=ok { button first; button second; }",
-            "exactly one projected element",
-            "use Field",
+            r#"Field(label: "ok") { button("first"); button("second") }"#,
+            "exactly one native root",
+            "Field",
         ),
         (
-            "use Field label=ok { if \"{show}\" { button first; }; }",
-            "exactly one projected element",
-            "use Field",
+            r#"Field(label: "ok") { if (show) { button("first") } }"#,
+            "exactly one native root",
+            "Field",
         ),
         (
-            "use NeedsContext",
+            "NeedsContext",
             "no lexical provider for `missing`",
             "consume",
         ),
     ] {
         let source = format!(
-            "template Field {{ param label required=#true; slot merge-props=#true; }}\n\
-             template NeedsContext {{ consume missing; box; }}\n\
-             template Main {{ {body}; }}"
+            r#"
+@fret(1)
+
+template Field {{
+    param label: Value
+    slot default(merge: true)
+}}
+template NeedsContext {{
+    consume "missing" as missing: Value
+    box
+}}
+template Main {{
+    {body}
+}}
+"#
         );
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -483,15 +657,23 @@ fn malformed_template_calls_report_the_authored_location() {
 #[test]
 fn read_only_context_cannot_be_reexported_or_bound_for_write() {
     for (body, located) in [
-        ("text_input bind:value=\"{value}\"", "bind:value"),
-        (
-            "provide relay \"{value}\" writable=#true; box",
-            "\"{value}\"",
-        ),
+        ("text_input { value <=> value }", "value"),
+        (r#"provide "relay" <=> value; box"#, "value"),
     ] {
         let source = format!(
-            "template Reader {{ consume shared as=value; {body}; }}\n\
-             template Main {{ state backing \"seed\"; provide shared \"{{backing}}\"; use Reader; }}"
+            r#"
+@fret(1)
+
+template Reader {{
+    consume "shared" as value: Value
+    {body}
+}}
+template Main {{
+    state backing: String = "seed"
+    provide "shared": backing
+    Reader()
+}}
+"#
         );
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -505,28 +687,44 @@ fn read_only_context_cannot_be_reexported_or_bound_for_write() {
 }
 
 #[test]
-fn declared_row_fields_are_checked_even_when_the_list_is_empty() {
-    for (property, message) in [
+fn invalid_loop_keys_and_body_properties_are_rejected_for_empty_lists() {
+    for (key, property, message, located) in [
         (
-            r#"width="{row.meta.missing}""#,
-            "unknown field `meta.missing`",
+            "row.meta.id + 1",
+            "width: 10px",
+            "loop key must be a stable field",
+            "row.meta.id + 1",
         ),
-        (r#"disabled="{row.meta.id}""#, "expects Bool, got `int`"),
+        (
+            "row.meta.id",
+            "width: 10px; width: 20px",
+            "duplicate canonical binding",
+            "20px",
+        ),
     ] {
         let source = format!(
-            "template Main {{ for item=row in=\"{{rows}}\" key=meta.id field:meta.id=int {{ box {property}; }}; }}"
+            r"
+@fret(1)
+
+state rows: List<Value> = []
+template Main {{
+    for row in (rows) key ({key}) {{
+        box {{
+            {property}
+        }}
+    }}
+}}
+"
         );
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let rows = store.path("rows");
-        assert!(store.set(rows, fret_data::UiValue::List(Vec::new().into())));
         let error = parse_blueprint(&source)
             .and_then(|document| mount_blueprint(&mut tree, &mut store, document, "Main", None))
             .unwrap_err();
         assert!(error.message.contains(message), "{error:?}");
         assert_eq!(
             &source[error.span.start..error.span.start + error.span.len],
-            property
+            located
         );
         assert!(tree.is_empty());
     }

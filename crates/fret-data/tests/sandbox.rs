@@ -2,7 +2,9 @@ use std::cell::Cell;
 
 use fret_core::{
     ActionId, ChangeSource, EditMode, EditPhase, NodeKind, NodeStyle, PseudoState, UiAction,
-    UiTree, layout::Direction, semantics::SemanticsFlags,
+    UiTree,
+    layout::{Direction, Length},
+    semantics::SemanticsFlags,
 };
 use fret_data::{
     ActionPermission, BlueprintDraft, BlueprintEntry, BlueprintNode, DataStore, MountId,
@@ -82,7 +84,7 @@ fn rows(count: i64) -> UiValue {
 }
 
 fn element(source: &str) -> BlueprintNode {
-    parse_blueprint(&format!("template Main {{ {source}; }}"))
+    parse_blueprint(&format!("@fret(1); template Main {{ {source} }}"))
         .unwrap()
         .declarations
         .remove(0)
@@ -104,33 +106,27 @@ fn dotted_prefixes_keep_path_segments_privacy_and_action_namespaces_separate() {
     let secret = store.path("host.page.edit.secret");
     assert!(store.set_privacy(secret, PathPrivacy::Secret));
     for (source, kind) in [
+        ("text { value: host.pages.title }", ValidationKind::ReadPath),
+        ("text { value: mod.other.title }", ValidationKind::ReadPath),
         (
-            r#"text value="{host.pages.title}""#,
+            "text_input { value <=> host.page.edit.secret }",
             ValidationKind::ReadPath,
         ),
         (
-            r#"text value="{mod.other.title}""#,
-            ValidationKind::ReadPath,
-        ),
-        (
-            r#"text_input bind:value="{host.page.edit.secret}""#,
-            ValidationKind::ReadPath,
-        ),
-        (
-            r#"text_input bind:value="{host.page.editor.title}""#,
+            "text_input { value <=> host.page.editor.title }",
             ValidationKind::WritePath,
         ),
         (
-            r#"button on-click=mod.other.commands.save"#,
+            r#"button { on click => emit ("mod.other.commands.save")() }"#,
             ValidationKind::Action,
         ),
         (
-            r#"button on-click=mod.editor.commands_more.save"#,
+            r#"button { on click => emit ("mod.editor.commands_more.save")() }"#,
             ValidationKind::Action,
         ),
     ] {
         let error = BlueprintDraft::new(
-            parse_blueprint(&format!("template Main {{ {source}; }}")).unwrap(),
+            parse_blueprint(&format!("@fret(1); template Main {{ {source} }}")).unwrap(),
         )
         .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
         .unwrap_err();
@@ -139,7 +135,7 @@ fn dotted_prefixes_keep_path_segments_privacy_and_action_namespaces_separate() {
     let path = store.path("host.page.edit.title");
     assert!(store.set(path, UiValue::Str("Editable".into())));
     let mounted = mount(
-        r#"template Main { text_input bind:value="{host.page.edit.title}"; }"#,
+        r#"@fret(1); template Main { text_input { value <=> host.page.edit.title } }"#,
         &mut tree,
         &mut store,
         &policy,
@@ -157,8 +153,9 @@ fn asset_prefixes_authorize_canonical_paths_without_granting_schemes() {
             root.as_str(),
             AssetBytes::Static(
                 br#"
+        @fret(1)
         import "./parts/label.fret"
-        template Main { sprite texture="./images/icon.png"; }
+        template Main { sprite { texture: "./images/icon.png" } }
     "#,
             ),
         )
@@ -166,7 +163,7 @@ fn asset_prefixes_authorize_canonical_paths_without_granting_schemes() {
     assets
         .insert(
             "@kit/panel/parts/label.fret",
-            AssetBytes::Static(b"style text { width 10; }"),
+            AssetBytes::Static(b"@fret(1); style (text) { width: 10px }"),
         )
         .unwrap();
     let mut policy = policy();
@@ -203,7 +200,7 @@ fn asset_prefixes_authorize_canonical_paths_without_granting_schemes() {
                 &policy,
                 [PatchOp::UpsertNode {
                     parent: NodeAddress::Template("Main".into()),
-                    node: element(&format!(r#"sprite texture="{uri}""#)),
+                    node: element(&format!(r#"sprite {{ texture: "{uri}" }}"#)),
                 }],
             )
             .unwrap_err();
@@ -228,7 +225,12 @@ fn tightening_intersects_exact_and_prefix_grants_and_retains_prompts() {
                 confirmation: Some("Save changes?".into()),
             },
         );
-    let mut mounted = mount("template Main { box; }", &mut tree, &mut store, &original);
+    let mut mounted = mount(
+        r#"@fret(1); template Main { box }"#,
+        &mut tree,
+        &mut store,
+        &original,
+    );
     let mut draft = BlueprintDraft::from_mounted(&mounted);
     let mut tighter = policy();
     tighter
@@ -249,10 +251,10 @@ fn tightening_intersects_exact_and_prefix_grants_and_retains_prompts() {
             &mut mounted,
             &tighter,
             [
-                upsert(r#"text_input bind:value="{host.panel.title}""#),
-                upsert(r#"text value="{host.rows.visible.label}""#),
-                upsert(r#"sprite texture="art/icon.png""#),
-                upsert("button on-click=mod.editor.commands.save"),
+                upsert("text_input { value <=> host.panel.title }"),
+                upsert("text { value: host.rows.visible.label }"),
+                upsert(r#"sprite { texture: "art/icon.png" }"#),
+                upsert(r#"button { on-click: "mod.editor.commands.save" }"#),
             ],
         )
         .unwrap();
@@ -275,16 +277,19 @@ fn tightening_intersects_exact_and_prefix_grants_and_retains_prompts() {
     );
     for (source, kind) in [
         (
-            r#"text value="{host.panel.subtitle}""#,
+            "text { value: host.panel.subtitle }",
             ValidationKind::ReadPath,
         ),
         (
-            r#"text value="{host.rows.hidden.label}""#,
+            "text { value: host.rows.hidden.label }",
             ValidationKind::ReadPath,
         ),
-        (r#"sprite texture="art/banner.png""#, ValidationKind::Asset),
         (
-            "button on-click=mod.editor.commands.send",
+            r#"sprite { texture: "art/banner.png" }"#,
+            ValidationKind::Asset,
+        ),
+        (
+            r#"button { on click => emit ("mod.editor.commands.send")() }"#,
             ValidationKind::Action,
         ),
     ] {
@@ -331,8 +336,9 @@ fn registered_tags_supply_sandbox_capabilities_and_keep_them_on_patch() {
         namespace: Some(namespace()),
         ..Default::default()
     };
-    let mut draft =
-        BlueprintDraft::new(parse_blueprint("template Main { panel id=panel; }").unwrap());
+    let mut draft = BlueprintDraft::new(
+        parse_blueprint(r#"@fret(1); template Main { panel &panel }"#).unwrap(),
+    );
     let panel = CustomTagSpec::new("panel", &[])
         .with_sandbox_tag(SandboxTags::BOX | SandboxTags::CUSTOM)
         .with_default_overflow(Overflow::Visible, Overflow::Scroll);
@@ -361,7 +367,7 @@ fn registered_tags_supply_sandbox_capabilities_and_keep_them_on_patch() {
             &policy,
             [PatchOp::UpsertNode {
                 parent: NodeAddress::Template("Main".into()),
-                node: element("panel id=panel width=30 scroll-axis=horizontal"),
+                node: element(r#"panel &panel { width: 30px; scroll-axis: "horizontal" }"#),
             }],
         )
         .unwrap();
@@ -377,7 +383,7 @@ fn registered_tags_supply_sandbox_capabilities_and_keep_them_on_patch() {
             &policy,
             [PatchOp::UpsertNode {
                 parent: NodeAddress::Template("Main".into()),
-                node: element("viewport id=panel"),
+                node: element("viewport &panel"),
             }],
         )
         .unwrap_err();
@@ -388,15 +394,42 @@ fn registered_tags_supply_sandbox_capabilities_and_keep_them_on_patch() {
 #[test]
 fn style_and_keyframe_limits_cover_the_whole_draft_and_survive_tightening() {
     let source = r#"
-        style box { width 10; }
-        layer base { style text { height 10; }; }
-        theme Optional {
-            tokens { style 1; }
-            layer overrides { style box { width 14; }; }
+        @fret(1)
+
+        style (box) {
+            width: 10px
         }
-        keyframes first { at 0 { opacity 0; }; at 1 { opacity 1; }; }
-        keyframes second { at 0 { opacity 1; }; }
-        template Main { box; }
+        layer base {
+            style (text) {
+                height: 10px
+            }
+        }
+        theme optional {
+            @tokens {
+                style: 1
+            }
+            layer overrides {
+                style (box) {
+                    width: 14px
+                }
+            }
+        }
+        keyframes first {
+            from {
+                opacity: 0
+            }
+            to {
+                opacity: 1
+            }
+        }
+        keyframes second {
+            from {
+                opacity: 1
+            }
+        }
+        template Main {
+            box
+        }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -428,7 +461,7 @@ fn style_and_keyframe_limits_cover_the_whole_draft_and_survive_tightening() {
         assert_eq!(error[0].kind, ValidationKind::Limit(limit));
         assert!(store.find_path("mod.editor.marker").is_none());
     }
-    let style = parse_blueprint("style sprite { width 13; }")
+    let style = parse_blueprint(r#"@fret(1); style (sprite) { width: 13px }"#)
         .unwrap()
         .declarations
         .remove(0);
@@ -455,13 +488,21 @@ fn full_batch_rolls_back_derived_values_topology_focus_and_action_interning() {
     policy.allow_action("mod.editor.confirm", ActionPermission::default());
     let mut mounted = mount_tracking_changes(
         r#"
-        state count 2
-        state rows #null
-        computed total "count * 2"
+        @fret(1)
+
+        state count: Int = 2
+        state rows: Value = null
+        computed total: Value = count * 2
         template Main {
-            button id=stable value="{total}"
-            box id=container
-            for item=row in="{rows}" key=self { text value="{row}"; }
+            button &stable {
+                value: total
+            }
+            box &container
+            for row in (rows) key (row.self) {
+                text {
+                    value: row
+                }
+            }
         }
         "#,
         &mut tree,
@@ -475,12 +516,7 @@ fn full_batch_rolls_back_derived_values_topology_focus_and_action_interning() {
     let revision = store.revision(count);
     tree.set_focus(Some(ids[0]));
     mounted.take_delta(&mut store);
-    let node = parse_blueprint("template Main { button id=added on-click=confirm; }")
-        .unwrap()
-        .declarations
-        .remove(0)
-        .children
-        .remove(0);
+    let node = element(r#"button &added { on click => emit ("confirm")() }"#);
     let failed = [
         state("count", UiValue::I64(5)),
         state("new_local", UiValue::I64(9)),
@@ -552,32 +588,62 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
         },
     );
     for (source, kind) in [
-        ("template Main { viewport; }", ValidationKind::Tag),
-        ("template Main { custom; }", ValidationKind::Tag),
-        ("template Main { unknown_tag; }", ValidationKind::Tag),
-        ("template Main { box material=3; }", ValidationKind::Tag),
         (
-            r#"theme Dark { style "*:hover" { material 3; }; }; template Main { box; }"#,
+            r#"@fret(1); template Main { viewport }"#,
+            ValidationKind::Tag,
+        ),
+        (r#"@fret(1); template Main { custom }"#, ValidationKind::Tag),
+        (
+            r#"@fret(1); template Main { unknown_tag }"#,
             ValidationKind::Tag,
         ),
         (
-            r#"template Main { if "false" { text value="{mod.other.value}"; }; }"#,
+            r#"@fret(1); template Main { box { @material(3) } }"#,
+            ValidationKind::Tag,
+        ),
+        (
+            r"
+@fret(1)
+
+theme dark {
+    style (box:focus) {
+        material: 3
+    }
+}
+template Main {
+    box
+}
+",
+            ValidationKind::Tag,
+        ),
+        (
+            r#"
+@fret(1)
+
+template Main {
+    if (false) {
+        text {
+            value: mod.other.value
+        }
+    }
+}
+"#,
             ValidationKind::ReadPath,
         ),
         (
-            r#"template Main { text_input bind:value="{host.title}"; }"#,
+            r#"@fret(1); template Main { text_input { value <=> host.title } }"#,
             ValidationKind::WritePath,
         ),
         (
-            r#"template Main { text_area bind:value="{host.title}"; }"#,
+            r#"@fret(1); template Main { text_area { value <=> host.title } }"#,
             ValidationKind::WritePath,
         ),
         (
-            r#"template Main { text_area multiline="{host.title}"; }"#,
+            r#"@fret(1); template Main { text_area { multiline: host.title } }"#,
             ValidationKind::Blueprint,
         ),
         (
-            "template Main { button on-click=mod.other.accept; }",
+            r#"@fret(1); action mod_other_accept() @host-action("mod.other.accept"); template Main { button { on click => emit mod_other_accept() } }"#,
             ValidationKind::Action,
         ),
     ] {
@@ -589,8 +655,18 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
     }
 
     policy.allow_write("host.title");
-    let source =
-        r#"template Main { text_input bind:value="{host.title}"; button on-click=accept; }"#;
+    let source = r#"
+@fret(1)
+
+template Main {
+    text_input {
+        value <=> host.title
+    }
+    button {
+        on-click: "accept"
+    }
+}
+"#;
     let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
     assert_eq!(
         draft
@@ -638,11 +714,11 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
             &mut tree,
             &mut store,
             &mut mounted,
-            parse_blueprint("template Main { viewport; }").unwrap(),
+            parse_blueprint(r#"@fret(1); template Main { viewport }"#).unwrap(),
         )
         .is_err()
     );
-    let style = parse_blueprint(r#"style "*" { material 7; }"#)
+    let style = parse_blueprint("@fret(1); style (text_input, button) { material: 7 }")
         .unwrap()
         .declarations
         .remove(0);
@@ -664,8 +740,10 @@ fn sealed_capabilities_cover_action_scopes_and_material_cascade() {
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint(r#"template Main { text_input bind:value="{host.title}"; button; }"#)
-            .unwrap(),
+        parse_blueprint(
+            r#"@fret(1); template Main { text_input { value <=> host.title } button }"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(tree.children(mounted.root()), ids);
@@ -682,10 +760,30 @@ fn material_requires_custom_capability_after_composition() {
     let mut allowed = restricted.clone();
     allowed.allowed_tags = allowed.allowed_tags | SandboxTags::CUSTOM;
     for source in [
-        "template Main { box material=7; }",
-        "template Wrapper { box \"...rest\"; }\ntemplate Main { use Wrapper material=7; }",
-        "template Wrapper { slot merge-props=#true material=7; }\n\
-         template Main { use Wrapper { box; }; }",
+        r#"@fret(1); template Main { box { @material(7) } }"#,
+        r#"
+@fret(1)
+
+template Wrapper {
+    param ...rest: Props
+    box ...rest
+}
+template Main {
+    Wrapper(material: 7)
+}
+"#,
+        r#"
+@fret(1)
+
+template Wrapper {
+    slot default(merge: true) { material: 7 }
+}
+template Main {
+    Wrapper() {
+        box
+    }
+}
+"#,
     ] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
@@ -724,7 +822,18 @@ fn text_area_uses_the_sandbox_text_capability() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut policy = policy();
-    let source = "template Main { text_area label=notes; text-area text=alias; }";
+    let source = r#"
+@fret(1)
+
+template Main {
+    text_area {
+        label: "notes"
+    }
+    text_area {
+        text: "alias"
+    }
+}
+"#;
     let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
     policy.allowed_tags = SandboxTags::BOX;
     let error = draft
@@ -747,7 +856,7 @@ fn secret_values_are_redacted_and_lose_live_declarative_visibility() {
     let path = store.path("host.secret");
     let _ = store.set(path, UiValue::Str("initial".into()));
     policy.allow_read("host.secret");
-    let source = r#"template Main { text value="{host.secret}"; }"#;
+    let source = r#"@fret(1); template Main { text { value: host.secret } }"#;
     let mut mounted = mount(source, &mut tree, &mut store, &policy);
     let id = tree.children(mounted.root())[0];
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("initial".into())));
@@ -790,37 +899,37 @@ fn all_source_limits_and_stream_budget_reject_at_boundary() {
         (
             SandboxLimit::Nodes,
             |l| l.max_nodes = 5,
-            "template Main { box id=first; box id=second width=1; }",
+            r#"@fret(1); template Main { box &first; box &second { width: 1px } }"#,
         ),
         (
             SandboxLimit::Nodes,
             |l| l.max_nodes = 2,
-            "template Main { box { text; }; }",
+            r#"@fret(1); template Main { box { text } }"#,
         ),
         (
             SandboxLimit::Depth,
             |l| l.max_depth = 2,
-            "template Main { box { text; }; }",
+            r#"@fret(1); template Main { box { text } }"#,
         ),
         (
             SandboxLimit::Bindings,
             |l| l.max_bindings = 0,
-            r#"template Main { text value="{1}"; }"#,
+            "@fret(1); state number: Int = 1; template Main { text { value: number } }",
         ),
         (
             SandboxLimit::Computed,
             |l| l.max_computed = 0,
-            "computed total \"2\"; template Main { text; }",
+            r#"@fret(1); computed total: Value = 2; template Main { text }"#,
         ),
         (
             SandboxLimit::ExprOps,
             |l| l.max_expr_ops = 2,
-            r#"template Main { text value="{1+2}"; }"#,
+            "@fret(1); state number: Int = 1; template Main { text { value: number + 2 } }",
         ),
         (
             SandboxLimit::StringBytes,
             |l| l.max_string_bytes = 8,
-            r#"template Main { text value="123456789"; }"#,
+            r#"@fret(1); template Main { text { value: "123456789" } }"#,
         ),
     ];
     let mut tree = UiTree::new();
@@ -831,11 +940,16 @@ fn all_source_limits_and_stream_budget_reject_at_boundary() {
         let errors = BlueprintDraft::new(parse_blueprint(source).unwrap())
             .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
             .unwrap_err();
-        assert_eq!(errors[0].kind, ValidationKind::Limit(kind));
+        assert_eq!(errors[0].kind, ValidationKind::Limit(kind), "{source}");
     }
     let mut policy = policy();
     policy.limits.max_patch_ops_per_batch = 2;
-    let mut mounted = mount("template Main { box; }", &mut tree, &mut store, &policy);
+    let mut mounted = mount(
+        r#"@fret(1); template Main { box }"#,
+        &mut tree,
+        &mut store,
+        &policy,
+    );
     let consumed = Cell::new(0);
     let stream = (0..20).map(|value| {
         consumed.set(consumed.get() + 1);
@@ -875,7 +989,17 @@ fn host_updates_enforce_loop_size_expansion_and_binding_limits() {
         let path = store.path("host.rows");
         let _ = store.set(path, rows(1));
         let mut mounted = mount_tracking_changes(
-            r#"template Main { for item=row in="{host.rows}" key=self { text value="{row}"; }; }"#,
+            r#"
+@fret(1)
+
+template Main {
+    for row in (host.rows) key (row.self) {
+        text {
+            value: row
+        }
+    }
+}
+"#,
             &mut tree,
             &mut store,
             &policy,
@@ -903,9 +1027,16 @@ fn empty_loop_bodies_still_spend_the_expansion_budget() {
     policy.allow_read("rows");
     let path = store.path("rows");
     let mut mounted = mount_tracking_changes(
-        r#"template Main { for item=outer in="{rows}" key=self {
-            for item=inner in="{rows}" key=self {}
-        }; }"#,
+        r#"
+            @fret(1)
+
+            template Main {
+                for outer in (rows) key (outer.self) {
+                    for inner in (rows) key (inner.self) {
+                    }
+                }
+            }
+            "#,
         &mut tree,
         &mut store,
         &policy,
@@ -926,15 +1057,23 @@ fn evaluated_state_strings_respect_the_byte_limit() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = r#"
-        state a "éé"
-        state b "{a}{a}"
-        state c "{b}{b}"
-        template Main { text value="{c}"; }
+        @fret(1)
+
+        state a: String = "éé"
+        state b: Value = f"{a}{a}"
+        state c: Value = f"{b}{b}"
+        template Main {
+            text {
+                value: c
+            }
+        }
     "#;
     let mut oversized = parse_blueprint(source).unwrap();
-    oversized
-        .declarations
-        .extend(parse_blueprint(r#"state d "{c}{c}""#).unwrap().declarations);
+    oversized.declarations.extend(
+        parse_blueprint(r#"@fret(1); state d: Value = f"{c}{c}""#)
+            .unwrap()
+            .declarations,
+    );
     let errors = BlueprintDraft::new(oversized)
         .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
         .unwrap_err();
@@ -948,8 +1087,10 @@ fn evaluated_state_strings_respect_the_byte_limit() {
     let path = store.path("host.label");
     let _ = store.set(path, UiValue::Str("12345678901234567".into()));
     let errors = BlueprintDraft::new(
-        parse_blueprint(r#"state label "{host.label}"; template Main { text value="{label}"; }"#)
-            .unwrap(),
+        parse_blueprint(
+            r#"@fret(1); state label: Value = host.label; template Main { text { value: label } }"#,
+        )
+        .unwrap(),
     )
     .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
     .unwrap_err();
@@ -988,14 +1129,25 @@ fn reactive_string_limits_preserve_values_and_reject_oversized_patch_outputs() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut policy = policy();
-    policy.limits.max_string_bytes = 16;
+    policy.limits.max_string_bytes = 24;
     policy.allow_read("host.label");
     let input = store.path("host.label");
     let _ = store.set(input, UiValue::Str("ok".into()));
     store.set_localizer(Some(Box::new(Message("short"))));
     let mut mounted = mount_tracking_changes(
-        r#"computed title "t('title')"
-        template Main { text value="[{host.label}]"; text value="{title}"; }"#,
+        r#"
+@fret(1)
+
+computed title: Value = t("title")
+template Main {
+    text {
+        value: f"[{host.label}]"
+    }
+    text {
+        value: title
+    }
+}
+"#,
         &mut tree,
         &mut store,
         &policy,
@@ -1004,8 +1156,8 @@ fn reactive_string_limits_preserve_values_and_reject_oversized_patch_outputs() {
     let path = store.find_path("mod.editor.title").unwrap();
     let revision = store.revision(path);
     mounted.take_delta(&mut store);
-    let _ = store.set(input, UiValue::Str("1234567890123456".into()));
-    store.set_localizer(Some(Box::new(Message("12345678901234567"))));
+    let _ = store.set(input, UiValue::Str("123456789012345678901234".into()));
+    store.set_localizer(Some(Box::new(Message("1234567890123456789012345"))));
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(store.revision(path), revision);
     assert_eq!(tree.kind(label), Some(&NodeKind::Text("[ok]".into())));
@@ -1021,7 +1173,7 @@ fn reactive_string_limits_preserve_values_and_reject_oversized_patch_outputs() {
         &policy,
         [
             state("probe", UiValue::I64(1)),
-            computed("title", "t('new')"),
+            computed("title", r#"t("new")"#),
         ],
     );
     assert_eq!(
@@ -1048,7 +1200,8 @@ fn textures_require_an_authorized_source_value() {
     let texture = UiValue::Texture(TextureId(7));
     let _ = store.set(path, texture.clone());
     let source =
-        parse_blueprint(r#"template Main { sprite id=icon atlas="{host.texture}"; }"#).unwrap();
+        parse_blueprint(r#"@fret(1); template Main { sprite &icon { atlas: host.texture } }"#)
+            .unwrap();
     let mut raw = source.clone();
     let prop = &mut std::sync::Arc::make_mut(&mut raw.declarations[0].children[0].entries)[1];
     prop.value = PropExpr::Literal(texture.clone());
@@ -1101,8 +1254,16 @@ fn cue_assets_require_explicit_capabilities_before_mounting() {
     let mut policy = policy();
     policy.allow_read("audio/inline.ogg");
     let source = r#"
-        style "button:hover" { cue-hover "./audio/style.ogg"; }
-        template Main { button cue-click="./audio/inline.ogg"; }
+        @fret(1)
+
+        style (button:hover) {
+            @cue(hover, "audio/style.ogg")
+        }
+        template Main {
+            button {
+                cue-click: "audio/inline.ogg"
+            }
+        }
     "#;
     let draft = BlueprintDraft::new(parse_blueprint(source).unwrap());
     for asset in ["audio/style.ogg", "audio/inline.ogg"] {
@@ -1129,9 +1290,21 @@ fn source_span_edits_preserve_pseudo_preview_and_native_children() {
     let mut store = DataStore::new();
     let policy = policy();
     let source = r#"
-        style text { width 10; }
-        style "text:hover" { width 20; }
-        template Main { box id=shell { text id=preview value=initial; }; }
+        @fret(1)
+
+        style (text) {
+            color: #ffffff
+        }
+        style (text:hover) {
+            color: #ff0000
+        }
+        template Main {
+            box &shell {
+                text &preview {
+                    value: "initial"
+                }
+            }
+        }
     "#;
     let mut mounted = mount(source, &mut tree, &mut store, &policy);
     let shell = tree.children(mounted.root())[0];
@@ -1151,9 +1324,9 @@ fn source_span_edits_preserve_pseudo_preview_and_native_children() {
         .declarations("style")
         .map(|rule| rule.children[0].span)
         .collect();
-    assert_eq!(mounted.property_source(id, "width"), Some(authored[0]));
+    assert_eq!(mounted.property_source(id, "color"), Some(authored[0]));
     assert!(mounted.force_pseudo(&mut tree, &mut store, id, Some(PseudoState::HOVERED)));
-    assert_eq!(mounted.property_source(id, "width"), Some(authored[1]));
+    assert_eq!(mounted.property_source(id, "color"), Some(authored[1]));
     assert!(!tree.pseudo_state(id).contains(PseudoState::HOVERED));
     let prop_span = SourceSpan { len: 2, ..span };
     draft
@@ -1176,9 +1349,9 @@ fn source_span_edits_preserve_pseudo_preview_and_native_children() {
     assert_eq!(tree.children(shell), &[id, native[0], native[1]]);
     assert_eq!(tree.kind(id), Some(&NodeKind::Text("edited".into())));
     assert_eq!(mounted.property_source(id, "value"), Some(prop_span));
-    assert_eq!(mounted.property_source(id, "width"), Some(authored[1]));
+    assert_eq!(mounted.property_source(id, "color"), Some(authored[1]));
     assert!(mounted.force_pseudo(&mut tree, &mut store, id, None));
-    assert_eq!(mounted.property_source(id, "width"), Some(authored[0]));
+    assert_eq!(mounted.property_source(id, "color"), Some(authored[0]));
     let remove = PatchOp::RemoveNode {
         target: key("shell"),
     };
@@ -1213,10 +1386,18 @@ fn successful_style_and_state_edits_stay_within_their_mount() {
     policy.allow_namespace(peer.clone());
     let source = parse_blueprint_with_file_id(
         r#"
-        state count 1
-        computed total "count"
-        style text { width 10; }
-        template Main { text id=stable value="{total}"; }
+        @fret(1)
+
+        state count: Int = 1
+        computed total: Value = count
+        style (text) {
+            width: 10px
+        }
+        template Main {
+            text &stable {
+                value: total
+            }
+        }
     "#,
         17,
     )
@@ -1229,7 +1410,7 @@ fn successful_style_and_state_edits_stay_within_their_mount() {
         .mount(&mut tree, &mut store, "Main", Some(peer), &policy)
         .unwrap();
     let [left_node, right_node] = [left.root(), right.root()].map(|root| tree.children(root)[0]);
-    let style = parse_blueprint("style text { width 24; }")
+    let style = parse_blueprint(r#"@fret(1); style (text) { width: 24px }"#)
         .unwrap()
         .declarations
         .remove(0);
@@ -1248,11 +1429,11 @@ fn successful_style_and_state_edits_stay_within_their_mount() {
         .unwrap();
     assert_eq!(
         left.active_prop(&store, left_node, "width"),
-        Some(UiValue::I64(24))
+        Some(UiValue::Length(Length::Px(24.0)))
     );
     assert_eq!(
         right.active_prop(&store, right_node, "width"),
-        Some(UiValue::I64(10))
+        Some(UiValue::Length(Length::Px(10.0)))
     );
     assert_eq!(tree.kind(left_node), Some(&NodeKind::Text("16".into())));
     assert_eq!(tree.kind(right_node), Some(&NodeKind::Text("1".into())));
@@ -1275,8 +1456,17 @@ fn prop_edits_replace_aliases_and_clear_replaced_write_bindings() {
     let mut store = DataStore::new();
     let policy = policy();
     let mut mounted = mount(
-        r##"state local original
-        template Main { text_input id=field bind:label="{local}" bg="#000000"; }"##,
+        r#"
+@fret(1)
+
+state local: String = "original"
+template Main {
+    text_input &field {
+        label <=> local
+        bg: #000000
+    }
+}
+"#,
         &mut tree,
         &mut store,
         &policy,
@@ -1298,7 +1488,16 @@ fn prop_edits_replace_aliases_and_clear_replaced_write_bindings() {
         if *source == id && *target == path && *surface == tree.surface_origin(mounted.root()) && *actual == value)
     );
     let edits = parse_blueprint(
-        r##"template Main { text_input value=updated background="#ffffff" bg="#ff0000"; }"##,
+        r#"
+@fret(1)
+
+template Main {
+    text_input {
+        value: "updated"
+        background: #ff0000
+    }
+}
+"#,
     )
     .unwrap();
     let mut draft = BlueprintDraft::from_mounted(&mounted);
@@ -1344,7 +1543,18 @@ fn deterministic_random_stream_matches_state_model_after_each_batch() {
     let mut store = DataStore::new();
     let policy = policy();
     let mut mounted = mount(
-        r#"state value 0; computed total "value*2"; template Main { text id=stable value="{total}" width=0; }"#,
+        r#"
+@fret(1)
+
+state value: Int = 0
+computed total: Value = value*2
+template Main {
+    text &stable {
+        value: total
+        width: 0px
+    }
+}
+"#,
         &mut tree,
         &mut store,
         &policy,
@@ -1404,15 +1614,15 @@ fn deterministic_random_stream_matches_state_model_after_each_batch() {
 #[test]
 fn empty_themes_do_not_multiply_interned_token_paths() {
     use std::fmt::Write;
-    let mut source = String::from("tokens {\n");
+    let mut source = String::from("@fret(1)\n@tokens {\n");
     for i in 0..1_000 {
-        writeln!(source, "    t{i} {i};").unwrap();
+        writeln!(source, "    t{i}: {i};").unwrap();
     }
     source.push_str("}\n");
     for i in 0..1_000 {
-        writeln!(source, "theme t{i} {{}}").unwrap();
+        writeln!(source, "theme t{i} {{ }}").unwrap();
     }
-    source.push_str("template Main { text theme=t999 value=$t998; }");
+    source.push_str(r#"template Main { text @theme(apply: "t999") { value: $(t998) } }"#);
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let before = store.path("probe.before");
@@ -1433,14 +1643,24 @@ fn empty_themes_do_not_multiply_interned_token_paths() {
 fn an_uncalled_decoy_cannot_hide_entry_point_reads_or_writes() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    for (prop, kind) in [
-        ("value", ValidationKind::ReadPath),
-        ("bind:value", ValidationKind::WritePath),
+    for (binding, kind) in [
+        (":", ValidationKind::ReadPath),
+        ("<=>", ValidationKind::WritePath),
     ] {
         let source = format!(
             r#"
-          template Main {{ if "false" {{ text_input {prop}="{{secret.field}}"; }}; }}
-          template Decoy {{ use Main secret="0"; }}
+@fret(1)
+
+template Main {{
+    if (false) {{
+        text_input {{
+            value {binding} secret.field
+        }}
+    }}
+}}
+template Decoy {{
+    Main(secret: "0")
+}}
         "#
         );
         let document = parse_blueprint(&source).unwrap();
@@ -1451,7 +1671,7 @@ fn an_uncalled_decoy_cannot_hide_entry_point_reads_or_writes() {
                 .iter()
                 .any(|entry| entry.name == "secret.field")
         );
-        if prop.starts_with("bind:") {
+        if binding == "<=>" {
             assert!(
                 manifest
                     .write_paths
@@ -1460,7 +1680,7 @@ fn an_uncalled_decoy_cannot_hide_entry_point_reads_or_writes() {
             );
         }
         let mut policy = policy();
-        if prop.starts_with("bind:") {
+        if binding == "<=>" {
             policy.allow_read("secret.field");
         }
         let draft = BlueprintDraft::new(document);
@@ -1483,8 +1703,9 @@ fn edge_cascade_accounts_for_shorthand_fanout_and_nested_operations() {
     let mut policy = policy();
     policy.allow_read("pad");
     policy.limits.max_bindings = 5;
-    let draft =
-        BlueprintDraft::new(parse_blueprint(r#"template Main { box padding="{pad}"; }"#).unwrap());
+    let draft = BlueprintDraft::new(
+        parse_blueprint(r#"@fret(1); template Main { box { padding: pad } }"#).unwrap(),
+    );
     assert_eq!(
         draft
             .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy)
@@ -1495,8 +1716,8 @@ fn edge_cascade_accounts_for_shorthand_fanout_and_nested_operations() {
     policy.limits.max_bindings = 16_000;
     policy.limits.max_nodes = 8_000;
     let source = format!(
-        "style box {{ {} }}\ntemplate Main {{ box; }}",
-        r#"margin-start "{pad}";"#.repeat(2_000)
+        "@fret(1); style (box) {{ {} }} template Main {{ box; }}",
+        "margin-start: pad;".repeat(2_000)
     );
     let draft = BlueprintDraft::new(parse_blueprint(&source).unwrap());
     assert!(matches!(
@@ -1518,7 +1739,7 @@ fn granted_texture_uris_need_only_asset_permission() {
     let texture = store.key::<TextureId>("$asset::art/icon.png");
     let _ = store.set_typed(texture, TextureId(19));
     let mounted = mount(
-        r#"template Main { sprite atlas="art/icon.png"; }"#,
+        r#"@fret(1); template Main { sprite { atlas: "art/icon.png" } }"#,
         &mut tree,
         &mut store,
         &policy,
@@ -1536,7 +1757,8 @@ fn granted_texture_uris_need_only_asset_permission() {
 #[test]
 fn assets_on_action_entries_still_require_action_permission() {
     use fret_data::asset::AssetUri;
-    let mut source = parse_blueprint("template Main { button on-click=accept; }").unwrap();
+    let mut source =
+        parse_blueprint(r#"@fret(1); template Main { button { on-click: "accept" } }"#).unwrap();
     let button = &mut source.declarations[0].children[0];
     std::sync::Arc::make_mut(&mut button.entries)[0].value =
         PropExpr::Asset(AssetUri::new("accept").unwrap().into());
@@ -1570,7 +1792,7 @@ fn action_routing_rejects_oversized_strings_from_sandboxed_editors() {
     policy.allow_write("host.label");
     policy.limits.max_string_bytes = 48;
     let mounted = mount(
-        r#"template Main { text_input bind:value="{host.label}"; }"#,
+        r#"@fret(1); template Main { text_input { value <=> host.label } }"#,
         &mut tree,
         &mut store,
         &policy,
@@ -1597,7 +1819,10 @@ fn action_routing_rejects_oversized_strings_from_sandboxed_editors() {
 fn a_literal_winner_revokes_the_sandbox_write_target() {
     use fret_core::semantics::SemanticsActions;
 
-    for (name, declaration) in [("draft", "state draft original"), ("host.draft", "")] {
+    for (name, declaration) in [
+        ("draft", r#"state draft: String = "original""#),
+        ("host.draft", ""),
+    ] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let mut policy = policy();
@@ -1605,12 +1830,28 @@ fn a_literal_winner_revokes_the_sandbox_write_target() {
         policy.allow_write("host.draft");
         policy.limits.max_string_bytes = 24;
         let source = format!(
-            "{declaration}\ntemplate Main {{ text_input bind:value=\"{{{name}}}\" value=static; }}"
+            "@fret(1)\n{declaration}\ntemplate Main {{ text_input {{ value <=> {name} }} }}"
         );
-        let mounted = mount(&source, &mut tree, &mut store, &policy);
+        let mut mounted = mount(&source, &mut tree, &mut store, &policy);
         let host = name == "host.draft";
         let path = store.path(if host { name } else { "mod.editor.draft" });
         let input = tree.children(mounted.root())[0];
+        assert!(mounted.write_binding(input, "value").is_some());
+        let target = NodeAddress::SourceSpan(mounted.source_span(input).unwrap());
+        BlueprintDraft::from_mounted(&mounted)
+            .apply(
+                &mut tree,
+                &mut store,
+                &mut mounted,
+                &policy,
+                [PatchOp::UpdateProps {
+                    target,
+                    props: element(r#"text_input { value: "static" }"#)
+                        .entries
+                        .to_vec(),
+                }],
+            )
+            .unwrap();
         assert_eq!(tree.kind(input), Some(&NodeKind::Text("static".into())));
         assert!(mounted.write_binding(input, "value").is_none());
         assert!(!tree.edit_semantic_value(
@@ -1631,10 +1872,18 @@ fn a_literal_winner_revokes_the_sandbox_write_target() {
 fn system_theme_registration_is_rejected_in_untrusted_mounts() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = r##"
-        theme night color-scheme=dark { accent "#ffffff"; }
-        template Main { box id=root; }
-    "##;
+    let source = r#"
+        @fret(1)
+
+        theme night @theme(palette: "dark") {
+            @tokens {
+                accent: #ffffff
+            }
+        }
+        template Main {
+            box &root
+        }
+    "#;
     let errors = BlueprintDraft::new(parse_blueprint(source).unwrap())
         .mount(&mut tree, &mut store, "Main", Some(namespace()), &policy())
         .unwrap_err();
@@ -1655,14 +1904,34 @@ fn an_unmounted_blueprint_cannot_reclaim_its_namespace_or_recreate_its_tree() {
     let mut store = DataStore::new();
     let policy = policy();
     let source = r#"
-        state ready #true
-        computed visible "ready == true"
-        tokens { show #true; }
-        theme alternate { show #false; }
+        @fret(1)
+
+        state ready: Bool = true
+        computed visible: Value = ready == true
+        @tokens {
+            show: true
+        }
+        theme alternate {
+            @tokens {
+                show: false
+            }
+        }
         template Main {
-            if "{ready}" { text "state"; }
-            if "{visible}" { text "computed"; }
-            if "{$show}" { text "token"; }
+            if (ready) {
+                text {
+                    value: "state"
+                }
+            }
+            if (visible) {
+                text {
+                    value: "computed"
+                }
+            }
+            if ($(show)) {
+                text {
+                    value: "token"
+                }
+            }
         }
     "#;
     let mut mounted = mount_tracking_changes(source, &mut tree, &mut store, &policy);
@@ -1718,7 +1987,12 @@ fn an_unmounted_blueprint_cannot_reclaim_its_namespace_or_recreate_its_tree() {
 fn draft_mount_without_tracking_unmounts_without_a_delta() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mounted = mount("template Main { box; }", &mut tree, &mut store, &policy());
+    let mut mounted = mount(
+        r#"@fret(1); template Main { box }"#,
+        &mut tree,
+        &mut store,
+        &policy(),
+    );
     assert_eq!(tree.children(mounted.root()).len(), 1);
     assert_eq!(mounted.take_delta(&mut store), MountDelta::default());
     assert_eq!(
@@ -1738,7 +2012,7 @@ fn nested_strings_are_bounded_in_action_queue_and_direct_store_routing() {
     policy.allow_write("host.edit");
     let path = store.path("host.edit");
     let mounted = mount(
-        r#"template Main { box id="sender"; }"#,
+        r#"@fret(1); template Main { box &sender }"#,
         &mut tree,
         &mut store,
         &policy,

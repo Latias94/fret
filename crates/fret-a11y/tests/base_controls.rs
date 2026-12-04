@@ -11,80 +11,242 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const PAPER_MACHINE: &str = r#"
+@fret(1)
+
 template PaperMachine {
-    box flex-direction=column {
-        toggle default-value=#false {
-            box { text "Relay" id=reed part=trigger checked=#true; }
+    box {
+        flex-direction: "column"
+        toggle {
+            default-value: false
+            box {
+                text &reed @part(trigger) {
+                    value: "Relay"
+                    checked: true
+                }
+            }
         }
-        tabs default-value=ink {
-            box part=strip {
-                text "Ink" id=amber part=tab item-key=ink
-                text "Wax" id=alder part=tab item-key=wax
+        tabs {
+            default-value: "ink"
+            box @part(strip) {
+                text &amber @part(tab) {
+                    value: "Ink"
+                    item-key: "ink"
+                }
+                text &alder @part(tab) {
+                    value: "Wax"
+                    item-key: "wax"
+                }
             }
             box {
-                text "Inkwell" id=inkwell part=panel item-key=ink
-                text "Seal" id=seal part=panel item-key=wax
+                text &inkwell @part(panel) {
+                    value: "Inkwell"
+                    item-key: "ink"
+                }
+                text &seal @part(panel) {
+                    value: "Seal"
+                    item-key: "wax"
+                }
             }
         }
-        drag_number default-value=10 min=0 max=100 step=2 {
-            box { text_input id=etch part=input aria-label="Gauge"; }
+        drag_number {
+            default-value: 10
+            min: 0
+            max: 100
+            step: 2
+            box {
+                text_input &etch @part(input) {
+                    aria-label: "Gauge"
+                }
+            }
         }
     }
 }
 "#;
 
 const CABINET: &str = r#"
-style ".carved" { opacity 0.9; }
+@fret(1)
+
+style (.carved) {
+    opacity: 0.9
+}
 template FieldCabinet {
-    box width=480 height=600 flex-direction=column {
-        radio_group id=specimens default-value=copper {
-            box height=28 flex-direction=row {
-                text "Copper" id=shard part=item item-key=copper width=80
-                text "Tin" id=foil part=item item-key=tin width=80
+    box {
+        width: 480px
+        height: 600px
+        flex-direction: "column"
+        radio_group &specimens {
+            default-value: "copper"
+            box {
+                height: 28px
+                flex-direction: "row"
+                text &shard @part(item) {
+                    value: "Copper"
+                    item-key: "copper"
+                    width: 80px
+                }
+                text &foil @part(item) {
+                    value: "Tin"
+                    item-key: "tin"
+                    width: 80px
+                }
             }
         }
-        switch default-value=#true {
-            box { text "Light" id=lamp class=carved part=trigger height=28; }
-        }
-        checkbox_group id=crates default-value="{packed}" flex-direction=column {
-            box { text "All crates" id=manifest part=trigger height=26; }
-            text "Large" part=item item-key=large height=26
-            text "Small" part=item item-key=small height=26
-        }
-        combobox id=mineral {
-            box { text_input id=entry part=input aria-label="Find a mineral" width=210 height=30; }
-            box id=suggestions part=content width=210 height=56 flex-direction=column {
-                text "Quartz" id=quartz part=option item-key=quartz height=28
-                text "Flint" id=flint part=option item-key=flint height=28
+        switch {
+            default-value: true
+            box {
+                text &lamp @part(trigger) {
+                    value: "Light"
+                    class: "carved"
+                    height: 28px
+                }
             }
         }
-        menu id=inventory {
-            text "Inventory" id=inventory_trigger part=trigger height=28 width=120
-            box id=inventory_contents part=content height=56 width=120 flex-direction=column {
-                menu_item id=archived part=entry disabled=#true aria-label="Archived" height=28
-                menu_item_checkbox id=flagged part=entry default-value=#true aria-label="Flagged" height=28
+        checkbox_group &crates {
+            default-value: packed
+            flex-direction: "column"
+            box {
+                text &manifest @part(trigger) {
+                    value: "All crates"
+                    height: 26px
+                }
+            }
+            text @part(item) {
+                value: "Large"
+                item-key: "large"
+                height: 26px
+            }
+            text @part(item) {
+                value: "Small"
+                item-key: "small"
+                height: 26px
             }
         }
-        dialog id=invoice {
-            text "Invoice" id=invoice_trigger part=trigger width=110 height=28
-            box part=content id=invoice_body width=150 height=60 aria-label="Invoice approval" {
-                text "Close" id=invoice_close part=close width=70 height=26
+        combobox &mineral {
+            box {
+                text_input &entry @part(input) {
+                    aria-label: "Find a mineral"
+                    width: 210px
+                    height: 30px
+                }
+            }
+            box &suggestions @part(content) {
+                width: 210px
+                height: 56px
+                flex-direction: "column"
+                text &quartz @part(option) {
+                    value: "Quartz"
+                    item-key: "quartz"
+                    height: 28px
+                }
+                text &flint @part(option) {
+                    value: "Flint"
+                    item-key: "flint"
+                    height: 28px
+                }
             }
         }
-        alert_dialog id=removal {
-            text "Remove" id=removal_trigger part=trigger width=110 height=28
-            box id=warning part=content width=150 height=72 aria-label="Discard invoice?" {
-                button "Delete" width=58 height=26
-                text "Keep" id=keep_invoice part=safe-action width=58 height=26
+        menu &inventory {
+            text &inventory_trigger @part(trigger) {
+                value: "Inventory"
+                height: 28px
+                width: 120px
+            }
+            box &inventory_contents @part(content) {
+                height: 56px
+                width: 120px
+                flex-direction: "column"
+                menu_item &archived @part(entry) {
+                    disabled: true
+                    aria-label: "Archived"
+                    height: 28px
+                }
+                menu_item_checkbox &flagged @part(entry) {
+                    default-value: true
+                    aria-label: "Flagged"
+                    height: 28px
+                }
             }
         }
-        box { meter id=humidity default-value=65 min=10 max=90 low=20 high=78 optimum=63 width=150 height=14; }
-        slider default-value=40 min=10 max=90 step=5 width=190 height=36 {
-            box part=track width=180 height=14
-            box { box id=handle part=thumb aria-label="Ceiling" width=18 height=20; }
+        dialog &invoice {
+            text &invoice_trigger @part(trigger) {
+                value: "Invoice"
+                width: 110px
+                height: 28px
+            }
+            box &invoice_body @part(content) {
+                width: 150px
+                height: 60px
+                aria-label: "Invoice approval"
+                text &invoice_close @part(close) {
+                    value: "Close"
+                    width: 70px
+                    height: 26px
+                }
+            }
         }
-        tree_view id=archives default-value=ledger row-height=18 width=200 height=70 {
-            host_slot id=shelves part=content width=200 height=66 scroll-axis=vertical
+        alert_dialog &removal {
+            text &removal_trigger @part(trigger) {
+                value: "Remove"
+                width: 110px
+                height: 28px
+            }
+            box &warning @part(content) {
+                width: 150px
+                height: 72px
+                aria-label: "Discard invoice?"
+                button {
+                    value: "Delete"
+                    width: 58px
+                    height: 26px
+                }
+                text &keep_invoice @part(safe-action) {
+                    value: "Keep"
+                    width: 58px
+                    height: 26px
+                }
+            }
+        }
+        box {
+            meter &humidity {
+                default-value: 65
+                min: 10
+                max: 90
+                low: 20
+                high: 78
+                optimum: 63
+                width: 150px
+                height: 14px
+            }
+        }
+        slider {
+            default-value: 40
+            min: 10
+            max: 90
+            step: 5
+            width: 190px
+            height: 36px
+            box @part(track) {
+                width: 180px
+                height: 14px
+            }
+            box {
+                box &handle @part(thumb) {
+                    aria-label: "Ceiling"
+                    width: 18px
+                    height: 20px
+                }
+            }
+        }
+        tree_view &archives {
+            default-value: "ledger"
+            row-height: 18
+            width: 200px
+            height: 70px
+            host_slot &shelves @part(content) {
+                width: 200px
+                height: 66px
+                scroll-axis: "vertical"
+            }
         }
     }
 }
@@ -262,11 +424,25 @@ fn pressed_buttons_update_the_live_consumer_without_republishing_plain_buttons()
             &mut store,
             parse_blueprint(
                 r#"
+            @fret(1)
+
             template Main {
-                box flex-direction=column {
-                    toggle { button "Toggle" part=trigger id=toggle; }
-                    toggle_group { button "Group item" part=item item-key=one id=group; }
-                    button "Plain" id=plain
+                box {
+                    flex-direction: "column"
+                    toggle {
+                        button &toggle @part(trigger) {
+                            value: "Toggle"
+                        }
+                    }
+                    toggle_group {
+                        button &group @part(item) {
+                            value: "Group item"
+                            item-key: "one"
+                        }
+                    }
+                    button &plain {
+                        value: "Plain"
+                    }
                 }
             }
         "#,
@@ -390,12 +566,22 @@ fn virtual_tree_view_projects_hierarchy_selection_and_active_descendant() {
     let mut ui = Cabinet::new();
     let module = parse_blueprint(
         r#"
+        @fret(1)
+
         template Dovetail {
-            state row_key ""
-            state label ""
-            box { box part=item class=joinery aria-label="{label}" width=180 height=18 {
-                text text="{label}";
-            }; }
+            state row_key: String = ""
+            state label: String = ""
+            box {
+                box @part(item) {
+                    class: "joinery"
+                    aria-label: label
+                    width: 180px
+                    height: 18px
+                    text {
+                        text: label
+                    }
+                }
+            }
         }
     "#,
     )

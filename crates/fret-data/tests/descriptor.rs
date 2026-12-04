@@ -130,13 +130,29 @@ fn runtime_lock_checks_stable_identity_and_independent_behavior_metadata() {
     let first = RUNTIME_TAG.with_authoring_descriptor(locked_a);
     let second = RUNTIME_TAG.with_authoring_descriptor(locked_b);
     let source = || {
-        parse_blueprint(
-            r#"template Main {
-        a::Scrubber id=first visible=#true { box part=track; }
-        b::Scrubber id=second visible=#false { box part=track; }
-    }"#,
+        let mut document = parse_blueprint(
+            r#"
+        @fret(1)
+
+        template Main {
+            scrubber &first {
+                visible: true
+                box @part(track)
+            }
+            scrubber &second {
+                visible: false
+                box @part(track)
+            }
+        }
+        "#,
         )
-        .unwrap()
+        .unwrap();
+        let [first, second] = document.declarations[0].children.as_mut_slice() else {
+            panic!("expected two scrubber registrations");
+        };
+        first.tag = "a::Scrubber".into();
+        second.tag = "b::Scrubber".into();
+        document
     };
     let program = source()
         .compile_with_descriptor_catalog(&catalog, &[("a", first), ("b", second)])

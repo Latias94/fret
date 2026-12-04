@@ -29,9 +29,14 @@ fn aria_hidden_clears_focus_and_reveals_the_same_subtree_on_false_or_removal() {
     assert!(store.set_typed(hidden, false));
     assert!(store.set_typed(label, 1));
     let source = r#"
+        @fret(1)
+
         template Main {
-            box id=group aria-hidden="{hidden}" {
-                button id=child aria-label="Count {count}"
+            box &group {
+                aria-hidden: hidden
+                button &child {
+                    aria-label: f"Count {count}"
+                }
             }
         }
     "#;
@@ -70,7 +75,7 @@ fn aria_hidden_clears_focus_and_reveals_the_same_subtree_on_false_or_removal() {
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint(&source.replace(r#" aria-hidden="{hidden}""#, "")).unwrap(),
+        parse_blueprint(&source.replace("aria-hidden: hidden", "")).unwrap(),
     )
     .unwrap();
     assert_eq!(tree.children(group), [button]);
@@ -80,11 +85,12 @@ fn aria_hidden_clears_focus_and_reveals_the_same_subtree_on_false_or_removal() {
 
 #[test]
 fn aria_hidden_and_host_semantics_hide_independently() {
-    for reveal in ["aria-hidden=#false", ""] {
+    for reveal in ["aria-hidden: false", ""] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
-        let source = |property| format!("template Main {{ button id=target {property}; }}");
-        let hidden = source("aria-hidden=#true");
+        let source =
+            |property| format!("@fret(1); template Main {{ button &target {{ {property} }} }}");
+        let hidden = source("aria-hidden: true");
         let mut mounted = mount(&hidden, &mut tree, &mut store);
         let root = mounted.root();
         let [button] = children(&tree, root);
@@ -144,11 +150,21 @@ fn aria_hidden_selector_recovers_when_disabled_binding_clears() {
     assert!(store.set_typed(disabled, false));
     let mut mounted = mount(
         r#"
-        style ":disabled" { aria-hidden #true; }
-        style "[mode='closed']" { aria-hidden #true; }
+        @fret(1)
+
+        style (button:disabled) {
+            aria-hidden: true
+        }
+        style (button[mode="closed"]) {
+            aria-hidden: true
+        }
         template Main {
-            button disabled="{disabled}"
-            button mode="{disabled ? 'closed' : 'open'}"
+            button {
+                disabled: disabled
+            }
+            button {
+                mode: disabled ? "closed" : "open"
+            }
         }
         "#,
         &mut tree,
@@ -185,9 +201,9 @@ fn enum_validation_agrees_between_static_analysis_and_mount() {
         ("cursor", false),
     ] {
         let source = if inline {
-            format!("template Main {{ button {property}=#true; }}")
+            format!("@fret(1); template Main {{ button {{ {property}: true }} }}")
         } else {
-            format!("style button {{ {property} #true; }}\ntemplate Main {{ button; }}")
+            format!("@fret(1); style (button) {{ {property}: true }} template Main {{ button; }}")
         };
         let module = parse_blueprint(&source).unwrap().compile(&[]).unwrap();
         let errors = module.analyze().errors;
@@ -199,11 +215,21 @@ fn enum_validation_agrees_between_static_analysis_and_mount() {
     }
 
     let source = r#"
+        @fret(1)
+
         template Main {
             box
-            box role=#null cursor=#null aria-current=#null
-            box aria-current=#true
-            box aria-current=#false
+            box {
+                role: null
+                cursor: null
+                aria-current: null
+            }
+            box {
+                aria-current: true
+            }
+            box {
+                aria-current: false
+            }
         }
     "#;
     let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
@@ -241,16 +267,35 @@ fn authored_focus_modes_and_scope_links_survive_mount_and_patch() {
     let doc = |mode| {
         format!(
             r##"
-        template Main {{
-            button id=opener focusable=#true width=30 height=30
-            box id=scope focus-scope=#true trap-pointer=#true return-focus="#opener" {{
-                button id=disabled_focus focusable=#false
-                box id=pointer_target focus-mode="{mode}"
-                box id=spoken_target focus-mode="accessibility"
-                button id=no_focus focus-mode="none"
-                box id=keyboard_target focus-mode="all"
-            }}
+@fret(1)
+
+template Main {{
+    button &opener {{
+        focusable: true
+        width: 30px
+        height: 30px
+    }}
+    box &scope {{
+        focus-scope: true
+        trap-pointer: true
+        return-focus: "#opener"
+        button &disabled_focus {{
+            focusable: false
         }}
+        box &pointer_target {{
+            focus-mode: {mode:?}
+        }}
+        box &spoken_target {{
+            focus-mode: "accessibility"
+        }}
+        button &no_focus {{
+            focus-mode: "none"
+        }}
+        box &keyboard_target {{
+            focus-mode: "all"
+        }}
+    }}
+}}
     "##
         )
     };
@@ -296,17 +341,40 @@ fn authored_focus_links_resolve_per_instance_and_trap_only_the_named_axis() {
     let mut store = DataStore::new();
     let mounted = mount(
         r##"
+        @fret(1)
+
         template Group {
-            param action
-            box id=scope focus-scope=#true forward-focus="#entry" nav-trap=horizontal flex-direction=column {
-                button id=entry label="Entry" width=60 height=22 nav-right="#destination"
-                button id=destination label="Destination" width=60 height=22 nav-left=block on-click="{action}"
+            param action: Value
+            box &scope {
+                focus-scope: true
+                forward-focus: "#entry"
+                nav-trap: "horizontal"
+                flex-direction: "column"
+                button &entry {
+                    label: "Entry"
+                    width: 60px
+                    height: 22px
+                    nav-right: "#destination"
+                }
+                button &destination {
+                    label: "Destination"
+                    width: 60px
+                    height: 22px
+                    nav-left: "block"
+                    on click => emit (action)()
+                }
             }
         }
         template Main {
-            use Group id=first action="first.confirm"
-            use Group id=second action="second.confirm"
-            button id=next_row label="Next row" position=absolute inset-top=120 width=60 height=20
+            Group &first(action: "first.confirm")
+            Group &second(action: "second.confirm")
+            button &next_row {
+                label: "Next row"
+                position: "absolute"
+                inset-top: 120px
+                width: 60px
+                height: 20px
+            }
         }
     "##,
         &mut tree,
@@ -419,13 +487,35 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
     let show = store.key::<bool>("show_menu");
     let _ = store.set_typed(show, false);
     let mounted = mount(
-        r##"
+        r#"
+        @fret(1)
+
+        action menu_open() @host-action("menu.open")
         template Main {
-            button id=opener label="Context" width=80 height=24 on-context-menu="menu.open"
-            box id=menu layer=menu anchor="#opener" placement=context-menu open="{show_menu}" width=80 height=32
-            box id=dialog layer=modal placement=viewport-center open=#false width=100 height=60 scrim-color="#00000080" backdrop-blur=6
+            button &opener {
+                label: "Context"
+                width: 80px
+                height: 24px
+                on context-menu => emit menu_open()
+            }
+            box &menu @anchor-to(&opener) {
+                layer: "menu"
+                placement: "context-menu"
+                open: show_menu
+                width: 80px
+                height: 32px
+            }
+            box &dialog {
+                layer: "modal"
+                placement: "viewport-center"
+                open: false
+                width: 100px
+                height: 60px
+                scrim-color: #00000080
+                backdrop-blur: 6
+            }
         }
-    "##,
+    "#,
         &mut tree,
         &mut store,
     );
@@ -459,13 +549,35 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
         tree.visual_bounds(menu),
         Some(Rect::new(37.0, 12.0, 80.0, 32.0))
     );
-    let source = r##"
+    let source = r#"
+        @fret(1)
+
+        action menu_open() @host-action("menu.open")
         template Main {
-            button id=opener label="Context" width=80 height=24 on-context-menu="menu.open"
-            box id=menu layer=menu anchor="#opener" placement=context-menu open=#false width=80 height=32
-            box id=dialog layer=modal placement=viewport-center open=#true width=100 height=60 scrim-color="#00000080" backdrop-blur=6
+            button &opener {
+                label: "Context"
+                width: 80px
+                height: 24px
+                on context-menu => emit menu_open()
+            }
+            box &menu @anchor-to(&opener) {
+                layer: "menu"
+                placement: "context-menu"
+                open: false
+                width: 80px
+                height: 32px
+            }
+            box &dialog {
+                layer: "modal"
+                placement: "viewport-center"
+                open: true
+                width: 100px
+                height: 60px
+                scrim-color: #00000080
+                backdrop-blur: 6
+            }
         }
-    "##;
+    "#;
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -505,11 +617,25 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
 #[test]
 fn authored_editor_hints_disclosure_and_live_regions_update_and_reset() {
     let source = r#"
-        style "text_input" { placeholder "{hint}"; }
+        @fret(1)
+
+        style (text_input) {
+            placeholder: hint
+        }
         template Main {
-            text_input id=editor bind:value="{value}" commit=change secret="{secret}" test-id="{test_id}"
-            button id=disclosure aria-expanded="{expanded}" test-id=details
-            text id=status aria-live="{live}" value="Saved"
+            text_input &editor {
+                value <=> value using change
+                secret: secret
+                test-id: test_id
+            }
+            button &disclosure {
+                aria-expanded: expanded
+                test-id: "details"
+            }
+            text &status {
+                aria-live: live
+                value: "Saved"
+            }
         }
     "#;
     let mut tree = UiTree::new();
@@ -579,7 +705,22 @@ fn authored_editor_hints_disclosure_and_live_regions_update_and_reset() {
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint("template Main { text_input id=editor value=initial; button id=disclosure; text id=status value=Saved; }").unwrap(),
+        parse_blueprint(
+            r#"
+@fret(1)
+
+template Main {
+    text_input &editor {
+        value: "initial"
+    }
+    button &disclosure
+    text &status {
+        value: "Saved"
+    }
+}
+"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -620,15 +761,33 @@ const METER: CustomTagSpec = CustomTagSpec::new("meter", &[])
 fn custom_tag_defaults_compose_with_authored_properties_and_reactive_semantics() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mounted = parse_blueprint_with_file_id(r#"
-        state label "Authored meter"
-        style "meter:hover" { vertex-count 14; }
-        template Main {
-            meter id=defaults
-            meter id=overrides role=status aria-label="{label}" aria-invalid=#false focusable=#false material=17 vertex-count=6
+    let mut mounted = parse_blueprint_with_file_id(
+        r#"
+        @fret(1)
+
+        state label: String? = "Authored meter"
+        style (meter:hover) {
+            vertex-count: 14
         }
-    "#, 42).unwrap().compile(&[METER]).unwrap()
-        .mount(&mut tree, &mut store, "Main", MountOptions::default()).unwrap();
+        template Main {
+            meter &defaults
+            meter &overrides {
+                role: "status"
+                aria-label: label
+                aria-invalid: false
+                focusable: false
+                @material(17)
+                vertex-count: 6
+            }
+        }
+    "#,
+        42,
+    )
+    .unwrap()
+    .compile(&[METER])
+    .unwrap()
+    .mount(&mut tree, &mut store, "Main", MountOptions::default())
+    .unwrap();
     let root = mounted.root();
     let [defaults, overrides] = children(&tree, root);
     let sem = tree.semantic_node(defaults).unwrap();
@@ -702,9 +861,23 @@ fn custom_tag_defaults_compose_with_authored_properties_and_reactive_semantics()
 fn custom_tag_defaults_restore_on_reload_and_retire_on_retag() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mount = parse_blueprint(r#"
-        template Main { meter id=gauge role=status aria-label="Authored" focusable=#false material=17; }
-    "#).unwrap().compile(&[METER]).unwrap();
+    let mount = parse_blueprint(
+        r#"
+        @fret(1)
+
+        template Main {
+            meter &gauge {
+                role: "status"
+                aria-label: "Authored"
+                focusable: false
+                @material(17)
+            }
+        }
+    "#,
+    )
+    .unwrap()
+    .compile(&[METER])
+    .unwrap();
     let mut mounted = mount
         .mount(&mut tree, &mut store, "Main", MountOptions::default())
         .unwrap();
@@ -727,7 +900,7 @@ fn custom_tag_defaults_restore_on_reload_and_retire_on_retag() {
         .unwrap();
         assert_eq!(tree.children(root), [gauge]);
     };
-    patch(&mut tree, "template Main { meter id=gauge; }");
+    patch(&mut tree, r#"@fret(1); template Main { meter &gauge }"#);
     assert_eq!(tree.kind(gauge), Some(&meter_kind()));
     assert_eq!(
         tree.style(gauge).unwrap().focus_mode,
@@ -740,7 +913,7 @@ fn custom_tag_defaults_restore_on_reload_and_retire_on_retag() {
 
     patch(
         &mut tree,
-        r#"template Main { box id=gauge aria-label="Plain box"; }"#,
+        r#"@fret(1); template Main { box &gauge { aria-label: "Plain box" } }"#,
     );
     assert_eq!(tree.kind(gauge), Some(&NodeKind::Box));
     assert!(tree.style(gauge).unwrap().focus_mode == fret_core::FocusMode::None);
@@ -760,10 +933,21 @@ fn authored_modal_autofocus_skips_disabled_targets_and_accepts_explicit_override
     let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
     let modal = mount(
         r#"
+        @fret(1)
+
         template Main {
-            button "Cancel"
-            button "Disabled" disabled=#true autofocus=#true
-            text_input "Title" autofocus=#true
+            button {
+                value: "Cancel"
+            }
+            button {
+                value: "Disabled"
+                disabled: true
+                autofocus: true
+            }
+            text_input {
+                value: "Title"
+                autofocus: true
+            }
         }
         "#,
         &mut tree,
@@ -793,25 +977,56 @@ fn links_stay_within_each_mount_template_instance_and_keyed_row() {
     assert!(store.set(rows, list([1, 2])));
     let mut mounted = mount(
         r##"
-        template Nested { button id=nested labelled-by="#caption"; }
+        @fret(1)
+
+        template Nested {
+            button &nested {
+                labelled-by: "#caption"
+            }
+        }
         template Field {
-            box id=field {
-                box { text_input id=entry labelled-by="#caption" described-by="#hint"; }
-                if "{show}" { text "Caption" id=caption; }
-                text "Hint" id=hint
-                use Nested
+            box &field {
+                box {
+                    text_input &entry {
+                        labelled-by: "#caption"
+                        described-by: "#hint"
+                    }
+                }
+                if (show) {
+                    text &caption {
+                        value: "Caption"
+                    }
+                }
+                text &hint {
+                    value: "Hint"
+                }
+                Nested()
                 slot default
             }
         }
         template Main {
-            text "Outer caption" id=caption
-            button id=outside labelled-by="#hint"
-            use Field id=left show=#true { button id=projected labelled-by="#caption"; }
-            use Field id=right show=#false
-            for id=rows item=row in="{rows}" key=self {
-                box id=row {
-                    text_input id=entry labelled-by="#row-caption"
-                    if "{row == 1}" { text "Row caption" id=row-caption; }
+            text &caption {
+                value: "Outer caption"
+            }
+            button &outside {
+                labelled-by: "#hint"
+            }
+            Field &left(show: true) {
+                button &projected {
+                    labelled-by: "#caption"
+                }
+            }
+            Field &right(show: false)
+            for row in (rows) key (row.self) @branch("rows") {
+                box &row {
+                    text_input &entry {
+                        labelled-by: "#row_caption"
+                    }
+                    if (row == 1) {
+                        text &row_caption {
+                            value: "Row caption"
+                        }
+                    }
                 }
             }
         }
@@ -827,7 +1042,7 @@ fn links_stay_within_each_mount_template_instance_and_keyed_row() {
     let [first_entry, first_caption] = children(&tree, first);
     let [second_entry] = children(&tree, second);
     let other = mount(
-        r##"template Main { button labelled-by="#caption"; }"##,
+        r##"@fret(1); template Main { button { labelled-by: "#caption" } }"##,
         &mut tree,
         &mut store,
     );
@@ -868,11 +1083,26 @@ fn links_follow_bindings_target_lifetimes_and_source_reload() {
     assert!(store.set_typed(label, "#first".into()));
     let mut mounted = mount(
         r##"
+        @fret(1)
+
         template Main {
-            text_input id=entry labelled-by="{label_ref}" described-by="#hint"
-            box id=wrap { text "First" id=first; }
-            text "Second" id=second
-            if "{show_hint}" id=hint-branch { text "Hint" id=hint; }
+            text_input &entry {
+                labelled-by: label_ref
+                described-by: "#hint"
+            }
+            box &wrap {
+                text &first {
+                    value: "First"
+                }
+            }
+            text &second {
+                value: "Second"
+            }
+            if (show_hint == true) @branch("hint-branch") {
+                text &hint {
+                    value: "Hint"
+                }
+            }
         }
         "##,
         &mut tree,
@@ -902,10 +1132,20 @@ fn links_follow_bindings_target_lifetimes_and_source_reload() {
 
     let replacement = parse_blueprint(
         r##"
+        @fret(1)
+
         template Main {
-            text_input id=entry described-by="#hint"
-            text "New hint" id=hint
-            box id=wrap { text "Ambiguous hint" id=hint; }
+            text_input &entry {
+                described-by: "#hint"
+            }
+            text &hint {
+                value: "New hint"
+            }
+            box &wrap {
+                text &hint {
+                    value: "Ambiguous hint"
+                }
+            }
         }
         "##,
     )
@@ -919,9 +1159,10 @@ fn links_follow_bindings_target_lifetimes_and_source_reload() {
     mounted.flush(&mut tree, &mut store).unwrap();
     assert_eq!(links(&tree), (None, Some(new_hint)));
 
-    let replacement =
-        parse_blueprint(r#"template Main { text_input id=entry; text "New hint" id=hint; }"#)
-            .unwrap();
+    let replacement = parse_blueprint(
+        r#"@fret(1); template Main { text_input &entry; text &hint { value: "New hint" } }"#,
+    )
+    .unwrap();
     patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).unwrap();
     assert_eq!(tree.children(mounted.root()), &[entry, new_hint]);
     assert_eq!(links(&tree), (None, None));
@@ -939,9 +1180,21 @@ fn reactive_role_name_and_invalid_state_update_semantics_and_cascade() {
     assert!(store.set_typed(invalid, true));
     let mut mounted = mount(
         r#"
-        style "text_input:invalid" { border-width 2; }
-        style "text_input:invalid:focus:selected" { border-width 4; }
-        template Main { text_input id=entry role="{sem_role}" aria-label="{name}" aria-invalid="{invalid}"; }
+        @fret(1)
+
+        style (text_input:invalid) {
+            border-width: 2
+        }
+        style (text_input:invalid:focus:selected) {
+            border-width: 4
+        }
+        template Main {
+            text_input &entry {
+                role: sem_role
+                aria-label: name
+                aria-invalid: invalid
+            }
+        }
         "#,
         &mut tree,
         &mut store,
@@ -982,7 +1235,7 @@ fn reactive_role_name_and_invalid_state_update_semantics_and_cascade() {
         .and_then(|mut node| node.set_semantics(Some(runtime)))
         .unwrap();
     tree.set_pseudo_state(entry, PseudoState::INVALID, true);
-    let replacement = parse_blueprint("template Main { text_input id=entry; }").unwrap();
+    let replacement = parse_blueprint(r#"@fret(1); template Main { text_input &entry }"#).unwrap();
     patch_blueprint(&mut tree, &mut store, &mut mounted, replacement).unwrap();
     let semantics = tree.authored_semantics(entry).unwrap();
     assert_eq!(semantics.role, SemanticsRole::Auto);
@@ -998,10 +1251,23 @@ fn new_pseudo_selectors_match_focus_ancestry_and_independent_bits() {
     let disabled = store.key::<bool>("locked");
     let mut mounted = mount(
         r#"
-        style "box:focus-within" { width 120; }
-        style "text_input:disabled" { opacity 0.25; }
-        style "text_input:read-only:indeterminate:open:exiting" { border-width 5; }
-        template Main { box id=form disabled="{locked}" { text_input id=entry; }; }
+        @fret(1)
+
+        style (box:focus-within) {
+            width: 120px
+        }
+        style (text_input:disabled) {
+            opacity: 0.25
+        }
+        style (text_input:read-only:indeterminate:open:exiting) {
+            border-width: 5
+        }
+        template Main {
+            box &form {
+                disabled: locked
+                text_input &entry
+            }
+        }
         "#,
         &mut tree,
         &mut store,
@@ -1049,13 +1315,26 @@ fn a11y_style_rules_preserve_text_and_resolve_scoped_ids_and_local_state() {
     let mut store = DataStore::new();
     let mut mount = mount(
         r##"
-        state help "#error"
-        style "text_input" { labelled-by "#facade"; aria-label "50%"; role textbox; }
-        style "text_input:invalid" { described-by "{help}"; cursor not-allowed; }
+        @fret(1)
+
+        state help: String = "#error"
+        style (text_input) {
+            labelled-by: "#facade"
+            aria-label: "50%"
+            role: "textbox"
+        }
+        style (text_input:invalid) {
+            described-by: help
+            cursor: "not-allowed"
+        }
         template Main {
-            text "Caption" id=facade
-            text "Bad value" id=error
-            text_input id=entry
+            text &facade {
+                value: "Caption"
+            }
+            text &error {
+                value: "Bad value"
+            }
+            text_input &entry
         }
         "##,
         &mut tree,
@@ -1086,10 +1365,22 @@ fn authored_value_text_and_error_message_update_and_clear_with_bindings_and_patc
     assert!(store.set_typed(show, false));
     let mut mounted = mount(
         r##"
+        @fret(1)
+
         template Main {
-            box id=meter role=meter aria-valuetext="{value_description}"
-            text_input id=field aria-errormessage="#hint" aria-required=#true
-            text "A value is required" id=hint when="{show_error}"
+            box &meter {
+                role: "meter"
+                aria-valuetext: value_description
+            }
+            text_input &field {
+                aria-errormessage: "#hint"
+                aria-required: true
+            }
+            if (show_error) {
+                text &hint {
+                    value: "A value is required"
+                }
+            }
         }
         "##,
         &mut tree,
@@ -1114,7 +1405,10 @@ fn authored_value_text_and_error_message_update_and_clear_with_bindings_and_patc
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint("template Main { box id=meter role=meter; text_input id=field; }").unwrap(),
+        parse_blueprint(
+            r#"@fret(1); template Main { box &meter { role: "meter" } text_input &field }"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(tree.children(mounted.root()), &[meter, field]);

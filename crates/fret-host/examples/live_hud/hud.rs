@@ -484,16 +484,34 @@ fn panel_insets_keep_left_right_top_bottom_order() {
 fn authored_hud_motion_advances_and_returns_to_idle() -> Result<()> {
     let blueprint = fret_data::parse_blueprint(
         r#"
-        state finished #false
+        @fret(1)
+
+        action hud_repair() @host-action("hud.repair")
+        action hud_scan() @host-action("hud.scan")
+        state finished: Bool = false
         keyframes appear {
-            at 0 { opacity 0; }
-            at 0.5 { emit "hud.scan"; }
-            at 1 { opacity 1; }
+            from {
+                opacity: 0
+            }
+            50% {
+                emit hud_scan()
+            }
+            to {
+                opacity: 1
+            }
         }
-        style ".enter" { animation appear "120ms" linear; }
+        style (.enter) {
+            @animation(track: "appear", frames: "appear", duration: 120.0ms, curve: "linear")
+        }
         template PlayerHud {
-            box id=panel class=enter width=80 height=40 {
-                on "animation-end" { set "finished" "{true}"; emit "hud.repair"; }
+            box &panel {
+                class: "enter"
+                width: 80px
+                height: 40px
+                on animation-end => {
+                    set finished = true
+                    emit hud_repair()
+                }
             }
         }
         "#,

@@ -9,16 +9,42 @@ use smol_str::SmolStr;
 #[test]
 fn compositing_properties_cascade_and_bind_into_the_draw_list() {
     let source = parse_blueprint(
-        r##"
-        tokens { group-blend "multiply"; }
-        style ".mixed" { isolate-layer #true; blend-mode $group-blend; }
-        style ".mixed:hover" { isolate-layer #false; blend-mode "src-over"; }
-        template Main {
-            box width=20 height=20 bg="#ffffff"
-            box class=mixed width=20 height=20 bg="#000000" opacity=0.5
-            box width=20 height=20 bg="#ffffff" blend-mode="{mode}" isolate-layer="{isolated}"
+        r#"
+        @fret(1)
+
+        @tokens {
+            group-blend: "multiply"
         }
-    "##,
+        style (.mixed) {
+            isolate-layer: true
+            blend-mode: $(group-blend)
+        }
+        style (.mixed:hover) {
+            isolate-layer: false
+            blend-mode: "src-over"
+        }
+        template Main {
+            box {
+                width: 20px
+                height: 20px
+                bg: #ffffff
+            }
+            box {
+                class: "mixed"
+                width: 20px
+                height: 20px
+                bg: #000000
+                opacity: 0.5
+            }
+            box {
+                width: 20px
+                height: 20px
+                bg: #ffffff
+                blend-mode: mode
+                isolate-layer: isolated
+            }
+        }
+    "#,
     )
     .unwrap();
     let mut tree = UiTree::new();
