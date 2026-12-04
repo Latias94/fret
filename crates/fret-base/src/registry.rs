@@ -103,3 +103,51 @@ pub enum PartDelta {
         current: PartBinding,
     },
 }
+
+/// All built-in controls in the data-only authoring registry.
+pub fn builtin_descriptor_catalog()
+-> Result<fret_data::schema::DescriptorCatalog, fret_data::schema::DescriptorError> {
+    let mut catalog = fret_data::schema::DescriptorCatalog::default();
+    for tag in CONTROL_TAGS {
+        catalog.register(
+            tag.authoring_descriptor()
+                .expect("built-in control descriptor"),
+        )?;
+    }
+    Ok(catalog)
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    #[test]
+    fn builtin_catalog_is_valid() {
+        let catalog = super::builtin_descriptor_catalog().unwrap();
+        assert_eq!(catalog.iter().count(), super::CONTROL_TAGS.len());
+        for tag in super::CONTROL_TAGS {
+            catalog.validate_runtime(tag, "fret-base").unwrap();
+        }
+        use fret_data::schema::{BindingMode, PayloadDescriptor, Placement};
+        let palette = catalog.get("fret-base", "command_palette").unwrap();
+        assert!(
+            palette
+                .properties
+                .iter()
+                .find(|prop| prop.key == "open")
+                .unwrap()
+                .modes
+                .contains(&BindingMode::Write)
+        );
+        let tree = catalog.get("fret-base", "tree_view").unwrap();
+        assert!(
+            matches!(&tree.events.iter().find(|event| event.key == "rename").unwrap().payload, PayloadDescriptor::Value { kind, nullable: false, .. } if kind == "Object")
+        );
+        let dialog = catalog.get("fret-base", "alert_dialog").unwrap();
+        let safe = dialog
+            .parts
+            .iter()
+            .find(|part| part.id == "safe-action")
+            .unwrap();
+        assert_eq!(safe.placement, Placement::DescendantOf);
+        assert_eq!(safe.parent.as_deref(), Some("content"));
+    }
+}

@@ -27,6 +27,7 @@ use crate::{
 };
 
 const OPEN: ControlPortSpec = ControlPortSpec {
+    phase: fret_data::schema::PortPhase::Presence,
     name: "open",
     default_prop: Some("default-open"),
     request_action: Some("open-change"),

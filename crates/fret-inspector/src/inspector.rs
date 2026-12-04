@@ -746,6 +746,7 @@ fn coerce_value(kind: &FieldKind, current: &UiValue, next: UiValue) -> Option<Ui
     let kind = payload_kind(kind);
     let next = match (kind, next) {
         (K::Int { .. }, V::Str(text)) => V::I64(text.trim().parse().ok()?),
+        (K::UInt { .. }, V::Str(text)) => V::U64(text.trim().parse().ok()?),
         (K::Float { .. }, V::Str(text)) => V::F64(text.trim().parse().ok()?),
         (K::Float { .. }, V::I64(number)) => V::F64(number as f64),
         (K::Bool, V::Str(text)) => V::Bool(text.trim().parse().ok()?),
@@ -757,6 +758,9 @@ fn coerce_value(kind: &FieldKind, current: &UiValue, next: UiValue) -> Option<Ui
     };
     let valid = match (kind, &next) {
         (K::Int { min, max }, V::I64(value)) => {
+            min.is_none_or(|min| *value >= min) && max.is_none_or(|max| *value <= max)
+        }
+        (K::UInt { min, max }, V::U64(value)) => {
             min.is_none_or(|min| *value >= min) && max.is_none_or(|max| *value <= max)
         }
         (K::Float { min, max, .. }, V::F64(value)) => {
@@ -846,5 +850,36 @@ fn document_edit(field: &FieldSnapshot, changes: Vec<TargetEdit>) -> DocumentEdi
         label: field.meta.label.clone(),
         path: field.meta.path.clone(),
         changes,
+    }
+}
+
+#[cfg(test)]
+mod unsigned_tests {
+    use super::*;
+
+    #[test]
+    fn unsigned_fields_use_the_numeric_widget_and_preserve_bounds() {
+        let kind = FieldKind::UInt {
+            min: Some(1),
+            max: Some(u64::MAX - 1),
+        };
+        assert_eq!(crate::FieldKindId::of(&kind), crate::FieldKindId::Int);
+        assert_eq!(
+            coerce_value(
+                &kind,
+                &UiValue::Null,
+                (u64::MAX - 1).to_string().as_str().into()
+            ),
+            Some(UiValue::U64(u64::MAX - 1))
+        );
+        for invalid in [
+            "-1",
+            "0",
+            "1.5",
+            "18446744073709551615",
+            "18446744073709551616",
+        ] {
+            assert_eq!(coerce_value(&kind, &UiValue::Null, invalid.into()), None);
+        }
     }
 }

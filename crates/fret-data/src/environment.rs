@@ -49,6 +49,7 @@ pub struct SurfaceEnvironment {
     pub color_scheme: Option<ColorScheme>,
     pub high_contrast: bool,
     pub reduced_transparency: bool,
+    pub reduced_motion: Option<bool>,
     /// Accessible text size multiplier, independent of DPI and UI zoom.
     pub font_scale: f32,
     pub breakpoints: Breakpoints,
@@ -90,6 +91,7 @@ impl SurfaceEnvironment {
             color_scheme: None,
             high_contrast: false,
             reduced_transparency: false,
+            reduced_motion: None,
             font_scale: 1.0,
             breakpoints: Breakpoints::default(),
         }

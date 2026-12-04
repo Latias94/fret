@@ -288,6 +288,7 @@ fn attribute_eq(value: &UiValue, expected: &str) -> bool {
         UiValue::Str(text) => text.as_ref() == expected,
         UiValue::Bool(flag) => expected.parse::<bool>() == Ok(*flag),
         UiValue::I64(number) => expected.parse::<i64>() == Ok(*number),
+        UiValue::U64(number) => expected.parse::<u64>() == Ok(*number),
         UiValue::F64(number) => expected.parse::<f64>() == Ok(*number),
         _ => false,
     }

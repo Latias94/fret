@@ -502,10 +502,12 @@ impl PropertyValue {
             Self::Bound(BindingExpr::Expr(expr)) => expr.source_path(),
             _ => None,
         };
-        pub(super) fn evaluate(&self, store: &mut DataStore, limit: Option<usize>) -> UiValue = match self {
-            Self::Literal(value) => value.clone(),
-            Self::Bound(expr) => store.evaluate_binding(expr, limit.unwrap_or(usize::MAX)).unwrap_or(Null),
-            Self::Declaration(..) => Null,
+        pub(super) fn evaluate(&self, store: &mut DataStore, limit: Option<usize>) -> UiValue =
+            self.try_evaluate(store, limit).unwrap_or(Null);
+        pub(super) fn try_evaluate(&self, store: &mut DataStore, limit: Option<usize>) -> std::result::Result<UiValue, crate::expr::EvalError> = match self {
+            Self::Literal(value) => Ok(value.clone()),
+            Self::Bound(expr) => store.evaluate_binding(expr, limit.unwrap_or(usize::MAX)),
+            Self::Declaration(..) => Ok(Null),
         };
         fn resolve(&self, store: &mut DataStore, defer: bool, seed: Option<UiValue>, inputs: (usize, NodeMetrics)) -> Resolved = match self {
             Self::Literal(value) => (value.clone(), defer.then(|| Expr::literal(value.clone()).into())),
@@ -1060,6 +1062,8 @@ fn refresh_node_with_origin(
 ) {
     let tag = node.tag.as_str();
     let spec = program.custom_tag(tag);
+    let presence = node.presence;
+    store.mount_changes_mut(mount).set_presence(id, presence);
     let mut kind = spec
         .and_then(|spec| spec.default_kind)
         .map_or_else(|| kind(tag, node.button_container), |make| make());
@@ -1173,7 +1177,7 @@ fn refresh_node_with_origin(
         .chain(quad_properties)
         .map(|(name, prop, seed)| {
             if frozen
-                && name != "open"
+                && Some(name) != presence.map(|presence| presence.primary)
                 && let PropertyValue::Bound(expr) = prop
                 && let Some(value) = store
                     .mount_changes(mount)

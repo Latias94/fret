@@ -90,6 +90,7 @@ pub(super) struct EventConfig {
     pub(super) actions: EventActions,
     pub(super) confirmation: bool,
     pub(super) argument: Option<UiValue>,
+    pub(super) invalid_argument: bool,
 }
 
 impl EventConfig {
@@ -105,8 +106,8 @@ impl EventConfig {
             if !event_property(name) {
                 continue;
             }
-            let value = value.evaluate(store, limit);
             if let Some(event) = name.strip_prefix("on-") {
+                let value = value.evaluate(store, limit);
                 let event = EventKind::named(event);
                 config.actions.retain(|(old, _)| *old != event);
                 match program.resolve_action(store, &value, span.unwrap_or_default()) {
@@ -118,7 +119,10 @@ impl EventConfig {
                     _ => {}
                 }
             } else {
-                config.argument = (value != UiValue::Null).then_some(value);
+                match value.try_evaluate(store, limit) {
+                    Ok(value) => config.argument = Some(value),
+                    Err(_) => config.invalid_argument = true,
+                }
             }
         }
         Ok(config)
@@ -477,7 +481,6 @@ pub(super) fn layer_property(name: &str) -> bool {
             | "hide-when-detached"
             | "scrim-color"
             | "backdrop-blur"
-            | "open"
             | "dismiss-on-escape"
             | "dismiss-on-backdrop"
             | "dismiss-on-blur"
@@ -503,6 +506,7 @@ impl LayerRequest {
         id: NodeId,
         values: &ActiveProps,
         links: Option<&LinkIndex>,
+        presence: Option<&str>,
     ) -> Option<Self> {
         let value = |name| find_prop(values, name);
         let kind = match value("layer")?.as_str()? {
@@ -514,7 +518,10 @@ impl LayerRequest {
             "tooltip" => LayerKind::Tooltip,
             _ => return None,
         };
-        if value("open").is_some_and(|value| *value != UiValue::Bool(true)) {
+        if presence
+            .and_then(value)
+            .is_some_and(|value| *value != UiValue::Bool(true))
+        {
             return Some(Self::Parked);
         }
         let anchor = links.and_then(|index| index.resolve(tree, id, value("anchor")));

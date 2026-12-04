@@ -211,7 +211,8 @@ impl DataStore {
         let mismatch = if let Some(expected) = declared {
             (!self.accepts(path, actual)).then_some(expected)
         } else if self.vector_projection(path).is_some() {
-            (!matches!(actual, ValueKind::I64 | ValueKind::F64)).then_some(ValueKind::F64)
+            (!matches!(actual, ValueKind::I64 | ValueKind::U64 | ValueKind::F64))
+                .then_some(ValueKind::F64)
         } else {
             self.path_kind(path).filter(|&expected| expected != actual)
         };

@@ -155,6 +155,7 @@ impl UiTree {
     /// The primary seat retains its system focus.
     pub fn disconnect_gamepad_seat(&mut self, seat: SeatId) {
         self.forget_gamepad_axes(seat);
+        self.retire_input_seat(seat);
         if seat == SeatId::PRIMARY {
             self.focus.seats.primary.gamepad_glyphs = None;
             if self.active_input_device() == ActiveInputDevice::Gamepad {

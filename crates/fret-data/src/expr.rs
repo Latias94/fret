@@ -6,7 +6,7 @@ use crate::{
     value::{PathId, UiValue, ValueKey, ValueKind, ValueSlots, value_at},
 };
 use CompiledExpr::{Direct, Format, Localize, StackOps};
-use UiValue::{Bool, F64, I64, Null, Str};
+use UiValue::{Bool, F64, I64, Null, Str, U64};
 use ops::{ExprOp, ExprOp::*, number, truthy};
 use parser::{Mode, Parser};
 use rustc_hash::FxHashMap;
@@ -233,6 +233,22 @@ impl CompiledExpr {
         /// Evaluates against dense path slots. Missing paths and invalid operations yield `Null`.
         pub fn evaluate(&self, values: &[UiValue], localizer: Option<&dyn Localizer>, scratch: &mut EvalScratch,
             previous: Option<&UiValue>) -> UiValue = self.evaluate_limited(ValueSlots::dense(values), localizer, scratch, previous, usize::MAX).unwrap_or(Null);
+    }
+
+    /// Evaluates the expression and reports failed checked numeric conversions.
+    pub fn try_evaluate(
+        &self,
+        values: &[UiValue],
+        localizer: Option<&dyn Localizer>,
+        scratch: &mut EvalScratch,
+    ) -> Result<UiValue, EvalError> {
+        self.evaluate_limited(
+            ValueSlots::dense(values),
+            localizer,
+            scratch,
+            None,
+            usize::MAX,
+        )
     }
 
     /// Compiles one expression using declaration-aware paths.
@@ -590,21 +606,21 @@ impl CompiledExpr {
             | [Literal(value), Path(id), Eq | Ne, tail @ ..]
                 if tail.is_empty() || selects(ops, *id) =>
             {
-                Some((*id, ValueKey::try_from(value).ok()?))
+                Some((*id, ValueKey::selector_key(value).ok()?))
             }
             _ => None,
         }
     }
     accessors! {
         pub(crate) fn evaluate_limited(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
-            scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> =
+            scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, EvalError> =
             self.evaluate_with_metrics(values, localizer, scratch, previous, (max_bytes, NodeMetrics::default()));
         pub(crate) fn evaluate_with_metrics(&self, values: ValueSlots<'_>, localizer: Option<&dyn Localizer>,
-            scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, fmt::Error> = {
+            scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, EvalError> = {
             let value = scratch.eval(self, &EvalInputs { values, localizer, previous, max_bytes, metrics }, None);
             if value.is_err() { scratch.text.clear(); scratch.stack.clear(); }
             let value = value?;
-            if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(fmt::Error); }
+            if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(EvalError::StringLimit); }
             Ok(value)
         };
     }
@@ -635,6 +651,20 @@ struct EvalInputs<'a> {
     max_bytes: usize,
     metrics: NodeMetrics,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EvalError {
+    #[error("expression exceeded the string byte limit")]
+    StringLimit,
+    #[error("unsigned operand cannot be represented exactly as binary64")]
+    InexactUnsigned,
+}
+
+impl From<fmt::Error> for EvalError {
+    fn from(_: fmt::Error) -> Self {
+        Self::StringLimit
+    }
+}
 struct BoundedText<'a> {
     text: &'a mut String,
     end: usize,
@@ -655,7 +685,7 @@ impl EvalScratch {
         expr: &CompiledExpr,
         inputs: &EvalInputs<'_>,
         append_end: Option<usize>,
-    ) -> Result<UiValue, fmt::Error> {
+    ) -> Result<UiValue, EvalError> {
         let text_base = self.text.len();
         let end = append_end.unwrap_or(text_base.saturating_add(inputs.max_bytes));
         match expr {
@@ -682,7 +712,7 @@ impl EvalScratch {
                             .as_str()
                             .is_some_and(|text| text.len() > inputs.max_bytes)
                     }) {
-                        return Err(fmt::Error);
+                        return Err(EvalError::StringLimit);
                     }
                     self.localized.clear();
                     let (values, extra) = values.split_at(args.program.names.len());
@@ -755,13 +785,13 @@ impl EvalScratch {
         op: &'source ExprOp,
         inputs: &EvalInputs<'source>,
         append_end: Option<usize>,
-    ) -> Result<Cow<'source, UiValue>, fmt::Error> {
+    ) -> Result<Cow<'source, UiValue>, EvalError> {
         Ok(match op {
             Path(path) => Cow::Borrowed(value_at(inputs.values, *path)),
             Metric(metric) => Cow::Owned(metric.value(inputs.metrics)),
             Literal(value) => Cow::Borrowed(value),
             Nested(expr) => Cow::Owned(self.eval(expr, inputs, append_end)?),
-            _ => return Err(fmt::Error),
+            _ => return Err(EvalError::StringLimit),
         })
     }
 
@@ -770,7 +800,7 @@ impl EvalScratch {
         ops: &[ExprOp],
         inputs: &EvalInputs<'_>,
         end: usize,
-    ) -> fmt::Result {
+    ) -> Result<(), EvalError> {
         let mut segments = ops.iter();
         while let Some(segment) = segments.next() {
             let (op, precision) = match segment {
@@ -790,6 +820,10 @@ impl EvalScratch {
                     write!(out, "{value}.{:0>precision$}", "")
                 }
                 (I64(value), _) => write!(out, "{value}"),
+                (U64(value), Some(precision)) if precision != 0 => {
+                    write!(out, "{value}.{:0>precision$}", "")
+                }
+                (U64(value), _) => write!(out, "{value}"),
                 (F64(value), Some(precision)) => write!(out, "{value:.precision$}"),
                 (F64(value), None) => write!(out, "{value}"),
                 (Str(value), None) => out.write_str(value),
@@ -800,7 +834,7 @@ impl EvalScratch {
         Ok(())
     }
 
-    fn run(&mut self, ops: &[ExprOp], inputs: &EvalInputs<'_>) -> fmt::Result {
+    fn run(&mut self, ops: &[ExprOp], inputs: &EvalInputs<'_>) -> Result<(), EvalError> {
         let mut cursor = 0;
         while let Some(op) = ops.get(cursor) {
             cursor += 1;
@@ -829,6 +863,9 @@ impl EvalScratch {
                 Nested(expr) => self.eval(expr, inputs, None)?,
                 op => {
                     let start = self.stack.len() - op.arity();
+                    if op.inexact_unsigned_operand(&self.stack[start..]) {
+                        return Err(EvalError::InexactUnsigned);
+                    }
                     let value = op.evaluate(&self.stack[start..]);
                     self.stack.truncate(start);
                     value

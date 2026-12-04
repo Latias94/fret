@@ -749,8 +749,7 @@ impl CompiledModule {
         };
         pub(super) fn theme(&self, name: &str, span: Span) -> Result<&Theme> = self.themes.get(name)
             .ok_or_else(|| invalid(span, format!("unknown theme `{name}`")));
-        pub(super) fn custom_tag(&self, tag: &str) -> Option<CustomTagSpec> = self.custom_tags.iter()
-            .copied().find(|spec| spec.tag == tag);
+        pub(super) fn custom_tag(&self, tag: &str) -> Option<CustomTagSpec> = crate::schema::registered_tag(&self.custom_tags, tag).copied();
         pub(super) fn has_checked_scope(&self, tag: &str) -> bool =
             self.custom_tag(tag).is_some_and(|spec| spec.checked_scope);
         pub(super) fn for_source<'a>(&'a self, node: &'a Node) -> Option<(&'a str, &'a str)> = {
@@ -1401,6 +1400,11 @@ impl Expansion<'_> {
     }
     accessors! {
         fn intern(&mut self, scoped: bool, path: &str, origin: PathOrigin, span: Span) -> Checked<PathId> = {
+            if let Some(id) = self.store.scoped_projection_path(path) {
+                if let Some(sandbox) = &self.program.sandbox { sandbox.access(self.store, path, origin, false, span)?; }
+                return Ok(id);
+            }
+            if path.starts_with("$input.") { return Err(invalid(span, format!("unbound input projection `{path}`")).into()); }
             if crate::environment::NAMES.contains(&path) {
                 if let Some(sandbox) = &self.program.sandbox { sandbox.access(self.store, path, origin, false, span)?; }
                 let (tree, surface) = self.surface;
@@ -1615,6 +1619,7 @@ impl Expansion<'_> {
                 row_key.filter(|_| !flow).map(|key| match key {
                     ValueKey::Str(text) => text.as_ref().into(),
                     ValueKey::I64(value) => format_smolstr!("{value}"),
+                    ValueKey::U64(value) => format_smolstr!("{value}"),
                     _ => format_smolstr!("{key:?}"),
                 })
             });
@@ -2184,7 +2189,7 @@ impl Expansion<'_> {
                     "cannot bind to a computed loop variable or other non-writable scoped value",
                 )?;
                 self.check_write(path, entry.span)?;
-                let commit = if prop == "open" {
+                let commit = if spec.and_then(|spec| spec.presence_property()) == Some(prop) {
                     fret_core::CommitPolicy::Change
                 } else {
                     commit
@@ -2251,6 +2256,50 @@ impl Expansion<'_> {
         let rules = self.style_properties(&node.tag, node.span.file_id, &style, None)?;
         let event = EventConfig::read(self.program, self.store, &props, max_string_bytes, true)?;
         let handlers = self.element_handlers(scope, component, node, &props)?;
+        let presence = spec
+            .and_then(|tag| {
+                let port = tag
+                    .ports()
+                    .iter()
+                    .find(|port| port.phase == crate::schema::PortPhase::Presence)?;
+                Some(super::PresenceProperties {
+                    primary: port.name,
+                    default: port.default_prop,
+                })
+            })
+            .or_else(|| {
+                (spec.is_none()
+                    && props
+                        .iter()
+                        .chain(&rules.props)
+                        .any(|Property(name, ..)| name == "layer"))
+                .then_some(super::PresenceProperties {
+                    primary: "open",
+                    default: None,
+                })
+            });
+        if let Some(presence) = presence {
+            for Property(_, value, span) in
+                rules
+                    .props
+                    .iter()
+                    .chain(&props)
+                    .filter(|Property(key, ..)| {
+                        key == presence.primary || Some(key.as_str()) == presence.default
+                    })
+            {
+                if !matches!(value, PropertyValue::Bound(BindingExpr::Direct(path)) if !self.store.is_initialized(*path))
+                {
+                    span.unwrap_or(node.span).ensure(
+                        value
+                            .evaluate(self.store, max_string_bytes)
+                            .as_bool()
+                            .is_some(),
+                        "presence port requires a non-null boolean",
+                    )?;
+                }
+            }
+        }
         if sandbox.is_some() {
             self.check_edge_bindings(rules.props.iter().chain(&props))?;
         }
@@ -2261,17 +2310,18 @@ impl Expansion<'_> {
                 .props
                 .iter()
                 .chain(&props)
-                .map(|Property(_, value, span)| match value {
-                    PropertyValue::Bound(expr) => self
-                        .store
-                        .evaluate_binding(expr, max_string_bytes.unwrap_or(usize::MAX))
-                        .map(Some)
-                        .map_err(|_| {
-                            SandboxLimit::StringBytes.issue(
-                                max_string_bytes.unwrap_or(usize::MAX),
-                                span.unwrap_or_default(),
-                            )
-                        }),
+                .map(|Property(name, value, span)| match value {
+                    PropertyValue::Bound(expr) if !super::configuration::event_property(name) => {
+                        self.store
+                            .evaluate_binding(expr, max_string_bytes.unwrap_or(usize::MAX))
+                            .map(Some)
+                            .map_err(|_| {
+                                SandboxLimit::StringBytes.issue(
+                                    max_string_bytes.unwrap_or(usize::MAX),
+                                    span.unwrap_or_default(),
+                                )
+                            })
+                    }
                     _ => Ok(None),
                 })
                 .collect::<Checked<_>>()?
@@ -2304,6 +2354,7 @@ impl Expansion<'_> {
                 max_string_bytes,
                 writes,
                 event,
+                presence,
                 button_container: node.tag == "button"
                     && node.children.iter().any(projected_content),
                 host_container: node.tag == "host_slot" || spec.is_some(),
@@ -2394,10 +2445,27 @@ impl Expansion<'_> {
                 Handler::append(&mut handlers, kind, ops);
             }
         }
+        let arg = props.iter().find(|Property(name, ..)| name == "arg");
+        let dynamic_arg = arg.is_some_and(|Property(_, value, _)| {
+            self.program.sandbox.is_some() && matches!(value, PropertyValue::Bound(_))
+                || self.store.reads_mount_input(&handler_value(value))
+        });
+        for Property(name, value, _) in props {
+            if let Some(event) = name.strip_prefix("on-")
+                && (dynamic_arg || self.store.reads_mount_input(&handler_value(value)))
+            {
+                let event = fret_core::EventKind::named(event);
+                if !handlers.iter().any(|handler| handler.event == event) {
+                    handlers.push(Handler {
+                        event,
+                        blocks: SmallVec::new(),
+                    });
+                }
+            }
+        }
         if handlers.is_empty() {
             return Ok(None);
         }
-        let arg = props.iter().find(|Property(name, ..)| name == "arg");
         let limits = self
             .program
             .sandbox

@@ -21,7 +21,7 @@ accessors! {
     pub(crate) fn value_at(values: ValueSlots<'_>, path: PathId) -> &UiValue =
         values.get(path).unwrap_or(&UiValue::Null);
     pub(crate) fn is_system_token(path: &str) -> bool =
-        path == INPUT_DEVICE_PATH || path.starts_with("$env.") || path.starts_with("$locale.");
+        path == INPUT_DEVICE_PATH || path.starts_with("$input.") || path.starts_with("$env.") || path.starts_with("$locale.");
     pub(crate) fn token_path(path: &str) -> bool = path.starts_with('$') || path == INPUT_DEVICE_PATH;
     pub(crate) fn is_asset_path(path: &str) -> bool = path.starts_with("$asset::");
 }
@@ -78,7 +78,7 @@ data_records! {
     /// Visibility in declarative expressions and data inspection.
     [Clone, Copy, PartialEq, Eq, Default] pub enum PathPrivacy { #[default] Public, Secret }
     /// A value with stable equality and hashing for selectors and keyed rows.
-    [Clone, PartialEq, Eq, Hash] pub enum ValueKey { Null, Bool(bool), I64(i64), Str(Arc<str>), Texture(TextureId) }
+    [Clone, PartialEq, Eq, Hash] pub enum ValueKey { Null, Bool(bool), I64(i64), U64(u64), Str(Arc<str>), Texture(TextureId) }
 }
 impl PathInterner {
     pub fn intern(&mut self, path: &str) -> PathId {
@@ -239,6 +239,7 @@ pub(crate) fn value_is_finite(value: &UiValue) -> bool {
             UiValue::Null
             | UiValue::Bool(_)
             | UiValue::I64(_)
+            | UiValue::U64(_)
             | UiValue::Str(_)
             | UiValue::Texture(_) => true,
         };
@@ -374,7 +375,7 @@ macro_rules! value_kinds {
     };
 }
 value_kinds!(
-    Null => "null", Bool => "bool", I64 => "int" | "i32" | "i64", F64 => "float" | "f32" | "f64",
+    Null => "null", Bool => "bool", I64 => "int" | "i32" | "i64", U64 => "u64" | "usize", F64 => "float" | "f32" | "f64",
     Vec2 => "vec2", Vec3 => "vec3", Vec4 => "vec4", Color => "color", Length => "length",
     Str => "string" | "str", Texture => "texture", List => "list", Object => "object",
 );
@@ -495,10 +496,10 @@ macro_rules! unsigned_codecs {
     ($($ty:ty),+) => {$ (
         impl private::Sealed for $ty {}
         impl UiValueCodec for $ty {
-            const KIND: ValueKind = ValueKind::I64;
+            const KIND: ValueKind = ValueKind::U64;
             type Borrowed<'a> = Self;
-            fn encode(self) -> Option<UiValue> { i64::try_from(self).ok().map(UiValue::I64) }
-            fn decode(value: &UiValue) -> Option<Self> { Self::try_from(value.as_i64()?).ok() }
+            fn encode(self) -> Option<UiValue> { u64::try_from(self).ok().map(UiValue::U64) }
+            fn decode(value: &UiValue) -> Option<Self> { Self::try_from(value.as_u64()?).ok() }
             fn borrow(value: &UiValue) -> Option<Self::Borrowed<'_>> { Self::decode(value) }
         }
     )+};
@@ -517,6 +518,7 @@ impl TryFrom<&UiValue> for ValueKey {
             UiValue::Null => Self::Null,
             UiValue::Bool(value) => Self::Bool(*value),
             UiValue::I64(value) => Self::I64(*value),
+            UiValue::U64(value) => Self::U64(*value),
             UiValue::F64(value) if value.fract() == 0.0 && I64_RANGE.contains(value) => {
                 Self::I64(*value as i64)
             }
@@ -524,5 +526,19 @@ impl TryFrom<&UiValue> for ValueKey {
             UiValue::Texture(value) => Self::Texture(*value),
             _ => return Err(ValueKeyError(value.into())),
         })
+    }
+}
+
+impl ValueKey {
+    pub(crate) fn selector_key(value: &UiValue) -> Result<Self, ValueKeyError> {
+        match value {
+            UiValue::U64(value) => Ok(i64::try_from(*value).map_or(Self::U64(*value), Self::I64)),
+            UiValue::F64(value)
+                if (9223372036854775808.0..18446744073709551616.0).contains(value) =>
+            {
+                Ok(Self::U64(*value as u64))
+            }
+            _ => Self::try_from(value),
+        }
     }
 }

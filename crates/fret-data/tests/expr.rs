@@ -385,6 +385,25 @@ fn infers_arithmetic_and_nested_branch_result_kinds() {
 }
 
 #[test]
+fn mixed_unsigned_arithmetic_requires_exact_float_conversion() {
+    use fret_data::expr::EvalError;
+    let expr = expression("a + 0.5");
+    assert_eq!(
+        expr.static_kind(|_| Some(ValueKind::U64)),
+        Some(ValueKind::F64)
+    );
+    let eval = |number| {
+        expr.try_evaluate(
+            &[UiValue::Null, UiValue::U64(number)],
+            None,
+            &mut EvalScratch::default(),
+        )
+    };
+    assert_eq!(eval(5), Ok(UiValue::F64(5.5)));
+    assert_eq!(eval(u64::MAX), Err(EvalError::InexactUnsigned));
+}
+
+#[test]
 fn static_param_validation_uses_arithmetic_and_branch_inference() {
     for value in ["count / 2", "count > 0 ? count + 0.5 : count * 1.0"] {
         let source = format!(
@@ -1055,4 +1074,25 @@ fn ten_thousand_row_selector_dirties_only_the_previous_and_next_row() {
     assert!(tree.dirty_nodes().contains(&rows[12]));
     assert_eq!(tree.style(rows[11]).unwrap().background, Color::BLACK);
     assert_eq!(tree.style(rows[12]).unwrap().background, Color::WHITE);
+}
+
+#[test]
+fn unsigned_arithmetic_and_comparison_preserve_adjacent_large_values() {
+    let values = [
+        UiValue::Null,
+        UiValue::U64(u64::MAX),
+        UiValue::U64(u64::MAX - 1),
+    ];
+    for (source, expected) in [
+        ("a == b", UiValue::Bool(false)),
+        ("a > b", UiValue::Bool(true)),
+        ("a - b", UiValue::U64(1)),
+        ("a + 1", UiValue::Null),
+        ("b + 1", UiValue::U64(u64::MAX)),
+        ("a == -1", UiValue::Bool(false)),
+        ("a - b == 1", UiValue::Bool(true)),
+        ("a > 9223372036854775808", UiValue::Bool(true)),
+    ] {
+        assert_eq!(evaluate(&expression(source), &values), expected, "{source}");
+    }
 }

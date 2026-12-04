@@ -95,7 +95,7 @@ records! {
         Px(f32), Percent(f32), Vw(f32), Vh(f32), Vmin(f32), Vmax(f32), Rem(f32), SafeInset(SafeEdge, f32),
         MinContent, MaxContent, Calc(CalcId),
     }
-    #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     pub enum SafeEdge { Top, Right, Bottom, Left, InlineStart, InlineEnd, }
     #[derive(Clone, Copy, PartialEq)]
     pub struct ViewportMetrics {

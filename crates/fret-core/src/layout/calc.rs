@@ -8,7 +8,7 @@ use super::{Direction, Length, UnitFlags, ViewportMetrics};
 use crate::NodeId;
 
 /// An expression index local to the [`crate::NodeStyle`] that created it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct CalcId(u32);
 
 /// The expression table owned by an authored style. Use `NodeStyle::apply_property` to add lengths.

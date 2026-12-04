@@ -9,7 +9,7 @@ pub use snapshot::DataSnapshot;
 use crate::{
     SourceSpan,
     environment::{NAMES as SURFACE_ENV_NAMES, SurfaceEnvironment},
-    expr::{CompiledExpr as Expr, EvalScratch, NodeMetrics, PathAccess, VectorChannel},
+    expr::{CompiledExpr as Expr, EvalError, EvalScratch, NodeMetrics, PathAccess, VectorChannel},
     i18n::Localizer,
     macros::{accessors, data_records},
     patch::{MountChanges, events::RegisteredEvents, valid_compositing_binding},
@@ -25,7 +25,9 @@ use crate::{
 use UiValue::{Bool, I64, Null, Str};
 use fret_core::{
     ActionInterner, EditMode, EditPhase, NodeId, NodeKind, PseudoState, RemovalCursor, SeatId,
-    TransactionId, TreeId, UiAction, UiTree, layout::Direction,
+    TransactionId, TreeId, UiAction, UiTree,
+    input::{AuthoredInputRoute, InputRoleBinding},
+    layout::Direction,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
@@ -85,6 +87,7 @@ impl FlushStats {
 
 struct MountRuntime {
     tree: TreeId,
+    input: Option<MountInput>,
     namespace: MountId,
     pooled: bool,
     sources: MountSources,
@@ -149,13 +152,13 @@ data_records! {
     [Clone, Default] struct PathState {
         computed: Option<Arc<Computed>>, revision: u64, rank: u32, origin: PathOrigin,
         initialized: bool, queued: bool, secret: Option<UiValue>, extern_refs: Option<(Extern, u32)>, local_kind: Option<LocalKind>,
-        state_default: Option<Arc<Expr>>, state_edited: bool,
+        state_default: Option<Arc<Expr>>, state_edited: bool, input_generation: u64,
     }
     [] struct Binding {
         node: NodeId, prop: SmolStr, expr: BindingExpr, selector: Option<(PathId, ValueKey)>,
         // Reverse indices in the same order as the expression's static dependencies.
         readers: SmallVec<[usize; 2]>,
-        previous: Option<UiValue>, pending: Option<Refresh>, owner: MountToken,
+        previous: Option<UiValue>, pending: Option<Refresh>, owner: MountToken, is_presence: bool,
     }
     [Default] struct BindingReaders { direct: Readers, selectors: FxHashMap<ValueKey, Readers> }
     [] struct TreeSubscriptions {
@@ -171,7 +174,7 @@ data_records! {
         delivered: SmallVec<[(SmolStr, u8); 2]>,
     }
     [Clone, Default] struct Environment {
-        locale_revision: Option<Option<u64>>, language: Option<(Direction, Option<SmolStr>)>, latest_input: [u64; 2],
+        locale_revision: Option<Option<u64>>, language: Option<(Direction, Option<SmolStr>)>,
         system_locale: Option<(Direction, SmolStr)>,
     }
 }
@@ -222,6 +225,7 @@ pub(crate) enum StagedEvalError {
     HostReadAfterWrite,
     StringLimit(usize),
     NonFinite,
+    InexactUnsigned,
 }
 
 impl RowProjection {
@@ -249,7 +253,6 @@ struct Journal {
     topology: Option<Topology>,
     work: Work,
     environment: Environment,
-    input: Option<InputObservation>,
     projected: FxHashSet<PathId>,
 }
 new_key_type! { struct BindingId; }
@@ -309,15 +312,13 @@ impl BindingExpr {
     }
 }
 
-struct TreeInput {
-    stamps: [u64; 2],
-    lifetime: RemovalCursor,
-}
-
-struct InputObservation {
-    tree: TreeId,
-    stamps: [u64; 2],
-    lifetime: Option<RemovalCursor>,
+struct MountInput {
+    surface: NodeId,
+    surface_generation: Arc<AtomicU64>,
+    seat: SeatId,
+    device: PathId,
+    motion: PathId,
+    roles: Vec<(SmolStr, Arc<InputRoleBinding>, PathId)>,
 }
 
 struct LocalEdit {
@@ -434,12 +435,12 @@ impl Subscriptions {
             if let Some(readers) = self.paths.get(&path) {
                 for &(id, _) in &readers.direct { self.bindings[id].enqueue(id, &mut self.work, Forced); }
                 if !readers.selectors.is_empty() {
-                    self.selected_before.entry(path).or_insert_with(|| old.and_then(|value| ValueKey::try_from(value).ok()));
+                    self.selected_before.entry(path).or_insert_with(|| old.and_then(|value| ValueKey::selector_key(value).ok()));
                 }
             }
         };
         fn select(&mut self, path: PathId, before: Option<ValueKey>, value: &UiValue) -> () = {
-            let after = ValueKey::try_from(value).ok();
+            let after = ValueKey::selector_key(value).ok();
             if before != after && let Some(readers) = self.paths.get(&path) {
                 for key in [before, after].into_iter().flatten() {
                     for &(id, _) in readers.selectors.get(&key).into_iter().flatten() {
@@ -466,7 +467,7 @@ impl Subscriptions {
                 binding.previous = Some(value);
             } else if binding.previous.is_none() { binding.enqueue(id, &mut self.work, Forced); }
         };
-        fn insert(&mut self, node: NodeId, owner: MountToken, (prop, expr, seed): BindingInput, values: ValueSlots<'_>) -> Option<BindingId> = {
+        fn insert(&mut self, node: NodeId, owner: MountToken, (prop, expr, seed): BindingInput, values: ValueSlots<'_>, is_presence: bool) -> Option<BindingId> = {
             expr.dependencies().all(|path| values.get(path).is_some()).then_some(())?;
             let id = self.bindings.insert(Binding {
                 node,
@@ -477,6 +478,7 @@ impl Subscriptions {
                 previous: None,
                 pending: None,
                 owner,
+                is_presence,
             });
             let binding = &mut self.bindings[id];
             binding.readers = binding
@@ -606,7 +608,6 @@ pub struct DataStore {
     value_revision: u64,
     state: StoreState,
     trees: FxHashMap<TreeId, TreeSubscriptions>,
-    input_stamps: FxHashMap<TreeId, TreeInput>,
     surface_env: BTreeMap<(TreeId, NodeId), PublishedSurfaceEnvironment>,
     surface_removals: FxHashMap<TreeId, SurfaceRemovals>,
     local_edits: FxHashMap<PathId, LocalEdit>,
@@ -622,7 +623,7 @@ pub struct DataStore {
 impl Default for DataStore {
     accessors! {
         fn default() -> Self = Self {
-            id: StoreId(next_id()), value_revision: 0, trees: FxHashMap::default(), input_stamps: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
+            id: StoreId(next_id()), value_revision: 0, trees: FxHashMap::default(), surface_env: BTreeMap::new(), surface_removals: FxHashMap::default(), scratch: EvalScratch::default(),
             journal: None, mounts: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
@@ -672,6 +673,275 @@ impl DataStore {
 
     pub const INSPECT_COLLECTION_LIMIT: usize = 50;
 
+    pub(crate) fn register_mount_input(
+        &mut self,
+        tree: &UiTree,
+        token: MountToken,
+        surface: NodeId,
+        seat: SeatId,
+        roles: &[(SmolStr, SeatId)],
+    ) {
+        if self
+            .mounts
+            .get(&token)
+            .is_none_or(|mount| mount.input.is_some())
+        {
+            return;
+        }
+        let device_value = |seat| Str(tree.input_device_on(surface, seat).as_str().into());
+        let reduced_motion = self.surface_reduced_motion(tree, surface);
+        let mut allocate = |value| {
+            let (path, index) = self.state.interner.insert_anonymous();
+            self.init_path_slot(
+                path,
+                index,
+                PathState {
+                    origin: Token,
+                    initialized: true,
+                    ..Default::default()
+                },
+                value,
+            );
+            self.mounts
+                .get_mut(&token)
+                .expect("active mount")
+                .owned_paths
+                .insert(path);
+            path
+        };
+        let device = allocate(device_value(seat));
+        let motion = allocate(Bool(reduced_motion));
+        let roles = roles
+            .iter()
+            .map(|(role, seat)| {
+                (
+                    role.clone(),
+                    Arc::new(InputRoleBinding::new(*seat)),
+                    allocate(device_value(*seat)),
+                )
+            })
+            .collect();
+        self.mounts.get_mut(&token).expect("active mount").input = Some(MountInput {
+            surface,
+            surface_generation: Arc::default(),
+            seat,
+            device,
+            motion,
+            roles,
+        });
+    }
+
+    pub(crate) fn set_mount_input_surface(
+        &mut self,
+        tree: &UiTree,
+        token: MountToken,
+        surface: NodeId,
+    ) {
+        let Some(input) = self
+            .mounts
+            .get_mut(&token)
+            .and_then(|mount| mount.input.as_mut())
+        else {
+            return;
+        };
+        if input.surface == surface {
+            return;
+        }
+        input.surface = surface;
+        input.surface_generation.fetch_add(1, Ordering::Relaxed);
+        let routes: SmallVec<[_; 4]> = std::iter::once((input.device, input.seat))
+            .chain(
+                input
+                    .roles
+                    .iter()
+                    .map(|(_, role, path)| (*path, role.seat())),
+            )
+            .collect();
+        let motion = input.motion;
+        for (path, seat) in routes {
+            self.update_input_binding(tree, surface, seat, path, true);
+        }
+        self.set_source(motion, Bool(self.surface_reduced_motion(tree, surface)));
+    }
+
+    fn surface_reduced_motion(&self, tree: &UiTree, surface: NodeId) -> bool {
+        self.surface_env
+            .get(&(tree.id(), surface))
+            .and_then(|env| env.last?.reduced_motion)
+            .unwrap_or_else(|| tree.reduced_motion())
+    }
+
+    pub(crate) fn has_input_role(&self, token: MountToken, name: &str) -> bool {
+        self.mounts
+            .get(&token)
+            .and_then(|mount| mount.input.as_ref())
+            .is_some_and(|input| input.roles.iter().any(|(role, _, _)| role == name))
+    }
+
+    pub(crate) fn set_mount_input_seat(&mut self, tree: &UiTree, token: MountToken, seat: SeatId) {
+        if let Some(input) = self
+            .mounts
+            .get_mut(&token)
+            .and_then(|mount| mount.input.as_mut())
+        {
+            let changed = input.seat != seat;
+            input.seat = seat;
+            let path = input.device;
+            let surface = input.surface;
+            self.update_input_binding(tree, surface, seat, path, changed);
+        }
+    }
+
+    pub(crate) fn reads_mount_input(&self, expr: &Expr) -> bool {
+        self.journal.as_ref().is_some_and(|journal| {
+            self.authored_input_route(journal.mount, std::iter::once(expr))
+                .is_some()
+        })
+    }
+
+    pub(crate) fn authored_input_route<'a>(
+        &self,
+        mount: MountToken,
+        expressions: impl IntoIterator<Item = &'a Expr>,
+    ) -> Option<AuthoredInputRoute> {
+        let input = self.mounts.get(&mount)?.input.as_ref()?;
+        let mut pending = SmallVec::<[PathId; 4]>::from_iter(
+            expressions.into_iter().flat_map(Expr::dependencies),
+        );
+        let mut seen = FxHashSet::default();
+        let mut route = AuthoredInputRoute {
+            surface_generation: input.surface_generation.clone(),
+            origin_seat: false,
+            roles: SmallVec::new(),
+        };
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path) {
+                continue;
+            }
+            if path == input.device {
+                route.origin_seat = true;
+            } else if let Some((_, role, _)) = input.roles.iter().find(|(_, _, slot)| *slot == path)
+            {
+                route.roles.push(role.clone());
+            } else if let Some(computed) = self.slot(path).and_then(|slot| slot.computed.as_ref()) {
+                pending.extend(computed.expr.dependencies());
+            }
+        }
+        (route.origin_seat || !route.roles.is_empty()).then_some(route)
+    }
+
+    pub(crate) fn scoped_projection_path(&self, name: &str) -> Option<PathId> {
+        let input = self
+            .mounts
+            .get(&self.journal.as_ref()?.mount)?
+            .input
+            .as_ref()?;
+        match name {
+            INPUT_DEVICE_PATH | "$input.device" => Some(input.device),
+            REDUCED_MOTION_PATH => Some(input.motion),
+            name => {
+                let role = name.strip_prefix("$input.")?.strip_suffix(".device")?;
+                input
+                    .roles
+                    .iter()
+                    .find(|(name, _, _)| name == role)
+                    .map(|(_, _, path)| *path)
+            }
+        }
+    }
+
+    pub(crate) fn set_mount_input_role(
+        &mut self,
+        tree: &UiTree,
+        token: MountToken,
+        role: &str,
+        seat: SeatId,
+    ) -> bool {
+        let Some(input) = self
+            .mounts
+            .get_mut(&token)
+            .and_then(|mount| mount.input.as_mut())
+        else {
+            return false;
+        };
+        let Some((_, current, path)) = input.roles.iter().find(|(name, _, _)| name == role) else {
+            return false;
+        };
+        let changed = current.rebind(seat);
+        let path = *path;
+        let surface = input.surface;
+        self.update_input_binding(tree, surface, seat, path, changed);
+        true
+    }
+
+    fn update_input_binding(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        path: PathId,
+        changed: bool,
+    ) {
+        let generation = tree.input_seat_generation(seat);
+        let index = self
+            .state
+            .interner
+            .index(path)
+            .expect("live input projection");
+        let changed = changed || self.state.paths[index].input_generation != generation;
+        if changed {
+            self.touch(path);
+            self.state.paths[index].input_generation = generation;
+        }
+        if !self.set_source(
+            path,
+            Str(tree.input_device_on(surface, seat).as_str().into()),
+        ) && changed
+        {
+            self.state.paths[index].revision = self.state.paths[index].revision.wrapping_add(1);
+            let old = self.state.values[index].clone();
+            self.value_changed(path, Some(&old), None);
+        }
+    }
+
+    pub(crate) fn sync_mount_input(&mut self, tree: &UiTree) {
+        let mut updates = SmallVec::<[(PathId, UiValue); 4]>::new();
+        let mut devices = SmallVec::<[(NodeId, SeatId, PathId); 4]>::new();
+        for input in self
+            .mounts
+            .values()
+            .filter(|mount| mount.tree == tree.id())
+            .filter_map(|mount| mount.input.as_ref())
+        {
+            let surface = input.surface;
+            for (path, seat) in std::iter::once((input.device, input.seat)).chain(
+                input
+                    .roles
+                    .iter()
+                    .map(|(_, role, path)| (*path, role.seat())),
+            ) {
+                let device = tree.input_device_on(surface, seat).as_str();
+                if self.public_value(path).and_then(UiValue::as_str) != Some(device)
+                    || self.slot(path).is_some_and(|slot| {
+                        slot.input_generation != tree.input_seat_generation(seat)
+                    })
+                {
+                    devices.push((surface, seat, path));
+                }
+            }
+            let motion = self.surface_reduced_motion(tree, surface);
+            if self.public_value(input.motion).and_then(UiValue::as_bool) != Some(motion) {
+                updates.push((input.motion, Bool(motion)));
+            }
+        }
+        for (path, value) in updates {
+            self.set_source(path, value);
+        }
+        for (surface, seat, path) in devices {
+            self.update_input_binding(tree, surface, seat, path, false);
+        }
+    }
+
     /// Publishes changed values to this surface's pre-interned reactive paths.
     pub fn set_surface_environment(
         &mut self,
@@ -705,6 +975,7 @@ impl DataStore {
                 environment.color_scheme = last.color_scheme;
                 environment.high_contrast = last.high_contrast;
                 environment.reduced_transparency = last.reduced_transparency;
+                environment.reduced_motion = last.reduced_motion;
                 environment.font_scale = last.font_scale;
                 environment.breakpoints = last.breakpoints;
             }
@@ -931,11 +1202,11 @@ impl DataStore {
                 && self.state.projections.get(&path).is_none_or(|row| {
                     !row.writes_key() && self.state.row_index(row).is_some() && self.is_writable(row.list)
                 }) && self.state.channels.get(&path).is_none_or(|(base, ..)| self.is_writable(*base));
-        pub(crate) fn evaluate(&mut self, expr: &Expr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
+        pub(crate) fn evaluate(&mut self, expr: &Expr, max_bytes: usize) -> Result<UiValue, EvalError> =
             self.state.eval(expr, &mut self.scratch, None, max_bytes);
-        pub(crate) fn evaluate_binding(&mut self, expr: &BindingExpr, max_bytes: usize) -> Result<UiValue, fmt::Error> =
+        pub(crate) fn evaluate_binding(&mut self, expr: &BindingExpr, max_bytes: usize) -> Result<UiValue, EvalError> =
             self.evaluate_node_binding(expr, (max_bytes, NodeMetrics::default()));
-        pub(crate) fn evaluate_node_binding(&mut self, expr: &BindingExpr, inputs: (usize, NodeMetrics)) -> Result<UiValue, fmt::Error> =
+        pub(crate) fn evaluate_node_binding(&mut self, expr: &BindingExpr, inputs: (usize, NodeMetrics)) -> Result<UiValue, EvalError> =
             self.state.eval_binding(expr, &mut self.scratch, None, inputs);
         pub(crate) fn layout_sample(&self, tree: TreeId, node: NodeId) -> NodeMetrics = {
             self.trees.get(&tree).and_then(|tree| {
@@ -1076,8 +1347,27 @@ impl DataStore {
         staged: &StagedWrites,
         host_writes: &FxHashSet<PathId>,
         max_bytes: usize,
+        event_input: (MountToken, &UiTree, SeatId, NodeId),
     ) -> Result<UiValue, StagedEvalError> {
         let mut overlay = staged.0.clone();
+        let (mount, tree, seat, surface) = event_input;
+        if let Some(input) = self
+            .mounts
+            .get(&mount)
+            .and_then(|mount| mount.input.as_ref())
+        {
+            for (path, seat) in std::iter::once((input.device, seat)).chain(
+                input
+                    .roles
+                    .iter()
+                    .map(|(_, role, path)| (*path, role.seat())),
+            ) {
+                overlay.insert(
+                    path,
+                    Str(tree.input_device_on(surface, seat).as_str().into()),
+                );
+            }
+        }
         let mut seen = FxHashSet::default();
         let mut work: SmallVec<[_; 8]> = expr.dependencies().map(|path| (path, false)).collect();
         let state = &self.state;
@@ -1649,7 +1939,7 @@ impl DataStore {
             self.journal = Some(Journal {
                 mount, paths: state.paths.len(), temporary_cursor: state.interner.temporary_cursor(),
                 added: SmallVec::new(), actions: state.actions.checkpoint(), work: state.derived_work.clone(),
-                environment: state.environment.clone(), touched: FxHashMap::default(), topology: None, input: None,
+                environment: state.environment.clone(), touched: FxHashMap::default(), topology: None,
                 projected: FxHashSet::default(),
             });
             let result = operation(self);
@@ -1658,13 +1948,15 @@ impl DataStore {
                 journal.rollback(&mut self.state);
                 self.value_revision = value_revision;
             } else {
-                if let Some(input) = journal.input { self.record_input(input); }
                 let mount = self.mounts.get_mut(&mount).expect("active mount");
                 mount.owned_paths.extend(journal.added.into_iter().filter(|&path|
                     PathInterner::temporary_since(path, journal.temporary_cursor) && !self.state.projections.contains_key(&path) && !self.state.channels.contains_key(&path)));
                 mount.next_projections.extend(journal.projected);
-                for (path, (_, old)) in journal.touched {
-                    if !values_equal(value_at(self.state.value_slots(), path), &old) { self.notify(path, Some(&old), true); }
+                for (path, (before, old)) in journal.touched {
+                    let changed = !values_equal(value_at(self.state.value_slots(), path), &old);
+                    if changed || self.slot(path).is_some_and(|slot| slot.input_generation != before.input_generation) {
+                        self.notify(path, Some(&old), changed);
+                    }
                 }
             }
             result
@@ -1710,7 +2002,7 @@ impl DataStore {
                 if links.bindings.iter().any(|&id| subs.bindings[id].prop == property) { continue; }
                 let expr = expr.into();
                 subs.settle_binding(&expr, values);
-                links.bindings.extend(subs.insert(node, links.owner, (property, expr, seed), values));
+                links.bindings.extend(subs.insert(node, links.owner, (property, expr, seed), values, false));
             }
             subs.track_layout(node, links);
         };
@@ -1767,7 +2059,7 @@ impl DataStore {
             self.reap_dropped_mounts();
             self.release_delivered_projections(tree);
             self.prune_surface_environments(tree);
-            self.sync_tree_tokens(tree);
+            self.sync_mount_input(tree);
             self.sync_localizer();
             self.sync_tree_language(tree);
             self.settle_on(None, Some(tree)).expect("reactive settling retains bounded values")
@@ -1802,6 +2094,175 @@ impl DataStore {
         }
     }
 
+    /// Reads only queued presence and part bindings before publication begins.
+    pub(crate) fn preflight_presence(
+        &mut self,
+        tree: &UiTree,
+        owner: MountToken,
+        structural: bool,
+    ) -> Checked<(FxHashMap<NodeId, Option<SmolStr>>, bool)> {
+        let mut parts = FxHashMap::default();
+        let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get(&tree.id()) else {
+            return Ok((parts, false));
+        };
+        let mut work = SmallVec::<[BindingId; 16]>::new();
+        work.extend(
+            subs.work
+                .get(&owner)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&id| {
+                    subs.bindings
+                        .get(id)
+                        .is_some_and(|binding| !matches!(binding.pending, None | Some(Unchanged)))
+                }),
+        );
+        let values = self.state.value_slots();
+        let mut select = |path, before| {
+            let after = ValueKey::selector_key(value_at(values, path)).ok();
+            if before != after
+                && let Some(readers) = subs.paths.get(&path)
+            {
+                work.extend([before, after].into_iter().flatten().flat_map(|key| {
+                    readers
+                        .selectors
+                        .get(&key)
+                        .into_iter()
+                        .flatten()
+                        .map(|&(id, _)| id)
+                }));
+            }
+        };
+        for (&path, before) in &subs.selected_before {
+            select(path, before.clone());
+        }
+        if let Some(journal) = &self.journal {
+            for (&path, (old_state, old)) in &journal.touched {
+                if values_equal(value_at(values, path), old)
+                    && self
+                        .slot(path)
+                        .is_none_or(|slot| slot.revision == old_state.revision)
+                {
+                    continue;
+                }
+                select(path, ValueKey::selector_key(old).ok());
+            }
+            for &path in journal.touched.keys() {
+                if let Some(readers) = subs.paths.get(&path) {
+                    work.extend(readers.direct.iter().map(|&(id, _)| id));
+                }
+            }
+        }
+        let samples = subs.layout.get(&owner);
+        for (node, sample) in samples.into_iter().flatten() {
+            if sample.settled_revision == tree.settled_layout_revision() {
+                continue;
+            }
+            let changed = sample.read(tree, node).changes(sample.metrics);
+            work.extend(nodes[node].bindings.iter().copied().filter(|&id| {
+                sample.unread(&subs.bindings[id], tree.layout_feedback_revision(), changed) != 0
+            }));
+        }
+        work.sort_unstable();
+        work.dedup();
+        let mut closing = SmallVec::<[NodeId; 4]>::new();
+        let evaluate = |binding: &Binding, scratch: &mut EvalScratch| {
+            let max_bytes = nodes
+                .get(binding.node)
+                .and_then(|node| node.max_string_bytes)
+                .unwrap_or(usize::MAX);
+            let metrics = samples
+                .and_then(|samples| samples.get(binding.node))
+                .map_or_else(NodeMetrics::default, |sample| {
+                    sample.read(tree, binding.node)
+                });
+            self.state
+                .eval_binding(
+                    &binding.expr,
+                    scratch,
+                    binding.previous.as_ref(),
+                    (max_bytes, metrics),
+                )
+                .map_err(|_| SandboxLimit::StringBytes.issue(max_bytes, SourceSpan::default()))
+        };
+        let eligible = |binding: &Binding| {
+            binding.owner == owner && binding_can_run(tree, binding, &self.mounts)
+        };
+        let mut has_presence = false;
+        let mut reversing = false;
+        let changes = self.mounts.get(&owner).map(|mount| &mount.changes);
+        for &id in &work {
+            let Some(binding) = subs.bindings.get(id).filter(|binding| eligible(binding)) else {
+                continue;
+            };
+            if !binding.is_presence {
+                if changes.and_then(|changes| changes.presence_default_property(binding.node))
+                    == Some(binding.prop.as_str())
+                    && evaluate(binding, &mut self.scratch)?.as_bool().is_none()
+                {
+                    return Err(crate::blueprint::invalid(
+                        SourceSpan::default(),
+                        "presence default requires a non-null boolean",
+                    )
+                    .into());
+                }
+                continue;
+            }
+            has_presence = true;
+            match evaluate(binding, &mut self.scratch)? {
+                Bool(false) => closing.push(binding.node),
+                Bool(true) => {
+                    reversing |= tree
+                        .pseudo_state(binding.node)
+                        .contains(fret_core::PseudoState::EXITING)
+                }
+                _ => {
+                    return Err(crate::blueprint::invalid(
+                        SourceSpan::default(),
+                        "presence port requires a non-null boolean",
+                    )
+                    .into());
+                }
+            }
+        }
+        if has_presence && !structural {
+            for id in work {
+                let Some(binding) = subs
+                    .bindings
+                    .get(id)
+                    .filter(|binding| !binding.is_presence && eligible(binding))
+                else {
+                    continue;
+                };
+                if closing.iter().any(|&root| {
+                    std::iter::successors(Some(binding.node), |&node| tree.parent(node))
+                        .any(|node| node == root)
+                }) {
+                    continue;
+                }
+                let value = evaluate(binding, &mut self.scratch)?;
+                if binding.prop == "part" {
+                    parts.insert(binding.node, value.as_str().map(SmolStr::new));
+                }
+            }
+        }
+        Ok((parts, reversing))
+    }
+
+    pub(crate) fn has_staged_structural_changes(&self, owner: MountToken) -> bool {
+        self.journal.as_ref().is_some_and(|journal| {
+            journal.touched.iter().any(|(&path, (_, old))| {
+                !values_equal(value_at(self.state.value_slots(), path), old)
+                    && [&self.watches, &self.row_watches].iter().any(|watches| {
+                        watches
+                            .get(&path)
+                            .is_some_and(|owners| owners.contains(&owner))
+                    })
+            })
+        })
+    }
+
     pub(crate) fn replace_owned_bindings<E: Into<BindingExpr>>(
         &mut self,
         tree: &UiTree,
@@ -1829,6 +2290,8 @@ impl DataStore {
             left.cmp(right).then_with(|| right_order.cmp(left_order))
         });
         incoming.dedup_by(|(_, (left, ..)), (_, (right, ..))| left == right);
+        let presence =
+            owner.and_then(|(token, _)| self.mount_changes(token)?.presence_property(node));
         let values = self.state.value_slots();
         let subscriptions = self
             .trees
@@ -1853,6 +2316,7 @@ impl DataStore {
         let mut previous = mem::take(&mut links.bindings).into_iter().peekable();
         for (_, (property, expr, seed)) in incoming {
             let expr = expr.into();
+            let is_presence = presence == Some(property.as_str());
             subs.settle_binding(&expr, values);
             while previous
                 .peek()
@@ -1863,7 +2327,9 @@ impl DataStore {
             let old = previous.next_if(|&id| subs.bindings[id].prop == property);
             let retained = old.filter(|&id| {
                 let binding = &subs.bindings[id];
-                binding.owner == links.owner && binding.expr == expr
+                binding.owner == links.owner
+                    && binding.expr == expr
+                    && binding.is_presence == is_presence
             });
             let id = if let Some(id) = retained {
                 subs.seed(id, seed);
@@ -1872,11 +2338,17 @@ impl DataStore {
                 if let Some(id) = old {
                     subs.remove_binding(id);
                 }
-                subs.insert(node, links.owner, (property, expr, seed), values)
+                subs.insert(
+                    node,
+                    links.owner,
+                    (property, expr, seed),
+                    values,
+                    is_presence,
+                )
             };
             if let Some(id) = id {
                 links.bindings.push(id);
-                if frozen && subs.bindings[id].prop != "open" {
+                if frozen && !subs.bindings[id].is_presence {
                     subs.bindings[id].enqueue(id, &mut subs.work, Forced);
                 }
             }
@@ -1892,7 +2364,7 @@ impl DataStore {
 
     accessors! {
         pub(crate) fn settle(&mut self, validate: Option<&FxHashSet<PathId>>) -> Checked<usize> = self.settle_on(validate, None);
-        fn settle_on(&mut self, validate: Option<&FxHashSet<PathId>>, tree: Option<&UiTree>) -> Checked<usize> = {
+        pub(crate) fn settle_on(&mut self, validate: Option<&FxHashSet<PathId>>, tree: Option<&UiTree>) -> Checked<usize> = {
             let mut count = 0;
             let mut deferred = SmallVec::<[_; 4]>::new();
             while let Some(Reverse((rank, path))) = self.state.derived_work.pop() {
@@ -1926,18 +2398,18 @@ impl DataStore {
         pub(crate) fn flush_bindings(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>) -> (FlushStats, bool) = {
             self.flush_binding_phase(tree, derived_evaluated, owner, false)
         };
-        pub(crate) fn flush_open_bindings(&mut self, tree: &mut UiTree, owner: MountToken) -> FlushStats = {
+        pub(crate) fn flush_presence_bindings(&mut self, tree: &mut UiTree, owner: MountToken) -> FlushStats = {
             self.flush_binding_phase(tree, 0, Some(owner), true).0
         };
-        fn flush_binding_phase(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>, open_only: bool) -> (FlushStats, bool) = {
+        fn flush_binding_phase(&mut self, tree: &mut UiTree, derived_evaluated: usize, owner: Option<MountToken>, presence_only: bool) -> (FlushStats, bool) = {
             let mut stats = FlushStats { derived_evaluated, ..FlushStats::default() };
             let Some(bindings) = self.trees.get_mut(&tree.id()) else { return (stats, false) };
             bindings.prune(tree);
             if bindings.nodes.is_empty() { self.trees.remove(&tree.id()); return (stats, false); }
             let TreeSubscriptions { nodes, subs, .. } = bindings;
             subs.settle_selection(self.state.value_slots());
-            if !open_only {
-                subs.poll_layout(tree, nodes, owner);
+            subs.poll_layout(tree, nodes, owner);
+            if !presence_only {
                 let finished: SmallVec<[_; 8]> = tree.drain_finished_text_edits(|id| owner.is_none_or(|m| nodes.get(*id).is_some_and(|links| links.owner == m))).collect();
                 for &id in finished
                 .into_iter()
@@ -1960,7 +2432,7 @@ impl DataStore {
             let mut apply = |work: &mut Vec<BindingId>| {
                 work.retain(|&id| {
                     let Some(binding) = subs.bindings.get_mut(id) else { return false };
-                    if open_only && binding.prop != "open" { return true; }
+                    if presence_only != binding.is_presence { return true; }
                     if matches!(binding.pending, None | Some(Unchanged)) {
                         binding.pending = None;
                         return false;
@@ -2054,44 +2526,6 @@ impl DataStore {
         pub(crate) fn sync_tree_language(&mut self, tree: &mut UiTree) -> () = {
             if let Some((direction, locale)) = &self.state.environment.language { tree.set_root_language(*direction, locale.clone()); }
         };
-        pub(crate) fn sync_tree_tokens(&mut self, tree: &UiTree) -> () = {
-            let tree_id = tree.id();
-            let stamps = [tree.input_activity(), tree.motion_preference_revision()];
-            let previous = self.input_stamps.get(&tree_id);
-            let seen = previous.map_or([0; 2], |input| input.stamps);
-            let observation = (seen != stamps).then(|| InputObservation {
-                tree: tree_id, stamps, lifetime: previous.is_none().then(|| tree.removal_cursor()),
-            });
-            for (index, name) in [INPUT_DEVICE_PATH, REDUCED_MOTION_PATH].into_iter().enumerate() {
-                let path = self.path(name);
-                let stamp = stamps[index];
-                if (stamp > seen[index] && stamp > self.state.environment.latest_input[index]) || !self.is_initialized(path) {
-                    self.state.environment.latest_input[index] = self.state.environment.latest_input[index].max(stamp);
-                    let value = if index == 0 { Str(tree.active_input_device().as_str().into()) } else { Bool(tree.reduced_motion()) };
-                    let _ = self.set(path, value);
-                }
-            }
-            if let Some(observation) = observation {
-                if let Some(journal) = &mut self.journal { journal.input = Some(observation); }
-                else { self.record_input(observation); }
-            }
-        };
-    }
-
-    fn record_input(&mut self, input: InputObservation) {
-        if let Some(lifetime) = input.lifetime {
-            self.input_stamps
-                .retain(|_, entry| entry.lifetime.is_live());
-            self.input_stamps.insert(
-                input.tree,
-                TreeInput {
-                    stamps: input.stamps,
-                    lifetime,
-                },
-            );
-        } else if let Some(entry) = self.input_stamps.get_mut(&input.tree) {
-            entry.stamps = input.stamps;
-        }
     }
 
     pub(crate) fn pool_defaults(&mut self, token: MountToken) -> Option<Box<[(PathId, UiValue)]>> {
@@ -2220,7 +2654,6 @@ impl DataStore {
     /// Releases a retired tree's mounts, subscriptions, and pending binding work.
     pub fn remove_tree(&mut self, tree: TreeId) {
         self.trees.remove(&tree);
-        self.input_stamps.remove(&tree);
         self.surface_removals.remove(&tree);
         self.local_edits.retain(|_, edit| edit.owner.0 != tree);
         for path in self
@@ -2267,6 +2700,7 @@ impl DataStore {
             token,
             MountRuntime {
                 tree,
+                input: None,
                 namespace: namespace.clone(),
                 pooled: false,
                 sources: MountSources::default(),
@@ -2548,7 +2982,6 @@ fn binding_can_run(
         prop,
         "display"
             | "aria-hidden"
-            | "open"
             | "layer"
             | "class"
             | "@caller-class"
@@ -2558,7 +2991,8 @@ fn binding_can_run(
             | "selected"
             | "aria-invalid"
             | "aria-expanded"
-    ) || prop.starts_with("class:")
+    ) || binding.is_presence
+        || prop.starts_with("class:")
         || changes.is_some_and(|changes| changes.drives_selector(prop));
     let mut current = Some(binding.node);
     while let Some(node) = current {
@@ -2569,7 +3003,7 @@ fn binding_can_run(
                 || tree.eligibility(node).is_painted()
                 || at_target && reveals_self
                 || changes.is_some_and(|changes| changes.keeps_bindings(node)))
-            || binding_exiting(tree, node) && !(at_target && prop == "open" && surface.is_some())
+            || binding_exiting(tree, node) && !(at_target && binding.is_presence)
         {
             return false;
         }
@@ -2746,7 +3180,10 @@ impl StoreState {
             None,
             max_bytes,
         )
-        .map_err(|_| StagedEvalError::StringLimit(max_bytes))
+        .map_err(|error| match error {
+            EvalError::StringLimit => StagedEvalError::StringLimit(max_bytes),
+            EvalError::InexactUnsigned => StagedEvalError::InexactUnsigned,
+        })
     }
 
     fn row_index(&self, projection: &RowProjection) -> Option<usize> {
@@ -2833,12 +3270,12 @@ impl StoreState {
 
     accessors! {
         fn value_slots(&self) -> ValueSlots<'_> = ValueSlots::interned(&self.interner, &self.values);
-        fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, fmt::Error> =
+        fn eval(&self, expr: &Expr, scratch: &mut EvalScratch, previous: Option<&UiValue>, max_bytes: usize) -> Result<UiValue, EvalError> =
             expr.evaluate_limited(self.value_slots(), self.localizer.as_deref(), scratch, previous, max_bytes);
-        fn eval_binding(&self, expr: &BindingExpr, scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, fmt::Error> = match expr {
+        fn eval_binding(&self, expr: &BindingExpr, scratch: &mut EvalScratch, previous: Option<&UiValue>, (max_bytes, metrics): (usize, NodeMetrics)) -> Result<UiValue, EvalError> = match expr {
             BindingExpr::Direct(path) => {
                 let value = value_at(self.value_slots(), *path);
-                if value.as_str().is_some_and(|text| text.len() > max_bytes) { return Err(fmt::Error); }
+                if !value.strings_fit(max_bytes) { return Err(EvalError::StringLimit); }
                 Ok(value.clone())
             }
             BindingExpr::Expr(expr) => expr.evaluate_with_metrics(self.value_slots(), self.localizer.as_deref(), scratch, previous, (max_bytes, metrics)),
@@ -2917,7 +3354,6 @@ mod tests {
         let [retired, alive] = [path(&store, gone), path(&store, kept)];
         tree.set_reduced_motion(true);
         store.flush(&mut tree);
-        assert!(store.input_stamps[&owner].lifetime.is_live());
 
         let mut probe = tree.removal_cursor();
         assert!(tree.remove_subtree(gone));
@@ -2939,7 +3375,6 @@ mod tests {
         assert_eq!(store.get(alive), None);
         assert!(!store.surface_removals.contains_key(&owner));
         store.remove_tree(owner);
-        assert!(!store.input_stamps.contains_key(&owner));
         assert!(probe.is_live());
     }
 

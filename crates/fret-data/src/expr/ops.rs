@@ -4,7 +4,7 @@ use crate::{
     value::{PathId, UiValue, ValueKey, ValueKind},
 };
 use ExprOp::*;
-use UiValue::{Bool, F64, I64, Null, Str};
+use UiValue::{Bool, F64, I64, Null, Str, U64};
 use fret_core::layout::Length;
 use fret_render::Color;
 use smallvec::SmallVec;
@@ -106,6 +106,21 @@ instructions!(
     (Coerce(kind), [value]) => coerce(*kind, value),
     (Not, [value]) => Bool(!truthy(value)),
     (Truthy, [value]) => Bool(truthy(value)),
+    (op @ (Eq | Ne | Lt | Le | Gt | Ge | Add | Sub | Mul | Div | Rem | Min | Max), [left, right]) if matches!(left, U64(_)) || matches!(right, U64(_)) => {
+        unsigned_binary(op, left, right)
+    },
+    (Abs | Floor | Ceil | Round, [U64(value)]) => U64(*value),
+    (Clamp, [value, low, high]) if [value, low, high].iter().any(|value| matches!(value, U64(_))) => {
+        if [value, low, high].iter().any(|value| matches!(value, F64(_))) {
+            match (number(value), number(low), number(high)) {
+                (Some(value), Some(low), Some(high)) if low <= high => finite(value.clamp(low, high)),
+                _ => Null,
+            }
+        } else { match (integer(value), integer(low), integer(high)) {
+            (Some(value), Some(low), Some(high)) if low <= high => unsigned_result(Some(value.clamp(low, high))),
+            _ => Null,
+        } }
+    },
     (op @ (Eq | Ne), [I64(integer), float @ F64(_)] | [float @ F64(_), I64(integer)]) => Bool(
         (ValueKey::try_from(float) == Ok(ValueKey::I64(*integer))) == matches!(op, Eq),
     ),
@@ -146,6 +161,14 @@ instructions!(
 );
 
 impl ExprOp {
+    pub(super) fn inexact_unsigned_operand(&self, args: &[UiValue]) -> bool {
+        matches!(self, Add | Sub | Mul | Div | Rem | Min | Max | Clamp)
+            && args.iter().any(|value| matches!(value, F64(_)))
+            && args
+                .iter()
+                .any(|value| matches!(value, U64(_)) && number(value).is_none())
+    }
+
     pub(super) fn result_kind(&self, operands: &[Option<ValueKind>]) -> Option<ValueKind> {
         use ValueKind::{Bool, Color, F64, I64, Length, List, Str};
 
@@ -194,12 +217,14 @@ pub(super) fn class_list<'a>(values: impl IntoIterator<Item = &'a UiValue>) -> U
 }
 
 fn numeric_kind(operands: &[Option<ValueKind>]) -> Option<ValueKind> {
-    use ValueKind::{F64, I64};
+    use ValueKind::{F64, I64, U64};
 
     operands
         .iter()
         .try_fold(I64, |kind, operand| match operand {
             Some(I64) => Some(kind),
+            Some(U64) if kind != F64 => Some(U64),
+            Some(U64) => Some(F64),
             Some(F64) => Some(F64),
             _ => None,
         })
@@ -208,6 +233,7 @@ fn numeric_kind(operands: &[Option<ValueKind>]) -> Option<ValueKind> {
 pub(super) fn number(value: &UiValue) -> Option<f64> {
     match value {
         I64(value) => Some(*value as f64),
+        U64(_) => value.as_f64(),
         F64(value) if value.is_finite() => Some(*value),
         _ => None,
     }
@@ -222,6 +248,7 @@ pub(super) fn truthy(value: &UiValue) -> bool {
         Null => false,
         Bool(value) => *value,
         I64(value) => *value != 0,
+        U64(value) => *value != 0,
         F64(value) => value.is_finite() && *value != 0.0,
         Str(value) => !value.is_empty(),
         UiValue::List(values) => !values.is_empty(),
@@ -252,6 +279,7 @@ fn index(value: &UiValue, key: &UiValue) -> Option<UiValue> {
     }
     let index = match key {
         I64(integer) => usize::try_from(*integer).ok()?,
+        U64(integer) => usize::try_from(*integer).ok()?,
         F64(_) => match ValueKey::try_from(key).ok()? {
             ValueKey::I64(integer) => usize::try_from(integer).ok()?,
             _ => return None,
@@ -519,4 +547,88 @@ fn coerce(kind: ValueKind, value: &UiValue) -> UiValue {
         _ => None,
     };
     converted.unwrap_or_else(|| value.clone())
+}
+
+fn integer(value: &UiValue) -> Option<i128> {
+    match value {
+        I64(value) => Some(i128::from(*value)),
+        U64(value) => Some(i128::from(*value)),
+        _ => None,
+    }
+}
+
+fn unsigned_result(result: Option<i128>) -> UiValue {
+    result
+        .and_then(|value| u64::try_from(value).ok())
+        .map_or(Null, U64)
+}
+
+fn integer_float_order(integer: u64, float: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if float.is_nan() {
+        return None;
+    }
+    if float < 0.0 {
+        return Some(Ordering::Greater);
+    }
+    if float >= 18446744073709551616.0 {
+        return Some(Ordering::Less);
+    }
+    let integral = float.trunc() as u64;
+    Some(match integer.cmp(&integral) {
+        Ordering::Equal if float.fract() > 0.0 => Ordering::Less,
+        order => order,
+    })
+}
+
+fn unsigned_binary(op: &ExprOp, left: &UiValue, right: &UiValue) -> UiValue {
+    use std::cmp::Ordering;
+    if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
+        let order = match (left, right) {
+            (U64(integer), F64(float)) => integer_float_order(*integer, *float),
+            (F64(float), U64(integer)) => {
+                integer_float_order(*integer, *float).map(Ordering::reverse)
+            }
+            (left, right) => integer(left)
+                .zip(integer(right))
+                .map(|(left, right)| left.cmp(&right)),
+        };
+        return match op {
+            Eq => Bool(order == Some(Ordering::Equal)),
+            Ne => Bool(order != Some(Ordering::Equal)),
+            Lt => order.map_or(Null, |order| Bool(order.is_lt())),
+            Le => order.map_or(Null, |order| Bool(order.is_le())),
+            Gt => order.map_or(Null, |order| Bool(order.is_gt())),
+            Ge => order.map_or(Null, |order| Bool(order.is_ge())),
+            _ => Null,
+        };
+    }
+    if matches!(left, F64(_)) || matches!(right, F64(_)) {
+        let (Some(left), Some(right)) = (number(left), number(right)) else {
+            return Null;
+        };
+        return finite(match op {
+            Add => left + right,
+            Sub => left - right,
+            Mul => left * right,
+            Div => left / right,
+            Rem => left % right,
+            Min => left.min(right),
+            Max => left.max(right),
+            _ => return Null,
+        });
+    }
+    let (Some(left), Some(right)) = (integer(left), integer(right)) else {
+        return Null;
+    };
+    unsigned_result(match op {
+        Add => left.checked_add(right),
+        Sub => left.checked_sub(right),
+        Mul => left.checked_mul(right),
+        Div => left.checked_div(right),
+        Rem => left.checked_rem(right),
+        Min => Some(left.min(right)),
+        Max => Some(left.max(right)),
+        _ => None,
+    })
 }

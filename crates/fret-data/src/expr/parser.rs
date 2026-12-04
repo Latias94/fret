@@ -417,7 +417,10 @@ impl<'a, R: FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>> Parser<'
             value.is_finite().then_some(F64(value))
         } else {
             let value = number.parse::<i128>().map_err(|_| invalid)? * sign;
-            i64::try_from(value).ok().map(I64)
+            i64::try_from(value)
+                .ok()
+                .map(I64)
+                .or_else(|| u64::try_from(value).ok().map(UiValue::U64))
         }
         .ok_or(invalid)?;
         self.advance(tail);

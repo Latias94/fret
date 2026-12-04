@@ -94,6 +94,7 @@ impl HostEnvironment {
         });
         environment.high_contrast = preferences.high_contrast;
         environment.reduced_transparency = preferences.reduced_transparency;
+        environment.reduced_motion = Some(preferences.reduced_motion);
         input.viewport.root_font_size = environment.viewport.root_font_size;
         ui.store
             .set_surface_environment(&ui.tree, ui.root, environment);

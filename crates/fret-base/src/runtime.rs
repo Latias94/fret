@@ -335,7 +335,7 @@ impl BaseRuntime {
                         let control = &self.controls[id];
                         if matches!(control.behavior, Behavior::Layers(_) | Behavior::Menus(_))
                             && mount
-                                .active_prop(store, node, "open")
+                                .presence_value(store, node)
                                 .and_then(|value| value.as_bool())
                                 == Some(false)
                             && control
@@ -346,7 +346,7 @@ impl BaseRuntime {
                             self.project(tree, id);
                         } else if matches!(control.behavior, Behavior::Collection(_))
                             && mount
-                                .active_prop(store, node, "open")
+                                .presence_value(store, node)
                                 .and_then(|value| value.as_bool())
                                 == Some(false)
                             && control

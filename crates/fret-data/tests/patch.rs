@@ -32,6 +32,8 @@ const TRACK_CHANGES: MountOptions = MountOptions {
     namespace: None,
     track_changes: true,
     environment: fret_data::patch::EnvironmentScope::Surface,
+    presentation_seat: fret_core::SeatId::PRIMARY,
+    input_roles: Vec::new(),
 };
 
 #[test]
@@ -613,53 +615,72 @@ fn an_immutable_compiled_module_can_mount_twice_with_distinct_state() {
 }
 
 #[test]
-fn mouse_motion_retakes_the_shared_device_token_after_keyboard_input_in_another_tree() {
-    use fret_core::{PointerId, input::PointerPhase};
-
+fn presentation_seat_changes_only_its_mount_projection() {
+    use fret_core::{ActiveInputDevice, SeatId};
+    let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut left = UiTree::new();
-    let mut right = UiTree::new();
-    let left_root = left.spawn(NodeKind::Box, Default::default());
-    let right_root = right.spawn(NodeKind::Box, Default::default());
-    let device = store.path("ui.input.device");
-    store.flush(&mut left);
-    assert_eq!(store.get(device).and_then(UiValue::as_str), Some("mouse"));
-    let _ = right.dispatch(
-        right_root,
-        InputEvent::KeyDown {
-            stroke: KeyStroke {
-                physical_key: None,
-                key: KeyCode::Character("a".into()),
-                modifiers: Modifiers::default(),
-            },
-            repeat: false,
+    let source = r#"template Main { text "{$input.device}"; }"#;
+    let mut first = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let mut second = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(source).unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let _ = tree.dispatch(
+        first.root(),
+        InputEvent::Confirm {
+            seat: SeatId::PRIMARY,
+            device: ActiveInputDevice::Keyboard,
         },
         Default::default(),
     );
-    store.flush(&mut right);
-    assert_eq!(
-        store.get(device).and_then(UiValue::as_str),
-        Some("keyboard")
-    );
-    for delta in [0.0, 1.0] {
-        let _ = left.dispatch(
-            left_root,
-            PointerPhase::Move([delta, 0.0]).at(PointerId::Mouse, [10.0 + delta, 10.0]),
-            Default::default(),
-        );
-        store.flush(&mut left);
-        assert_eq!(
-            store.get(device).and_then(UiValue::as_str),
-            Some("keyboard")
-        );
-    }
-    let _ = left.dispatch(
-        left_root,
-        PointerPhase::Move([4.0, 0.0]).at(PointerId::Mouse, [15.0, 10.0]),
+    let _ = tree.dispatch(
+        second.root(),
+        InputEvent::Confirm {
+            seat: SeatId(1),
+            device: ActiveInputDevice::Gamepad,
+        },
         Default::default(),
     );
-    store.flush(&mut left);
-    assert_eq!(store.get(device).and_then(UiValue::as_str), Some("mouse"));
+    second
+        .set_presentation_seat(&tree, &mut store, SeatId(1))
+        .unwrap();
+    first.flush(&mut tree, &mut store).unwrap();
+    second.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(
+        tree.kind(tree.children(first.root())[0]),
+        Some(&NodeKind::Text("keyboard".into()))
+    );
+    assert_eq!(
+        tree.kind(tree.children(second.root())[0]),
+        Some(&NodeKind::Text("gamepad".into()))
+    );
+    assert!(store.find_path("ui.input.device").is_none());
+    tree.set_reduced_motion(true);
+    assert_eq!(
+        first
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated,
+        0
+    );
+    assert_eq!(
+        second
+            .flush(&mut tree, &mut store)
+            .unwrap()
+            .bindings_evaluated,
+        0
+    );
 }
 
 #[test]
@@ -2569,7 +2590,7 @@ fn retagging_a_host_slot_as_a_custom_container_removes_its_rust_subtree() {
 }
 
 #[test]
-fn input_and_motion_tokens_follow_activity_across_shared_trees() {
+fn input_and_motion_tokens_stay_scoped_across_shared_trees() {
     use fret_core::ActiveInputDevice::{Gamepad, Keyboard};
     let mut store = DataStore::new();
     let source = r#"
@@ -2611,10 +2632,10 @@ fn input_and_motion_tokens_follow_activity_across_shared_trees() {
     let mut idle = UiTree::new();
     let _idle_mount = mount(&mut store, &mut idle);
     hud_mount.flush(&mut hud, &mut store).unwrap();
-    assert_eq!(hud.children(root).len(), 3);
+    assert_eq!(hud.children(root).len(), 2);
     assert_eq!(
-        hud.kind(hud.children(root)[2]),
-        Some(&NodeKind::Text("true".into()))
+        hud.kind(hud.children(root)[1]),
+        Some(&NodeKind::Text("false".into()))
     );
 
     hud.set_focus(Some(input));
@@ -2634,7 +2655,7 @@ fn input_and_motion_tokens_follow_activity_across_shared_trees() {
             hud.marked_range_utf16(input),
             Some(fret_core::Utf16Range::new(5, 7))
         );
-        assert_eq!(hud.children(root).len(), 3);
+        assert_eq!(hud.children(root).len(), 2);
     }
 }
 

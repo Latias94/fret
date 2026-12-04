@@ -826,58 +826,21 @@ fn dirty_bindings_wait_behind_hidden_ancestors_and_closed_layers() {
 }
 
 #[test]
-fn shared_input_tokens_never_replay_an_older_tree_stamp() {
+fn unmounted_tree_flush_does_not_publish_input_into_host_paths() {
     let mut store = DataStore::new();
-    let mut older = UiTree::new();
-    let mut newer = UiTree::new();
-    let mut idle = UiTree::new();
-    let older_root = older.spawn(NodeKind::Box, NodeStyle::default());
-    let newer_root = newer.spawn(NodeKind::Box, NodeStyle::default());
-    let confirm = |device| InputEvent::Confirm {
-        seat: SeatId::PRIMARY,
-        device,
-    };
-    let _ = older.dispatch(
-        older_root,
-        confirm(ActiveInputDevice::Keyboard),
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let _ = tree.dispatch(
+        root,
+        InputEvent::Confirm {
+            seat: SeatId::PRIMARY,
+            device: ActiveInputDevice::Gamepad,
+        },
         Default::default(),
     );
-    older.set_reduced_motion(true);
-    let _ = newer.dispatch(
-        newer_root,
-        confirm(ActiveInputDevice::Gamepad),
-        Default::default(),
-    );
-    newer.set_reduced_motion(true);
-    newer.set_reduced_motion(false);
-    store.flush(&mut newer);
-    let device = store.find_path("ui.input.device").unwrap();
-    let motion = store.find_path("$env.reduced-motion").unwrap();
-    let device_revision = store.revision(device);
-    let motion_revision = store.revision(motion);
-
-    store.flush(&mut older);
-    store.remove_tree(newer.id());
-    store.flush(&mut idle);
-    store.flush(&mut older);
-    assert_eq!(store.get(device).and_then(UiValue::as_str), Some("gamepad"));
-    assert_eq!(store.get(motion), Some(&UiValue::Bool(false)));
-    assert_eq!(store.revision(device), device_revision);
-    assert_eq!(store.revision(motion), motion_revision);
-
-    let _ = older.dispatch(
-        older_root,
-        confirm(ActiveInputDevice::Keyboard),
-        Default::default(),
-    );
-    older.set_reduced_motion(false);
-    older.set_reduced_motion(true);
-    store.flush(&mut older);
-    assert_eq!(
-        store.get(device).and_then(UiValue::as_str),
-        Some("keyboard")
-    );
-    assert_eq!(store.get(motion), Some(&UiValue::Bool(true)));
+    store.flush(&mut tree);
+    assert!(store.find_path("ui.input.device").is_none());
+    assert!(store.find_path("$input.device").is_none());
 }
 
 #[test]
