@@ -138,7 +138,22 @@ impl SyntaxNode {
         })
     }
     pub fn lossless_print(&self) -> String {
-        self.text().to_owned()
+        let mut output = String::with_capacity(self.green.text_len as usize);
+        let mut offset = self.offset as usize;
+        let mut pending: Vec<_> = self.green.children().iter().rev().collect();
+        while let Some(element) = pending.pop() {
+            match element {
+                GreenElement::Node(node) => pending.extend(node.children().iter().rev()),
+                GreenElement::Token(token) => {
+                    let end = offset + token.width as usize;
+                    if token.kind != SyntaxKind::Missing {
+                        output.push_str(&self.source[offset..end]);
+                    }
+                    offset = end;
+                }
+            }
+        }
+        output
     }
 }
 impl SyntaxToken {

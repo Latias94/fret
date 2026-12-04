@@ -1,6 +1,7 @@
 use fret_syntax::*;
 fn assert_lossless(p: &Parse, src: &str) {
     assert_eq!(p.root().text(), src);
+    assert_eq!(p.lossless_print(), src);
     let mut reconstructed = String::new();
     let mut stack = vec![SyntaxElement::Node(p.root())];
     while let Some(element) = stack.pop() {
@@ -319,7 +320,10 @@ fn duplicate_slot_arguments_keep_spans_and_relay_argument_count() {
     assert_eq!(args[1].text(), "relay: true");
     let duplicate = &parsed.diagnostics()[0];
     assert_eq!(duplicate.message, "duplicate slot argument");
-    assert_eq!(duplicate.range.start as usize, source.rfind(':').unwrap());
+    assert_eq!(
+        duplicate.range.start as usize,
+        source.rfind("relay").unwrap()
+    );
     assert_eq!(parsed.diagnostics()[1].message, "relay requires leaf slot");
 }
 #[test]
@@ -439,17 +443,17 @@ fn interpolation_fragments_use_format_tokens() {
 fn typed_directive_checks_owner_and_form() {
     use DirectiveOwner::*;
     for (source, owner, standalone, valid) in [
-        ("@forward(width, x)", Node, false, true),
+        ("@forward(width, x)", Node, false, false),
         ("@forward(width, x)", Module, false, false),
         ("@forward(width, x)", Node, true, false),
         ("@story(\"id(with braces {})\")", Module, true, true),
         ("@story(\"id\")", Node, true, false),
         ("@story(\"id\")", Module, false, false),
-        ("@a11y { role: \"button\"; }", Node, true, true),
+        ("@a11y { role: \"button\"; }", Node, true, false),
         ("@a11y { role: \"button\"; }", Module, true, false),
         ("@a11y()", Node, true, false),
         ("@a11y()", Node, false, false),
-        ("@when(true) { opacity: 1; }", Style, true, true),
+        ("@when(true) { opacity: 1; }", Style, true, false),
         ("@shortcut(\"Ctrl+S\", save)", Keymap, true, true),
         ("@future(f\"{hp:.2}\") { any {} }", Module, true, true),
     ] {
@@ -584,4 +588,48 @@ fn fragment_directives_and_lexical_boundaries() {
     );
     assert_eq!(std::mem::size_of::<SyntaxKind>(), 2);
     assert_eq!(std::mem::size_of::<GreenToken>(), 8);
+}
+
+#[test]
+fn incremental_revision_and_contextual_tokens() {
+    let source = "\u{feff}@fret(1)\r\n// 😀\ntemplate T { param rows: List<List<Int>>=[]\n box { width: $(k-2.foo)\n text(f\"{x:.2 /* } */}\") export @part(caption) } }";
+    let original = parse(source);
+    assert!(original.is_ok(), "{:?}", original.diagnostics());
+    for (old, new) in [
+        ("1)", "2)"),
+        ("1)", "99999999999999999999999)"),
+        ("1)", "01)"),
+        ("2.foo", "1e-2"),
+        ("List<Int>>=", "List<Int>> ="),
+        (".2", ".19"),
+        ("export @", "\n export @"),
+        ("😀", "世界"),
+        ("/* } */", "/* } \n */"),
+    ] {
+        let start = source.find(old).unwrap();
+        let end = start + old.len();
+        let mut expected = source.to_owned();
+        expected.replace_range(start..end, new);
+        let incremental = reparse_incremental(
+            &original,
+            TextEdit {
+                range: TextRange::new(start as u32, end as u32),
+                replacement: new.into(),
+            },
+        );
+        let cold = parse(&expected);
+        assert_lossless(&incremental, &expected);
+        assert_eq!(incremental.revision(), cold.revision(), "{old} -> {new}");
+        assert_eq!(
+            incremental.root().green(),
+            cold.root().green(),
+            "{old} -> {new}"
+        );
+        assert_eq!(
+            incremental.diagnostics(),
+            cold.diagnostics(),
+            "{old} -> {new}"
+        );
+        assert_eq!(incremental.checkpoints(), cold.checkpoints());
+    }
 }

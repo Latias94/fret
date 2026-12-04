@@ -98,14 +98,26 @@ struct Lexer<'a> {
     delimiters: Vec<K>,
     delimiter_depth: usize,
 }
-fn bidi(c: char) -> bool {
-    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+fn forbidden_control(c: char) -> Option<(D, &'static str)> {
+    Some(match c {
+        '\u{061c}'
+        | '\u{200e}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}' => (D::BidiControlCharacter, "unescaped bidi control"),
+        '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => {
+            (D::ZeroWidthControlCharacter, "unescaped zero-width control")
+        }
+        '\r' => (D::BareCarriageReturn, "bare carriage return"),
+        '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' => {
+            (D::ControlCharacter, "unescaped control character")
+        }
+        _ => return None,
+    })
 }
 fn run_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'%')
 }
-/// Byte length of a decimal number prefix, including a complete exponent.
-pub(crate) fn number_prefix(s: &str) -> usize {
+fn mantissa_prefix(s: &str) -> usize {
     let b = s.as_bytes();
     let mut i = 0;
     while b.get(i).is_some_and(u8::is_ascii_digit) {
@@ -119,6 +131,16 @@ pub(crate) fn number_prefix(s: &str) -> usize {
         while b.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
         }
+    }
+    i
+}
+
+/// Byte length of a decimal number prefix, including a complete exponent.
+fn number_prefix(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut i = mantissa_prefix(s);
+    if i == 0 {
+        return 0;
     }
     if matches!(b.get(i), Some(b'e' | b'E')) {
         let mut j = i + 1;
@@ -135,6 +157,108 @@ pub(crate) fn number_prefix(s: &str) -> usize {
     }
     i
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumberKind {
+    Uint,
+    Number,
+    Unit,
+}
+
+pub(crate) fn number_kind(candidate: &str) -> Option<NumberKind> {
+    let prefix = number_prefix(candidate);
+    if prefix == 0 {
+        return None;
+    }
+    let (magnitude, suffix) = candidate.split_at(prefix);
+    let uint = magnitude.bytes().all(|byte| byte.is_ascii_digit());
+    Some(match suffix {
+        "" if uint => NumberKind::Uint,
+        "" => NumberKind::Number,
+        "px" | "rem" | "vw" | "vh" | "vmin" | "vmax" | "%" | "fr" | "ms" | "s" | "deg" | "rad"
+        | "turn" | "x" => NumberKind::Unit,
+        "u64" if uint && magnitude.parse::<u64>().is_ok() => NumberKind::Unit,
+        _ => return None,
+    })
+}
+
+fn numeric_candidate_len(s: &str) -> usize {
+    let mut n = s.bytes().take_while(|&b| run_byte(b)).count();
+    if matches!(s.as_bytes().get(n), Some(b'+' | b'-'))
+        && matches!(s.as_bytes().get(n - 1), Some(b'e' | b'E'))
+        && mantissa_prefix(&s[..n - 1]) == n - 1
+    {
+        n += 1;
+        n += s[n..].bytes().take_while(|&b| run_byte(b)).count();
+    }
+    n
+}
+
+// A key reader may consume part of a raw numeric candidate. Only the ASCII
+// characters admitted to that candidate can remain in its unused suffix.
+pub(crate) fn lex_candidate_tail(mut tail: &str, mut start: u32) -> Vec<LexToken> {
+    let mut tokens = Vec::new();
+    while let Some(&first) = tail.as_bytes().first() {
+        let (kind, width) = if first.is_ascii_digit() {
+            (K::NumCandidate, numeric_candidate_len(tail))
+        } else if first.is_ascii_alphabetic() || first == b'_' {
+            (
+                K::Ident,
+                tail.bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count(),
+            )
+        } else {
+            PUNCT
+                .iter()
+                .find_map(|(spelling, kind)| {
+                    tail.starts_with(spelling)
+                        .then_some((*kind, spelling.len()))
+                })
+                .unwrap_or((K::ErrorToken, 1))
+        };
+        let end = start + width as u32;
+        tokens.push(LexToken {
+            kind,
+            range: TextRange::new(start, end),
+        });
+        start = end;
+        tail = &tail[width..];
+    }
+    tokens
+}
+
+fn block_comment_end(source: &str, start: usize) -> (usize, usize, usize) {
+    let bytes = source.as_bytes();
+    let mut offset = start + 2;
+    let mut depth = 1usize;
+    let mut maximum = depth;
+    while offset < bytes.len() && depth > 0 {
+        match bytes.get(offset..offset + 2) {
+            Some(b"/*") => {
+                depth += 1;
+                maximum = maximum.max(depth);
+                offset += 2;
+            }
+            Some(b"*/") => {
+                depth -= 1;
+                offset += 2;
+            }
+            _ => offset += 1,
+        }
+    }
+    (offset, depth, maximum)
+}
+
+fn valid_precision(text: &str) -> bool {
+    text.strip_prefix('.').is_some_and(|digits| {
+        !digits.is_empty()
+            && digits.len() <= 2
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && digits.parse::<u8>().is_ok_and(|value| value <= 18)
+    })
+}
+
 impl Lexer<'_> {
     fn tail(&self) -> &str {
         &self.source[self.pos..]
@@ -219,12 +343,29 @@ impl Lexer<'_> {
             ));
         }
     }
+    fn check_controls(&mut self, start: usize, end: usize, multiline: bool) {
+        for (offset, ch) in self.source[start..end].char_indices() {
+            let position = start + offset;
+            if multiline
+                && (matches!(ch, '\t' | '\n')
+                    || (ch == '\r' && self.source.as_bytes().get(position + 1) == Some(&b'\n')))
+            {
+                continue;
+            }
+            if let Some((code, message)) = forbidden_control(ch) {
+                self.error(code, position, position + ch.len_utf8(), message);
+            }
+        }
+    }
     fn trivia(&mut self) -> Option<K> {
         if !self.can_scan() {
             return None;
         }
         let s = self.tail();
         let start = self.pos;
+        if start == 0 && s.starts_with('\u{feff}') {
+            return Some(self.emit(K::Bom, 3));
+        }
         let b = *s.as_bytes().first()?;
         let (kind, end) = match b {
             b' ' | b'\t' => (
@@ -252,51 +393,29 @@ impl Lexer<'_> {
                 (kind, end)
             }
             b'/' if s.starts_with("/*") => {
-                let bytes = self.source.as_bytes();
-                let mut i = start + 2;
-                let mut depth = 1;
-                while i < bytes.len() && depth > 0 {
-                    match bytes.get(i..i + 2) {
-                        Some(b"/*") => {
-                            depth += 1;
-                            i += 2;
-                        }
-                        Some(b"*/") => {
-                            depth -= 1;
-                            i += 2;
-                        }
-                        _ => {
-                            i += 1;
-                        }
-                    }
+                let (end, depth, maximum) = block_comment_end(self.source, start);
+                if maximum > self.limits.depth() {
+                    self.error(
+                        D::DepthLimitExceeded,
+                        start,
+                        end,
+                        "comment depth limit exceeded",
+                    );
                 }
                 if depth > 0 {
                     self.error(
                         D::UnterminatedComment,
                         start,
-                        i,
+                        end,
                         "unterminated block comment",
                     );
                 }
-                (K::BlockComment, i)
+                (K::BlockComment, end)
             }
             _ => return None,
         };
         if matches!(kind, K::LineComment | K::DocComment | K::BlockComment) {
-            for (i, c) in self.source[start..end].char_indices() {
-                let p = start + i;
-                if c == '\r' && self.source.as_bytes().get(p + 1) != Some(&b'\n') {
-                    self.error(D::BareCarriageReturn, p, p + 1, "bare carriage return");
-                }
-                if bidi(c) {
-                    self.error(
-                        D::BidiControlCharacter,
-                        p,
-                        p + c.len_utf8(),
-                        "unescaped bidi control",
-                    );
-                }
-            }
+            self.check_controls(start, end, true);
         }
         Some(self.emit(kind, end))
     }
@@ -310,11 +429,11 @@ impl Lexer<'_> {
                 let n = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
                 if n > 0 && rest.as_bytes().get(n) == Some(&b'}') {
                     let end = start + 4 + n;
-                    if u32::from_str_radix(rest[..n].trim_start_matches('0'), 16)
-                        .ok()
-                        .or_else(|| rest[..n].bytes().all(|b| b == b'0').then_some(0))
-                        .and_then(char::from_u32)
-                        .is_some()
+                    if n <= 6
+                        && u32::from_str_radix(&rest[..n], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .is_some()
                     {
                         return end;
                     }
@@ -336,6 +455,9 @@ impl Lexer<'_> {
         start + 1
     }
     fn normal(&mut self, depth: usize) -> K {
+        if !self.can_scan() {
+            return K::Eof;
+        }
         if let Some(k) = self.trivia() {
             return k;
         }
@@ -358,12 +480,25 @@ impl Lexer<'_> {
         }
         if b == b'r' {
             let hashes = s.as_bytes()[1..].iter().take_while(|&&b| b == b'#').count();
-            if hashes <= 16 && s.as_bytes().get(hashes + 1) == Some(&b'"') {
+            if s.as_bytes().get(hashes + 1) == Some(&b'"') {
                 let open = hashes + 2;
                 let close = format!("\"{}", "#".repeat(hashes));
-                if let Some(i) = s[open..].find(&close) {
-                    return self.emit(K::Raw, start + open + i + close.len());
+                let valid = hashes <= 16;
+                let closing = s[open..].find(&close);
+                if !valid {
+                    self.error(
+                        D::UnexpectedToken,
+                        start,
+                        start + open,
+                        "raw delimiter exceeds sixteen hashes",
+                    );
                 }
+                if let Some(i) = closing {
+                    let end = start + open + i + close.len();
+                    self.check_controls(start + open, end, true);
+                    return self.emit(if valid { K::Raw } else { K::ErrorToken }, end);
+                }
+                self.check_controls(start + open, self.source.len(), true);
                 self.error(
                     D::UnterminatedString,
                     start,
@@ -378,22 +513,16 @@ impl Lexer<'_> {
             while i < self.source.len() {
                 let c = self.source[i..].chars().next().unwrap();
                 match c {
-                    '"' => return self.emit(K::String, i + 1),
+                    '"' => {
+                        self.check_controls(start, i + 1, false);
+                        return self.emit(K::String, i + 1);
+                    }
                     '\r' | '\n' => break,
                     '\\' => i = self.escape(i),
-                    _ => {
-                        if bidi(c) {
-                            self.error(
-                                D::BidiControlCharacter,
-                                i,
-                                i + c.len_utf8(),
-                                "unescaped bidi control",
-                            );
-                        }
-                        i += c.len_utf8();
-                    }
+                    _ => i += c.len_utf8(),
                 }
             }
+            self.check_controls(start, i, false);
             self.error(D::UnterminatedString, start, i, "unterminated string");
             return self.emit(K::ErrorToken, i);
         }
@@ -405,15 +534,7 @@ impl Lexer<'_> {
             return self.emit(K::Ident, start + n);
         }
         if b.is_ascii_digit() {
-            let mut n = s.bytes().take_while(|&b| run_byte(b)).count();
-            if matches!(s.as_bytes().get(n), Some(b'+' | b'-'))
-                && matches!(s.as_bytes().get(n - 1), Some(b'e' | b'E'))
-                && number_prefix(&s[..n - 1]) == n - 1
-            {
-                n += 1;
-                n += s[n..].bytes().take_while(|&b| run_byte(b)).count();
-            }
-            return self.emit(K::NumCandidate, start + n);
+            return self.emit(K::NumCandidate, start + numeric_candidate_len(s));
         }
         if b == b'#' {
             let n = 1 + s[1..]
@@ -433,16 +554,9 @@ impl Lexer<'_> {
             }
         }
         let c = s.chars().next().unwrap();
-        self.error(
-            if bidi(c) {
-                D::BidiControlCharacter
-            } else {
-                D::UnexpectedToken
-            },
-            start,
-            start + c.len_utf8(),
-            "unexpected character",
-        );
+        let (code, message) =
+            forbidden_control(c).unwrap_or((D::UnexpectedToken, "unexpected character"));
+        self.error(code, start, start + c.len_utf8(), message);
         self.emit(K::ErrorToken, start + c.len_utf8())
     }
     fn format(&mut self, depth: usize) {
@@ -464,6 +578,7 @@ impl Lexer<'_> {
                 }
                 '\\' => {
                     let end = self.escape(start);
+                    self.check_controls(start, end, false);
                     self.emit(K::FmtEscape, end);
                 }
                 '\r' | '\n' => break,
@@ -476,20 +591,15 @@ impl Lexer<'_> {
                     );
                     self.emit(K::ErrorToken, start + 1);
                 }
-                _ if bidi(c) => {
-                    self.error(
-                        D::BidiControlCharacter,
-                        start,
-                        start + c.len_utf8(),
-                        "unescaped bidi control",
-                    );
+                _ if forbidden_control(c).is_some() => {
+                    self.check_controls(start, start + c.len_utf8(), false);
                     self.emit(K::ErrorToken, start + c.len_utf8());
                 }
                 _ => {
                     let n = s
                         .char_indices()
                         .find(|&(_, c)| {
-                            matches!(c, '"' | '{' | '}' | '\\' | '\r' | '\n') || bidi(c)
+                            matches!(c, '"' | '{' | '}' | '\\') || forbidden_control(c).is_some()
                         })
                         .map_or(s.len(), |(i, _)| i);
                     self.emit(K::FmtText, start + n);
@@ -508,53 +618,30 @@ impl Lexer<'_> {
     fn interpolation(&mut self, depth: usize, braced: bool) {
         let mut closers = Vec::new();
         let mut pending = 0usize;
+        let mut precision = false;
         while self.can_scan() {
+            if self.trivia().is_some() {
+                continue;
+            }
+            if !self.can_scan() {
+                break;
+            }
             let s = self.tail();
             let start = self.pos;
             if braced && closers.is_empty() && s.starts_with('}') {
                 self.emit(K::InterpClose, start + 1);
                 return;
             }
-            if closers.is_empty() && pending == 0 && s.starts_with(':') && !s.starts_with("::") {
+            if !precision
+                && closers.is_empty()
+                && pending == 0
+                && s.starts_with(':')
+                && !s.starts_with("::")
+            {
                 self.emit(K::FmtColon, start + 1);
-                while self.trivia().is_some() {}
-                let start = self.pos;
-                let s = self.tail();
-                let n = s
-                    .char_indices()
-                    .find(|&(i, c)| {
-                        matches!(c, ' ' | '\t' | '\r' | '\n' | '}')
-                            || s[i..].starts_with("//")
-                            || s[i..].starts_with("/*")
-                    })
-                    .map_or(s.len(), |(i, _)| i);
-                let mut escaped = false;
-                for (offset, ch) in self.source[start..start + n].char_indices() {
-                    if bidi(ch) && !escaped {
-                        self.error(
-                            D::BidiControlCharacter,
-                            start + offset,
-                            start + offset + ch.len_utf8(),
-                            "unescaped bidi control",
-                        );
-                    }
-                    escaped = ch == '\\' && !escaped;
-                }
-                self.emit(K::FmtPrecision, self.pos + n);
-                while self.trivia().is_some() {}
-                if braced && self.tail().starts_with('}') {
-                    self.emit(K::InterpClose, self.pos + 1);
-                    return;
-                }
-                if braced && self.truncation.is_none() {
-                    self.error(
-                        D::InvalidPrecision,
-                        self.pos,
-                        self.pos,
-                        "expected interpolation close",
-                    );
-                }
-                return;
+                precision = true;
+                self.precision(braced);
+                continue;
             }
             let k = self.normal(depth);
             if let Some(close) = k.closer().filter(|_| k != K::FmtOpen) {
@@ -592,15 +679,53 @@ impl Lexer<'_> {
             );
         }
     }
+
+    fn precision(&mut self, braced: bool) {
+        while self.trivia().is_some() {}
+        if self.truncation.is_some() {
+            return;
+        }
+        let start = self.pos;
+        let width = self.tail().strip_prefix('.').map_or(0, |digits| {
+            1 + digits.bytes().take_while(u8::is_ascii_digit).count()
+        });
+        let end = start + width;
+        if !valid_precision(&self.source[start..end]) {
+            self.error(
+                D::InvalidPrecision,
+                start,
+                end,
+                "expected precision 0 through 18",
+            );
+        }
+        if width != 0 {
+            self.emit(K::FmtPrecision, end);
+        }
+        while self.trivia().is_some() {}
+        if self.truncation.is_none()
+            && ((braced && !self.tail().starts_with('}')) || (!braced && !self.tail().is_empty()))
+        {
+            let end = self.pos + self.tail().chars().next().map_or(0, char::len_utf8);
+            self.error(
+                D::InvalidPrecision,
+                self.pos,
+                end,
+                "expected end of interpolation precision",
+            );
+        }
+    }
 }
 const PUNCT: &[(&str, K)] = &[
+    ("<=>?", K::BindForward),
     ("<=>", K::Bind),
     ("=>", K::Arrow),
+    ("->", K::ThinArrow),
     ("::", K::ColonColon),
     ("...", K::Ellipsis),
     ("$(", K::QueryOpen),
     ("??", K::Coalesce),
     ("||", K::Or),
+    ("|", K::Pipe),
     ("&&", K::And),
     ("==", K::EqEq),
     ("!=", K::NotEq),
@@ -629,3 +754,34 @@ const PUNCT: &[(&str, K)] = &[
     ("/", K::Slash),
     ("%", K::Percent),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_candidates_are_classified_only_by_value_readers() {
+        for (text, expected) in [
+            ("0", Some(NumberKind::Uint)),
+            ("0001", Some(NumberKind::Uint)),
+            ("99999999999999999999999", Some(NumberKind::Uint)),
+            ("1.2", Some(NumberKind::Number)),
+            ("1E+2", Some(NumberKind::Number)),
+            ("1e-2px", Some(NumberKind::Unit)),
+            ("50%", Some(NumberKind::Unit)),
+            ("18446744073709551615u64", Some(NumberKind::Unit)),
+            ("50%2", None),
+            ("2.foo", None),
+            ("2xs", None),
+            ("1e-", None),
+            ("1.0u64", None),
+            ("18446744073709551616u64", None),
+        ] {
+            let lexed = lex(text, ParseLimits::default());
+            assert!(lexed.diagnostics.is_empty(), "{text}");
+            assert_eq!(lexed.tokens[0].kind, K::NumCandidate);
+            assert_eq!(lexed.tokens[0].range, TextRange::new(0, text.len() as u32));
+            assert!(number_kind(text) == expected, "{text}");
+        }
+    }
+}

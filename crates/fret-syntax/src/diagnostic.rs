@@ -3,6 +3,10 @@ use crate::TextRange;
 #[non_exhaustive]
 pub enum DiagnosticCode {
     MissingHeader,
+    InvalidHeader,
+    RepeatedHeader,
+    UnsupportedGrammarRevision,
+    InvalidUtf8,
     InvalidNumberSuffix,
     InvalidColor,
     UnterminatedString,
@@ -16,11 +20,14 @@ pub enum DiagnosticCode {
     DepthLimitExceeded,
     BareCarriageReturn,
     BidiControlCharacter,
+    ZeroWidthControlCharacter,
+    ControlCharacter,
     ByteLimitExceeded,
     TokenLimitExceeded,
     ErrorLimitExceeded,
     InvalidDirective,
     InvalidIdentifier,
+    DuplicateModifier,
     InvalidPrecision,
     InvalidEdit,
 }
