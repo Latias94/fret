@@ -16,6 +16,7 @@ fret-data.workspace = true
 fret-devtools.workspace = true
 fret-grid.workspace = true
 fret-inspector.workspace = true
+fret-syntax.workspace = true
 fret-table.workspace = true
 serde.workspace = true
 serde_json.workspace = true

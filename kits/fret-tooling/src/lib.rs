@@ -5,6 +5,7 @@ mod diagnostics;
 mod docs;
 mod format;
 mod lint;
+pub mod native;
 mod overlay;
 pub mod patch;
 pub mod registry_lock;
