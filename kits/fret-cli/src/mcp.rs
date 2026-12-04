@@ -255,11 +255,6 @@ impl Session {
                     .as_deref()
                     .map(|path| self.path(path))
                     .transpose()?;
-                args.lock = args
-                    .lock
-                    .as_deref()
-                    .map(|path| self.path(path))
-                    .transpose()?;
                 let result = add::install_scoped(&self.root, &args)?;
                 Ok((true, serde_json::to_value(result)?))
             }
@@ -525,7 +520,7 @@ fn tools() -> Vec<Value> {
             "add",
             "Install a checksum-verified registry recipe with server write permission.",
             &["recipe"],
-            json!({"recipe":string(), "from":string(), "mode":{"enum":["copy","import"]}, "dest":string(), "lock":string(), "force":boolean()}),
+            json!({"recipe":string(), "from":string(), "mode":{"enum":["copy","import"]}, "dest":string(), "force":boolean()}),
         ),
     ]
 }

@@ -4,7 +4,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use fret_data::asset::{AssetUri, PackageRoots};
+use fret_data::asset::PackageRoots;
+pub(super) use fret_tooling::registry_lock::validate_relative_path as portable_path;
 
 use crate::CliResult;
 
@@ -21,26 +22,7 @@ pub(super) fn package_path(package: &str) -> CliResult<&str> {
     Ok(name)
 }
 
-pub(super) fn portable_path(path: &str) -> CliResult<()> {
-    let uri = AssetUri::new(path)?;
-    if uri.as_str() != path
-        || uri.scheme().is_some()
-        || uri.package_id().is_some()
-        || path
-            .split('/')
-            .any(|part| part.eq_ignore_ascii_case(".git"))
-    {
-        return Err(format!("expected a portable relative path, got {path:?}").into());
-    }
-    Ok(())
-}
-
-pub(super) fn relative_output(
-    root: &Path,
-    absolute_root: &Path,
-    path: &Path,
-    allow_root: bool,
-) -> CliResult<String> {
+pub(super) fn relative_output(root: &Path, absolute_root: &Path, path: &Path) -> CliResult<String> {
     let outside = || format!("{} is outside the workspace", path.display());
     if path.components().any(|part| part == Component::ParentDir) {
         return Err(outside().into());
@@ -74,7 +56,7 @@ pub(super) fn relative_output(
         }
     }
     let name = parts.join("/");
-    if !allow_root || !name.is_empty() {
+    if !name.is_empty() {
         portable_path(&name)?;
     }
     Ok(name)

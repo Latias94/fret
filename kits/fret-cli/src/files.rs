@@ -8,6 +8,7 @@ use std::{
 use fret_data::asset::{
     AssetBytes, AssetProvider, AssetStatus, AssetUri, CompositeAssetProvider, PackageRoots,
 };
+use fret_tooling::registry_lock::FRET_LOCK_FILE;
 use fret_ui_assets::BuiltinAssetProvider;
 
 use super::CliResult;
@@ -54,7 +55,7 @@ impl Sources {
         let root = configured_root.unwrap_or_else(|| {
             starting_dir
                 .ancestors()
-                .find(|dir| dir.join(crate::add::DEFAULT_LOCK).is_file())
+                .find(|dir| dir.join(FRET_LOCK_FILE).is_file())
                 .unwrap_or(&starting_dir)
         });
         let root = if let Some(pinned) = &self.pinned_root {

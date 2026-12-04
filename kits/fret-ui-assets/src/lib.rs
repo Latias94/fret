@@ -1,4 +1,4 @@
-//! Embedded `.fret` packages for App, Studio, and the shared vector icons.
+//! Embedded `.fret` packages for App, Studio, catalog stories, and shared assets.
 
 use std::sync::OnceLock;
 
@@ -84,7 +84,7 @@ pub enum AssetKind {
     Other,
 }
 
-/// Serves static embedded bytes for `@fret-ui/app`, `@fret-ui/icons`, and `@fret-ui/studio`.
+/// Serves the built-in `@fret-ui` packages from static embedded bytes.
 #[derive(Debug)]
 pub struct BuiltinAssetProvider {
     roots: &'static PackageRoots,
@@ -112,6 +112,30 @@ impl BuiltinAssetProvider {
             version: env!("CARGO_PKG_VERSION").into(),
             packages: PACKAGES.iter().map(EmbeddedPackage::manifest).collect(),
         })
+    }
+
+    /// Returns canonical catalog sources in URI order from `@fret-ui/stories`.
+    /// Story candidates live directly under `app/` or `studio/`. Underscore-prefixed
+    /// files are support modules. Metadata validation belongs to the catalog consumer.
+    pub fn story_sources(&self) -> impl Iterator<Item = (AssetUri, &'static str)> + use<> {
+        let roots = self.roots;
+        PACKAGES
+            .iter()
+            .find(|package| package.id == "@fret-ui/stories")
+            .into_iter()
+            .flat_map(|package| package.assets)
+            .filter_map(move |asset| {
+                let (directory, name) = asset.uri.rsplit_once('/')?;
+                if directory == "@fret-ui/stories"
+                    || !name.ends_with(".fret")
+                    || name.starts_with('_')
+                {
+                    return None;
+                }
+                let uri = roots.resolve(asset.uri).expect("embedded asset URI");
+                let source = std::str::from_utf8(asset.bytes).expect("embedded blueprint is UTF-8");
+                Some((uri, source))
+            })
     }
 }
 

@@ -267,6 +267,36 @@ fn session(root: &Path, allow_add: bool, messages: &[Value]) -> Vec<Value> {
 }
 
 #[test]
+fn mcp_docs_include_the_number_field_story_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let replies = session(
+        root.path(),
+        false,
+        &[
+            json!({"jsonrpc":"2.0", "id":"init", "method":"initialize", "params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
+            tool(1, "docs", json!({"symbol":"number_field"})),
+        ],
+    );
+    let text = replies[1]["result"]["structuredContent"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("@fret-ui/stories/app/workspace.fret"));
+    let snippet = text
+        .split_once("```fret\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    assert!(snippet.contains("use NumberField"));
+    let assets = fret_ui_assets::BuiltinAssetProvider::new();
+    assert!(assets.story_sources().any(|(uri, source)| {
+        uri.as_str() == "@fret-ui/stories/app/workspace.fret" && source.contains(snippet)
+    }));
+}
+
+#[test]
 fn mcp_exposes_five_tools_and_rolls_back_sequential_draft_batches() {
     let temp = tempfile::tempdir().unwrap();
     project(temp.path());

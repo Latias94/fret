@@ -7,9 +7,11 @@ mod format;
 mod lint;
 mod overlay;
 pub mod patch;
+pub mod registry_lock;
 mod schema;
 pub mod semantic;
 mod source;
+pub mod stories;
 
 pub use diagnostics::{Diagnostic, Severity, apply_fixes, check_blueprint, check_error};
 pub use docs::{SEMANTIC_TOKENS, symbol_docs};

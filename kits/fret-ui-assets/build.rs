@@ -17,23 +17,39 @@ struct Package {
     id: &'static str,
     directory: &'static str,
     required_kits: &'static [&'static str],
+    optional: bool,
 }
 
-const PACKAGES: [Package; 3] = [
+const PACKAGES: &[Package] = &[
     Package {
         id: "@fret-ui/app",
         directory: "fret-ui-app",
         required_kits: &["fret-base", "fret-grid", "fret-table"],
+        optional: false,
+    },
+    Package {
+        id: "@fret-ui/hud",
+        directory: "fret-ui-hud",
+        required_kits: &[],
+        optional: true,
     },
     Package {
         id: "@fret-ui/icons",
         directory: "fret-ui-icons",
         required_kits: &[],
+        optional: false,
+    },
+    Package {
+        id: "@fret-ui/stories",
+        directory: "fret-ui-stories",
+        required_kits: &["fret-base", "fret-grid", "fret-table"],
+        optional: false,
     },
     Package {
         id: "@fret-ui/studio",
         directory: "fret-ui-studio",
         required_kits: &["fret-grid"],
+        optional: false,
     },
 ];
 
@@ -56,15 +72,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     require_directory(&assets)?;
 
     let mut roots = PackageRoots::new();
-    for package in &PACKAGES {
+    let mut packages = Vec::new();
+    for package in PACKAGES {
+        let directory = assets.join(package.directory);
+        match require_directory(&directory) {
+            Err(error) if package.optional && error.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        }
         roots.insert(package.id)?;
+        packages.push((package, directory));
     }
     let mut payload = Vec::new();
     let mut bundles = Vec::new();
     let mut cues = BTreeSet::new();
-    for package in &PACKAGES {
-        let directory = assets.join(package.directory);
-        require_directory(&directory)?;
+    for (package, directory) in packages {
         let mut files = Vec::new();
         collect_files(&directory, "", &mut files)?;
         files.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));

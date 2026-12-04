@@ -11,7 +11,10 @@ use fret_data::{
     },
     patch::CustomTagSpec,
 };
-use fret_tooling::{Diagnostic, Source, check_blueprint, check_error, semantic::SemanticIndex};
+use fret_tooling::{
+    Diagnostic, Source, check_blueprint, check_error, registry_lock::FRET_LOCK_FILE,
+    semantic::SemanticIndex,
+};
 use tower_lsp_server::ls_types::Uri;
 
 use crate::{
@@ -77,14 +80,14 @@ impl Project {
                 continue;
             }
             if seeds.contains(&uri) || self.index.source(&uri).is_none() {
+                if let Some(path) = self.files.source_path(&uri) {
+                    self.identities.insert(uri.clone(), path);
+                }
                 let source = self
                     .files
-                    .source_path(&uri)
-                    .and_then(|path| {
-                        let document = overlays.get(path.as_path()).map(|(_, doc)| *doc);
-                        self.identities.insert(uri.clone(), path);
-                        document.map(|doc| doc.source.with_uri(uri.as_str()))
-                    })
+                    .overlay_path(&uri, |path| overlays.contains_key(path))
+                    .and_then(|path| overlays.get(path.as_path()))
+                    .map(|(_, doc)| doc.source.with_uri(uri.as_str()))
                     .or_else(|| {
                         let AssetStatus::Ready { bytes, .. } = self.files.fetch(uri.as_str())
                         else {
@@ -141,7 +144,7 @@ impl Project {
 
     pub(crate) fn uri(&self, logical: &AssetUri) -> Option<Uri> {
         self.files
-            .source_path(logical)
+            .overlay_path(logical, |path| self.opened.contains_key(path))
             .and_then(|path| self.opened.get(&path).cloned())
             .or_else(|| self.files.uri(logical, self.index.source(logical)?.text()))
     }
@@ -200,15 +203,16 @@ impl AssetProvider for Tracking<'_, '_> {
             self.dependencies.insert(uri.clone());
             let source = if uri == *self.entry.0 {
                 Some(self.entry.1)
-            } else if let Some(path) = self.files.source_path(&uri) {
-                let source = self
-                    .overlays
-                    .get(path.as_path())
-                    .map(|(_, doc)| &doc.source);
-                self.identities.entry(uri).or_insert(path);
-                source
             } else {
-                None
+                let source = self
+                    .files
+                    .overlay_path(&uri, |path| self.overlays.contains_key(path))
+                    .and_then(|path| self.overlays.get(path.as_path()))
+                    .map(|(_, doc)| &doc.source);
+                if let Some(path) = self.files.source_path(&uri) {
+                    self.identities.entry(uri).or_insert(path);
+                }
+                source
             };
             if let Some(source) = source {
                 return AssetStatus::Ready {
@@ -272,7 +276,12 @@ pub(crate) fn locate_file<'a>(
         Some(path) => Cow::Borrowed(path),
         None => Cow::Owned(canonical_path(raw)?),
     };
-    let root = if let Some(root) = configured {
+    let root = if let Some(root) = builtin
+        .root()
+        .filter(|root| raw.starts_with(root) && path.starts_with(root))
+    {
+        root
+    } else if let Some(root) = configured {
         if !path.starts_with(root) {
             return None;
         }
@@ -283,11 +292,7 @@ pub(crate) fn locate_file<'a>(
         let parent = path.parent()?;
         parent
             .ancestors()
-            .find(|path| {
-                crate::files::LOCKS
-                    .iter()
-                    .any(|name| path.join(name).is_file())
-            })
+            .find(|path| path.join(FRET_LOCK_FILE).is_file())
             .unwrap_or(parent)
     };
     Some((root.to_owned(), path))

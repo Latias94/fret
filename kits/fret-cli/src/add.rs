@@ -11,7 +11,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use fret_tooling::sha256;
+use fret_tooling::{
+    registry_lock::{FRET_LOCK_FILE, FRET_LOCK_SCHEMA_VERSION, read_package_mappings},
+    sha256,
+};
 use serde::{Deserialize, Serialize};
 
 use self::{
@@ -30,14 +33,12 @@ use super::{
     utf8,
 };
 
-pub(super) const DEFAULT_LOCK: &str = "fret-lock.json";
+const LEGACY_LOCK: &str = "fret-registry.lock.json";
 pub(super) const USAGE: &str = "Usage: fret add <recipe> [--from <source>] [--mode copy|import] \
-[--root <dir>] [--dest <dir>] [--lock <file> | -o <file> | --output <file> | --out <file>] [--force]
+[--root <dir>] [--dest <dir>] [--force]
 Sources are a local manifest or directory containing fret-registry.json, an HTTPS manifest URL,
 or git+https://<repo>[#<ref>]. Omit --from to use the embedded catalog.
-Package directories are <dest>/<org>/<pkg>. The defaults are ui for copy and .fret/packages for import.
-The default fret-lock.json registers package-import directories relative to the workspace root.
-For a custom lock, pass each mapping to consuming commands with --package @org/pkg=<dir>.";
+Package directories are <dest>/<org>/<pkg>. The defaults are ui for copy and .fret/packages for import.";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +48,6 @@ pub(super) struct AddOptions {
     #[serde(default)]
     pub mode: AddMode,
     pub dest: Option<PathBuf>,
-    pub lock: Option<PathBuf>,
     #[serde(default)]
     pub force: bool,
 }
@@ -88,12 +88,13 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let mut mode = None;
     let mut root = None;
     let mut dest = None;
-    let mut lock = None;
     let mut force = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
-                println!("{USAGE}");
+                println!(
+                    "{USAGE}\n{FRET_LOCK_FILE} records installed packages at the workspace root.\nTo migrate an older custom lock file, move it to {FRET_LOCK_FILE} at the workspace root."
+                );
                 return Ok(true);
             }
             Some("--force") => force = true,
@@ -110,7 +111,10 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             Some("--root") => set_once(&mut root, PathBuf::from(next(&mut args, &arg)?), "--root")?,
             Some("--dest") => set_once(&mut dest, PathBuf::from(next(&mut args, &arg)?), "--dest")?,
             Some("--lock" | "-o" | "--output" | "--out") => {
-                set_once(&mut lock, PathBuf::from(next(&mut args, &arg)?), "--lock")?;
+                return Err(format!(
+                    "{arg:?} is no longer supported by fret add. Omit it to use {FRET_LOCK_FILE} at the workspace root."
+                )
+                .into());
             }
             Some(flag) if flag.starts_with('-') => {
                 return Err(format!("unknown option {flag:?}").into());
@@ -129,7 +133,6 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             from,
             mode: mode.unwrap_or_default(),
             dest,
-            lock,
             force,
         },
         &CommandTransport,
@@ -144,14 +147,15 @@ pub(super) fn install_scoped(root: &PinnedDirectory, options: &AddOptions) -> Cl
     install_in(root, root.path(), options, &CommandTransport, true)
 }
 
-/// Discovers the import-mode package directories registered by the default lock.
+/// Discovers the package directories registered by the canonical lock.
 pub(super) fn package_roots(
     root: &PinnedDirectory,
 ) -> CliResult<BTreeMap<String, PinnedDirectory>> {
-    let (lock, _) = RegistryLock::read(root, DEFAULT_LOCK)?;
-    lock.validated_index(DEFAULT_LOCK)?;
-    let packages = lock
-        .packages
+    let mappings = read_lock(root)?
+        .map(|bytes| read_package_mappings(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    let packages = mappings
         .into_iter()
         .map(|(package, directory)| {
             let path = path::existing_directory(root.path(), &directory)?;
@@ -193,12 +197,18 @@ fn install_in(
 ) -> CliResult<AddReport> {
     workspace.verify()?;
     let root = workspace.path();
-    let lock_name = relative_output(
-        root,
-        absolute_root,
-        options.lock.as_deref().unwrap_or(Path::new(DEFAULT_LOCK)),
-        false,
-    )?;
+    if root.join(LEGACY_LOCK).is_file() {
+        if root.join(FRET_LOCK_FILE).try_exists()? {
+            return Err(format!(
+                "found both {LEGACY_LOCK} and {FRET_LOCK_FILE}. Review the legacy file and move it out of the workspace before installing."
+            )
+            .into());
+        }
+        return Err(format!(
+            "found legacy {LEGACY_LOCK}. To migrate, rename {LEGACY_LOCK} to {FRET_LOCK_FILE} before installing."
+        )
+        .into());
+    }
     let dest = relative_output(
         root,
         absolute_root,
@@ -206,10 +216,9 @@ fn install_in(
             .dest
             .as_deref()
             .unwrap_or_else(|| options.mode.default_destination()),
-        true,
     )?;
-    let (mut lock, lock_before) = RegistryLock::read(workspace, &lock_name)?;
-    let previous = lock.validated_index(&lock_name)?;
+    let (mut lock, lock_before) = RegistryLock::read(workspace)?;
+    let previous = lock.validated_index()?;
 
     let mut resolution = registry::resolve(
         workspace,
@@ -245,7 +254,7 @@ fn install_in(
         recipe: record.recipe.clone(),
         mode: record.mode,
         entry: record.entry.clone(),
-        lock: lock_name.clone(),
+        lock: FRET_LOCK_FILE.to_owned(),
         lock_changed: false,
         packages: BTreeMap::new(),
         written: Vec::new(),
@@ -258,8 +267,18 @@ fn install_in(
     lock.installs.sort_by(|left, right| {
         (left.mode, &left.dest, &left.recipe).cmp(&(right.mode, &right.dest, &right.recipe))
     });
-    let next = lock.index(&lock_name)?;
-    lock.packages = next.packages;
+    let next = lock.index()?;
+    lock.packages
+        .retain(|package, _| !previous.packages.contains_key(package));
+    for (package, directory) in next.packages {
+        if let Some(manual) = lock.packages.insert(package.clone(), directory.clone())
+            && manual != directory
+        {
+            return Err(
+                format!("{package} already maps to {manual}; choose a common --dest").into(),
+            );
+        }
+    }
     report.packages.clone_from(&lock.packages);
 
     let mut pending = Vec::new();
@@ -311,7 +330,7 @@ fn install_in(
     if report.lock_changed || !writes.is_empty() {
         // Check the lock baseline during repair as another install may have changed ownership.
         writes.push(Write {
-            path: root.join(lock_name),
+            path: root.join(FRET_LOCK_FILE),
             before: lock_before,
             after: lock_after,
         });
@@ -340,13 +359,14 @@ fn install_in(
 struct RegistryLock {
     schema_version: u32,
     packages: BTreeMap<String, String>,
+    #[serde(default)]
     installs: Vec<LockedInstall>,
 }
 
 impl Default for RegistryLock {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: FRET_LOCK_SCHEMA_VERSION,
             packages: BTreeMap::new(),
             installs: Vec::new(),
         }
@@ -379,32 +399,45 @@ struct LockIndex {
     files: BTreeMap<String, String>,
 }
 
+fn read_lock(root: &PinnedDirectory) -> CliResult<Option<Vec<u8>>> {
+    root.verify()?;
+    let before = read_file(root.path(), FRET_LOCK_FILE, MAX_JSON_BYTES)?;
+    root.verify()?;
+    Ok(before)
+}
+
 impl RegistryLock {
-    fn read(root: &PinnedDirectory, name: &str) -> CliResult<(Self, Option<Vec<u8>>)> {
-        root.verify()?;
-        let before = read_file(root.path(), name, MAX_JSON_BYTES)?;
-        root.verify()?;
+    fn read(root: &PinnedDirectory) -> CliResult<(Self, Option<Vec<u8>>)> {
+        let before = read_lock(root)?;
         let lock = match &before {
-            Some(bytes) => serde_json::from_slice(bytes)
-                .map_err(|error| format!("invalid registry lock {name}: {error}"))?,
+            Some(bytes) => {
+                let mut lock: Self = serde_json::from_slice(bytes)
+                    .map_err(|error| format!("invalid registry lock {FRET_LOCK_FILE}: {error}"))?;
+                lock.packages = read_package_mappings(bytes)?;
+                lock
+            }
             None => Self::default(),
         };
         Ok((lock, before))
     }
 
-    fn validated_index(&self, name: &str) -> CliResult<LockIndex> {
-        let index = self.index(name)?;
-        if self.packages != index.packages {
+    fn validated_index(&self) -> CliResult<LockIndex> {
+        let index = self.index()?;
+        if index
+            .packages
+            .iter()
+            .any(|(package, directory)| self.packages.get(package) != Some(directory))
+        {
             return Err(format!(
-                "registry lock {name} disagrees with its resolved import directories"
+                "registry lock {FRET_LOCK_FILE} disagrees with its resolved import directories"
             )
             .into());
         }
         Ok(index)
     }
 
-    fn index(&self, lock_name: &str) -> CliResult<LockIndex> {
-        if self.schema_version != 1 {
+    fn index(&self) -> CliResult<LockIndex> {
+        if self.schema_version != FRET_LOCK_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported registry lock schema_version {}",
                 self.schema_version
@@ -441,9 +474,12 @@ impl RegistryLock {
             for recipe in &install.recipes {
                 recipe.validate()?;
                 let directory = join(&install.dest, package_path(&recipe.id)?);
-                if let Some((existing, previous)) =
-                    locations.insert(directory.to_lowercase(), (directory.clone(), recipe))
-                    && (existing != directory || !same_package(previous, recipe))
+                let builtin = matches!(install.source, Origin::Builtin { .. });
+                if let Some((existing, previous, previous_builtin)) = locations.insert(
+                    directory.to_lowercase(),
+                    (directory.clone(), recipe, builtin),
+                ) && (existing != directory
+                    || !same_package(previous, recipe, previous_builtin && builtin))
                 {
                     return Err(format!("incompatible registry recipes share {directory}").into());
                 }
@@ -488,24 +524,37 @@ impl RegistryLock {
                 .into());
             }
         }
-        check_output_paths(index.files.keys().map(String::as_str).chain([lock_name]))?;
+        check_output_paths(
+            index
+                .files
+                .keys()
+                .map(String::as_str)
+                .chain([FRET_LOCK_FILE]),
+        )?;
         Ok(index)
     }
 }
 
-fn same_package(left: &Recipe, right: &Recipe) -> bool {
+fn same_package(left: &Recipe, right: &Recipe, builtin: bool) -> bool {
+    // Legacy App and Studio installs owned a gallery wrapper that now lives outside the recipe.
+    let legacy_gallery = builtin && matches!(left.id.as_str(), "@fret-ui/app" | "@fret-ui/studio");
+    let files = |asset: &&registry::Asset| !legacy_gallery || asset.path != "gallery.fret";
     left.id == right.id
         && left.version == right.version
         && left.license == right.license
         && left.entry == right.entry
         && left.dependencies == right.dependencies
         && left.required_kits == right.required_kits
-        && left.files.len() == right.files.len()
         && left
             .files
             .iter()
-            .zip(&right.files)
-            .all(|(left, right)| left.path == right.path && left.sha256 == right.sha256)
+            .filter(files)
+            .map(|asset| (&asset.path, &asset.sha256))
+            .eq(right
+                .files
+                .iter()
+                .filter(files)
+                .map(|asset| (&asset.path, &asset.sha256)))
 }
 
 fn check_output_paths<'a>(paths: impl Iterator<Item = &'a str>) -> CliResult<()> {
@@ -539,7 +588,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        AddOptions, DEFAULT_LOCK, install_with, package_roots,
+        AddOptions, FRET_LOCK_FILE, install_with, package_roots,
         source::{GitSnapshot, MANIFEST, Transport},
     };
     use crate::{CliResult, files::PinnedDirectory};
@@ -628,7 +677,7 @@ mod tests {
             package_roots(&PinnedDirectory::new(root).unwrap()).unwrap()["@sample/hello"].path(),
             root.canonicalize().unwrap().join("vendor/sample/hello")
         );
-        let bytes = fs::read(root.join(DEFAULT_LOCK)).unwrap();
+        let bytes = fs::read(root.join(FRET_LOCK_FILE)).unwrap();
         serde_json::from_slice::<Value>(&bytes).unwrap()["installs"][0]["source"].clone()
     }
 

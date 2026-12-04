@@ -2,8 +2,13 @@
 
 mod support;
 
+use fret_tooling::registry_lock::FRET_LOCK_FILE;
 use serde_json::{Value, json};
-use std::fs;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 use support::{Session, at, position, uri};
 
 #[tokio::test]
@@ -368,8 +373,8 @@ async fn package_and_relative_imports_share_unsaved_sources_and_diagnostics() {
     let root = directory.path();
     fs::create_dir(root.join("vendor")).unwrap();
     fs::write(
-        root.join("fret-lock.json"),
-        r#"{"schema_version":1,"packages":{"@vendor/ui":"vendor"}}"#,
+        root.join(FRET_LOCK_FILE),
+        r#"{"schema_version":1,"packages":{"@vendor/ui":"./vendor/"}}"#,
     )
     .unwrap();
     let path = root.join("vendor/card.fret");
@@ -768,7 +773,7 @@ async fn registry_and_disk_lifecycle_feed_the_same_overlay() {
     fs::create_dir_all(library_path.parent().unwrap()).unwrap();
     let installed = "export template Tile { box; }\n";
     fs::write(&library_path, installed).unwrap();
-    let lock = root.join("fret-registry.lock.json");
+    let lock = root.join(FRET_LOCK_FILE);
     let write_lock = || {
         fs::write(
             &lock,
@@ -868,6 +873,282 @@ async fn registry_and_disk_lifecycle_feed_the_same_overlay() {
     assert_eq!(
         lsp.diagnostics(&main_uri, Some(1)).await[0]["code"],
         "E001_KDL_BARE_BOOL"
+    );
+}
+
+fn fret_binary() -> PathBuf {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fret-cli");
+    let output = Command::new(env!("CARGO"))
+        .current_dir(workspace)
+        .args([
+            "build",
+            "--locked",
+            "-p",
+            "fret-cli",
+            "--bin",
+            "fret",
+            "--message-format=json-render-diagnostics",
+            "--target-dir",
+        ])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|message| {
+            if message["reason"] == "compiler-artifact" && message["target"]["name"] == "fret" {
+                message["executable"].as_str().map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .expect("Cargo did not report the fret executable")
+}
+
+#[tokio::test]
+async fn cli_written_lock_updates_open_imports_through_the_registered_watcher() {
+    let fret = fret_binary();
+    let directory = tempfile::tempdir().unwrap();
+    let registry = directory.path().join("registry");
+    let root = directory.path().join("project");
+    fs::create_dir(&registry).unwrap();
+    fs::create_dir(&root).unwrap();
+    let root = dunce::canonicalize(&root).unwrap();
+    let installed = "export template Tile { box; }\n";
+    fs::write(registry.join("index.fret"), installed).unwrap();
+    fs::write(
+        registry.join("fret-registry.json"),
+        json!({
+            "schema_version": 1,
+            "recipes": [{"id": "@vendor/tile", "version": "1.0.0", "license": "MIT",
+                "entry": "index.fret", "files": [{"path": "index.fret", "uri": "index.fret",
+                    "sha256": fret_tooling::sha256(installed.as_bytes())}]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let install = |dest: &str| {
+        let output = Command::new(&fret)
+            .current_dir(&root)
+            .args(["add", "@vendor/tile", "--mode", "import", "--from"])
+            .arg(&registry)
+            .args(["--dest", dest])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    let main = "import \"@vendor/tile/index.fret\" as=local\ntemplate Main { use local::Tile; }\n";
+    let main_uri = uri(&root.join("main.fret"));
+    let definition = at(&main_uri, main, main.find("Tile").unwrap());
+    let lock = root.join(FRET_LOCK_FILE);
+    let watch = |kind| json!({"changes": [{"uri": uri(&lock), "type": kind}]});
+    let mut lsp = Session::with_capabilities(
+        &root,
+        json!({"workspace": {
+            "didChangeWatchedFiles": {"dynamicRegistration": true}
+        }}),
+    )
+    .await;
+    let registration = lsp.accept_registration().await;
+    assert_eq!(registration[0]["method"], "workspace/didChangeWatchedFiles");
+    assert_eq!(
+        registration[0]["registerOptions"]["watchers"],
+        json!([
+            {"globPattern": "**/*.fret"}, {"globPattern": format!("**/{FRET_LOCK_FILE}")}
+        ])
+    );
+
+    lsp.open(&main_uri, 1, main).await;
+    assert!(
+        lsp.diagnostics(&main_uri, Some(1))
+            .await
+            .iter()
+            .any(|item| item["severity"] == 1)
+    );
+    for (kind, dest) in [(1, "vendor"), (2, "relocated")] {
+        install(dest);
+        lsp.notify("workspace/didChangeWatchedFiles", watch(kind))
+            .await;
+        assert!(lsp.diagnostics(&main_uri, Some(1)).await.is_empty());
+        let locations = lsp
+            .request("textDocument/definition", definition.clone())
+            .await;
+        let path = root.join(dest).join("vendor/tile/index.fret");
+        assert_eq!(locations[0]["uri"], uri(&path).as_str());
+    }
+
+    fs::remove_file(&lock).unwrap();
+    lsp.notify("workspace/didChangeWatchedFiles", watch(3))
+        .await;
+    assert!(
+        lsp.diagnostics(&main_uri, Some(1))
+            .await
+            .iter()
+            .any(|item| item["severity"] == 1)
+    );
+    install("relocated");
+    lsp.notify("workspace/didChangeWatchedFiles", watch(1))
+        .await;
+    assert!(lsp.diagnostics(&main_uri, Some(1)).await.is_empty());
+}
+
+#[tokio::test]
+async fn canonical_story_resolves_to_its_exact_builtin_source() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = uri(&root.path().join("main.fret"));
+    let logical = "@fret-ui/stories/app/workspace.fret";
+    let source = format!("import {logical:?} as=demo\ntemplate Main {{ use demo::Story; }}\n");
+    let provider = fret_ui_assets::BuiltinAssetProvider::new();
+    let catalog = fret_tooling::stories::StoryCatalog::discover(provider.story_sources()).unwrap();
+    let story = catalog.get("app.workspace").unwrap();
+    assert_eq!(story.uri.as_str(), logical);
+    let mut lsp = Session::new(root.path()).await;
+    lsp.open(&entry, 1, &source).await;
+    let diagnostics = lsp.diagnostics(&entry, Some(1)).await;
+    assert!(
+        diagnostics.iter().all(|issue| issue["severity"] != 1),
+        "{diagnostics:?}"
+    );
+    let definitions = lsp
+        .request(
+            "textDocument/definition",
+            at(&entry, &source, source.find("::Story").unwrap() + 2),
+        )
+        .await;
+    let target = definitions[0]["uri"]
+        .as_str()
+        .unwrap()
+        .parse::<tower_lsp_server::ls_types::Uri>()
+        .unwrap();
+    let path = target.to_file_path().unwrap();
+    assert!(path.ends_with("stories/app/workspace.fret"), "{path:?}");
+    let opened = fs::read_to_string(&path).unwrap();
+    assert_eq!(opened, story.source);
+    let declaration = opened.find(story.snippet()).unwrap() + "export template ".len();
+    assert_eq!(
+        definitions[0]["range"]["start"],
+        position(&opened, declaration)
+    );
+
+    lsp.open(&target, 1, &opened).await;
+    assert!(
+        lsp.diagnostics(&target, Some(1))
+            .await
+            .iter()
+            .all(|issue| issue["severity"] != 1)
+    );
+    assert!(
+        lsp.diagnostics(&entry, Some(1))
+            .await
+            .iter()
+            .all(|issue| issue["severity"] != 1)
+    );
+    let draft = format!("\n{opened}\nexport template StoryDraft {{ box; }}\n");
+    lsp.change(&target, 2, json!([{"text": draft}])).await;
+    assert!(
+        lsp.diagnostics(&entry, Some(1))
+            .await
+            .iter()
+            .all(|issue| issue["severity"] != 1)
+    );
+    let symbol = at(&entry, &source, source.find("::Story").unwrap() + 2);
+    let current = lsp.request("textDocument/definition", symbol.clone()).await;
+    assert_eq!(current[0]["uri"], target.as_str());
+    assert_eq!(
+        current[0]["range"]["start"],
+        position(&draft, declaration + 1)
+    );
+    let completion = at(
+        &entry,
+        &source,
+        source.find("::Story").unwrap() + "::Story".len(),
+    );
+    let items = lsp
+        .request("textDocument/completion", completion.clone())
+        .await;
+    assert!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["label"] == "demo::StoryDraft"),
+        "{items}"
+    );
+    assert!(
+        lsp.request("textDocument/prepareRename", symbol.clone())
+            .await
+            .is_null()
+    );
+
+    let invalid = draft.replace("StoryDraft { box; }", "StoryDraft { box disabled=true; }");
+    lsp.change(&target, 3, json!([{"text": invalid}])).await;
+    assert_eq!(
+        lsp.diagnostics(&entry, Some(1)).await[0]["code"],
+        "E001_KDL_BARE_BOOL"
+    );
+    lsp.notify(
+        "textDocument/didClose",
+        json!({"textDocument": {"uri": target}}),
+    )
+    .await;
+    assert!(lsp.diagnostics(&target, None).await.is_empty());
+    assert!(
+        lsp.diagnostics(&entry, Some(1))
+            .await
+            .iter()
+            .all(|issue| issue["severity"] != 1)
+    );
+    assert_eq!(
+        lsp.request("textDocument/definition", symbol.clone()).await,
+        definitions
+    );
+    let items = lsp.request("textDocument/completion", completion).await;
+    assert!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["label"] != "demo::StoryDraft")
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), opened);
+
+    lsp.open(&target, 1, &invalid).await;
+    assert_eq!(
+        lsp.diagnostics(&entry, Some(1)).await[0]["code"],
+        "E001_KDL_BARE_BOOL"
+    );
+    let disk = root.path().join("vendor/ui/app/workspace.fret");
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    fs::write(&disk, "export template Story { box; }\n").unwrap();
+    let lock = root.path().join(FRET_LOCK_FILE);
+    fs::write(
+        &lock,
+        r#"{"schema_version":1,"packages":{"@fret-ui/stories":"./vendor/ui/"}}"#,
+    )
+    .unwrap();
+    lsp.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":uri(&lock), "type":1}]}),
+    )
+    .await;
+    assert!(lsp.diagnostics(&entry, Some(1)).await.is_empty());
+    let mapped = lsp.request("textDocument/definition", symbol).await;
+    assert_eq!(
+        mapped[0]["uri"],
+        uri(&dunce::canonicalize(disk).unwrap()).as_str()
     );
 }
 

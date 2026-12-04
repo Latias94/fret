@@ -12,10 +12,10 @@ use fret_data::{
     },
     patch::mount_blueprint,
 };
+use fret_tooling::registry_lock::FRET_LOCK_FILE as LOCK;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const LOCK: &str = "fret-lock.json";
 const PANEL: &str = "// Recipe comment\n\
 import \"../local.fret\" as=local\n\
 import \"@test/widgets/widget.fret\" as=widgets\n\
@@ -267,32 +267,60 @@ fn official_recipes_resolve_embedded_assets_in_both_modes() {
 }
 
 #[test]
+fn stories_recipe_installs_with_its_component_dependencies() {
+    for mode in ["copy", "import"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let added = report(&command(
+            root,
+            &["add", "@fret-ui/stories", "--mode", mode],
+            &[],
+        ));
+        let index = added["entry"].as_str().unwrap();
+        let story = index.strip_suffix("index.fret").unwrap().to_owned() + "app/workspace.fret";
+        let palette = if mode == "copy" {
+            "ui/fret-ui/app/themes/light.fret"
+        } else {
+            "@fret-ui/app/themes/light.fret"
+        };
+        fs::write(
+            root.join("preview.fret"),
+            format!("import {palette:?}\nimport {story:?}\ntemplate Preview {{ use Story; }}\n"),
+        )
+        .unwrap();
+        success(&command(
+            root,
+            &["check", "preview.fret", "--entry", "Preview"],
+            &[],
+        ));
+    }
+}
+
+#[test]
 fn rerun_is_content_gated_and_force_restores_a_local_edit() {
     let fixture = Fixture::new();
-    let arguments = ["--lock", "receipts/custom.json"];
-    let initial = report(&fixture.install(&arguments));
+    let initial = report(&fixture.install(&[]));
+    assert_eq!(initial["lock"], LOCK);
     let file = fixture.workspace.join(initial["entry"].as_str().unwrap());
-    let lock = fixture.workspace.join("receipts/custom.json");
+    let lock = fixture.workspace.join(LOCK);
     let original = fs::read(&file).unwrap();
     let initial_lock = fs::read(&lock).unwrap();
     let file_time = fs::metadata(&file).unwrap().modified().unwrap();
     let lock_time = fs::metadata(&lock).unwrap().modified().unwrap();
-    for flag in ["-o", "--output", "--out"] {
-        let rerun = report(&fixture.install(&[flag, "receipts/custom.json"]));
-        assert_eq!(rerun["written"], json!([]));
-        assert_eq!(rerun["lock_changed"], false);
-        assert_eq!(rerun["preserved"], json!([]));
-        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), file_time);
-        assert_eq!(fs::metadata(&lock).unwrap().modified().unwrap(), lock_time);
-    }
+    let rerun = report(&fixture.install(&[]));
+    assert_eq!(rerun["written"], json!([]));
+    assert_eq!(rerun["lock_changed"], false);
+    assert_eq!(rerun["preserved"], json!([]));
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), file_time);
+    assert_eq!(fs::metadata(&lock).unwrap().modified().unwrap(), lock_time);
     let user_version = b"// locally edited\n";
     fs::write(&file, user_version).unwrap();
-    let preserved = report(&fixture.install(&arguments));
+    let preserved = report(&fixture.install(&[]));
     assert_eq!(preserved["preserved"], json!([initial["entry"]]));
     assert_eq!(fs::read(&file).unwrap(), user_version);
     assert_eq!(fs::read(&lock).unwrap(), initial_lock);
 
-    let restored = report(&fixture.install(&["--lock", "receipts/custom.json", "--force"]));
+    let restored = report(&fixture.install(&["--force"]));
     assert_eq!(restored["written"], json!([initial["entry"]]));
     assert_eq!(fs::read(&file).unwrap(), original);
     assert_eq!(fs::read(&lock).unwrap(), initial_lock);
@@ -466,15 +494,177 @@ fn keyframe_cues_use_the_registry_asset_allowlist_and_copy_rewrite() {
 #[test]
 fn output_paths_cannot_escape_or_collide_with_the_lock() {
     let fixture = Fixture::new();
-    for args in [["--dest", "../elsewhere"], ["--lock", "../lock.json"]] {
-        failure(&fixture.install(&args), "outside the workspace");
-        fixture.assert_clean();
-    }
     failure(
-        &fixture.install(&["--lock", "ui/test/panel/nested/panel.fret"]),
-        "output paths collide",
+        &fixture.install(&["--dest", "../elsewhere"]),
+        "outside the workspace",
     );
     fixture.assert_clean();
+    failure(&fixture.install(&["--dest", LOCK]), "output paths collide");
+    fixture.assert_clean();
+}
+
+#[test]
+fn custom_lock_flags_are_rejected() {
+    let fixture = Fixture::new();
+    for flag in ["--lock", "-o", "--output", "--out"] {
+        let output = fixture.install(&[flag, "custom.json"]);
+        failure(&output, flag);
+        failure(&output, LOCK);
+        fixture.assert_clean();
+    }
+}
+
+#[test]
+fn legacy_lock_prompts_for_rename_before_installing() {
+    let fixture = Fixture::new();
+    report(&fixture.install(&["--mode", "import"]));
+    let lock = fixture.workspace.join(LOCK);
+    let legacy = fixture.workspace.join("fret-registry.lock.json");
+    let bytes = fs::read(&lock).unwrap();
+    fs::rename(&lock, &legacy).unwrap();
+
+    let output = fixture.install(&["--mode", "import"]);
+    failure(&output, "rename fret-registry.lock.json to fret-lock.json");
+    assert!(!lock.exists());
+    assert_eq!(fs::read(&legacy).unwrap(), bytes);
+
+    fs::rename(&legacy, &lock).unwrap();
+    assert_eq!(
+        report(&fixture.install(&["--mode", "import"]))["lock_changed"],
+        false
+    );
+}
+
+#[test]
+fn legacy_mapping_only_lock_survives_rename_and_an_import_install() {
+    let fixture = Fixture::new();
+    let root = &fixture.workspace;
+    fs::create_dir_all(root.join("vendor/manual")).unwrap();
+    fs::write(
+        root.join("vendor/manual/card.fret"),
+        "export template Card { box; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("entry.fret"),
+        "import \"@manual/ui/card.fret\"\ntemplate Main { use Card; }\n",
+    )
+    .unwrap();
+    let legacy = root.join("fret-registry.lock.json");
+    fs::write(
+        &legacy,
+        r#"{"schema_version":1,"packages":{"@manual/ui":"./vendor/manual/"}}"#,
+    )
+    .unwrap();
+    failure(
+        &fixture.install(&["--mode", "import"]),
+        "rename fret-registry.lock.json to fret-lock.json",
+    );
+    fs::rename(legacy, root.join(LOCK)).unwrap();
+    let check = || {
+        success(&command(
+            root,
+            &["check", "entry.fret", "--entry", "Main"],
+            &[],
+        ))
+    };
+    check();
+    success(&command(
+        root,
+        &["bindgen", "entry.fret", "--entry", "Main"],
+        &[],
+    ));
+    let installed = report(&fixture.install(&["--mode", "import"]));
+    assert_eq!(installed["packages"]["@manual/ui"], "vendor/manual");
+    assert_eq!(
+        installed["packages"]["@test/panel"],
+        ".fret/packages/test/panel"
+    );
+    assert_eq!(fixture.lock()["packages"], installed["packages"]);
+    assert_eq!(
+        report(&fixture.install(&["--mode", "import"]))["lock_changed"],
+        false
+    );
+    check();
+}
+
+#[test]
+fn legacy_lock_name_can_be_an_install_directory() {
+    let fixture = Fixture::new();
+    let dest = ["--dest", "fret-registry.lock.json"];
+    report(&fixture.install(&dest));
+    assert!(fixture.workspace.join(dest[1]).is_dir());
+    assert_eq!(report(&fixture.install(&dest))["lock_changed"], false);
+}
+
+#[test]
+fn stories_install_preserves_legacy_gallery_ownership_and_local_edits() {
+    for (package, mode, dest) in [
+        ("app", "import", ".fret/packages"),
+        ("studio", "copy", "ui"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = format!("@fret-ui/{package}");
+        report(&command(root, &["add", &id, "--mode", mode], &[]));
+        let lock_path = root.join(LOCK);
+        let mut lock: Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+        let legacy = &mut lock["installs"][0];
+        let recipe = legacy["recipes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|recipe| recipe["id"] == id)
+            .unwrap();
+        let gallery = format!("{dest}/fret-ui/{package}/gallery.fret");
+        let original = "export template Gallery { box; }\n";
+        let sha256 = fret_tooling::sha256(original.as_bytes());
+        let files = recipe["files"].as_array_mut().unwrap();
+        files.push(
+            json!({"path":"gallery.fret", "uri":format!("{id}/gallery.fret"), "sha256":sha256}),
+        );
+        files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        legacy["files"][&gallery] = json!(sha256);
+        let expected_record = legacy.clone();
+        fs::write(&lock_path, lock.to_string()).unwrap();
+        let edited_gallery = format!("// local edit\n{original}");
+        fs::write(root.join(&gallery), &edited_gallery).unwrap();
+        let index = root.join(format!("{dest}/fret-ui/{package}/index.fret"));
+        let edited_index = format!("// local edit\n{}", fs::read_to_string(&index).unwrap());
+        fs::write(&index, &edited_index).unwrap();
+
+        let added = report(&command(
+            root,
+            &["add", "@fret-ui/stories", "--mode", mode],
+            &[],
+        ));
+        assert!(
+            added["preserved"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(format!("{dest}/fret-ui/{package}/index.fret")))
+        );
+        assert_eq!(fs::read_to_string(&index).unwrap(), edited_index);
+        assert_eq!(
+            fs::read_to_string(root.join(gallery)).unwrap(),
+            edited_gallery
+        );
+        let updated: Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
+        assert!(
+            updated["installs"]
+                .as_array()
+                .unwrap()
+                .contains(&expected_record)
+        );
+        assert_eq!(
+            report(&command(
+                root,
+                &["add", "@fret-ui/stories", "--mode", mode],
+                &[]
+            ))["lock_changed"],
+            false
+        );
+    }
 }
 
 #[test]
