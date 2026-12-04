@@ -29,6 +29,7 @@ theme dark color-scheme=dark {
 extern settings_open bool
 extern row_height float
 extern tile_width float
+action "settings.open"
 template Root {
     box width=960 height=640 flex-direction=column {
         box id=icon-holder { use "icons::Icon" path=$icons::icon.settings size=16; }

@@ -447,6 +447,9 @@ const APP_FILES: &[&str] = &[
     "skeleton",
     "toggle",
     "toolbar",
+    "carousel",
+    "file_dropzone",
+    "stepper",
 ];
 const STUDIO_FILES: [&str; 20] = [
     "inspector_section",
@@ -470,8 +473,9 @@ const STUDIO_FILES: [&str; 20] = [
     "canvas_editors",
     "command_palette",
 ];
-const STUDIO_WORKBENCH_FILES: [&str; 5] = [
+const STUDIO_WORKBENCH_FILES: [&str; 6] = [
     "devtools",
+    "outliner_row",
     "workbench_color_picker",
     "workbench_inspector",
     "workbench_outliner",
@@ -680,8 +684,35 @@ fn gallery_data() -> DataStore {
 
 struct Pack {
     assets: BTreeMap<String, (Arc<[u8]>, u64)>,
+    support: BTreeMap<String, (Arc<[u8]>, u64)>,
     kind: &'static str,
     roots: PackageRoots,
+}
+
+fn load_dir_tree(
+    base: &Path,
+    dir: &Path,
+    prefix: &str,
+    out: &mut BTreeMap<String, (Arc<[u8]>, u64)>,
+) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            load_dir_tree(base, &path, prefix, out);
+        } else if path.extension().is_some_and(|ext| ext == "fret") {
+            let relative = path
+                .strip_prefix(base)
+                .unwrap()
+                .components()
+                .map(|part| part.as_os_str().to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.insert(
+                format!("{prefix}/{relative}"),
+                (fs::read(&path).unwrap().into(), 1),
+            );
+        }
+    }
 }
 
 impl Pack {
@@ -689,8 +720,18 @@ impl Pack {
         let mut roots = PackageRoots::new();
         roots.insert(&format!("@fret-ui/{kind}")).unwrap();
         roots.insert("@fret-ui/icons").unwrap();
+        roots.insert("@fret-ui/stories").unwrap();
+        let mut support = BTreeMap::new();
+        let stories_dir = root().join("stories");
+        load_dir_tree(&stories_dir, &stories_dir, "@fret-ui/stories", &mut support);
+        if kind == "studio" {
+            roots.insert("@fret-ui/app").unwrap();
+            let app_dir = root().join("fret-ui-app");
+            load_dir_tree(&app_dir, &app_dir, "@fret-ui/app", &mut support);
+        }
         let mut pack = Self {
             assets: BTreeMap::new(),
+            support,
             kind,
             roots,
         };
@@ -758,6 +799,12 @@ impl AssetProvider for Pack {
                 rev: 1,
             };
         }
+        if let Some((bytes, rev)) = self.support.get(uri) {
+            return AssetStatus::Ready {
+                bytes: AssetBytes::Shared(Arc::clone(bytes)),
+                rev: *rev,
+            };
+        }
         let Some((bytes, rev)) = self.relative(uri).and_then(|uri| self.assets.get(uri)) else {
             return AssetStatus::NotFound;
         };
@@ -770,6 +817,8 @@ impl AssetProvider for Pack {
     fn revision(&self, uri: &str) -> Option<u64> {
         if uri == ICON_CATALOG {
             Some(1)
+        } else if let Some((_, rev)) = self.support.get(uri) {
+            Some(*rev)
         } else {
             Some(self.assets.get(self.relative(uri)?)?.1)
         }
@@ -811,6 +860,7 @@ fn dual_registry() -> (FretTester, fret_data::PathId, NodeId) {
     roots.insert("@fret-ui/app").unwrap();
     roots.insert("@fret-ui/studio").unwrap();
     roots.insert("@fret-ui/icons").unwrap();
+    roots.insert("@fret-ui/stories").unwrap();
     let mut packs = Registries {
         app: Pack::read("app"),
         studio: Pack::read("studio"),
@@ -1195,7 +1245,8 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
             }
         }
         let catalog = pack.load(&format!("@fret-ui/{kind}/index.fret"));
-        assert_eq!(catalog.dependencies.len(), files.len() + 2);
+        let extra_deps = if kind == "studio" { 3 } else { 2 };
+        assert_eq!(catalog.dependencies.len(), files.len() + extra_deps);
         for file in files {
             let uri = format!("@fret-ui/{kind}/components/{file}.fret");
             assert!(
@@ -1387,7 +1438,11 @@ fn all_components_are_live<'a>(
     active_sources: &BTreeSet<&str>,
 ) {
     let missing: Vec<_> = components
-        .filter(|uri| uri.starts_with("components/") && *uri != "components/overlay_motion.fret")
+        .filter(|uri| {
+            uri.starts_with("components/")
+                && *uri != "components/overlay_motion.fret"
+                && *uri != "components/outliner_row.fret"
+        })
         .filter(|uri| !active_sources.contains(uri))
         .collect();
     assert!(missing.is_empty(), "no live nodes for {missing:?}");
@@ -1400,7 +1455,7 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
     let mut ui = mount_gallery(gallery.clone(), APP_SIZE, false);
     let gallery_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
     let tab = mounted_path(&ui, "gallery_tab");
-    let transfer = mounted_path(&ui, "transfer_active");
+    let transfer = mounted_path(&ui, "craft::transfer_active");
     assert!(ui.store.set(transfer, true.into()));
     let mut sources = BTreeSet::new();
     for page in ["workspace", "craft", "data"] {
@@ -1435,7 +1490,13 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
         .templates
         .iter()
         .chain(&fixture_manifest.templates)
-        .map(|entry| entry.name.as_str())
+        .map(|entry| {
+            entry
+                .name
+                .rsplit("::")
+                .next()
+                .unwrap_or(entry.name.as_str())
+        })
         .collect();
     for component in fixture.declarations("template").filter(|node| {
         node.exported
@@ -2191,6 +2252,7 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
     roots.insert("@fret-ui/app").unwrap();
     roots.insert("@fret-ui/studio").unwrap();
     roots.insert("@fret-ui/icons").unwrap();
+    roots.insert("@fret-ui/stories").unwrap();
     let mut packs = Registries {
         app: Pack::read("app"),
         studio: Pack::read("studio"),
@@ -2860,6 +2922,10 @@ fn copied_subdirectory_and_namespaced_imports_match_package_imports() {
         ] {
             let mut pack = Pack::read(kind);
             if folder == "ui/" {
+                for (file, asset) in &pack.assets {
+                    pack.support
+                        .insert(format!("{prefix}{file}"), asset.clone());
+                }
                 pack.assets = pack
                     .assets
                     .into_iter()
@@ -2869,7 +2935,11 @@ fn copied_subdirectory_and_namespaced_imports_match_package_imports() {
             let source = revision(&mut pack, "light", size, folder, alias);
             assert!(source.dependencies.iter().all(|dep| {
                 let uri = dep.uri.as_str();
-                uri == "fixture.fret" || uri == ICON_CATALOG || uri.starts_with(folder)
+                uri == "fixture.fret"
+                    || uri == ICON_CATALOG
+                    || uri.starts_with(folder)
+                    || uri.starts_with("@fret-ui/stories/")
+                    || uri.starts_with(&prefix)
             }));
             let manifest = source.extract_manifest().unwrap();
             let templates: Vec<_> = manifest

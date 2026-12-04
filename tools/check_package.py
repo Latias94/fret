@@ -15,7 +15,13 @@ import zlib
 ROOT = Path(__file__).resolve().parent.parent
 LICENSES = ("LICENSE-APACHE", "LICENSE-MIT")
 TEST_DIRECTORIES = {"tests", "fixtures", "test-fixtures", "testdata", "goldens", "snapshots"}
-REGISTRIES = ("fret-ui-app", "fret-ui-studio", "fret-ui-icons")
+REGISTRIES = (
+    ("fret-ui-app", "fret-ui-app"),
+    ("fret-ui-studio", "fret-ui-studio"),
+    ("fret-ui-icons", "fret-ui-icons"),
+    ("stories", "fret-ui-stories"),
+    ("recipes/hud", "fret-ui-hud"),
+)
 ENTRY_FILES = {"Cargo.toml", "src/lib.rs"}
 
 
@@ -106,18 +112,27 @@ def check_kits(archive_dir: Path) -> None:
     packages = {package["name"]: package for package in workspace_members("kits/Cargo.toml")}
     package = packages["fret-ui-assets"]
     expected = release_files(package)
-    for registry in REGISTRIES:
-        source = ROOT / "registries" / registry
+    for source_rel, embedded_dir in REGISTRIES:
+        source = ROOT / "registries" / source_rel
         assets = [asset for asset in source.rglob("*") if asset.is_file()]
         if not assets:
-            raise ValueError(f"missing source assets for {registry}")
-        expected.update((f"assets/{registry}/{asset.relative_to(source).as_posix()}", asset.read_bytes())
+            raise ValueError(f"missing source assets for {source_rel}")
+        expected.update((f"assets/{embedded_dir}/{asset.relative_to(source).as_posix()}", asset.read_bytes())
                         for asset in assets)
     path = archive_dir / f"{package['name']}-{package['version']}.crate"
     check_archive(path, expected, check_assets=True)
     print(f"Verified {path.name}")
-    licensed = {"fret-lsp", "fret-tooling"}
-    for name in ("fret-bindgen", "fret-cli", "fret-grid", "fret-lsp", "fret-table", "fret-test", "fret-tooling"):
+    licensed = {"fret-dockspace", "fret-lsp", "fret-tooling"}
+    for name in (
+        "fret-bindgen",
+        "fret-cli",
+        "fret-dockspace",
+        "fret-grid",
+        "fret-lsp",
+        "fret-table",
+        "fret-test",
+        "fret-tooling",
+    ):
         package = packages[name]
         path = archive_dir / f"{name}-{package['version']}.crate"
         if path.exists() or name in licensed:

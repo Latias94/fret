@@ -10,6 +10,7 @@ state pinned #false
 state confirm_open #false
 state search_text ""
 state loading #true
+state carousel_page 1
 
 extern choices list
 
@@ -35,5 +36,8 @@ template Fixture {
         use AlertDialog open="{confirm_open}"
         use ContextMenu items="{choices}" label="Export actions"
         use Toast open=#true message="Draft exported" on_dismiss="fixture.dismiss"
+        use Carousel slides="{choices}" page="{carousel_page}" label="Preview slides"
+        use FileDropzone label="Drop assets" on_browse="fixture.browse"
+        use Stepper steps="{choices}" current="{selected_tool}" label="Export steps"
     }
 }

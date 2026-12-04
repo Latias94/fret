@@ -816,6 +816,84 @@ fn sample_ui_fill(tree: &UiTree, root: NodeId, picker: NodeId, point: [f32; 2]) 
     None
 }
 
+fn add_numeric_caps(
+    caps: &mut BTreeMap<fret_data::reflect::SmolStr, UiValue>,
+    field: &FieldView,
+    controller: &InspectorController,
+    document: &Document,
+) {
+    let mut kind = &field.meta.kind;
+    while let FieldKind::Optional(inner) = kind {
+        kind = inner;
+    }
+    let (min, max, speed) = match *kind {
+        FieldKind::Float {
+            min,
+            max,
+            drag_speed,
+        } => (min, max, f64::from(drag_speed)),
+        FieldKind::Int { min, max } => (min.map(|n| n as f64), max.map(|n| n as f64), 1.0),
+        FieldKind::Vec2 { drag_speed }
+        | FieldKind::Vec3 { drag_speed }
+        | FieldKind::Vec4 { drag_speed } => (None, None, f64::from(drag_speed)),
+        _ => (None, None, 0.0),
+    };
+    if speed > 0.0 {
+        let is_size = field.meta.path == SIZE;
+        let [soft_min, soft_max] = if is_size {
+            SIZE_SOFT_LIMITS.map(Some)
+        } else {
+            [min, max]
+        };
+        let mut mixed_range = [min.map_or(f64::MIN, |_| 0.0), max.map_or(f64::MAX, |_| 0.0)];
+        if min.is_some() || max.is_some() {
+            mixed_range = controller
+                .targets()
+                .iter()
+                .filter_map(|&target| {
+                    document
+                        .targets
+                        .resolve(target)?
+                        .get_field(field.meta.path.as_str())?
+                        .as_f64()
+                })
+                .fold([f64::MIN, f64::MAX], |[low, high], value| {
+                    [
+                        low.max(soft_min.map_or(f64::MIN, |bound| (bound - value).min(0.0))),
+                        high.min(soft_max.map_or(f64::MAX, |bound| (bound - value).max(0.0))),
+                    ]
+                });
+        }
+        caps.insert(
+            field.meta.path.clone(),
+            UiValue::from(BTreeMap::from([
+                ("min".into(), min.map_or(UiValue::Null, Into::into)),
+                ("max".into(), max.map_or(UiValue::Null, Into::into)),
+                (
+                    "soft_min".into(),
+                    soft_min.map_or(UiValue::Null, Into::into),
+                ),
+                (
+                    "soft_max".into(),
+                    soft_max.map_or(UiValue::Null, Into::into),
+                ),
+                (
+                    "mixed_min".into(),
+                    soft_min.map_or(UiValue::Null, |_| mixed_range[0].into()),
+                ),
+                (
+                    "mixed_max".into(),
+                    soft_max.map_or(UiValue::Null, |_| mixed_range[1].into()),
+                ),
+                ("speed".into(), speed.into()),
+            ])),
+        );
+    }
+    for child in &field.children {
+        add_numeric_caps(caps, child, controller, document);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::model::TINT;
@@ -981,83 +1059,5 @@ mod tests {
             external
         );
         assert_eq!(document.history.undo_len(), 1);
-    }
-}
-
-fn add_numeric_caps(
-    caps: &mut BTreeMap<fret_data::reflect::SmolStr, UiValue>,
-    field: &FieldView,
-    controller: &InspectorController,
-    document: &Document,
-) {
-    let mut kind = &field.meta.kind;
-    while let FieldKind::Optional(inner) = kind {
-        kind = inner;
-    }
-    let (min, max, speed) = match *kind {
-        FieldKind::Float {
-            min,
-            max,
-            drag_speed,
-        } => (min, max, f64::from(drag_speed)),
-        FieldKind::Int { min, max } => (min.map(|n| n as f64), max.map(|n| n as f64), 1.0),
-        FieldKind::Vec2 { drag_speed }
-        | FieldKind::Vec3 { drag_speed }
-        | FieldKind::Vec4 { drag_speed } => (None, None, f64::from(drag_speed)),
-        _ => (None, None, 0.0),
-    };
-    if speed > 0.0 {
-        let is_size = field.meta.path == SIZE;
-        let [soft_min, soft_max] = if is_size {
-            SIZE_SOFT_LIMITS.map(Some)
-        } else {
-            [min, max]
-        };
-        let mut mixed_range = [min.map_or(f64::MIN, |_| 0.0), max.map_or(f64::MAX, |_| 0.0)];
-        if min.is_some() || max.is_some() {
-            mixed_range = controller
-                .targets()
-                .iter()
-                .filter_map(|&target| {
-                    document
-                        .targets
-                        .resolve(target)?
-                        .get_field(field.meta.path.as_str())?
-                        .as_f64()
-                })
-                .fold([f64::MIN, f64::MAX], |[low, high], value| {
-                    [
-                        low.max(soft_min.map_or(f64::MIN, |bound| (bound - value).min(0.0))),
-                        high.min(soft_max.map_or(f64::MAX, |bound| (bound - value).max(0.0))),
-                    ]
-                });
-        }
-        caps.insert(
-            field.meta.path.clone(),
-            UiValue::from(BTreeMap::from([
-                ("min".into(), min.map_or(UiValue::Null, Into::into)),
-                ("max".into(), max.map_or(UiValue::Null, Into::into)),
-                (
-                    "soft_min".into(),
-                    soft_min.map_or(UiValue::Null, Into::into),
-                ),
-                (
-                    "soft_max".into(),
-                    soft_max.map_or(UiValue::Null, Into::into),
-                ),
-                (
-                    "mixed_min".into(),
-                    soft_min.map_or(UiValue::Null, |_| mixed_range[0].into()),
-                ),
-                (
-                    "mixed_max".into(),
-                    soft_max.map_or(UiValue::Null, |_| mixed_range[1].into()),
-                ),
-                ("speed".into(), speed.into()),
-            ])),
-        );
-    }
-    for child in &field.children {
-        add_numeric_caps(caps, child, controller, document);
     }
 }

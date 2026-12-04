@@ -191,11 +191,12 @@ fn manifest_describes_the_static_bytes_and_revisions() {
         *manifest
     );
 
-    let mut packages = vec![
+    let packages = [
         (
             "@fret-ui/app",
             &["fret-base", "fret-grid", "fret-table"][..],
         ),
+        ("@fret-ui/hud", &["fret-base"][..]),
         ("@fret-ui/icons", &[][..]),
         (
             "@fret-ui/stories",
@@ -203,12 +204,6 @@ fn manifest_describes_the_static_bytes_and_revisions() {
         ),
         ("@fret-ui/studio", &["fret-grid"][..]),
     ];
-    if Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("assets/fret-ui-hud")
-        .is_dir()
-    {
-        packages.insert(1, ("@fret-ui/hud", &[][..]));
-    }
     assert_eq!(
         assets.package_roots().iter().collect::<Vec<_>>(),
         packages.iter().map(|&(id, _)| id).collect::<Vec<_>>()

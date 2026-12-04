@@ -70,8 +70,7 @@ fn load(source: &str) -> UiBlueprint {
 
 fn load_with_cues(source: &str, cue_profiles: Option<&[u8]>) -> UiBlueprint {
     let builtin = BuiltinAssetProvider::new();
-    let mut roots = builtin.package_roots().clone();
-    roots.insert("@fret-ui/hud").unwrap();
+    let roots = builtin.package_roots().clone();
     let mut provider = MemoryAssetProvider::new(roots);
     for &(name, source, embedded) in HUD {
         assert_eq!(source, embedded, "HUD mirror differs: {name}");
@@ -1987,5 +1986,30 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
         );
         click(&mut ui, trigger);
         assert!(ui.tree.layers().paint_order().next().is_none());
+    }
+}
+
+#[test]
+fn builtin_provider_loads_hud_index_directly() {
+    let mut builtin = BuiltinAssetProvider::new();
+    let uri = builtin
+        .package_roots()
+        .resolve("@fret-ui/hud/index.fret")
+        .unwrap();
+    let blueprint = match load_blueprint(&mut builtin, &uri).unwrap() {
+        LoadOutcome::Ready(blueprint) => blueprint,
+        LoadOutcome::Pending { uris, .. } => panic!("unexpected pending HUD assets: {uris:?}"),
+    };
+    let manifest = blueprint.extract_manifest().unwrap();
+    let exported: Vec<&str> = manifest
+        .templates
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    for expected in ["Hotbar", "RadialWheel", "DialogBox", "QuestTracker"] {
+        assert!(
+            exported.contains(&expected),
+            "missing built-in HUD template {expected}; got {exported:?}"
+        );
     }
 }

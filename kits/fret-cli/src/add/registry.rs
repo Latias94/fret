@@ -294,7 +294,8 @@ fn builtin_manifest(
                 .cloned(),
         );
         let dependencies: &[&str] = match id.as_str() {
-            "@fret-ui/app" | "@fret-ui/studio" => &["@fret-ui/icons"],
+            "@fret-ui/app" => &["@fret-ui/icons"],
+            "@fret-ui/studio" => &["@fret-ui/app", "@fret-ui/icons"],
             "@fret-ui/stories" => &["@fret-ui/app", "@fret-ui/icons", "@fret-ui/studio"],
             _ => &[],
         };

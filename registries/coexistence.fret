@@ -13,6 +13,9 @@ theme light color-scheme=light {
 state settings_open #false
 state project_name "Atlas"
 state sample_count 8
+action "preview.settings.open"
+action "preview.settings.close"
+action "preview.settings.save"
 
 template Fixture {
     box id=studio-window width=888 height=648 bg=$studio::surface.base padding=$studio::space.xl gap=$studio::space.md flex-direction=column {

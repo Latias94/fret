@@ -291,7 +291,7 @@ fn native_ime_disable_after_blur_preserves_selection_and_allows_a_new_compositio
 #[test]
 fn action_drain_releases_pointer_lock_without_a_native_input_event() {
     use crate::{
-        dock::SurfaceId,
+        SurfaceId,
         session::{HostApp, driver::drain_actions},
     };
     use fret_core::{PointerButton, PointerId, input::PointerCapture};

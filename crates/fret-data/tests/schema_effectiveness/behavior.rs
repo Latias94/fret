@@ -367,6 +367,7 @@ fn controller_ports(coverage: &mut Coverage) {
     for (name, first, second) in [
         ("item-key", UiValue::from("alpha"), UiValue::from("beta")),
         ("closable", false.into(), true.into()),
+        ("dirty", false.into(), true.into()),
         ("expanded", false.into(), true.into()),
     ] {
         coverage.general(&[name]);

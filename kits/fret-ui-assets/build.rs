@@ -30,8 +30,8 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "@fret-ui/hud",
         directory: "fret-ui-hud",
-        required_kits: &[],
-        optional: true,
+        required_kits: &["fret-base"],
+        optional: false,
     },
     Package {
         id: "@fret-ui/icons",

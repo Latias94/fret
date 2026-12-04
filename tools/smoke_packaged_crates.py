@@ -17,8 +17,8 @@ from time import monotonic
 
 from check_package import workspace_members
 
-KITS = {"fret-bindgen", "fret-cli", "fret-grid", "fret-lsp", "fret-table", "fret-test", "fret-tooling", "fret-ui-assets"}
-DIRECT_DEPS = ("fret-base", "fret-core", "fret-data", "fret-grid", "fret-host", "fret-table", "fret-test", "fret-ui-assets")
+KITS = {"fret-bindgen", "fret-cli", "fret-dockspace", "fret-grid", "fret-lsp", "fret-table", "fret-test", "fret-tooling", "fret-ui-assets"}
+DIRECT_DEPS = ("fret-base", "fret-core", "fret-data", "fret-dockspace", "fret-grid", "fret-host", "fret-table", "fret-test", "fret-ui-assets")
 ACTIONS = {
     "app": {
         "FretUiAppCommandExportJpeg", "FretUiAppCommandExportPng", "GalleryApply",

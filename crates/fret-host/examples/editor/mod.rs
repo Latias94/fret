@@ -1004,6 +1004,19 @@ impl HostApp for Editor {
         if id != SCENE {
             return false;
         }
+        if report(self.workspace.diagnostics.pick_input(
+            ui,
+            &mut [
+                &mut self.workspace.mount,
+                &mut self.workspace.hierarchy.mount,
+                self.workspace.inspector.skin_mount(),
+            ],
+            event,
+        ))
+        .unwrap_or(false)
+        {
+            return true;
+        }
         if let Some(target) = self.workspace.canvas.input(&mut ui.tree, ui.root, event) {
             self.workspace.diagnostics.record_input(
                 ui,

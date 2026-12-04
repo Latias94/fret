@@ -1278,7 +1278,7 @@ template Showcase {{
     let viewport = fret_core::layout::ViewportMetrics::new(story.header.viewport.map(|n| n as f32));
     let mut environment = SurfaceEnvironment::new(viewport, 1.0, 1.0);
     environment.color_scheme = Some(ColorScheme::Dark);
-    let (mut ui, mut mount) = mount_gallery(
+    let (mut ui, mount) = mount_gallery(
         id,
         document,
         &custom_tags(),
@@ -1286,8 +1286,7 @@ template Showcase {{
         store,
         EnvironmentScope::Initial(environment),
     )?;
-    ui.controls
-        .attach(&mut ui.tree, &mut ui.store, &mut mount)?;
+    ui.controls.attach(&mut ui.tree, &mut ui.store, &mount)?;
     if let Some(fixture) = story.header.fixture {
         mount_outliner(&mut ui, &mount, "TreeOutlinerRow", fixture)?;
     }

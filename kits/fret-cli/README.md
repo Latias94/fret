@@ -72,8 +72,7 @@ The command verifies files and imports before publishing. Copy mode rewrites pac
 into editable sources under `ui/<org>/<pkg>` by default. Import mode installs packages under
 `.fret/packages/<org>/<pkg>` and retains `@org/pkg/...` imports. The resolved `fret-lock.json`
 records the source, dependency versions, checksums, and import mappings. Reruns preserve local
-changes by default. Use `--force` to replace them explicitly. To use a custom `--lock` path,
-mount its package directories with `--package` on subsequent source commands.
+changes by default. Use `--force` to replace them explicitly.
 
 ## Local MCP
 

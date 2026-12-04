@@ -2,10 +2,6 @@
 
 #[cfg(feature = "backend-cpu")]
 mod cpu;
-#[doc(hidden)]
-pub mod dock {
-    pub use crate::{HostWindowId, SurfaceId};
-}
 pub mod hot_reload;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod session;
