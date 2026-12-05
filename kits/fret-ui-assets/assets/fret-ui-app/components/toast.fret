@@ -64,6 +64,9 @@ style (.app-toast-viewport) {
     z-index: 20
     pointer-filter: "ignore-self"
 }
+style (.app-toast-viewport[data-state="expanded"]) {
+    pointer-filter: "pass"
+}
 style (.app-toast-card.app-overlay-surface) {
     grid-column: 1
     min-height: 48px
@@ -73,10 +76,21 @@ style (.app-toast-card.app-overlay-surface) {
     padding: $(space.sm)
     padding-start: $(space.md)
     z-index: 3
+    // A dismissal during the entrance still needs an exit track to hold the grid row.
+    opacity: 0.01
     @transition(opacity, 120.0ms, "ease-out")
+}
+style (.app-toast-card[data-state="visible"], .app-toast-card[data-state="peek"]) {
+    opacity: 1
+}
+style (.app-toast-card:starting) {
+    opacity: 0.01
 }
 style (.app-toast-card:ending) {
     opacity: 0
+}
+style (.app-toast-card[data-instant="group"]) {
+    @transition(opacity, 0ms, "linear")
 }
 style (.app-toast-card.app-overlay-surface[data-stack-depth="0"]) {
     grid-row: 4
@@ -106,7 +120,11 @@ style (.app-toast-card.app-overlay-surface[data-state="peek"][data-stack-depth="
     inset-end: $(space.sm)
     z-index: 1
 }
-style (.app-toast-card.app-status-tint[data-urgent="true"]) {
+style (.app-toast-card[data-tone="neutral"]) { bg: $(surface.overlay) }
+style (.app-toast-card[data-tone="info"]) { bg: $(status.info-tint) }
+style (.app-toast-card[data-tone="success"]) { bg: $(status.success-tint) }
+style (.app-toast-card[data-tone="warning"]) { bg: $(status.warning-tint) }
+style (.app-toast-card[data-tone="danger"], .app-toast-card[data-urgent="true"]) {
     bg: $(status.danger-tint)
     border-color: $(status.danger-ink)
 }
@@ -139,6 +157,7 @@ template ToastCard {
         text &toast_card_message @part(message) @fact(tone, tone) {
             class: "app-toast-card-message app-status-ink"
             value: ""
+            selectable: true
         }
         button &toast_action @part(toast-action) @fact(button-variant, outline) {
             class: "app-button app-button-text app-button-variant-outline app-button-size-xs"
@@ -231,6 +250,7 @@ export template Toast {
                                 key: "toast_message"
                                 class: "app-toast-message"
                                 value: message
+                                selectable: true
                             }
                         }
                     }

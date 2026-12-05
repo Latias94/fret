@@ -7,7 +7,7 @@ use fret_a11y::{
     Accessibility, GraftTarget,
     accesskit::{self, Live, Role, TreeId},
 };
-use fret_base::{CONTROL_TAGS, ControlId, PartId, Toast};
+use fret_base::{CONTROL_TAGS, ControlId, PartId, Toast, ToastTimer};
 use fret_core::{
     InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, SeatId, UiAction,
     input::PointerPhase, text::TextLayoutCache,
@@ -461,8 +461,11 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
     for (component, controller_key) in [
         ("Dialog(open <=> shown)", "dialog"),
         ("ConfirmDialog(open <=> shown)", "confirm_dialog"),
+        ("Sheet(open <=> shown)", "sheet"),
+        ("Drawer(open <=> shown)", "drawer"),
         ("Popover(open <=> shown)", "popover"),
         (r#"Tooltip(message: "Helpful")"#, "tooltip"),
+        ("HoverCard()", "hover_card"),
         ("studio::ColorPickerPopover(open <=> shown)", "color-picker"),
     ] {
         let mut ui = mount(
@@ -501,11 +504,124 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
         let first = find(&ui, "first");
         let root = ui.root();
         assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, first));
-        if controller_key != "tooltip" {
-            key(&mut ui, KeyCode::Enter);
-            pump(&mut ui, 0);
-            assert!(ui.base.overlay_state(&ui.tree, id).unwrap().presented);
+        match controller_key {
+            "tooltip" | "hover_card" => {
+                let position = point(&ui, first);
+                ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, position));
+                pump(&mut ui, 520);
+            }
+            _ => {
+                key(&mut ui, KeyCode::Enter);
+                pump(&mut ui, 0);
+            }
         }
+        assert!(
+            ui.base.overlay_state(&ui.tree, id).unwrap().presented,
+            "{controller_key}"
+        );
+    }
+}
+
+#[test]
+fn app_edge_panels_place_and_slide_from_the_resolved_edge() {
+    use fret_core::layout::Direction;
+
+    for (side, direction, edge) in [
+        ("start", Direction::Ltr, "left"),
+        ("end", Direction::Ltr, "right"),
+        ("start", Direction::Rtl, "right"),
+        ("end", Direction::Rtl, "left"),
+        ("left", Direction::Rtl, "left"),
+        ("top", Direction::Ltr, "top"),
+        ("bottom", Direction::Ltr, "bottom"),
+    ] {
+        for (component, controller_key) in [("Sheet", "sheet"), ("Drawer", "drawer")] {
+            let mut ui = mount(
+                &format!(r#"{component}(open <=> shown, side: "{side}")"#),
+                true,
+            );
+            ui.tree.set_root_language(direction, None);
+            pump(&mut ui, 0);
+            let panel = part(&ui, controller(&ui, controller_key), "content");
+            assert_eq!(ui.tree.state_attr(panel, "data-edge"), Some(edge));
+            set(&mut ui, "shown", UiValue::Bool(true));
+            pump(&mut ui, 0);
+            let initial = ui.tree.visual_bounds(panel).unwrap();
+            ui.pump_until_settled().unwrap();
+            let settled = ui.tree.visual_bounds(panel).unwrap();
+            let (axis, direction, edge_position, viewport_edge, cross_extent) = match edge {
+                "left" => (0, -1.0, settled.x, 0.0, settled.height),
+                "right" => (0, 1.0, settled.x + settled.width, 520.0, settled.height),
+                "top" => (1, -1.0, settled.y, 0.0, settled.width),
+                "bottom" => (1, 1.0, settled.y + settled.height, 400.0, settled.width),
+                _ => unreachable!(),
+            };
+            let delta = [initial.x - settled.x, initial.y - settled.y];
+            assert!(
+                delta[axis] * direction > 0.0,
+                "{component} {side}: {initial:?} -> {settled:?}"
+            );
+            assert_eq!(delta[1 - axis], 0.0, "{component} {side}");
+            assert_eq!(edge_position, viewport_edge, "{component} {side}");
+            assert_eq!(cross_extent, [400.0, 520.0][axis], "{component} {side}");
+        }
+    }
+}
+
+#[test]
+fn app_dialogs_and_popover_contain_tall_bodies() {
+    for (component, controller_key, footer_key) in [
+        (
+            "Dialog(open <=> shown, show_cancel: true)",
+            "dialog",
+            "dialog_cancel",
+        ),
+        (
+            "ConfirmDialog(open <=> shown)",
+            "confirm_dialog",
+            "confirm_dialog_cancel",
+        ),
+        ("Popover(open <=> shown)", "popover", "popover_footer"),
+    ] {
+        let footer_slot = if controller_key == "popover" {
+            r#"slot footer { button { key: "popover_footer"; label: "Done" } }"#
+        } else {
+            ""
+        };
+        let mut ui = mount(
+            &format!(
+                r#"
+                {component} {{
+                    slot body {{
+                        box {{ key: "tall_body"; height: 700px; flex-shrink: 0 }}
+                    }}
+                    {footer_slot}
+                }}
+                "#
+            ),
+            true,
+        );
+        set(&mut ui, "shown", UiValue::Bool(true));
+        ui.pump_until_settled().unwrap();
+        let panel = part(&ui, controller(&ui, controller_key), "content");
+        let body = find(&ui, "tall_body");
+        let scroll = ui.tree.parent(body).unwrap();
+        let footer = find(&ui, footer_key);
+        let panel_bounds = ui.tree.visual_bounds(panel).unwrap();
+        assert!(ui.tree.scroll_limit(scroll)[1] > 0.0, "{component}");
+        assert!(panel_bounds.y >= 0.0 && panel_bounds.y + panel_bounds.height <= 400.0);
+        if controller_key == "popover" {
+            let placement = ui.tree.layer_placement(panel).unwrap();
+            assert!(panel_bounds.height <= placement.available_size[1]);
+            assert!(ui.tree.set_scroll_offset(scroll, [0.0, 700.0]));
+            pump(&mut ui, 0);
+        }
+        let footer_bounds = ui.tree.visual_bounds(footer).unwrap();
+        assert!(footer_bounds.y >= panel_bounds.y, "{component}");
+        assert!(
+            footer_bounds.y + footer_bounds.height <= panel_bounds.y + panel_bounds.height,
+            "{component}: {footer_bounds:?} outside {panel_bounds:?}"
+        );
     }
 }
 
@@ -852,6 +968,91 @@ fn collapsed_toast_dismiss_promotes_focus_and_reserves_the_exit_row() {
     pump(&mut ui, 0);
     assert_eq!(ui.tree.state_attr(promoted, "data-expanded"), Some("true"));
     check(&ui);
+}
+
+#[test]
+fn app_toast_gap_pauses_timers_and_reused_cards_fade_in() {
+    let mut ui = mount("ToastViewport()", true);
+    let viewport = controller(&ui, "toast_viewport");
+    let timeout = Some(Duration::from_secs(5));
+    let first = ui
+        .base
+        .push_toast(&mut ui.tree, viewport, Toast::new("First", timeout))
+        .unwrap();
+    let second = ui
+        .base
+        .push_toast(&mut ui.tree, viewport, Toast::new("Second", timeout))
+        .unwrap();
+    pump(&mut ui, 0);
+    let root = ui.root();
+    assert!(
+        ui.tree
+            .set_focus_for_seat(root, SeatId::PRIMARY, part(&ui, viewport, "trigger"))
+    );
+    key(&mut ui, KeyCode::Enter);
+    let outside = find(&ui, "outside");
+    assert!(ui.tree.set_focus_for_seat(root, SeatId::PRIMARY, outside));
+    for _ in 0..3 {
+        pump(&mut ui, 60);
+    }
+
+    let card = |ui: &FretTester, id| {
+        ui.base
+            .toast_presentations(viewport)
+            .find(|card| card.id == id)
+            .unwrap()
+            .node
+            .unwrap()
+    };
+    let slot = card(&ui, first);
+    let front = ui.tree.bounds(slot).unwrap();
+    let back = ui.tree.bounds(card(&ui, second)).unwrap();
+    let gap = [
+        front.x + front.width / 2.0,
+        (back.y + back.height + front.y) / 2.0,
+    ];
+    assert!(back.y + back.height < gap[1] && gap[1] < front.y);
+    for position in [point(&ui, slot), gap] {
+        ui.dispatch(PointerPhase::Move([0.0, -8.0]).at(PointerId::Mouse, position));
+        pump(&mut ui, 16);
+        let timers: Vec<_> = ui
+            .base
+            .toast_presentations(viewport)
+            .map(|card| card.timer)
+            .collect();
+        assert!(
+            timers
+                .iter()
+                .all(|timer| matches!(timer, ToastTimer::Paused(_))),
+            "{position:?}, gap={gap:?}, hit={:?}, deck={:?}: {timers:?}",
+            ui.tree.hit_test(root, position),
+            ui.tree.bounds(find(&ui, "toast_viewport")),
+        );
+    }
+    ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, [0.0, 0.0]));
+    pump(&mut ui, 16);
+    assert!(
+        ui.base
+            .toast_presentations(viewport)
+            .all(|card| matches!(card.timer, ToastTimer::Running(_)))
+    );
+
+    assert!(ui.base.dismiss_toast(&mut ui.tree, viewport, first));
+    for _ in 0..4 {
+        pump(&mut ui, 60);
+    }
+    let next = ui
+        .base
+        .push_toast(&mut ui.tree, viewport, Toast::new("New occupant", None))
+        .unwrap();
+    pump(&mut ui, 0);
+    assert_eq!(card(&ui, next), slot);
+    assert!(ui.tree.style(slot).unwrap().opacity < 1.0);
+    pump(&mut ui, 60);
+    let halfway = ui.tree.style(slot).unwrap().opacity;
+    assert!(halfway > 0.01 && halfway < 1.0);
+    pump(&mut ui, 60);
+    assert_eq!(ui.tree.style(slot).unwrap().opacity, 1.0);
 }
 
 #[test]

@@ -102,7 +102,7 @@ style (.app-combobox-option:hover:not(:disabled)) {
 style (.app-combobox-option[data-active="true"]:not(:disabled)) {
     bg: $(accent.subtle)
     inset-shadow-color: $(border.focus)
-    inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
+    inset-shadow-spread: $(env.high-contrast) == true ? 2px : 1px
 }
 style (.app-combobox-option:active:not(:disabled)) {
     bg: $(surface.pressed)

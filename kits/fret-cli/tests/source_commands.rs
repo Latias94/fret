@@ -96,23 +96,18 @@ fn checks_official_registry_directories_with_their_palette_contract() {
                     matches!(
                         code,
                         "W101_UNSTYLED_CONTROL_STATE"
-                            | "W104_INEFFECTIVE_SCROLL_PROP"
                             | "W105_FIXED_POPUP_SCROLL_HEIGHT"
                             | "W106_INSET_SHADOW_OFFSET_LEAK"
-                            | "W107_NESTED_OVERLAY_TRIGGER"
-                            | "W108_OVERLAY_LIFECYCLE_TRAP"
                             | "W109_SLOT_SHADOWS_DATA_PROP"
                             | "W110_DUPLICATE_PART_ANNOTATION"
-                            | "W111_SWIPE_SCROLL_CONFLICT"
-                            | "W112_SAME_TIER_STATE_OVERRIDE"
                             | "W113_UNNAMED_ICON_BUTTON"
                             | "W114_SPLITTER_MISSING_RESIZE_CURSOR"
                             | "W115_MULTILINE_ENTER_COMMIT_UNREACHABLE"
                             | "W116_KEYED_PART_VALUE_TYPE_MISMATCH"
-                            | "W117_MISSING_CLOSED_MOTION_STATE"
                             | "W118_ALERT_TEXT_TRUNCATED"
                             | "W119_NUMERIC_ACTIONS_WITHOUT_RANGE"
-                    ),
+                    ) || code == "W112_SAME_TIER_STATE_OVERRIDE"
+                        && item["uri"] == "@fret-ui/app/components/data_grid.fret",
                     "{registry}: {item}"
                 );
             }

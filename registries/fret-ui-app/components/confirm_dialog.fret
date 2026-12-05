@@ -30,6 +30,7 @@ export template ConfirmDialog {
         scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
         if (has_slot("trigger")) {
             box &confirm_dialog_anchor @part(trigger) {
+                focusable: false
                 slot trigger
             }
         } else {
@@ -41,25 +42,30 @@ export template ConfirmDialog {
         }
         box &dialog_panel @part(content) {
             key: "dialog_panel"
-            overscroll-behavior: "contain"
             class: "app-overlay-surface app-overlay-motion app-dialog-panel"
-            width: min(416, $(env.vw) - 2 * $(space.lg))
+            width: min(416, max(0, $(env.vw) - 2 * $(space.lg)))
             on dismiss => emit self::cancel()
             labelled-by: "#dialog_title"
             described-by: "#dialog_description"
             col export @part(panel) {
-                gap: $(space.md)
+                class: "app-dialog-layout"
                 text &dialog_title {
                     key: "dialog_title"
                     class: "app-overlay-title"
                     value: title
+                    flex-shrink: 0
                 }
-                text &dialog_description {
-                    key: "dialog_description"
-                    class: "app-overlay-description"
-                    value: description == "" ? title : description
+                scroll_view &dialog_body {
+                    class: "app-dialog-body"
+                    scroll-axis: "vertical"
+                    text &dialog_description {
+                        key: "dialog_description"
+                        class: "app-overlay-description"
+                        value: description == "" ? title : description
+                        selectable: true
+                    }
+                    slot body
                 }
-                slot body
                 box &dialog_footer {
                     class: "app-dialog-footer"
                     slot footer {
@@ -108,6 +114,7 @@ export template AlertDialog {
         scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
         if (has_slot("trigger")) {
             box &alert_dialog_anchor @part(trigger) {
+                focusable: false
                 slot trigger
             }
         } else {
@@ -117,24 +124,29 @@ export template AlertDialog {
             }
         }
         box &alert_dialog_panel @part(content) {
-            overscroll-behavior: "contain"
             class: "app-overlay-surface app-overlay-motion app-dialog-panel"
-            width: min(416, $(env.vw) - 2 * $(space.lg))
+            width: min(416, max(0, $(env.vw) - 2 * $(space.lg)))
             labelled-by: "#alert_dialog_title"
             described-by: "#alert_dialog_description"
             col {
-                gap: $(space.md)
+                class: "app-dialog-layout"
                 text &alert_dialog_title {
                     key: "alert_dialog_title"
                     class: "app-overlay-title"
                     value: title
+                    flex-shrink: 0
                 }
-                text &alert_dialog_description {
-                    key: "alert_dialog_description"
-                    class: "app-overlay-description"
-                    value: description == "" ? title : description
+                scroll_view &dialog_body {
+                    class: "app-dialog-body"
+                    scroll-axis: "vertical"
+                    text &alert_dialog_description {
+                        key: "alert_dialog_description"
+                        class: "app-overlay-description"
+                        value: description == "" ? title : description
+                        selectable: true
+                    }
+                    slot body
                 }
-                slot body
                 box &alert_dialog_footer {
                     class: "app-dialog-footer"
                     button &alert_dialog_cancel @part(safe-action) {
