@@ -761,6 +761,98 @@ fn context_trigger_relocates_on_secondary_click_and_dismisses_on_primary_click()
 }
 
 #[test]
+fn anchor_only_context_menu_dismisses_without_activating_the_occluded_anchor() {
+    let source = SOURCE
+        .replace("key: \"context\"", "key: \"context\"; open <=> first_open")
+        .replace(
+            "action select_leaf()",
+            "action anchor_click() = \"anchor_click\"; action select_leaf()",
+        )
+        .replace(
+            "aria-label: \"Scene\"",
+            "aria-label: \"Scene\"; on click => emit anchor_click()",
+        );
+    let mut ui = Ui::new(&source);
+    let anchor = ui.node("context_trigger");
+    assert!(ui.tree.set_focus_in(ui.root(), anchor));
+    ui.set("first_open", true);
+    ui.pump(0);
+    assert!(ui.open("context_panel"));
+    let menu = ui.tree.surface_layers(ui.root()).next().unwrap();
+    assert_eq!(menu.anchor, Some(anchor));
+    assert!(!menu.toggle_opener);
+    assert!(!matches!(
+        menu.placement_target,
+        Some(PlacementTarget::Point(_))
+    ));
+    click_at(
+        &mut ui,
+        "context_trigger",
+        PointerId::Mouse,
+        PointerButton::Primary,
+    );
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    let [
+        UiAction::SetPath {
+            phase: EditPhase::Begin,
+            ..
+        },
+        action @ UiAction::SetPath {
+            phase: EditPhase::Commit,
+            reason: ChangeReason::OutsidePress,
+            mode: EditMode::Absolute(UiValue::Bool(false)),
+            ..
+        },
+    ] = actions.as_slice()
+    else {
+        panic!("expected only an outside dismissal, got {actions:?}");
+    };
+    let close = ui.base.edit_key_for_action(action).unwrap();
+    let path = ui.store.path("first_open");
+    ui.set("first_open", false);
+    assert!(ui.acknowledge(close, false, ui.store.revision(path).unwrap()));
+    assert!(!ui.open("context_panel"));
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+}
+
+#[test]
+fn read_only_context_menu_delegates_tab_and_shift_tab() {
+    let source = SOURCE
+        .replace(
+            "action select_leaf()",
+            "action dismiss_context() = \"dismiss_context\"; action select_leaf()",
+        )
+        .replace("key: \"context\"", "key: \"context\"; open: first_open")
+        .replace(
+            "key: \"context_panel\"",
+            "key: \"context_panel\"; on dismiss => emit dismiss_context()",
+        );
+    for shift in [false, true] {
+        let mut ui = Ui::new(&source);
+        ui.set("first_open", true);
+        ui.pump(0);
+        assert!(ui.open("context_panel"));
+        let focused = ui.tree.focused();
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Tab,
+                Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        });
+        assert!(ui.open("context_panel"));
+        assert_eq!(ui.tree.focused(), focused);
+        let actions = ui.store.drain_actions(&mut ui.tree);
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == ui.node("context_panel"))
+        );
+    }
+}
+
+#[test]
 fn menubar_press_drag_switch_waits_for_slop_and_selects_in_the_new_panel() {
     let source = SOURCE
         .replace(

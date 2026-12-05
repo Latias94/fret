@@ -1536,6 +1536,7 @@ fn a_menu_chain_routes_one_click_to_its_root_opener() {
             surface,
             layer(panel, LayerKind::Menu).with(|layer| {
                 layer.anchor = Some(anchor);
+                layer.toggle_opener = true;
                 layer.parent_layer = parent;
                 layer.dismiss_on_backdrop = true;
             }),
@@ -1592,6 +1593,28 @@ fn popovers_allow_background_clicks_and_click_through_dismiss_activates_in_one_c
         );
     }
     assert!(tree.layers().contains(popup));
+    assert_eq!(actions(&mut tree), [ActionId(2)]);
+    let _ = tree.close_layer(popup);
+    tree.open_layer(
+        root,
+        layer(popup, LayerKind::Popover).with(|layer| {
+            layer.managed_dismissal = true;
+            layer.dismiss_on_backdrop = true;
+            layer.click_through_dismiss = true;
+            layer.initial_focus = Some(popup);
+        }),
+    )
+    .unwrap();
+    for phase in [PointerPhase::Down(PRIMARY), PointerPhase::Up(PRIMARY)] {
+        assert_eq!(
+            send(&mut tree, root, phase, [100.0, 10.0]).target,
+            Some(button)
+        );
+    }
+    let attempt = tree.drain_dismiss_attempts().next().unwrap();
+    assert!(tree.resolve_dismiss_attempt(attempt, false));
+    assert!(tree.layers().contains(popup));
+    assert_eq!(tree.focused(), Some(button));
     assert_eq!(actions(&mut tree), [ActionId(2)]);
     let _ = tree.close_layer(popup);
     tree.open_layer(
@@ -1663,6 +1686,7 @@ fn intentional_presses_require_two_outside_endpoints_in_one_opening() {
     let popup = boxed(&mut tree, None, Rect::new(50.0, 40.0, 60.0, 40.0));
     let layer = layer(popup, LayerKind::Menu).with(|layer| {
         layer.anchor = Some(trigger);
+        layer.toggle_opener = true;
         layer.dismiss_on_backdrop = true;
     });
     tree.set_outside_dismiss_exempt(exempt, true);
@@ -2234,6 +2258,92 @@ fn tooltip_waits_through_jitter_transfers_warm_and_cancels_without_stealing_hove
 }
 
 #[test]
+fn nonmodal_popover_tabs_back_to_its_parent_modal() {
+    let mut tree = UiTree::new();
+    let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+    let modal = boxed(&mut tree, None, Rect::new(0.0, 0.0, 200.0, 160.0));
+    let opener = boxed(&mut tree, Some(modal), Rect::new(0.0, 0.0, 40.0, 24.0));
+    let next = boxed(&mut tree, Some(modal), Rect::new(50.0, 0.0, 40.0, 24.0));
+    let popup = boxed(&mut tree, Some(modal), Rect::new(0.0, 24.0, 100.0, 80.0));
+    let item = boxed(&mut tree, Some(popup), Rect::new(0.0, 24.0, 40.0, 24.0));
+    tree.node_mut(popup)
+        .unwrap()
+        .edit_style(|style| style.focus_mode = fret_core::FocusMode::None)
+        .unwrap();
+    tree.open_layer(root, layer(modal, LayerKind::Modal))
+        .unwrap();
+    assert!(tree.set_focus_in(root, opener));
+    tree.open_layer(
+        root,
+        layer(popup, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(opener);
+            layer.parent_layer = Some(modal);
+        }),
+    )
+    .unwrap();
+    for (backwards, expected) in [(false, item), (true, opener), (false, item), (false, next)] {
+        assert!(tree.tab_focus(root, backwards));
+        assert_eq!(tree.focused(), Some(expected));
+        assert!(tree.layers().contains(popup));
+    }
+}
+
+#[test]
+fn a_mount_modal_replaces_the_surface_scrim_only_inside_the_mount() {
+    let mut tree = UiTree::new();
+    let viewport = Rect::new(0.0, 0.0, 240.0, 180.0);
+    let mount_bounds = Rect::new(30.0, 30.0, 100.0, 100.0);
+    let root = boxed(&mut tree, None, viewport);
+    let lower = boxed(&mut tree, Some(root), viewport);
+    let mount = boxed(&mut tree, Some(lower), mount_bounds);
+    let upper = boxed(&mut tree, Some(mount), Rect::new(40.0, 40.0, 40.0, 40.0));
+    let lifetime = std::sync::Arc::new(());
+    tree.set_mount_interaction_limits(mount, std::sync::Arc::downgrade(&lifetime), 4, 4)
+        .unwrap();
+    tree.open_layer(
+        root,
+        layer(lower, LayerKind::Modal).with(|layer| {
+            layer.scrim_color = Color::from_linear(0.0, 0.0, 0.0, 0.4);
+        }),
+    )
+    .unwrap();
+    let mut child = layer(upper, LayerKind::Modal).with(|layer| {
+        layer.anchor = Some(mount);
+        layer.parent_layer = Some(lower);
+        layer.scrim_color = Color::from_linear(0.0, 0.0, 0.0, 0.2);
+    });
+    tree.open_layer(root, child).unwrap();
+
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut draw = DrawList::new();
+    for (presence, expected_inside) in [(1.0, 0.2), (0.5, 0.3), (0.0, 0.4)] {
+        child.scrim_opacity = presence;
+        tree.update_open_layer(root, child).unwrap();
+        extract_draw_list(&tree, root, &mut text, &mut cache, 1.0, &mut draw);
+        for (point, expected) in [([50.0, 50.0], expected_inside), ([20.0, 20.0], 0.4)] {
+            let backdrop = draw
+                .commands()
+                .iter()
+                .filter_map(|command| match command {
+                    DrawCmd::SdfQuad {
+                        bounds,
+                        fill,
+                        opacity,
+                        ..
+                    } if bounds.contains(point[0], point[1]) => Some(1.0 - fill.a * opacity),
+                    _ => None,
+                })
+                .product::<f32>();
+            assert!(
+                (1.0 - backdrop - expected).abs() < 1e-6,
+                "{presence} at {point:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn modal_scrim_follows_entrance_exit_and_swipe_presence() {
     use fret_core::UiValue;
     use fret_core::behaviors::{KeyframeTrack, MotionProperty};
@@ -2244,6 +2354,11 @@ fn modal_scrim_follows_entrance_exit_and_swipe_presence() {
     let background = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 30.0, 30.0));
     let lower = boxed(&mut tree, None, Rect::new(40.0, 40.0, 160.0, 110.0));
     let upper = boxed(&mut tree, None, Rect::new(70.0, 70.0, 100.0, 60.0));
+    let lower_fill = Color::from_srgb8(240, 180, 40, 255);
+    tree.node_mut(lower)
+        .unwrap()
+        .edit_style(|style| style.background = lower_fill)
+        .unwrap();
     let layer = |id, alpha, blur| {
         Layer::new(id, LayerKind::Modal).with(|layer| {
             layer.scrim_color = Color::from_linear(0.0, 0.0, 0.0, alpha);
@@ -2290,15 +2405,36 @@ fn modal_scrim_follows_entrance_exit_and_swipe_presence() {
                 _ => None,
             })
             .collect();
-        if alpha > 0.0 {
-            assert_eq!(colors, [(Color::from_linear(0.0, 0.0, 0.0, alpha), 1.0)]);
-        } else {
+        let composed = 1.0
+            - colors
+                .iter()
+                .map(|(color, opacity)| 1.0 - color.a * opacity)
+                .product::<f32>();
+        assert!((composed - alpha).abs() < 1e-6);
+        assert_eq!(
+            radii
+                .iter()
+                .map(|(radius, opacity)| radius * opacity)
+                .sum::<f32>(),
+            blur
+        );
+        if alpha == 0.0 {
             assert!(colors.is_empty());
         }
-        if blur > 0.0 {
-            assert_eq!(radii, [(blur, 1.0)]);
-        } else {
+        if blur == 0.0 {
             assert!(radii.is_empty());
+        }
+        if alpha == 0.25
+            && tree.layers().contains(lower)
+            && tree.layers().contains(upper)
+            && !tree.pseudo_state(upper).contains(PseudoState::EXITING)
+        {
+            let panel = draw.commands().iter().position(|command| {
+                matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == lower_fill)
+            }).unwrap();
+            assert!(draw.commands()[..panel].iter().any(|command| {
+                matches!(command, DrawCmd::SdfQuad { bounds, fill, .. } if *bounds == viewport && fill.a == 0.25)
+            }));
         }
     };
     assert!(tree.set_focus_in(root, background));

@@ -1308,6 +1308,12 @@ impl UiTree {
         path.clear();
         let pointer = event.pointer();
         let window_blurred = matches!(event, InputEvent::WindowFocus(false));
+        let window_refocused =
+            matches!(event, InputEvent::WindowFocus(true)) && !self.window_has_focus(root);
+        let pressed_pointer = match &event {
+            InputEvent::PointerDown { id, .. } => Some(*id),
+            _ => None,
+        };
         let keyboard = matches!(event, InputEvent::KeyDown { .. });
         let previous_focus = self.focused_for_seat(seat);
         let cancel_tooltip = event.scroll_delta().is_some()
@@ -1386,11 +1392,17 @@ impl UiTree {
         } else {
             self.reconcile_active_pointer_hover();
         }
-        if cancel_tooltip && !response.ime_owned {
+        if window_refocused {
+            self.cancel_tooltip(root);
+        } else if cancel_tooltip && !response.ime_owned {
             let new_focus = self
                 .focused_for_seat(seat)
                 .filter(|&id| keyboard && Some(id) != previous_focus);
-            self.cancel_tooltip_for_target(root, response.target.or(previous_focus), new_focus);
+            if !pressed_pointer.is_some_and(|pointer| {
+                self.interactive_tooltip_contains_press(root, pointer, response.target)
+            }) {
+                self.cancel_tooltip_for_target(root, response.target.or(previous_focus), new_focus);
+            }
             if new_focus.is_some() {
                 let _ = self.tick_tooltips(root, 0.0);
             }

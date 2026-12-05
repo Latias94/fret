@@ -598,13 +598,17 @@ impl BaseRuntime {
         };
         let text_edit = self.route_text_field(&mut input);
         input.confirmed_field_edit |= text_edit;
+        let collection_first = self.collection_enter_precedes_form(&input);
+        let collection_commit = collection_first && self.route_collection(&mut input);
+        input.confirmed_field_edit |= collection_commit;
         let routed = text_edit
+            | collection_commit
             | self.route_tabs_close(&mut input)
             | self.route_number_key(&mut input)
             | self.route_choices(&mut input)
             | self.route_form(&mut input)
             | self.route_range(&mut input)
-            | self.route_collection(&mut input)
+            | (!collection_first && self.route_collection(&mut input))
             | self.route_disclosure(&mut input)
             | self.route_menus(&mut input)
             | self.route_layers(&mut input)
@@ -1303,7 +1307,10 @@ impl BaseRuntime {
             _ => return None,
         };
         let [horizontal, vertical] = event.scroll_delta()?;
-        if vertical.abs() <= horizontal.abs()
+        if matches!(event, InputEvent::TrackpadScroll { phase, .. }
+            if !matches!(phase, fret_core::input::ScrollPhase::Started))
+            && tree.has_retired_wheel_gesture(surface, pointer)
+            || vertical.abs() <= horizontal.abs()
             || matches!(event, InputEvent::TrackpadScroll { .. })
                 && (modifiers.ctrl || modifiers.shift)
         {

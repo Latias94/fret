@@ -32,6 +32,10 @@ required-features = ["devtools"]
 test = true
 
 [[example]]
+name = "gallery"
+test = true
+
+[[example]]
 name = "live_hud"
 required-features = ["hot-reload"]
 

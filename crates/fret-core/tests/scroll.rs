@@ -1604,7 +1604,7 @@ fn closing_overlay_after_ended_keeps_only_the_short_momentum_handoff() {
         assert!(
             tree.dispatch(
                 root,
-                trackpad(ScrollPhase::Moved, 10.0, outside),
+                trackpad(ScrollPhase::Moved, 10.0, [outside[0] + 1.0, outside[1]]),
                 Default::default()
             )
             .consumed

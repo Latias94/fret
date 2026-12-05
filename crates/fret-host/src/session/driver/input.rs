@@ -4,6 +4,7 @@ use std::{collections::HashMap, time::Instant};
 
 use dockspace::geometry::LogicalPoint;
 use dockspace::host::{LogicalPointerEvent, PointerClearance};
+use dockspace::model::ItemId;
 use dockspace::runtime::pointer::{
     HostPointerEvent, PointerButton as DockButton, PointerCancelReason, PointerDeviceKind,
     PointerEventMetadata, ScrollCancelReason, ScrollDelta, ScrollDeviceId, ScrollEvent,
@@ -33,12 +34,62 @@ use super::super::input::{
 };
 use super::super::key::input_modifiers;
 use super::super::window::live_window;
-use super::super::{HostApp, HostEnvironment, HostError, HostedSurface, LockOwner, NativeKey};
+use super::super::{
+    HostApp, HostEnvironment, HostError, HostSession, HostedSurface, LockOwner, NativeKey,
+};
 use super::drag::{ActiveDrag, Drag, MOUSE_CANCEL};
 use super::{Driver, drain_actions};
 #[cfg(test)]
 use crate::session::SurfaceCoordinates;
 use crate::{HostWindowId, SurfaceId};
+
+impl HostSession {
+    fn modal_blocks_window(&mut self, id: HostWindowId) -> bool {
+        let surface_has_modal = |surface| {
+            self.surfaces
+                .get(&surface)
+                .is_some_and(|(ui, _)| ui.tree.active_modal_for(ui.root, ui.root).is_some())
+        };
+        let owns_modal = |id| {
+            self.windows.get(&id).is_some_and(|window| {
+                !window.retiring
+                    && (window.active.is_some_and(surface_has_modal)
+                        || id == HostWindowId::PRIMARY
+                            && self.dock.as_ref().is_some_and(|dock| {
+                                dock.presented.as_ref().is_some_and(|frame| {
+                                    frame
+                                        .panes
+                                        .panes()
+                                        .iter()
+                                        .any(|pane| surface_has_modal(dock.surface(pane.item)))
+                                })
+                            }))
+            })
+        };
+        if self
+            .modal_lock_window_id
+            .is_none_or(|owner| !owns_modal(owner))
+        {
+            self.modal_lock_window_id = self
+                .windows
+                .keys()
+                .copied()
+                .filter(|&id| owns_modal(id))
+                .min();
+        }
+        self.modal_lock_window_id.is_some_and(|owner| owner != id)
+    }
+}
+
+fn passes_modal_lock(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::WindowFocus(_)
+            | InputEvent::PointerCancel { .. }
+            | InputEvent::PointerLeave { .. }
+            | InputEvent::ExternalFileLeave
+    )
+}
 
 const PRIMARY_DEVICE_BUTTON: u32 = if cfg!(target_os = "linux") { 1 } else { 0 };
 
@@ -57,6 +108,23 @@ pub(in crate::session) struct DockScroll {
 }
 
 impl DockScroll {
+    fn ended_surface(
+        &self,
+        device: DeviceId,
+        hovered: Option<SurfaceId>,
+        surface: impl Fn(ItemId) -> SurfaceId,
+    ) -> Option<SurfaceId> {
+        match self
+            .devices
+            .get(&device)
+            .and_then(|device| self.sequences.get(device))
+        {
+            Some((_, ScrollReceiver::Pane(capture))) => Some(surface(capture.placement.item)),
+            Some((_, ScrollReceiver::Dock | ScrollReceiver::Blocked)) => None,
+            None => hovered,
+        }
+    }
+
     fn sample(
         &mut self,
         device: Option<DeviceId>,
@@ -521,8 +589,27 @@ fn retired_overlay_keeps_native_momentum_off_the_page_after_escape_or_click() {
     let mut handoff = TrackpadHandoff::default();
     let pane_a = Some(SurfaceId::ROOT);
     let pane_b = Some(SurfaceId(2));
+    let mut dock = DockScroll::default();
     let origin = [40.0, 40.0];
     let jittered = [41.5, 40.5];
+    let device_key = ScrollDeviceId::new(1);
+    let pane_a_item = ItemId::new(7);
+    dock.devices.insert(device, device_key);
+    dock.sequences.insert(
+        device_key,
+        (
+            ScrollSequenceId::new(1),
+            ScrollReceiver::Pane(PaneCapture {
+                placement: fret_dockspace::PanePlacement {
+                    surface: DOCK_SURFACE,
+                    item: pane_a_item,
+                    layout_bounds: Default::default(),
+                    clip: Default::default(),
+                },
+                local: origin,
+            }),
+        ),
+    );
     assert_eq!(
         handoff
             .phase(
@@ -537,12 +624,17 @@ fn retired_overlay_keeps_native_momentum_off_the_page_after_escape_or_click() {
             .phase,
         ScrollPhase::Started
     );
+    let end_owner = dock.ended_surface(device, pane_b, |item| {
+        assert_eq!(item, pane_a_item);
+        SurfaceId::ROOT
+    });
+    assert_eq!(end_owner, pane_a);
     handoff.phase(
         device,
         ScrollPhase::Ended,
         [0.0; 2],
         origin,
-        pane_a,
+        end_owner,
         now,
         |_| false,
     );
@@ -1554,6 +1646,9 @@ impl<A: HostApp> Driver<A> {
         else {
             return;
         };
+        if self.session.modal_blocks_window(id) {
+            return;
+        }
         let Some(window) = live_window(&mut self.session.windows, id) else {
             return;
         };
@@ -1700,6 +1795,12 @@ impl<A: HostApp> Driver<A> {
         sample: InputSample,
         scroll_device: Option<DeviceId>,
     ) -> InputResponse {
+        if !passes_modal_lock(&sample.event) && self.session.modal_blocks_window(id) {
+            return InputResponse {
+                consumed: true,
+                ..Default::default()
+            };
+        }
         if id == HostWindowId::PRIMARY
             && self.session.dock.is_some()
             && sample.event.pointer_id().is_some()
@@ -1765,6 +1866,12 @@ impl<A: HostApp> Driver<A> {
         target: Option<SurfaceId>,
         InputSample { event, origin }: InputSample,
     ) -> InputResponse {
+        if !passes_modal_lock(&event) && self.session.modal_blocks_window(id) {
+            return InputResponse {
+                consumed: true,
+                ..Default::default()
+            };
+        }
         let now = Instant::now();
         self.advance_window_shortcut_clock(event_loop, id, now);
         let host = &mut self.session;
@@ -2255,6 +2362,85 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn swallow_fractional_wheel(
+        &mut self,
+        id: HostWindowId,
+        device: DeviceId,
+        delta: [f32; 2],
+        point: [f32; 2],
+    ) -> bool {
+        use super::super::input::WheelOverlay;
+        use fret_core::behaviors::LayerKind;
+
+        let Some(window) = live_window(&mut self.session.windows, id) else {
+            return false;
+        };
+        let surfaces = &self.session.surfaces;
+        let now = Instant::now();
+        if window
+            .fractional_wheel
+            .swallow(device, delta, point, now, |overlay| {
+                surfaces.get(&overlay.surface).is_some_and(|(ui, _)| {
+                    ui.tree.layer_open_generation(overlay.root) == Some(overlay.opening)
+                        && !ui
+                            .tree
+                            .pseudo_state(overlay.root)
+                            .contains(fret_core::PseudoState::EXITING)
+                })
+            })
+        {
+            return true;
+        }
+        let pane = if let Some(dock) = self
+            .session
+            .dock
+            .as_ref()
+            .filter(|_| id == HostWindowId::PRIMARY)
+        {
+            dock.presented.as_ref().and_then(|frame| {
+                let position = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok()?;
+                let (pane, local) = pane_hit(
+                    dock.host.session(),
+                    &frame.panes,
+                    position,
+                    PointerDeviceKind::Mouse,
+                )?;
+                Some((dock.surface(pane.item), local))
+            })
+        } else {
+            window.active.map(|surface| (surface, point))
+        };
+        let overlay = pane.and_then(|(surface, local)| {
+            let (ui, _) = surfaces.get(&surface)?;
+            let hit = ui.tree.hit_test(ui.root, local);
+            let root = ui
+                .tree
+                .surface_layers(ui.root)
+                .rfind(|layer| {
+                    !ui.tree
+                        .pseudo_state(layer.root)
+                        .contains(fret_core::PseudoState::EXITING)
+                        && (hit.is_some_and(|hit| {
+                            ui.tree.interaction_root(hit) == ui.root
+                                && std::iter::successors(Some(hit), |&node| ui.tree.parent(node))
+                                    .any(|node| node == layer.root)
+                        }) || hit.is_none() && layer.kind == LayerKind::Menu && layer.occlude)
+                })
+                .or_else(|| ui.tree.active_modal_for(ui.root, hit.unwrap_or(ui.root)))?
+                .root;
+            Some(WheelOverlay {
+                surface,
+                root,
+                opening: ui.tree.layer_open_generation(root)?,
+            })
+        });
+        window
+            .fractional_wheel
+            .record(device, delta, point, now, overlay);
+        false
+    }
+
     pub(super) fn route_window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -2264,6 +2450,23 @@ impl<A: HostApp> Driver<A> {
         let Some(&id) = self.session.native.get(&native) else {
             return;
         };
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::PinchGesture { .. }
+                | WindowEvent::RotationGesture { .. }
+                | WindowEvent::DoubleTapGesture { .. }
+                | WindowEvent::PanGesture { .. }
+                | WindowEvent::DroppedFile(_)
+                | WindowEvent::HoveredFile(_)
+        ) && self.session.modal_blocks_window(id)
+        {
+            return;
+        }
         if live_window(&mut self.session.windows, id).is_some_and(|window| {
             window.touches.native_mouse_origin(&event, window.cursor) == InputOrigin::TouchEmulated
         }) {
@@ -2463,6 +2666,13 @@ impl<A: HostApp> Driver<A> {
                 let cursor = window.cursor;
                 let modifiers = input_modifiers(window.modifiers);
                 let mapping = window.input_mapping();
+                #[cfg(target_os = "windows")]
+                let fractional = matches!(delta, MouseScrollDelta::LineDelta(x, y)
+                    if (x.fract() != 0.0 || y.fract() != 0.0) && !modifiers.ctrl);
+                #[cfg(target_os = "windows")]
+                if !fractional {
+                    window.fractional_wheel.clear();
+                }
                 let phase = wheel_phase(delta, phase, mapping, modifiers);
                 if matches!(phase, Mouse::Wheel(..)) {
                     window.trackpad.reset();
@@ -2478,6 +2688,13 @@ impl<A: HostApp> Driver<A> {
                     }),
                 };
                 if let Some(point) = point {
+                    #[cfg(target_os = "windows")]
+                    if fractional
+                        && let Mouse::Wheel(delta, _) = phase
+                        && self.swallow_fractional_wheel(id, device_id, delta, point)
+                    {
+                        return;
+                    }
                     let mut swallow = false;
                     let phase = match phase {
                         Mouse::TrackpadScroll(delta, modifiers, phase)
@@ -2509,13 +2726,23 @@ impl<A: HostApp> Driver<A> {
                             } else {
                                 active
                             };
+                            let owner_surface = if phase == ScrollPhase::Ended
+                                && let Some(dock) = dock
+                            {
+                                dock.scroll
+                                    .ended_surface(device_id, current_surface, |item| {
+                                        dock.surface(item)
+                                    })
+                            } else {
+                                current_surface
+                            };
                             let surfaces = &self.session.surfaces;
                             let outcome = window.trackpad.phase(
                                 device_id,
                                 phase,
                                 delta,
                                 point,
-                                current_surface,
+                                owner_surface,
                                 Instant::now(),
                                 |target_surface| {
                                     target_surface

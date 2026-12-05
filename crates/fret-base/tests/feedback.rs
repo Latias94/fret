@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use fret_base::{
     BaseRuntime, ControlAttachErrorKind, ControlEvent, ControlId, ControlInput, PartId, Toast,
-    ToastId, ToastTimer, WriteOutcome, WriteRejection,
+    ToastId, ToastTimer, UiSurfaceRuntime, WriteOutcome, WriteRejection,
 };
 use fret_core::{
     ChangeSource, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, PseudoState,
@@ -12,7 +12,12 @@ use fret_core::{
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
-use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+use fret_data::{
+    DataStore, UiValue,
+    frame::{SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
+    parse_blueprint,
+    patch::MountedBlueprint,
+};
 
 const QUARRY: &str = r#"
 @fret(1)
@@ -649,6 +654,27 @@ impl Harness {
         self.layout();
     }
 
+    fn surface_frame(&mut self, millis: u64) -> SurfaceFrameResult {
+        let input = SurfaceFrameInput::new(
+            self.root(),
+            ViewportMetrics::new([420.0, 340.0]),
+            1.0,
+            Duration::from_millis(millis).as_secs_f32(),
+        );
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: &mut self.tree,
+                store: &mut self.store,
+                text: &mut self.text,
+                paint_cache: &mut Default::default(),
+                draw_list: &mut Default::default(),
+            },
+            &mut self.runtime,
+        )
+        .step(input, [&mut self.mount])
+        .unwrap()
+    }
+
     fn dispatch(&mut self, event: InputEvent) -> bool {
         let root = self.root();
         self.runtime
@@ -997,6 +1023,7 @@ fn rich_hover_layers_keep_kind_local_warmth_follow_cursor_and_preserve_a_safe_pa
         assert!(!ui.open(tooltip));
         ui.advance(1);
         assert!(ui.open(tooltip));
+        assert_eq!(ui.tree.state_attr(tip, "data-instant"), None);
         assert_eq!(
             ui.tree.semantic_node(tip).unwrap().role,
             SemanticsRole::Tooltip
@@ -1013,14 +1040,26 @@ fn rich_hover_layers_keep_kind_local_warmth_follow_cursor_and_preserve_a_safe_pa
             PlacementTarget::Point(next)
         );
 
-        ui.advance(499);
-        let _ = ui.press(next);
-        let _ = ui.release(next);
-        assert!(ui.open(tooltip));
-        ui.advance(1);
         let _ = ui.press(next);
         let _ = ui.release(next);
         assert!(!ui.open(tooltip));
+        ui.advance(500);
+        assert!(!ui.open(tooltip));
+        ui.move_pointer([402.0, 320.0]);
+        ui.move_pointer(point);
+        ui.advance(500);
+        assert!(ui.open(tooltip));
+        ui.move_pointer([402.0, 320.0]);
+        ui.move_pointer(point);
+        assert!(ui.open(tooltip));
+        assert_eq!(ui.tree.state_attr(tip, "data-instant"), Some("group"));
+        ui.move_pointer([402.0, 320.0]);
+        ui.advance(401);
+        ui.move_pointer(point);
+        assert!(!ui.open(tooltip));
+        ui.advance(500);
+        assert!(ui.open(tooltip));
+        assert_eq!(ui.tree.state_attr(tip, "data-instant"), None);
         ui.move_pointer([402.0, 320.0]);
         ui.advance(399);
         let bounds = ui.tree.visual_bounds(hover_trigger).unwrap();
@@ -1291,6 +1330,7 @@ fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
         );
         let _ = ui.dispatch(InputEvent::WindowFocus(true));
         ui.focus(ui.part(ui.control(skin.dialog), "trigger"));
+        ui.move_pointer(outside);
         ui.advance(150);
         assert_eq!(
             ui.toast(viewport, second).timer,
@@ -1341,6 +1381,46 @@ fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
 }
 
 #[test]
+fn a_hover_paused_toast_sleeps_until_pointer_leave_resumes_its_countdown() {
+    let skin = &SKINS[0];
+    let mut ui = Harness::new(skin);
+    let viewport = ui.control(skin.toasts);
+    let duration = Duration::from_secs(1);
+    let toast = ui.push(viewport, Toast::new("Countdown", Some(duration)));
+    let node = ui.toast(viewport, toast).node.unwrap();
+    assert!(ui.surface_frame(0).motion_busy);
+
+    ui.move_pointer(ui.point(node));
+    let _ = ui.tree.take_anim_frame_request();
+    for millis in [0, 5_000] {
+        assert!(!ui.surface_frame(millis).motion_busy);
+        assert!(!ui.tree.take_anim_frame_request());
+        assert_eq!(
+            ui.toast(viewport, toast).timer,
+            ToastTimer::Paused(duration)
+        );
+    }
+
+    let _ = ui.tree.tick_caret(5.0);
+    let _ = ui.dispatch(InputEvent::PointerLeave {
+        id: PointerId::Mouse,
+    });
+    assert_eq!(
+        ui.toast(viewport, toast).timer,
+        ToastTimer::Running(duration)
+    );
+    assert!(ui.tree.take_anim_frame_request());
+    let _ = ui.tree.tick_caret(0.25);
+    assert!(ui.surface_frame(5_000).motion_busy);
+    assert!(
+        matches!(ui.toast(viewport, toast).timer, ToastTimer::Running(remaining)
+        if remaining == Duration::from_millis(750))
+    );
+    assert!(!ui.surface_frame(750).motion_busy);
+    assert!(ui.runtime.toast_presentations(viewport).next().is_none());
+}
+
+#[test]
 fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
     let source = r#"
         @fret(1)
@@ -1378,20 +1458,30 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
     for expire in [false, true] {
         let mut ui = Harness::from_source(source, "Main");
         let viewport = ui.control("deck");
-        let departing = ui.push(
-            viewport,
-            Toast::new("Departing", expire.then_some(Duration::from_millis(50))),
-        );
+        let toast = Toast::new("Departing", expire.then_some(Duration::from_millis(50)));
+        let departing = ui
+            .runtime
+            .push_toast_with_tone(&mut ui.tree, viewport, toast, "success")
+            .unwrap();
+        ui.layout();
         let slot = ui.toast(viewport, departing).node.unwrap();
         let message = ui.card_part(viewport, slot, "message");
         let dismiss = ui.card_part(viewport, slot, "toast-dismiss");
         let identity = ui.tree.semantics_id(dismiss);
         let stale = SemanticActionRequest::new(&ui.tree, dismiss, SemanticsActions::ACTIVATE, None);
         let replacement = ui.push(viewport, Toast::new("Next", None));
+        assert_eq!(ui.tree.state_attr(slot, "data-tone"), Some("success"));
         if expire {
             ui.advance(50);
         } else {
-            assert!(ui.runtime.dismiss_toast(&mut ui.tree, viewport, departing));
+            let _ = ui.tree.take_anim_frame_request();
+            assert!(!ui.surface_frame(200).motion_busy);
+            assert!(!ui.tree.take_anim_frame_request());
+            let start = ui.point(slot);
+            let end = [start[0] + 65.0, start[1]];
+            let _ = ui.press(start);
+            ui.move_pointer(end);
+            assert!(ui.release(end));
         }
         assert!(ui.toast(viewport, replacement).node.is_none());
         assert!(ui.tree.pseudo_state(slot).contains(PseudoState::EXITING));
@@ -1420,10 +1510,17 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
         assert_eq!(ui.tree.node_for_semantics_id(stale.semantics_id), None);
         assert!(!ui.tree.pseudo_state(slot).contains(PseudoState::EXITING));
         assert_eq!(ui.toast(viewport, replacement).node, Some(slot));
+        assert_eq!(ui.tree.state_attr(slot, "data-tone"), None);
         assert!(
             matches!(ui.tree.kind(message), Some(fret_core::NodeKind::Text(text)) if text == "Next")
         );
         assert_eq!(ui.tree.style(slot).unwrap().opacity, 1.0);
+        let _ = ui.tree.take_anim_frame_request();
+        assert!(!ui.surface_frame(0).motion_busy);
+        assert!(!ui.tree.take_anim_frame_request());
+        ui.focus(dismiss);
+        assert!(ui.dispatch(key(KeyCode::Enter)));
+        assert!(ui.runtime.toast_presentations(viewport).next().is_none());
     }
 }
 
@@ -1563,6 +1660,48 @@ fn alert_dialog_focuses_content_when_the_safe_action_cannot_take_focus() {
         assert_eq!(ui.tree.focused(), Some(ui.part(alert, "content")));
         ui.dispatch(key(KeyCode::Enter));
         assert!(ui.actions().is_empty());
+    }
+}
+
+#[test]
+fn alert_controller_and_authored_alert_role_honor_explicit_autofocus() {
+    for authored_role in [false, true] {
+        let mut ui = Harness::new(&SKINS[0]);
+        let mut source = QUARRY.replace(
+            "button &seal { key: \"seal\";",
+            "button &seal { key: \"seal\"; autofocus: true;",
+        );
+        if authored_role {
+            source = source
+                .replace("alert_dialog &warning", "dialog &warning")
+                .replace(
+                    "width: 120px\n                height: 72px",
+                    "role: \"alertdialog\"; width: 120px; height: 72px",
+                );
+        }
+        ui.runtime
+            .reload(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut ui.mount,
+                parse_blueprint(&source).unwrap(),
+            )
+            .unwrap();
+        ui.layout();
+        let alert = ui.control("warning");
+        ui.activate(ui.part(alert, "trigger"));
+        let content = ui.part(alert, "content");
+        assert_eq!(
+            ui.tree.semantic_node(content).unwrap().role,
+            SemanticsRole::AlertDialog
+        );
+        assert_eq!(ui.tree.focused(), ui.tree.find_by_key(ui.root(), "seal"));
+        let layer = ui
+            .tree
+            .surface_layers(ui.mount.root())
+            .find(|layer| layer.root == content)
+            .unwrap();
+        assert!(!layer.dismiss_on_backdrop);
     }
 }
 

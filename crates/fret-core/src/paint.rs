@@ -8,6 +8,7 @@ use fret_render::{
     DrawList, Icon, Isolation, PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
 };
 use rustc_hash::FxHashMap;
+use smallvec::{SmallVec, smallvec};
 
 use crate::behaviors::{Layer, LayerKind};
 use crate::semantics::SemanticsFlags;
@@ -327,7 +328,7 @@ fn extract(
         && styles.paint_borders.is_empty()
         && styles.decorations.is_empty()
         && styles.backdrop_blurs.is_empty());
-    let mut scrim = modal_scrim(tree, root, None);
+    let scrims = modal_scrims(tree, root);
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: mapped_clip,
@@ -381,7 +382,6 @@ fn extract(
                 index = 0;
                 preview_root = nodes.first().map(|node| node.id);
                 footprints.clear();
-                scrim = None;
                 overlay = None;
                 continue;
             }
@@ -393,58 +393,12 @@ fn extract(
             index = end;
             continue;
         }
-        let local_scrim = preview_root
-            .is_none()
-            .then(|| {
-                let mount = tree.layer_local_extent(id)?;
-                let modal = modal_scrim(tree, root, Some(id))?;
-                (modal.root == id).then_some((modal, mount))
-            })
-            .flatten();
-        if let Some((layer, bounds, panel_clip)) = scrim
-            .filter(|layer| layer.root == id)
-            .and_then(|layer| Some((layer, tree.placement_viewport(root)?, None)))
-            .or_else(|| {
-                let (layer, mount) = local_scrim?;
-                if tree.portal_modal_panel(id).is_some() {
-                    let (visible, world, clip) = tree.portal_modal_area(id)?;
-                    return Some((layer, visible, Some((world, clip))));
-                }
-                let bounds = tree
-                    .mount_interaction_bounds(mount)?
-                    .intersection(tree.placement_viewport(root)?)?;
-                Some((layer, bounds, None))
-            })
+        if preview_root.is_none()
+            && let Some(index) = scrims.iter().position(|scrim| scrim.layer.root == id)
+            && paint_modal_scrim(tree, &scrims[index..], out)
+            && let Some(damage) = damage.as_mut()
         {
-            if let Some((world, clip)) = panel_clip {
-                out.push_transform(world.matrix());
-                out.push(PushClip(ClipShape::Box(clip)));
-                out.push(PopTransform);
-            }
-            if layer.backdrop_blur.is_finite() && layer.backdrop_blur > 0.0 {
-                out.push(DrawCmd::BackdropBlur {
-                    bounds,
-                    corners: Default::default(),
-                    radius: layer.backdrop_blur,
-                    opacity: 1.0,
-                    saturation: tree.backdrop_saturation(id),
-                });
-            }
-            if layer.scrim_color.a > 0.0 {
-                out.push(DrawCmd::SdfQuad {
-                    bounds,
-                    fill: layer.scrim_color,
-                    border_width: BorderWidths::default(),
-                    paint: None,
-                    opacity: 1.0,
-                });
-            }
-            if panel_clip.is_some() {
-                out.push(PopClip);
-            }
-            if let Some(damage) = damage.as_mut() {
-                damage.mark(PaintKey::Scrim(id), out);
-            }
+            damage.mark(PaintKey::Scrim(id), out);
         }
         if preview_root.is_none() && tree.portal_host(id).is_some() {
             let Some((world, panel_clip)) =
@@ -768,65 +722,198 @@ fn overlay_bounds(overlay: Option<&dyn PaintOverlay>, node: NodeId, bounds: Rect
         .filter(|&rect| isolation::has_area(rect))
 }
 
-// Resolve one scrim per interaction extent, using the paint lifetime of each modal.
-// A transitioning upper modal crossfades the lower scrim in premultiplied color.
-fn modal_scrim(tree: &UiTree, surface: NodeId, target: Option<NodeId>) -> Option<Layer> {
+#[derive(Clone, Copy)]
+struct ModalScrim {
+    layer: Layer,
+    extent: Option<NodeId>,
+    bounds: Rect,
+    panel_clip: Option<(TransformSpace, ClipBox)>,
+    presence: f32,
+}
+
+fn modal_scrims(tree: &UiTree, surface: NodeId) -> SmallVec<[ModalScrim; 4]> {
+    let mut scrims = SmallVec::new();
     if !tree.is_available(surface) {
-        return None;
+        return scrims;
     }
-    let mut result: Option<Layer> = None;
-    for mut layer in tree.surface_layers(surface).filter(|layer| {
-        if layer.kind != LayerKind::Modal {
-            return false;
-        }
+    let Some(viewport) = tree.placement_viewport(surface) else {
+        return scrims;
+    };
+    for layer in tree
+        .surface_layers(surface)
+        .filter(|layer| layer.kind == LayerKind::Modal)
+    {
         let eligibility = tree.eligibility(layer.root);
         let exiting = tree.pseudo_state(layer.root).contains(PseudoState::EXITING);
-        (eligibility.is_interaction_branch()
+        if !(eligibility.is_interaction_branch()
             && tree.interaction_mount_live(layer.root)
             && tree.portal_is_live(layer.root)
             || exiting && eligibility.is_painted())
-            && match target {
-                None => tree.layer_local_extent(layer.root).is_none(),
-                Some(id) => {
-                    tree.layer_local_extent(layer.root).is_some()
-                        && tree.layer_matches_mount(*layer, Some(id))
-                        && tree.layer_applies_with_global_scope(surface, *layer)
+        {
+            continue;
+        }
+        let extent = tree.layer_local_extent(layer.root);
+        let (bounds, panel_clip) = if extent.is_none() {
+            (viewport, None)
+        } else if tree.portal_modal_panel(layer.root).is_some() {
+            let Some((bounds, world, clip)) = tree.portal_modal_area(layer.root) else {
+                continue;
+            };
+            let contour = clip.resolve(tree.space_snap(layer.root, world));
+            let rectangular = contour.axes == [true; 2]
+                && contour.radii == [0.0; 4]
+                && world.affine().is_some_and(|affine| {
+                    let [_, b, c, _, _, _] = affine.to_cols_array();
+                    b == 0.0 && c == 0.0
+                });
+            if rectangular {
+                let Some(bounds) = world
+                    .contour_bounds(contour)
+                    .and_then(|rect| rect.intersection(bounds))
+                else {
+                    continue;
+                };
+                (bounds, None)
+            } else {
+                // Shaped extents need a complementary clip to replace an underlying scrim.
+                if scrims.iter().any(|scrim: &ModalScrim| {
+                    scrim.extent.is_none()
+                        && (scrim.layer.scrim_color.a > 0.0 || scrim.layer.backdrop_blur > 0.0)
+                }) {
+                    continue;
                 }
+                (bounds, Some((world, clip)))
             }
-    }) {
+        } else {
+            let Some(bounds) = extent
+                .and_then(|node| tree.mount_interaction_bounds(node))
+                .and_then(|bounds| bounds.intersection(viewport))
+            else {
+                continue;
+            };
+            (bounds, None)
+        };
         let presence = paint_opacity(tree.styles.flags[layer.root].opacity)
             * paint_opacity(layer.scrim_opacity);
-        if presence < 1.0 {
-            let lower_color = result.map_or(Color::TRANSPARENT, |lower| lower.scrim_color);
-            let upper = layer.scrim_color;
-            let lower_weight = lower_color.a * (1.0 - presence);
-            let upper_weight = upper.a * presence;
-            let alpha = lower_weight + upper_weight;
-            let clamped_alpha = paint_opacity(alpha);
-            layer.scrim_color = if lower_weight == 0.0 {
-                Color {
-                    a: clamped_alpha,
-                    ..upper
-                }
-            } else if upper_weight == 0.0 {
-                Color {
-                    a: clamped_alpha,
-                    ..lower_color
-                }
-            } else {
-                Color::from_linear(
-                    (lower_color.r * lower_weight + upper.r * upper_weight) / alpha,
-                    (lower_color.g * lower_weight + upper.g * upper_weight) / alpha,
-                    (lower_color.b * lower_weight + upper.b * upper_weight) / alpha,
-                    clamped_alpha,
-                )
-            };
-            let lower_blur = result.map_or(0.0, |lower| lower.backdrop_blur);
-            layer.backdrop_blur = lower_blur * (1.0 - presence) + layer.backdrop_blur * presence;
+        if presence > 0.0 {
+            scrims.push(ModalScrim {
+                layer,
+                extent,
+                bounds,
+                panel_clip,
+                presence,
+            });
         }
-        result = Some(layer);
     }
-    result.filter(|layer| layer.scrim_color.a > 0.0 || layer.backdrop_blur > 0.0)
+    scrims
+}
+
+#[derive(Clone, Copy)]
+struct ScrimRegion {
+    bounds: Rect,
+    remaining: f32,
+    upper_alpha: f32,
+}
+
+impl ScrimRegion {
+    fn cover(&mut self, upper: ModalScrim) {
+        let weight = self.remaining * upper.presence;
+        self.upper_alpha += weight * paint_opacity(upper.layer.scrim_color.a);
+        self.remaining -= weight;
+    }
+
+    fn outside(self, inside: Rect) -> impl Iterator<Item = Self> {
+        let [x, y] = [self.bounds.x, self.bounds.y];
+        let right = x + self.bounds.width;
+        let bottom = y + self.bounds.height;
+        let inside_right = inside.x + inside.width;
+        let inside_bottom = inside.y + inside.height;
+        [
+            Rect::new(x, y, self.bounds.width, inside.y - y),
+            Rect::new(x, inside_bottom, self.bounds.width, bottom - inside_bottom),
+            Rect::new(x, inside.y, inside.x - x, inside.height),
+            Rect::new(inside_right, inside.y, right - inside_right, inside.height),
+        ]
+        .into_iter()
+        .filter(|&bounds| isolation::has_area(bounds))
+        .map(move |bounds| Self { bounds, ..self })
+    }
+}
+
+// Keep each contribution at its own z position. Normalize the lower alpha for
+// source-over compositing so the backdrop gets one crossfade in each region.
+fn paint_modal_scrim(tree: &UiTree, stack: &[ModalScrim], out: &mut DrawList) -> bool {
+    let [scrim, upper @ ..] = stack else {
+        return false;
+    };
+    let mut regions: SmallVec<[_; 4]> = smallvec![ScrimRegion {
+        bounds: scrim.bounds,
+        remaining: 1.0,
+        upper_alpha: 0.0,
+    }];
+    for &upper in upper.iter().rev() {
+        if upper.extent.is_none() || upper.extent == scrim.extent {
+            for region in &mut regions {
+                region.cover(upper);
+            }
+        } else if upper.panel_clip.is_none() {
+            for index in 0..regions.len() {
+                let region = regions[index];
+                if region.remaining > 0.0
+                    && let Some(overlap) = region.bounds.intersection(upper.bounds)
+                {
+                    regions.extend(region.outside(overlap));
+                    regions[index].bounds = overlap;
+                    regions[index].cover(upper);
+                }
+            }
+        }
+    }
+    let mut painted = false;
+    for region in regions {
+        let weight = scrim.presence * region.remaining;
+        let fill = Color {
+            a: if region.upper_alpha < 1.0 {
+                paint_opacity(scrim.layer.scrim_color.a * weight / (1.0 - region.upper_alpha))
+            } else {
+                0.0
+            },
+            ..scrim.layer.scrim_color
+        };
+        let radius = scrim.layer.backdrop_blur * weight;
+        let blur = radius.is_finite() && radius > 0.0;
+        if fill.a == 0.0 && !blur {
+            continue;
+        }
+        if let Some((world, clip)) = scrim.panel_clip {
+            out.push_transform(world.matrix());
+            out.push(PushClip(ClipShape::Box(clip)));
+            out.push(PopTransform);
+        }
+        if blur {
+            out.push(DrawCmd::BackdropBlur {
+                bounds: region.bounds,
+                corners: Default::default(),
+                radius,
+                opacity: 1.0,
+                saturation: tree.backdrop_saturation(scrim.layer.root),
+            });
+        }
+        if fill.a > 0.0 {
+            out.push(DrawCmd::SdfQuad {
+                bounds: region.bounds,
+                fill,
+                border_width: BorderWidths::default(),
+                paint: None,
+                opacity: 1.0,
+            });
+        }
+        if scrim.panel_clip.is_some() {
+            out.push(PopClip);
+        }
+        painted = true;
+    }
+    painted
 }
 
 fn paint_opacity(opacity: f32) -> f32 {
