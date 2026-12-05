@@ -65,20 +65,23 @@ export style (.app-command-result) {
 }
 export style (.app-command-result:hover:not(:disabled)) {
     bg: $(surface.hover)
+    inset-shadow-color: $(border.strong)
+    inset-shadow-spread: $(env.high-contrast) == true ? 1px : 0px
 }
-export style (.app-command-result:focus-visible) {
-    bg: $(surface.hover)
+export style (.app-command-result[data-active="true"]:not(:disabled)) {
+    bg: $(accent.subtle)
     inset-shadow-color: $(border.focus)
     inset-shadow-spread: 2px
 }
-export style (.app-command-result[data-active="true"]) {
-    bg: $(surface.hover)
-}
 export style (.app-command-result:active:not(:disabled)) {
     bg: $(surface.pressed)
+    inset-shadow-color: $(border.strong)
+    inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
     @transition(bg, 0.0ms, "linear")
 }
 export style (.app-command-result:disabled) {
+    bg: alpha($(surface.raised), 0)
+    inset-shadow-spread: 0px
     color: $(text.disabled)
     cursor: "auto"
 }
@@ -93,6 +96,7 @@ export style (.app-command-result-label) {
 }
 export style (.app-command-result-shortcut) {
     flex-shrink: 0
+    text-direction: "ltr"
     color: $(text.secondary)
     font-family: $(font.mono)
     font-features: "liga=0, calt=0"
@@ -212,7 +216,7 @@ export template CommandPalette {
             }
             scroll_view &command_palette_results @part(results) {
                 class: "app-command-results"
-                height: results_height
+                max-height: results_height
                 overscroll-behavior: "contain"
                 if (!has_slot("results") || items != null) {
                     text &command_palette_empty @part(empty) {

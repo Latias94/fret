@@ -63,6 +63,8 @@ pub enum FocusOnPointer {
     /// Use ordinary pointer focus and blur behavior.
     #[default]
     Default,
+    /// Use ordinary pointer focus and caret placement, ignoring overrides on ancestors.
+    Local,
     /// Leave focus and any active text editing session in place.
     KeepPrior,
     /// Try to focus the given owner without placing its text caret.
@@ -70,6 +72,11 @@ pub enum FocusOnPointer {
 }
 
 impl UiTree {
+    /// Whether a retired target still owns precise wheel samples on this surface.
+    pub fn has_retired_wheel_gesture(&self, root: NodeId, pointer: PointerId) -> bool {
+        self.wheel_tombstone(root, pointer).is_some()
+    }
+
     /// Reports whether pointer dispatch should handle an outside wheel dismissal
     /// before a controller handles the wheel itself.
     pub fn wheel_dismissal_pending(
@@ -177,7 +184,7 @@ impl UiTree {
     /// Sets a sparse pointer-only override. The closest override on the hit route wins.
     pub fn set_focus_on_pointer(&mut self, node: NodeId, policy: FocusOnPointer) {
         match policy {
-            FocusOnPointer::KeepPrior if self.kind(node).is_some() => {
+            FocusOnPointer::Local | FocusOnPointer::KeepPrior if self.kind(node).is_some() => {
                 self.input.control_pointer_focus.insert(node, policy);
             }
             FocusOnPointer::Redirect(owner)
@@ -944,7 +951,8 @@ impl UiTree {
         let wheel_event = matches!(phase, Wheel(..) | TrackpadScroll(..));
         let underlay = if hit.is_none()
             && (outside_press.is_some()
-                || capture.is_none() && (wheel_event || matches!(phase, Down(_))))
+                || capture.is_none() && (wheel_event || matches!(phase, Down(_)))
+                || matches!(phase, Up(PointerButton::Primary)))
         {
             shield.and_then(|menu| self.hit_below_menu(root, menu, point, filters.hit))
         } else {
@@ -1040,6 +1048,21 @@ impl UiTree {
         {
             self.dismiss_layer(layer, DismissReason::Wheel, source, SeatId::PRIMARY);
             (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
+        }
+        let menu_opener_toggle = matches!(
+            phase,
+            Down(PointerButton::Primary) | Up(PointerButton::Primary)
+        )
+        .then(|| {
+            if hit.is_some() || outside_press.is_some() {
+                return None;
+            }
+            let menu = shield?;
+            underlay.filter(|&target| self.is_menu_toggle_opener(menu, target))
+        })
+        .flatten();
+        if let Some(opener) = menu_opener_toggle {
+            hit = Some(opener);
         }
         let wheel_boundary = if wheel_event {
             self.overlay_wheel_boundary(hit, shield)
@@ -1277,7 +1300,11 @@ impl UiTree {
         }
         if matches!(phase, Down(PointerButton::Primary)) {
             let old_focus = self.focused();
-            let text_focus = self.apply_pointer_focus(root, path, viewport_owner);
+            let text_focus = if menu_opener_toggle.is_some() {
+                None
+            } else {
+                self.apply_pointer_focus(root, path, viewport_owner)
+            };
             if capture.is_none() && (viewport_owner.is_none() || self.drag_source(target).is_some())
             {
                 if touch {

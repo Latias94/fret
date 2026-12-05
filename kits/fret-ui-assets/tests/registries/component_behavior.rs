@@ -654,19 +654,22 @@ fn field_text_is_centered_and_invalid_border_survives_keyboard_focus() {
     tester.click(&Finder::Key("input"), true).unwrap();
     tester.pump(Duration::ZERO).unwrap();
     assert_eq!(tester.tree.focused(), Some(input));
-    assert_eq!(ring_width(&tester, frame), 0.0);
+    assert_eq!(ring_width(&tester, frame), 3.0);
 
     tester.click(&Finder::Key("before"), true).unwrap();
     key(&mut tester, KeyCode::Tab);
     tester.pump(Duration::ZERO).unwrap();
     assert_eq!(tester.tree.focused(), Some(input));
-    assert_eq!(ring_width(&tester, frame), 0.0);
+    assert_eq!(ring_width(&tester, frame), 3.0);
     let style = tester.tree.style(frame).unwrap();
     assert_eq!(
         quad(&tester, tester.tree.visual_bounds(frame).unwrap()).1,
         fret_render::BorderWidths::all(1.0)
     );
     assert_eq!(style.border_color, token(&tester, "$status.danger"));
+    let decoration = style.decoration.unwrap();
+    assert_eq!(decoration.ring_offset, 0.0);
+    assert!(decoration.shadows.is_empty());
 }
 
 #[test]

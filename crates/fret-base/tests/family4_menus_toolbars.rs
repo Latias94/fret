@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, EditKey, PortDelta, WriteOutcome};
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
-    PointerId, PseudoState, SeatId, UiAction, UiTree,
+    ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
+    NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
     behaviors::{FocusScope, Interaction, LayerKind, PlacementTarget},
     layout::{LayoutPass, ViewportMetrics},
     semantics::{HasPopup, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
@@ -506,6 +506,99 @@ fn click_at(ui: &mut Ui, key: &str, id: PointerId, button: PointerButton) {
     ui.dispatch(InputEvent::PointerUp { id, button, point });
 }
 
+fn standalone_menu_source() -> String {
+    SOURCE
+        .replace("menu_bar &bar", "row &bar")
+        .replace("menu &first @part(entry)", "menu &first")
+        .replace("menu &edit @part(entry)", "menu &edit")
+}
+
+#[test]
+fn standalone_menu_trigger_requests_one_trigger_toggle_close() {
+    let source =
+        standalone_menu_source().replace("menu &first {", "menu &first { open <=> first_open");
+    let mut ui = Ui::new(&source);
+    ui.set("first_open", true);
+    ui.pump(0);
+    assert!(ui.open("first_panel"));
+
+    click_at(
+        &mut ui,
+        "first_trigger",
+        PointerId::Mouse,
+        PointerButton::Primary,
+    );
+    let path = ui.store.path("first_open");
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    let commits: Vec<_> = actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action,
+                UiAction::SetPath {
+                    phase: EditPhase::Commit,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(
+            commits.as_slice(),
+            [UiAction::SetPath {
+                path: actual,
+                mode: EditMode::Absolute(UiValue::Bool(false)),
+                reason: ChangeReason::TriggerToggle,
+                source_kind: ChangeSource::Mouse,
+                ..
+            }] if *actual == path
+        ),
+        "{actions:?}"
+    );
+    let close = ui.base.edit_key_for_action(commits[0]).unwrap();
+    ui.set("first_open", false);
+    assert!(ui.acknowledge(close, false, ui.store.revision(path).unwrap()));
+    assert!(!ui.open("first_panel"));
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+}
+
+#[test]
+fn menubar_trigger_closes_on_press_and_stays_closed_on_release() {
+    let mut ui = Ui::new(SOURCE);
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    click_at(&mut ui, "first_trigger", id, button);
+    ui.pump(0);
+    assert!(ui.open("first_panel"));
+
+    let point = ui.center("first_trigger");
+    ui.dispatch(InputEvent::PointerDown { id, button, point });
+    assert!(!ui.open("first_panel"));
+    ui.dispatch(InputEvent::PointerUp { id, button, point });
+    ui.pump(0);
+    assert!(!ui.open("first_panel"));
+    assert!(ui.tree.pointer_capture(id).is_none());
+}
+
+#[test]
+fn standalone_root_trigger_closes_the_entire_submenu_chain() {
+    let mut ui = Ui::new(&standalone_menu_source());
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    click_at(&mut ui, "first_trigger", id, button);
+    ui.pump(0);
+    for trigger in ["second_trigger", "third_trigger"] {
+        ui.activate(trigger, SeatId::PRIMARY).unwrap();
+        ui.pump(0);
+    }
+    let panels = ["first_panel", "second_panel", "third_panel"];
+    assert!(panels.iter().all(|panel| ui.open(panel)));
+
+    click_at(&mut ui, "first_trigger", id, button);
+    ui.pump(0);
+    assert!(panels.iter().all(|panel| !ui.open(panel)));
+}
+
 #[test]
 fn checkbox_activation_closes_only_for_enter_or_an_explicit_override() {
     for (key, override_value, closed) in [
@@ -627,6 +720,44 @@ fn context_target_preserves_child_tab_stop_and_ignores_primary_activation() {
     assert!(ui.open("context_panel"));
     let panel = ui.tree.semantic_node(ui.node("context_panel")).unwrap();
     assert_eq!(panel.labelled_by, Some(target));
+}
+
+#[test]
+fn context_trigger_relocates_on_secondary_click_and_dismisses_on_primary_click() {
+    let mut ui = Ui::new(SOURCE);
+    let [x, y] = ui.center("context_trigger");
+    let first = [x + 90.0, y];
+    let second = [x - 90.0, y];
+    let id = PointerId::Mouse;
+    for point in [first, second] {
+        let button = PointerButton::Secondary;
+        ui.dispatch(InputEvent::PointerDown { id, button, point });
+        ui.dispatch(InputEvent::PointerUp { id, button, point });
+        ui.pump(0);
+        assert!(ui.open("context_panel"));
+        let layer = ui.tree.surface_layers(ui.root()).next().unwrap();
+        assert_eq!(layer.placement_target, Some(PlacementTarget::Point(point)));
+    }
+
+    assert!(
+        ui.tree
+            .visual_bounds(ui.node("context_trigger"))
+            .unwrap()
+            .contains(first[0], first[1])
+    );
+    assert!(
+        !ui.tree
+            .visual_bounds(ui.node("context_panel"))
+            .unwrap()
+            .contains(first[0], first[1])
+    );
+    let button = PointerButton::Primary;
+    let point = first;
+    ui.dispatch(InputEvent::PointerDown { id, button, point });
+    assert!(ui.open("context_panel"));
+    ui.dispatch(InputEvent::PointerUp { id, button, point });
+    assert!(!ui.open("context_panel"));
+    assert_eq!(ui.value("context"), &UiValue::Bool(false));
 }
 
 #[test]

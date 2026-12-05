@@ -212,7 +212,8 @@ fn select_handles_press_drag_and_guards_against_an_early_placement_flip() {
     "#;
     for (offset, elapsed_ms, flip, selected) in [
         (4.0, 179, true, false),
-        (4.0, 180, true, true),
+        (4.0, 180, true, false),
+        (4.0, 500, true, false),
         (5.0, 179, true, true),
         (0.0, 20, false, true),
     ] {

@@ -34,9 +34,9 @@ theme high_contrast {
     import "@fret-ui/studio/themes/high-contrast.fret"
 }
 action fret_ui_studio_outliner_rename() = "fret-ui-studio.outliner.rename"
-action fret_ui_studio_dock_close() = "fret-ui-studio.dock.close"
-action fret_ui_studio_tools_activate() = "fret-ui-studio.tools.activate"
-action fret_ui_studio_assets_select() = "fret-ui-studio.assets.select"
+action fret_ui_studio_dock_close(RowKey) = "fret-ui-studio.dock.close"
+action fret_ui_studio_tools_activate(RowKey) = "fret-ui-studio.tools.activate"
+action fret_ui_studio_assets_select(RowKey) = "fret-ui-studio.assets.select"
 action fret_ui_studio_property_reset(String) = "fret-ui-studio.property.reset"
 action fret_ui_studio_property_keyframe(String) = "fret-ui-studio.property.keyframe"
 action fret_ui_studio_property_copy(String) = "fret-ui-studio.property.copy"
@@ -51,7 +51,7 @@ state studio_y: Number = 0.0
 state studio_z: Number = -4.5
 state studio_exposure: Number = 0.8
 state studio_roughness: Number? = null
-state studio_tab: String = "scene"
+state studio_tab: RowKey? = "scene"
 state studio_selected_asset: String = "frame"
 state inspector_section_open: Bool = true
 state inspector_label_fraction: Number = 0.29
@@ -197,7 +197,8 @@ export template Gallery {
                 flex-shrink: 0
             }
         }
-        DockTabBar &scene_tabs(tabs: dock_tabs ?? [], active: studio_tab) {
+        DockTabBar &scene_tabs(tabs: dock_tabs ?? [], active <=> studio_tab) {
+            on close(request) => emit fret_ui_studio_dock_close(request.key)
             slot tools {
                 box {
                     align-items: "center"
@@ -209,6 +210,7 @@ export template Gallery {
             }
         }
         ToolStrip &scene_tools(tools: tool_items ?? [], active_key: active_tool ?? "move") {
+            on activate(key) => emit fret_ui_studio_tools_activate(key)
             slot trailing {
                 icon {
                     path: "M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3m12-6 3 3-3 3"
@@ -250,7 +252,9 @@ export template Gallery {
                                 label: "Optics",
                                 kind_label: "Material",
                                 selected: studio_selected_asset == "frame",
-                            )
+                            ) {
+                                on select(key) => emit fret_ui_studio_assets_select(key)
+                            }
                         }
                         box &light_tile {
                             width: 96px
@@ -261,7 +265,9 @@ export template Gallery {
                                 label: "Key light",
                                 kind_label: "Prefab",
                                 selected: studio_selected_asset == "light",
-                            )
+                            ) {
+                                on select(key) => emit fret_ui_studio_assets_select(key)
+                            }
                         }
                         box &stage_tile {
                             width: 96px
@@ -272,7 +278,9 @@ export template Gallery {
                                 label: "Stage",
                                 kind_label: "Mesh",
                                 selected: studio_selected_asset == "stage",
-                            )
+                            ) {
+                                on select(key) => emit fret_ui_studio_assets_select(key)
+                            }
                         }
                     }
                 }
@@ -427,7 +435,9 @@ export template Gallery {
             rows: log_entries,
             view_height: 72,
             filters: false,
-        )
+        ) {
+            on clear => emit fret_ui_studio_console_clear()
+        }
         StatusBar &scene_status(label: "Scene ready", metric: "120 FPS  /  4.2 ms", tone: success)
     }
 }

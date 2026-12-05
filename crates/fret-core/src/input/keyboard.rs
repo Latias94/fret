@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::{
     ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, CueTrigger, HitFilter,
     InputEvent, InputPath, InputResponse, KeyCode, KeyStroke, NavDirection, RoutingReason, SeatId,
@@ -11,22 +13,42 @@ use crate::{
 };
 use smallvec::SmallVec;
 
+const IME_CONFIRM_HANDOFF: Duration = Duration::from_millis(120);
+
+#[derive(Debug)]
+struct EndingComposition {
+    session: (NodeId, SeatId),
+    editor: NodeId,
+    identity: u64,
+    focus_revision: u64,
+    deadline: f64,
+    allow_escape: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ImeOwnership {
-    ending: SmallVec<[(NodeId, SeatId); 1]>,
+    ending: SmallVec<[EndingComposition; 1]>,
     held: SmallVec<[(NodeId, SeatId, KeyStroke); 1]>,
     confirmed: SmallVec<[(NodeId, SeatId); 1]>,
 }
 
 impl ImeOwnership {
-    pub(super) fn next_frame(&mut self) {
-        self.ending.clear();
+    pub(super) fn next_frame(&mut self, now: f64) {
+        self.ending.retain_mut(|ending| {
+            ending.allow_escape = false;
+            now < ending.deadline
+        });
     }
 
     fn forget_surface(&mut self, root: NodeId) {
-        self.ending.retain(|(surface, _)| *surface != root);
+        self.ending.retain(|ending| ending.session.0 != root);
         self.held.retain(|(surface, _, _)| *surface != root);
         self.confirmed.retain(|(surface, _)| *surface != root);
+    }
+
+    pub(super) fn remove_node(&mut self, node: NodeId) {
+        self.forget_surface(node);
+        self.ending.retain(|ending| ending.editor != node);
     }
 
     fn held_key(&self, root: NodeId, seat: SeatId, stroke: &KeyStroke) -> Option<usize> {
@@ -54,13 +76,26 @@ impl UiTree {
         self.input
             .ime
             .ending
-            .retain(|(surface, _)| *surface != root);
+            .retain(|ending| ending.session.0 != root);
+    }
+
+    fn ending_composition(&self, root: NodeId, seat: SeatId) -> Option<&EndingComposition> {
+        let editor = self.shortcut_editor(root, seat)?;
+        if !self.is_text_editing(editor) || !self.window_has_focus(root) {
+            return None;
+        }
+        self.input.ime.ending.iter().find(|ending| {
+            ending.session == (root, seat)
+                && ending.editor == editor
+                && ending.identity == self.semantics_id(editor)
+                && ending.focus_revision == self.focus_revision_for_seat(seat)
+                && self.input_time() < ending.deadline
+        })
     }
 
     /// Reports whether an IME candidate owns this input before platform shortcuts run.
     pub fn ime_owns_input(&self, root: NodeId, event: &InputEvent) -> bool {
         let seat = event.seat();
-        let pending = self.input.ime.ending.contains(&(root, seat));
         let composing = self
             .shortcut_editor(root, seat)
             .and_then(|id| self.selection_edit(id))
@@ -69,7 +104,10 @@ impl UiTree {
             InputEvent::KeyDown { stroke, repeat } => {
                 *repeat && self.input.ime.held_key(root, seat, stroke).is_some()
                     || composing
-                    || pending && composition_key(stroke)
+                    || composition_key(stroke)
+                        && self.ending_composition(root, seat).is_some_and(|ending| {
+                            ending.allow_escape || stroke.key != KeyCode::Escape
+                        })
             }
             InputEvent::KeyUp { stroke } => self.input.ime.held_key(root, seat, stroke).is_some(),
             InputEvent::Confirm { .. }
@@ -86,31 +124,51 @@ impl UiTree {
             .and_then(|id| self.selection_edit(id))
             .is_some_and(|edit| edit.composing());
         let owned = self.ime_owns_input(root, event);
-        let ime = &mut self.input.ime;
         let session = (root, seat);
+        let ending = target
+            .filter(|&id| match event {
+                InputEvent::TextCommit(_) => self.text_commit_is_ime(id),
+                InputEvent::ImePreedit { text, .. } => text.is_empty() && composing,
+                _ => false,
+            })
+            .map(|editor| EndingComposition {
+                session,
+                editor,
+                identity: self.semantics_id(editor),
+                focus_revision: self.focus_revision_for_seat(seat),
+                deadline: self.input_time() + IME_CONFIRM_HANDOFF.as_secs_f64(),
+                allow_escape: composing
+                    || self
+                        .ending_composition(root, seat)
+                        .is_some_and(|ending| ending.allow_escape),
+            });
+        let ime = &mut self.input.ime;
         match event {
             InputEvent::ImePreedit { text, .. } if !text.is_empty() => {
-                ime.ending.retain(|key| *key != session);
+                ime.ending.retain(|ending| ending.session != session);
                 if !composing {
                     ime.confirmed.retain(|key| *key != session);
                 }
             }
-            InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. } if composing => {
-                if !ime.confirmed.contains(&session) && !ime.ending.contains(&session) {
-                    ime.ending.push(session);
+            InputEvent::TextCommit(_) | InputEvent::ImePreedit { .. } => {
+                if let Some(ending) = ending
+                    && !ime.confirmed.contains(&session)
+                {
+                    ime.ending.retain(|pending| pending.session != session);
+                    ime.ending.push(ending);
                 }
             }
             InputEvent::KeyDown { stroke, repeat } => {
                 let held = ime.held_key(root, seat, stroke);
                 if !repeat || held.is_none() {
-                    ime.ending.retain(|key| *key != session);
+                    ime.ending.retain(|ending| ending.session != session);
                 }
                 if !repeat && let Some(index) = held {
                     ime.held.swap_remove(index);
                 }
                 if owned && composition_key(stroke) && ime.held_key(root, seat, stroke).is_none() {
                     ime.held.push((root, seat, stroke.clone()));
-                    if composing && !ime.confirmed.contains(&session) {
+                    if !ime.confirmed.contains(&session) {
                         ime.confirmed.push(session);
                     }
                 }
@@ -254,7 +312,7 @@ impl UiTree {
                 Some(ActiveInputDevice::Keyboard)
             }
             TextCommit(_)
-                if !self.input.ime.ending.contains(&(root, seat))
+                if self.ending_composition(root, seat).is_none()
                     && !self
                         .shortcut_editor(root, seat)
                         .and_then(|id| self.selection_edit(id))

@@ -294,7 +294,7 @@ template StudioMenuCaption {
                     class: "studio-context-icon studio-context-ink"
                     width: 14px
                     height: 14px
-                    stroke-width: 1.5
+                    stroke-width: 2.57
                     mirror-rtl: true
                 }
             }

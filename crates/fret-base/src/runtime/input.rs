@@ -485,7 +485,17 @@ impl BaseRuntime {
         filter: Option<&HitFilter<'_>>,
         defer_dismissals: bool,
     ) {
-        if response.ime_owned || response.suppressed || !self.owns(tree, store) {
+        if response.suppressed || !self.owns(tree, store) {
+            return;
+        }
+        if response.ime_owned {
+            if matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape)
+                && let Some(node) = snapshot.focus
+                && tree.marked_range_utf16(node).is_none()
+                && let Some(id) = self.part_owner(node).map(|owner| owner.control)
+            {
+                self.sync_collection_editor_text(tree, id, node);
+            }
             return;
         }
         self.hover_switch_menu(tree, store, surface, event, filter);
@@ -667,7 +677,11 @@ impl BaseRuntime {
         if !defer_dismissals {
             let attempts = tree.take_matching_dismiss_attempts(|attempt| {
                 self.part_owner(attempt.root).is_some_and(|owner| {
-                    matches!(self.controls[owner.control].behavior, Behavior::Menus(_))
+                    match &self.controls[owner.control].behavior {
+                        Behavior::Menus(_) => true,
+                        Behavior::Collection(collection) => collection.is_controlled_open(),
+                        _ => false,
+                    }
                 })
             });
             for attempt in attempts {
@@ -685,7 +699,7 @@ impl BaseRuntime {
         self.part_owner(root).is_some_and(|owner| {
             matches!(
                 self.controls[owner.control].behavior,
-                Behavior::Menus(_) | Behavior::Layers(_)
+                Behavior::Menus(_) | Behavior::Layers(_) | Behavior::Collection(_)
             )
         })
     }
@@ -705,6 +719,7 @@ impl BaseRuntime {
         };
         self.dismiss_menus(tree, store, owner.control, attempt)
             || self.dismiss_layers(tree, store, owner.control, attempt)
+            || self.resolve_collection_dismissal(tree, store, attempt, true)
     }
 
     pub fn dispatch_semantic(

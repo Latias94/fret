@@ -1,4 +1,7 @@
-use accesskit::{Action, ActionRequest, NodeId as AccessId, Role, Toggled, TreeId, TreeUpdate};
+use accesskit::{
+    Action, ActionRequest, AutoComplete, Invalid, NodeId as AccessId, Role, Toggled, TreeId,
+    TreeUpdate,
+};
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use fret_a11y::{Accessibility, ActionResult, GraftTarget};
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, TreeRow, TreeViewSkin};
@@ -298,16 +301,22 @@ struct Cabinet {
 
 impl Cabinet {
     fn new() -> Self {
+        Self::with_source(CABINET)
+    }
+
+    fn with_source(source: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let packed = store.path("packed");
         assert!(store.set(packed, UiValue::List(vec![UiValue::from("large")].into())));
+        let selection = store.path("selection");
+        assert!(store.set(selection, UiValue::from("flint")));
         let mut runtime = BaseRuntime::default();
         let mount = runtime
             .mount(
                 &mut tree,
                 &mut store,
-                parse_blueprint(CABINET).unwrap(),
+                parse_blueprint(source).unwrap(),
                 "FieldCabinet",
                 Default::default(),
             )
@@ -430,6 +439,7 @@ fn replacement_skin_preserves_choices_ranges_and_combobox_active_descendant() {
 
     let editor = access("entry");
     assert_eq!(editor.role(), Role::EditableComboBox);
+    assert_eq!(editor.data().auto_complete(), Some(AutoComplete::List));
     assert_eq!(editor.controls().next().unwrap().role(), Role::ListBox);
     let option = editor.active_descendant().unwrap();
     assert_eq!(option.role(), Role::ListBoxOption);
@@ -440,6 +450,87 @@ fn replacement_skin_preserves_choices_ranges_and_combobox_active_descendant() {
     assert_eq!(access("handle").numeric_value(), Some(40.0));
     assert_eq!(access("handle").min_numeric_value(), Some(10.0));
     assert_eq!(access("handle").max_numeric_value(), Some(90.0));
+}
+
+#[test]
+fn select_publishes_the_selected_label_and_field_validation_on_the_trigger() {
+    let mut ui = Cabinet::with_source(
+        r##"
+        @fret(1)
+        template FieldCabinet {
+            field &field { key: "field";
+                required: true
+                described-by: "#hint"
+                flex-direction: "column"
+                text &hint { key: "hint"; value: "Choose a mineral" }
+                box @part(input) {
+                    select &picker {
+                        value: selection
+                        box &trigger @part(trigger) {
+                            key: "trigger"
+                            aria-label: "Mineral"
+                            width: 160px
+                            height: 30px
+                        }
+                        box @part(content) {
+                            text @part(option) { item-key: "flint"; value: "Blue flint" }
+                            text @part(option) { item-key: "quartz"; value: "Rose quartz" }
+                        }
+                    }
+                }
+                text &error @part(error) { key: "error"; value: ""; height: 24px }
+            }
+        }
+        "##,
+    );
+    let field = ui.runtime.control(ui.node("field")).unwrap();
+    let [trigger, hint, error] = ["trigger", "hint", "error"].map(|key| ui.access_id(key));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut consumer = Tree::new(ui.publish(&mut bridge), true);
+    let assert_trigger = |consumer: &Tree, value: &str, invalid: bool| {
+        let node = consumer
+            .state()
+            .node_by_tree_local_id(trigger, TreeId::ROOT)
+            .unwrap();
+        let data = node.data();
+        assert_eq!(node.role(), Role::ComboBox);
+        assert_eq!(data.label(), Some("Mineral"));
+        assert_eq!(data.value(), Some(value));
+        assert_eq!(data.auto_complete(), None);
+        assert!(data.is_required());
+        assert_eq!(data.invalid(), invalid.then_some(Invalid::True));
+        assert_eq!(data.error_message(), invalid.then_some(error));
+        if invalid {
+            assert_eq!(data.described_by(), [hint, error]);
+        } else {
+            assert_eq!(data.described_by(), [hint]);
+        }
+    };
+    assert_trigger(&consumer, "Blue flint", false);
+
+    let request = ui
+        .runtime
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    assert!(ui.runtime.resolve_field_validation(
+        &mut ui.tree,
+        request,
+        Err(fret_base::WriteRejection {
+            code: "unavailable".into(),
+            message: "Choose another mineral.".into(),
+        }),
+    ));
+    consumer.update_and_process_changes(ui.publish(&mut bridge), &mut IgnoreChanges);
+    assert_trigger(&consumer, "Blue flint", true);
+
+    let selection = ui.store.path("selection");
+    assert!(ui.store.set(selection, UiValue::from("quartz")));
+    ui.runtime
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    consumer.update_and_process_changes(ui.publish(&mut bridge), &mut IgnoreChanges);
+    assert_trigger(&consumer, "Rose quartz", false);
 }
 
 #[test]

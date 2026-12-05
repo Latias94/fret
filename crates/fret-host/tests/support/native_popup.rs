@@ -554,7 +554,7 @@ fn closing_a_popup_applies_its_surface_lifecycle() {
             .unwrap();
         let paint = ui.draw_list().commands().to_vec();
         assert!(!paint.is_empty());
-        let mut surfaces = [(id, (ui, lifecycle))].into_iter().collect();
+        let mut surfaces = [(id, (Box::new(ui), lifecycle))].into_iter().collect();
 
         let _ = suspend_surface(
             &mut App,

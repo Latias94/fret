@@ -38,6 +38,7 @@ style (.showcase-status) {
 export template ShowcaseBar {
     param view: "app" | "studio" | "dual" | "story"
     row &showcase_bar {
+        key: "showcase_bar"
         class: "showcase-bar"
         row {
             class: "showcase-group"

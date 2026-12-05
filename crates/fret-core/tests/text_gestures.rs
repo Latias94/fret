@@ -38,6 +38,37 @@ fn click(tree: &mut UiTree, surface: NodeId, point: [f32; 2]) {
     }
 }
 
+#[test]
+fn local_pointer_focus_places_the_caret_under_a_keep_prior_ancestor() {
+    use fret_core::FocusOnPointer;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let editor = field(&mut tree, "ABCD");
+    tree.append_child(root, editor).unwrap();
+    let mut text = view(&mut tree);
+    tree.set_focus_on_pointer(root, FocusOnPointer::KeepPrior);
+    assert!(tree.set_focus_in(root, editor));
+    assert!(tree.set_text_selection_utf16(editor, [0; 2]));
+    text.refresh_editor(&mut tree, root, editor).unwrap();
+    let point = at(&tree, editor, 2, &mut text);
+    click(&mut tree, root, point);
+    assert_eq!(
+        tree.selected_range_utf16(editor),
+        Some(Utf16Range::new(0, 0))
+    );
+
+    tree.set_focus_on_pointer(editor, FocusOnPointer::Local);
+    assert_eq!(tree.focus_on_pointer(editor), FocusOnPointer::Local);
+    let _ = tree.tick_caret(1.0);
+    click(&mut tree, root, point);
+    assert_eq!(tree.focused(), Some(editor));
+    assert_eq!(
+        tree.selected_range_utf16(editor),
+        Some(Utf16Range::new(2, 2))
+    );
+}
+
 fn field(tree: &mut UiTree, value: &str) -> NodeId {
     let id = tree.spawn(
         NodeKind::Text(value.into()),

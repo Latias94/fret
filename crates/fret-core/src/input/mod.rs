@@ -1116,6 +1116,7 @@ impl UiTree {
             if self.has_gamepad_axis_state() { self.clear_gamepad_axes(id); }
             self.input.pointer_positions.retain(|pointer| pointer.root != id);
             self.input.gestures.remove_node(id);
+            self.input.ime.remove_node(id);
             self.remove_tooltip(id);
             self.input.context_points.remove(id);
             self.retire_keymap_node(id);
@@ -1240,7 +1241,8 @@ impl UiTree {
     }
 
     pub(crate) fn end_input_frame(&mut self) {
-        self.input.ime.next_frame();
+        let now = self.input_time();
+        self.input.ime.next_frame(now);
     }
 
     fn dispatch_input(
@@ -1317,6 +1319,9 @@ impl UiTree {
                     | InputEvent::KeyDown { .. }
                     | InputEvent::Cancel { .. }
             );
+        if matches!(event, InputEvent::PointerDown { .. }) {
+            self.finish_ime_key_sequence(root);
+        }
         let mut response = if let Some(pointer) = pointer {
             self.pointer::<TRACE>(root, pointer, &mut path, filters)
         } else {

@@ -546,7 +546,13 @@ pub(super) fn verify_staples(
         .0
         .consumed
     );
-    assert_eq!(ui.tree.focused(), Some(high));
+    assert_eq!(ui.tree.focused(), Some(query));
+    assert_eq!(
+        ui.tree
+            .semantic_node(query)
+            .and_then(|node| node.active_descendant),
+        Some(high)
+    );
     dispatch_gallery_event(gallery, surface, ui, gallery_key(KeyCode::Enter));
     step_headless(gallery, surface, ui, screen)?;
     assert_eq!(

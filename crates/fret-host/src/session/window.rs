@@ -286,10 +286,18 @@ enum ImeUpdate {
 
 type ImeTarget = (SurfaceId, fret_core::TreeId, fret_core::NodeId);
 
+#[derive(Default, PartialEq)]
+enum ImeEventState {
+    #[default]
+    AwaitingEnable,
+    Active,
+    Interrupted,
+}
+
 #[derive(Default)]
 struct ImeCache {
     last_ime_allowed: bool,
-    enabled: bool,
+    events: ImeEventState,
     target: Option<ImeTarget>,
     last_ime_purpose: WinitIme,
     last_sent_ime_area: Option<[f64; 4]>,
@@ -325,7 +333,7 @@ impl ImeCache {
 
     fn sync(&mut self, query: Option<ImeQuery>, zoom: f64, mut send: impl FnMut(ImeUpdate)) {
         let Some(query) = query else {
-            self.enabled = false;
+            self.events = ImeEventState::AwaitingEnable;
             if std::mem::take(&mut self.last_ime_allowed) {
                 send(ImeUpdate::Allowed(false));
             }
@@ -363,13 +371,24 @@ impl ImeCache {
     }
 
     fn accepts_event(&mut self, event: &Ime) -> bool {
+        if !self.last_ime_allowed {
+            return false;
+        }
         match event {
             Ime::Enabled => {
-                self.enabled = self.last_ime_allowed;
+                self.events = ImeEventState::Active;
                 false
             }
-            Ime::Disabled => std::mem::take(&mut self.enabled),
-            Ime::Preedit(..) | Ime::Commit(_) => self.enabled,
+            Ime::Disabled if self.events == ImeEventState::Active => {
+                // Kotoeri can send more composition events for this target without re-enabling.
+                self.events = ImeEventState::Interrupted;
+                true
+            }
+            Ime::Preedit(..) | Ime::Commit(_) if self.events != ImeEventState::AwaitingEnable => {
+                self.events = ImeEventState::Active;
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -755,7 +774,7 @@ impl NativeWindow {
         } else {
             None
         };
-        if enabled && self.ime.enabled {
+        if enabled && self.ime.events == ImeEventState::Active {
             // Wayland can activate text input after the first cursor area was sent.
             if let Some(area) = self.ime.last_sent_ime_area {
                 set_ime_area(&self.window, area);
@@ -1083,6 +1102,35 @@ impl HostSession {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ime_payloads_resume_after_transient_disable_until_the_target_retires() {
+    let mut cache = ImeCache::default();
+    let query = ImeQuery {
+        node: fret_core::NodeId::default(),
+        cursor_area: fret_render::Rect::new(0.0, 0.0, 1.0, 12.0),
+        purpose: ImePurpose::Normal,
+        marked_range_utf16: None,
+    };
+    let commit = Ime::Commit("日本語".into());
+    let preedit = Ime::Preedit("かな".into(), None);
+    cache.sync(Some(query.clone()), 1.0, |_| {});
+    assert!(!cache.accepts_event(&Ime::Enabled));
+
+    assert!(cache.accepts_event(&Ime::Disabled));
+    assert!(!cache.accepts_event(&Ime::Disabled));
+    assert!(cache.accepts_event(&commit));
+    assert!(cache.accepts_event(&Ime::Disabled));
+    assert!(cache.accepts_event(&preedit));
+
+    cache.sync(None, 1.0, |_| {});
+    assert!(!cache.accepts_event(&commit));
+    assert!(!cache.accepts_event(&preedit));
+    cache.sync(Some(query), 1.0, |_| {});
+    assert!(!cache.accepts_event(&commit));
+    assert!(!cache.accepts_event(&preedit));
 }
 
 #[cfg(test)]

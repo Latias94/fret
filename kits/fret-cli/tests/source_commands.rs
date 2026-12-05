@@ -80,10 +80,9 @@ fn checks_official_registry_directories_with_their_palette_contract() {
     for registry in ["registries/fret-ui-app", "registries/fret-ui-studio"] {
         let output = fret(&["check", registry, "--builtin", "--format=json"]);
         let diagnostics: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
-        assert!(
-            !diagnostics.is_empty(),
-            "{registry} should surface skin advisories"
-        );
+        if registry == "registries/fret-ui-studio" {
+            assert!(diagnostics.is_empty(), "{registry}: {diagnostics:?}");
+        }
         for item in diagnostics {
             assert_eq!(item["severity"], "warning", "{registry}: {item}");
             assert!(

@@ -191,7 +191,7 @@ template AppMenuCaption {
             icon @part(icon) {
                 class: "app-menu-icon"
                 path: item.icon
-                stroke-width: 1.5
+                stroke-width: 2.57
             }
         }
         text &menu_option_label @class(destructive, item.variant == "destructive") {
@@ -212,7 +212,7 @@ template AppMenuCaption {
             icon &submenu_chevron {
                 path: "m9 6 6 6-6 6"
                 class: "app-menu-chevron"
-                stroke-width: 1.5
+                stroke-width: 2.57
                 mirror-rtl: true
             }
         } else if (radio) {
@@ -225,7 +225,7 @@ template AppMenuCaption {
             icon &menu_mark @part(indicator) @class(marked, marked) {
                 path: "m5 12 4 4L19 6"
                 class: "app-menu-check"
-                stroke-width: 1.5
+                stroke-width: 2.57
             }
         }
     }

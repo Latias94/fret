@@ -205,6 +205,12 @@ impl Layer {
     fn opener(self) -> Option<NodeId> {
         self.anchor.or_else(|| self.placement_anchor())
     }
+
+    fn toggle_opener(self) -> Option<NodeId> {
+        (!matches!(self.placement_target, Some(PlacementTarget::Point(_))))
+            .then(|| self.opener())
+            .flatten()
+    }
 }
 
 impl LayerKind {
@@ -1294,8 +1300,11 @@ impl UiTree {
             }
             if hit.is_some_and(|hit| {
                 self.layer_contains_hit(layer, hit)
+                    || !wheel
+                        && layer.kind == LayerKind::Menu
+                        && self.is_menu_toggle_opener(layer.root, hit)
                     || layer
-                        .opener()
+                        .toggle_opener()
                         .is_some_and(|anchor| self.is_within(hit, anchor))
             }) || layer.kind == LayerKind::Modal
                 && self.portal_modal_panel(layer.root).is_none()
@@ -1317,6 +1326,19 @@ impl UiTree {
             }
         }
         None
+    }
+
+    pub(crate) fn is_menu_toggle_opener(&self, menu: NodeId, id: NodeId) -> bool {
+        self.layers.menu_group(menu).is_some_and(|group| {
+            self.layers.open.iter().any(|entry| {
+                entry.layer.kind == LayerKind::Menu
+                    && entry.menu_group == group
+                    && entry
+                        .layer
+                        .toggle_opener()
+                        .is_some_and(|anchor| self.is_within(id, anchor))
+            })
+        })
     }
 
     pub(crate) fn dismiss_layer(
