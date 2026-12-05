@@ -165,10 +165,10 @@ fn byte_budget_counts_color_pages_and_recycles_a_full_mask_page() {
 #[test]
 fn shared_atlas_hint_modes_match_cold_renders_in_both_orders() {
     let (adapter, device, queue) = headless_gpu();
-    let font = ttf_noto_sans::REGULAR;
+    let font = include_bytes!("../../../../registries/fret-ui-app/fonts/InterVariable.ttf");
     let fonts = font_resolver(|_| Some(regular_font(font)));
     let scope = FontScope::new(next_font_namespace(), 0);
-    let cases = [(24, 1.0), (12, 2.0)].map(|(logical_size, scale)| {
+    let cases = [(14, 1.0), (7, 2.0)].map(|(logical_size, scale)| {
         let size = SIDE as f32 / scale;
         let surface = UiSurface::Offscreen {
             width: size,
@@ -177,7 +177,7 @@ fn shared_atlas_hint_modes_match_cold_renders_in_both_orders() {
         };
         let mut list = DrawList::new();
         list.set_font_scope(scope);
-        // Both cases use the same 24px glyph keys and the same physical pen positions.
+        // Both cases use the same 14px glyph keys and the same physical pen positions.
         let glyphs = [('T', 12.0), ('O', 36.0), ('m', 60.0)].map(|(ch, x)| {
             positioned_glyph(
                 font,

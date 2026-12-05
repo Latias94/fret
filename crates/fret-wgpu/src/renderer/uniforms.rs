@@ -27,13 +27,15 @@ impl Globals {
         glyph_display_srgb: bool,
         world_glyphs: bool,
         tune_glyphs: bool,
+        exact_glyph_grid: bool,
     ) -> u32 {
-        // Bits 0–3 select software sRGB, display-weight compensation, world filtering,
-        // and calibrated glyph coverage, respectively.
+        // Bits 0–4 select software sRGB, display-weight compensation, world filtering,
+        // calibrated glyph coverage, and a 1:1 physical viewport, respectively.
         u32::from(software_srgb)
             | (u32::from(glyph_display_srgb) << 1)
             | (u32::from(world_glyphs) << 2)
             | (u32::from(tune_glyphs) << 3)
+            | (u32::from(exact_glyph_grid) << 4)
     }
 }
 

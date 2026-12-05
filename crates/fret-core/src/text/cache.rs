@@ -1,5 +1,6 @@
 mod entries;
 mod fallback;
+mod features;
 mod run_paint;
 pub use fallback::CjkLocale;
 
@@ -15,14 +16,15 @@ use fret_render::{
     DrawCmd, DrawList, FontResolver, FontScope, FontSource, GlyphKey, PixelSnap, PositionedGlyph,
     Rect,
 };
+use icu_properties::{CodePointMapData, props::Script};
 use parley::fontique::{Collection, CollectionOptions, SourceCache, Synthesis};
 use parley::layout::GlyphRun;
 use parley::setting::Tag;
 use parley::style::BaselineShift;
 use parley::{
-    BaseDirection, BoundingBox, Cluster, ContentWidths, FontContext, FontFeature, FontFeatures,
-    FontVariation, FontVariations, FontWidth, LayoutContext, PositionedLayoutItem, RangedBuilder,
-    Run, StyleProperty, TextWrapMode,
+    BaseDirection, BoundingBox, Cluster, ContentWidths, FontContext, FontVariation, FontVariations,
+    FontWidth, LayoutContext, PositionedLayoutItem, RangedBuilder, Run, StyleProperty,
+    TextWrapMode,
 };
 use run_paint::{GlyphPaint, GlyphRunPaint};
 use rustc_hash::{FxHashMap, FxHasher};
@@ -64,7 +66,6 @@ enum ShapePurpose {
 const DEFAULT_LAYOUT_BUDGET: usize = 8 * 1024 * 1024;
 const MAX_PLACEHOLDER_BUDGET: usize = 256 * 1024;
 const ELLIPSIS: &str = "…";
-const TABULAR_NUMS: [u8; 4] = *b"tnum";
 const FALLBACK_CAP_HEIGHT_RATIO: f32 = 0.7;
 const FALLBACK_GENERICS: [GenericFamily; 5] = [
     GenericFamily::SystemUi,
@@ -553,6 +554,7 @@ impl TextShaper {
     fn cap_trim(
         &mut self,
         layout: &TextLayout,
+        text: &str,
         style: ResolvedTextStyle<'_>,
         presentation: TextPresentation,
     ) -> Option<CapTrim> {
@@ -562,9 +564,17 @@ impl TextShaper {
             TextBoxTrim::Auto if presentation.optical_control && layout.len() == 1 => true,
             TextBoxTrim::None | TextBoxTrim::Auto => return None,
         };
-        let height = layout.get(0)?.runs().fold(0.0_f32, |height, run| {
+        let script = CodePointMapData::<Script>::new();
+        let anchor = layout.get(0)?.runs().min_by_key(|run| {
+            let range = run.text_range();
+            let latin = text
+                .get(range.clone())
+                .is_some_and(|source| source.chars().any(|ch| script.get(ch) == Script::Latin));
+            (!latin, range.start)
+        });
+        let height = anchor.map_or(0.0, |run| {
             let font = self.intern(&run);
-            height.max(run.font_size() * self.instances[font as usize].cap_height_ratio)
+            run.font_size() * self.instances[font as usize].cap_height_ratio
         });
         Some(CapTrim {
             height: positive_or(
@@ -583,10 +593,9 @@ impl TextShaper {
     ) -> Option<EditorLine> {
         const REFERENCE_CAP: &str = "H";
         let mut layout = std::mem::take(&mut self.editor_reference);
-        self.builder(REFERENCE_CAP, style, scale)
-            .build_into(&mut layout, REFERENCE_CAP);
+        self.build(&mut layout, REFERENCE_CAP, None, None, style, scale);
         layout.break_all_lines(None);
-        let trim = self.cap_trim(&layout, style, presentation);
+        let trim = self.cap_trim(&layout, REFERENCE_CAP, style, presentation);
         let metrics = layout.get(0).map(|line| {
             let metrics = line.metrics();
             EditorLine {
@@ -646,24 +655,6 @@ impl TextShaper {
         builder.push_default(StyleProperty::WhiteSpaceCollapse(
             style.white_space.collapse(),
         ));
-        if style.tabular_nums || !style.font_features.is_empty() {
-            let mut settings: SmallVec<[FontFeature; 2]> = style
-                .font_features
-                .iter()
-                .map(|(tag, value)| FontFeature::new(Tag::new(tag), *value))
-                .collect();
-            if style.tabular_nums
-                && !style
-                    .font_features
-                    .iter()
-                    .any(|&(tag, _)| tag == TABULAR_NUMS)
-            {
-                settings.push(FontFeature::new(Tag::new(&TABULAR_NUMS), 1));
-            }
-            builder.push_default(StyleProperty::FontFeatures(FontFeatures::from(
-                settings.as_slice(),
-            )));
-        }
         if !style.font_variations.is_empty() {
             let settings: SmallVec<[FontVariation; 2]> = style
                 .font_variations
@@ -710,7 +701,8 @@ impl TextShaper {
             self.next_ellipsis_gc = (2 * self.ellipses.len()).max(64);
         }
         self.record_reshape(key);
-        let mut ellipsis = self.builder(ELLIPSIS, style, scale).build(ELLIPSIS);
+        let mut ellipsis = TextLayout::new();
+        self.build(&mut ellipsis, ELLIPSIS, None, None, style, scale);
         ellipsis.break_all_lines(None);
         let ellipsis = Arc::new(ellipsis);
         self.ellipses
@@ -852,7 +844,33 @@ impl TextShaper {
         style: ResolvedTextStyle<'_>,
         scale: f32,
     ) {
-        let mut builder = self.builder(text, style, scale);
+        let settings = features::FeatureSettings::new(style);
+        let mut primary = settings
+            .is_scoped()
+            .then(|| self.primary_family(style))
+            .flatten();
+        let scope_features = primary.is_some();
+        let mut excluded = features::Exclusions::new();
+        loop {
+            let mut builder = self.builder(text, style, scale);
+            settings.apply(&mut builder, scope_features, &excluded);
+            Self::build_layout(builder, layout, (text, rich, map), style, scale);
+            let Some(primary) = primary.take() else { break };
+            layout.break_all_lines(None);
+            excluded = features::fallback_ranges(layout, &primary, &mut self.fonts.source_cache);
+            if excluded.is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn build_layout(
+        mut builder: RangedBuilder<'_, Brush>,
+        layout: &mut TextLayout,
+        (text, rich, map): (&str, Option<&RichText>, Option<&DisplayMap>),
+        style: ResolvedTextStyle<'_>,
+        scale: f32,
+    ) {
         if let Some(direction) = map.and_then(DisplayMap::base_direction) {
             builder.set_base_direction(direction);
         }
@@ -963,7 +981,11 @@ impl TextShaper {
         if entry.editor_line(layout).is_some() {
             None
         } else {
-            self.cap_trim(layout, entry.style(), entry.presentation)
+            let text = entry
+                .map
+                .as_ref()
+                .map_or(entry.text.as_str(), |map| map.text());
+            self.cap_trim(layout, text, entry.style(), entry.presentation)
         }
     }
 
@@ -2230,6 +2252,197 @@ mod tests {
         layout::{LayoutPass, ViewportMetrics},
         paint::{PaintCache, extract_draw_list},
     };
+
+    const INTER: &[u8] =
+        include_bytes!("../../../../registries/fret-ui-app/fonts/InterVariable.ttf");
+    const JETBRAINS_MONO: &[u8] =
+        include_bytes!("../../../../registries/fret-ui-app/fonts/JetBrainsMonoVariable.ttf");
+
+    #[test]
+    fn inter_vertical_auto_hinting_concentrates_horizontal_ink_without_changing_advances() {
+        use fret_render::{
+            Affine2d,
+            raster::{GlyphRaster, GlyphRasterizer, MAX_MASK_EXTENT},
+        };
+        use swash::scale::{Render, ScaleContext, Source, image::Image};
+
+        let mut cache = TextLayoutCache::new();
+        assert_eq!(cache.register_font_bytes(INTER), 1);
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        let key = (tree.id(), node);
+        let style = TextStyle::default().with(|style| style.font_family = "Inter Variable".into());
+        let face = swash::FontRef::from_index(INTER, 0).unwrap();
+        for tag in [*b"fpgm", *b"prep", *b"cvt "] {
+            assert!(face.table(u32::from_be_bytes(tag)).is_none());
+        }
+
+        let strongest_row = |image: &Image| {
+            let width = image.placement.width as usize;
+            image
+                .data
+                .chunks_exact(width)
+                .take(3)
+                .map(|row| {
+                    row[1..width - 1]
+                        .iter()
+                        .map(|&alpha| u32::from(alpha))
+                        .sum::<u32>()
+                })
+                .max()
+                .unwrap() as f32
+                / (width - 2) as f32
+        };
+        let mut rasterizer = GlyphRasterizer::default();
+        let mut reference = ScaleContext::new();
+        for ppem in [12.0, 14.0] {
+            let glyphs: Vec<_> = cache
+                .shape_glyph_runs(key, "TTT", style.resolved(ppem), None, 1.0)
+                .to_vec();
+            let dpr_two = cache.shape_glyph_runs(key, "TTT", style.resolved(ppem * 0.5), None, 2.0);
+            for (hinted, unhinted) in glyphs.iter().zip(dpr_two) {
+                assert_eq!(hinted.key, unhinted.key);
+                assert_eq!(hinted.x, unhinted.x * 2.0, "advance at {ppem}px");
+            }
+            let font = cache.resolve_font(glyphs[0].key.font_id).unwrap();
+            let place = |scale| {
+                GlyphRaster::screen(scale, Affine2d::IDENTITY)
+                    .unwrap()
+                    .placement(glyphs[0], 0.0)
+                    .unwrap()
+                    .variant
+            };
+            let variant = place(1.0);
+            assert!(variant.hint_mode);
+            assert!(!place(2.0).hint_mode);
+            let mut hinted = Image::new();
+            let bitmap = rasterizer
+                .scale(cache.font_scope(), font, variant, MAX_MASK_EXTENT)
+                .unwrap()
+                .render_into(&mut hinted)
+                .unwrap();
+            assert!(!bitmap.hint_independent);
+            let unhinted = Render::new(&[Source::Outline])
+                .render(
+                    &mut reference
+                        .builder(face)
+                        .size(ppem)
+                        .normalized_coords(font.normalized_coords.iter())
+                        .build(),
+                    glyphs[0].key.glyph_id,
+                )
+                .unwrap();
+            let aligned = strongest_row(&hinted);
+            let original = strongest_row(&unhinted);
+            println!("{ppem}px Inter T top-stem coverage: {original:.2} → {aligned:.2} of 255");
+            assert!(
+                aligned >= 254.0 && aligned > original + 4.0,
+                "{ppem}px: {aligned} vs {original}"
+            );
+        }
+    }
+
+    #[test]
+    fn cap_trim_keeps_the_latin_baseline_with_cjk_fallback_on_either_side() {
+        let mut cache = TextLayoutCache::new();
+        let cjk = include_bytes!("../../../fret-wgpu/tests/fixtures/atlas_cjk.otf");
+        assert_eq!(cache.register_font_bytes(INTER), 1);
+        assert_eq!(cache.register_font_bytes(cjk), 1);
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        let style = TextStyle::default().with(|style| {
+            style.font_family = "Inter Variable, Fret Atlas CJK".into();
+            style.text_box_trim = TextBoxTrim::CapAlphabetic;
+        });
+        let baseline = |cache: &mut TextLayoutCache, text: &str| {
+            let entry = cache.shape(
+                (tree.id(), node),
+                text.into(),
+                style.resolved(24.0),
+                (None, 1.0),
+                TextPresentation::default(),
+                (ShapePurpose::Display, false),
+            );
+            let origin = entry.origin(
+                TextVerticalAlign::Top,
+                Rect::default(),
+                [0.0; 2],
+                None,
+                false,
+            );
+            let latin_index = usize::from(text.starts_with('一'));
+            (
+                entry.glyphs[latin_index].key,
+                origin[1] + entry.glyphs[latin_index].y,
+            )
+        };
+        let (latin, expected) = baseline(&mut cache, "Hgj");
+        for text in ["一Hgj", "Hgj一"] {
+            let (glyph, actual) = baseline(&mut cache, text);
+            assert_eq!(glyph, latin, "{text}");
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "{text}: {actual} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn stylistic_features_stop_at_the_resolved_family_boundary() {
+        let mut cache = TextLayoutCache::new();
+        assert_eq!(cache.register_font_bytes(INTER), 1);
+        assert_eq!(cache.register_font_bytes(JETBRAINS_MONO), 1);
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Text("".into()), NodeStyle::default());
+        for (tag, text) in [(*b"cv02", "t④"), (*b"ss01", "k④")] {
+            // JetBrains Mono has no circled four. Both fonts assign meanings to these tags.
+            let mut style = TextStyle::default().with(|style| {
+                style.font_family = "Missing Family, JetBrains Mono, Inter Variable".into();
+            });
+            let shape = |cache: &mut TextLayoutCache, style: &TextStyle| {
+                cache
+                    .shape_glyph_runs((tree.id(), node), text, style.resolved(16.0), None, 1.0)
+                    .iter()
+                    .map(|glyph| glyph.key)
+                    .collect::<Vec<_>>()
+            };
+            let plain = shape(&mut cache, &style);
+            assert_eq!(plain.len(), 2);
+            assert_eq!(
+                cache.font(plain[0].font_id).unwrap().face.data.as_ref(),
+                JETBRAINS_MONO
+            );
+            assert_eq!(
+                cache.font(plain[1].font_id).unwrap().face.data.as_ref(),
+                INTER
+            );
+            style.font_features.push((tag, 1));
+            let mono_primary = shape(&mut cache, &style);
+            assert_ne!(mono_primary[0].glyph_id, plain[0].glyph_id, "{tag:?}");
+            assert_eq!(mono_primary[1], plain[1], "{tag:?}");
+
+            style.font_family = "Inter Variable, JetBrains Mono".into();
+            let rich = Arc::new(RichText {
+                text: text.into(),
+                spans: vec![crate::text::TextSpan {
+                    range: 0..1,
+                    font_family: Some("JetBrains Mono".into()),
+                    ..Default::default()
+                }],
+                inline_boxes: Vec::new(),
+            });
+            let entry = cache.shape(
+                (tree.id(), node),
+                TextContent::Rich(&rich),
+                style.resolved(16.0),
+                (None, 1.0),
+                TextPresentation::default(),
+                (ShapePurpose::Display, false),
+            );
+            assert_eq!(entry.glyphs[0].key, plain[0], "{tag:?}");
+            assert_ne!(entry.glyphs[1].key.glyph_id, plain[1].glyph_id, "{tag:?}");
+        }
+    }
 
     #[test]
     fn lagged_removals_prune_text_placeholders_and_isolates() {

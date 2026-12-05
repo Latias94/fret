@@ -1,10 +1,10 @@
 use fret_render::{
-    Affine2d, ClipPolygon, Corners, Gradient, GradientStop, QuadDecoration, QuadPaint,
+    Affine2d, BoxShadow, ClipPolygon, Corners, Gradient, GradientStop, QuadDecoration, QuadPaint,
 };
 
 use super::{
-    BackgroundClip, BorderStyle, BorderWidths, BoxShadow, CLEAR, ClipBox, Color, DrawCmd, DrawList,
-    FRAC_PI_2, Footprint, GradientColorSpace, Pixel, PixelSnap, Quad, Rect, clip_coverage,
+    BackgroundClip, BorderStyle, BorderWidths, CLEAR, ClipBox, Color, DrawCmd, DrawList, FRAC_PI_2,
+    Footprint, GradientColorSpace, Pixel, PixelSnap, Quad, Rect, clip_coverage,
 };
 
 const IDENTITY: Footprint = [[1.0, 0.0], [0.0, 1.0]];
@@ -35,8 +35,15 @@ fn add_quad(
     list.push_quad(bounds, fill, widths, opacity, paint);
 }
 
-fn last_quad(list: &DrawList) -> Quad<'_> {
-    Quad::new(list, list.commands().last().unwrap(), None, IDENTITY).unwrap()
+fn last_quad(list: &DrawList) -> Quad {
+    Quad::new(
+        list,
+        list.commands().last().unwrap(),
+        None,
+        IDENTITY,
+        |_| true,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -55,6 +62,7 @@ fn simple_axis_aligned_quads_snap_and_use_half_open_edges() {
         &list.commands()[0],
         Some(snap),
         [[0.5, 0.0], [0.0, 0.5]],
+        |_| true,
     )
     .unwrap();
     assert_eq!(quad.bounds(), Rect::new(0.5, 0.5, 4.0, 4.0));
@@ -75,7 +83,7 @@ fn plain_rectangles_under_rotation_still_antialias() {
         QuadPaint::default(),
     );
     let footprint = [[0.8, 0.6], [-0.6, 0.8]];
-    let quad = Quad::new(&list, &list.commands()[0], None, footprint).unwrap();
+    let quad = Quad::new(&list, &list.commands()[0], None, footprint, |_| true).unwrap();
     assert_pixel(quad.paint([-0.25, 5.0], 1.0), [0.25; 4]);
     assert_pixel(quad.paint([0.25, 5.0], 1.0), [0.75; 4]);
 }
@@ -177,7 +185,7 @@ fn snapped_hairline_border_and_padding_share_the_same_edges() {
         },
         1.0,
     );
-    let quad = Quad::new(&list, &list.commands()[0], Some(snap), footprint).unwrap();
+    let quad = Quad::new(&list, &list.commands()[0], Some(snap), footprint, |_| true).unwrap();
     let clip =
         ClipBox::padding_box(bounds, Corners::default(), widths, [true; 2]).resolve(Some(snap));
     assert_pixel(quad.paint([0.25, 4.25], 1.0), RED.to_array());
@@ -270,6 +278,7 @@ fn focus_ring_snaps_to_one_pixel_and_skips_ancestor_coverage() {
         &list.commands()[0],
         Some(snap),
         [[pixel, 0.0], [0.0, pixel]],
+        |_| true,
     )
     .unwrap();
     assert_eq!(quad.bounds().x, -pixel);
@@ -464,6 +473,52 @@ fn coincident_sharp_inset_hole_leaves_partial_padding_pixels_untinted() {
 }
 
 #[test]
+fn hard_inset_spread_covers_whole_pixels_at_fractional_dpi() {
+    for (scale, spread, pixels) in [(1.25, 1.0, 1), (1.25, 2.0, 3), (1.5, 1.0, 1), (1.5, 2.0, 3)] {
+        let step = 1.0 / scale;
+        let mut list = DrawList::new();
+        add_quad(
+            &mut list,
+            Rect::new(5.25 * step, 5.25 * step, 16.0 * step, 16.0 * step),
+            GREEN,
+            BorderWidths::default(),
+            QuadPaint::default(),
+            QuadDecoration {
+                shadows: [BoxShadow {
+                    spread,
+                    color: BLUE,
+                    inset: true,
+                    ..Default::default()
+                }]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            1.0,
+        );
+        let quad = Quad::new(
+            &list,
+            &list.commands()[0],
+            PixelSnap::new(scale, Affine2d::IDENTITY),
+            [[step, 0.0], [0.0, step]],
+            |_| true,
+        )
+        .unwrap();
+        for x in 4..=21 {
+            let expected = match x {
+                4 | 21 => CLEAR,
+                x if x < 5 + pixels || x >= 21 - pixels => BLUE.to_array(),
+                _ => GREEN.to_array(),
+            };
+            assert_pixel(
+                quad.paint([(x as f32 + 0.5) * step, 12.5 * step], 1.0),
+                expected,
+            );
+        }
+    }
+}
+
+#[test]
 fn gaussian_shadows_fall_off_and_inset_blur_respects_the_padding_box() {
     let mut list = DrawList::new();
     let bounds = Rect::new(0.0, 0.0, 40.0, 32.0);
@@ -620,10 +675,11 @@ fn invalid_quad_geometry_and_opacity_do_not_paint() {
                 1.0
             ),
             None,
-            IDENTITY
+            IDENTITY,
+            |_| true,
         )
         .is_none()
     );
-    let quad = Quad::new(&list, &command(bounds, f32::NAN), None, IDENTITY).unwrap();
+    let quad = Quad::new(&list, &command(bounds, f32::NAN), None, IDENTITY, |_| true).unwrap();
     assert_eq!(quad.paint([8.0; 2], 1.0), CLEAR);
 }

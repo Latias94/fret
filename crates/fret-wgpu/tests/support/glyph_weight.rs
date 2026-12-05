@@ -1,4 +1,7 @@
-use fret_render::{BlendMode, Color, DrawCmd, DrawList, Rect, UiSurface, font_resolver};
+use fret_cpu::{CpuPixelFormat, CpuTarget, CpuUiRenderer};
+use fret_render::{
+    BlendMode, Color, DamageRegion, DrawCmd, DrawList, Rect, UiSurface, font_resolver,
+};
 use fret_wgpu::{BackdropSource, ColorTransfer, GammaParams, UiPassState, WgpuUiRenderer};
 
 use super::{
@@ -22,6 +25,87 @@ fn linear_to_srgb(linear: f32) -> f32 {
 
 fn unorm_byte(value: f32) -> u8 {
     (value * 255.0).round() as u8
+}
+
+#[test]
+fn default_glyph_weight_matches_cpu_within_one_srgb_value_across_polarities() {
+    const INTER: &[u8] =
+        include_bytes!("../../../../registries/fret-ui-app/fonts/InterVariable.ttf");
+
+    let (adapter, device, queue) = headless_gpu();
+    let mut gpu = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = gpu.create_pass_state();
+    let mut cpu = CpuUiRenderer::new();
+    let target = TARGET.with_color_format(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let fonts = font_resolver(|_| Some(regular_font(INTER)));
+
+    for (polarity, paper, ink) in [
+        ("Dark", [24, 24, 27], [244, 244, 245]),
+        ("Light", [250, 250, 250], [24, 24, 27]),
+        ("High Contrast", [0, 0, 0], [255, 255, 0]),
+    ] {
+        let paper = [paper[0], paper[1], paper[2], 255];
+        let ink = [ink[0], ink[1], ink[2], 255];
+        let as_color = |[r, g, b, a]: [u8; 4]| Color::from_srgb8(r, g, b, a);
+        let mut list = DrawList::new();
+        list.push(quad(
+            Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32),
+            as_color(paper),
+        ));
+        for (ppem, y) in [(12, 22.0), (14, 44.0), (27, 78.0), (40, 119.0)] {
+            let glyphs = [('T', 8.25), ('E', 39.5), ('O', 72.75)]
+                .map(|(ch, x)| positioned_glyph(INTER, ch, ppem, x, y));
+            list.push_glyph_run(&glyphs, as_color(ink));
+        }
+        let stats = gpu
+            .prepare_with_resolver(&mut state, &queue, &list, target, SURFACE, &fonts)
+            .unwrap();
+        assert_eq!(stats.glyph_instances, 12);
+        let gpu_pixels = render_pixels(
+            &device,
+            &queue,
+            &gpu,
+            &state,
+            [projection()],
+            (target, None),
+        );
+        let mut cpu_pixels = vec![0; (SIDE * SIDE * 4) as usize];
+        let cpu_stats = cpu
+            .render(
+                &list,
+                CpuTarget {
+                    pixels: &mut cpu_pixels,
+                    width: SIDE,
+                    height: SIDE,
+                    stride: (SIDE * 4) as usize,
+                    format: CpuPixelFormat::Rgba8Srgb,
+                    scale_factor: 1.0,
+                },
+                DamageRegion::FULL,
+                &fonts,
+            )
+            .unwrap();
+        assert_eq!(cpu_stats.missing_glyphs, 0);
+        for (ppem, rows) in [(12, 0..24), (14, 24..48), (27, 48..80), (40, 80..SIDE)] {
+            let mut edge_pixels = 0;
+            for (x, y) in rows.flat_map(|y| (0..SIDE).map(move |x| (x, y))) {
+                let expected = at(cpu_pixels.as_chunks::<4>().0, x, y);
+                let actual = at(&gpu_pixels, x, y);
+                edge_pixels += usize::from(expected != ink && expected != paper);
+                assert!(
+                    actual
+                        .into_iter()
+                        .zip(expected)
+                        .all(|(gpu, cpu)| gpu.abs_diff(cpu) <= 1),
+                    "{polarity} {ppem}px at ({x}, {y}): GPU {actual:?}, CPU {expected:?}"
+                );
+            }
+            assert!(
+                edge_pixels > 30,
+                "{polarity} {ppem}px must exercise antialiased coverage"
+            );
+        }
+    }
 }
 
 #[test]
@@ -102,6 +186,7 @@ fn dim_text_uses_perceptual_weight_at_both_srgb_layer_opacities() {
 
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    renderer.set_gamma(GammaParams::default());
     let mut state = renderer.create_pass_state();
     let font = ttf_noto_sans::REGULAR;
     let fonts = font_resolver(|_| Some(regular_font(font)));
@@ -283,8 +368,10 @@ fn software_srgb_glyphs_keep_the_same_coverage_in_isolated_layers() {
 fn hdr_glyph_display_transfer_preserves_white_and_matches_isolated_edges() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    renderer.set_gamma(GammaParams::default());
     let mut state = renderer.create_pass_state();
     state.set_hdr_white_scale(2.0);
+    state.set_glyph_display_transfer(ColorTransfer::Linear);
     let target = TARGET.with_color_format(wgpu::TextureFormat::Rgba16Float);
     let font = ttf_noto_sans::REGULAR;
     let glyphs = [
@@ -376,6 +463,7 @@ fn hdr_glyph_display_transfer_preserves_white_and_matches_isolated_edges() {
 fn srgb_glyphs_preserve_optical_weight_and_crisp_twelve_pixel_stems() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    renderer.set_gamma(GammaParams::default());
     let mut hardware = renderer.create_pass_state();
     let mut software = renderer.create_pass_state();
     let srgb = TARGET.with_color_format(wgpu::TextureFormat::Rgba8UnormSrgb);
@@ -483,7 +571,9 @@ fn srgb_glyphs_preserve_optical_weight_and_crisp_twelve_pixel_stems() {
 fn calibrated_glyph_gamma_uses_srgb_rec601_for_colored_ink() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    renderer.set_gamma(GammaParams::default());
     let mut state = renderer.create_pass_state();
+    state.set_glyph_display_transfer(ColorTransfer::Linear);
     let font = ttf_noto_sans::REGULAR;
     let glyph = positioned_glyph(font, 'O', 24, 8.25, 36.0);
     let (red, green, blue) = (0.9, 0.03, 0.5);

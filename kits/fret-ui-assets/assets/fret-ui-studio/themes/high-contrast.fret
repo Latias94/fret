@@ -74,7 +74,7 @@
     export radius.pill: Number = 999
     export font.ui: String = "system-ui, sans-serif"
     export font.mono: String = "ui-monospace, monospace"
-    export font.size-sm: Number = 12
-    export font.size-md: Number = 13
-    export font.size-lg: Number = 16
+    export font.size-sm: Length = 0.75rem
+    export font.size-md: Length = 0.8125rem
+    export font.size-lg: Length = 1rem
 }

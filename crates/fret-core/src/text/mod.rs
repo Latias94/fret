@@ -204,6 +204,7 @@ text_styles! {
     tabular_nums: bool = false; "font-variant-numeric" => match value.as_str()? {
         "normal" => false, "tabular" => true, _ => return None,
     },
+    /// OpenType features. Font-specific `cvNN` and `ssNN` tags apply only to the primary family.
     font_features: FontFeatureSettings = FontFeatureSettings::new()
         => &'a FontFeatureSettings => &style.font_features => style.font_features.clone();
         "font-features" => style::font_features(value)?,

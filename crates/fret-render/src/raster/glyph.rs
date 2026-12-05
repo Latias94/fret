@@ -1,17 +1,16 @@
-use swash::{
-    scale::{
-        Render, Source, StrikeWith,
-        image::{Content, Image},
-    },
-    zeno::{Cap, Join, Stroke, Style},
+use swash::scale::{
+    Source,
+    image::{Content, Image},
 };
 
+use crate::glyph::{GlyphMaskKind, GlyphMaskMeta};
 use crate::{Affine2d, Color, GlyphKey, PositionedGlyph, Rect};
 
 /// Largest default raster extent, excluding the transparent atlas filter border.
 pub const MAX_MASK_EXTENT: u32 = 1022;
 /// Largest nominal glyph size, in sixteenths of a physical pixel.
 pub const MAX_GLYPH_Q4: u16 = (MAX_MASK_EXTENT as u16 / 2 - 1) * 16;
+const MAX_HINTED_Q4: u16 = 18 * 16;
 
 /// Raster density and pen snapping in the active transform.
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +31,16 @@ pub struct GlyphVariant {
     pub hint_mode: bool,
 }
 
+impl GlyphVariant {
+    /// The cache identity for a raster source unaffected by outline hinting.
+    pub fn unhinted(self) -> Self {
+        Self {
+            hint_mode: false,
+            ..self
+        }
+    }
+}
+
 /// Quantized raster metrics and their placement relative to the local pen.
 #[derive(Debug, Clone, Copy)]
 pub struct GlyphPlacement {
@@ -39,6 +48,7 @@ pub struct GlyphPlacement {
     pen: [f32; 2],
     offset: [f32; 2],
     scale: f32,
+    snapped: bool,
 }
 
 impl GlyphRaster {
@@ -49,13 +59,6 @@ impl GlyphRaster {
         {
             return None;
         }
-        let zoom = a.hypot(b).max(c.hypot(d));
-        let zoom = if zoom.is_finite() && zoom != 1.0 {
-            let octave = zoom.clamp(0.25, f32::from(MAX_GLYPH_Q4)).log2();
-            ((octave * 4.0).round() * 0.25).exp2()
-        } else {
-            1.0
-        };
         let snap = [a, b, c, d] == [1.0, 0.0, 0.0, 1.0];
         let offset = if snap {
             [x * scale, y * scale]
@@ -64,10 +67,19 @@ impl GlyphRaster {
         };
         Some(Self {
             scale,
-            zoom,
+            zoom: Self::zoom_bucket(a.hypot(b).max(c.hypot(d))),
             offset,
             snap,
         })
+    }
+
+    /// Raster density multiplier in quarter-octave steps.
+    pub fn zoom_bucket(zoom: f32) -> f32 {
+        if !zoom.is_finite() || zoom == 1.0 {
+            return 1.0;
+        }
+        let octave = zoom.clamp(0.25, f32::from(MAX_GLYPH_Q4)).log2();
+        ((octave * 4.0).round() * 0.25).exp2()
     }
 
     /// Quantizes a pen position and stroke in physical pixels before rasterization.
@@ -102,17 +114,31 @@ impl GlyphRaster {
                 glyph: key,
                 stroke_q4: quantize_stroke(stroke_width, scale),
                 subpixel_x,
-                // The same physical size can be shared across different surface scales.
-                hint_mode: self.scale < 2.0,
+                hint_mode: snap && self.scale < 2.0 && key.size_px_q4 <= MAX_HINTED_Q4,
             },
             pen: [x, y],
             offset: [dx, dy],
             scale,
+            snapped: snap,
         })
     }
 }
 
 impl GlyphPlacement {
+    /// Describes sampling after rasterization, including any atlas size reduction.
+    pub fn mask_meta(
+        self,
+        kind: GlyphMaskKind,
+        raster_bounds: Rect,
+        extent: [u32; 2],
+    ) -> GlyphMaskMeta {
+        let exact = self.snapped
+            && raster_bounds.x.fract() == 0.0
+            && raster_bounds.y.fract() == 0.0
+            && [raster_bounds.width, raster_bounds.height] == extent.map(|n| n as f32);
+        GlyphMaskMeta::new(kind, self.variant.glyph.size_px_q4, exact)
+    }
+
     /// Places pen-relative raster bounds in the logical coordinate system of the glyph run.
     pub fn bounds(self, raster_bounds: Rect) -> Rect {
         let [x, y] = self.pen;
@@ -140,40 +166,6 @@ fn subpixel(position: f32) -> (f32, u8) {
     let quarter = (position * 4.0).round() * 0.25;
     let pixel = quarter.floor();
     (pixel, ((quarter - pixel) * 4.0) as u8)
-}
-
-/// Configures Swash sources and the optional monochrome outline stroke.
-pub fn glyph_render(stroke: f32) -> Render<'static> {
-    if stroke > 0.0 {
-        let mut render = Render::new(&[Source::Outline]);
-        let mut outline = Stroke::new(stroke);
-        outline.join(Join::Round).cap(Cap::Round);
-        render.style(Style::Stroke(outline));
-        render
-    } else {
-        Render::new(&[
-            Source::ColorOutline(0),
-            Source::ColorBitmap(StrikeWith::BestFit),
-            Source::Outline,
-            Source::Bitmap(StrikeWith::BestFit),
-        ])
-    }
-}
-
-/// Returns the y-down render bounds relative to the pen. Bitmap sources receive their
-/// subpixel shift at placement time because Swash applies the offset only to outlines.
-pub fn glyph_image_bounds(image: &Image, subpixel_x: f32, restore_scale: f32) -> Rect {
-    let p = image.placement;
-    let dx = match image.source {
-        Source::Bitmap(_) | Source::ColorBitmap(_) => subpixel_x,
-        _ => 0.0,
-    };
-    Rect::new(
-        (p.left as f32 + dx) * restore_scale,
-        -(p.top as f32) * restore_scale,
-        p.width as f32 * restore_scale,
-        p.height as f32 * restore_scale,
-    )
 }
 
 /// Reduces an oversized Swash image in place. Compute its bounds before resampling.
@@ -231,6 +223,7 @@ fn encode_srgb(linear: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swash::scale::StrikeWith;
 
     #[test]
     fn quarter_pixel_binning_carries_across_the_integer_origin() {
@@ -241,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn zoom_uses_a_quarter_octave_and_hinting_uses_the_surface_scale() {
+    fn zoom_uses_a_quarter_octave_without_hinting_resampled_outlines() {
         let transform = Affine2d::from_cols([1.99, 0.0], [0.0, 1.25], [2.3, 1.8]);
         let glyph = PositionedGlyph {
             key: GlyphKey {
@@ -262,7 +255,7 @@ mod tests {
         assert_eq!(hinted.variant.glyph, unhinted.variant.glyph);
         assert_eq!(hinted.variant.glyph.size_px_q4, 32 * 16);
         assert_eq!(hinted.variant.stroke_q4, 40);
-        assert!(hinted.variant.hint_mode);
+        assert!(!hinted.variant.hint_mode);
         assert!(!unhinted.variant.hint_mode);
         assert_eq!(hinted.variant.subpixel_x, 0);
         assert_eq!(

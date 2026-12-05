@@ -1702,6 +1702,7 @@ fn world_panel_reuses_geometry_when_its_model_matrix_moves() {
 fn uniform_only_settings_reuse_geometry_and_change_rendered_pixels() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    renderer.set_gamma(GammaParams::default());
     let mut state = renderer.create_pass_state();
     let target = PassTargetKey::new(wgpu::TextureFormat::Rgba16Float);
     let mut list = static_panel(Color::from_linear(0.25, 0.25, 0.25, 1.0));
