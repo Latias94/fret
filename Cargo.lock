@@ -1305,7 +1305,6 @@ dependencies = [
  "fret-base",
  "fret-core",
  "fret-data",
- "fret-render",
  "thiserror 2.0.21",
 ]
 
