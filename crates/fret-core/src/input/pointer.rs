@@ -63,6 +63,8 @@ pub enum FocusOnPointer {
     /// Use ordinary pointer focus and blur behavior.
     #[default]
     Default,
+    /// Use ordinary pointer focus and caret placement, ignoring overrides on ancestors.
+    Local,
     /// Leave focus and any active text editing session in place.
     KeepPrior,
     /// Try to focus the given owner without placing its text caret.
@@ -70,6 +72,11 @@ pub enum FocusOnPointer {
 }
 
 impl UiTree {
+    /// Whether a retired target still owns precise wheel samples on this surface.
+    pub fn has_retired_wheel_gesture(&self, root: NodeId, pointer: PointerId) -> bool {
+        self.wheel_tombstone(root, pointer).is_some()
+    }
+
     /// Reports whether pointer dispatch should handle an outside wheel dismissal
     /// before a controller handles the wheel itself.
     pub fn wheel_dismissal_pending(
@@ -177,7 +184,7 @@ impl UiTree {
     /// Sets a sparse pointer-only override. The closest override on the hit route wins.
     pub fn set_focus_on_pointer(&mut self, node: NodeId, policy: FocusOnPointer) {
         match policy {
-            FocusOnPointer::KeepPrior if self.kind(node).is_some() => {
+            FocusOnPointer::Local | FocusOnPointer::KeepPrior if self.kind(node).is_some() => {
                 self.input.control_pointer_focus.insert(node, policy);
             }
             FocusOnPointer::Redirect(owner)

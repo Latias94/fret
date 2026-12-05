@@ -461,6 +461,11 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
         3
     );
     let high = option(&ui, "High");
+    let very_high = option(&ui, "Very high");
+    assert_eq!(
+        ui.tree.semantic_node(search).unwrap().active_descendant,
+        Some(high)
+    );
 
     assert!(
         ui.dispatch(InputEvent::ImePreedit {
@@ -489,24 +494,30 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
         },
     );
     assert_eq!(ui.tree.focused(), Some(search));
+    assert_eq!(
+        ui.tree.semantic_node(search).unwrap().active_descendant,
+        Some(high)
+    );
     key(
         &mut ui,
         KeyCode::Arrow(NavDirection::Down),
         Modifiers::default(),
     );
-    assert_eq!(ui.tree.focused(), Some(high));
+    assert_eq!(ui.tree.focused(), Some(search));
+    assert_eq!(
+        ui.tree.semantic_node(search).unwrap().active_descendant,
+        Some(very_high)
+    );
     key(
         &mut ui,
         KeyCode::Arrow(NavDirection::Up),
         Modifiers::default(),
     );
     assert_eq!(ui.tree.focused(), Some(search));
-    key(
-        &mut ui,
-        KeyCode::Arrow(NavDirection::Down),
-        Modifiers::default(),
+    assert_eq!(
+        ui.tree.semantic_node(search).unwrap().active_descendant,
+        Some(high)
     );
-    assert_eq!(ui.tree.focused(), Some(high));
     key(&mut ui, KeyCode::Enter, Modifiers::default());
     assert!(ui.tree.layers().contains(popup));
     assert!(!ui.tree.pseudo_state(popup).contains(PseudoState::EXITING));
@@ -539,7 +550,11 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
     ));
     assert!(ui.tree.layers().contains(popup));
     assert_eq!(ui.tree.state_attr(search, "data-query"), Some(" HIGH "));
-    assert_eq!(ui.tree.focused(), Some(high));
+    assert_eq!(ui.tree.focused(), Some(search));
+    assert_eq!(
+        ui.tree.semantic_node(search).unwrap().active_descendant,
+        Some(high)
+    );
     key(&mut ui, KeyCode::Enter, Modifiers::default());
     let actions = ui.take_output().actions;
     let commit = actions

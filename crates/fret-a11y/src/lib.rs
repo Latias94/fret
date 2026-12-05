@@ -1576,6 +1576,9 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
             Orientation::Vertical => accesskit::Orientation::Vertical,
         });
     }
+    if role == Role::EditableComboBox && semantic.has_popup == Some(HasPopup::ListBox) {
+        node.set_auto_complete(accesskit::AutoComplete::List);
+    }
     if let Some(popup) = semantic.has_popup {
         node.set_has_popup(match popup {
             HasPopup::Menu => accesskit::HasPopup::Menu,

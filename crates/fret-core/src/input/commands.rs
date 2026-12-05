@@ -368,6 +368,42 @@ impl UiTree {
         ) == CommandAvailability::Enabled
     }
 
+    /// Queues an overlay selection while the controller waits for accepted visibility.
+    #[must_use]
+    pub fn queue_overlay_command(
+        &mut self,
+        overlay: NodeId,
+        action: ActionId,
+        context: &CommandContext,
+        source: ChangeSource,
+    ) -> bool {
+        let (availability, args) = self.preflight_command(
+            Some(overlay),
+            action,
+            context,
+            InvocationArgs::Explicit(None),
+            true,
+        );
+        if availability != CommandAvailability::Enabled {
+            return false;
+        }
+        let payload = args.map(Cow::into_owned);
+        self.with_input_origin(context.surface, context.seat, |tree| {
+            let (surface, tx) = tree.trigger_origin(context.target);
+            tree.try_emit_action(UiAction::Trigger {
+                source: context.target,
+                action,
+                payload,
+                source_kind: source,
+                seat: context.seat,
+                surface,
+                tx,
+                point: None,
+                command_context: Some(Arc::new(context.clone().without_layer_opening())),
+            })
+        })
+    }
+
     pub(super) fn execute_shortcut_command(
         &mut self,
         action: ActionId,

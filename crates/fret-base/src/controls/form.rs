@@ -143,6 +143,7 @@ pub(crate) struct Field {
     validation: FieldValidationState,
     binding_generation: u32,
     editor_binding: Option<(NodeId, Option<(ControlId, u32)>)>,
+    collection: Option<FieldCollection>,
     validation_generation: u64,
     validated_value: Option<Box<FieldValue>>,
     status: FieldStatus,
@@ -157,10 +158,71 @@ pub(crate) struct Field {
 }
 
 impl Field {
+    fn focus_owner(&self) -> Option<NodeId> {
+        self.collection
+            .map(|collection| collection.owner)
+            .or_else(|| self.editor_binding.map(|(editor, _)| editor))
+    }
+
     fn invalidate_validation(&mut self) {
         self.validation_generation = self.validation_generation.wrapping_add(1);
         self.validation = FieldValidationState::Idle;
         self.validated_value = None;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FieldCollection {
+    id: ControlId,
+    root: NodeId,
+    owner: NodeId,
+}
+
+impl FieldCollection {
+    fn owner(control: &ControlState) -> Option<NodeId> {
+        match control.spec.kind {
+            ControlKind::Select => control.part(TRIGGER),
+            ControlKind::Combobox => control.part(TRIGGER).or_else(|| control.part(INPUT)),
+            ControlKind::Autocomplete => control.part(INPUT),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FieldFeedback {
+    field: ControlId,
+    owner: NodeId,
+    required: bool,
+    invalid: bool,
+    error: Option<NodeId>,
+    description: Option<SmolStr>,
+    described_by: SmallVec<[NodeId; 4]>,
+}
+
+impl FieldFeedback {
+    /// Adds validation to the collection's own projection for its accessible owner.
+    pub(super) fn apply(&self, node: NodeId, projection: &mut Projection) {
+        if node != self.owner {
+            return;
+        }
+        if self.invalid {
+            projection.pseudo.insert(P::INVALID);
+        }
+        if self.required || self.error.is_some() {
+            let properties = projection.semantics.properties_mut();
+            if self.required {
+                properties.required = Some(true);
+            }
+            properties.error_message = self.error.or(properties.error_message);
+        }
+        projection
+            .semantics
+            .additional_descriptions
+            .extend(self.described_by.iter().copied().chain(self.error));
+        if let Some(description) = &self.description {
+            projection.semantics.description = Some(description.clone());
+        }
     }
 }
 
@@ -252,13 +314,19 @@ impl FormBehavior {
         }
         let error = control.part(ERROR);
         let inputs = primary_part(tree, control, INPUT);
-        let editor = match self {
-            Self::Field(field) => field
-                .editor_binding
-                .and_then(|(node, nested)| nested.is_none().then_some(node)),
-            Self::Group(_) => None,
+        let (editor, collection) = match self {
+            Self::Field(field) => (
+                field
+                    .editor_binding
+                    .and_then(|(node, nested)| nested.is_none().then_some(node)),
+                field.collection,
+            ),
+            Self::Group(_) => (None, None),
         };
-        let input_projection = editor.filter(|node| *node != control.root).or(inputs);
+        let input_projection = editor
+            .filter(|node| *node != control.root)
+            .or(inputs)
+            .filter(|&node| collection.is_none_or(|collection| node != collection.root));
         for (node, part) in std::iter::once((control.root, None))
             .chain(input_projection.map(|node| (node, Some(INPUT))))
             .chain(error.map(|node| (node, Some(ERROR))))
@@ -297,7 +365,12 @@ impl FormBehavior {
                 }
             }
             if part.is_none() {
-                projection.semantics.controls.extend(editor.or(inputs));
+                projection.semantics.controls.extend(
+                    collection
+                        .map(|collection| collection.owner)
+                        .or(editor)
+                        .or(inputs),
+                );
             }
             if let Some(issue) = issue {
                 projection.attr("data-error", issue.message.clone());
@@ -553,9 +626,12 @@ impl BaseRuntime {
         mount: &MountedBlueprint,
         id: ControlId,
     ) -> bool {
-        let editor = self
-            .field_binding(tree, &self.controls[id])
-            .map(|(editor, _)| editor);
+        let binding = self.field_binding(tree, &self.controls[id]);
+        let editor = binding.map(|(editor, _)| editor);
+        let collection = binding
+            .and_then(|(_, nested)| nested)
+            .and_then(FieldCollection::owner)
+            .is_some();
         let control = &mut self.controls[id];
         let Behavior::Form(behavior) = &mut control.behavior else {
             return false;
@@ -571,9 +647,11 @@ impl BaseRuntime {
         });
         // The Field can own the port when the editor has no authored value of its own.
         let next = editor.filter(|&node| {
-            tree.text_edit(node)
-                .and_then(|edit| edit.config())
-                .is_some()
+            !collection
+                && tree
+                    .text_edit(node)
+                    .and_then(|edit| edit.config())
+                    .is_some()
                 && !tree.semantic_flags(node).contains(SemanticsFlags::SECRET)
                 && mount.property_source(node, "value").is_none()
                 && mount.write_binding(node, "value").is_none()
@@ -649,8 +727,17 @@ impl BaseRuntime {
                     }
                 }
             }
-        } else if let Some(field) = self.field_at(tree, control.root) {
-            self.refresh_field(tree, field, false, false);
+        } else {
+            let field = self.field_at(tree, control.root);
+            if let Behavior::Collection(collection) = &control.behavior
+                && let Some(previous) = &collection.field_feedback
+                && Some(previous.field) != field
+            {
+                self.set_collection_field_feedback(tree, id, previous.field, None);
+            }
+            if let Some(field) = field {
+                self.refresh_field(tree, field, false, false);
+            }
         }
     }
 
@@ -659,11 +746,51 @@ impl BaseRuntime {
         let Some(control) = self.controls.get_mut(id) else {
             return;
         };
-        if let Behavior::Form(behavior) = &mut control.behavior
-            && let FormBehavior::Field(field) = behavior.as_mut()
+        let Behavior::Form(behavior) = &mut control.behavior else {
+            return;
+        };
+        let FormBehavior::Field(field) = behavior.as_mut() else {
+            return;
+        };
+        let collection = field.collection.take();
+        let containers = std::mem::take(&mut field.containers);
+        if let Some(collection) = collection {
+            self.set_collection_field_feedback(tree, collection.id, id, None);
+        }
+        for group in containers {
+            self.update_group(tree, group, id, None);
+        }
+    }
+
+    fn set_collection_field_feedback(
+        &mut self,
+        tree: &mut UiTree,
+        collection_id: ControlId,
+        field: ControlId,
+        feedback: Option<FieldFeedback>,
+    ) {
+        let Some(control) = self.controls.get_mut(collection_id) else {
+            return;
+        };
+        let Behavior::Collection(collection) = &mut control.behavior else {
+            return;
+        };
+        if feedback == collection.field_feedback
+            || feedback.is_none()
+                && collection
+                    .field_feedback
+                    .as_ref()
+                    .is_some_and(|previous| previous.field != field)
         {
-            for group in std::mem::take(&mut field.containers) {
-                self.update_group(tree, group, id, None);
+            return;
+        }
+        collection.field_feedback = feedback;
+        if let Some(projector) = &self.projector
+            && tree.kind(control.root).is_some()
+        {
+            let control = &self.controls[collection_id];
+            if let Behavior::Collection(collection) = &control.behavior {
+                collection.project_owner(projector, tree, control);
             }
         }
     }
@@ -828,13 +955,22 @@ impl BaseRuntime {
         let focused = tree.pseudo_state(root).contains(P::FOCUS_WITHIN);
         let containers = self.form_containers(tree, root);
         let (editor, nested) = self.field_binding(tree, control).unwrap_or((root, None));
+        let collection = nested.and_then(|control| {
+            Some(FieldCollection {
+                id: self.control(control.root)?,
+                root: control.root,
+                owner: FieldCollection::owner(control)?,
+            })
+        });
+        let error_part = control.part(ERROR);
         let editor_binding = input.map(|_| {
             (
                 editor,
                 nested.and_then(|control| Some((self.control(control.root)?, control.generation))),
             )
         });
-        let disabled = tree.pseudo_state(editor).contains(P::DISABLED);
+        let focus_owner = collection.map_or(editor, |collection| collection.owner);
+        let disabled = tree.pseudo_state(focus_owner).contains(P::DISABLED);
         let managed = self.text_field_input(id).map(|_| control);
         let (value, issue, nested_edit) = Self::observe_field(tree, editor, managed.or(nested));
         let Behavior::Form(behavior) = &mut self.controls[id].behavior else {
@@ -844,6 +980,7 @@ impl BaseRuntime {
             return;
         };
         let previous = field.status;
+        let previous_collection = std::mem::replace(&mut field.collection, collection);
         let rebound = field.input != input
             || field.binding_generation != binding_generation
             || field.editor_binding != editor_binding;
@@ -907,13 +1044,38 @@ impl BaseRuntime {
             field.external_valid
         };
         let status = field.status;
+        let feedback = collection.map(|collection| FieldFeedback {
+            field: id,
+            owner: collection.owner,
+            required: field.required,
+            invalid: status.valid == Some(false),
+            error: error_part.filter(|_| field.issue.is_some()),
+            description: field
+                .issue
+                .as_ref()
+                .filter(|_| error_part.is_none())
+                .map(|issue| issue.message.clone()),
+            described_by: tree
+                .authored_semantics(root)
+                .into_iter()
+                .flat_map(|semantics| semantics.described_by_targets())
+                .collect(),
+        });
         let old_containers = (field.containers != containers)
             .then(|| std::mem::replace(&mut field.containers, containers.clone()));
-        if (rebound || previous != status || issue_changed)
+        if (rebound || previous != status || issue_changed || previous_collection != collection)
             && let Some(projector) = &self.projector
         {
             let control = &self.controls[id];
             control.behavior.project(projector, tree, control);
+        }
+        if let Some(previous) = previous_collection
+            && collection.is_none_or(|next| previous.id != next.id)
+        {
+            self.set_collection_field_feedback(tree, previous.id, id, None);
+        }
+        if let Some(collection) = collection {
+            self.set_collection_field_feedback(tree, collection.id, id, feedback);
         }
         if let Some(old_containers) = &old_containers {
             for &group in old_containers
@@ -1027,7 +1189,10 @@ impl BaseRuntime {
             .copied()
             .filter(|&id| {
                 self.field_binding(tree, &self.controls[id])
-                    .is_some_and(|(editor, _)| !tree.pseudo_state(editor).contains(P::DISABLED))
+                    .is_some_and(|(editor, nested)| {
+                        let owner = nested.and_then(FieldCollection::owner).unwrap_or(editor);
+                        !tree.pseudo_state(owner).contains(P::DISABLED)
+                    })
             })
             .collect();
         let edits: SmallVec<[_; 4]> = self
@@ -1083,25 +1248,27 @@ impl BaseRuntime {
                 continue;
             }
             invalid = true;
-            if let Some((editor, _)) = self.field_binding(tree, control)
-                && tree.focus_mode(editor) != FocusMode::None
-                && tree.can_interact_for_seat(surface, seat, editor, Interaction::Focus)
+            if let Some(owner) = state.focus_owner()
+                && tree
+                    .semantic_flags(owner)
+                    .contains(SemanticsFlags::FOCUSABLE)
+                && tree.can_interact_for_seat(surface, seat, owner, Interaction::Focus)
             {
-                let order = authored_order(tree, root, editor);
+                let order = authored_order(tree, root, owner);
                 if first
                     .as_ref()
                     .is_none_or(|(previous, ..)| order < *previous)
                 {
-                    first = Some((order, editor, field));
+                    first = Some((order, owner, field));
                 }
             }
         }
         if invalid {
-            if let Some((_, editor, field)) = first {
+            if let Some((_, owner, field)) = first {
                 let previous = tree
                     .focused_for_seat(seat)
                     .and_then(|node| self.field_at(tree, node));
-                if tree.set_focus_for_seat(surface, seat, editor) {
+                if tree.set_focus_for_seat(surface, seat, owner) {
                     if let Some(previous) = previous.filter(|&previous| previous != field) {
                         self.refresh_field(tree, previous, false, true);
                     }

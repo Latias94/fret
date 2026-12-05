@@ -384,6 +384,103 @@ fn ime_confirmation_is_scoped_to_each_composition_even_with_an_older_key_held() 
 }
 
 #[test]
+fn trailing_ime_enter_crosses_frames_but_leaves_the_next_press_to_the_editor() {
+    for key in [KeyCode::Enter, KeyCode::NumpadEnter] {
+        for clear_preedit_first in [false, true] {
+            let mut tree = UiTree::new();
+            let editor = tree.spawn(
+                NodeKind::Text("".into()),
+                NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+            );
+            tree.set_text_input(editor, Some(Default::default()));
+            assert!(tree.set_focus_in(editor, editor));
+            let dispatch =
+                |tree: &mut UiTree, event| tree.dispatch(editor, event, Default::default());
+            let preedit = |text: &str| InputEvent::ImePreedit {
+                text: text.into(),
+                selection_utf16: None,
+            };
+            assert!(dispatch(&mut tree, preedit("に")).consumed);
+            if clear_preedit_first {
+                assert!(dispatch(&mut tree, preedit("")).consumed);
+                let _ = tree.tick_animations(0.016);
+            }
+            assert!(dispatch(&mut tree, InputEvent::TextCommit("日本".into())).consumed);
+            let _ = tree.tick_animations(0.016);
+            let _ = tree.tick_animations(0.016);
+
+            let stroke = KeyStroke::logical(key.clone(), Default::default());
+            let press = InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false,
+            };
+            assert!(tree.ime_owns_input(editor, &press));
+            let response = dispatch(&mut tree, press.clone());
+            assert!(response.consumed && response.ime_owned);
+            assert!(tree.is_text_editing(editor));
+            assert_eq!(tree.text_edit(editor).unwrap().draft(), "日本");
+
+            let _ = tree.tick_caret(0.2);
+            assert!(
+                dispatch(
+                    &mut tree,
+                    InputEvent::KeyDown {
+                        stroke: stroke.clone(),
+                        repeat: true
+                    }
+                )
+                .ime_owned
+            );
+            assert!(dispatch(&mut tree, InputEvent::KeyUp { stroke }).ime_owned);
+            assert!(!dispatch(&mut tree, press).ime_owned);
+            assert!(!tree.is_text_editing(editor));
+        }
+    }
+}
+
+#[test]
+fn trailing_ime_enter_expires_or_is_invalidated_by_a_new_focus_session() {
+    for focus_changed in [false, true] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let editor = tree
+            .spawn_child(
+                root,
+                NodeKind::Text("".into()),
+                NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+            )
+            .unwrap();
+        tree.set_text_input(editor, Some(Default::default()));
+        assert!(tree.set_focus_in(root, editor));
+        let dispatch = |tree: &mut UiTree, event| tree.dispatch(root, event, Default::default());
+        assert!(
+            dispatch(
+                &mut tree,
+                InputEvent::ImePreedit {
+                    text: "に".into(),
+                    selection_utf16: None,
+                }
+            )
+            .consumed
+        );
+        assert!(dispatch(&mut tree, InputEvent::TextCommit("日本".into())).consumed);
+        let _ = tree.tick_animations(0.016);
+        if focus_changed {
+            tree.set_focus(None);
+            assert!(tree.set_focus_in(root, editor));
+        } else {
+            let _ = tree.tick_caret(0.121);
+        }
+        let press = InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+            repeat: false,
+        };
+        assert!(!tree.ime_owns_input(root, &press));
+        assert!(!dispatch(&mut tree, press).ime_owned);
+    }
+}
+
+#[test]
 fn capture_release_cancel_and_removal_never_leak_a_click() {
     let mut tree = UiTree::new();
     let root = tree.spawn(

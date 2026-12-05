@@ -1599,6 +1599,8 @@ fn closing_overlay_after_ended_keeps_only_the_short_momentum_handoff() {
         );
         assert!(tree.close_layer(popup));
         layout(&mut tree);
+        assert!(tree.has_retired_wheel_gesture(root, PointerId::Mouse));
+        let _ = tree.tick_caret(0.119);
         assert!(
             tree.dispatch(
                 root,
@@ -1608,7 +1610,8 @@ fn closing_overlay_after_ended_keeps_only_the_short_momentum_handoff() {
             .consumed
         );
         assert_eq!(tree.scroll_offset(root), [0.0; 2]);
-        tree.tick_caret(3.0);
+        let _ = tree.tick_caret(0.121);
+        assert!(!tree.has_retired_wheel_gesture(root, PointerId::Mouse));
         assert!(
             tree.dispatch(
                 root,

@@ -841,6 +841,7 @@ pub(crate) struct LayoutState {
     sticky_nodes: SparseSecondaryMap<NodeId, [f32; 2]>,
     resize_observers: SparseSecondaryMap<NodeId, Option<Rect>>,
     resized_nodes: Vec<(NodeId, Rect)>,
+    pending_layer_reveals: FxHashMap<NodeId, (u64, NodeId, u64)>,
     applying_feedback: bool,
     feedback_revision: u64,
     settled_revision: u64,
@@ -1644,6 +1645,45 @@ impl UiTree {
             || !layout.pending.is_empty() && layout.has_pending(&LayoutScope::new(self, root))
     }
 
+    /// Reveals the current row after placement has fit this opening to the viewport.
+    pub fn reveal_after_layout(&mut self, layer: NodeId, row: NodeId) {
+        if self.is_within(row, layer)
+            && let Some(generation) = self.layer_open_generation(layer)
+        {
+            let identity = self.semantics_id(row);
+            self.layout
+                .pending_layer_reveals
+                .insert(layer, (generation, row, identity));
+        }
+    }
+
+    fn settle_layer_reveals(&mut self, scope: &LayoutScope) {
+        let mut ready = smallvec::SmallVec::<[_; 4]>::new();
+        let mut pending = std::mem::take(&mut self.layout.pending_layer_reveals);
+        pending.retain(|&layer, &mut (generation, row, identity)| {
+            if self.layer_open_generation(layer) != Some(generation)
+                || self.semantics_id(row) != identity
+                || self
+                    .pseudo_state(layer)
+                    .contains(crate::PseudoState::EXITING)
+                || !self.is_within(row, layer)
+            {
+                return false;
+            }
+            if !scope.includes(&self.layout.nodes, layer) {
+                return true;
+            }
+            if let Some(surface) = self.layer_surface(layer) {
+                ready.push((surface, row));
+            }
+            false
+        });
+        self.layout.pending_layer_reveals = pending;
+        for (surface, row) in ready {
+            let _ = self.scroll_into_view(surface, row);
+        }
+    }
+
     /// Lays out pending branches and publishes the resulting input geometry.
     pub fn layout(&mut self, pass: LayoutPass<'_>) {
         let snap = pass.pixel_snap();
@@ -1699,6 +1739,7 @@ impl UiTree {
                 |_, _| {},
             );
         }
+        self.settle_layer_reveals(&scope);
     }
 
     fn set_layout_text_input(&mut self, scope: &LayoutScope, next: Option<(FontScope, f32)>) {

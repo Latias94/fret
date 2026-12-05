@@ -6,7 +6,7 @@ use crate::{NodeId, UiTree, layout::OverscrollBehavior};
 bitflags! {
     /// Keys claimed by a focused controller after capture, normally after editing and keymaps.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct ControlKeys: u16 {
+    pub struct ControlKeys: u32 {
         const HORIZONTAL = 1 << 0;
         const VERTICAL = 1 << 1;
         const EDGES = 1 << 2;
@@ -26,6 +26,8 @@ bitflags! {
         /// Gives matching keys priority over text editing and lets an owning managed
         /// overlay receive Escape before the text draft is canceled.
         const EDITING = 1 << 15;
+        /// Leaves Shift-modified navigation and submission keys to the focused text editor.
+        const PRESERVE_SHIFT = 1 << 16;
     }
 }
 
@@ -140,6 +142,8 @@ impl UiTree {
                 self.input.nodes.get(id).is_some_and(|node| {
                     (keyboard || !node.control_keys.contains(ControlKeys::KEYBOARD_ONLY))
                         && (!editing || node.control_keys.contains(ControlKeys::EDITING))
+                        && !(stroke.modifiers.shift
+                            && node.control_keys.contains(ControlKeys::PRESERVE_SHIFT))
                         && node.control_keys.matches(stroke, platform)
                 })
             });

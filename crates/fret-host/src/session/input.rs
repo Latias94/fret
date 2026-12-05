@@ -153,16 +153,27 @@ enum TrackpadState {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct TrackpadHandoff(TrackpadState);
+pub(super) struct TrackpadHandoff {
+    state: TrackpadState,
+    device: Option<DeviceId>,
+    interrupted: bool,
+}
 
 impl TrackpadHandoff {
     pub(super) fn reset(&mut self) {
-        self.0 = match self.0 {
+        self.state = match self.state {
             TrackpadState::Ended(_)
             | TrackpadState::AwaitingDirection(_)
             | TrackpadState::Restart => TrackpadState::Restart,
             _ => TrackpadState::Idle,
         };
+        self.interrupted = false;
+    }
+
+    pub(super) fn interrupt(&mut self) {
+        // A click or key can retire the scroller between fingers and momentum.
+        // At the next wheel sample, only a retired owner can carry this handoff.
+        self.interrupted = true;
     }
 
     pub(super) fn cursor_moved(
@@ -170,7 +181,7 @@ impl TrackpadHandoff {
         position: PhysicalPosition<f64>,
         mapping: fret_render::SurfaceMapping,
     ) {
-        if let TrackpadState::Ended(ended) | TrackpadState::AwaitingDirection(ended) = self.0
+        if let TrackpadState::Ended(ended) | TrackpadState::AwaitingDirection(ended) = self.state
             && !ended.near(mapping.logical_point([position.x as f32, position.y as f32]))
         {
             self.reset();
@@ -179,22 +190,33 @@ impl TrackpadHandoff {
 
     pub(super) fn phase(
         &mut self,
+        device: DeviceId,
         phase: ScrollPhase,
         delta: [f32; 2],
         point: [f32; 2],
         now: Instant,
+        retired_overlay: impl Fn() -> bool,
     ) -> ScrollPhase {
         use TrackpadState::*;
+        if self
+            .device
+            .replace(device)
+            .is_some_and(|last| last != device)
+        {
+            self.state = Restart;
+            self.interrupted = false;
+        }
         let direction = WheelDirection::from_delta(delta);
-        match (phase, self.0) {
+        match (phase, self.state) {
             (
                 ScrollPhase::Started | ScrollPhase::Moved,
                 Ended(ended) | AwaitingDirection(ended),
             ) if now.saturating_duration_since(ended.at) < MOMENTUM_HANDOFF_WINDOW
                 && ended.near(point)
-                && direction.is_none_or(|direction| direction == ended.direction) =>
+                && direction.is_none_or(|direction| direction == ended.direction)
+                && (!self.interrupted || retired_overlay()) =>
             {
-                self.0 = if direction.is_some() {
+                self.state = if direction.is_some() {
                     Momentum
                 } else {
                     AwaitingDirection(ended)
@@ -203,18 +225,19 @@ impl TrackpadHandoff {
             }
             (ScrollPhase::Started, _)
             | (ScrollPhase::Moved, Ended(_) | AwaitingDirection(_) | Restart) => {
-                self.0 = Fingers(direction);
+                self.state = Fingers(direction);
+                self.interrupted = false;
                 ScrollPhase::Started
             }
             (ScrollPhase::Moved, Idle | Fingers(_)) => {
                 if direction.is_some() {
-                    self.0 = Fingers(direction);
+                    self.state = Fingers(direction);
                 }
                 phase
             }
             (ScrollPhase::Moved, Momentum) => phase,
             (ScrollPhase::Ended, Fingers(last)) => {
-                self.0 = direction.or(last).map_or(Restart, |direction| {
+                self.state = direction.or(last).map_or(Restart, |direction| {
                     Ended(EndedWheel {
                         at: now,
                         point,
@@ -224,11 +247,13 @@ impl TrackpadHandoff {
                 phase
             }
             (ScrollPhase::Ended, _) => {
-                self.0 = Restart;
+                self.state = Restart;
+                self.interrupted = false;
                 phase
             }
             (ScrollPhase::Cancelled, _) => {
-                self.0 = Idle;
+                self.state = Idle;
+                self.interrupted = false;
                 phase
             }
         }
@@ -960,7 +985,7 @@ fn clipboard_uses_the_surface_primary_modifier_for_read_only_text() {
 
 #[cfg(test)]
 #[test]
-fn native_ime_commit_uses_the_platform_confirm_forwarding_policy_before_redraw() {
+fn native_ime_commit_uses_the_platform_confirm_forwarding_policy_across_redraw() {
     use fret_core::{FocusMode, NodeKind, NodeStyle, UiTree};
     use winit::keyboard::{Key, NamedKey};
 
@@ -986,6 +1011,9 @@ fn native_ime_commit_uses_the_platform_confirm_forwarding_policy_before_redraw()
                 }
             }
             assert_eq!(ui.tree.text_edit(root).unwrap().draft(), "日本");
+            if named == NamedKey::Enter {
+                let _ = ui.tree.tick_animations(0.016);
+            }
             let dispatch_key = |ui: &mut HostedSurface, state| {
                 let mut owned = None;
                 super::NativeKey {

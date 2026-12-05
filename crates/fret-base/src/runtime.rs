@@ -956,6 +956,7 @@ impl BaseRuntime {
         if let (Some(projector), Some(control)) = (&self.projector, self.controls.get(id)) {
             control.behavior.project(projector, tree, control);
         }
+        self.schedule_collection_reveal(tree, id);
         self.sync_form(tree, id);
     }
 

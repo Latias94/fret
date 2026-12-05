@@ -1,9 +1,9 @@
-use fret_base::{BaseRuntime, ControlId, WriteOutcome, WriteRejection};
+use fret_base::{BaseRuntime, ControlEvent, ControlId, ControlInput, WriteOutcome, WriteRejection};
 use fret_core::{
-    InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
-    PseudoState, UiAction, UiTree,
+    ChangeSource, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton,
+    PointerId, PseudoState, SeatId, UiAction, UiTree,
     layout::{LayoutPass, ViewportMetrics},
-    semantics::SemanticsFlags,
+    semantics::{HasPopup, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
@@ -121,6 +121,131 @@ fn duplicate() -> WriteRejection {
     WriteRejection {
         code: "duplicate".into(),
         message: "This title is already taken.".into(),
+    }
+}
+
+#[test]
+fn collection_validation_and_form_focus_follow_the_accessible_owner() {
+    const SOURCE: &str = r##"
+    @fret(1)
+    action save() = "save"
+    template Editor {
+        form &form { key: "form";
+            on submit => emit save()
+            flex-direction: "column"
+            field &title { key: "title";
+                required: true
+                described-by: "#field_hint"
+                flex-direction: "column"
+                text &field_hint { key: "field_hint"; value: "Choose a destination" }
+                box @part(input) {
+                    @COLLECTION@ &collection { key: "collection";
+                        default-value: "home"
+                        @OWNER@
+                        box &popup @part(content) { key: "popup";
+                            @SEARCH@
+                            text @part(option) { item-key: "home"; value: "Home"; height: 24px }
+                        }
+                    }
+                }
+                text &local_hint { key: "local_hint"; value: "Use your main address" }
+                text &feedback @part(error) { key: "feedback"; value: ""; height: 24px }
+            }
+            box &save @part(trigger) { key: "save"; aria-label: "Save"; width: 100px; height: 32px }
+        }
+    }
+    "##;
+    let selector = r##"box &owner @part(trigger) { key: "owner"; aria-label: "Destination"; described-by: "#local_hint"; width: 160px; height: 32px }"##;
+    let inline_editor = r##"text_input &owner @part(input) { key: "owner"; aria-label: "Destination"; described-by: "#local_hint"; width: 160px; height: 32px }"##;
+    let search = r#"text_input &search @part(input) { key: "search"; width: 160px; height: 32px }"#;
+    for (tag, owner, search) in [
+        ("select", selector, ""),
+        ("combobox", selector, search),
+        ("combobox", inline_editor, ""),
+        ("autocomplete", inline_editor, ""),
+    ] {
+        let mut ui = Harness::with_source(
+            &SOURCE
+                .replace("@COLLECTION@", tag)
+                .replace("@OWNER@", owner)
+                .replace("@SEARCH@", search),
+        );
+        ui.layout();
+        let field = ui.field();
+        let owner = ui.node("owner");
+        let save = ui.node("save");
+        let feedback = ui.node("feedback");
+        let field_hint = ui.node("field_hint");
+        let local_hint = ui.node("local_hint");
+        let previous = ui.tree.semantic_node(owner).unwrap();
+        assert_eq!(previous.role, SemanticsRole::ComboBox);
+        assert_eq!(previous.has_popup, Some(HasPopup::ListBox));
+        assert_eq!(previous.properties.as_ref().unwrap().required, Some(true));
+        assert!(previous.described_by_targets().eq([local_hint, field_hint]));
+
+        let request = ui
+            .runtime
+            .begin_field_validation(&mut ui.tree, field)
+            .unwrap();
+        assert!(
+            ui.runtime
+                .resolve_field_validation(&mut ui.tree, request, Err(duplicate()))
+        );
+        let semantics = ui.tree.semantic_node(owner).unwrap();
+        assert!(semantics.flags.contains(SemanticsFlags::INVALID));
+        assert_eq!(
+            semantics.properties.as_ref().unwrap().error_message,
+            Some(feedback)
+        );
+        assert!(
+            semantics
+                .described_by_targets()
+                .eq([local_hint, field_hint, feedback])
+        );
+        assert_eq!(semantics.role, previous.role);
+        assert_eq!(semantics.controls, vec![ui.node("popup")]);
+        assert_eq!(semantics.actions, previous.actions);
+        assert!(semantics.actions.contains(SemanticsActions::EXPAND));
+        if !search.is_empty() {
+            let search = ui.tree.semantic_node(ui.node("search")).unwrap();
+            assert!(!search.flags.contains(SemanticsFlags::INVALID));
+            assert!(search.properties.is_none());
+        }
+
+        assert!(
+            ui.runtime
+                .handle(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    ui.mount.root(),
+                    ControlInput {
+                        target: save,
+                        seat: SeatId::PRIMARY,
+                        source: ChangeSource::Programmatic,
+                        event: ControlEvent::Activate,
+                    },
+                )
+                .is_none()
+        );
+        assert_eq!(ui.tree.focused(), Some(owner), "{tag}");
+        assert_eq!(ui.submit_actions(), 0);
+
+        let request = ui
+            .runtime
+            .begin_field_validation(&mut ui.tree, field)
+            .unwrap();
+        assert!(
+            ui.runtime
+                .resolve_field_validation(&mut ui.tree, request, Ok(()))
+        );
+        let semantics = ui.tree.semantic_node(owner).unwrap();
+        assert!(!semantics.flags.contains(SemanticsFlags::INVALID));
+        assert_eq!(semantics.properties.as_ref().unwrap().error_message, None);
+        assert!(
+            semantics
+                .described_by_targets()
+                .eq([local_hint, field_hint])
+        );
     }
 }
 
