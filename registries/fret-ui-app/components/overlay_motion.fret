@@ -36,9 +36,9 @@ export style (.app-overlay-motion) {
     opacity: 1
     scale-x: 1
     scale-y: 1
-    @transition(opacity, 120.0ms, "ease-in-out")
-    @transition(scale-x, 120.0ms, "ease-in-out")
-    @transition(scale-y, 120.0ms, "ease-in-out")
+    @transition(opacity, 120.0ms, "ease-out")
+    @transition(scale-x, 120.0ms, "ease-out")
+    @transition(scale-y, 120.0ms, "ease-out")
 }
 export style (.app-overlay-motion:starting) {
     opacity: 0

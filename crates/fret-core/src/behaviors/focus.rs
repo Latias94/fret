@@ -808,7 +808,8 @@ impl UiTree {
             let overlay = self.interactive_layers(root).rfind(|layer| self.layer_matches_mount(*layer, Some(id))
                 && self.layer_applies_with_global_scope(root, *layer)
                 && (layer.kind.traps_focus() || self.is_within(id, layer.root)));
-            overlay.is_none_or(|layer| self.layer_contains_hit(layer, id))
+            overlay.is_none_or(|layer| self.layer_contains_hit(layer, id)
+                || layer.kind == LayerKind::Menu && self.is_menu_toggle_opener(layer.root, id))
                 && self.pointer_scope(root).is_none_or(|scope| self.is_within(id, scope))
         };
         pub(crate) fn pointer_scope(&self, root: NodeId) -> Option<NodeId> = {

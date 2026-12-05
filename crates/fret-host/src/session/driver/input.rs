@@ -289,14 +289,17 @@ fn momentum_handoff_keeps_the_inner_scroll_lock_only_while_stationary_and_recent
         let _ = tree.set_scroll_offset(inner, [0.0; 2]);
         let mut handoff = TrackpadHandoff::default();
         let mut send = |handoff: &mut TrackpadHandoff, phase, delta, point, millis| {
-            let phase = handoff.phase(
-                device,
-                phase,
-                [0.0, delta],
-                point,
-                start + Duration::from_millis(millis),
-                || false,
-            );
+            let phase = handoff
+                .phase(
+                    device,
+                    phase,
+                    [0.0, delta],
+                    point,
+                    None,
+                    start + Duration::from_millis(millis),
+                    |_| false,
+                )
+                .phase;
             tree.dispatch(
                 root,
                 Mouse::TrackpadScroll([0.0, delta], Modifiers::default(), phase)
@@ -335,11 +338,35 @@ fn zero_delta_momentum_start_waits_for_direction_and_respects_input_reset() {
         ([0.0, 8.0], false, true, ScrollPhase::Started),
     ] {
         let mut handoff = TrackpadHandoff::default();
-        handoff.phase(device, ScrollPhase::Started, [0.0, 6.0], point, now, || {
-            false
-        });
-        handoff.phase(device, ScrollPhase::Ended, [0.0; 2], point, now, || false);
-        let start = handoff.phase(device, ScrollPhase::Started, [0.0; 2], point, now, || false);
+        handoff.phase(
+            device,
+            ScrollPhase::Started,
+            [0.0, 6.0],
+            point,
+            None,
+            now,
+            |_| false,
+        );
+        handoff.phase(
+            device,
+            ScrollPhase::Ended,
+            [0.0; 2],
+            point,
+            None,
+            now,
+            |_| false,
+        );
+        let start = handoff
+            .phase(
+                device,
+                ScrollPhase::Started,
+                [0.0; 2],
+                point,
+                None,
+                now,
+                |_| false,
+            )
+            .phase;
         assert_eq!(start, ScrollPhase::Moved);
         if reset {
             handoff.reset();
@@ -348,7 +375,11 @@ fn zero_delta_momentum_start_waits_for_direction_and_respects_input_reset() {
             handoff.interrupt();
         }
         assert_eq!(
-            handoff.phase(device, ScrollPhase::Moved, next, point, now, || false),
+            handoff
+                .phase(device, ScrollPhase::Moved, next, point, None, now, |_| {
+                    false
+                })
+                .phase,
             expected
         );
     }
@@ -403,14 +434,17 @@ fn retired_overlay_keeps_native_momentum_off_the_page_after_escape_or_click() {
                 let send =
                     |tree: &mut UiTree, handoff: &mut TrackpadHandoff, phase, delta, millis| {
                         let delta = [0.0, delta];
-                        let phase = handoff.phase(
-                            device,
-                            phase,
-                            delta,
-                            point,
-                            now + Duration::from_millis(millis),
-                            || tree.has_retired_wheel_gesture(root, PointerId::Mouse),
-                        );
+                        let phase = handoff
+                            .phase(
+                                device,
+                                phase,
+                                delta,
+                                point,
+                                Some(SurfaceId::ROOT),
+                                now + Duration::from_millis(millis),
+                                |_| tree.has_retired_wheel_gesture(root, PointerId::Mouse),
+                            )
+                            .phase;
                         tree.dispatch(
                             root,
                             Mouse::TrackpadScroll(delta, Modifiers::default(), phase)
@@ -482,6 +516,84 @@ fn retired_overlay_keeps_native_momentum_off_the_page_after_escape_or_click() {
             }
         }
     }
+
+    // Verify <= 2px pointer jitter and cross-pane hover still swallow retired momentum.
+    let mut handoff = TrackpadHandoff::default();
+    let pane_a = Some(SurfaceId::ROOT);
+    let pane_b = Some(SurfaceId(2));
+    let origin = [40.0, 40.0];
+    let jittered = [41.5, 40.5];
+    assert_eq!(
+        handoff
+            .phase(
+                device,
+                ScrollPhase::Started,
+                [0.0, 6.0],
+                origin,
+                pane_a,
+                now,
+                |_| false
+            )
+            .phase,
+        ScrollPhase::Started
+    );
+    handoff.phase(
+        device,
+        ScrollPhase::Ended,
+        [0.0; 2],
+        origin,
+        pane_a,
+        now,
+        |_| false,
+    );
+    handoff.interrupt();
+    let outcome = handoff.phase(
+        device,
+        ScrollPhase::Started,
+        [0.0, 8.0],
+        jittered,
+        pane_b,
+        now + Duration::from_millis(20),
+        |surface| surface == pane_a,
+    );
+    assert!(outcome.swallow);
+    assert!(
+        handoff
+            .phase(
+                device,
+                ScrollPhase::Moved,
+                [0.0, 5.0],
+                jittered,
+                pane_b,
+                now + Duration::from_millis(30),
+                |_| false
+            )
+            .swallow
+    );
+    assert!(
+        handoff
+            .phase(
+                device,
+                ScrollPhase::Ended,
+                [0.0; 2],
+                jittered,
+                pane_b,
+                now + Duration::from_millis(40),
+                |_| false
+            )
+            .swallow
+    );
+    let fresh = handoff.phase(
+        device,
+        ScrollPhase::Started,
+        [0.0, 7.0],
+        jittered,
+        pane_b,
+        now + Duration::from_millis(60),
+        |_| false,
+    );
+    assert!(!fresh.swallow);
+    assert_eq!(fresh.phase, ScrollPhase::Started);
 }
 
 fn locked_motion(
@@ -2366,6 +2478,7 @@ impl<A: HostApp> Driver<A> {
                     }),
                 };
                 if let Some(point) = point {
+                    let mut swallow = false;
                     let phase = match phase {
                         Mouse::TrackpadScroll(delta, modifiers, phase)
                             if cfg!(target_os = "macos") =>
@@ -2379,33 +2492,33 @@ impl<A: HostApp> Driver<A> {
                                 .dock
                                 .as_ref()
                                 .filter(|_| id == HostWindowId::PRIMARY);
+                            let current_surface = if let Some(dock) = dock {
+                                dock.presented.as_ref().and_then(|frame| {
+                                    LogicalPoint::new(f64::from(point[0]), f64::from(point[1]))
+                                        .ok()
+                                        .and_then(|position| {
+                                            pane_hit(
+                                                dock.host.session(),
+                                                &frame.panes,
+                                                position,
+                                                PointerDeviceKind::Mouse,
+                                            )
+                                        })
+                                        .map(|(pane, _)| dock.surface(pane.item))
+                                })
+                            } else {
+                                active
+                            };
                             let surfaces = &self.session.surfaces;
-                            let phase = window.trackpad.phase(
+                            let outcome = window.trackpad.phase(
                                 device_id,
                                 phase,
                                 delta,
                                 point,
+                                current_surface,
                                 Instant::now(),
-                                || {
-                                    let surface = if let Some(dock) = dock {
-                                        let Some(frame) = dock.presented.as_ref() else {
-                                            return false;
-                                        };
-                                        LogicalPoint::new(f64::from(point[0]), f64::from(point[1]))
-                                            .ok()
-                                            .and_then(|position| {
-                                                pane_hit(
-                                                    dock.host.session(),
-                                                    &frame.panes,
-                                                    position,
-                                                    PointerDeviceKind::Mouse,
-                                                )
-                                            })
-                                            .map(|(pane, _)| dock.surface(pane.item))
-                                    } else {
-                                        active
-                                    };
-                                    surface
+                                |target_surface| {
+                                    target_surface
                                         .and_then(|surface| surfaces.get(&surface))
                                         .is_some_and(|(ui, _)| {
                                             ui.tree.has_retired_wheel_gesture(
@@ -2415,16 +2528,19 @@ impl<A: HostApp> Driver<A> {
                                         })
                                 },
                             );
-                            Mouse::TrackpadScroll(delta, modifiers, phase)
+                            swallow = outcome.swallow;
+                            Mouse::TrackpadScroll(delta, modifiers, outcome.phase)
                         }
                         phase => phase,
                     };
-                    self.dispatch_native_sample(
-                        event_loop,
-                        id,
-                        phase.at(PointerId::Mouse, point).into(),
-                        Some(device_id),
-                    );
+                    if !swallow {
+                        self.dispatch_native_sample(
+                            event_loop,
+                            id,
+                            phase.at(PointerId::Mouse, point).into(),
+                            Some(device_id),
+                        );
+                    }
                 } else if let Mouse::TrackpadScroll(
                     _,
                     modifiers,
@@ -2478,7 +2594,7 @@ impl<A: HostApp> Driver<A> {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 if window.modifiers != modifiers {
-                    window.trackpad.reset();
+                    window.trackpad.interrupt();
                 }
                 self.modifiers_changed(id, modifiers);
             }

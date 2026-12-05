@@ -70,7 +70,7 @@ fn cross_window_drag_forwards_native_modifier_changes_to_live_session() {
         }),
         ..Default::default()
     };
-    let mut surfaces = Surfaces::from([(ORIGIN, (origin, KeepLifecycle::Keep))]);
+    let mut surfaces = Surfaces::from([(ORIGIN, (Box::new(origin), KeepLifecycle::Keep))]);
     mouse.set_modifiers(&mut surfaces, ModifiersState::empty().into(), false);
     assert!(mouse.attach_transfer(CHILD, RECEIVER, &mut receiver, [5.0, 5.0]));
     assert_eq!(receiver.tree.input_modifiers(), Default::default());
@@ -79,7 +79,7 @@ fn cross_window_drag_forwards_native_modifier_changes_to_live_session() {
         DragEffect::Copy
     );
 
-    surfaces.insert(RECEIVER, (receiver, KeepLifecycle::Keep));
+    surfaces.insert(RECEIVER, (Box::new(receiver), KeepLifecycle::Keep));
     for (state, focused, expected) in [
         (
             ModifiersState::CONTROL | ModifiersState::ALT,
@@ -213,8 +213,8 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
             );
         }
         let mut surfaces = Surfaces::from([
-            (ORIGIN, (origin, KeepLifecycle::Destroy)),
-            (RECEIVER, (receiver, KeepLifecycle::Keep)),
+            (ORIGIN, (Box::new(origin), KeepLifecycle::Destroy)),
+            (RECEIVER, (Box::new(receiver), KeepLifecycle::Keep)),
         ]);
         let closing = mouse.take_for_surface(&surfaces, ORIGIN).unwrap();
         assert_eq!(

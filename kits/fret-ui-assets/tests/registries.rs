@@ -1756,6 +1756,7 @@ fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
         "@fret-ui/app/components/scroll_area.fret",
         "@fret-ui/app/components/overlay_motion.fret",
         "@fret-ui/app/components/field.fret",
+        "@fret-ui/icons/index.fret",
     ] {
         policy.allow_asset(asset);
     }
@@ -2846,12 +2847,10 @@ fn app_form_projects_affixes_into_one_frame_and_links_the_control() {
     );
     let style = tester.tree.style(frame).unwrap();
     assert_eq!(style.border_color, token(&tester, "$status.danger"));
-    assert_eq!(
-        style
-            .decoration
-            .map_or(0.0, |decoration| decoration.ring_width),
-        0.0
-    );
+    let decoration = style.decoration.unwrap();
+    assert_eq!(decoration.ring_width, 3.0);
+    assert_eq!(decoration.ring_offset, 0.0);
+    assert!(decoration.shadows.is_empty());
     check_a11y_invariants(&tester.snapshot()).unwrap();
 }
 

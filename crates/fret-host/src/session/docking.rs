@@ -421,7 +421,7 @@ impl HostSession {
         {
             return Err(HostError::Dock);
         }
-        self.dock = Some(dock);
+        self.dock = Some(Box::new(dock));
         Ok(())
     }
 

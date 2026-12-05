@@ -1523,6 +1523,59 @@ fn cascading_menu_routes_to_ancestors_and_dismisses_one_layer_per_press() {
 }
 
 #[test]
+fn a_menu_chain_routes_one_click_to_its_root_opener() {
+    let mut tree = UiTree::new();
+    let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+    let trigger = boxed(&mut tree, Some(surface), Rect::new(0.0, 0.0, 40.0, 20.0));
+    let menu = boxed(&mut tree, None, Rect::new(0.0, 20.0, 50.0, 60.0));
+    let child = boxed(&mut tree, Some(menu), Rect::new(0.0, 20.0, 50.0, 20.0));
+    let submenu = boxed(&mut tree, None, Rect::new(50.0, 20.0, 50.0, 40.0));
+    tree.set_click_action(trigger, Some(ActionId(1)));
+    for (panel, anchor, parent) in [(menu, trigger, None), (submenu, child, Some(menu))] {
+        tree.open_layer(
+            surface,
+            layer(panel, LayerKind::Menu).with(|layer| {
+                layer.anchor = Some(anchor);
+                layer.parent_layer = parent;
+                layer.dismiss_on_backdrop = true;
+            }),
+        )
+        .unwrap();
+    }
+    for phase in [PointerPhase::Down(PRIMARY), PointerPhase::Up(PRIMARY)] {
+        let response = send(&mut tree, surface, phase, [12.0, 10.0]);
+        assert_eq!(response.target, Some(trigger));
+        assert!(tree.layers().contains(menu) && tree.layers().contains(submenu));
+    }
+    assert_eq!(actions(&mut tree), [ActionId(1)]);
+}
+
+#[test]
+fn a_point_positioned_menu_treats_its_opener_as_an_outside_press() {
+    let mut tree = UiTree::new();
+    let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+    let trigger = boxed(&mut tree, Some(surface), Rect::new(0.0, 0.0, 160.0, 25.0));
+    let panel = boxed(&mut tree, None, Rect::new(80.0, 30.0, 60.0, 50.0));
+    tree.set_click_action(trigger, Some(ActionId(1)));
+    tree.set_event_actions(panel, &[(EventKind::Dismiss, ActionId(2))]);
+    tree.open_layer(
+        surface,
+        layer(panel, LayerKind::Menu).with(|layer| {
+            layer.anchor = Some(trigger);
+            layer.placement_target = Some(PlacementTarget::Point([80.0, 30.0]));
+            layer.dismiss_on_backdrop = true;
+        }),
+    )
+    .unwrap();
+    let point = [12.0, 10.0];
+    assert!(send(&mut tree, surface, PointerPhase::Down(PRIMARY), point).consumed);
+    assert!(tree.layers().contains(panel));
+    assert!(send(&mut tree, surface, PointerPhase::Up(PRIMARY), point).consumed);
+    assert!(!tree.layers().contains(panel));
+    assert_eq!(actions(&mut tree), [ActionId(2)]);
+}
+
+#[test]
 fn popovers_allow_background_clicks_and_click_through_dismiss_activates_in_one_click() {
     let mut tree = UiTree::new();
     let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 160.0, 90.0));

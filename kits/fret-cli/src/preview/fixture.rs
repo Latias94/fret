@@ -165,6 +165,21 @@ impl Fixture {
 
 pub(super) fn text_cache() -> TextLayoutCache {
     let mut text = TextLayoutCache::new();
+    let mut builtin = fret_ui_assets::BuiltinAssetProvider::new();
+    for uri in [
+        "@fret-ui/app/fonts/InterVariable.ttf",
+        "@fret-ui/app/fonts/JetBrainsMonoVariable.ttf",
+    ] {
+        if let fret_data::asset::AssetStatus::Ready { bytes, .. } =
+            fret_data::asset::AssetProvider::fetch(&mut builtin, uri)
+        {
+            let blob = match bytes {
+                fret_data::asset::AssetBytes::Static(bytes) => Blob::new(Arc::new(bytes)),
+                fret_data::asset::AssetBytes::Shared(bytes) => Blob::new(Arc::new(bytes)),
+            };
+            text.register_font_blob(blob);
+        }
+    }
     text.register_font_blob(Blob::new(Arc::new(ttf_noto_sans::REGULAR)));
     text
 }

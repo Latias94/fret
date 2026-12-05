@@ -855,6 +855,35 @@ impl CompiledModule {
         implicit_slot: bool,
     ) -> Checked<()> {
         let count = scope.locals.len();
+        let scopes = self.enter_compile_block(source, body, scope, nodes, depth)?;
+        let lexical = scope.template_depth.is_some();
+        for node in nodes {
+            if lexical && matches!(node.tag.as_str(), "provide" | "consume")
+                || implicit_slot && (node.slot_input() || node.tag == "on")
+            {
+                continue;
+            }
+            self.compile_node(source, node, body, scope, depth)?;
+            if node.tag == "let" {
+                scope.locals.push(node.name()?);
+            }
+        }
+        for _ in 0..scopes {
+            body.leave_action_scope();
+        }
+        scope.locals.truncate(count);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn enter_compile_block<'a>(
+        &mut self,
+        source: &'a UiBlueprint,
+        body: &mut ManifestBody,
+        scope: &mut CompileScope<'a>,
+        nodes: &'a [Node],
+        depth: usize,
+    ) -> Checked<usize> {
         let lexical = scope.template_depth.is_some();
         let template_root = scope.template_depth == Some(depth);
         let consumers = lexical && body.enter_consumers(nodes, &mut scope.locals, template_root)?;
@@ -869,25 +898,7 @@ impl CompiledModule {
         }
         let providers =
             lexical && body.enter_providers(self, source, nodes, &scope.locals, template_root)?;
-        for node in nodes {
-            if lexical && matches!(node.tag.as_str(), "provide" | "consume")
-                || implicit_slot && (node.slot_input() || node.tag == "on")
-            {
-                continue;
-            }
-            self.compile_node(source, node, body, scope, depth)?;
-            if node.tag == "let" {
-                scope.locals.push(node.name()?);
-            }
-        }
-        if providers {
-            body.leave_action_scope();
-        }
-        if consumers {
-            body.leave_action_scope();
-        }
-        scope.locals.truncate(count);
-        Ok(())
+        Ok(usize::from(consumers) + usize::from(providers))
     }
 
     fn compile_node<'a>(
@@ -898,12 +909,44 @@ impl CompiledModule {
         scope: &mut CompileScope<'a>,
         depth: usize,
     ) -> Checked<()> {
+        if !self.compile_node_entries(source, node, body, scope, depth)? {
+            return Ok(());
+        }
+        if scope.template_depth.is_some() && node.tag == "use" {
+            let callee = self.program_callee(node, scope.validate)?;
+            if scope.validate {
+                self.compile_template(&callee, node.require_arg(0)?.span, depth + 1)?;
+            }
+            return self.compile_call_slots(source, node, body, scope, depth, &callee);
+        }
+        let local_count = scope.locals.len();
+        let loop_count = scope.loops.len();
+        let slot = self.enter_compile_node(source, node, body, scope)?;
+        self.compile_children(source, body, scope, (&node.children, depth + 1), false)?;
+        if slot {
+            body.leave_action_scope();
+        }
+        scope.locals.truncate(local_count);
+        scope.loops.truncate(loop_count);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compile_node_entries<'a>(
+        &mut self,
+        source: &'a UiBlueprint,
+        node: &'a Node,
+        body: &mut ManifestBody,
+        scope: &CompileScope<'a>,
+        depth: usize,
+    ) -> Checked<bool> {
         self.check_limit(SandboxLimit::Depth, depth, node.span)?;
         if node.tag == "@choreography" {
             let entry = node.prop("observe").expect("lowered observation");
             self.compile_entry(entry, scope)?;
             body.entry(self, source, entry, &scope.locals, None)?;
-            return Ok(body.choreography_assets(source, node)?);
+            body.choreography_assets(source, node)?;
+            return Ok(false);
         }
         if node.tag == "tokens" && scope.template_depth.is_some() {
             for token in &node.children {
@@ -912,7 +955,7 @@ impl CompiledModule {
                 self.compile_entry(entry, scope)?;
                 body.entry(self, source, entry, &scope.locals, None)?;
             }
-            return Ok(());
+            return Ok(false);
         }
         if node.tag == "on" && scope.template_depth.is_some() {
             let limits = self
@@ -950,13 +993,14 @@ impl CompiledModule {
                     }
                 }
             }
-            return self.compile_operations(
+            self.compile_operations(
                 source,
                 body,
                 &mut handler,
                 &node.children,
                 &mut FxHashSet::default(),
-            );
+            )?;
+            return Ok(false);
         }
         let parameter = if scope.template_depth == Some(depth) {
             body.parameter_node(node)
@@ -979,97 +1023,118 @@ impl CompiledModule {
             parameter,
             scope.template_depth.is_some(),
         )?;
-        if scope.template_depth.is_some() {
-            if node.tag == "use" {
-                let reference = node.name()?;
-                let callee = self.template_name(node.span.file_id, reference);
-                if scope.validate {
-                    node.span.ensure(
-                        self.templates.contains_key(&callee),
-                        "unknown or private template",
-                    )?;
-                    self.compile_template(&callee, node.require_arg(0)?.span, depth + 1)?;
-                }
-                let call = body.call(self, source, &callee, node, &scope.locals)?;
-                let mut slot_exports = FxHashMap::<&str, SmallVec<[&str; 4]>>::default();
-                if let Some(Template::Source(index) | Template::Compiled(index)) =
-                    self.templates.get(&callee)
-                {
-                    let mut pending: SmallVec<[_; 8]> =
-                        source.declarations[*index].children.iter().collect();
-                    while let Some(part) = pending.pop() {
-                        if part.tag == "slot" {
-                            slot_exports
-                                .entry(part.name()?)
-                                .or_default()
-                                .extend(slot_arguments(part).filter_map(use_argument));
-                        } else if part.tag == "use" {
-                            for child in &part.children {
-                                if child.slot_input() {
-                                    pending.extend(&child.children);
-                                } else {
-                                    pending.push(child);
-                                }
-                            }
-                            continue;
-                        } else if part.tag == "tokens" {
-                            continue;
+        Ok(true)
+    }
+
+    fn program_callee(&self, node: &Node, validate: bool) -> Checked<SmolStr> {
+        let callee = self.template_name(node.span.file_id, node.name()?);
+        node.span.ensure(
+            !validate || self.templates.contains_key(&callee),
+            "unknown or private template",
+        )?;
+        Ok(callee)
+    }
+
+    #[inline(never)]
+    fn slot_exports<'a>(
+        &self,
+        source: &'a UiBlueprint,
+        callee: &str,
+    ) -> Checked<FxHashMap<&'a str, SmallVec<[&'a str; 4]>>> {
+        let mut exports = FxHashMap::<_, SmallVec<_>>::default();
+        if let Some(Template::Source(index) | Template::Compiled(index)) =
+            self.templates.get(callee)
+        {
+            let mut pending: SmallVec<[_; 8]> =
+                source.declarations[*index].children.iter().collect();
+            while let Some(part) = pending.pop() {
+                if part.tag == "slot" {
+                    exports
+                        .entry(part.name()?)
+                        .or_default()
+                        .extend(slot_arguments(part).filter_map(use_argument));
+                } else if part.tag == "use" {
+                    for child in &part.children {
+                        if child.slot_input() {
+                            pending.extend(&child.children);
+                        } else {
+                            pending.push(child);
                         }
-                        pending.extend(&part.children);
                     }
+                    continue;
+                } else if part.tag == "tokens" {
+                    continue;
                 }
-                if scope.validate {
-                    self.validate_element(node)?;
-                    validate_flow_keys(&node.children)?;
-                }
-                let mut implicit = false;
-                for child in &node.children {
-                    if child.tag == "on" {
-                        self.compile_node(source, child, body, scope, depth + 1)?;
-                        continue;
-                    }
-                    let named = child.slot_input();
-                    if !named && std::mem::replace(&mut implicit, true) {
-                        continue;
-                    }
-                    let local_count = scope.locals.len();
-                    let slot = if named { child.name()? } else { "default" };
-                    if let Some(exports) = slot_exports.get(slot) {
-                        scope.locals.extend(
-                            exports
-                                .iter()
-                                .map(|name| slot_alias(named.then_some(child), name)),
-                        );
-                    }
-                    body.project_actions(call, slot, local_count..scope.locals.len(), named);
-                    if named {
-                        self.compile_node(source, child, body, scope, depth + 1)?;
-                    } else {
-                        self.compile_children(
-                            source,
-                            body,
-                            scope,
-                            (&node.children, depth + 1),
-                            true,
-                        )?;
-                    }
-                    body.leave_action_scope();
-                    scope.locals.truncate(local_count);
-                }
-                return Ok(());
-            }
-            if scope.validate {
-                self.validate_element(node)?;
+                pending.extend(&part.children);
             }
         }
-        let local_count = scope.locals.len();
+        Ok(exports)
+    }
+
+    #[inline(never)]
+    fn compile_call_slots<'a>(
+        &mut self,
+        source: &'a UiBlueprint,
+        node: &'a Node,
+        body: &mut ManifestBody,
+        scope: &mut CompileScope<'a>,
+        depth: usize,
+        callee: &str,
+    ) -> Checked<()> {
+        let call = body.call(self, source, callee, node, &scope.locals)?;
+        let slot_exports = self.slot_exports(source, callee)?;
+        if scope.validate {
+            self.validate_element(node)?;
+            validate_flow_keys(&node.children)?;
+        }
+        let mut implicit = false;
+        for child in &node.children {
+            if child.tag == "on" {
+                self.compile_node(source, child, body, scope, depth + 1)?;
+                continue;
+            }
+            let named = child.slot_input();
+            if !named && std::mem::replace(&mut implicit, true) {
+                continue;
+            }
+            let local_count = scope.locals.len();
+            let slot = if named { child.name()? } else { "default" };
+            if let Some(exports) = slot_exports.get(slot) {
+                scope.locals.extend(
+                    exports
+                        .iter()
+                        .map(|name| slot_alias(named.then_some(child), name)),
+                );
+            }
+            body.project_actions(call, slot, local_count..scope.locals.len(), named);
+            if named {
+                self.compile_node(source, child, body, scope, depth + 1)?;
+            } else {
+                self.compile_children(source, body, scope, (&node.children, depth + 1), true)?;
+            }
+            body.leave_action_scope();
+            scope.locals.truncate(local_count);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn enter_compile_node<'a>(
+        &mut self,
+        source: &'a UiBlueprint,
+        node: &'a Node,
+        body: &mut ManifestBody,
+        scope: &mut CompileScope<'a>,
+    ) -> Checked<bool> {
+        if scope.template_depth.is_some() && scope.validate {
+            self.validate_element(node)?;
+        }
         let slot = node.tag == "slot" && body.slot_actions(self, source, node, &scope.locals)?;
         if slot {
             scope
                 .locals
                 .extend(slot_arguments(node).filter_map(use_argument));
         }
-        let loop_count = scope.loops.len();
         if matches!(node.tag.as_str(), "for" | "virtual-for") {
             let item = if node.tag == "for" {
                 node.loop_inputs()?.1
@@ -1090,13 +1155,7 @@ impl CompiledModule {
         if scope.validate {
             validate_flow_keys(&node.children)?;
         }
-        self.compile_children(source, body, scope, (&node.children, depth + 1), false)?;
-        if slot {
-            body.leave_action_scope();
-        }
-        scope.locals.truncate(local_count);
-        scope.loops.truncate(loop_count);
-        Ok(())
+        Ok(slot)
     }
 
     accessors! {
@@ -1243,11 +1302,7 @@ pub(super) struct Scope<'a> {
     routes: &'a [ParameterRoute<'a>],
     component: Option<&'a str>,
     component_handle: Option<&'a str>,
-    attachment_sites: &'a [(
-        Span,
-        Option<super::attachments::Handle>,
-        Option<super::attachments::Attachment>,
-    )],
+    attachment_sites: &'a [AttachmentSite],
     part_forwards: &'a [super::parts::Forward<'a>],
     component_file: u32,
     component_invocation: usize,
@@ -1261,6 +1316,60 @@ pub(super) struct Scope<'a> {
 }
 
 type Forwarded<'a> = CallProperty<'a, DeclaringScope<'a>>;
+type AttachmentSite = (
+    Span,
+    Option<super::attachments::Handle>,
+    Option<super::attachments::Attachment>,
+);
+
+struct PreparedCall<'a> {
+    caller: &'a Scope<'a>,
+    call: &'a Node,
+    name: &'a str,
+    values: Vec<(&'a str, Expr)>,
+    outputs: SmallVec<[(&'a str, PathId); 2]>,
+    forwarded: Vec<Forwarded<'a>>,
+    command_context: Vec<Forwarded<'a>>,
+    caller_classes: Vec<(&'a Entry, DeclaringScope<'a>)>,
+    pack_handlers: Vec<(&'a Node, &'a Scope<'a>)>,
+    bound_parameters: Vec<&'a str>,
+    parameters: Vec<(&'a str, ParameterSupply)>,
+    routes: Vec<ParameterRoute<'a>>,
+    attachment_sites: SmallVec<[AttachmentSite; 2]>,
+    part_forwards: Vec<super::parts::Forward<'a>>,
+    instance_styles: Vec<InstanceStyle<'a>>,
+    invocation: usize,
+    instance: Option<InstanceId>,
+}
+
+impl<'a> PreparedCall<'a> {
+    fn scope<'b>(&'b self, mut frame: Box<Scope<'b>>) -> Box<Scope<'b>> {
+        frame.locals = &self.values;
+        frame.outputs = &self.outputs;
+        frame.outer = None;
+        frame.slots = Some((self.caller, &self.call.children));
+        frame.link_scope = self.invocation;
+        frame.theme_links = None;
+        frame.forwarded = &self.forwarded;
+        frame.command_context = &self.command_context;
+        frame.caller_classes = &self.caller_classes;
+        frame.component_event = Some((self.call, self.caller));
+        frame.pack_handlers = &self.pack_handlers;
+        frame.bound_parameters = &self.bound_parameters;
+        frame.parameters = &self.parameters;
+        frame.routes = &self.routes;
+        frame.component = Some(self.name);
+        frame.component_handle = self.call.text("@handle");
+        frame.attachment_sites = &self.attachment_sites;
+        frame.part_forwards = &self.part_forwards;
+        frame.component_file = self.call.span.file_id;
+        frame.component_invocation = self.invocation;
+        frame.at_component_root = true;
+        frame.instance_styles = &self.instance_styles;
+        frame.instance = self.instance;
+        frame
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct InstanceStyle<'a> {
@@ -1353,6 +1462,19 @@ enum Local<'a> {
 }
 
 impl<'a> Scope<'a> {
+    #[inline(never)]
+    fn boxed_child(&'a self, group: SmolStr) -> Box<Self> {
+        Box::new(self.child(group))
+    }
+
+    #[inline(never)]
+    fn with_bindings(&'a self, bindings: &'a [(&'a str, Expr)]) -> Box<Self> {
+        let mut scope = Box::new(self.clone());
+        scope.outer = Some(self);
+        scope.locals = bindings;
+        scope
+    }
+
     fn parameter_supply(&self, name: &str) -> Option<ParameterSupply> {
         std::iter::successors(Some(self), |scope| scope.outer).find_map(|scope| {
             scope
@@ -1461,7 +1583,7 @@ pub(super) struct Expansion<'a> {
     pub(super) state_defaults: StateDefaults,
     pub(super) choreography: Vec<super::choreography::Observation>,
 }
-impl Expansion<'_> {
+impl<'program> Expansion<'program> {
     fn instance(
         &mut self,
         scope: &Scope<'_>,
@@ -1505,10 +1627,10 @@ impl Expansion<'_> {
         &mut self,
         frame: &Scope<'a>,
         nodes: &'a [Node],
-    ) -> Checked<InstanceLocals<'a>> {
-        let mut locals = InstanceLocals::default();
+        locals: &mut InstanceLocals<'a>,
+    ) -> Checked<()> {
         let Some(instance) = frame.instance else {
-            return Ok(locals);
+            return Ok(());
         };
         for node in nodes
             .iter()
@@ -1581,7 +1703,7 @@ impl Expansion<'_> {
             self.instances.insert(instance, name.into(), kind, path);
             locals.values.push((name, Expr::Direct(path)));
         }
-        Ok(locals)
+        Ok(())
     }
 
     fn initialize_instance(
@@ -1734,13 +1856,8 @@ impl Expansion<'_> {
         template: &'a str,
     ) -> Checked<Vec<Desired>> {
         let mut out = Vec::new();
-        {
-            root = Scope {
-                component: Some(template),
-                at_component_root: true,
-                ..root
-            };
-        }
+        root.component = Some(template);
+        root.at_component_root = true;
         self.template_body(&root, nodes, &mut out, 1, None)?;
         Self::validate_siblings(&out)?;
         Ok(out)
@@ -1756,30 +1873,22 @@ impl Expansion<'_> {
         probe: Option<&str>,
     ) -> Checked<()> {
         let consumers = self.consumers(frame, nodes)?;
-        let arguments = Box::new(Scope {
-            locals: &consumers,
-            outputs: frame.outputs,
-            ..frame.child(frame.group.clone())
-        });
+        let mut arguments = frame.boxed_child(frame.group.clone());
+        arguments.locals = &consumers;
+        arguments.outputs = frame.outputs;
         let output_names = self.block_outputs(&arguments, nodes)?;
-        let locals = self.instance_locals(&arguments, nodes)?;
-        let mut body = Box::new(Scope {
-            locals: &locals.values,
-            local_instance: frame.instance.filter(|_| !locals.values.is_empty()),
-            slot_sites: Some(nodes),
-            ..arguments.child(frame.group.clone())
-        });
-        body.inherit_root_properties(frame);
-        let mut body_values = locals.values.clone();
-        body_values.extend(
+        let mut locals = InstanceLocals::default();
+        self.instance_locals(&arguments, nodes, &mut locals)?;
+        let mut body = arguments.boxed_child(frame.group.clone());
+        body.local_instance = frame.instance.filter(|_| !locals.values.is_empty());
+        locals.values.extend(
             output_names
                 .iter()
                 .map(|(name, path)| (name.as_str(), Expr::Direct(*path))),
         );
-        let mut body = Box::new(Scope {
-            locals: &body_values,
-            ..*body
-        });
+        body.locals = &locals.values;
+        body.slot_sites = Some(nodes);
+        body.inherit_root_properties(frame);
         body.theme = self.theme_scope(&body, None, nodes)?;
         if depth == 1 {
             self.root_theme = body.theme.clone();
@@ -2313,33 +2422,17 @@ impl Expansion<'_> {
         );
         let mut branch = None;
         for node in nodes {
-            let lexical;
-            let scope = if bindings.is_empty() {
-                scope
-            } else {
-                lexical = Box::new(Scope {
-                    outer: Some(scope),
-                    locals: &bindings,
-                    ..scope.clone()
-                });
-                &lexical
-            };
             if node.tag == "let" {
-                let value = self.bind(scope, node.require_arg(1)?)?.read_only();
-                bindings.push((node.name()?, value));
+                self.bind_let(scope, node, &mut bindings)?;
                 continue;
             }
             if self.measuring_output == Some(true) {
                 break;
             }
+            let lexical = (!bindings.is_empty()).then(|| scope.with_bindings(&bindings));
+            let scope = lexical.as_deref().unwrap_or(scope);
             if node.tag == "@choreography" && self.measuring_output.is_none() {
-                let entry = node.prop("observe").expect("lowered observation");
-                let value = self.read(scope, entry)?;
-                self.choreography.push(super::choreography::Observation {
-                    instance: scope.instance.expect("compiled choreography instance"),
-                    declaration: node.span,
-                    value,
-                });
+                self.observe_choreography(scope, node)?;
             }
             if !projected_content(node) || scope.skip_named_slots && node.slot_input() {
                 continue;
@@ -2348,75 +2441,28 @@ impl Expansion<'_> {
                 continue;
             }
             let tag = node.tag.as_str();
-            let flow = is_flow(tag);
             let ordinal = ordinals.entry(tag).or_default();
             let (identity, explicit_key) =
                 self.child_identity(scope, nodes, node, row_key, *ordinal)?;
             *ordinal += 1;
-            let mut child = Box::new(scope.child(SmolStr::default()));
-            if !flow {
+            if !is_flow(tag) {
                 if let Some(output) = &mut self.measuring_output {
                     *output = true;
                     continue;
                 }
-                if scope.theme_links.is_some()
-                    && let Some(anchor) = self.opener_reference(&child, scope, node)?
-                {
-                    child.theme = self.opener_theme(scope, node, &anchor)?;
-                }
-                {
-                    child.forwarded = scope.forwarded;
-                }
-                child.theme = self.theme_scope(&child, Some(node), &node.children)?;
+                let child = self.element_scope(scope, node)?;
                 self.element(&child, scope, node, identity, depth, out)?;
                 if let Some(key) = explicit_key {
                     out.last_mut().expect("expanded element").public_key = Some(key);
                 }
                 continue;
             }
-            child.row_key = row_key;
-            child.positional |= identity.ordinal.is_some();
-            child.group = if tag == "slot" {
-                format_smolstr!(
-                    "{}/slot:{:?}:{:?}:{:?}",
-                    scope.group,
-                    node.name()?,
-                    identity.key,
-                    identity.ordinal
-                )
-            } else {
-                format_smolstr!("{}/{:?}:{:?}", scope.group, identity.key, identity.ordinal)
-            };
+            let mut child = self.flow_scope(scope, node, &identity, row_key)?;
             let children = node.children.as_slice();
             match tag {
-                "match" => {
-                    child.inherit_root_properties(scope);
-                    let scrutinee = self.read(scope, node.require_arg(0)?)?;
-                    let selected = children.iter().find_map(|arm| {
-                        let pattern = program.type_tables.pattern(arm.span)?;
-                        Some((arm, pattern.binding(), pattern.select(&scrutinee)?))
-                    });
-                    let (arm, binder, selection) = selected
-                        .ok_or_else(|| invalid(node.span, "match did not select an arm"))?;
-                    let bindings = binder
-                        .zip(selection.payload)
-                        .map(|((name, _), value)| (name, Expr::literal(value.clone())));
-                    child.group = format_smolstr!(
-                        "{}/case:{:?}:{:?}",
-                        child.group,
-                        arm.text("@site-key"),
-                        selection.alternative
-                    );
-                    child.locals = bindings.as_slice();
-                    self.expand(&child, &arm.children, out, depth + 1)?;
-                    continue;
-                }
-                "if" | "else-if" | "else" => {
-                    child.theme = self.theme_scope(&child, Some(node), children)?;
-                    child.inherit_root_properties(scope);
-                }
+                "match" => self.expand_match(scope, child, node, out, depth + 1),
+                "if" | "else-if" | "else" => self.expand(&child, children, out, depth + 1),
                 "for" => {
-                    child.inherit_root_properties(scope);
                     let source = program
                         .for_source(node)
                         .filter(|key| loops.get(key) == Some(&1));
@@ -2432,27 +2478,119 @@ impl Expansion<'_> {
                         out,
                         depth + 1,
                         node.key().is_some() || source.is_some(),
-                    )?;
-                    continue;
+                    )
                 }
-                "use" => {
-                    child.theme = self.theme_scope(&child, Some(node), &[])?;
-                    self.expand_use(scope, child, node, out, depth + 1, None)?;
-                    continue;
-                }
-                "virtual-for" => {
-                    child.inherit_root_properties(scope);
-                    self.virtual_rows(&child, node, out, depth + 1)?;
-                    continue;
-                }
-                _ => {
-                    self.expand_slot(scope, child, node, children, identity, out, depth)?;
-                    continue;
-                }
-            };
-            self.expand(&child, children, out, depth + 1)?;
+                "use" => self.expand_use(scope, child, node, out, depth + 1, None),
+                "virtual-for" => self.virtual_rows(&child, node, out, depth + 1),
+                _ => self.expand_slot(scope, child, node, identity, out, depth),
+            }?;
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn bind_let<'a>(
+        &mut self,
+        scope: &Scope<'_>,
+        node: &'a Node,
+        bindings: &mut Vec<(&'a str, Expr)>,
+    ) -> Checked<()> {
+        let value = {
+            let lexical = (!bindings.is_empty()).then(|| scope.with_bindings(bindings));
+            let scope = lexical.as_deref().unwrap_or(scope);
+            self.bind(scope, node.require_arg(1)?)?.read_only()
+        };
+        bindings.push((node.name()?, value));
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn observe_choreography(&mut self, scope: &Scope<'_>, node: &Node) -> Checked<()> {
+        let entry = node.prop("observe").expect("lowered observation");
+        let value = self.read(scope, entry)?;
+        self.choreography.push(super::choreography::Observation {
+            instance: scope.instance.expect("compiled choreography instance"),
+            declaration: node.span,
+            value,
+        });
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn element_scope<'a>(&mut self, scope: &'a Scope<'a>, node: &Node) -> Checked<Box<Scope<'a>>> {
+        let mut child = scope.boxed_child(SmolStr::default());
+        if scope.theme_links.is_some()
+            && let Some(anchor) = self.opener_reference(&child, scope, node)?
+        {
+            child.theme = self.opener_theme(scope, node, &anchor)?;
+        }
+        child.forwarded = scope.forwarded;
+        child.theme = self.theme_scope(&child, Some(node), &node.children)?;
+        Ok(child)
+    }
+
+    #[inline(never)]
+    fn flow_scope<'a>(
+        &mut self,
+        scope: &'a Scope<'a>,
+        node: &Node,
+        identity: &Identity,
+        row_key: Option<&'a ValueKey>,
+    ) -> Checked<Box<Scope<'a>>> {
+        let group = if node.tag == "slot" {
+            format_smolstr!(
+                "{}/slot:{:?}:{:?}:{:?}",
+                scope.group,
+                node.name()?,
+                identity.key,
+                identity.ordinal
+            )
+        } else {
+            format_smolstr!("{}/{:?}:{:?}", scope.group, identity.key, identity.ordinal)
+        };
+        let mut child = scope.boxed_child(group);
+        child.row_key = row_key;
+        child.positional |= identity.ordinal.is_some();
+        match node.tag.as_str() {
+            "if" | "else-if" | "else" => {
+                child.theme = self.theme_scope(&child, Some(node), &node.children)?;
+                child.inherit_root_properties(scope);
+            }
+            "match" | "for" | "virtual-for" => child.inherit_root_properties(scope),
+            "use" => child.theme = self.theme_scope(&child, Some(node), &[])?,
+            _ => {}
+        }
+        Ok(child)
+    }
+
+    #[inline(never)]
+    fn expand_match(
+        &mut self,
+        scope: &Scope<'_>,
+        child: Box<Scope<'_>>,
+        node: &Node,
+        out: &mut Vec<Desired>,
+        depth: usize,
+    ) -> Checked<()> {
+        let scrutinee = self.read(scope, node.require_arg(0)?)?;
+        let selected = node.children.iter().find_map(|arm| {
+            let pattern = self.program.type_tables.pattern(arm.span)?;
+            Some((arm, pattern.binding(), pattern.select(&scrutinee)?))
+        });
+        let (arm, binder, selection) =
+            selected.ok_or_else(|| invalid(node.span, "match did not select an arm"))?;
+        let bindings = binder
+            .zip(selection.payload)
+            .map(|((name, _), value)| (name, Expr::literal(value.clone())));
+        let mut child = child;
+        child.group = format_smolstr!(
+            "{}/case:{:?}:{:?}",
+            child.group,
+            arm.text("@site-key"),
+            selection.alternative
+        );
+        child.locals = bindings.as_slice();
+        self.expand(&child, &arm.children, out, depth)
     }
 
     #[inline(never)]
@@ -2584,7 +2722,6 @@ impl Expansion<'_> {
         scope: &Scope<'_>,
         child: Box<Scope<'_>>,
         node: &Node,
-        children: &[Node],
         identity: Identity,
         out: &mut Vec<Desired>,
         depth: usize,
@@ -2598,7 +2735,7 @@ impl Expansion<'_> {
             relays,
         } = projected.unwrap_or(SlotContent {
             caller: scope,
-            children,
+            children: &node.children,
             slot: Some(node),
             relays: SmallVec::new(),
         });
@@ -2611,36 +2748,32 @@ impl Expansion<'_> {
             .map(|(name, entry)| Ok((slot_alias(slot, name), self.bind(scope, entry)?)))
             .collect::<Checked<Vec<_>>>()?;
         let slot_instance = self.instance(scope, node, None).or(scope.instance);
-        let mut next = Box::new(Scope {
-            group,
-            outer: Some(caller),
-            theme: caller.theme.clone(),
-            theme_links: None,
-            instance: slot_instance,
-            local_instance: caller.local_instance,
-            slots: caller.slots,
-            component: caller.component,
-            part_forwards: caller.part_forwards,
-            component_file: caller.component_file,
-            component_invocation: caller.component_invocation,
-            component_event: caller.component_event,
-            context: if is_projected {
-                scope.slot_context
-            } else {
-                scope.context
-            },
-            slot_context: caller.slot_context,
-            link_scope: if values.is_empty() {
-                caller.link_scope
-            } else {
-                child.link_scope
-            },
-            skip_named_slots: slot.is_none(),
-            locals: &values,
-            ..*child
-        });
-        next.theme = self.theme_scope(&next, slot, children)?;
-        next.inherit_root_properties(scope);
+        let mut child = child;
+        child.group = group;
+        child.outer = Some(caller);
+        child.theme = caller.theme.clone();
+        child.theme_links = None;
+        child.instance = slot_instance;
+        child.local_instance = caller.local_instance;
+        child.slots = caller.slots;
+        child.component = caller.component;
+        child.part_forwards = caller.part_forwards;
+        child.component_file = caller.component_file;
+        child.component_invocation = caller.component_invocation;
+        child.component_event = caller.component_event;
+        child.context = if is_projected {
+            scope.slot_context
+        } else {
+            scope.context
+        };
+        child.slot_context = caller.slot_context;
+        if values.is_empty() {
+            child.link_scope = caller.link_scope;
+        }
+        child.skip_named_slots = slot.is_none();
+        child.locals = &values;
+        child.theme = self.theme_scope(&child, slot, children)?;
+        child.inherit_root_properties(scope);
         if node.flag("@slot-anchor") {
             node.span.ensure(
                 scope.anchor_wrapper,
@@ -2666,10 +2799,10 @@ impl Expansion<'_> {
             let empty_component = Box::new(Scope::default());
             self.element(scope, &empty_component, &wrapper, identity, depth, out)?;
             let retained = out.last_mut().expect("expanded slot wrapper");
-            self.expand(&next, children, &mut retained.children, depth + 1)?;
+            self.expand(&child, children, &mut retained.children, depth + 1)?;
             return Ok(());
         }
-        self.expand(&next, children, out, depth + 1)?;
+        self.expand(&child, children, out, depth + 1)?;
         Ok(())
     }
     pub(super) fn condition(&mut self, scope: &Scope<'_>, entry: &Entry) -> Checked<bool> {
@@ -2720,8 +2853,26 @@ impl Expansion<'_> {
     ) -> Checked<()> {
         let name = self.program.template_name(call.span.file_id, call.name()?);
         let template = self.program.template(&name, call.span)?;
+        let prepared = self.prepare_call(caller, call, &frame.theme, &name, template)?;
+        let scope = prepared.scope(frame);
+        self.template_body(&scope, template, out, depth, probe)
+    }
+
+    // Keep argument evaluation and forwarding temporaries off the recursive expansion stack.
+    #[inline(never)]
+    fn prepare_call<'a>(
+        &mut self,
+        caller: &'a Scope<'a>,
+        call: &'a Node,
+        theme: &ThemeScope,
+        name: &'a str,
+        template: &'a [Node],
+    ) -> Checked<PreparedCall<'a>>
+    where
+        'program: 'a,
+    {
         let owner = self.previous_instances.and_then(|_| {
-            let index = self.program.templates.get(&name)?.index()?;
+            let index = self.program.templates.get(name)?.index()?;
             self.program
                 .source
                 .template_owner(&self.program.source.declarations[index])
@@ -2731,7 +2882,7 @@ impl Expansion<'_> {
         let rest = self
             .program
             .templates
-            .get(&name)
+            .get(name)
             .and_then(Template::index)
             .is_some_and(|index| {
                 self.program.source.declarations[index]
@@ -2867,7 +3018,7 @@ impl Expansion<'_> {
                     invalid(call.span, format!("missing required argument `{name}`")).into(),
                 );
             }
-            let value = self.bind_default_param(&values, &parameters, &frame.theme, param)?;
+            let value = self.bind_default_param(&values, &parameters, theme, param)?;
             values.push((name, value));
             parameters.push((name, ParameterSupply::Omitted));
         }
@@ -2898,7 +3049,7 @@ impl Expansion<'_> {
                 .map(|rule| InstanceStyle {
                     rule,
                     scope: caller,
-                    component: &name,
+                    component: name,
                     invocation,
                     root: true,
                 }),
@@ -2962,33 +3113,25 @@ impl Expansion<'_> {
                 attachment_from(caller, call),
             ));
         }
-        let next = Box::new(Scope {
-            locals: &values,
-            outputs: &outputs,
-            outer: None,
-            slots: Some((caller, &call.children)),
-            link_scope: invocation,
-            theme_links: None,
-            forwarded: &forwarded,
-            command_context: &command_context,
-            caller_classes: &caller_classes,
-            component_event: Some((call, caller)),
-            pack_handlers: &pack_handlers,
-            bound_parameters: &bound_parameters,
-            parameters: &parameters,
-            routes: &routes,
-            component: Some(&name),
-            component_handle: call.text("@handle"),
-            attachment_sites: &sites,
-            part_forwards: &part_forwards,
-            component_file: call.span.file_id,
-            component_invocation: invocation,
-            at_component_root: true,
-            instance_styles: &instance_styles,
+        Ok(PreparedCall {
+            caller,
+            call,
+            name,
+            values,
+            outputs,
+            forwarded,
+            command_context,
+            caller_classes,
+            pack_handlers,
+            bound_parameters,
+            parameters,
+            routes,
+            attachment_sites: sites,
+            part_forwards,
+            instance_styles,
+            invocation,
             instance: call_instance,
-            ..*frame
-        });
-        self.template_body(&next, template, out, depth, probe)
+        })
     }
     fn rows(
         &mut self,

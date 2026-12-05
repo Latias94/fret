@@ -10,7 +10,7 @@ style (.cabinet) {
 style (.entry:selected) {
     bg: $(highlight)
 }
-action cabinet_choose(String) = "cabinet.choose"
+action cabinet_choose(Value) = "cabinet.choose"
 action cabinet_unlink() = "cabinet.unlink"
 template ReferenceCabinet {
     state inventory: Value = {label: "", options: [], can_clear: false}

@@ -951,7 +951,8 @@ impl UiTree {
         let wheel_event = matches!(phase, Wheel(..) | TrackpadScroll(..));
         let underlay = if hit.is_none()
             && (outside_press.is_some()
-                || capture.is_none() && (wheel_event || matches!(phase, Down(_))))
+                || capture.is_none() && (wheel_event || matches!(phase, Down(_)))
+                || matches!(phase, Up(PointerButton::Primary)))
         {
             shield.and_then(|menu| self.hit_below_menu(root, menu, point, filters.hit))
         } else {
@@ -1047,6 +1048,21 @@ impl UiTree {
         {
             self.dismiss_layer(layer, DismissReason::Wheel, source, SeatId::PRIMARY);
             (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
+        }
+        let menu_opener_toggle = matches!(
+            phase,
+            Down(PointerButton::Primary) | Up(PointerButton::Primary)
+        )
+        .then(|| {
+            if hit.is_some() || outside_press.is_some() {
+                return None;
+            }
+            let menu = shield?;
+            underlay.filter(|&target| self.is_menu_toggle_opener(menu, target))
+        })
+        .flatten();
+        if let Some(opener) = menu_opener_toggle {
+            hit = Some(opener);
         }
         let wheel_boundary = if wheel_event {
             self.overlay_wheel_boundary(hit, shield)
@@ -1284,7 +1300,11 @@ impl UiTree {
         }
         if matches!(phase, Down(PointerButton::Primary)) {
             let old_focus = self.focused();
-            let text_focus = self.apply_pointer_focus(root, path, viewport_owner);
+            let text_focus = if menu_opener_toggle.is_some() {
+                None
+            } else {
+                self.apply_pointer_focus(root, path, viewport_owner)
+            };
             if capture.is_none() && (viewport_owner.is_none() || self.drag_source(target).is_some())
             {
                 if touch {

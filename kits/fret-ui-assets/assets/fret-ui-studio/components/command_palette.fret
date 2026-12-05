@@ -80,20 +80,25 @@ layer components {
         text-overflow: "ellipsis"
         radius: $(radius.xs)
     }
-    style (.studio-palette-option:hover) {
+    style (.studio-palette-option:hover:not(:disabled)) {
         bg: $(surface.hover)
+        inset-shadow-color: $(border.strong)
+        inset-shadow-spread: $(env.high-contrast) == true ? 1px : 0px
     }
-    style (.studio-palette-option:active) {
-        bg: $(surface.pressed)
-    }
-    style (.studio-palette-option:focus-visible) {
+    style (.studio-palette-option[data-active="true"]:not(:disabled)) {
+        bg: $(accent.subtle)
         inset-shadow-color: $(border.focus)
         inset-shadow-spread: 2px
     }
-    style (.studio-palette-option[data-active="true"]) {
-        bg: $(surface.hover)
+    style (.studio-palette-option:active:not(:disabled)) {
+        bg: $(surface.pressed)
+        inset-shadow-color: $(border.strong)
+        inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
+        @transition(bg, 0.0ms, "linear")
     }
     style (.studio-palette-option:disabled) {
+        bg: alpha($(surface.raised), 0)
+        inset-shadow-spread: 0px
         color: $(text.disabled)
     }
 }

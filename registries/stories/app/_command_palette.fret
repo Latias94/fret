@@ -72,6 +72,8 @@ export template GalleryCommandPalette {
                         text &showcase_palette_shortcut {
                             key: "showcase_palette_shortcut"
                             value: command.shortcut
+                            flex-shrink: 0
+                            text-direction: "ltr"
                             color: command.disabled ? $(text.disabled) : $(text.secondary)
                             font-family: $(font.mono)
                             font-size: $(font.size-sm)
@@ -86,6 +88,7 @@ export template GalleryCommandPalette {
                     class: "app-gallery-note"
                     value: "No matching commands"
                     role: "status"
+                    aria-live: "polite"
                 }
             }
         }

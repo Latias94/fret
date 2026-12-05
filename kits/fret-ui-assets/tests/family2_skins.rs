@@ -106,7 +106,7 @@ impl Kind {
                     "studio",
                     "command_palette",
                     "CommandPalette",
-                    "open: false, query <=> query",
+                    "open <=> open, query <=> query",
                 ),
                 Self::Listbox => unreachable!(),
             };
@@ -128,6 +128,7 @@ impl Kind {
                 template Main {{
                     state selected: String = ""
                     state query: String = ""
+                    state open: Bool = false
                     box {{
                         flex-direction: "column"
                         width: 100%
@@ -464,12 +465,40 @@ fn replay(
                     ui.tree.set_exit_transition(popup, true);
                 }
                 key(&mut ui, KeyCode::Enter);
+                if check_commit && official && matches!(kind, Kind::StudioPalette) {
+                    ui.pump(Duration::ZERO).unwrap();
+                }
                 if check_commit {
                     let output = ui.take_output();
                     if palette {
+                        let triggers: Vec<_> = output
+                            .actions
+                            .iter()
+                            .filter(|action| matches!(action, UiAction::Trigger { .. }))
+                            .collect();
                         assert!(
-                            matches!(output.actions.as_slice(), [UiAction::Trigger { action, source, .. }] if *action == cedar_action && *source == launcher)
+                            matches!(triggers.as_slice(), [UiAction::Trigger { action, source, .. }] if *action == cedar_action && *source == launcher),
+                            "{kind:?} official={official}: unexpected actions {:?}, expected action={cedar_action:?} source={launcher:?}",
+                            output.actions
                         );
+                        if official && matches!(kind, Kind::StudioPalette) {
+                            assert!(
+                                output.actions.iter().all(|action| matches!(
+                                    action,
+                                    UiAction::Trigger { .. }
+                                        | UiAction::SetPath {
+                                            mode: fret_core::EditMode::Absolute(UiValue::Bool(
+                                                false
+                                            )),
+                                            ..
+                                        }
+                                )),
+                                "{kind:?} official={official}: unexpected non-close actions {:?}",
+                                output.actions
+                            );
+                        } else {
+                            assert_eq!(output.actions.len(), 1);
+                        }
                     } else {
                         assert!(output.actions.is_empty());
                         assert_eq!(
@@ -559,12 +588,7 @@ fn replay(
                         "{kind:?} official={official}"
                     );
                     assert_eq!(active_label(&consumer, &ui).as_deref(), Some("Cedar"));
-                    let focus = if official && matches!(kind, Kind::Combobox) {
-                        active
-                    } else {
-                        owner
-                    };
-                    assert_eq!(ui.tree.focused(), Some(focus));
+                    assert_eq!(ui.tree.focused(), Some(owner));
                     assert_eq!(
                         consumer.state().focus().map(|node| node.locate().0),
                         Some(accesskit::NodeId(ui.tree.semantics_id(active)))

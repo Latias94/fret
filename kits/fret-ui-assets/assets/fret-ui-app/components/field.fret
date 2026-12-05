@@ -107,8 +107,10 @@ export style (.app-input-group:hover:not(:disabled)) {
 }
 export style (.app-input-group:focus-within:not(:disabled)) {
     border-color: $(border.focus)
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 1px
+    box-shadow: "none"
+    ring-width: $(env.high-contrast) == true ? 2 : 3
+    ring-offset: 0
+    ring-color: $(env.high-contrast) == true ? $(border.focus) : alpha($(border.focus), 0.24)
     @transition(border-color, 0.0ms, "linear")
 }
 export style (.app-field-control:invalid) {
@@ -127,10 +129,28 @@ style (.app-number-step:focus-visible:not(:disabled)) {
 }
 export style (.app-input-group.invalid) {
     border-color: $(status.danger)
+    box-shadow: "none"
     @transition(border-color, 0.0ms, "linear")
 }
 export style (.app-input-group:invalid) {
     border-color: $(status.danger)
+    box-shadow: "none"
+    @transition(border-color, 0.0ms, "linear")
+}
+export style (.app-input-group.invalid:focus-within:not(:disabled)) {
+    border-color: $(status.danger)
+    box-shadow: "none"
+    ring-width: $(env.high-contrast) == true ? 2 : 3
+    ring-offset: 0
+    ring-color: $(env.high-contrast) == true ? $(status.danger) : alpha($(status.danger), 0.24)
+    @transition(border-color, 0.0ms, "linear")
+}
+export style (.app-input-group:invalid:focus-within:not(:disabled)) {
+    border-color: $(status.danger)
+    box-shadow: "none"
+    ring-width: $(env.high-contrast) == true ? 2 : 3
+    ring-offset: 0
+    ring-color: $(env.high-contrast) == true ? $(status.danger) : alpha($(status.danger), 0.24)
     @transition(border-color, 0.0ms, "linear")
 }
 export style (.app-input-group:disabled) {

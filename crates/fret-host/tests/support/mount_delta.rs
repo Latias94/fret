@@ -255,7 +255,7 @@ fn destroying_surface_delivers_final_mount_delta_while_owners_are_live() {
         .unwrap();
     assert_eq!(app.panels.heights.get(&panel), Some(&12));
 
-    let mut surfaces = HashMap::from([(SURFACE, (ui, KeepLifecycle::Keep))]);
+    let mut surfaces = HashMap::from([(SURFACE, (Box::new(ui), KeepLifecycle::Keep))]);
     let mut clipboard = Default::default();
     for lifecycle in [KeepLifecycle::Keep, KeepLifecycle::Release] {
         surfaces.get_mut(&SURFACE).unwrap().1 = lifecycle;

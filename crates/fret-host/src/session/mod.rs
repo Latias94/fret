@@ -829,7 +829,7 @@ records! {
     pub struct HostSession {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
         text: TextLayoutCache,
-        dock: Option<DockContainer>, drag: MouseDrag, mouse_motion: MouseMotionBatch,
+        dock: Option<Box<DockContainer>>, drag: MouseDrag, mouse_motion: MouseMotionBatch,
         documents: Vec<ActiveDocumentPane>, next_close: u64,
         deferred_pane_close: HashMap<u64, (ClosePlan, dockspace::runtime::close::DockspaceClosePlan)>,
         pane_close_during_exit: HashMap<u64, (ClosePlan, CloseDecision)>,
@@ -859,14 +859,15 @@ impl std::fmt::Debug for HostSession {
     }
 }
 
-type Surfaces = HashMap<SurfaceId, (HostedSurface, KeepLifecycle)>;
+// Retain each surface independently so the session can move and grow its registry cheaply.
+type Surfaces = HashMap<SurfaceId, (Box<HostedSurface>, KeepLifecycle)>;
 
 accessors! {
     fn restore_surface(app: &mut impl HostApp, surfaces: &mut Surfaces, id: SurfaceId) -> bool = {
         use std::collections::hash_map::Entry;
         match surfaces.entry(id) {
             Entry::Occupied(_) => true,
-            Entry::Vacant(entry) => app.restore_tab(id).map(|ui| entry.insert((ui, KeepLifecycle::Destroy))).is_some(),
+            Entry::Vacant(entry) => app.restore_tab(id).map(|ui| entry.insert((Box::new(ui), KeepLifecycle::Destroy))).is_some(),
         }
     };
 }
@@ -901,24 +902,24 @@ impl HostSession {
     }
 
     accessors! {
-        pub fn new(config: HostConfig, primary: HostedSurface) -> Self =
-            Self::with_ownership(config, primary, GpuOwnership::Owned(Default::default()));
+        pub fn new(config: HostConfig, primary: impl Into<Box<HostedSurface>>) -> Self =
+            Self::with_ownership(config, primary.into(), GpuOwnership::Owned(Default::default()));
         /// Starts the window host on an application-owned GPU. Recovery takes its replacement from
         /// [`HostApp::recover_shared_gpu`] and requires the original device features and limits.
-        pub fn with_gpu(config: HostConfig, primary: HostedSurface, gpu: SharedGpuConfig) -> Result<Self, HostError> = {
+        pub fn with_gpu(config: HostConfig, primary: impl Into<Box<HostedSurface>>, gpu: SharedGpuConfig) -> Result<Self, HostError> = {
             if config.backend == HostBackend::Cpu {
                 return Err(HostError::CpuWithSharedGpu);
             }
-            Ok(Self::with_ownership(config, primary, GpuOwnership::external(gpu)?))
+            Ok(Self::with_ownership(config, primary.into(), GpuOwnership::external(gpu)?))
         };
-        fn with_ownership(config: HostConfig, primary: HostedSurface, gpu_ownership: GpuOwnership) -> Self = {
+        fn with_ownership(config: HostConfig, primary: Box<HostedSurface>, gpu_ownership: GpuOwnership) -> Self = {
             let instance = (config.backend != HostBackend::Cpu).then(|| gpu_ownership.initial_instance());
             Self::with_instance(config, primary, gpu_ownership, instance)
         };
-        fn with_instance(config: HostConfig, primary: HostedSurface, gpu_ownership: GpuOwnership,
+        fn with_instance(config: HostConfig, primary: impl Into<Box<HostedSurface>>, gpu_ownership: GpuOwnership,
             instance: Option<wgpu::Instance>,
         ) -> Self = Self {
-            config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary, KeepLifecycle::Keep))]),
+            config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary.into(), KeepLifecycle::Keep))]),
             text: native_fonts(),
             windows: HashMap::new(), native: HashMap::new(), dock: None,
             drag: MouseDrag::default(), mouse_motion: MouseMotionBatch::default(),
@@ -944,10 +945,10 @@ impl HostSession {
             Some((window, surface, ui, &mut self.text))
         };
         #[must_use]
-        pub fn add_tab(&mut self, id: SurfaceId, ui: HostedSurface, lifecycle: KeepLifecycle) -> bool = {
+        pub fn add_tab(&mut self, id: SurfaceId, ui: impl Into<Box<HostedSurface>>, lifecycle: KeepLifecycle) -> bool = {
             use std::collections::hash_map::Entry;
             let Entry::Vacant(entry) = self.surfaces.entry(id) else { return false; };
-            entry.insert((ui, lifecycle));
+            entry.insert((ui.into(), lifecycle));
             true
         };
     }

@@ -14,12 +14,16 @@ theme light @theme(palette: "light") {
     import "@fret-ui/app/themes/light.fret" as app
     import "@fret-ui/studio/themes/light.fret" as studio
 }
+theme high_contrast @theme(contrast: true) {
+    import "@fret-ui/app/themes/high-contrast.fret" as app
+    import "@fret-ui/studio/themes/high-contrast.fret" as studio
+}
 
 state project_name: String = "Atlas"
 state sample_count: Int = 8
 
 export template Story {
-    col @theme(apply: "dark") {
+    col {
         width: 100%
         padding: $(studio::space.xl)
         gap: $(studio::space.md)

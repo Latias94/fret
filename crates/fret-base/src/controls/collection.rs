@@ -136,6 +136,13 @@ const PALETTE_PROPERTIES: &[PropSpec] = &[
     PropSpec::new("backdrop-blur", PropType::Length),
 ];
 
+const VALUE_LABEL_PROJECTION: crate::ProjectionSpec = project(
+    Some(VALUE_LABEL),
+    Role::Text,
+    P::empty(),
+    &["data-placeholder"],
+);
+
 pub(crate) const LISTBOX: ControlSpec = ControlSpec {
     tag: "listbox",
     kind: ControlKind::Listbox,
@@ -179,6 +186,7 @@ pub(crate) const SELECT: ControlSpec = ControlSpec {
         project(None, Role::Box, OPEN, STATUS),
         project(Some(TRIGGER), Role::ComboBox, OPEN, STATUS),
         project(Some(CONTENT), Role::ListBox, OPEN, STATUS),
+        VALUE_LABEL_PROJECTION,
         OPTION_PROJECTION,
         GROUP_PROJECTION,
     ],
@@ -207,6 +215,7 @@ pub(crate) const COMBOBOX: ControlSpec = ControlSpec {
         project(Some(TRIGGER), Role::ComboBox, OPEN, STATUS),
         project(Some(INPUT), Role::ComboBox, OPEN, STATUS),
         project(Some(CONTENT), Role::ListBox, OPEN, STATUS),
+        VALUE_LABEL_PROJECTION,
         OPTION_PROJECTION,
         GROUP_PROJECTION,
     ],
@@ -1161,7 +1170,28 @@ impl Collection {
             );
         }
         if let Some(label) = self.parts.value_label {
-            set_text(tree, label, &self.value_label(&control.accepted));
+            let resolved = self.value_label(&control.accepted);
+            let fallback = resolved
+                .is_empty()
+                .then(|| {
+                    tree.authored_semantics(label)
+                        .and_then(|semantics| semantics.placeholder.as_deref())
+                        .or_else(|| {
+                            self.parts
+                                .trigger
+                                .and_then(|trigger| tree.authored_semantics(trigger))
+                                .and_then(|semantics| semantics.placeholder.as_deref())
+                        })
+                        .map(SmolStr::new)
+                })
+                .flatten();
+            let placeholder = fallback.is_some();
+            set_text(tree, label, fallback.as_deref().unwrap_or(&resolved));
+            let mut projection = Projection::default();
+            if placeholder {
+                projection.attr("data-placeholder", "true");
+            }
+            projector.project(tree, control.spec, label, Some(VALUE_LABEL), projection);
         }
         if let Some(close) = self.parts.close {
             activation(tree, close, FocusMode::All, ControlKeys::empty());

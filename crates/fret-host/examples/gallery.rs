@@ -61,7 +61,8 @@ use stories::{STORY_ENTRY, StoryCatalog, StoryFixture, StoryMotion};
 use verification::{gallery_key, select_page, verify_settings, verify_staples};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-type GallerySurfaces = [(SurfaceId, HostedSurface); 3];
+type GallerySurface = (SurfaceId, Box<HostedSurface>);
+type GallerySurfaces = [GallerySurface; 3];
 
 const APP_SURFACE: SurfaceId = SurfaceId::ROOT;
 const STUDIO_SURFACE: SurfaceId = SurfaceId(2);
@@ -94,7 +95,7 @@ style (.story-stage) {
     min-height: 0px
     flex-grow: 1
     flex-direction: "column"
-    bg: $(app_theme::surface.base)
+    bg: $(surface.base)
 }
 style (.story-scroll) {
     width: 100%
@@ -110,23 +111,22 @@ const APP_SHELL_FRET: &str = r#"
 
 import "gallery_chrome.fret"
 import "@fret-ui/app/gallery.fret" as app
-import "@fret-ui/app/themes/light.fret" as app_theme
 extern render_quality: String? = "gallery.render_quality"
 theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app_theme
+    import "@fret-ui/app/themes/dark.fret" as app
 }
 theme light @theme(palette: "light") {
-    import "@fret-ui/app/themes/light.fret" as app_theme
+    import "@fret-ui/app/themes/light.fret" as app
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
+    import "@fret-ui/app/themes/high-contrast.fret" as app
 }
 style (.showcase-root) {
     width: 100vw
     height: 100vh
     flex-direction: "column"
     clip-children: true
-    bg: $(app_theme::surface.base)
+    bg: $(app::surface.base)
 }
 template Showcase {
     box &showcase_root {
@@ -147,15 +147,18 @@ import "@fret-ui/studio/gallery.fret"
 import "@fret-ui/stories/app/_command_palette.fret" as commands
 theme dark @theme(palette: "dark") {
     import "@fret-ui/studio/themes/dark.fret"
-    import "@fret-ui/app/themes/dark.fret" as app_theme
+    import "@fret-ui/app/themes/dark.fret" as app
+    import "@fret-ui/app/themes/dark.fret" as commands
 }
 theme light @theme(palette: "light") {
     import "@fret-ui/studio/themes/light.fret"
-    import "@fret-ui/app/themes/light.fret" as app_theme
+    import "@fret-ui/app/themes/light.fret" as app
+    import "@fret-ui/app/themes/light.fret" as commands
 }
 theme high_contrast @theme(contrast: true) {
     import "@fret-ui/studio/themes/high-contrast.fret"
-    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
+    import "@fret-ui/app/themes/high-contrast.fret" as app
+    import "@fret-ui/app/themes/high-contrast.fret" as commands
 }
 style (.showcase-root) {
     width: 100vw
@@ -193,16 +196,19 @@ import "@fret-ui/app/index.fret" as app
 import "@fret-ui/stories/app/_command_palette.fret" as commands
 import "@fret-ui/studio/gallery.fret" as studio
 theme dark @theme(palette: "dark") {
-    import "@fret-ui/app/themes/dark.fret" as app_theme
-    import "@fret-ui/studio/themes/dark.fret" as studio_theme
+    import "@fret-ui/app/themes/dark.fret" as app
+    import "@fret-ui/app/themes/dark.fret" as commands
+    import "@fret-ui/studio/themes/dark.fret" as studio
 }
 theme light @theme(palette: "light") {
-    import "@fret-ui/app/themes/light.fret" as app_theme
-    import "@fret-ui/studio/themes/light.fret" as studio_theme
+    import "@fret-ui/app/themes/light.fret" as app
+    import "@fret-ui/app/themes/light.fret" as commands
+    import "@fret-ui/studio/themes/light.fret" as studio
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
-    import "@fret-ui/studio/themes/high-contrast.fret" as studio_theme
+    import "@fret-ui/app/themes/high-contrast.fret" as app
+    import "@fret-ui/app/themes/high-contrast.fret" as commands
+    import "@fret-ui/studio/themes/high-contrast.fret" as studio
 }
 action preview_settings_open() = "preview.settings.open"
 action preview_settings_reload() = "preview.settings.reload"
@@ -227,7 +233,7 @@ style (.showcase-root) {
     height: 100vh
     flex-direction: "column"
     clip-children: true
-    bg: $(studio_theme::surface.base)
+    bg: $(studio::surface.base)
 }
 style (.showcase-dual-stage) {
     width: 100%
@@ -242,27 +248,27 @@ style (.showcase-dual-app-pane) {
     width: clamp(230px, 28vw, 336px)
     flex-shrink: 0
     flex-direction: "column"
-    gap: $(app_theme::space.md)
-    padding: $(app_theme::space.md)
-    bg: $(app_theme::surface.base)
+    gap: $(app::space.md)
+    padding: $(app::space.md)
+    bg: $(app::surface.base)
     border-width: 1
-    border-color: $(app_theme::border.subtle)
-    radius: $(app_theme::radius.lg)
+    border-color: $(app::border.subtle)
+    radius: $(app::radius.lg)
 }
 style (.showcase-settings-body) {
     flex-direction: "column"
-    gap: $(app_theme::space.md)
+    gap: $(app::space.md)
 }
 style (.showcase-settings-summary) {
-    color: $(app_theme::text.primary)
-    font-family: $(app_theme::font.ui)
-    font-size: $(app_theme::font.size-md)
+    color: $(app::text.primary)
+    font-family: $(app::font.ui)
+    font-size: $(app::font.size-md)
     font-variant-numeric: "tabular"
 }
 style (.showcase-settings-warning) {
-    color: $(app_theme::status.warning)
-    font-family: $(app_theme::font.ui)
-    font-size: $(app_theme::font.size-md)
+    color: $(app::status.warning)
+    font-family: $(app::font.ui)
+    font-size: $(app::font.size-md)
 }
 style (.showcase-dual-studio-pane) {
     width: 0px
@@ -270,10 +276,10 @@ style (.showcase-dual-studio-pane) {
     height: 100%
     flex-grow: 1
     border-width: 1
-    border-color: $(studio_theme::border.subtle)
-    radius: $(studio_theme::radius.sm)
+    border-color: $(studio::border.subtle)
+    radius: $(studio::radius.sm)
     padding: 6px
-    bg: $(studio_theme::surface.base)
+    bg: $(studio::surface.base)
 }
 template Showcase {
     box &showcase_root {
@@ -459,7 +465,7 @@ fn mount_showcase(
     id: SurfaceId,
     blueprint: UiBlueprint,
     tags: &[CustomTagSpec],
-) -> Result<(HostedSurface, MountedBlueprint)> {
+) -> Result<(Box<HostedSurface>, MountedBlueprint)> {
     mount_gallery(
         id,
         blueprint,
@@ -477,7 +483,7 @@ fn mount_gallery(
     entry: &str,
     mut store: DataStore,
     environment: EnvironmentScope,
-) -> Result<(HostedSurface, MountedBlueprint)> {
+) -> Result<(Box<HostedSurface>, MountedBlueprint)> {
     let mut tree = UiTree::new();
     let open = store.action_interner_mut().intern(PALETTE_OPEN);
     tree.commands_mut()
@@ -511,7 +517,12 @@ fn mount_gallery(
             ..Default::default()
         },
     )?;
-    let ui = HostedSurface::new(tree, store, BaseRuntime::default(), mount.root());
+    let ui = Box::new(HostedSurface::new(
+        tree,
+        store,
+        BaseRuntime::default(),
+        mount.root(),
+    ));
     Ok((ui, mount))
 }
 
@@ -1304,7 +1315,7 @@ fn mount_outliner(
 fn mount_story(
     id: SurfaceId,
     story: &stories::Story<'_>,
-) -> Result<(HostedSurface, MountedBlueprint)> {
+) -> Result<(Box<HostedSurface>, MountedBlueprint)> {
     let content = if story.header.fixture == Some(StoryFixture::StudioWorkspace) {
         format!("{STORY_ENTRY}()")
     } else {
@@ -1320,15 +1331,21 @@ fn mount_story(
 import {:?}
 {STORY_CHROME}
 theme showcase_dark {{
-    import "@fret-ui/app/themes/dark.fret" as app_theme
+    import "@fret-ui/app/themes/dark.fret" as app
+    import "@fret-ui/app/themes/dark.fret" as commands
+    import "@fret-ui/studio/themes/dark.fret" as studio
     import "{theme_pkg}/themes/dark.fret"
 }}
 theme showcase_light {{
-    import "@fret-ui/app/themes/light.fret" as app_theme
+    import "@fret-ui/app/themes/light.fret" as app
+    import "@fret-ui/app/themes/light.fret" as commands
+    import "@fret-ui/studio/themes/light.fret" as studio
     import "{theme_pkg}/themes/light.fret"
 }}
 theme showcase_high_contrast {{
-    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
+    import "@fret-ui/app/themes/high-contrast.fret" as app
+    import "@fret-ui/app/themes/high-contrast.fret" as commands
+    import "@fret-ui/studio/themes/high-contrast.fret" as studio
     import "{theme_pkg}/themes/high-contrast.fret"
 }}
 template Showcase {{
@@ -1385,7 +1402,7 @@ fn mount_story_catalog(
     app: &mut GalleryApp,
     showcases: &mut GallerySurfaces,
     catalog: &StoryCatalog<'_>,
-) -> Result<Vec<(SurfaceId, HostedSurface)>> {
+) -> Result<Vec<GallerySurface>> {
     let mut views = Vec::new();
     let mut commands = Vec::new();
     for (index, story) in catalog.iter().enumerate() {
@@ -1429,21 +1446,6 @@ struct HeadlessGallery {
 
 impl HeadlessGallery {
     fn new() -> Result<(Self, GallerySurfaces)> {
-        #[cfg(test)]
-        {
-            // Debug template expansion needs more room than the default libtest stack.
-            return std::thread::Builder::new()
-                .stack_size(8 * 1024 * 1024)
-                .spawn(|| Self::mount().map_err(|error| error.to_string()))?
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                .map_err(Into::into);
-        }
-        #[cfg(not(test))]
-        Self::mount()
-    }
-
-    fn mount() -> Result<(Self, GallerySurfaces)> {
         let (app, surfaces) = build_all()?;
         let text_cache = showcase_fonts(true);
         Ok((Self { app, text_cache }, surfaces))
@@ -1728,6 +1730,16 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
     let provider = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(provider.story_sources())?;
     let stories = mount_story_catalog(&mut gallery.app, &mut surfaces, &catalog)?;
+    verify_headless(&mut gallery, &mut surfaces, stories, &catalog, dump_dir)
+}
+
+fn verify_headless(
+    gallery: &mut HeadlessGallery,
+    surfaces: &mut GallerySurfaces,
+    stories: Vec<GallerySurface>,
+    catalog: &StoryCatalog<'_>,
+    dump_dir: Option<PathBuf>,
+) -> Result<()> {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
@@ -1739,7 +1751,7 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
             height: height as f32,
             scale_factor: 1.0,
         };
-        step_headless(&mut gallery, id, &mut ui, screen)?;
+        step_headless(gallery, id, &mut ui, screen)?;
         if let Some(directory) = &dump_dir {
             render_png(
                 &device,
@@ -1760,7 +1772,7 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
         height: WINDOW_SIZE[1] as f32,
         scale_factor: 1.0,
     };
-    for (id, ui) in &mut surfaces {
+    for (id, ui) in &mut *surfaces {
         let surface_name = match *id {
             APP_SURFACE => "app",
             STUDIO_SURFACE => "studio",
@@ -1776,7 +1788,7 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
         for (variant, theme, rtl) in cases {
             gallery.app.theme = theme;
             gallery.app.rtl = rtl;
-            step_headless(&mut gallery, *id, ui, screen)?;
+            step_headless(gallery, *id, ui, screen)?;
             let root_box = find_node_by_key(&ui.tree, ui.root, "showcase_root")
                 .ok_or("missing showcase-root node")?;
             let bounds = ui
@@ -1845,7 +1857,7 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
             height: WINDOW_SIZE[1] as f32,
             scale_factor: 2.0,
         };
-        step_headless(&mut gallery, *id, ui, screen_2x)?;
+        step_headless(gallery, *id, ui, screen_2x)?;
         if let Some(dir) = &dump_dir {
             let path = dir.join("app-dark-2x.png");
             let (stats, missing) = render_png(
@@ -1863,12 +1875,12 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
             eprintln!("dumped {} (draws={})", path.display(), stats.draw_calls);
         }
         // Reset back to 1x for interactive checks.
-        step_headless(&mut gallery, *id, ui, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         // 1. Open & close Export Dialog
         let trigger = find_node_by_key(&ui.tree, ui.root, "dialog_trigger")
             .ok_or("missing dialog-trigger")?;
-        click_node(&mut gallery, *id, ui, trigger, screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
+        click_node(gallery, *id, ui, trigger, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App dialog-trigger did not open modal layer".into());
         }
@@ -1885,12 +1897,12 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
         }
         let cancel =
             find_node_by_key(&ui.tree, ui.root, "dialog_cancel").ok_or("missing dialog-cancel")?;
-        click_node(&mut gallery, *id, ui, cancel, screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
+        click_node(gallery, *id, ui, cancel, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 0 {
             return Err("App dialog-cancel did not close modal layer".into());
         }
-        select_page(&mut gallery, ui, screen, "Craft & Overlays")?;
+        select_page(gallery, ui, screen, "Craft & Overlays")?;
         if let Some(dir) = &dump_dir {
             render_png(
                 &device,
@@ -1904,8 +1916,8 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
         }
         // 2. Open & dismiss Popover
         let trigger = verification::by_label(ui, "Draft details")?;
-        click_node(&mut gallery, *id, ui, trigger, screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
+        click_node(gallery, *id, ui, trigger, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App popover-trigger did not open popover layer".into());
         }
@@ -1920,13 +1932,13 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
                 &dir.join("app-popover-open.png"),
             )?;
         }
-        click_node(&mut gallery, *id, ui, trigger, screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
+        click_node(gallery, *id, ui, trigger, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         // 3. Open & dismiss Menu (verify dark shadow fix!)
         let trigger =
             find_node_by_key(&ui.tree, ui.root, "menu_trigger").ok_or("missing menu-trigger")?;
-        click_node(&mut gallery, *id, ui, trigger, screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
+        click_node(gallery, *id, ui, trigger, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App menu-trigger did not open menu layer".into());
         }
@@ -1941,14 +1953,14 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
                 &dir.join("app-menu-open.png"),
             )?;
         }
-        click_node(&mut gallery, *id, ui, trigger, screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
-        select_page(&mut gallery, ui, screen, "Workspace & Settings")?;
+        click_node(gallery, *id, ui, trigger, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
+        select_page(gallery, ui, screen, "Workspace & Settings")?;
         // 4. Open Select dropdown
         let trigger = find_node_by_key(&ui.tree, ui.root, "select_trigger")
             .ok_or("missing select-trigger")?;
-        click_node(&mut gallery, *id, ui, trigger, screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
+        click_node(gallery, *id, ui, trigger, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("App select-trigger did not open select layer".into());
         }
@@ -1963,21 +1975,16 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
                 &dir.join("app-select-open.png"),
             )?;
         }
-        dispatch_gallery_event(
-            &mut gallery,
-            *id,
-            ui,
-            gallery_key(fret_core::KeyCode::Escape),
-        );
-        step_headless(&mut gallery, *id, ui, screen)?;
-        select_page(&mut gallery, ui, screen, "Craft & Overlays")?;
+        dispatch_gallery_event(gallery, *id, ui, gallery_key(fret_core::KeyCode::Escape));
+        step_headless(gallery, *id, ui, screen)?;
+        select_page(gallery, ui, screen, "Craft & Overlays")?;
         // 5. Toggle Accordion second section ("Metadata")
         let toggles = find_nodes_by_key(&ui.tree, ui.root, "accordion_toggle");
         if toggles.len() < 2 {
             return Err("expected at least 2 accordion toggles".into());
         }
-        click_node(&mut gallery, *id, ui, toggles[1], screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
+        click_node(gallery, *id, ui, toggles[1], screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         if gallery.app.get_local_str(*id, ui, "accordion_expanded") != Some("metadata") {
             return Err("App accordion click did not expand 'metadata'".into());
         }
@@ -1990,7 +1997,7 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
             ] {
                 gallery.app.theme = theme;
                 let _ = ui.tree.set_scroll_offset(scroll, [0.0, 620.0]);
-                step_headless(&mut gallery, *id, ui, screen)?;
+                step_headless(gallery, *id, ui, screen)?;
                 render_png(
                     &device,
                     &queue,
@@ -2003,9 +2010,9 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
             }
             let _ = ui.tree.set_scroll_offset(scroll, [0.0, 0.0]);
             gallery.app.theme = GalleryTheme::Dark;
-            step_headless(&mut gallery, *id, ui, screen)?;
+            step_headless(gallery, *id, ui, screen)?;
         }
-        select_page(&mut gallery, ui, screen, "Data & Collections")?;
+        select_page(gallery, ui, screen, "Data & Collections")?;
         if let Some(dir) = &dump_dir {
             render_png(
                 &device,
@@ -2017,38 +2024,28 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
                 &dir.join("app-data-dark.png"),
             )?;
         }
-        select_page(&mut gallery, ui, screen, "Workspace & Settings")?;
-        verify_staples(&mut gallery, ui, screen)?;
+        select_page(gallery, ui, screen, "Workspace & Settings")?;
+        verify_staples(gallery, ui, screen)?;
     }
-    // Verify Studio interactive controls (AssetTile selection, ColorField swatch, LogConsole clear)
     {
         let (id, ui) = &mut surfaces[1];
-        step_headless(&mut gallery, *id, ui, screen)?;
-        let tiles = find_nodes_by_key(&ui.tree, ui.root, "tile");
-        if tiles.len() < 2 {
-            return Err("expected at least 2 Studio asset tiles".into());
-        }
-        click_node(&mut gallery, *id, ui, tiles[1], screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
-        if gallery.app.get_local_str(*id, ui, "studio_selected_asset") != Some("light") {
-            return Err("Studio AssetTile click did not select 'light'".into());
-        }
+        verify_studio_asset_selection(gallery, *id, ui, screen)?;
     }
     // Verify Dual Coexistence: topbar is immediately clickable (no modal trap) AND modal opens cleanly
     {
         let (id, ui) = &mut surfaces[2];
-        step_headless(&mut gallery, *id, ui, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         let light_btn = verification::by_test_id(ui, "theme-light")?;
-        click_node(&mut gallery, *id, ui, light_btn, screen)?;
+        click_node(gallery, *id, ui, light_btn, screen)?;
         if gallery.app.theme != GalleryTheme::Light {
             return Err("Dual Coexistence topbar theme-light was blocked".into());
         }
         gallery.app.theme = GalleryTheme::Dark;
-        step_headless(&mut gallery, *id, ui, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         let dialog_trigger = find_node_by_key(&ui.tree, ui.root, "dialog_trigger")
             .ok_or("missing dual dialog-trigger")?;
-        click_node(&mut gallery, *id, ui, dialog_trigger, screen)?;
-        step_headless(&mut gallery, *id, ui, screen)?;
+        click_node(gallery, *id, ui, dialog_trigger, screen)?;
+        step_headless(gallery, *id, ui, screen)?;
         if ui.tree.layers().paint_order().count() != 1 {
             return Err("Dual Coexistence dialog-trigger did not open modal".into());
         }
@@ -2063,11 +2060,30 @@ fn run_headless(dump_dir: Option<PathBuf>) -> Result<()> {
                 &dir.join("dual-dialog-open.png"),
             )?;
         }
-        verify_settings(&mut gallery, ui, screen)?;
+        verify_settings(gallery, ui, screen)?;
     }
     println!(
         "GALLERY_HEADLESS_OK (App, Studio, Dual across Dark/Light/High Contrast/RTL; overlays, staples, and Settings)"
     );
+    Ok(())
+}
+
+fn verify_studio_asset_selection(
+    gallery: &mut HeadlessGallery,
+    id: SurfaceId,
+    ui: &mut HostedSurface,
+    screen: UiSurface,
+) -> Result<()> {
+    step_headless(gallery, id, ui, screen)?;
+    let tiles = find_nodes_by_key(&ui.tree, ui.root, "tile");
+    let light_tile = *tiles
+        .get(1)
+        .ok_or("expected at least 2 Studio asset tiles")?;
+    click_node(gallery, id, ui, light_tile, screen)?;
+    step_headless(gallery, id, ui, screen)?;
+    if gallery.app.get_local_str(id, ui, "studio_selected_asset") != Some("light") {
+        return Err("Studio AssetTile click did not select 'light'".into());
+    }
     Ok(())
 }
 
@@ -2088,8 +2104,13 @@ fn main() -> Result<()> {
         }
     }
     if headless {
-        return run_headless(dump_dir);
+        run_headless(dump_dir)
+    } else {
+        run_native()
     }
+}
+
+fn run_native() -> Result<()> {
     let (mut app, mut surfaces) = build_all()?;
     let provider = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(provider.story_sources())?;
@@ -2133,6 +2154,51 @@ mod tests {
     };
 
     #[test]
+    fn gallery_mount_and_paint_fit_on_a_one_mib_stack() -> Result<()> {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let (mut gallery, mut surfaces) =
+                    HeadlessGallery::new().map_err(|error| error.to_string())?;
+                let provider = BuiltinAssetProvider::new();
+                let catalog = StoryCatalog::discover(provider.story_sources())
+                    .map_err(|error| error.to_string())?;
+                let mut stories = mount_story_catalog(&mut gallery.app, &mut surfaces, &catalog)
+                    .map_err(|error| error.to_string())?;
+                for (id, ui) in &mut surfaces {
+                    step_headless(&mut gallery, *id, ui, SCREEN)
+                        .map_err(|error| error.to_string())?;
+                    assert!(!ui.draw_list().commands().is_empty());
+                }
+                for ((id, ui), story) in stories.iter_mut().zip(catalog.iter()) {
+                    let [width, height] = story.header.viewport;
+                    let screen = UiSurface::Offscreen {
+                        width: width as f32,
+                        height: height as f32,
+                        scale_factor: 1.0,
+                    };
+                    step_headless(&mut gallery, *id, ui, screen)
+                        .map_err(|error| error.to_string())?;
+                    assert!(!ui.draw_list().commands().is_empty());
+                }
+                let (id, studio) = &mut surfaces[1];
+                verify_studio_asset_selection(&mut gallery, *id, studio, SCREEN)
+                    .map_err(|error| error.to_string())?;
+                let [(_, primary), (studio_id, studio), (dual_id, dual)] = surfaces;
+                let mut host = HostSession::new(HostConfig::default(), primary);
+                assert!(host.add_tab(studio_id, studio, KeepLifecycle::Keep));
+                assert!(host.add_tab(dual_id, dual, KeepLifecycle::Keep));
+                for (id, ui) in stories {
+                    assert!(host.add_tab(id, ui, KeepLifecycle::Keep));
+                }
+                Ok::<(), String>(())
+            })?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        Ok(())
+    }
+
+    #[test]
     fn headless_font_generics_are_fixed_to_bundled_faces() {
         let mut text = showcase_fonts(true);
         let fonts = text.font_collection_mut();
@@ -2157,6 +2223,9 @@ mod tests {
         assert_eq!(views.len(), 11);
         for ((id, ui), story) in views.iter_mut().zip(catalog.iter()) {
             let mut backgrounds = Vec::new();
+            let mut chrome_backgrounds = Vec::new();
+            let mut palette_backgrounds = Vec::new();
+            let mut coexistence_backgrounds = Vec::new();
             for theme in [
                 GalleryTheme::Dark,
                 GalleryTheme::Light,
@@ -2171,6 +2240,30 @@ mod tests {
                         .ok_or("missing story stage")?
                         .background,
                 );
+                let chrome = verification::required(ui, "showcase_bar")?;
+                chrome_backgrounds.push(
+                    ui.tree
+                        .style(chrome)
+                        .ok_or("missing showcase bar")?
+                        .background,
+                );
+                let palette = verification::required(ui, "command_palette_panel")?;
+                palette_backgrounds.push(
+                    ui.tree
+                        .style(palette)
+                        .ok_or("missing command palette panel")?
+                        .background,
+                );
+                if story.header.id == "coexistence" {
+                    let scroll = ui.tree.children(stage)[0];
+                    let root_col = ui.tree.children(scroll)[0];
+                    coexistence_backgrounds.push(
+                        ui.tree
+                            .style(root_col)
+                            .ok_or("missing coexistence root")?
+                            .background,
+                    );
+                }
                 assert!(!ui.draw_list().commands().is_empty());
                 if story.header.fixture == Some(StoryFixture::StudioWorkspace) {
                     let outline = verification::required(ui, "outline")?;
@@ -2181,6 +2274,14 @@ mod tests {
             }
             assert_ne!(backgrounds[0], backgrounds[1]);
             assert_ne!(backgrounds[0], backgrounds[2]);
+            assert_ne!(chrome_backgrounds[0], chrome_backgrounds[1]);
+            assert_ne!(chrome_backgrounds[0], chrome_backgrounds[2]);
+            assert_ne!(palette_backgrounds[0], palette_backgrounds[1]);
+            assert_ne!(palette_backgrounds[0], palette_backgrounds[2]);
+            if story.header.id == "coexistence" {
+                assert_ne!(coexistence_backgrounds[0], coexistence_backgrounds[1]);
+                assert_ne!(coexistence_backgrounds[0], coexistence_backgrounds[2]);
+            }
         }
 
         let workspace = gallery.app.story_surfaces["showcase.story.app.workspace"];
