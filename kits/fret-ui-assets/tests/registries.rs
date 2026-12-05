@@ -963,6 +963,11 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
         std::iter::successors(tester.tree.parent(exposure), |&id| tester.tree.parent(id))
             .find(|&id| tester.tree.key(id) == Some("property"))
             .unwrap();
+    let studio_row_height = tester.tree.bounds(studio_row).unwrap().height;
+    assert!(
+        studio_row_height > 24.0,
+        "the status line needs room below the editor"
+    );
     let frame = tester.tree.parent(project).unwrap();
     for (color_scheme, app_rgb, studio_rgb) in [
         ("dark", [34, 34, 34], [25, 25, 27]),
@@ -982,7 +987,10 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             color(studio_rgb)
         );
         assert_eq!(tester.tree.bounds(frame).unwrap().height, 32.0);
-        assert_eq!(tester.tree.bounds(studio_row).unwrap().height, 24.0);
+        assert_eq!(
+            tester.tree.bounds(studio_row).unwrap().height,
+            studio_row_height
+        );
         assert_eq!(tester.tree.focused(), Some(project));
         check_a11y_invariants(&tester.snapshot()).unwrap();
     }

@@ -106,9 +106,11 @@ style (.app-combobox-option[data-active="true"]:not(:disabled)) {
 }
 style (.app-combobox-option:active:not(:disabled)) {
     bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-combobox-option:active:not(:disabled, [data-active="true"])) {
     inset-shadow-color: $(border.strong)
     inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
-    @transition(bg, 0.0ms, "linear")
 }
 style (.app-combobox-option:disabled) {
     bg: alpha($(surface.raised), 0)

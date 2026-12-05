@@ -59,6 +59,9 @@ style (.studio-dock-tab:selected:active) {
     bg: $(surface.pressed)
     border-color: $(accent.text)
 }
+style (.studio-dock-tab.unfocused-group:selected:not(:active, :disabled)) {
+    border-color: $(border.strong)
+}
 style (.studio-dock-tab:focus-visible) {
     inset-shadow-color: $(border.focus)
     inset-shadow-spread: 2px
@@ -166,6 +169,7 @@ export template DockTabBar {
     param label: String = "Workspace"
     param tabs: List<DockTab> = []
     param inout active: RowKey?
+    param group_focused: Bool = true
     event close(TabCloseRequest)
     forward root: Props<Layout, Paint, A11y>
     tabs &tabs ...root {
@@ -180,12 +184,12 @@ export template DockTabBar {
                 class: "studio-dock-strip"
                 aria-label: label
                 for tab in (tabs) key (tab.id) {
-                    box &tab @part(tab) {
+                    box &tab @part(tab) @class(unfocused-group, !group_focused) {
                         key: "tab"
                         class: "studio-dock-tab"
                         dirty: tab.dirty == true
                         item-key: tab.id
-                        aria-label: tab.label
+                        aria-label: tab.dirty == true ? f"{tab.label}, unsaved changes" : tab.label
                         focusable: true
                         closable: tab.closable == true
                         disabled: tab.disabled == true
@@ -205,8 +209,8 @@ export template DockTabBar {
                                 class: "studio-dock-dot"
                                 item-key: tab.id
                                 position: "absolute"
-                                inset-start: 6px
-                                inset-top: 9px
+                                inset-start: 50% - 3px
+                                inset-top: 50% - 3px
                             }
                             button &close @part(close) @visual-from(&tab, hover, focus-within) {
                                 key: "close"

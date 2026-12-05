@@ -50,6 +50,7 @@ fn mount(content: &str, official: bool) -> FretTester {
         state maximum: Int = 100
         state extra: Bool = true
         action delegate_open() = "delegate_open"
+        action closed() = "closed"
         action dismissed() = "dismissed"
         template Main {{
             box {{
@@ -452,6 +453,53 @@ fn callback_popover_uses_the_same_trigger_and_dismissal_contract() {
         assert!(ui.take_output().actions.is_empty());
         if dismiss == KeyCode::Tab {
             assert_eq!(ui.tree.focused(), focus);
+        }
+    }
+}
+
+#[test]
+fn dialog_close_and_cancel_emit_close_in_all_delegation_modes() {
+    for (request_dismiss, request_close) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        for button in ["dialog_close", "dialog_cancel"] {
+            let mut ui = mount(
+                &format!(
+                    r#"
+                    Dialog(open <=> shown, show_cancel: true,
+                        request_dismiss: {request_dismiss}, request_close: {request_close}) {{
+                        on close => emit closed()
+                    }}
+                    "#
+                ),
+                true,
+            );
+            set(&mut ui, "shown", UiValue::Bool(true));
+            pump(&mut ui, 180);
+            let id = controller(&ui, "dialog");
+            assert!(ui.base.overlay_state(&ui.tree, id).unwrap().presented);
+            ui.take_output();
+            let position = point(&ui, find(&ui, button));
+            for phase in [
+                PointerPhase::Down(PointerButton::Primary),
+                PointerPhase::Up(PointerButton::Primary),
+            ] {
+                ui.dispatch(phase.at(PointerId::Mouse, position));
+            }
+            pump(&mut ui, 0);
+            assert_eq!(
+                ui.take_output()
+                    .actions
+                    .iter()
+                    .filter(|action| matches!(action, UiAction::Trigger { .. }))
+                    .count(),
+                1,
+                "{button} with request_dismiss={request_dismiss}, request_close={request_close}"
+            );
+            assert_eq!(
+                ui.base.overlay_state(&ui.tree, id).unwrap().presented,
+                request_close || request_dismiss
+            );
         }
     }
 }

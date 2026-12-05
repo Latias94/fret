@@ -62,13 +62,36 @@ paints below skin siblings such as the marquee and scrollbars.
 
 For selection, call `Grid::handle_selection_input` after `UiTree::dispatch` and
 then sync the nodes again. Click replaces the selection, Shift extends it in
-row-major order, and Ctrl or Command toggles it. Arrows move and reveal the active
-item without selecting empty cells or headers; modified arrows can extend the
-range or move only the cursor. The grid root must be focusable for arrow input.
+row-major order, and Ctrl or Command toggles it. Make the grid root focusable so
+Tab can establish the first active item without selecting it. Arrows move by
+occupied item, Home and End go to the current row's edges, and Ctrl+Home and
+Ctrl+End go to the grid's edges. Page Up and Page Down move by the viewport height
+while keeping the preferred column. Space selects the active item and accepts
+the same selection modifiers as a click. During an active typeahead query, plain
+Space adds a space to the query. Shift extends the range during movement and
+Ctrl or Command alone moves only the cursor.
 Hosts with custom routing can call `select_item` and `move_selection` directly.
 `Grid::select_marquee` accepts two content-space points. Add the current
 `scroll_offset` to viewport-local pointer coordinates to include scrolling in
-the gesture. Selection follows item keys through reflow and recycling.
+the gesture. Selection and the logical cursor follow item keys through reflow
+and recycling. When the active item is recycled, its active-descendant relation
+clears until the item returns. Keyboard movement still starts from its logical key.
+
+## Studio virtual AssetGrid
+
+The Studio `AssetGrid(virtual: true)` uses a Base `listbox` (`assets-listbox`)
+as its single collection Tab stop. `AssetTile` provides a keyed option when
+used in the default slot. Supply a unique `asset_key` per tile. Bind `selection`
+or listen to `AssetGrid`'s `select` event to receive keyboard selection as well
+as pointer selection. The standalone `AssetTile` retains its pointer event.
+
+For a host-owned window, leave the default slot empty and call
+`BaseRuntime::set_collection_items` on `assets-listbox` with the full ordered
+model. `BaseRuntime::reconcile_collection_window` binds a `VirtualRowPool` to
+`assets-content`. Use `assets-scroll` for the physical scroll offset and
+consume the collection's `pending_focus_index` to reveal a requested offscreen
+option before supplying the next window. This publishes full-model set size and
+positions on resident options instead of numbering just the current slice.
 
 Use `allows_drop_from` in `UiTree::dispatch` via `DispatchOptions::drop_allowed`, alongside any
 application policy. A host can carry a `DragSession` to another tree with

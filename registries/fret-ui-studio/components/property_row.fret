@@ -20,6 +20,9 @@ layer components {
         min-height: $(density.row)
         padding-y: $(space.xs) / 2
     }
+    style (.studio-property-row.with-details) {
+        flex-wrap: "wrap"
+    }
     style (.studio-property-label-column) {
         align-self: "stretch"
         flex-shrink: 0
@@ -45,15 +48,28 @@ layer components {
         flex-grow: 1
         align-items: "center"
     }
-    style (.studio-property-reason) {
+    style (.studio-property-details) {
+        width: 100%
         min-width: 0px
-        max-width: 24%
+        flex-wrap: "wrap"
+        align-items: "start"
+        row-gap: $(space.xs)
+        column-gap: $(space.sm)
+        padding-start: $(space.sm)
+    }
+    style (.studio-property-status, .studio-property-reason) {
+        min-width: 0px
+        max-width: 100%
         font-family: $(font.ui)
         font-size: $(font.size-sm)
-        text-box-trim: "cap-alphabetic"
         color: $(text.muted)
+    }
+    style (.studio-property-status) {
         wrap: false
-        text-overflow: "ellipsis"
+    }
+    style (.studio-property-reason) {
+        white-space: "pre-wrap"
+        overflow-wrap: "anywhere"
     }
     export style (.studio-property-action) {
         width: 18px
@@ -428,12 +444,14 @@ export template PropertyRow {
     event copy()
     forward root: Props<Layout, Paint, A11y>
     let driven: Bool = match (keyframe_state) { driven => true, _ => false }
+    let animated: Bool = match (keyframe_state) { keyed | animated => true, _ => false }
+    let has_details: Bool = mixed || driven || animated || reason != ""
     let keyframe_action: String = match (keyframe_state) {
         driven => "Driven",
         keyed => "Remove keyframe for",
         _ => "Add keyframe for",
     }
-    box &property @part(property) @class(reflow, reflow) ...root {
+    box &property @part(property) @class(reflow, reflow || has_details) @class(with-details, has_details) ...root {
         key: "property"
         class: "studio-property-row"
         disabled: disabled
@@ -534,14 +552,6 @@ export template PropertyRow {
                         pointer-filter: "ignore-tree"
                     }
                 }
-                if (mixed == true) {
-                    text &mixed @part(mixed) {
-                        key: "mixed"
-                        value: "—"
-                        class: "studio-property-reason"
-                        aria-label: "Mixed values"
-                    }
-                }
             }
             box {
                 width: 18px
@@ -582,15 +592,34 @@ export template PropertyRow {
                 }
             }
         }
-        if (reason != "") {
-            text &property_reason @part(reason) {
-                class: "studio-property-reason"
-                value: reason
-                position: "absolute"
-                width: 0px
-                height: 0px
-                clip-children: true
-                pointer-filter: "ignore-tree"
+        if (has_details) {
+            row {
+                class: "studio-property-details"
+                if (mixed) {
+                    text &mixed @part(mixed) {
+                        key: "mixed"
+                        class: "studio-property-status"
+                        value: "Mixed"
+                        role: "status"
+                        aria-label: f"{label}: Mixed values"
+                    }
+                }
+                if (driven || animated) {
+                    text &animation_status {
+                        key: "animation-status"
+                        class: "studio-property-status"
+                        value: driven ? "Driven" : "Animated"
+                        role: "status"
+                        aria-label: driven ? f"{label}: Driven" : f"{label}: Animated"
+                    }
+                }
+                if (reason != "") {
+                    text &property_reason @part(reason) {
+                        class: "studio-property-reason"
+                        value: reason
+                        selectable: true
+                    }
+                }
             }
         }
     }

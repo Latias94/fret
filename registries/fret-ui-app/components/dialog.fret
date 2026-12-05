@@ -127,9 +127,7 @@ export template Dialog {
                             key: "dialog_close"
                             class: "app-button app-button-text app-button-variant-ghost app-button-size-xs app-dialog-icon-close"
                             aria-label: "Close"
-                            on click => {
-                                if (request_close || !request_dismiss) { emit self::close() }
-                            }
+                            on click => emit self::close()
                             icons::Icon(path: $(icons::icon.close), size: 14, color: $(text.secondary)) {
                                 root {
                                     pointer-filter: "ignore-tree"
@@ -154,9 +152,7 @@ export template Dialog {
                         cancel_label: cancel_label, confirm_label: confirm_label,
                         show_cancel: show_cancel, show_confirm: show_confirm,
                     ) export @part(footer = footer, styles: [paint]) {
-                        on close => {
-                            if (request_close || !request_dismiss) { emit self::close() }
-                        }
+                        on close => emit self::close()
                         on confirm => emit self::confirm()
                         slot footer(relay: true)
                     }

@@ -183,14 +183,13 @@ layer components {
     style (.studio-console-detail) {
         grid-row: 2
         grid-column: "3 / 5"
-        height: 16px
         min-width: 0px
         font-family: $(font.ui)
         font-size: $(font.size-sm)
-        text-box-trim: "cap-alphabetic"
+        line-height: 16px
         color: $(text.secondary)
-        wrap: false
-        text-overflow: "ellipsis"
+        white-space: "pre-wrap"
+        overflow-wrap: "anywhere"
     }
 }
 export struct LogSeverityCount {
@@ -279,7 +278,8 @@ export template LogRow {
                 key: "detail"
                 class: "studio-console-detail"
                 value: entry.detail ?? detail
-                display:(entry.detail ?? detail) != "" ? "flex" : "none"
+                selectable: true
+                display: (entry.detail ?? detail) != "" ? "flex" : "none"
             }
         }
     }

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, ops::Range};
 
-use fret_base::{ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
+use fret_base::{ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
 use serde::{Deserialize, Serialize};
 
 use crate::{ColumnKey, TableError, finite};
@@ -139,6 +139,32 @@ impl Columns {
 
     pub fn keys(&self, range: Range<usize>) -> impl Iterator<Item = &ColumnKey> {
         self.order[range].iter().map(|&i| &self.defs[i].key)
+    }
+
+    pub fn adjacent(&self, rank: usize, forward: bool) -> &ColumnKey {
+        let index = if forward {
+            (rank + 1).min(self.order.len() - 1)
+        } else {
+            rank.saturating_sub(1)
+        };
+        &self.defs[self.order[index]].key
+    }
+
+    pub fn reveal(&self, key: &str, scroll: f64, viewport: f64) -> f64 {
+        let Some(rank) = self
+            .rank(key)
+            .filter(|&rank| (self.left_count..self.center_end).contains(&rank))
+        else {
+            return scroll;
+        };
+        self.center
+            .scroll_to_index(
+                rank - self.left_count,
+                ScrollAlign::Nearest,
+                scroll,
+                (viewport - self.left_width - self.right_width).max(0.0),
+            )
+            .unwrap_or(scroll)
     }
 
     pub fn set_visible(&mut self, key: &str, visible: bool) -> bool {

@@ -35,7 +35,7 @@ style (.app-scroll-area-track.horizontal) {
     height: 8px
 }
 style (.app-scroll-area-track:hover) {
-    bg: $(border.subtle)
+    bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(slider.track) : $(border.subtle)
 }
 style (.app-scroll-area-thumb) {
     hit-slop: 8px
@@ -70,7 +70,8 @@ export template ScrollArea {
         class: "app-scroll-area"
         min-thumb-length: 18
         visibility: visibility
-        scroll_view &scroll_area_viewport export @part(viewport) @part(viewport) @fact(padding-size, content_padding) {
+        scroll_view &scroll_area_viewport export @part(viewport) @fact(padding-size, content_padding) {
+            part: "viewport"
             key: "scroll_area_viewport"
             class: "app-scroll-area-viewport"
             focusable: orientation == "both"
@@ -81,20 +82,24 @@ export template ScrollArea {
             slot default
         }
         if (orientation != "horizontal") {
-            box &scroll_area_track export @part(vertical-track) @part(vertical-track) {
+            box &scroll_area_track export @part(vertical-track) {
+                part: "vertical-track"
                 key: "scroll_area_track"
                 class: "app-scroll-area-track vertical"
-                box &scroll_area_thumb export @part(vertical-thumb) @part(vertical-thumb) {
+                box &scroll_area_thumb export @part(vertical-thumb) {
+                    part: "vertical-thumb"
                     class: "app-scroll-area-thumb"
                     aria-label: label
                 }
             }
         }
         if (orientation != "vertical") {
-            box &scroll_area_horizontal_track export @part(horizontal-track) @part(horizontal-track) {
+            box &scroll_area_horizontal_track export @part(horizontal-track) {
+                part: "horizontal-track"
                 key: "scroll_area_horizontal_track"
                 class: "app-scroll-area-track horizontal"
-                box &scroll_area_horizontal_thumb export @part(horizontal-thumb) @part(horizontal-thumb) {
+                box &scroll_area_horizontal_thumb export @part(horizontal-thumb) {
+                    part: "horizontal-thumb"
                     class: "app-scroll-area-thumb"
                     aria-label: label
                 }

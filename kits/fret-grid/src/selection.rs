@@ -25,8 +25,8 @@ impl Grid {
         self.desired_columns.clear();
     }
 
-    /// Routes a click or arrow after core dispatch. Make the grid root focusable to receive
-    /// arrows. Call `sync_nodes` again to publish selection and realize newly revealed items.
+    /// Routes selection and navigation after core dispatch. Make the grid root focusable
+    /// for keyboard input and call `sync_nodes` again to publish the updated active item.
     pub fn handle_selection_input(
         &mut self,
         tree: &UiTree,
@@ -36,6 +36,9 @@ impl Grid {
         let Some(parent) = self.slot_parent_in(tree) else {
             return false;
         };
+        if response.suppressed || response.ime_owned {
+            return false;
+        }
         match event {
             InputEvent::PointerUp {
                 button: PointerButton::Primary,
@@ -54,6 +57,21 @@ impl Grid {
                 self.cancel_focus(SeatId::PRIMARY);
             }
             InputEvent::KeyDown { stroke, .. }
+                if stroke.key == KeyCode::Tab
+                    && !stroke.modifiers.shortcut()
+                    && response.target == Some(parent)
+                    && self.selection_cursor.is_none() =>
+            {
+                let Some(item) = self.first_item() else {
+                    return false;
+                };
+                let key = item.key.clone();
+                if let Some(cell) = self.cell_of(&key) {
+                    self.reveal_cell(cell);
+                }
+                self.set_cursor_for_seat(SeatId::PRIMARY, key);
+            }
+            InputEvent::KeyDown { stroke, .. }
                 if !response.consumed
                     && matches!(stroke.key, KeyCode::GamepadL1 | KeyCode::GamepadR1)
                     && tree.focused_for_seat(SeatId::PRIMARY).is_some_and(|node| {
@@ -68,12 +86,14 @@ impl Grid {
                 self.cancel_focus(SeatId::PRIMARY);
                 let _ = self.reorder_selection(SeatId::PRIMARY, direction);
             }
-            InputEvent::KeyDown { stroke, .. }
+            InputEvent::KeyDown { stroke, repeat }
                 if tree.input_control_key() == Some(parent)
-                    || (response.target == Some(parent)
-                        && !response.consumed
+                    || (!response.consumed
                         && !stroke.modifiers.alt
-                        && (stroke.modifiers.ctrl || stroke.modifiers.meta)) =>
+                        && (stroke.modifiers.ctrl || stroke.modifiers.meta)
+                        && response.target.is_some_and(|node| {
+                            node == parent || self.resident_item(tree, node).is_some()
+                        })) =>
             {
                 let seat = SeatId::PRIMARY;
                 self.cancel_focus(seat);
@@ -83,6 +103,56 @@ impl Grid {
                     }
                     KeyCode::Arrow(direction) => {
                         self.move_for_seat(seat, direction, stroke.modifiers);
+                    }
+                    KeyCode::Home | KeyCode::End => {
+                        let end = stroke.key == KeyCode::End;
+                        let whole_grid = stroke.modifiers.ctrl || stroke.modifiers.meta;
+                        let target = if whole_grid {
+                            self.grid_edge(end)
+                        } else {
+                            self.cursor_for_seat(seat)
+                                .or_else(|| self.first_item().map(|item| &item.key))
+                                .and_then(|key| self.row_edge(key, end))
+                        };
+                        if let Some(key) = target.map(|item| item.key.clone()) {
+                            self.move_to_item(seat, key, stroke.modifiers, None);
+                        }
+                    }
+                    KeyCode::PageUp | KeyCode::PageDown => {
+                        let desired = self.desired_columns.get(&seat).copied();
+                        let target = match self.cursor_for_seat(seat) {
+                            Some(key) => {
+                                self.page_item(key, stroke.key == KeyCode::PageDown, desired)
+                            }
+                            None => self.first_item(),
+                        };
+                        if let Some(key) = target.map(|item| item.key.clone()) {
+                            self.move_to_item(seat, key, stroke.modifiers, desired);
+                        }
+                    }
+                    KeyCode::Space => {
+                        if !repeat {
+                            if !stroke.modifiers.shortcut()
+                                && !stroke.modifiers.shift
+                                && self.handle_typeahead(tree, event, response, parent)
+                            {
+                                return true;
+                            }
+                            let key = self
+                                .cursor_for_seat(seat)
+                                .or_else(|| self.first_item().map(|item| &item.key))
+                                .cloned();
+                            if let Some(key) = key {
+                                let desired = self.desired_columns.get(&seat).copied();
+                                self.select_for_seat(seat, &key, stroke.modifiers);
+                                if let Some(column) = desired {
+                                    self.desired_columns.insert(seat, column);
+                                }
+                                if let Some(cell) = self.cell_of(&key) {
+                                    self.reveal_cell(cell);
+                                }
+                            }
+                        }
                     }
                     _ if stroke.primary_letter_for(tree.shortcut_platform(), b'a') => {
                         let cursor = self
@@ -181,10 +251,30 @@ impl Grid {
     ) -> Option<&RowKey> {
         let desired = self.desired_columns.get(&seat).copied();
         let next = match self.cursor_for_seat(seat) {
-            Some(current) => self.neighbor(current, direction, desired),
+            Some(current) => match self.neighbor(current, direction, desired) {
+                Some(next) => Some(next),
+                None => {
+                    if let Some(cell) = self.cell_of(current) {
+                        self.reveal_cell(cell);
+                    }
+                    return None;
+                }
+            },
             None => self.first_item(),
         }?;
         let key = next.key.clone();
+        let desired =
+            desired.filter(|_| matches!(direction, NavDirection::Up | NavDirection::Down));
+        self.move_to_item(seat, key, modifiers, desired)
+    }
+
+    fn move_to_item(
+        &mut self,
+        seat: SeatId,
+        key: RowKey,
+        modifiers: Modifiers,
+        desired: Option<usize>,
+    ) -> Option<&RowKey> {
         let cell = self.cell_of(&key)?;
         if !modifiers.shift && (modifiers.ctrl || modifiers.meta) {
             self.set_cursor_for_seat(seat, key);
@@ -197,9 +287,7 @@ impl Grid {
             }
             self.select_for_seat(seat, &key, modifiers);
         }
-        if matches!(direction, NavDirection::Up | NavDirection::Down)
-            && let Some(column) = desired
-        {
+        if let Some(column) = desired {
             self.desired_columns.insert(seat, column);
         }
         self.reveal_cell(cell);
@@ -207,11 +295,89 @@ impl Grid {
     }
 
     fn first_item(&self) -> Option<&GridItem> {
+        self.grid_edge(false)
+    }
+
+    fn grid_edge(&self, end: bool) -> Option<&GridItem> {
         match &self.data {
+            Data::Flow { sections, .. } if end => sections
+                .iter()
+                .rev()
+                .find_map(|section| section.items.last()),
             Data::Flow { sections, .. } => {
                 sections.iter().find_map(|section| section.items.first())
             }
+            Data::Matrix(cells) if end => cells.last_key_value().map(|(_, item)| item),
             Data::Matrix(cells) => cells.first_key_value().map(|(_, item)| item),
+        }
+    }
+
+    fn row_edge(&self, key: &RowKey, end: bool) -> Option<&GridItem> {
+        let cell = self.cell_of(key)?;
+        match &self.data {
+            Data::Flow { sections, .. } => {
+                let Band::Items(items) = self.geometry.band(sections, cell.row)? else {
+                    return None;
+                };
+                if end { items.last() } else { items.first() }
+            }
+            Data::Matrix(cells) => {
+                let mut row = cells.range(Cell::new(cell.row, 0)..Cell::new(cell.row + 1, 0));
+                if end { row.next_back() } else { row.next() }.map(|(_, item)| item)
+            }
+        }
+    }
+
+    fn page_item(&self, key: &RowKey, down: bool, desired: Option<usize>) -> Option<&GridItem> {
+        let cell = self.cell_of(key)?;
+        let rows = &self.geometry.axes[1];
+        let page = self.viewport[1] - self.sticky_inset(cell.row);
+        let start = rows.prefix(cell.row);
+        let target = if down {
+            rows.lookup(start + page).max(cell.row + 1)
+        } else {
+            rows.lookup((start - page).max(0.0))
+                .min(cell.row.checked_sub(1)?)
+        };
+        let column = desired.unwrap_or(cell.column);
+        match &self.data {
+            Data::Flow { sections, .. } => {
+                let item_at_row = |row| match self.geometry.band(sections, row)? {
+                    Band::Items(items) => items.get(column.min(items.len().checked_sub(1)?)),
+                    Band::Header(_) => None,
+                };
+                if down {
+                    (target..rows.len())
+                        .chain((cell.row + 1..target).rev())
+                        .find_map(item_at_row)
+                } else {
+                    (0..=target)
+                        .rev()
+                        .chain(target + 1..cell.row)
+                        .find_map(item_at_row)
+                }
+            }
+            Data::Matrix(cells) => {
+                let row = if down {
+                    cells.range(Cell::new(target, 0)..).next().or_else(|| {
+                        cells
+                            .range(Cell::new(cell.row + 1, 0)..Cell::new(target, 0))
+                            .next_back()
+                    })
+                } else {
+                    cells
+                        .range(..Cell::new(target + 1, 0))
+                        .next_back()
+                        .or_else(|| {
+                            cells
+                                .range(Cell::new(target + 1, 0)..Cell::new(cell.row, 0))
+                                .next()
+                        })
+                }?
+                .0
+                .row;
+                matrix_item_in_column(cells, row, column)
+            }
         }
     }
 
@@ -234,15 +400,7 @@ impl Grid {
 
     pub(super) fn reveal_cell(&mut self, cell: Cell) {
         let [width, height] = self.viewport;
-        let inset = self
-            .geometry
-            .flow()
-            .filter(|rows| {
-                self.options.sticky_headers
-                    && rows.header_height < height
-                    && rows.has_header_before(cell.row)
-            })
-            .map_or(0.0, |rows| rows.header_height);
+        let inset = self.sticky_inset(cell.row);
         let [columns, rows] = &self.geometry.axes;
         if let (Some(left), Some(top)) = (
             columns.reveal(cell.column, self.scroll[0], width),
@@ -250,6 +408,17 @@ impl Grid {
         ) {
             self.scroll_to([left, top - inset]);
         }
+    }
+
+    fn sticky_inset(&self, row: usize) -> f64 {
+        self.geometry
+            .flow()
+            .filter(|rows| {
+                self.options.sticky_headers
+                    && rows.header_height < self.viewport[1]
+                    && rows.has_header_before(row)
+            })
+            .map_or(0.0, |rows| rows.header_height)
     }
 
     fn handle_typeahead(
@@ -486,15 +655,22 @@ fn matrix_neighbor(
         NavDirection::Down => cells.range(end..).next()?.0.row,
         _ => return None,
     };
+    matrix_item_in_column(cells, row, desired.unwrap_or(cell.column))
+}
+
+fn matrix_item_in_column(
+    cells: &BTreeMap<Cell, GridItem>,
+    row: usize,
+    column: usize,
+) -> Option<&GridItem> {
     let start = Cell::new(row, 0);
-    let desired = desired.unwrap_or(cell.column);
-    let middle = Cell::new(row, desired);
+    let middle = Cell::new(row, column);
     let end = Cell::new(row + 1, 0);
     cells
         .range(start..middle)
         .next_back()
         .into_iter()
         .chain(cells.range(middle..end).next())
-        .min_by_key(|(candidate, _)| candidate.column.abs_diff(desired))
+        .min_by_key(|(candidate, _)| candidate.column.abs_diff(column))
         .map(|(_, item)| item)
 }
