@@ -14,8 +14,8 @@ use fret_core::text::{
 };
 use fret_core::{
     ChangeSource, CommitPolicy, DirtyFlags, EditPhase, InputEvent, NavDirection, NodeId, NodeKind,
-    NodeStyle, PathId, PointerButton, PointerId, Transform2d, TreeError, TreeId, UiAction, UiTree,
-    UiValue, WriteBinding,
+    NodeStyle, PathId, PointerButton, PointerId, Transform2d, TreeId, UiAction, UiTree, UiValue,
+    WriteBinding,
 };
 use fret_render::{Color, DrawCmd, DrawList, Rect};
 
@@ -829,11 +829,6 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         tree.text_for_range_utf16(id, fret_core::Utf16Range::new(0, 6)),
         Some("漢你好😀字")
     );
-    assert_eq!(
-        tree.node_mut(id)
-            .and_then(|mut node| node.set_text("external")),
-        Err(TreeError::TextComposing)
-    );
     assert!(!tree.replace_text_in_range_utf16(
         id,
         id,
@@ -844,10 +839,11 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
     assert!(
         !tree
             .node_mut(id)
-            .is_ok_and(|mut node| node.apply_property("value", &UiValue::Str("update".into())))
+            .is_ok_and(|mut node| node.apply_property("value", &UiValue::Str("漢😀字".into())))
     );
     assert!(tree.drain_actions().next().is_none());
 
+    let epoch = tree.text_ime_epoch(id).unwrap();
     key(&mut tree, id, KeyCode::Escape, Modifiers::default());
     assert_eq!(tree.marked_range_utf16(id), None);
     assert_eq!(
@@ -856,6 +852,7 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
     );
     assert_eq!(tree.copy_selection(id), Some("😀"));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "漢😀字");
+    assert!(tree.text_ime_epoch(id).unwrap() > epoch);
     assert!(tree.wants_keyboard(id));
     assert!(tree.drain_actions().next().is_none());
 
@@ -875,6 +872,125 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
         matches!(actions.as_slice(), [UiAction::SetPath { source, path,
         mode: fret_core::EditMode::Absolute(value), phase: EditPhase::Commit, source_kind: ChangeSource::Keyboard,
         seat: SeatId::PRIMARY, surface, channel: None, .. }] if *source == id && *surface == tree.surface_origin(id) && *path == binding.path && value.as_str() == Some("漢北京字"))
+    );
+}
+
+#[test]
+fn external_edit_replaces_preedit_without_leaving_stale_utf16_ranges_or_rollback() {
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "abc");
+    assert!(tree.set_text_selection_utf16(id, [1, 2]));
+    let epoch = tree.text_ime_epoch(id).unwrap();
+    assert!(
+        tree.dispatch(
+            id,
+            InputEvent::ImePreedit {
+                text: "長い仮名".into(),
+                selection_utf16: None
+            },
+            Default::default(),
+        )
+        .consumed
+    );
+    tree.node_mut(id)
+        .and_then(|mut node| node.set_text("éz"))
+        .unwrap();
+    assert!(tree.text_ime_epoch(id).unwrap() > epoch);
+    assert_eq!(
+        tree.ime_query(id, &mut TextLayoutCache::new())
+            .unwrap()
+            .marked_range_utf16,
+        None
+    );
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(0, 1))
+    );
+    assert!(
+        !tree
+            .dispatch(id, InputEvent::TextCommit("遅".into()), Default::default(),)
+            .consumed
+    );
+    assert!(tree.paste_text(id, "new", ChangeSource::Keyboard));
+    key(&mut tree, id, KeyCode::Escape, Modifiers::default());
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "éz");
+}
+
+#[test]
+fn external_formatting_preserves_selection_and_retires_a_commit_after_empty_preedit() {
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "abcde");
+    tree.set_write_bindings(
+        id,
+        &[(
+            "value".into(),
+            WriteBinding {
+                path: PathId(7),
+                commit: CommitPolicy::Change,
+            },
+        )],
+    );
+    assert!(tree.set_text_selection_utf16(id, [4, 2]));
+    for text in ["仮名", ""] {
+        assert!(
+            tree.dispatch(
+                id,
+                InputEvent::ImePreedit {
+                    text: text.into(),
+                    selection_utf16: None
+                },
+                Default::default(),
+            )
+            .consumed
+        );
+    }
+    let epoch = tree.text_ime_epoch(id).unwrap();
+    for changed in [true, false] {
+        assert_eq!(
+            tree.node_mut(id)
+                .unwrap()
+                .apply_property("value", &UiValue::from("ABCDE")),
+            changed
+        );
+        assert_eq!(tree.text_edit(id).unwrap().caret_utf16(), 2);
+        assert_eq!(tree.copy_selection(id), Some("CD"));
+    }
+    assert_eq!(tree.text_ime_epoch(id), Some(epoch + 1));
+    assert!(
+        !tree
+            .dispatch(id, InputEvent::TextCommit("遅".into()), Default::default())
+            .consumed
+    );
+    tree.resume_text_ime(id, id);
+    assert!(
+        tree.dispatch(id, InputEvent::TextCommit("新".into()), Default::default())
+            .consumed
+    );
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "AB新E");
+}
+
+#[test]
+fn horizontal_navigation_uses_the_rtl_paragraph_before_layout() {
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "אבג");
+    assert!(tree.set_text_selection_utf16(id, [1; 2]));
+    key(
+        &mut tree,
+        id,
+        KeyCode::Arrow(NavDirection::Left),
+        Modifiers::default(),
+    );
+    assert_eq!(tree.text_edit(id).unwrap().caret_utf16(), 2);
+    assert!(tree.set_text_selection_utf16(id, [0, 2]));
+    key(
+        &mut tree,
+        id,
+        KeyCode::Arrow(NavDirection::Right),
+        Modifiers::default(),
+    );
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(0, 0))
     );
 }
 

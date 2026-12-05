@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use accesskit_winit::Adapter;
 use fret_core::{
-    CursorIcon, ImePurpose, ImeQuery, LockOwner, SurfaceMapping, UiScalePolicy, UiScaleSnap,
-    layout::Edges,
+    CursorIcon, ImePurpose, ImeQuery, InputEvent, KeyCode, LockOwner, NodeId, SeatId,
+    SurfaceMapping, TreeId, UiScalePolicy, UiScaleSnap, behaviors::Interaction, layout::Edges,
+    semantics::SemanticsFlags,
 };
 use fret_data::frame::SurfaceFrameInput;
 use fret_render::{Color, ColorTransfer, UiSurface};
@@ -21,7 +22,9 @@ use winit::window::{CursorGrabMode, ImePurpose as WinitIme, Theme, Window, Windo
 use super::cpu::WindowCpu;
 use super::files::FileDrag;
 use super::gpu::gpu_error;
-use super::input::{TouchPositions, TrackpadHandoff, cursor_icon, ime_input};
+use super::input::{
+    TouchPositions, TrackpadHandoff, cursor_icon, ime_input, native_ime_consumes_terminating_key,
+};
 use super::key::input_modifiers;
 use super::popup::{InTreePopups, PopupWindow};
 #[cfg(feature = "backend-cpu")]
@@ -284,14 +287,100 @@ enum ImeUpdate {
     CursorArea([f64; 4]),
 }
 
-type ImeTarget = (SurfaceId, fret_core::TreeId, fret_core::NodeId);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImeTarget {
+    surface: SurfaceId,
+    tree: TreeId,
+    node: NodeId,
+    identity: u64,
+    focus_revision: u64,
+    epoch: u64,
+}
 
-#[derive(Default, PartialEq)]
+impl ImeTarget {
+    fn current(surface: SurfaceId, ui: &HostedSurface) -> Option<Self> {
+        let tree = &ui.tree;
+        let node = tree.focused()?;
+        if !tree.window_has_focus(ui.root)
+            || !tree.is_text_editing(node)
+            || !tree.can_interact_in(ui.root, node, Interaction::Edit)
+            || tree
+                .text_edit(node)?
+                .config()
+                .is_some_and(|config| config.ime_purpose == ImePurpose::Password)
+            || tree.semantic_flags(node).contains(SemanticsFlags::SECRET)
+        {
+            return None;
+        }
+        Some(Self {
+            surface,
+            tree: tree.id(),
+            node,
+            identity: tree.semantics_id(node),
+            focus_revision: tree.focus_revision_for_seat(SeatId::PRIMARY),
+            epoch: tree.text_ime_epoch(node)?,
+        })
+    }
+}
+
+#[derive(Default, Clone, Copy)]
 enum ImeEventState {
     #[default]
     AwaitingEnable,
     Active,
-    Interrupted,
+    Disabled {
+        allow_commit: bool,
+        needs_reenable: bool,
+    },
+}
+
+#[derive(Default)]
+struct ImeEscape {
+    ending: Option<(ImeTarget, Instant)>,
+    held: bool,
+}
+
+impl ImeEscape {
+    const HANDOFF: Duration = Duration::from_millis(120);
+
+    fn observe(&mut self, target: ImeTarget, ime: &Ime, marked: bool, now: Instant, os: &str) {
+        if native_ime_consumes_terminating_key(os, ime)
+            || matches!(ime, Ime::Disabled)
+            || matches!(ime, Ime::Preedit(text, _) if !text.is_empty())
+        {
+            self.ending = None;
+        } else if marked && matches!(ime, Ime::Preedit(..) | Ime::Commit(_)) {
+            self.ending = Some((target, now + Self::HANDOFF));
+        }
+    }
+
+    fn consume(
+        &mut self,
+        target: Option<ImeTarget>,
+        event: &InputEvent,
+        pending_commit: bool,
+        now: Instant,
+    ) -> bool {
+        match event {
+            InputEvent::KeyUp { stroke } if stroke.key == KeyCode::Escape => {
+                std::mem::take(&mut self.held)
+            }
+            InputEvent::KeyDown { stroke, repeat } => {
+                let ending = self.ending.take();
+                if stroke.key != KeyCode::Escape || stroke.modifiers.shortcut() {
+                    return false;
+                }
+                if *repeat {
+                    return self.held;
+                }
+                self.held = ending.is_some_and(|(owner, deadline)| {
+                    target == Some(owner) && (pending_commit || now < deadline)
+                });
+                self.held
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -301,6 +390,7 @@ struct ImeCache {
     target: Option<ImeTarget>,
     last_ime_purpose: WinitIme,
     last_sent_ime_area: Option<[f64; 4]>,
+    escape: ImeEscape,
 }
 
 impl ImeCache {
@@ -311,8 +401,13 @@ impl ImeCache {
         mapping: SurfaceMapping,
         mut send: impl FnMut(ImeUpdate),
     ) {
+        let target = target.filter(|_| {
+            query
+                .as_ref()
+                .is_some_and(|query| query.purpose != ImePurpose::Password)
+        });
         if self.target != target {
-            self.sync_for_window(None, mapping, &mut send);
+            self.sync(None, 1.0, &mut send);
             self.target = target;
         }
         self.sync_for_window(query, mapping, send);
@@ -332,35 +427,43 @@ impl ImeCache {
     }
 
     fn sync(&mut self, query: Option<ImeQuery>, zoom: f64, mut send: impl FnMut(ImeUpdate)) {
-        let Some(query) = query else {
+        let purpose = query.as_ref().map(|query| match query.purpose {
+            ImePurpose::Password => WinitIme::Password,
+            _ => WinitIme::Normal,
+        });
+        if purpose != Some(WinitIme::Normal) {
             self.events = ImeEventState::AwaitingEnable;
+            self.escape.ending = None;
             if std::mem::take(&mut self.last_ime_allowed) {
                 send(ImeUpdate::Allowed(false));
             }
             self.invalidate_cursor_area();
-            return;
-        };
-        let purpose = match query.purpose {
-            ImePurpose::Password => WinitIme::Password,
-            ImePurpose::Normal
-            | ImePurpose::Number
-            | ImePurpose::Decimal
-            | ImePurpose::Email
-            | ImePurpose::Url
-            | ImePurpose::Phone
-            | ImePurpose::Search => WinitIme::Normal,
-        };
-        if self.last_ime_purpose != purpose {
+        }
+        if let Some(purpose) = purpose.filter(|&purpose| self.last_ime_purpose != purpose) {
             send(ImeUpdate::Purpose(purpose));
             self.last_ime_purpose = purpose;
         }
-        if !self.last_ime_allowed {
+        let Some(query) = query.filter(|query| query.purpose != ImePurpose::Password) else {
+            return;
+        };
+        let reopen = if let ImeEventState::Disabled { needs_reenable, .. } = &mut self.events {
+            std::mem::take(needs_reenable)
+        } else {
+            false
+        };
+        if reopen || !self.last_ime_allowed {
             send(ImeUpdate::Allowed(true));
             self.last_ime_allowed = true;
         }
         let rect = query.cursor_area;
-        let area = [rect.x, rect.y, rect.width, rect.height].map(|value| f64::from(value) * zoom);
-        if self.last_sent_ime_area != Some(area) {
+        let mut area =
+            [rect.x, rect.y, rect.width, rect.height].map(|value| f64::from(value) * zoom);
+        area[3] = area[3].max(zoom);
+        if self.last_sent_ime_area.is_none_or(|last| {
+            last.into_iter()
+                .zip(area)
+                .any(|(before, after)| (before - after).abs() >= zoom)
+        }) {
             send(ImeUpdate::CursorArea(area));
             self.last_sent_ime_area = Some(area);
         }
@@ -374,22 +477,62 @@ impl ImeCache {
         if !self.last_ime_allowed {
             return false;
         }
-        match event {
-            Ime::Enabled => {
-                self.events = ImeEventState::Active;
-                false
+        let next = match (self.events, event) {
+            (_, Ime::Enabled)
+            | (ImeEventState::Active, Ime::Preedit(..) | Ime::Commit(_))
+            | (
+                ImeEventState::Disabled {
+                    allow_commit: true, ..
+                },
+                Ime::Commit(_),
+            ) => ImeEventState::Active,
+            (ImeEventState::Disabled { .. }, Ime::Preedit(text, _)) if !text.is_empty() => {
+                ImeEventState::Active
             }
-            Ime::Disabled if self.events == ImeEventState::Active => {
-                // Kotoeri can send more composition events for this target without re-enabling.
-                self.events = ImeEventState::Interrupted;
-                true
-            }
-            Ime::Preedit(..) | Ime::Commit(_) if self.events != ImeEventState::AwaitingEnable => {
-                self.events = ImeEventState::Active;
-                true
-            }
-            _ => false,
+            (ImeEventState::Active, Ime::Disabled) => ImeEventState::Disabled {
+                allow_commit: true,
+                needs_reenable: true,
+            },
+            _ => return false,
+        };
+        self.events = next;
+        true
+    }
+
+    fn native_disabled(&mut self, target: ImeTarget) {
+        if self
+            .target
+            .is_some_and(|previous| previous.epoch != target.epoch)
+            && let ImeEventState::Disabled { allow_commit, .. } = &mut self.events
+        {
+            *allow_commit = false;
         }
+        self.target = Some(target);
+        self.invalidate_cursor_area();
+    }
+
+    fn owns_key(
+        &mut self,
+        surface: SurfaceId,
+        ui: &mut HostedSurface,
+        event: &InputEvent,
+        now: Instant,
+    ) -> bool {
+        let target = self
+            .escape
+            .ending
+            .and_then(|_| ImeTarget::current(surface, ui));
+        let pending_commit = target.is_some_and(|target| ui.tree.text_commit_is_ime(target.node));
+        if !self.escape.consume(target, event, pending_commit, now) {
+            return false;
+        }
+        if matches!(event, InputEvent::KeyDown { repeat: false, .. }) {
+            if let Some(target) = target {
+                let _ = ui.tree.discard_text_preedit(ui.root, target.node);
+            }
+            ui.tree.finish_ime_key_sequence(ui.root);
+        }
+        true
     }
 }
 
@@ -497,7 +640,6 @@ impl NativeWindow {
             self.trackpad.reset();
         }
         self.pane_placement = None;
-        self.disable_ime();
         self.set_lock(LockOwner::None);
         let previous = std::mem::replace(&mut self.active, surface);
         self.semantic_flush = false;
@@ -733,60 +875,112 @@ impl NativeWindow {
         )
     }
 
-    pub(super) fn update_ime(
+    pub(super) fn settle_ime(
         &mut self,
-        ui: &mut HostedSurface,
+        ui: Option<&HostedSurface>,
         text: &mut fret_core::text::TextLayoutCache,
     ) {
-        let query = ui.tree.ime_query(ui.root, text).map(|mut query| {
-            if let Some(pane) = self.pane_placement {
-                query.cursor_area.x += pane.layout_bounds.x;
-                query.cursor_area.y += pane.layout_bounds.y;
-            }
-            query
+        let active = self.active.zip(ui).filter(|_| !self.retiring);
+        let target = active.and_then(|(surface, ui)| ImeTarget::current(surface, ui));
+        let query = active.and_then(|(_, ui)| {
+            ui.tree.ime_query(ui.root, text).and_then(|mut query| {
+                if target.is_none() && query.purpose != ImePurpose::Password {
+                    return None;
+                }
+                if let Some(pane) = self.pane_placement {
+                    query.cursor_area.x += pane.layout_bounds.x;
+                    query.cursor_area.y += pane.layout_bounds.y;
+                }
+                Some(query)
+            })
         });
-        let target = query
-            .as_ref()
-            .and_then(|query| Some((self.active?, ui.tree.id(), query.node)));
+        if target.is_some() && target == self.ime.target && query.is_none() {
+            return;
+        }
         self.sync_ime(target, query);
     }
 
-    pub(super) fn disable_ime(&mut self) {
-        self.sync_ime(None, None);
+    pub(super) fn settle_inactive_ime(&mut self, ui: Option<&HostedSurface>) {
+        if self.ime.last_ime_allowed
+            && (self.retiring
+                || self
+                    .active
+                    .zip(ui)
+                    .is_none_or(|(surface, ui)| ImeTarget::current(surface, ui).is_none()))
+        {
+            self.sync_ime(None, None);
+        }
+    }
+
+    pub(super) fn invalidate_ime_session(&mut self) {
+        self.ime.target = None;
+        self.ime.escape = ImeEscape::default();
+    }
+
+    pub(super) fn clear_ime_escape_handoff(&mut self) {
+        self.ime.escape.ending = None;
+    }
+
+    pub(super) fn ime_owns_key(
+        &mut self,
+        surface: SurfaceId,
+        ui: &mut HostedSurface,
+        event: &InputEvent,
+    ) -> bool {
+        let owned = self.ime.owns_key(surface, ui, event, Instant::now());
+        if owned && !self.matches_ime_target(surface, ui) {
+            self.window.request_redraw();
+        }
+        owned
+    }
+
+    pub(super) fn matches_ime_target(&self, surface: SurfaceId, ui: &HostedSurface) -> bool {
+        self.active == Some(surface)
+            && self
+                .ime
+                .target
+                .is_some_and(|target| ImeTarget::current(surface, ui) == Some(target))
     }
 
     pub(super) fn ime_event(
         &mut self,
-        ui: &HostedSurface,
+        surface: SurfaceId,
+        ui: &mut HostedSurface,
         event: Ime,
-    ) -> Option<fret_core::InputEvent> {
-        let target = self.active.zip(ui.tree.focused()).and_then(|(pane, node)| {
-            (ui.tree.window_has_focus(ui.root) && ui.tree.is_text_editing(node)).then_some((
-                pane,
-                ui.tree.id(),
-                node,
-            ))
-        });
-        if target != self.ime.target {
-            self.disable_ime();
+    ) -> Option<InputEvent> {
+        if !self.matches_ime_target(surface, ui) {
             self.window.request_redraw();
             return None;
         }
-        let enabled = matches!(event, Ime::Enabled);
-        let input = if self.ime.accepts_event(&event) {
-            ime_input(event)
-        } else {
-            None
-        };
-        if enabled && self.ime.events == ImeEventState::Active {
-            // Wayland can activate text input after the first cursor area was sent.
-            if let Some(area) = self.ime.last_sent_ime_area {
-                set_ime_area(&self.window, area);
-            } else {
-                self.window.request_redraw();
-            }
+        let target = self.ime.target?;
+        if !self.ime.accepts_event(&event) {
+            return None;
         }
-        input
+        self.ime.escape.observe(
+            target,
+            &event,
+            ui.tree.marked_range_utf16(target.node).is_some(),
+            Instant::now(),
+            std::env::consts::OS,
+        );
+        match event {
+            Ime::Enabled => {
+                ui.tree.resume_text_ime(ui.root, target.node);
+                self.invalidate_ime_area();
+                self.window.request_redraw();
+                None
+            }
+            Ime::Disabled => {
+                let _ = ui.tree.discard_text_preedit(ui.root, target.node);
+                ui.tree.finish_ime_key_sequence(ui.root);
+                if let Some(target) = ImeTarget::current(surface, ui) {
+                    self.ime.native_disabled(target);
+                }
+                self.window.request_redraw();
+                None
+            }
+            _ => ime_input(event),
+        }
     }
 
     pub(super) fn invalidate_ime_area(&mut self) -> bool {
@@ -1116,7 +1310,6 @@ impl HostSession {
             window.show(None, &mut self.surfaces, Instant::now());
             window.pending = None;
             window.retiring = true;
-            window.disable_ime();
             window.window.set_visible(false);
             window.set_lock(LockOwner::None);
             let proxy = self.proxy.as_ref().expect("running host").clone();
@@ -1138,35 +1331,6 @@ impl HostSession {
             }
         }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn ime_payloads_resume_after_transient_disable_until_the_target_retires() {
-    let mut cache = ImeCache::default();
-    let query = ImeQuery {
-        node: fret_core::NodeId::default(),
-        cursor_area: fret_render::Rect::new(0.0, 0.0, 1.0, 12.0),
-        purpose: ImePurpose::Normal,
-        marked_range_utf16: None,
-    };
-    let commit = Ime::Commit("日本語".into());
-    let preedit = Ime::Preedit("かな".into(), None);
-    cache.sync(Some(query.clone()), 1.0, |_| {});
-    assert!(!cache.accepts_event(&Ime::Enabled));
-
-    assert!(cache.accepts_event(&Ime::Disabled));
-    assert!(!cache.accepts_event(&Ime::Disabled));
-    assert!(cache.accepts_event(&commit));
-    assert!(cache.accepts_event(&Ime::Disabled));
-    assert!(cache.accepts_event(&preedit));
-
-    cache.sync(None, 1.0, |_| {});
-    assert!(!cache.accepts_event(&commit));
-    assert!(!cache.accepts_event(&preedit));
-    cache.sync(Some(query), 1.0, |_| {});
-    assert!(!cache.accepts_event(&commit));
-    assert!(!cache.accepts_event(&preedit));
 }
 
 #[cfg(test)]

@@ -34,6 +34,55 @@ fn viewport(tree: &mut UiTree, width: f32, height: f32) -> NodeId {
 }
 
 #[test]
+fn wheel_and_trackpad_follow_the_hit_instead_of_an_explicit_edit_capture() {
+    use fret_core::input::PointerCapture;
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        box_size(200.0, 100.0)
+            .with(|style| style.flex_direction = fret_core::layout::FlexDirection::Row),
+    );
+    let first = viewport(&mut tree, 100.0, 100.0);
+    let second = viewport(&mut tree, 100.0, 100.0);
+    tree.append_child(root, first).unwrap();
+    tree.append_child(root, second).unwrap();
+    let handle = tree
+        .spawn_child(first, NodeKind::Box, box_size(100.0, 300.0))
+        .unwrap();
+    tree.spawn_child(second, NodeKind::Box, box_size(100.0, 300.0))
+        .unwrap();
+    layout(&mut tree);
+    let pointer = PointerId::Mouse;
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Down(PointerButton::Primary).at(pointer, [20.0, 20.0]),
+        Default::default(),
+    );
+    assert!(tree.capture_controller_edit_pointer(PointerCapture {
+        id: pointer,
+        button: PointerButton::Primary,
+        target: handle,
+        pointer_lock: false,
+        cancel_on_escape: false,
+    }));
+    for (phase, expected) in [
+        (PointerPhase::Wheel([0.0, 20.0], Modifiers::default()), 20.0),
+        (
+            PointerPhase::TrackpadScroll([0.0, 15.0], Modifiers::default(), ScrollPhase::Started),
+            35.0,
+        ),
+    ] {
+        assert!(
+            tree.dispatch(root, phase.at(pointer, [120.0, 20.0]), Default::default())
+                .consumed
+        );
+        assert_eq!(tree.scroll_offset(first), [0.0; 2]);
+        assert_eq!(tree.scroll_offset(second), [0.0, expected]);
+        assert_eq!(tree.pointer_capture(pointer).unwrap().target, handle);
+    }
+}
+
+#[test]
 fn precise_wheel_rebounds_on_end_outside_the_viewport_without_changing_the_offset() {
     let mut tree = UiTree::new();
     let root = viewport(&mut tree, 120.0, 100.0);

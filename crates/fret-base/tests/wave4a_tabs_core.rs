@@ -1,0 +1,473 @@
+use fret_base::{BaseRuntime, ControlEvent, ControlInput, RowKey, WriteOutcome, WriteRejection};
+use fret_core::{
+    ChangeSource, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
+    PseudoState, SeatId, UiAction, UiTree,
+};
+use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+
+struct TestUi {
+    tree: UiTree,
+    store: DataStore,
+    base: BaseRuntime,
+    mount: MountedBlueprint,
+}
+
+impl TestUi {
+    fn new(source: &str) -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut base = BaseRuntime::default();
+        let mount = base
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(source).unwrap(),
+                "Main",
+                Default::default(),
+            )
+            .unwrap();
+        Self {
+            tree,
+            store,
+            base,
+            mount,
+        }
+    }
+
+    fn node(&self, key: &str) -> NodeId {
+        self.tree.find_by_key(self.mount.root(), key).unwrap()
+    }
+
+    fn value(&self) -> &UiValue {
+        let tabs = self.base.control(self.node("tabs")).unwrap();
+        self.base.state(tabs).unwrap().accepted_value()
+    }
+
+    fn set(&mut self, state: &str, value: impl Into<UiValue>) {
+        let path = self
+            .store
+            .find_path(&self.mount.namespace().qualify(state))
+            .unwrap();
+        assert!(self.store.set(path, value.into()));
+        self.base
+            .flush(&mut self.tree, &mut self.store, &mut self.mount)
+            .unwrap();
+    }
+
+    fn focus(&mut self, key: &str) {
+        let node = self.node(key);
+        assert!(self.tree.set_focus_in(self.mount.root(), node));
+    }
+
+    fn assert_focus(&self, key: &str) {
+        assert_eq!(self.tree.focused(), Some(self.node(key)), "{key}");
+    }
+
+    fn key(&mut self, key: KeyCode, shift: bool) {
+        let stroke = KeyStroke {
+            key,
+            modifiers: Modifiers {
+                shift,
+                ..Default::default()
+            },
+            physical_key: None,
+        };
+        for event in [
+            InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false,
+            },
+            InputEvent::KeyUp { stroke },
+        ] {
+            self.base.dispatch(
+                &mut self.tree,
+                &mut self.store,
+                self.mount.root(),
+                event,
+                Default::default(),
+            );
+        }
+    }
+
+    fn actions(&mut self) -> Vec<UiAction> {
+        self.store.drain_actions(&mut self.tree)
+    }
+
+    fn assert_selected(&self, tab: &str, panel: &str) {
+        assert!(
+            self.tree
+                .pseudo_state(self.node(tab))
+                .contains(PseudoState::SELECTED)
+        );
+        assert_eq!(
+            self.tree.state_attr(self.node(panel), "data-state"),
+            Some("active")
+        );
+    }
+}
+
+const TYPED: &str = r#"
+@fret(1)
+state signed: Int = 1
+state unsigned: u64 = 1u64
+action close(RowKey) = "close"
+template Main {
+    tabs &tabs {
+        key: "tabs"
+        on close(entry) => emit close(entry.key)
+        box @part(tab) { key: "signed"; item-key: signed }
+        box @part(tab) { key: "unsigned"; item-key: unsigned }
+        box @part(tab) { key: "string"; item-key: "1" }
+        box @part(tab) { key: "fallback" }
+        box @part(panel) { key: "signed-panel"; item-key: signed }
+        box @part(panel) { key: "unsigned-panel"; item-key: unsigned }
+        box @part(panel) { key: "string-panel"; item-key: "1" }
+    }
+}
+"#;
+
+#[test]
+fn row_keys_keep_type_and_full_width_through_value_and_focus_addresses() {
+    let values = [
+        UiValue::I64(1),
+        UiValue::U64(1),
+        UiValue::from("1"),
+        UiValue::I64(i64::MIN),
+        UiValue::U64(u64::MAX),
+        UiValue::from("\0i1"),
+    ];
+    let mut logical = std::collections::HashSet::new();
+    for value in values {
+        let key = RowKey::from_value(&value).unwrap();
+        assert_eq!(key.to_value(), value);
+        assert_eq!(RowKey::from_focus_key(&key.focus_key()), Some(key.clone()));
+        assert!(logical.insert(key.focus_key()));
+    }
+}
+
+#[test]
+fn typed_tabs_keep_selection_panel_and_close_distinct() {
+    let mut ui = TestUi::new(TYPED);
+    ui.focus("signed");
+    for (header, panel, value) in [
+        ("signed", "signed-panel", UiValue::I64(1)),
+        ("unsigned", "unsigned-panel", UiValue::U64(1)),
+        ("string", "string-panel", UiValue::from("1")),
+    ] {
+        ui.assert_focus(header);
+        assert_eq!(ui.value(), &value);
+        ui.assert_selected(header, panel);
+        ui.focus(header);
+        ui.key(KeyCode::Delete, false);
+        assert!(
+            matches!(ui.actions().as_slice(), [UiAction::Trigger { payload: Some(payload), .. }] if payload == &value)
+        );
+        ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    }
+    assert_eq!(ui.value(), &UiValue::from("fallback"));
+    ui.set("signed", i64::MIN);
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    assert_eq!(ui.value(), &UiValue::I64(i64::MIN));
+    ui.assert_selected("signed", "signed-panel");
+    let target = ui.node("unsigned");
+    assert!(
+        ui.base
+            .handle(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.mount.root(),
+                ControlInput {
+                    target,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Programmatic,
+                    event: ControlEvent::Activate,
+                },
+            )
+            .is_some()
+    );
+    assert_eq!(ui.value(), &UiValue::U64(1));
+}
+
+#[test]
+fn controlled_tabs_accept_the_emitted_numeric_key_without_coercion() {
+    let source = TYPED
+        .replace(
+            "action close(RowKey)",
+            "state active: RowKey = 1\naction select(Value?) = \"select\"\naction close(RowKey)",
+        )
+        .replace(
+            "key: \"tabs\"",
+            "key: \"tabs\"\n        value: active\n        on change(value) => emit select(value)",
+        );
+    let mut ui = TestUi::new(&source);
+    ui.focus("signed");
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    let actions = ui.actions();
+    assert!(matches!(
+        actions.as_slice(),
+        [UiAction::Trigger {
+            payload: Some(UiValue::U64(1)),
+            ..
+        }]
+    ));
+    let key = ui.base.edit_key_for_action(&actions[0]).unwrap();
+    assert!(ui.base.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Accepted {
+            canonical: UiValue::U64(1),
+            revision: 10,
+        }
+    ));
+    assert_eq!(ui.value(), &UiValue::U64(1));
+    ui.assert_selected("unsigned", "unsigned-panel");
+}
+
+const ROVING: &str = r#"
+@fret(1)
+template Main {
+    col {
+        button { key: "before"; value: "Before" }
+        tabs &tabs {
+            key: "tabs"
+            activation: "manual"
+            default-value: "a"
+            box @part(tab) { key: "a" }
+            box @part(tab) { key: "b" }
+            box @part(panel) { key: "panel"; item-key: "a"; text("Static panel") }
+        }
+        button { key: "after"; value: "After" }
+    }
+}
+"#;
+
+#[test]
+fn panel_tab_stop_tracks_descendant_focus_eligibility() {
+    let source = ROVING
+        .replace(
+            "template Main {",
+            "state disabled: Bool = true\ntemplate Main {",
+        )
+        .replace(
+            r#"text("Static panel")"#,
+            r#"button { key: "inside"; value: "Inside"; disabled: disabled }"#,
+        );
+    let mut ui = TestUi::new(&source);
+    let panel = ui.node("panel");
+    assert_eq!(ui.tree.focus_mode(panel), FocusMode::All);
+    ui.set("disabled", false);
+    assert_eq!(ui.tree.focus_mode(panel), FocusMode::None);
+    ui.focus("a");
+    ui.key(KeyCode::Tab, false);
+    ui.assert_focus("inside");
+    ui.set("disabled", true);
+    assert_eq!(ui.tree.focus_mode(panel), FocusMode::All);
+}
+
+#[test]
+fn reentry_uses_selected_header_with_or_without_a_strip_and_visits_static_panel() {
+    let with_strip = ROVING.replace(
+        r#"box @part(tab) { key: "a" }
+            box @part(tab) { key: "b" }"#,
+        r#"row @part(strip) {
+                box @part(tab) { key: "a" }
+                box @part(tab) { key: "b" }
+            }"#,
+    );
+    for source in [ROVING, &with_strip] {
+        let mut ui = TestUi::new(source);
+        assert_eq!(ui.tree.focus_mode(ui.node("panel")), FocusMode::All);
+        ui.focus("before");
+        ui.key(KeyCode::Tab, false);
+        ui.assert_focus("a");
+        ui.key(KeyCode::Arrow(NavDirection::Right), false);
+        ui.assert_focus("b");
+        ui.key(KeyCode::Tab, false);
+        ui.assert_focus("panel");
+        ui.key(KeyCode::Tab, true);
+        ui.assert_focus("a");
+        ui.key(KeyCode::Tab, false);
+        ui.assert_focus("panel");
+        ui.key(KeyCode::Tab, false);
+        ui.assert_focus("after");
+    }
+}
+
+const CONTROLLED: &str = r#"
+@fret(1)
+state selected: String = "a"
+action select(Value?) = "select"
+template Main {
+    tabs &tabs {
+        key: "tabs"
+        value: selected
+        on change(value) => emit select(value)
+        box @part(tab) { key: "a" }
+        box @part(tab) { key: "b" }
+        box @part(tab) { key: "c" }
+        box @part(panel) { key: "panel-a"; item-key: "a" }
+        box @part(panel) { key: "panel-b"; item-key: "b" }
+        box @part(panel) { key: "panel-c"; item-key: "c" }
+    }
+}
+"#;
+
+#[test]
+fn an_accepted_or_rejected_receipt_replays_only_the_latest_focused_tab() {
+    for accept in [false, true] {
+        let mut ui = TestUi::new(CONTROLLED);
+        ui.focus("a");
+        ui.key(KeyCode::Arrow(NavDirection::Right), false);
+        let actions = ui.actions();
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("b"))
+        );
+        let key = ui.base.edit_key_for_action(&actions[0]).unwrap();
+        ui.key(KeyCode::Arrow(NavDirection::Right), false);
+        ui.assert_focus("c");
+        assert!(ui.actions().is_empty());
+        ui.assert_selected("a", "panel-a");
+        let outcome = if accept {
+            WriteOutcome::Accepted {
+                canonical: "b".into(),
+                revision: 10,
+            }
+        } else {
+            WriteOutcome::Rejected(WriteRejection {
+                code: "veto".into(),
+                message: "Selection not accepted".into(),
+            })
+        };
+        assert!(
+            ui.base
+                .acknowledge_write(&mut ui.tree, &mut ui.store, key, outcome)
+        );
+        let actions = ui.actions();
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("c"))
+        );
+        let key = ui.base.edit_key_for_action(&actions[0]).unwrap();
+        assert!(ui.base.acknowledge_write(
+            &mut ui.tree,
+            &mut ui.store,
+            key,
+            WriteOutcome::Accepted {
+                canonical: "c".into(),
+                revision: 11,
+            }
+        ));
+        ui.assert_focus("c");
+        ui.assert_selected("c", "panel-c");
+        assert!(ui.actions().is_empty());
+    }
+}
+
+#[test]
+fn queued_activation_is_discarded_when_focus_leaves_the_header() {
+    let mut ui = TestUi::new(CONTROLLED);
+    ui.focus("a");
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    let actions = ui.actions();
+    let key = ui.base.edit_key_for_action(&actions[0]).unwrap();
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    ui.assert_focus("c");
+    ui.key(KeyCode::Tab, false);
+    ui.assert_focus("panel-a");
+    assert!(ui.base.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Accepted {
+            canonical: "b".into(),
+            revision: 10,
+        }
+    ));
+    ui.assert_selected("b", "panel-b");
+    assert!(ui.actions().is_empty());
+}
+
+#[test]
+fn controlled_readback_replays_the_latest_focused_tab() {
+    let mut ui = TestUi::new(CONTROLLED);
+    ui.focus("a");
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    assert_eq!(ui.actions().len(), 1);
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    ui.set("selected", "b");
+    ui.assert_focus("c");
+    ui.assert_selected("b", "panel-b");
+    assert!(
+        matches!(ui.actions().as_slice(), [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("c"))
+    );
+    ui.set("selected", "c");
+    ui.assert_selected("c", "panel-c");
+}
+
+#[test]
+fn nested_tabs_selection_survives_reprojection_inside_a_closed_accordion() {
+    let source = r#"
+@fret(1)
+state opened: String? = "fold"
+state dirty: Bool = false
+template Main {
+    accordion &accordion {
+        value: opened
+        collapsible: true
+        reveal-duration: 0
+        box @part(trigger) { item-key: "fold" }
+        box @part(content) {
+            item-key: "fold"
+            tabs &tabs {
+                key: "tabs"
+                default-value: "b"
+                box @part(tab) { key: "a" }
+                box @part(tab) { key: "b"; dirty: dirty }
+                box @part(panel) { key: "panel-a"; item-key: "a" }
+                box @part(panel) { key: "panel-b"; item-key: "b" }
+            }
+        }
+    }
+}
+"#;
+    let mut ui = TestUi::new(source);
+    ui.assert_selected("b", "panel-b");
+    ui.set("opened", UiValue::Null);
+    assert!(!ui.tree.is_available(ui.node("b")));
+    ui.set("dirty", true);
+    assert_eq!(ui.value().as_str(), Some("b"));
+    ui.assert_selected("b", "panel-b");
+    ui.set("opened", "fold");
+    assert!(ui.tree.is_available(ui.node("panel-b")));
+}
+
+#[test]
+fn replacing_the_active_tab_and_panel_in_one_batch_restores_focus() {
+    let source = r#"
+@fret(1)
+state old: Bool = true
+template Main {
+    tabs &tabs {
+        key: "tabs"
+        default-value: "old"
+        if (old) {
+            box @part(tab) { key: "old" }
+            box @part(panel) {
+                key: "old-panel"; item-key: "old"
+                button { key: "inside"; value: "Inside old panel" }
+            }
+        } else {
+            box @part(tab) { key: "new" }
+            box @part(panel) { key: "new-panel"; item-key: "new" }
+        }
+    }
+}
+"#;
+    for focused in ["old", "inside"] {
+        let mut ui = TestUi::new(source);
+        ui.focus(focused);
+        ui.set("old", false);
+        ui.assert_focus("new");
+        ui.assert_selected("new", "new-panel");
+    }
+}

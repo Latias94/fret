@@ -478,6 +478,7 @@ tree_columns! {
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
         pub(crate) inline_text_alt: SparseSecondaryMap<NodeId, SmolStr>,
         pub(crate) control_semantics: SparseSecondaryMap<NodeId, crate::semantics::ControlSemantics>,
+        pub(crate) control_semantic_feedback: SparseSecondaryMap<NodeId, crate::semantics::SemanticFeedback>,
         control_display: SparseSecondaryMap<NodeId, Display>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
     }
@@ -999,7 +1000,16 @@ impl UiTree {
         Ok(())
     }
     pub(crate) fn set_kind(&mut self, id: NodeId, kind: NodeKind) -> Result<(), TreeError> {
-        if self.text_edit(id).is_some_and(TextEditState::composing) {
+        if let NodeKind::Text(text) = &kind {
+            if self.kind(id) == Some(&kind) {
+                if let Some(edit) = self.text_edits.get_mut(id)
+                    && edit.sync(text.clone())
+                {
+                    self.sync_text_draft(id);
+                }
+                return Ok(());
+            }
+        } else if self.text_edit(id).is_some_and(TextEditState::composing) {
             return Err(TreeError::TextComposing);
         }
         self.edit_kind(id, |current| {
@@ -1037,8 +1047,12 @@ impl UiTree {
             }
             if let Some(state) = self.text_edits.get_mut(id) {
                 match kind {
-                    NodeKind::Text(text) => state.sync(text.clone()),
-                    NodeKind::RichText(rich) if state.selectable() => state.sync(rich.text.clone()),
+                    NodeKind::Text(text) => {
+                        state.sync(text.clone());
+                    }
+                    NodeKind::RichText(rich) if state.selectable() => {
+                        state.sync(rich.text.clone());
+                    }
                     _ => {
                         self.text_edits.remove(id);
                         self.finished_editing.insert(id);
@@ -1157,7 +1171,30 @@ impl UiTree {
         changed
     }
 
-    /// Applies a declarative property with exact invalidation and respects active text edits.
+    fn apply_live_text_value(&mut self, id: NodeId, value: &UiValue) -> bool {
+        if self
+            .write_binding(id, "value")
+            .is_none_or(|binding| binding.commit != crate::CommitPolicy::Change)
+            || self.text_edits[id].composing()
+        {
+            return false;
+        }
+        let mut next = NodeKind::Text(SmolStr::default());
+        let _ = next.update_property("value", value);
+        let NodeKind::Text(next) = next else {
+            return false;
+        };
+        if self.text_edits[id].has_edit_baseline(&next) {
+            return false;
+        }
+        let changed = self.text_edits[id].sync(next);
+        if changed {
+            self.sync_text_draft(id);
+        }
+        changed
+    }
+
+    /// Applies a declarative property with exact invalidation and respects deferred text edits.
     #[must_use]
     pub(crate) fn apply_property(&mut self, id: NodeId, prop: &str, value: &UiValue) -> bool {
         if prop == "display" && self.control_display.contains_key(id) {
@@ -1188,9 +1225,10 @@ impl UiTree {
             return texture_fit(value, TextureFit::Fill)
                 .is_some_and(|fit| self.set_sprite_fit(id, fit));
         }
-        if prop == "value" && self.is_text_editing(id)
-            || prop == "material" && self.text_edit(id).is_some_and(TextEditState::composing)
-        {
+        if prop == "value" && self.is_text_editing(id) {
+            return self.apply_live_text_value(id, value);
+        }
+        if prop == "material" && self.text_edit(id).is_some_and(TextEditState::composing) {
             return false;
         }
         match self.edit_kind(id, |kind| kind.update_property(prop, value)) {

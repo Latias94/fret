@@ -17,7 +17,7 @@ state middle: Bool = true
 state disabled: Bool = false
 state active: String = "b"
 action close(RowKey) = "close"
-action select(String?) = "select"
+action select(Value?) = "select"
 template Main {
     box {
         flex-direction: "column"
@@ -853,6 +853,7 @@ fn a_content_shrink_does_not_change_the_first_closing_frame() {
         @fret(1)
 
         state open: Bool = true
+        state extra: Bool = false
         template Main {
             collapsible {
                 open: open
@@ -872,6 +873,9 @@ fn a_content_shrink_does_not_change_the_first_closing_frame() {
                         box {
                             height: 80px
                         }
+                        if (extra) {
+                            box { height: 80px }
+                        }
                     }
                 }
             }
@@ -885,12 +889,20 @@ fn a_content_shrink_does_not_change_the_first_closing_frame() {
     assert!((height(&ui) - 100.0).abs() < 0.01);
     ui.tick(50);
     ui.layout();
-    assert_eq!(height(&ui), 50.0);
+    assert!((height(&ui) - 12.5).abs() < 1.0);
+    let closing_height = height(&ui);
     ui.set("open", true.into());
-    assert_eq!(height(&ui), 50.0);
-    ui.tick(50);
+    assert_eq!(height(&ui), closing_height);
+    ui.set("extra", true.into());
+    ui.tick(25);
     ui.layout();
-    assert_eq!(height(&ui), 100.0);
+    assert!(height(&ui) > 150.0 && height(&ui) < 180.0);
+    ui.tick(24);
+    ui.layout();
+    assert!((height(&ui) - 180.0).abs() < 1.0);
+    ui.tick(1);
+    ui.layout();
+    assert_eq!(height(&ui), 180.0);
 }
 
 #[test]
@@ -908,6 +920,7 @@ fn switch_and_check_parent_project_only_canonical_editable_values() {
     let parent = ui.node("checks_hit");
     ui.focus("check_first");
     ui.key(KeyCode::Space, false);
+    ui.key(KeyCode::Space, true);
     assert!(
         ui.tree
             .pseudo_state(parent)
@@ -921,6 +934,7 @@ fn switch_and_check_parent_project_only_canonical_editable_values() {
             .contains(PseudoState::INDETERMINATE)
     );
     ui.key(KeyCode::Space, false);
+    ui.key(KeyCode::Space, true);
     assert!(ui.tree.pseudo_state(parent).contains(PseudoState::CHECKED));
     assert!(
         !ui.tree
@@ -1143,6 +1157,7 @@ fn replay_choices(ops: &[ChoiceUiOp]) -> Result<(), &'static str> {
             ChoiceUiOp::ToggleMember(index) => {
                 ui.focus(members[index]);
                 ui.key(KeyCode::Space, false);
+                ui.key(KeyCode::Space, true);
                 hold = None;
                 if index < 2 || !read_only {
                     checked[index] = !checked[index];
@@ -1155,6 +1170,7 @@ fn replay_choices(ops: &[ChoiceUiOp]) -> Result<(), &'static str> {
             ChoiceUiOp::ToggleCheckParent => {
                 ui.focus("checks_hit");
                 ui.key(KeyCode::Space, false);
+                ui.key(KeyCode::Space, true);
                 hold = None;
                 let writable = &mut checked[..if read_only { 2 } else { 3 }];
                 let next = !writable.iter().all(|checked| *checked);

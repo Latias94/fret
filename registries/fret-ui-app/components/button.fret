@@ -1,5 +1,7 @@
 @fret(1)
 
+import "progress.fret"
+
 export enum ButtonVariant { solid, secondary, outline, ghost, destructive }
 export enum ButtonSize { xs, sm, md, lg, xl, icon }
 
@@ -164,24 +166,29 @@ export style (.app-button:selected:not(:disabled)) {
     ring-color: $(border.focus)
 }
 export style (.app-button:focus-visible:not(:disabled)) {
-    ring-width: 2
-    ring-offset: 1
-    ring-color: $(border.focus)
+    border-color: $(border.focus)
+    box-shadow: "none"
+    z-index: 2
+    ring-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 3
+    ring-offset: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 1 : 0
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
+    @transition(border-color, 0.0ms, "linear")
 }
-style (.app-hold-button[data-state="holding"]:not([data-progress="0"])) {
+style (.app-hold-button[data-state="holding"]:not([data-progress="0"], :focus-visible)) {
     border-color: $(border.focus)
 }
-style (.app-hold-button[data-progress="1"]) {
+style (.app-hold-button[data-progress="1"]:not(:focus-visible)) {
     ring-width: 2
     ring-color: $(border.focus)
 }
-export style (.app-button:invalid:not(:disabled)) {
+export style (.app-button:is(:invalid, .invalid):not(:disabled)) {
     border-width: 1
     border-color: $(status.danger)
     @transition(border-color, 0.0ms, "linear")
 }
-export style (.app-button:invalid:focus-visible:not(:disabled)) {
-    ring-color: $(status.danger)
+export style (.app-button:is(:invalid, .invalid):focus-visible:not(:disabled)) {
+    border-color: $(status.danger)
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)
 }
 export style (.app-button:disabled) {
     bg: mix($(accent.primary), $(surface.input), $(control.disabled-fill-mix))
@@ -222,6 +229,34 @@ export style (.app-button[variant=destructive]:disabled, .app-button.app-button-
 export style (.app-button-text[variant=destructive]:disabled, .app-button-text.app-button-variant-destructive:disabled, .app-button-caption-disabled[variant=destructive]) {
     color: mix($(status.danger-on-solid), $(text.disabled), 0.08)
 }
+style (.app-button-slot) {
+    min-width: 0px
+    align-items: "center"
+    gap: $(space.xs)
+}
+style (.app-button-slot.loading, .app-button-caption.loading) {
+    opacity: 0
+}
+
+template AppButtonLoading {
+    param variant: ButtonVariant
+    param disabled: Bool
+    let color = match (variant) {
+        solid => disabled ? mix($(text.on-accent), $(text.disabled), 0.08) : $(text.on-accent),
+        destructive => disabled ? mix($(status.danger-on-solid), $(text.disabled), 0.08) : $(status.danger-on-solid),
+        _ => disabled ? mix($(text.secondary), $(text.disabled), 0.72) : $(text.primary),
+    }
+    Spinner(color: color, label: "") {
+        root {
+            position: "absolute"
+            inset: 0px
+            align-self: "stretch"
+            justify-content: "center"
+            role: "box"
+        }
+    }
+}
+
 // Give icon buttons a label and supply the icon through prefix or suffix.
 // Native triggers with their own authored IDs can use both exported classes directly.
 
@@ -230,7 +265,8 @@ template AppButtonCaption {
     param variant: ButtonVariant
     param size: ButtonSize
     param disabled: Bool
-    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) {
+    param loading: Bool
+    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) @class(loading, loading) {
         key: "caption"
         class: "app-button-text app-button-caption"
         value: label
@@ -242,6 +278,8 @@ export template Button {
     param variant: ButtonVariant = solid
     param size: ButtonSize = md
     param disabled: Bool = false
+    param loading: Bool = false
+    param aria_invalid: Bool = false
     param selected: Bool = false
     param part: "trigger" | "close" | "safe-action" | "previous" | "next" | "segment" | "browse" | "item" | "control"? = null
     param role: String? = null
@@ -251,27 +289,45 @@ export template Button {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
 
     if (hold_ms == null && (part == "trigger" || part == "close" || part == "safe-action")) {
-        button &button @part(name: part ?? "trigger") @fact(variant, variant) @fact(size, size) ...root {
+        button &button @part(name: part ?? "trigger") @fact(variant, variant) @fact(size, size) @class(invalid, aria_invalid) ...root {
             key: "button"
             class: "app-button app-button-text"
             aria-label: label
-            disabled: disabled
+            aria-invalid: aria_invalid
+            // Borrowed overlay endpoints use the native button's disabled gate.
+            disabled: disabled || loading
+            aria-busy: loading
             selected: selected
             role: role
             test-id: test_id
             on click => emit self::activate()
-            slot prefix
-            if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
-                AppButtonCaption(label: label, variant: variant, size: size, disabled: disabled)
+            if (has_slot("prefix")) {
+                box @class(loading, loading) {
+                    class: "app-button-slot"
+                    slot prefix
+                }
             }
-            slot suffix
+            if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
+                AppButtonCaption(label: label, variant: variant, size: size, disabled: disabled, loading: loading)
+            }
+            if (has_slot("suffix")) {
+                box @class(loading, loading) {
+                    class: "app-button-slot"
+                    slot suffix
+                }
+            }
+            if (loading) {
+                AppButtonLoading(variant: variant, disabled: true)
+            }
         }
     } else {
-        base_button &button @part(name: part ?? "control") @fact(variant, variant) @fact(size, size) ...root {
+        base_button &button @part(name: part ?? "control") @fact(variant, variant) @fact(size, size) @class(invalid, aria_invalid) ...root {
             key: "button"
             class: hold_ms == null ? "app-button app-button-text" : ""
             aria-label: hold_ms == null ? label : null
+            aria-invalid: hold_ms == null && aria_invalid
             focusable: hold_ms == null
+            loading: hold_ms == null && loading
             disabled: disabled
             selected: selected
             role: hold_ms == null ? role : "box"
@@ -280,15 +336,28 @@ export template Button {
                 if (hold_ms == null) { emit self::activate() }
             }
             if (hold_ms == null) {
-                slot prefix
+                if (has_slot("prefix")) {
+                    box @class(loading, loading) {
+                        class: "app-button-slot"
+                        slot prefix
+                    }
+                }
                 if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
-                    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) {
+                    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) @class(loading, loading) {
                         key: "caption"
                         class: "app-button-text app-button-caption"
                         value: label
                     }
                 }
-                slot suffix
+                if (has_slot("suffix")) {
+                    box @class(loading, loading) {
+                        class: "app-button-slot"
+                        slot suffix
+                    }
+                }
+                if (loading) {
+                    AppButtonLoading(variant: variant, disabled: disabled)
+                }
             } else {
                 HoldButton(
                     label: label,
@@ -296,6 +365,8 @@ export template Button {
                     size: size,
                     hold_ms: hold_ms ?? 600,
                     disabled: disabled,
+                    loading: loading,
+                    aria_invalid: aria_invalid,
                     selected: selected,
                     role: role,
                     test_id: test_id,
@@ -313,6 +384,8 @@ template HoldButton {
     param label: String = "Confirm"
     param hold_ms: Int = 600
     param disabled: Bool = false
+    param loading: Bool = false
+    param aria_invalid: Bool = false
     param variant: ButtonVariant = solid
     param size: ButtonSize = md
     param selected: Bool = false
@@ -323,26 +396,41 @@ template HoldButton {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
 
     hold_button &hold_button_control @part(name: part ?? "control") ...root {
+        loading: loading
         hold-ms: hold_ms
         min-width: 0px
-        box &hold_button @part(trigger) @fact(variant, variant) @fact(size, size) {
+        box &hold_button @part(trigger) @fact(variant, variant) @fact(size, size) @class(invalid, aria_invalid) {
             key: "hold_button"
             class: "app-button app-button-text app-hold-button"
             aria-label: label
+            aria-invalid: aria_invalid
             on press => emit self::activate()
             disabled: disabled
             selected: selected
             role: role
             test-id: test_id
-            slot prefix
+            if (has_slot("prefix")) {
+                box @class(loading, loading) {
+                    class: "app-button-slot"
+                    slot prefix
+                }
+            }
             if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
-                text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) {
+                text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) @class(loading, loading) {
                     key: "caption"
                     class: "app-button-text app-button-caption"
                     value: label
                 }
             }
-            slot suffix
+            if (has_slot("suffix")) {
+                box @class(loading, loading) {
+                    class: "app-button-slot"
+                    slot suffix
+                }
+            }
+            if (loading) {
+                AppButtonLoading(variant: variant, disabled: disabled)
+            }
         }
     }
 }

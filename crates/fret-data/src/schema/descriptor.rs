@@ -1307,10 +1307,11 @@ fn property_kind(kind: PropType) -> String {
 
 fn project_property(tag: &str, prop: PropSpec) -> PropertyDescriptor {
     let (effects, groups) = effective::property_effects(tag, prop.name);
-    let nullable = matches!(prop.kind, PropType::Any);
+    let source_type = effective::lowering_type(tag, prop.name);
+    let nullable = matches!(prop.kind, PropType::Any) && source_type != Some("RowKey");
     let mut kind = property_kind(prop.kind);
     let mut codec = None;
-    if let Some(source_type) = effective::lowering_type(tag, prop.name) {
+    if let Some(source_type) = source_type {
         kind = source_type.into();
         if source_type == "Length" {
             codec = Some("logical-px".into());

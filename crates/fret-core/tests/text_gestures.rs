@@ -5,7 +5,7 @@ use fret_core::{
     NodeKind, NodeStyle, PathId, PointerButton, PointerId, PseudoState, UiAction, UiTree,
     Utf16Range, WriteBinding,
     input::PointerPhase,
-    layout::{LayoutPass, Length, ViewportMetrics},
+    layout::{LayoutPass, Length, Overflow, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::{RichText, TextEditConfig, TextLayoutCache},
 };
@@ -168,6 +168,46 @@ fn read_only_text_can_drag_copy_and_autoscroll_until_release() {
         assert_eq!(tree.text_edit(id).unwrap().draft(), draft);
         assert!(tree.pending_actions().is_empty());
     }
+}
+
+#[test]
+fn drag_selection_scrolls_the_outer_viewport_past_its_edge_band() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(70.0);
+            style.overflow_y = Overflow::Scroll;
+        }),
+    );
+    let editor = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("line\n".repeat(16).into()),
+            NodeStyle::default().with(|style| {
+                style.height = Length::Px(320.0);
+                style.flex_shrink = 0.0;
+                style.focus_mode = fret_core::FocusMode::All;
+            }),
+        )
+        .unwrap();
+    tree.set_text_selectable(editor, true);
+    let _text = view(&mut tree);
+    let button = PointerButton::Primary;
+    let send = |tree: &mut UiTree, phase: PointerPhase, point| {
+        tree.dispatch(root, phase.at(PointerId::Mouse, point), Default::default())
+    };
+    assert!(send(&mut tree, PointerPhase::Down(button), [4.0, 9.0]).consumed);
+    assert!(send(&mut tree, PointerPhase::Move([0.0, 111.0]), [4.0, 120.0]).consumed);
+    assert!(tree.has_active_animations());
+    assert!(tree.tick_animations(0.05));
+    let first = tree.scroll_offset(root)[1];
+    assert!(first > 0.0);
+    assert!(tree.tick_animations(0.05));
+    assert!(tree.scroll_offset(root)[1] > first);
+    assert!(send(&mut tree, PointerPhase::Up(button), [4.0, 120.0]).consumed);
+    assert!(!tree.has_active_animations());
 }
 
 #[test]

@@ -9,13 +9,13 @@ type EdgeSteps = [Option<(NodeId, f32)>; 2];
 impl UiTree {
     pub(crate) fn has_edge_scroll_work(&self) -> bool {
         self.drag_edge_route().is_some_and(|(root, hit, point, _)| {
-            self.edge_scroll_steps(root, hit, point)
+            self.edge_scroll_steps(root, hit, point, false)
                 .iter()
                 .any(Option::is_some)
         }) || self.input.captures.iter().copied().any(|capture| {
             self.capture_edge_route(capture)
                 .is_some_and(|(target, point)| {
-                    self.edge_scroll_steps(capture.surface, target, point)
+                    self.edge_scroll_steps(capture.surface, target, point, capture.press.is_some())
                         .iter()
                         .any(Option::is_some)
                 })
@@ -28,7 +28,7 @@ impl UiTree {
         }
         let mut changed = false;
         if let Some((root, hit, point, pointer)) = self.drag_edge_route()
-            && self.apply_edge_scroll(root, hit, point, dt)
+            && self.apply_edge_scroll(root, hit, point, dt, false)
         {
             changed = true;
             if let Some(position) = &mut self.input.drag_pointer {
@@ -42,7 +42,13 @@ impl UiTree {
         for index in 0..self.input.captures.len() {
             let capture = self.input.captures[index];
             if let Some((target, point)) = self.capture_edge_route(capture)
-                && self.apply_edge_scroll(capture.surface, target, point, dt)
+                && self.apply_edge_scroll(
+                    capture.surface,
+                    target,
+                    point,
+                    dt,
+                    capture.press.is_some(),
+                )
             {
                 changed = true;
                 if capture.press.is_some() {
@@ -76,7 +82,13 @@ impl UiTree {
         Some((target, capture.point?))
     }
 
-    fn edge_scroll_steps(&self, root: NodeId, target: NodeId, point: [f32; 2]) -> EdgeSteps {
+    fn edge_scroll_steps(
+        &self,
+        root: NodeId,
+        target: NodeId,
+        point: [f32; 2],
+        selecting: bool,
+    ) -> EdgeSteps {
         let mut steps = [None; 2];
         let mut resolved = [false; 2];
         for id in self.routed_ancestors(root, target) {
@@ -98,15 +110,18 @@ impl UiTree {
                 let [cross_start, cross_size] = bounds[1 - axis];
                 if resolved[axis]
                     || !axes[axis]
-                    || !(cross_start - EDGE_ZONE..=cross_start + cross_size + EDGE_ZONE)
-                        .contains(&local[1 - axis])
+                    || !selecting
+                        && !(cross_start - EDGE_ZONE..=cross_start + cross_size + EDGE_ZONE)
+                            .contains(&local[1 - axis])
                 {
                     continue;
                 }
                 let [start, extent] = bounds[axis];
                 let zone = EDGE_ZONE.min(extent / 2.0);
                 let position = local[axis] - start;
-                if zone <= 0.0 || !(-EDGE_ZONE..=extent + EDGE_ZONE).contains(&position) {
+                if zone <= 0.0
+                    || !selecting && !(-EDGE_ZONE..=extent + EDGE_ZONE).contains(&position)
+                {
                     continue;
                 }
                 let leading = (1.0 - position / zone).clamp(0.0, 1.0);
@@ -135,8 +150,9 @@ impl UiTree {
         target: NodeId,
         point: [f32; 2],
         dt: f32,
+        selecting: bool,
     ) -> bool {
-        let steps = self.edge_scroll_steps(root, target, point);
+        let steps = self.edge_scroll_steps(root, target, point, selecting);
         if let [Some((horizontal, x_speed)), Some((vertical, y_speed))] = steps
             && horizontal == vertical
         {

@@ -19,15 +19,15 @@ use smol_str::SmolStr;
 
 use crate::{
     ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlReadView, ControlSpec,
-    ControlState, EditKey, EditProposal, EffectOp, PartBinding, PartCardinality as Count, PortKind,
-    StepOutput,
+    ControlState, EditKey, EditOrigin, EditProposal, EffectOp, PartBinding,
+    PartCardinality as Count, PortKind, RowKey, StepOutput,
     projector::{Projection, activatable, activation},
     registry::{
         CLOSE, INDICATOR, PANEL, STRIP, TAB, action_port, project, schema_parts, value_ports,
     },
 };
 
-const VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::String);
+const VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
 pub(crate) const DIRTY_INDICATOR: crate::PartId = crate::PartId("dirty-indicator");
 const PARTS: [ControlPartSpec; 6] = [
     ControlPartSpec::new(STRIP.0, Count::ZeroOrOne),
@@ -129,22 +129,32 @@ pub(crate) struct Tabs {
     pub previous_order: SmallVec<[Tab; 4]>,
     pub recent_fallback: bool,
     pub fallback_request: Option<FallbackRequest>,
-    pub press_keys: FxHashMap<PointerId, (NodeId, NodeId, SmolStr)>,
+    pub queued_activation: Option<QueuedActivation>,
+    pub keys: FxHashMap<NodeId, RowKey>,
+    pub press_keys: FxHashMap<PointerId, (NodeId, NodeId, RowKey)>,
     duplicate_parts: SmallVec<[PartBinding; 2]>,
     pub orientation: Orientation,
     pub automatic: bool,
     pub roving: Option<NodeId>,
-    pub selected: Option<SmolStr>,
-    pub recent: SmallVec<[SmolStr; 4]>,
+    pub selected: Option<RowKey>,
+    pub recent: SmallVec<[RowKey; 4]>,
     pub lifecycle: KeepLifecycle,
     pub indicator: Indicator,
 }
 
 #[derive(Debug)]
 pub(crate) struct FallbackRequest {
-    pub stale: SmolStr,
-    pub order: SmallVec<[SmolStr; 4]>,
+    pub stale: RowKey,
+    pub order: SmallVec<[RowKey; 4]>,
     pub requested: Option<(fret_data::UiValue, EditKey)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct QueuedActivation {
+    pub after: EditKey,
+    pub origin: EditOrigin,
+    pub key: RowKey,
+    pub identity: u64,
 }
 
 impl Default for Tabs {
@@ -154,6 +164,8 @@ impl Default for Tabs {
             previous_order: SmallVec::new(),
             recent_fallback: false,
             fallback_request: None,
+            queued_activation: None,
+            keys: FxHashMap::default(),
             press_keys: FxHashMap::default(),
             duplicate_parts: SmallVec::new(),
             orientation: Orientation::Horizontal,
@@ -170,6 +182,7 @@ impl Default for Tabs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tab {
     pub key: SmolStr,
+    pub row_key: RowKey,
     pub header: NodeId,
     pub panel: Option<NodeId>,
     pub close: Option<NodeId>,
@@ -182,10 +195,6 @@ impl Tab {
         std::iter::successors(Some(node), |&node| tree.parent(node))
             .any(|node| node == self.header || Some(node) == self.close || Some(node) == self.panel)
     }
-}
-
-fn contains(tree: &UiTree, root: NodeId, node: NodeId) -> bool {
-    std::iter::successors(Some(node), |&node| tree.parent(node)).any(|node| node == root)
 }
 
 pub(crate) enum Event {
@@ -212,15 +221,12 @@ pub(crate) fn step(
             result.changes = Some(header);
         }
         if view.writable && !navigate {
-            let reason = if navigate {
-                ChangeReason::StepKey
-            } else {
-                ChangeReason::TriggerToggle
-            };
+            // The activation dispatcher accepts string proposals. The submit path
+            // resolves this address to the typed key before writing or projecting it.
             result.proposal = Some(EditProposal::absolute(
                 UiValue::from(tab.key.as_str()),
                 EditPhase::Commit,
-                reason,
+                ChangeReason::TriggerToggle,
             ));
         }
         return result;
@@ -253,8 +259,8 @@ impl Tabs {
         mount: &MountedBlueprint,
         store: &DataStore,
         parts: &[PartBinding],
-        keys: &FxHashMap<NodeId, SmolStr>,
     ) {
+        let keys = &self.keys;
         std::mem::swap(&mut self.tabs, &mut self.previous_order);
         self.tabs.clear();
         self.duplicate_parts.clear();
@@ -302,7 +308,8 @@ impl Tabs {
                         }
                     };
                     Some(Tab {
-                        key: key.clone(),
+                        key: key.focus_key(),
+                        row_key: key.clone(),
                         header: part.node,
                         panel: panels.get(key).copied(),
                         close,
@@ -317,7 +324,7 @@ impl Tabs {
         self.press_keys.retain(|_, (_, header, key)| {
             self.tabs
                 .iter()
-                .any(|tab| tab.header == *header && tab.key == *key && tab.closable)
+                .any(|tab| tab.header == *header && tab.row_key == *key && tab.closable)
         });
     }
 
@@ -328,6 +335,18 @@ impl Tabs {
                 Orientation::Horizontal => ControlKeys::HORIZONTAL,
                 Orientation::Vertical => ControlKeys::VERTICAL,
             }
+    }
+
+    pub fn prepare_headers(&self, tree: &mut UiTree) {
+        for tab in &self.tabs {
+            tree.set_control_hidden(tab.header, false);
+            activation(tree, tab.header, FocusMode::All, self.control_keys());
+        }
+    }
+
+    pub fn active_panel(&self) -> Option<NodeId> {
+        let selected = self.selected.as_ref()?;
+        self.tabs.iter().find(|tab| &tab.row_key == selected)?.panel
     }
 
     pub fn navigate(
@@ -384,55 +403,36 @@ impl Tabs {
             projector.project(tree, spec, node, part, projection);
         }
 
-        let accepted = self.selected.as_deref();
-        let displayed = control.displayed_value().as_str();
-        let selected = self
-            .tabs
-            .iter()
-            .find(|tab| Some(tab.key.as_str()) == accepted);
-        let tab_stop = tree
-            .focused()
-            .or(self.roving)
-            .and_then(|node| {
-                self.tabs
-                    .iter()
-                    .find(|tab| tab.header == node && enabled(tree, node))
-            })
-            .or(selected)
-            .or_else(|| self.tabs.iter().find(|tab| enabled(tree, tab.header)));
-        let scope = strip.or_else(|| {
-            self.tabs
-                .first()
-                .and_then(|tab| tree.parent(tab.header))
-                .filter(|&parent| {
-                    self.tabs
-                        .iter()
-                        .all(|tab| contains(tree, parent, tab.header))
-                        && !self
-                            .tabs
-                            .iter()
-                            .filter_map(|tab| tab.panel)
-                            .any(|panel| contains(tree, parent, panel))
-                })
-        });
-        if let Some(scope) = scope {
+        let accepted = self.selected.as_ref();
+        let displayed = RowKey::from_value(control.displayed_value());
+        let selected = self.tabs.iter().find(|tab| Some(&tab.row_key) == accepted);
+        if let Some(scope) = strip {
+            // Core records focus within a roving scope from its member list. Keep the
+            // sequential entry anchored to the selection while arrows visit every header.
             tree.set_focus_scope(
                 scope,
                 Some(FocusScope {
                     roving: true,
-                    tab_order: self.tabs.iter().map(|tab| tab.header).collect(),
-                    last_focused: tab_stop.map(|tab| tab.header),
+                    tab_order: selected.iter().map(|tab| tab.header).collect(),
+                    last_focused: selected.map(|tab| tab.header),
                     ..Default::default()
                 }),
             );
         }
+        let bare_entry = if strip.is_none() {
+            tree.focused()
+                .filter(|node| self.tabs.iter().any(|tab| tab.header == *node))
+                .or_else(|| selected.map(|tab| tab.header))
+        } else {
+            None
+        };
         for part in &self.duplicate_parts {
             projector.clear(tree, part.node);
             tree.set_control_hidden(part.node, true);
         }
         for (index, tab) in self.tabs.iter().enumerate() {
-            let active = Some(tab.key.as_str()) == accepted;
-            let preview = Some(tab.key.as_str()) == displayed;
+            let active = Some(&tab.row_key) == accepted;
+            let preview = Some(&tab.row_key) == displayed.as_ref();
             let mut projection = Projection {
                 pseudo: control.projected_state(),
                 active,
@@ -457,7 +457,15 @@ impl Tabs {
             );
             projection.semantics.controls.extend(tab.panel);
             projection.semantics.actions = activatable(control.port.writable());
-            tree.set_control_hidden(tab.header, false);
+            // A bare tab list may share a parent with its panels, so exclude each
+            // non-entry header from the sequential walk without hiding it from other input.
+            tree.set_focus_scope(
+                tab.header,
+                (strip.is_none() && bare_entry != Some(tab.header)).then(|| FocusScope {
+                    roving: true,
+                    ..Default::default()
+                }),
+            );
             for (node, part) in std::iter::once((tab.header, TAB))
                 .chain(tab.close.map(|node| (node, CLOSE)))
                 .chain(tab.panel.map(|node| (node, PANEL)))
@@ -478,11 +486,10 @@ impl Tabs {
                 projection.attr("data-closable", if tab.closable { "true" } else { "false" });
                 projection.attr("data-dirty", if tab.dirty { "true" } else { "false" });
                 projection.semantics.actions =
-                    activatable(tab.closable && enabled(tree, tab.header));
+                    activatable(tab.closable && selection_eligible(tree, tab.header));
                 projector.project(tree, control.spec, close, Some(CLOSE), projection);
                 tree.set_control_hidden(close, !tab.closable);
             }
-            activation(tree, tab.header, FocusMode::All, self.control_keys());
             projector.project(tree, control.spec, tab.header, Some(TAB), projection);
         }
         for part in control
@@ -490,9 +497,10 @@ impl Tabs {
             .iter()
             .filter(|part| part.owner.part == DIRTY_INDICATOR)
         {
-            let tab = control
-                .part_key(part.node)
-                .and_then(|key| self.tabs.iter().find(|tab| tab.key == key));
+            let tab = self
+                .keys
+                .get(&part.node)
+                .and_then(|key| self.tabs.iter().find(|tab| &tab.row_key == key));
             let mut projection = Projection::default();
             projection.attr(
                 "data-dirty",
@@ -521,6 +529,7 @@ impl Tabs {
         let panel = selected.and_then(|tab| tab.panel);
         for part in control.parts.iter().filter(|part| part.owner.part == PANEL) {
             let active = Some(part.node) == panel;
+            let was_active = tree.state_attr(part.node, "data-state") == Some("active");
             let mut projection = Projection {
                 active,
                 state: Some(if active { "active" } else { "inactive" }),
@@ -535,6 +544,11 @@ impl Tabs {
             }
             projector.project(tree, control.spec, part.node, Some(PANEL), projection);
             tree.set_control_hidden(part.node, !active);
+            if active && !was_active {
+                sync_panel_focus(tree, part.node);
+            } else if !active && was_active {
+                tree.set_control_focus_mode(part.node, None);
+            }
         }
         if let Some(node) = control.part(INDICATOR) {
             tree.set_control_hidden(node, selected.is_none() || !self.indicator.valid(node));
@@ -556,8 +570,42 @@ impl Tabs {
     }
 }
 
-pub(crate) fn enabled(tree: &UiTree, node: NodeId) -> bool {
-    tree.is_available(node)
+pub(crate) fn selection_eligible(tree: &UiTree, node: NodeId) -> bool {
+    tree.eligibility(node).is_focus_eligible()
+        && !tree.pseudo_state(node).contains(PseudoState::DISABLED)
+}
+
+pub(crate) fn clear_part_focus(tree: &mut UiTree, node: NodeId, part: crate::PartId) {
+    if matches!(part, TAB | STRIP) {
+        tree.set_focus_scope(node, None);
+    }
+    if matches!(part, TAB | PANEL | CLOSE) {
+        tree.clear_logical_focus_item(node);
+    }
+}
+
+pub(crate) fn sync_panel_focus(tree: &mut UiTree, panel: NodeId) {
+    let mut pending: SmallVec<[NodeId; 8]> = tree.children(panel).iter().rev().copied().collect();
+    while let Some(node) = pending.pop() {
+        if !tree.eligibility(node).is_painted()
+            || tree
+                .pseudo_state(node)
+                .intersects(PseudoState::DISABLED | PseudoState::EXITING)
+        {
+            continue;
+        }
+        if tree.eligibility(node).is_focus_eligible()
+            && tree.focus_mode(node) == FocusMode::All
+            && tree
+                .style(node)
+                .is_some_and(|style| style.tab_index.unwrap_or_default() >= 0)
+        {
+            tree.set_control_focus_mode(panel, None);
+            return;
+        }
+        pending.extend(tree.children(node).iter().rev().copied());
+    }
+    tree.set_control_focus_mode(panel, Some(FocusMode::All));
 }
 
 #[derive(Debug, Default)]

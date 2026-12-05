@@ -28,6 +28,14 @@ impl Utf16Range {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum ImeCommitState {
+    #[default]
+    Idle,
+    Pending,
+    Retired,
+}
+
 records! {
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     /// Host input method purpose for the focused editor.
@@ -41,6 +49,22 @@ records! {
 }
 
 impl TextEditState {
+    pub(super) fn bump_ime_epoch(&mut self) {
+        self.ime_epoch = self.ime_epoch.saturating_add(1);
+        self.ime_commit = ImeCommitState::Idle;
+    }
+
+    pub(super) fn retire_ime_commit(&mut self) {
+        self.ime_epoch = self.ime_epoch.saturating_add(1);
+        self.ime_commit = ImeCommitState::Retired;
+    }
+
+    pub(super) fn finish_pending_ime(&mut self) {
+        if self.ime_commit == ImeCommitState::Pending {
+            self.ime_commit = ImeCommitState::Idle;
+        }
+    }
+
     fn clear_mark(&mut self) -> bool {
         let Some(mark) = self.composition.take() else {
             return false;
@@ -115,7 +139,7 @@ impl UiTree {
             self.clear_preedit(root, id, true);
             return true;
         }
-        edit.pending_ime_commit = false;
+        edit.ime_commit = ImeCommitState::Idle;
         let mut mark = edit.composition.take().unwrap_or_else(|| {
             edit.history.stop_coalescing();
             let marked = span;
@@ -163,14 +187,17 @@ impl UiTree {
         let Some(edit) = self.text_edits.get_mut(id).filter(|edit| edit.is_editing()) else {
             return false;
         };
-        // Native hosts may clear preedit immediately before the accompanying text commit.
-        edit.pending_ime_commit = pending_commit;
-        edit.history.stop_coalescing();
-        if !edit.clear_mark() {
-            return false;
+        let cleared = edit.clear_mark();
+        if pending_commit && cleared {
+            edit.ime_commit = ImeCommitState::Pending;
+        } else if !pending_commit && (cleared || edit.ime_commit == ImeCommitState::Pending) {
+            edit.bump_ime_epoch();
         }
-        self.sync_text_draft(id);
-        true
+        if cleared {
+            edit.history.stop_coalescing();
+            self.sync_text_draft(id);
+        }
+        cleared
     }
 
     pub(crate) fn commit_text(
@@ -180,11 +207,16 @@ impl UiTree {
         text: &str,
         source: ChangeSource,
     ) -> bool {
-        let Some(edit) = self.active_text_edit(id) else {
+        let Some(edit) = self
+            .active_text_edit(id)
+            .filter(|edit| edit.ime_commit != ImeCommitState::Retired)
+        else {
             return false;
         };
         let range = edit.marked_range().unwrap_or_else(|| edit.selection());
-        let kind = if edit.pending_ime_commit || text.graphemes(true).nth(1).is_some() {
+        let kind = if edit.ime_commit == ImeCommitState::Pending
+            || text.graphemes(true).nth(1).is_some()
+        {
             EditKind::Isolated
         } else {
             EditKind::Typing
@@ -193,6 +225,20 @@ impl UiTree {
     }
 
     accessors! {
+        /// Identifies the current IME generation for an editor. Native hosts reject payloads from a retired generation.
+        pub fn text_ime_epoch(&self, id: NodeId) -> Option<u64> = self.text_edit(id).map(|edit| edit.ime_epoch);
+        /// Retires the marked text and any pending commit when the native input method ends its session.
+        pub fn discard_text_preedit(&mut self, root: NodeId, id: NodeId) -> bool = self.cancel_preedit(root, id);
+        /// Admits commit-only payloads from a newly enabled native input method.
+        pub fn resume_text_ime(&mut self, root: NodeId, id: NodeId) -> () = {
+            if self.focused() == Some(id) && self.window_has_focus(root)
+                && self.can_interact_in(root, id, Interaction::Edit)
+                && let Some(edit) = self.text_edits.get_mut(id)
+                && edit.ime_commit == ImeCommitState::Retired
+            {
+                edit.ime_commit = ImeCommitState::Idle;
+            }
+        };
         /// Returns the focused editor's candidate area using the current layout.
         pub fn ime_query(&self, root: NodeId, text: &mut TextLayoutCache) -> Option<ImeQuery> = {
             if !self.window_has_focus(root) { return None; }
@@ -207,10 +253,11 @@ impl UiTree {
                 .translated(view.origin);
             let content_clip = self.text_snap(node).map_or(view.content, |snap| snap.rect(view.content));
             let area = clip_cursor_area(world.bounds(candidate)?, world.bounds(content_clip)?);
-            let cursor_area = self.clip_in_surface(node).map_or_else(
+            let mut cursor_area = self.clip_in_surface(node).map_or_else(
                 || Rect::new(area.x, area.y, 0.0, 0.0),
                 |clip| clip_cursor_area(area, clip),
             );
+            cursor_area.height = cursor_area.height.max(1.0);
             let purpose = if self.secret_text(node) { ImePurpose::Password }
                 else { edit.config().map_or(ImePurpose::Normal, |config| config.ime_purpose) };
             Some(ImeQuery { node, purpose, cursor_area, marked_range_utf16: marked.map(|range| edit.to_utf16(range)) })

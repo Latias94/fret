@@ -9,7 +9,7 @@ use super::{LayerKind, rect_axes};
 use crate::tree::style::NodeFlags;
 use crate::{
     ActionId, ActiveInputDevice, FocusMode, NodeId, PseudoState, SeatId, UiTree,
-    input::{ChangeSource, CueTrigger},
+    input::{ChangeSource, CueTrigger, KeyStroke},
     layout::Display,
     semantics::SemanticsRole,
     spatial::TransformSpace,
@@ -61,7 +61,16 @@ records! {
         logical_items: FxHashMap<NodeId, LogicalFocusItem>,
         logical_cursors: FxHashMap<NodeId, LogicalFocusCursors>,
         restores: SmallVec<[LogicalFocusRestore; 1]>,
+        space_press: Option<SpacePress>,
     }
+}
+
+#[derive(Debug)]
+struct SpacePress {
+    surface: NodeId,
+    target: NodeId,
+    identity: u64,
+    stroke: KeyStroke,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +164,84 @@ impl RovingFocus {
 }
 
 impl UiTree {
+    /// Arms Space after a focused controller claims its key-down. A matching,
+    /// still-eligible key-up reports the owner through `input_control_key`.
+    pub fn begin_control_space_press(
+        &mut self,
+        surface: NodeId,
+        target: NodeId,
+        stroke: &KeyStroke,
+    ) -> bool {
+        if stroke.key != crate::KeyCode::Space
+            || self.input_control_key() != Some(target)
+            || self.focused() != Some(target)
+            || self.focus.space_press.is_some()
+            || !self.window_has_focus(surface)
+            || !self.can_interact_in(surface, target, Interaction::Edit)
+        {
+            return false;
+        }
+        self.focus.space_press = Some(SpacePress {
+            surface,
+            target,
+            identity: self.semantics_id(target),
+            stroke: stroke.clone(),
+        });
+        self.refresh_pressed_pseudo(target);
+        true
+    }
+
+    pub fn cancel_control_space_press(&mut self, target: NodeId) {
+        self.clear_space_press_where(|_, _, owner| owner == target);
+    }
+
+    pub fn control_space_pressed(&self, target: NodeId) -> bool {
+        self.space_press_target() == Some(target)
+    }
+
+    pub(crate) fn clear_space_press_where(
+        &mut self,
+        matches: impl FnOnce(&Self, NodeId, NodeId) -> bool,
+    ) {
+        if self
+            .focus
+            .space_press
+            .as_ref()
+            .is_some_and(|press| matches(self, press.surface, press.target))
+            && let Some(press) = self.focus.space_press.take()
+        {
+            self.refresh_pressed_pseudo(press.target);
+        }
+    }
+
+    pub(crate) fn space_press_target(&self) -> Option<NodeId> {
+        self.focus.space_press.as_ref().map(|press| press.target)
+    }
+
+    pub(crate) fn release_control_space(
+        &mut self,
+        root: NodeId,
+        stroke: &KeyStroke,
+    ) -> Option<Option<NodeId>> {
+        let press = self.focus.space_press.as_ref()?;
+        if press.surface != root
+            || match (press.stroke.physical_key, stroke.physical_key) {
+                (Some(held), Some(received)) => held != received,
+                _ => press.stroke.key != stroke.key,
+            }
+        {
+            return None;
+        }
+        let press = self.focus.space_press.take()?;
+        self.refresh_pressed_pseudo(press.target);
+        Some(
+            (self.focused() == Some(press.target)
+                && self.semantics_id(press.target) == press.identity
+                && self.can_interact_in(root, press.target, Interaction::Edit))
+            .then_some(press.target),
+        )
+    }
+
     /// Records a resident logical row for focus recovery if the row is later recycled.
     pub fn set_logical_focus_item(
         &mut self,
@@ -709,6 +796,9 @@ impl UiTree {
                 }
             }
         });
+        if primary && changed {
+            self.clear_space_press_where(|_, _, _| true);
+        }
         if primary && changed && pointer_scope != self.pointer_scope(root) {
             self.invalidate_pointer_geometry();
         }
@@ -1139,12 +1229,23 @@ impl UiTree {
                     && exhausted_scope.is_none_or(|old| !self.is_within(id, old))
                     && self.is_within(id, scope)
             };
+            let restorable = |id| self.is_restorable_focus(root, seat, id, &allowed);
             let eligible = |id| {
                 rule.is_none_or(|rule| !rule.roving || rule.tab_order.contains(&id))
-                    && self.is_restorable_focus(root, seat, id, &allowed)
+                    && restorable(id)
             };
-            next = self
-                .nearest_focus(eligible, distance)
+            let nearest = if let Some(rule) = rule.filter(|rule| rule.roving) {
+                rule.tab_order
+                    .iter()
+                    .copied()
+                    .filter(|&id| restorable(id))
+                    .filter_map(|id| Some((distance(id)?.1, id)))
+                    .min_by(|(lhs, _), (rhs, _)| lhs.total_cmp(rhs))
+                    .map(|(_, id)| id)
+            } else {
+                self.nearest_focus(eligible, distance)
+            };
+            next = nearest
                 .or_else(|| {
                     self.focus
                         .seats
@@ -1239,15 +1340,27 @@ impl UiTree {
                             .and_then(|focus| focus.remembered.get(&id).copied())
                             .or(scope.last_focused)
                     };
-                    let active = active
-                        .filter(|child| rules.roving_members.contains(child) && available(*child))
-                        .or_else(|| {
-                            scope
-                                .tab_order
-                                .iter()
-                                .copied()
-                                .find(|&child| available(child))
-                        });
+                    let radio = self
+                        .control_semantics
+                        .get(id)
+                        .is_some_and(|semantics| semantics.role == SemanticsRole::RadioGroup);
+                    let active = if radio {
+                        scope.tab_order.iter().copied().find(|&child| {
+                            available(child)
+                                && self.pseudo_state(child).contains(PseudoState::CHECKED)
+                        })
+                    } else {
+                        active.filter(|child| {
+                            rules.roving_members.contains(child) && available(*child)
+                        })
+                    };
+                    let active = active.or_else(|| {
+                        scope
+                            .tab_order
+                            .iter()
+                            .copied()
+                            .find(|&child| available(child))
+                    });
                     // The scope keeps its place in the walk even when it has no eligible member.
                     visit(id, rank, active);
                 } else {

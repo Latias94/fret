@@ -1566,7 +1566,7 @@ fn accessibility_focuses_and_edits_a_different_root_from_the_last_pointer_event(
                 Some(ActionData::Value("更新".into()))
             )
         ),
-        ActionResult::Handled
+        ActionResult::TextEdited(input)
     );
     assert_eq!(tree.kind(input), Some(&NodeKind::Text("更新".into())));
     assert!(tree.is_text_editing(input));
@@ -1668,7 +1668,7 @@ fn an_unblocking_popover_accepts_accesskit_actions_above_a_trapped_modal_or_menu
                     Some(ActionData::Value("new".into()))
                 )
             ),
-            ActionResult::Handled
+            ActionResult::TextEdited(editor)
         );
         assert_eq!(tree.kind(editor), Some(&NodeKind::Text("new".into())));
         assert_eq!(
@@ -2218,7 +2218,10 @@ fn dispatches_programmatic_actions_and_protects_ime_preedit() {
     assert!(tree.pending_actions().is_empty());
 
     let _ = tree.dispatch(root, preedit(""), Default::default());
-    assert_eq!(bridge.action(&mut tree, set_value()), ActionResult::Handled);
+    assert_eq!(
+        bridge.action(&mut tree, set_value()),
+        ActionResult::TextEdited(input)
+    );
     let actions: Vec<_> = tree.drain_actions().collect();
     assert!(
         matches!(actions.as_slice(), [UiAction::SetPath { source, path, mode: EditMode::Absolute(value),
@@ -2301,6 +2304,120 @@ fn numeric_actions_validate_capabilities_and_publish_programmatic_binding_change
         mode: EditMode::Absolute(UiValue::F64(10.0)), phase: EditPhase::Commit, source_kind: ChangeSource::Programmatic,
         surface, channel: None, .. }] if *source == number && *surface == tree.surface_origin(number))
     );
+}
+
+#[test]
+fn spin_button_numeric_actions_do_not_follow_the_text_replacement_path() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, root, "4");
+    let spin = |numeric| fret_core::semantics::ControlSemantics {
+        role: SemanticsRole::SpinButton,
+        actions: SemanticsActions::INCREMENT | SemanticsActions::DECREMENT,
+        numeric,
+        ..Default::default()
+    };
+    tree.set_control_semantics(
+        input,
+        Some(spin(Some(SemanticsNumeric {
+            value: 4.0,
+            min: 0.0,
+            max: 10.0,
+            step: 2.0,
+        }))),
+    );
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let first = update(&mut bridge, &tree, root, &mut TextLayoutCache::new());
+    for (action, capability, value) in [
+        (Action::Increment, SemanticsActions::INCREMENT, 6.0),
+        (Action::Decrement, SemanticsActions::DECREMENT, 2.0),
+    ] {
+        assert!(node(&first, access_id(input)).supports_action(action));
+        assert_eq!(
+            bridge.action(&mut tree, request(input, action, None)),
+            ActionResult::Widget(SemanticActionRequest::new(
+                &tree,
+                input,
+                capability,
+                Some(value)
+            ))
+        );
+        assert_eq!(
+            bridge.action(
+                &mut tree,
+                request(input, action, Some(ActionData::NumericValue(value)))
+            ),
+            ActionResult::Ignored
+        );
+        assert_eq!(tree.text_edit(input).unwrap().draft(), "4");
+    }
+    assert!(tree.set_accessibility_focus(root, input));
+    assert!(tree.set_text_selection_utf16(input, [0, 1]));
+    assert_eq!(
+        bridge.action(
+            &mut tree,
+            request(
+                input,
+                Action::ReplaceSelectedText,
+                Some(ActionData::Value("7".into()))
+            )
+        ),
+        ActionResult::TextEdited(input)
+    );
+    assert_eq!(tree.text_edit(input).unwrap().draft(), "7");
+    tree.set_control_semantics(input, Some(spin(None)));
+    let mixed = update(&mut bridge, &tree, root, &mut TextLayoutCache::new());
+    let mixed = node(&mixed, access_id(input));
+    assert_eq!(mixed.numeric_value(), None);
+    assert!(mixed.supports_action(Action::Increment));
+    assert_eq!(
+        bridge.action(&mut tree, request(input, Action::Increment, None)),
+        ActionResult::Widget(SemanticActionRequest::new(
+            &tree,
+            input,
+            SemanticsActions::INCREMENT,
+            None
+        )),
+    );
+}
+
+#[test]
+fn password_projection_keeps_public_validation_without_text_actions() {
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let input = spawn_input(&mut tree, root, "private value");
+    let message = tree.spawn(
+        NodeKind::Text("Use a longer password".into()),
+        NodeStyle::default(),
+    );
+    tree.append_child(root, message).unwrap();
+    tree.node_mut(input)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(SemanticsRole::TextInput).with(
+            |node| {
+                node.flags = SemanticsFlags::SECRET;
+            },
+        )))
+        .unwrap();
+    let mut feedback = fret_core::semantics::ControlSemantics {
+        state: PseudoState::INVALID,
+        ..Default::default()
+    };
+    feedback.properties_mut().required = Some(true);
+    feedback.properties_mut().error_message = Some(message);
+    tree.set_control_semantic_feedback(input, Some(feedback));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let projected = update(&mut bridge, &tree, root, &mut TextLayoutCache::new());
+    let password = node(&projected, access_id(input));
+    assert_eq!(password.role(), Role::PasswordInput);
+    assert!(password.is_required());
+    assert_eq!(password.error_message(), Some(access_id(message)));
+    assert_eq!(password.invalid(), Some(accesskit::Invalid::True));
+    assert_eq!(password.value(), None);
+    assert!(!password.supports_action(Action::ReplaceSelectedText));
+    assert!(!password.supports_action(Action::SetValue));
 }
 
 #[test]

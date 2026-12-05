@@ -1,14 +1,18 @@
-use super::{CaretClock, HostedSurface, ImeCache, ImeUpdate, SurfaceCoordinates};
-use crate::session::{input::surface_input, key::input_modifiers};
+use super::{CaretClock, HostedSurface, ImeCache, ImeTarget, ImeUpdate, SurfaceCoordinates};
+use crate::SurfaceId;
+use crate::session::{
+    input::{ime_input, surface_input, surface_input_after_intercept},
+    key::input_modifiers,
+};
 use fret_core::input::PointerPhase;
 use fret_core::text::TextLayoutCache;
 use fret_core::{
-    ImePurpose, ImeQuery, InputEvent, NodeKind, NodeStyle, PointerButton, PointerId, UiTree,
-    Utf16Range,
+    ImePurpose, ImeQuery, InputEvent, InputOrigin, KeyCode, KeyStroke, NodeKind, NodeStyle,
+    PointerButton, PointerId, UiTree, Utf16Range,
 };
 use fret_render::Rect;
 use std::time::{Duration, Instant};
-use winit::{keyboard::ModifiersState, window::ImePurpose as WinitIme};
+use winit::{event::Ime, keyboard::ModifiersState, window::ImePurpose as WinitIme};
 
 fn editor() -> (HostedSurface, TextLayoutCache) {
     let mut tree = UiTree::new();
@@ -47,11 +51,7 @@ fn native_ime_sends_only_changes_to_the_window() {
     assert!(sync(&mut cache, None, 1.0).is_empty());
     assert_eq!(
         sync(&mut cache, Some(query.clone()), 1.0),
-        [
-            Purpose(WinitIme::Password),
-            Allowed(true),
-            CursorArea([4.0, 8.0, 1.0, 12.0]),
-        ]
+        [Purpose(WinitIme::Password)]
     );
     assert!(sync(&mut cache, Some(query.clone()), 1.0).is_empty());
 
@@ -61,7 +61,11 @@ fn native_ime_sends_only_changes_to_the_window() {
     };
     assert_eq!(
         sync(&mut cache, Some(query.clone()), 1.0),
-        [Purpose(WinitIme::Normal)]
+        [
+            Purpose(WinitIme::Normal),
+            Allowed(true),
+            CursorArea([4.0, 8.0, 1.0, 12.0])
+        ]
     );
     let zoomed = CursorArea([8.0, 16.0, 2.0, 24.0]);
     assert_eq!(sync(&mut cache, Some(query.clone()), 2.0), [zoomed]);
@@ -96,9 +100,6 @@ fn native_ime_sends_only_changes_to_the_window() {
 
 #[test]
 fn native_ime_fences_events_when_the_editor_changes_in_the_same_pane() {
-    use crate::SurfaceId;
-    use winit::event::Ime;
-
     let mut tree = UiTree::new();
     let first = tree.spawn(NodeKind::Box, NodeStyle::default());
     let second = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -107,7 +108,14 @@ fn native_ime_fences_events_when_the_editor_changes_in_the_same_pane() {
     let sync = |cache: &mut ImeCache, node, x| {
         let mut updates = Vec::new();
         cache.sync_target(
-            Some((SurfaceId::ROOT, tree.id(), node)),
+            Some(ImeTarget {
+                surface: SurfaceId::ROOT,
+                tree: tree.id(),
+                node,
+                identity: tree.semantics_id(node),
+                focus_revision: 0,
+                epoch: 0,
+            }),
             Some(ImeQuery {
                 node,
                 cursor_area: Rect::new(x, 8.0, 1.0, 12.0),
@@ -129,7 +137,7 @@ fn native_ime_fences_events_when_the_editor_changes_in_the_same_pane() {
             ImeUpdate::CursorArea([4.0, 8.0, 1.0, 12.0])
         ]
     );
-    assert!(!cache.accepts_event(&Ime::Enabled));
+    assert!(cache.accepts_event(&Ime::Enabled));
     assert!(cache.accepts_event(&preedit));
 
     assert_eq!(
@@ -143,7 +151,7 @@ fn native_ime_fences_events_when_the_editor_changes_in_the_same_pane() {
     assert!(!cache.accepts_event(&preedit));
     assert!(!cache.accepts_event(&commit));
     assert!(!cache.accepts_event(&Ime::Disabled));
-    assert!(!cache.accepts_event(&Ime::Enabled));
+    assert!(cache.accepts_event(&Ime::Enabled));
     assert!(cache.accepts_event(&preedit));
     assert!(sync(&mut cache, second, 4.0).is_empty());
 
@@ -153,6 +161,139 @@ fn native_ime_fences_events_when_the_editor_changes_in_the_same_pane() {
     );
     assert!(sync(&mut cache, second, 12.0).is_empty());
     assert!(cache.accepts_event(&commit));
+}
+
+#[test]
+fn native_ime_clamps_empty_cursor_height_and_debounces_subpixel_jitter() {
+    use ImeUpdate::{Allowed, CursorArea, Purpose};
+    let mut cache = ImeCache::default();
+    let query = |x, purpose| ImeQuery {
+        node: Default::default(),
+        cursor_area: Rect::new(x, 8.0, 0.0, 0.0),
+        purpose,
+        marked_range_utf16: None,
+    };
+    let mut sync = |query| {
+        let mut updates = Vec::new();
+        cache.sync(Some(query), 0.5, |update| updates.push(update));
+        updates
+    };
+    assert_eq!(
+        sync(query(4.0, ImePurpose::Normal)),
+        [Allowed(true), CursorArea([2.0, 4.0, 0.0, 0.5])]
+    );
+    assert!(sync(query(4.75, ImePurpose::Normal)).is_empty());
+    assert_eq!(
+        sync(query(5.0, ImePurpose::Normal)),
+        [CursorArea([2.5, 4.0, 0.0, 0.5])]
+    );
+    assert_eq!(
+        sync(query(5.0, ImePurpose::Password)),
+        [Allowed(false), Purpose(WinitIme::Password)]
+    );
+    assert!(sync(query(6.0, ImePurpose::Password)).is_empty());
+}
+
+#[test]
+fn native_ime_reopens_the_same_editor_and_fences_the_retired_composition() {
+    let (mut ui, mut text) = editor();
+    let node = ui.root;
+    let surface = SurfaceId::ROOT;
+    let mapping = SurfaceCoordinates::new([240, 60], 1.0, 1.0).mapping();
+    let mut cache = ImeCache::default();
+    let mut settle = |cache: &mut ImeCache, ui: &HostedSurface| {
+        let mut updates = Vec::new();
+        cache.sync_target(
+            ImeTarget::current(surface, ui),
+            ui.tree.ime_query(node, &mut text),
+            mapping,
+            |update| updates.push(update),
+        );
+        updates
+    };
+    let commit = Ime::Commit("日本語".into());
+    let preedit = Ime::Preedit("かな".into(), None);
+    settle(&mut cache, &ui);
+    assert!(cache.accepts_event(&Ime::Enabled));
+
+    assert!(cache.accepts_event(&Ime::Disabled));
+    let target = cache.target.unwrap();
+    cache.native_disabled(target);
+    assert!(!cache.accepts_event(&Ime::Disabled));
+    assert!(matches!(
+        settle(&mut cache, &ui).as_slice(),
+        [ImeUpdate::Allowed(true), ImeUpdate::CursorArea(_)]
+    ));
+    assert!(settle(&mut cache, &ui).is_empty());
+    assert!(cache.accepts_event(&commit));
+
+    assert!(cache.accepts_event(&preedit));
+    surface_input(&mut ui, &ime_input(preedit.clone()).unwrap(), |_| None);
+    assert!(cache.accepts_event(&Ime::Disabled));
+    assert!(ui.tree.discard_text_preedit(node, node));
+    let reopened = ImeTarget::current(surface, &ui).unwrap();
+    assert_ne!(reopened, target);
+    cache.native_disabled(reopened);
+    assert!(!cache.accepts_event(&commit));
+    assert!(!cache.accepts_event(&Ime::Preedit(String::new(), None)));
+    assert!(cache.accepts_event(&preedit));
+    assert!(cache.accepts_event(&commit));
+}
+
+#[test]
+fn native_escape_after_a_preedit_clear_and_redraw_retires_the_pending_commit() {
+    let (mut ui, mut text) = editor();
+    let node = ui.root;
+    let surface = SurfaceId::ROOT;
+    let mapping = SurfaceCoordinates::new([240, 60], 1.0, 1.0).mapping();
+    let mut cache = ImeCache::default();
+    let mut settle = |cache: &mut ImeCache, ui: &HostedSurface| {
+        cache.sync_target(
+            ImeTarget::current(surface, ui),
+            ui.tree.ime_query(node, &mut text),
+            mapping,
+            |_| (),
+        );
+    };
+    settle(&mut cache, &ui);
+    assert!(cache.accepts_event(&Ime::Enabled));
+    let target = cache.target.unwrap();
+    let now = Instant::now();
+    let clear = Ime::Preedit(String::new(), None);
+    surface_input(
+        &mut ui,
+        &ime_input(Ime::Preedit("かな".into(), None)).unwrap(),
+        |_| None,
+    );
+    assert!(cache.accepts_event(&clear));
+    cache.escape.observe(target, &clear, true, now, "windows");
+    surface_input(&mut ui, &ime_input(clear).unwrap(), |_| None);
+    assert_eq!(ui.tree.marked_range_utf16(node), None);
+    assert!(ui.tree.text_commit_is_ime(node));
+
+    for _ in 0..3 {
+        let _ = ui.tree.tick_animations(0.05);
+        settle(&mut cache, &ui);
+    }
+    let stroke = KeyStroke::logical(KeyCode::Escape, Default::default());
+    let press = InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false,
+    };
+    let after_redraw = now + Duration::from_millis(150);
+    assert!(cache.owns_key(surface, &mut ui, &press, after_redraw));
+    assert_ne!(ImeTarget::current(surface, &ui), Some(target));
+    assert!(!ui.tree.text_commit_is_ime(node));
+    settle(&mut cache, &ui);
+    assert!(!cache.accepts_event(&Ime::Commit("stale".into())));
+    assert!(cache.owns_key(
+        surface,
+        &mut ui,
+        &InputEvent::KeyUp { stroke },
+        after_redraw
+    ));
+    assert!(!cache.owns_key(surface, &mut ui, &press, after_redraw));
+    assert_eq!(ui.tree.text_edit(node).unwrap().draft(), "alpha beta");
 }
 
 #[test]
@@ -221,15 +362,20 @@ impl crate::session::driver::Driver<()> {
                 .cursor_area;
             let physical = mapping
                 .physical_rect(local.translated([pane.layout_bounds.x, pane.layout_bounds.y]));
-            let expected = [physical.x, physical.y, physical.width, physical.height]
-                .map(|value| f64::from(value) / f64::from(mapping.dpi()));
+            let expected = [
+                physical.x,
+                physical.y,
+                physical.width,
+                physical.height.max(1.0),
+            ]
+            .map(|value| f64::from(value) / f64::from(mapping.dpi()));
             let actual = window
                 .ime
                 .last_sent_ime_area
                 .expect("native candidate area");
             for (sent, expected) in actual.into_iter().zip(expected) {
                 assert!(
-                    (sent - expected).abs() < 0.001,
+                    (sent - expected).abs() <= f64::from(mapping.dpi()).recip(),
                     "{actual:?} should match {expected}"
                 );
             }
@@ -287,6 +433,7 @@ impl crate::session::driver::Driver<()> {
             driver.native_test_button(events, winit::event::ElementState::Released);
         }
         driver.native_test_event(events, PRIMARY, WindowEvent::Focused(true));
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
         let ui = &mut driver.session.surfaces.get_mut(&DOCUMENT).unwrap().0;
         assert!(ui.tree.set_text_selection_utf16(node, [10, 10]));
         driver.native_test_event(events, PRIMARY, WindowEvent::Ime(Ime::Enabled));
@@ -302,6 +449,7 @@ impl crate::session::driver::Driver<()> {
             PRIMARY,
             WindowEvent::Ime(Ime::Preedit("中午".into(), Some((3, 6)))),
         );
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
         let before = driver.session.windows[&PRIMARY].pane_placement.unwrap();
         let old_area = assert_cursor_area(&mut driver);
         assert_eq!(
@@ -375,7 +523,10 @@ impl crate::session::driver::Driver<()> {
             driver.session.windows[&PRIMARY].pane_placement,
             Some(floating)
         );
-        assert_cursor_area(&mut driver);
+        assert_eq!(
+            driver.session.windows[&PRIMARY].ime.last_sent_ime_area,
+            Some(floating_area)
+        );
     }
 }
 
@@ -405,7 +556,15 @@ fn native_clock_schedules_only_the_next_caret_change() {
     ui.tree.set_reduced_motion(true);
     assert_eq!(clock.tick_for_wait(&mut ui, wake), (false, None));
     ui.tree.set_reduced_motion(false);
-    surface_input(&mut ui, &InputEvent::WindowFocus(false), |_| None);
+    let response = surface_input_after_intercept(
+        &mut ui,
+        &InputEvent::WindowFocus(false),
+        InputOrigin::Real,
+        true,
+        |_| None,
+    )
+    .unwrap();
+    assert!(response.consumed);
     assert_eq!(
         clock.tick_for_wait(&mut ui, wake + Duration::from_secs(10)),
         (false, None)

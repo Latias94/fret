@@ -52,7 +52,7 @@ style (.app-search-clear) {
     flex-shrink: 0
     align-items: "center"
     justify-content: "center"
-    radius: $(radius.sm)
+    radius: $(radius.xs)
     cursor: "pointer"
     @transition(bg, 80.0ms, "ease-out")
 }

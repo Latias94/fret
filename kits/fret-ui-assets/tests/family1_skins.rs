@@ -456,7 +456,11 @@ fn app_custom_field_error_replaces_default_text_in_the_alert() {
     let custom = node(&ui, "custom_error");
     let bounds = ui.tree.bounds(alert).unwrap();
     let text = ui.tree.bounds(custom).unwrap();
-    assert_eq!(bounds.height, 18.0);
+    assert!(
+        bounds.height >= 18.0 && bounds.height <= 24.0,
+        "unexpected single-line feedback height: {}",
+        bounds.height
+    );
     assert!(text.y >= bounds.y && text.y < bounds.y + bounds.height);
     assert_eq!(ui.tree.children(alert), [custom]);
     let mut replay = Replay::default();

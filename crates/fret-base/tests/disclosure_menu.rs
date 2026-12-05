@@ -871,6 +871,8 @@ fn collapse_restores_focus_before_reveal_ends_and_accordion_links_parts() {
         let node = ui.tree.semantic_node(ui.node(button)).unwrap();
         assert_eq!(node.controls, [ui.node(panel)]);
         assert!(node.flags.contains(SemanticsFlags::EXPANDED));
+        let panel = ui.tree.semantic_node(ui.node(panel)).unwrap();
+        assert_eq!(panel.labelled_by, Some(ui.node(button)));
     }
 }
 

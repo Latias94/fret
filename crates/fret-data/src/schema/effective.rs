@@ -412,6 +412,7 @@ pub fn lowering_type(tag: &str, name: &str) -> Option<&'static str> {
     }
     match (tag, name) {
         ("hold_button", "cancel-threshold") => Some("Length"),
+        ("tabs" | "radio_group", "value" | "default-value") => Some("RowKey"),
         _ => None,
     }
 }

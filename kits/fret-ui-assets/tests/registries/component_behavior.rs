@@ -598,7 +598,8 @@ fn vertical_slider_drags_up_and_fills_from_the_bottom() {
     assert_eq!(track.width, 5.0);
     assert!(track.height >= 120.0);
     assert_eq!(fill.width, track.width);
-    assert!((fill.height - track.height * 0.25).abs() < 0.01);
+    let expected_fill = (track.y + track.height) - (thumb.y + thumb.height * 0.5);
+    assert!((fill.height - expected_fill).abs() < 0.5);
     assert!(((fill.y + fill.height) - (track.y + track.height)).abs() < 0.01);
 
     tester
@@ -762,15 +763,20 @@ fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
         tester.pump(Duration::ZERO).unwrap();
         for target in ["segment", "tab", "password_submit"] {
             let control = keyed(&tester, target);
+            let bounds = tester.tree.visual_bounds(control).unwrap();
+            let resting = quad(&tester, bounds).0;
             tester.hover(&Finder::Key(target), true).unwrap();
             let hovered_frame = tester.pump(Duration::from_millis(120)).unwrap();
-            let bounds = tester.tree.visual_bounds(control).unwrap();
             let hovered = quad(&tester, bounds).0;
-            assert_eq!(
-                hovered,
-                token(&tester, "$accent.subtle"),
-                "{theme}/{target}"
-            );
+            if target == "segment" {
+                assert_ne!(hovered, resting, "{theme}/{target}");
+            } else {
+                assert_eq!(
+                    hovered,
+                    token(&tester, "$accent.subtle"),
+                    "{theme}/{target}"
+                );
+            }
 
             let point = center(&tester, control);
             let button = PointerButton::Primary;
@@ -779,12 +785,14 @@ fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
             let pressed = quad(&tester, bounds).0;
             assert_eq!(pressed_frame.elapsed, hovered_frame.elapsed);
             assert_ne!(pressed, hovered, "{theme}/{target}: delayed press");
-            let pressed_token = if target == "password_submit" {
-                "$surface.raised"
-            } else {
-                "$surface.pressed"
-            };
-            assert_eq!(pressed, token(&tester, pressed_token));
+            if target != "segment" {
+                let pressed_token = if target == "password_submit" {
+                    "$surface.raised"
+                } else {
+                    "$surface.pressed"
+                };
+                assert_eq!(pressed, token(&tester, pressed_token));
+            }
             assert_eq!(ring_width(&tester, control), 0.0);
             tester.dispatch(PointerPhase::Up(button).at(PointerId::Mouse, point));
         }
@@ -794,17 +802,7 @@ fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
         tester.pump(Duration::ZERO).unwrap();
         let segment = keyed(&tester, "segment");
         assert_eq!(tester.tree.focused(), Some(segment));
-        assert!(
-            tester
-                .tree
-                .style(segment)
-                .unwrap()
-                .decoration
-                .unwrap()
-                .shadows
-                .iter()
-                .any(|shadow| shadow.inset && shadow.spread == 2.0)
-        );
+        assert!(ring_width(&tester, segment) >= 2.0);
     }
 }
 

@@ -125,6 +125,7 @@ pub(crate) struct Disclosure {
 #[derive(Debug)]
 struct Reveal {
     progress: f32,
+    start: (f32, f32),
     open: bool,
     frozen: Option<FrozenSize>,
 }
@@ -184,7 +185,20 @@ impl FrozenSize {
 
 impl Reveal {
     fn eased(&self) -> f32 {
-        self.progress * self.progress * (3.0 - 2.0 * self.progress)
+        let end = f32::from(self.open);
+        if !self.moving() {
+            return end;
+        }
+        let (start, factor) = self.start;
+        let remaining = (1.0 - (self.progress - start) / (end - start)).clamp(0.0, 1.0);
+        end + (factor - end) * remaining.powi(3)
+    }
+
+    fn set_open(&mut self, open: bool) {
+        if self.open != open {
+            self.start = (self.progress, self.eased());
+            self.open = open;
+        }
     }
 
     fn moving(&self) -> bool {
@@ -223,7 +237,7 @@ impl Reveal {
             if self
                 .frozen
                 .as_ref()
-                .is_some_and(|freeze| !moving || freeze.axis != axis)
+                .is_some_and(|freeze| self.open || !moving || freeze.axis != axis)
                 && let Some(frozen) = self.frozen.take()
             {
                 let _ = slot.edit_style(|style| frozen.restore(style));
@@ -528,6 +542,9 @@ impl Disclosure {
                 }
             } else {
                 projection.semantics.inert = !open;
+                if self.accordion {
+                    projection.semantics.labelled_by = self.counterparts.get(&node).copied();
+                }
             }
             projector.project(
                 tree,
@@ -611,6 +628,7 @@ impl BaseRuntime {
             let added = matches!(entry, Entry::Vacant(_));
             let reveal = entry.or_insert(Reveal {
                 progress: f32::from(open),
+                start: (f32::from(open), f32::from(open)),
                 open,
                 frozen: None,
             });
@@ -627,7 +645,7 @@ impl BaseRuntime {
                     reveal.freeze(tree, node, disclosure.orientation);
                 }
             }
-            reveal.open = open;
+            reveal.set_open(open);
             if immediate {
                 reveal.progress = f32::from(open);
             }

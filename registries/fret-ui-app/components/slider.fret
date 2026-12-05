@@ -48,22 +48,29 @@ style (.app-slider-thumb) {
     background-clip: $(surface.clip)
     box-shadow: $(shadow.control)
     cursor: "pointer"
-    @transition(bg, 80.0ms, "ease")
-    @transition(border-color, 80.0ms, "ease")
+    @transition(bg, 80.0ms, "ease-out")
+    @transition(border-color, 80.0ms, "ease-out")
 }
 style (.app-slider-thumb:hover) {
     bg: $(accent.subtle)
 }
 style (.app-slider-thumb:active) {
-    bg: $(accent.primary)
-    border-color: $(accent.primary)
+    bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(surface.base) : $(accent.primary)
+    border-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(slider.track) : $(accent.primary)
     @transition(bg, 0.0ms, "linear")
     @transition(border-color, 0.0ms, "linear")
 }
-style (.app-slider-thumb:focus-visible) {
-    ring-width: 2
-    ring-offset: 1
-    ring-color: $(border.focus)
+style (.app-slider-thumb:focus-visible:not(:disabled)) {
+    border-color: $(border.focus)
+    box-shadow: "none"
+    ring-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 3
+    ring-offset: 0
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
+    @transition(border-color, 0.0ms, "linear")
+}
+style (.app-slider-thumb:is(:invalid, .invalid):focus-visible:not(:disabled)) {
+    border-color: $(status.danger)
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)
 }
 style (.app-slider-thumb:disabled) {
     bg: $(surface.elevated)
@@ -78,6 +85,7 @@ export template Slider {
     param max: Int = 100
     param step: Int = 1
     param orientation: String = "horizontal"
+    param aria_invalid: Bool = false
     param range: Bool = false
     param lower_label: String = "Minimum"
     param upper_label: String = "Maximum"
@@ -103,16 +111,18 @@ export template Slider {
                         key: "slider_fill"
                         class: "app-slider-fill"
                     }
-                    box &slider_thumb @part(thumb) {
+                    box &slider_thumb @part(thumb) @class(invalid, aria_invalid) {
                         key: "slider_thumb"
                         class: "app-slider-thumb"
                         aria-label: range ? lower_label : label
+                        aria-invalid: aria_invalid
                     }
                     if (range) {
-                        box &slider_upper_thumb @part(thumb) {
+                        box &slider_upper_thumb @part(thumb) @class(invalid, aria_invalid) {
                             key: "slider_upper_thumb"
                             class: "app-slider-thumb"
                             aria-label: upper_label
+                            aria-invalid: aria_invalid
                         }
                     }
                 }
@@ -130,6 +140,7 @@ export template RangeSlider {
     param max: Int = 100
     param step: Int = 1
     param orientation: String = "horizontal"
+    param aria_invalid: Bool = false
     param collision: String = "none"
     param min_steps_between_values: Int = 0
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
@@ -140,6 +151,7 @@ export template RangeSlider {
         max: max,
         step: step,
         orientation: orientation,
+        aria_invalid: aria_invalid,
         range: true,
         lower_label: lower_label,
         upper_label: upper_label,

@@ -1574,10 +1574,20 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
 
     // Several exported components share a file, so also check that each is used.
     let fixture_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
+    let controls = pack.load("@fret-ui/stories/app/controls.fret");
+    let controls_ui =
+        mount_registry_blueprint("app", "Story", controls, (720.0, 760.0), DataStore::new());
+    let controls_manifest = controls_ui
+        .mounted()
+        .unwrap()
+        .module()
+        .manifest("Story")
+        .unwrap();
     let mounted_templates: BTreeSet<_> = gallery_manifest
         .templates
         .iter()
         .chain(&fixture_manifest.templates)
+        .chain(&controls_manifest.templates)
         .map(|entry| {
             entry
                 .name
@@ -2798,8 +2808,8 @@ fn app_form_projects_affixes_into_one_frame_and_links_the_control() {
     let mount = tester.mounted().unwrap();
     assert_eq!(mount.part(frame), Some("frame"));
     assert_eq!(
-        mount.part(tester.tree.parent(number).unwrap()),
-        Some("frame")
+        tester.tree.parent(number),
+        Some(keyed(&tester, "number_frame"))
     );
     assert_eq!(
         tester.tree.children(frame),
@@ -3745,6 +3755,13 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     let warnings = Finder::Label("Show Warnings").find(&tester.snapshot());
     assert!(tester.tree.set_focus_in(tester.root(), warnings[0]));
     key(&mut tester, KeyCode::Space);
+    tester.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke {
+            physical_key: None,
+            key: KeyCode::Space,
+            modifiers: Default::default(),
+        },
+    });
     tester.pump(Duration::ZERO).unwrap();
     assert!(Finder::Key("message").find(&tester.snapshot()).is_empty());
 
@@ -3753,6 +3770,13 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     tester.dispatch(InputEvent::TextCommit("Active".into()));
     assert!(tester.tree.set_focus_in(tester.root(), warnings[1]));
     key(&mut tester, KeyCode::Space);
+    tester.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke {
+            physical_key: None,
+            key: KeyCode::Space,
+            modifiers: Default::default(),
+        },
+    });
     tester.pump(Duration::ZERO).unwrap();
     let projection = keyed(&tester, "projection");
     assert_eq!(tester.tree.parent(projection), Some(external));

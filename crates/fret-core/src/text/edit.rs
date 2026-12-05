@@ -1,15 +1,16 @@
 use std::{borrow::Cow, ops::Range};
 
 use fret_render::{Color, DrawList, Rect};
-use parley::{Affinity, BoundingBox, Cursor, Selection};
+use parley::{Affinity, BaseDirection, BoundingBox, Cursor, Selection};
 use smol_str::{SmolStr, format_smolstr};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
-    SecretBaseline, TextEditConfig, TextEditState, Utf16Range,
+    SecretBaseline, TextDirection, TextEditConfig, TextEditState, TextStyle, Utf16Range,
+    bidi::paragraph_direction_at,
     geometry::{Caret, EditGeometry, EditViewport},
     history::{EditKind, EditSelection, HistoryDirection},
-    ime::byte_range,
+    ime::{ImeCommitState, byte_range},
     paint_mark,
 };
 use crate::{
@@ -25,15 +26,37 @@ use crate::{
 };
 
 impl TextEditState {
-    accessors! {
-        pub(crate) fn sync(&mut self, text: SmolStr) -> () = {
+    pub(crate) fn sync(&mut self, text: SmolStr) -> bool {
+        if let Some(original) = &mut self.original {
+            original.clone_from(&text);
+        }
+        let replaced = self.draft != text;
+        if !replaced && !self.composing() && self.ime_commit != ImeCommitState::Pending {
+            return false;
+        }
+        let mut selection = self.selection_state();
+        if let Some(composition) = self.composition.take() {
+            selection = composition.selection;
+            self.retire_ime_commit();
+        } else if self.ime_commit == ImeCommitState::Pending {
+            self.retire_ime_commit();
+        }
+        if self.is_editing() {
+            selection.bytes = selection.bytes.map(|byte| text.floor_char_boundary(byte));
+        } else {
+            selection = EditSelection::at(text.len());
+        }
+        self.restore_selection(selection);
+        if replaced {
             self.history.clear();
-            self.pending_ime_commit = false;
-            self.restore_selection(EditSelection::at(text.len()));
-            if self.draft != text { self.content_revision = self.content_revision.saturating_add(1); }
+            self.content_revision = self.content_revision.saturating_add(1);
             self.draft = text;
-            self.invalidate_geometry();
-        };
+        }
+        self.invalidate_geometry();
+        true
+    }
+
+    accessors! {
         pub(crate) fn invalidate_geometry(&mut self) -> () = {
             self.viewport.geometry = None;
             self.viewport.last_reveal = None;
@@ -48,6 +71,7 @@ impl TextEditState {
         pub fn draft(&self) -> &str = self.draft.as_str();
         pub fn config(&self) -> Option<TextEditConfig> = self.config;
         pub fn is_editing(&self) -> bool = self.original.is_some();
+        pub(crate) fn has_edit_baseline(&self, text: &str) -> bool = self.original.as_deref() == Some(text);
         pub fn caret(&self) -> usize = self.selection[1];
         pub fn caret_utf16(&self) -> usize = self.utf16_offset(self.caret());
         pub fn selection(&self) -> Range<usize> = self.selection[0].min(self.caret())..self.selection[0].max(self.caret());
@@ -276,7 +300,11 @@ impl UiTree {
             }
         };
         pub(crate) fn is_text_input(&self, id: NodeId) -> bool = self.text_edit(id).is_some_and(|edit| edit.config.is_some());
-        pub(crate) fn focus_text(&mut self, root: NodeId, id: NodeId) -> bool = self.is_text_input(id) && self.begin_text(root, id);
+        pub(crate) fn focus_text(&mut self, root: NodeId, id: NodeId) -> bool = {
+            let editing = self.is_text_input(id) && self.begin_text(root, id);
+            if editing { self.resume_text_ime(root, id); }
+            editing
+        };
     }
     pub fn set_text_editing(&mut self, id: NodeId, editing: bool) {
         if !editing {
@@ -351,12 +379,11 @@ impl UiTree {
         };
         let changed = edit.draft != original;
         if discard {
-            edit.composition = None;
             edit.sync(original);
         }
         edit.history.stop_coalescing();
         edit.reset_reveal();
-        edit.pending_ime_commit = false;
+        edit.finish_pending_ime();
         let enabled = edit.config.is_some() || edit.selectable;
         let published = std::mem::take(&mut edit.published);
         self.sync_text_draft(id);
@@ -478,7 +505,7 @@ impl UiTree {
             self.center(id),
         );
     }
-    pub(super) fn sync_text_draft(&mut self, id: NodeId) {
+    pub(crate) fn sync_text_draft(&mut self, id: NodeId) {
         let text = self.text_edits[id].draft.clone();
         let changed = update(&mut self.kinds[id], NodeKind::Text(text));
         let mut dirty = DirtyFlags::PAINT | DirtyFlags::A11Y;
@@ -504,7 +531,7 @@ impl UiTree {
         };
         let text = single_line_text(edit, text);
         let text = edit.limit_replacement(&range, &text);
-        let reason = if edit.composing() || edit.pending_ime_commit {
+        let reason = if edit.composing() || edit.ime_commit == ImeCommitState::Pending {
             ChangeReason::ImeCommit
         } else {
             ChangeReason::Typing
@@ -514,7 +541,7 @@ impl UiTree {
             Some(_) => return false,
             None => edit.replace_recorded(range, text, kind),
         };
-        edit.pending_ime_commit = false;
+        edit.finish_pending_ime();
         self.sync_text_draft(id);
         if changed {
             self.publish_text_change(id, source, reason);
@@ -524,7 +551,7 @@ impl UiTree {
 
     accessors! {
         pub fn text_commit_is_ime(&self, id: NodeId) -> bool = self.active_text_edit(id)
-            .is_some_and(|edit| edit.composing() || edit.pending_ime_commit);
+            .is_some_and(|edit| edit.composing() || edit.ime_commit == ImeCommitState::Pending);
         pub(super) fn active_text_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit| edit.is_editing());
         pub(crate) fn selection_edit(&self, id: NodeId) -> Option<&TextEditState> = self.text_edit(id).filter(|edit|
             edit.is_editing() || edit.selectable || edit.config.is_some() && self.has_presentation_flag(id, SemanticsFlags::READ_ONLY));
@@ -616,7 +643,7 @@ impl UiTree {
     ) {
         let edit = &mut self.text_edits[id];
         edit.history.stop_coalescing();
-        edit.pending_ime_commit = false;
+        edit.finish_pending_ime();
         edit.preferred_x = preferred_x;
         if update(&mut edit.selection, selection.map(|p| p.byte))
             | update(&mut edit.affinity, selection.map(|p| p.affinity))
@@ -646,7 +673,7 @@ impl UiTree {
         else {
             return false;
         };
-        edit.pending_ime_commit = false;
+        edit.finish_pending_ime();
         if let Some(changed) = edit.replay_history(direction) {
             self.sync_text_draft(id);
             if changed {
@@ -660,7 +687,32 @@ impl UiTree {
         use KeyCode::{Backspace, Delete, Enter, NumpadEnter};
         let platform = self.shortcut_platform();
         if let Some(edit) = self.text_edits.get_mut(id) {
-            edit.pending_ime_commit = false;
+            edit.finish_pending_ime();
+            if !stroke.modifiers.ctrl
+                && !stroke.modifiers.meta
+                && matches!(
+                    stroke.key,
+                    KeyCode::Character(_)
+                        | KeyCode::Space
+                        | KeyCode::Numpad0
+                        | KeyCode::Numpad1
+                        | KeyCode::Numpad2
+                        | KeyCode::Numpad3
+                        | KeyCode::Numpad4
+                        | KeyCode::Numpad5
+                        | KeyCode::Numpad6
+                        | KeyCode::Numpad7
+                        | KeyCode::Numpad8
+                        | KeyCode::Numpad9
+                        | KeyCode::NumpadAdd
+                        | KeyCode::NumpadSubtract
+                        | KeyCode::NumpadMultiply
+                        | KeyCode::NumpadDivide
+                        | KeyCode::NumpadDecimal
+                )
+            {
+                edit.ime_commit = ImeCommitState::Idle;
+            }
         }
         let Some(edit) = self.selection_edit(id) else {
             return false;
@@ -693,7 +745,8 @@ impl UiTree {
         match &stroke.key {
             Enter | NumpadEnter if edit.is_editing() => {
                 let config = edit.config.unwrap_or_default();
-                if config.multiline && !(primary && config.submit_on_primary_enter) {
+                let explicit_submit = config.multiline && primary && config.submit_on_primary_enter;
+                if config.multiline && !explicit_submit {
                     return !mods.shortcut()
                         && self.replace_draft(
                             root,
@@ -707,12 +760,17 @@ impl UiTree {
                 if mods.shortcut() && !primary {
                     return false;
                 }
-                let handled = self
+                let blur_bound = self
                     .write_binding(id, "value")
-                    .is_some_and(|b| b.commit == CommitPolicy::Blur)
+                    .is_some_and(|binding| binding.commit == CommitPolicy::Blur);
+                let handled = blur_bound && !explicit_submit
                     || self.finish_text(
                         id,
-                        Some(CommitPolicy::Enter),
+                        Some(if blur_bound {
+                            CommitPolicy::Blur
+                        } else {
+                            CommitPolicy::Enter
+                        }),
                         source,
                         ChangeReason::Typing,
                     );
@@ -722,7 +780,7 @@ impl UiTree {
                 {
                     edit.history.clear();
                 }
-                let submit = mods.without_locks() == Modifiers::default()
+                let submit = (mods.without_locks() == Modifiers::default() || explicit_submit)
                     && self.trigger(id, &EventKind::Submit, source);
                 return handled || submit;
             }
@@ -783,7 +841,23 @@ impl UiTree {
                     None,
                 ))
             }
-            _ => edit.movement(stroke, mac_command, word_modifier, word, hard_line),
+            _ => {
+                let direction = TextStyle::defaulted(self.text_style(id))
+                    .resolve(self.layout.direction(id), None, 0.0)
+                    .direction;
+                edit.movement(
+                    stroke,
+                    mac_command,
+                    word_modifier,
+                    word,
+                    hard_line,
+                    if self.secret_text(id) && direction == TextDirection::Auto {
+                        TextDirection::Ltr
+                    } else {
+                        direction
+                    },
+                )
+            }
         }) else {
             return false;
         };
@@ -876,6 +950,7 @@ impl TextEditState {
         word_modifier: bool,
         word: bool,
         hard_line: bool,
+        direction: TextDirection,
     ) -> Option<(Caret, Option<f32>)> {
         use KeyCode::{Arrow, End, Home, PageDown, PageUp};
         use NavDirection::{Down, Left, Right, Up};
@@ -964,7 +1039,9 @@ impl TextEditState {
             let caret = self.caret();
             let byte = match key {
                 Arrow(dir @ (Left | Right)) => {
-                    let reversed = dir == Left;
+                    let rtl =
+                        paragraph_direction_at(&self.draft, caret, direction) == BaseDirection::Rtl;
+                    let reversed = (dir == Left) != rtl;
                     let range = self.selection();
                     if !mods.shift && !range.is_empty() && !word {
                         if reversed { range.start } else { range.end }

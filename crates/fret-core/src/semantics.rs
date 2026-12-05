@@ -33,6 +33,15 @@ pub(crate) use cursor::A11yChanges;
 pub use cursor::{A11yCursor, A11yLagged};
 pub use projection::SemanticsProjection;
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct SemanticFeedback {
+    labels: SmallVec<[NodeId; 4]>,
+    descriptions: SmallVec<[NodeId; 4]>,
+    description: Option<SmolStr>,
+    properties: Option<Arc<SemanticsProperties>>,
+    invalid: bool,
+}
+
 records! {
     #[derive(Clone, Copy, Eq, PartialEq)]
     /// Describes the minimum publication required to update a previously resolved node.
@@ -569,6 +578,26 @@ impl UiTree {
         }
     }
 
+    /// Adds validation feedback from a controller surrounding the interactive owner.
+    /// Only validation state, properties, descriptions and label relations are applied.
+    pub fn set_control_semantic_feedback(&mut self, id: NodeId, next: Option<ControlSemantics>) {
+        let next = next.map(|feedback| SemanticFeedback {
+            labels: feedback.additional_labels,
+            descriptions: feedback.additional_descriptions,
+            description: feedback.description,
+            properties: feedback.properties,
+            invalid: feedback.state.contains(PseudoState::INVALID),
+        });
+        if self.kind(id).is_some() && self.control_semantic_feedback.get(id) != next.as_ref() {
+            if let Some(next) = next {
+                self.control_semantic_feedback.insert(id, next);
+            } else {
+                self.control_semantic_feedback.remove(id);
+            }
+            self.mark_semantics(id);
+        }
+    }
+
     /// Publishes semantic fields and selector bits using the same controller state.
     pub fn set_control_semantics(&mut self, id: NodeId, next: Option<ControlSemantics>) {
         if self.kind(id).is_none() || self.control_semantics.get(id) == next.as_ref() {
@@ -785,6 +814,7 @@ impl UiTree {
             if owned.contains(PseudoState::OPEN) { flags.set(F::COLLAPSED, !state.contains(PseudoState::OPEN)); }
             if flags.contains(F::COLLAPSED) { flags.remove(F::EXPANDED); }
             if self.control_semantics.get(id).is_some_and(|control| control.aria_disabled) { flags.insert(F::DISABLED); }
+            if self.control_semantic_feedback.get(id).is_some_and(|feedback| feedback.invalid) { flags.insert(F::INVALID); }
             let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay_for(root, Some(id)))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
             flags.set(F::FOCUSABLE, self.accepts_accessibility_focus(id));
@@ -1018,6 +1048,28 @@ impl UiTree {
                 }
             }
         }
+        if let Some(feedback) = self.control_semantic_feedback.get(id) {
+            append_relation(
+                &mut node.labelled_by,
+                &mut node.additional_labels,
+                feedback.labels.iter().copied(),
+            );
+            append_relation(
+                &mut node.described_by,
+                &mut node.additional_descriptions,
+                feedback.descriptions.iter().copied(),
+            );
+            if node.description.is_none() {
+                node.description.clone_from(&feedback.description);
+            }
+            if let Some(properties) = &feedback.properties {
+                if node.properties.is_some() {
+                    node.properties_mut().apply_overlay(properties);
+                } else {
+                    node.properties = Some(Arc::clone(properties));
+                }
+            }
+        }
         if let Some(descriptions) = self.a11y_changes.descriptions.get(&id) {
             append_relation(
                 &mut node.described_by,
@@ -1083,14 +1135,26 @@ impl UiTree {
             node.actions.remove(A::EDIT_TEXT | NUMERIC_ACTIONS);
         }
         if node.flags.contains(F::SECRET) {
-            node.retain_relation_targets(|target| {
+            let public_target = |target| {
                 if target == id || self.kind(target).is_none() {
                     return false;
                 }
                 let flags = self.semantic_flags(target);
                 crate::NodeEligibility::projects_semantics(flags)
                     && !flags.intersects(F::SECRET | F::AGENT_HIDDEN)
-            });
+            };
+            node.retain_relation_targets(public_target);
+            let properties = node
+                .properties
+                .map(|properties| SemanticsProperties {
+                    required: properties.required,
+                    error_message: properties
+                        .error_message
+                        .filter(|target| public_target(*target)),
+                    ..Default::default()
+                })
+                .filter(|properties| *properties != SemanticsProperties::default())
+                .map(Arc::new);
             return Some(SemanticsNode {
                 actions: node.actions,
                 role: node.role,
@@ -1100,6 +1164,7 @@ impl UiTree {
                 described_by: node.described_by,
                 additional_labels: node.additional_labels,
                 additional_descriptions: node.additional_descriptions,
+                properties,
                 ..Default::default()
             });
         }
