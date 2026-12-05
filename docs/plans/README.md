@@ -2,7 +2,8 @@
 
 This is Fret's canonical execution index. It owns plan status and dependency order. The plans
 define engineering scope and acceptance, the [ADRs](../adr/README.md) own architectural decisions,
-and the [roadmap](../roadmap.md) groups future work.
+the [component craft standards](../component-craft-standards.md) own UI behavior/default benchmarks
+and the per-component sign-off tracker, and the [roadmap](../roadmap.md) groups future work.
 
 ## Dependency DAG & Parallelism Map
 

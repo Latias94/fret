@@ -165,7 +165,7 @@ Distilled from LoopUI, `egui_kittest`, Slint Live-Preview, and W3C DTCG 2025.10:
     AccessKit and `bevy_ui`.
 - **`[PLANNED]` Optional Named Action Payload Schemas & Additive `@fret(1)` Ergonomics**
   - Let applications declare static payload schemas for named `Action`s via `export enum` / `export struct` and `fret-bindgen` typed decoders while keeping dynamic host-boundary validation intact.
-  - Keep post-freeze `@fret(1)` language additions strictly corpus-driven and backward-compatible: bounded `choreography` `stagger` over named finite child sets, cascaded `@stop(track)` cancellation for infinite `@animation` tracks, static integer range `match` guards with overlap checking, and optional same-name field shorthand (`label` for `label: label`) once real `.fret` registries prove sustained boilerplate savings.
+  - Keep post-freeze `@fret(1)` language additions strictly corpus-driven and backward-compatible: bounded `choreography` `stagger` over named finite child sets, cascaded `@stop(track)` cancellation for infinite `@animation` tracks, static integer range `match` guards with overlap checking, and optional same-name field shorthand (`label` for `label: label`) once real `.fret` registries prove sustained boilerplate savings. Longer-term exploratory candidates such as parameterized scoped slots and container-size queries remain deferred until concrete authoring workloads demonstrate clear need without compromising single-node selector locality.
 
 ---
 
