@@ -4,8 +4,9 @@ use fret_cpu::{
 };
 use fret_render::{
     Affine2d, AxisStretchMode, BlendMode, BorderWidths, ClipPolygon, ClipShape, Color, ColorMatrix,
-    DamageRegion, DrawCmd, DrawList, MaterialId, NineSliceInsets, NineSliceStyle, Rect,
-    SpriteRadialFill, TextureFit, TextureId, TexturePaint, UvRect, font_resolver,
+    Corners, DamageRegion, DrawCmd, DrawList, MaterialId, NineSliceInsets, NineSliceStyle,
+    QuadDecoration, QuadPaint, Rect, SpriteRadialFill, TextureFit, TextureId, TexturePaint, UvRect,
+    font_resolver,
 };
 
 const RED: Color = Color::from_linear(1.0, 0.0, 0.0, 1.0);
@@ -52,6 +53,63 @@ fn render(
 
 fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     pixels.as_chunks::<4>().0[(y * width + x) as usize]
+}
+
+#[test]
+fn focus_ring_escapes_the_clip_only_if_its_quad_is_visible() {
+    let mut list = DrawList::new();
+    let decoration = list.push_decoration(&QuadDecoration {
+        ring_width: 2.25,
+        ring_offset: 1.0,
+        ring_color: BLUE,
+        ..Default::default()
+    });
+    let focus = |list: &mut DrawList, rect| {
+        list.push_quad(
+            rect,
+            GREEN,
+            BorderWidths::default(),
+            1.0,
+            QuadPaint {
+                decoration: Some(decoration),
+                ..Default::default()
+            },
+        );
+    };
+
+    let panel = Rect::new(20.0, 8.0, 10.0, 14.0);
+    list.push(DrawCmd::PushClip(ClipShape::rect(panel)));
+    list.push(DrawCmd::PushClip(ClipShape::new(panel, Corners::all(2.0))));
+    focus(&mut list, Rect::new(16.0, 10.0, 12.0, 10.0));
+    // The outer rectangular clip ends where this quad begins, inside the rounded clip's AA bounds.
+    focus(&mut list, Rect::new(30.0, 10.0, 8.0, 10.0));
+    list.push(DrawCmd::PopClip);
+    list.push(DrawCmd::PopClip);
+
+    list.push(DrawCmd::PushClip(ClipShape::new(
+        Rect::new(8.0, 27.0, 10.0, 10.0),
+        Corners::all(2.0),
+    )));
+    // The caster touches the rounded clip's one-pixel AA bounds without overlapping.
+    focus(&mut list, Rect::new(19.0, 27.0, 10.0, 10.0));
+    list.push(DrawCmd::PopClip);
+
+    let size = [48, 44];
+    let mut pixels = blank(size);
+    render(
+        &mut CpuUiRenderer::new(),
+        &list,
+        &mut pixels,
+        size,
+        DamageRegion::FULL,
+    );
+    assert_eq!(pixel(&pixels, size[0], 13, 15), [0, 0, 255, 255]);
+    assert_eq!(pixel(&pixels, size[0], 12, 15), [0; 4]);
+    assert_eq!(pixel(&pixels, size[0], 19, 15), [0; 4]);
+    assert_eq!(pixel(&pixels, size[0], 20, 15), [0, 255, 0, 255]);
+    assert_eq!(pixel(&pixels, size[0], 39, 15), [0; 4]);
+    assert_eq!(pixel(&pixels, size[0], 17, 32), [0; 4]);
+    assert_eq!(pixel(&pixels, size[0], 31, 32), [0; 4]);
 }
 
 #[test]

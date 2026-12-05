@@ -41,4 +41,5 @@ unicode-segmentation = "1"
 [dev-dependencies]
 allocation-counter = "0.8"
 font-test-data = { workspace = true }
+fret-render = { workspace = true, features = ["raster"] }
 ttf-noto-sans = { workspace = true }

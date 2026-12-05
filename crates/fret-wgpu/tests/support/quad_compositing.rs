@@ -408,10 +408,9 @@ fn scrolled_hairline_keeps_coverage_and_clipped_input_loses_its_ring() {
             [ortho_projection(extent, extent)],
             (TARGET, None),
         );
-        // The 0.5 logical-pixel line straddles the boundary between rows 32 and 33.
-        let alpha = (255.0 * 0.25 * scale_factor).round() as u8;
-        assert_pixel_near(&pixels, 30, 32, [alpha; 4]);
-        assert_pixel_near(&pixels, 30, 33, [alpha; 4]);
+        // The 0.5 logical-pixel line snaps to one fully covered physical row.
+        assert_eq!(at(&pixels, 30, 32), [0; 4]);
+        assert_eq!(at(&pixels, 30, 33), [255; 4]);
         assert_eq!(at(&pixels, 30, 31), [0; 4]);
         assert_eq!(at(&pixels, 30, 34), [0; 4]);
         assert_eq!(at(&pixels, 30, (62.0 * scale_factor) as u32), [0; 4]);
@@ -426,6 +425,18 @@ fn scaled_quad_keeps_its_antialiasing_fringe_inside_a_clip() {
     let transform = Mat4::from_translation(glam::vec3(100.75, 20.0, 0.0))
         * Mat4::from_scale(glam::Vec3::splat(0.125));
     let mut list = DrawList::new();
+    // Use a world surface whose model matrix cancels `pixels_to_model` so the
+    // fractional gap between the clip and the scaled quad is preserved without snapping.
+    let half = SIDE as f32 * 0.5;
+    let surface = UiSurface::WorldSpace3D {
+        width: SIDE as f32,
+        height: SIDE as f32,
+        pixels_per_unit: 1.0,
+        raster_scale: 1.0,
+        model_matrix: (Mat4::from_translation(glam::vec3(half, half, 0.0))
+            * Mat4::from_scale(glam::vec3(1.0, -1.0, 1.0)))
+        .to_cols_array_2d(),
+    };
     // The clip contains only the antialiasing fringe, not the unpadded geometry.
     list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
         96.0, 16.0, 4.53125, 32.0,
@@ -435,7 +446,7 @@ fn scaled_quad_keeps_its_antialiasing_fringe_inside_a_clip() {
     list.push(DrawCmd::PopTransform);
     list.push(DrawCmd::PopClip);
     renderer
-        .prepare(&mut state, &queue, &list, TARGET, SURFACE)
+        .prepare(&mut state, &queue, &list, WORLD_TARGET, surface)
         .unwrap();
     let pixels = render_pixels(
         &device,
@@ -443,7 +454,7 @@ fn scaled_quad_keeps_its_antialiasing_fringe_inside_a_clip() {
         &renderer,
         &state,
         [projection()],
-        (TARGET, None),
+        (WORLD_TARGET, Some(1.0)),
     );
     assert_pixel_near(&pixels, 100, 28, [64; 4]);
     assert_eq!(at(&pixels, 101, 28), [0; 4]);

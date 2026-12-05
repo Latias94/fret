@@ -1,7 +1,11 @@
 use std::cell::Cell;
 
 use font_test_data::{AHEM, CBDT};
-use fret_render::{Color, IconPath, IconStyle, font_resolver};
+use fret_render::{
+    Color, ColorTransfer, GlyphKey, IconPath, IconStyle, font_resolver,
+    glyph::{GammaParams, GlyphCoverage},
+};
+use swash::FontRef;
 
 use super::*;
 
@@ -35,6 +39,10 @@ fn center(rect: Rect) -> [f32; 2] {
     [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
 }
 
+fn coverage(color: Color) -> GlyphCoverage {
+    GlyphCoverage::new(color, GammaParams::default(), ColorTransfer::Linear)
+}
+
 #[test]
 fn fill_shadow_and_stroke_use_local_baseline_and_translation_snap() {
     let mut cache = CpuGlyphCache::default();
@@ -62,23 +70,29 @@ fn fill_shadow_and_stroke_use_local_baseline_and_translation_snap() {
     assert_eq!(shadow.bounds, fill.bounds.translated(offset));
     let color = Color::from_linear(0.25, 0.5, 0.75, 0.5);
     assert_eq!(
-        fill.sample(center(fill.bounds), color, false),
+        fill.sample(center(fill.bounds), color, false, coverage(color)),
         [0.125, 0.25, 0.375, 0.5]
     );
     assert_eq!(
-        shadow.sample(center(shadow.bounds), color, true),
+        shadow.sample(center(shadow.bounds), color, true, coverage(color)),
         [0.125, 0.25, 0.375, 0.5]
     );
     assert!(stroke.bounds.x < fill.bounds.x && stroke.bounds.width > fill.bounds.width);
     assert_eq!(
-        stroke.sample(center(fill.bounds), Color::WHITE, false),
+        stroke.sample(
+            center(fill.bounds),
+            Color::WHITE,
+            false,
+            coverage(Color::WHITE)
+        ),
         [0.0; 4]
     );
     assert!(
         stroke.sample(
             [stroke.bounds.x + 1.0, center(stroke.bounds)[1]],
             Color::WHITE,
-            false
+            false,
+            coverage(Color::WHITE),
         )[3] > 0.0
     );
 }
@@ -109,7 +123,7 @@ fn glyph_scale_animation_reuses_masks_and_keeps_resting_dpr_size() {
                 glyph: glyph.key,
                 stroke_q4: 0,
                 subpixel_x: 0,
-                hint_mode: dpr < 2.0,
+                hint_mode: false,
             },
         );
         assert!(cache.entries.contains_key(&resting_key), "DPR {dpr}");
@@ -169,12 +183,17 @@ fn same_glyph_id_isolated_by_font_namespace_and_revision() {
                 colored.bounds.x + x as f32 + 0.5,
                 colored.bounds.y + y as f32 + 0.5,
             ];
-            let ink = colored.sample(point, tint, false);
-            let shadow = colored.sample(point, tint, true);
+            let ink = colored.sample(point, tint, false, coverage(tint));
+            let shadow = colored.sample(point, tint, true, coverage(tint));
             assert_eq!(shadow, [0.0, 0.0, ink[3], ink[3]]);
             assert_eq!(
                 ink,
-                colored.sample(point, Color::WHITE.modulate_alpha(tint.a), false)
+                colored.sample(
+                    point,
+                    Color::WHITE.modulate_alpha(tint.a),
+                    false,
+                    coverage(Color::WHITE)
+                )
             );
             colored_pixels += usize::from(ink[3] > 0.25 && ink[0] > 0.1 && ink[1] > ink[2]);
         }
@@ -198,7 +217,7 @@ fn icons_fit_and_snap_the_view_box_and_keep_stroke_overhang() {
             1.0,
         )
         .unwrap();
-    let sample = |point| mask.sample(point, Color::WHITE, false)[3];
+    let sample = |point| mask.sample(point, Color::WHITE, false, coverage(Color::WHITE))[3];
     assert_eq!(mask.bounds, Rect::new(-0.25, 6.75, 30.0, 18.0));
     assert_eq!(sample([1.25, 15.25]), 1.0);
     assert_eq!(sample([10.25, 15.25]), 0.0);
@@ -230,9 +249,12 @@ fn lru_evicts_cold_masks_and_keeps_prepared_samples_alive() {
     assert!(cache.entries.contains_key(&key(&c)));
     cache.set_max_bytes(0);
     assert_eq!(cache.resident_bytes(), 0);
-    assert_eq!(pinned.sample(center(bounds), Color::WHITE, false), [1.0; 4]);
     assert_eq!(
-        raster(&mut cache, &b).sample(center(bounds), Color::WHITE, false),
+        pinned.sample(center(bounds), Color::WHITE, false, coverage(Color::WHITE)),
+        [1.0; 4]
+    );
+    assert_eq!(
+        raster(&mut cache, &b).sample(center(bounds), Color::WHITE, false, coverage(Color::WHITE)),
         [1.0; 4]
     );
     assert_eq!(cache.resident_bytes(), 0);
@@ -273,8 +295,18 @@ fn warm_mask_reads_and_lru_updates_do_not_allocate() {
             .unwrap()
             .unwrap();
         let icon = cache.icon(&icon, bounds, Affine2d::IDENTITY, 1.0).unwrap();
-        std::hint::black_box(glyph.sample(center(glyph.bounds), Color::WHITE, false));
-        std::hint::black_box(icon.sample(center(icon.bounds), Color::WHITE, false));
+        std::hint::black_box(glyph.sample(
+            center(glyph.bounds),
+            Color::WHITE,
+            false,
+            coverage(Color::WHITE),
+        ));
+        std::hint::black_box(icon.sample(
+            center(icon.bounds),
+            Color::WHITE,
+            false,
+            coverage(Color::WHITE),
+        ));
     };
     prepare();
     let count = allocation_counter::measure(|| {

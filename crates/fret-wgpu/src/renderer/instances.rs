@@ -33,7 +33,7 @@ pub(crate) struct QuadContour {
 pub(crate) struct GlyphInstance {
     pub bounds: Rect,
     pub color: [f32; 4],
-    // Clip, two packed texel coordinates, and mask kind.
+    // Clip, two packed texel coordinates, and GlyphMaskMeta.
     pub meta: Word,
 }
 

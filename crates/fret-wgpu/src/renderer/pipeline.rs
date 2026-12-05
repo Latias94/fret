@@ -1,6 +1,7 @@
 //! Built-in pipeline creation and layer blend states.
 
 use super::{PassTargetKey, WgpuUiRenderer, primitive_shader::PRIMITIVE_SHADER_PRELUDE};
+use fret_render::glyph::{GLYPH_MATH_WGSL, glyph_mask_wgsl};
 use fret_render::{BlendMode, FRAME_SHADER_PRELUDE};
 
 pub(super) type PipelineSet = [wgpu::RenderPipeline; 4];
@@ -29,8 +30,14 @@ impl BuiltinShaders {
         ),
     ];
 
-    fn source(wgsl: &str) -> String {
-        format!("{FRAME_SHADER_PRELUDE}\n{PRIMITIVE_SHADER_PRELUDE}\n{wgsl}")
+    fn source(index: usize) -> String {
+        let (_, wgsl) = Self::SOURCES[index];
+        let mut source = format!("{FRAME_SHADER_PRELUDE}\n{PRIMITIVE_SHADER_PRELUDE}\n{wgsl}");
+        if index == 2 {
+            source.push_str(GLYPH_MATH_WGSL);
+            source.push_str(&glyph_mask_wgsl());
+        }
+        source
     }
 
     pub(super) fn new(
@@ -40,10 +47,10 @@ impl BuiltinShaders {
     ) -> Self {
         let layouts = [Some(frame), Some(textures)];
         let shaders = std::array::from_fn(|index| {
-            let (label, source) = Self::SOURCES[index];
+            let (label, _) = Self::SOURCES[index];
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(Self::source(source).into()),
+                source: wgpu::ShaderSource::Wgsl(Self::source(index).into()),
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -347,8 +354,8 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
 "
         ),
     );
-    for (index, (name, source)) in BuiltinShaders::SOURCES.into_iter().enumerate() {
-        let (module, info) = validate(name, &BuiltinShaders::source(source));
+    for (index, (name, _)) in BuiltinShaders::SOURCES.into_iter().enumerate() {
+        let (module, info) = validate(name, &BuiltinShaders::source(index));
         if index == 3 {
             let constants = COLOR_MATRIX_CONSTANTS
                 .iter()

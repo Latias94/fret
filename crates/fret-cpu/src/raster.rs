@@ -1,4 +1,7 @@
-use fret_render::{BlendMode, ClipBox, DrawCmd, DrawList, PixelSnap, TextureId};
+use fret_render::{
+    BlendMode, ClipBox, ColorTransfer, DrawCmd, DrawList, PixelSnap, TextureId,
+    glyph::{GammaParams, GlyphCoverage},
+};
 use rustc_hash::FxHashMap;
 
 use crate::blur::Blur;
@@ -18,6 +21,7 @@ pub(crate) struct Frame<'a> {
     pub material: Option<&'a dyn CpuMaterialHook>,
     pub backdrop: BackdropPolicy,
     pub clear: Pixel,
+    pub glyph_presentation: (GammaParams, ColorTransfer),
     pub extent: PixelRect,
     pub scale: f32,
     pub halo: usize,
@@ -244,7 +248,9 @@ impl Frame<'_> {
         let clip = |x, y| self.coverage(draw.clip, x, y);
         match *command {
             DrawCmd::SdfQuad { .. } => {
-                if let Some(quad) = Quad::new(self.list, command, snap, derivative) {
+                if let Some(quad) =
+                    Quad::new(self.list, command, snap, derivative, |_| draw.ring_visible)
+                {
                     paint_pixels(canvas, pixels, |x, y| quad.paint(local(x, y), clip(x, y)));
                 }
             }
@@ -296,12 +302,17 @@ impl Frame<'_> {
                 tint_color_glyphs,
                 ..
             } => {
+                let (gamma, transfer) = self.glyph_presentation;
+                let coverage = GlyphCoverage::new(color, gamma, transfer);
                 for mask in &self.scene.masks[draw.masks.clone()] {
                     let pixels = draw.space.bounds(mask.bounds, pixels, self.scale, 0.0);
                     paint_pixels(canvas, pixels, |x, y| {
                         let point = local(x, y);
                         if contains(mask.bounds, point) {
-                            scale(mask.sample(point, color, tint_color_glyphs), clip(x, y))
+                            scale(
+                                mask.sample(point, color, tint_color_glyphs, coverage),
+                                clip(x, y),
+                            )
                         } else {
                             [0.0; 4]
                         }

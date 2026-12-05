@@ -164,16 +164,17 @@ fn outer_shadow_mask(p: vec2<f32>, size: vec2<f32>, radii: vec4<f32>,
 }
 
 fn inset_hole_mask(p: vec2<f32>, half_size: vec2<f32>, radii: FretRadii, elliptical: bool,
-                   shadow: vec4<f32>, pixel_to_local: mat2x2<f32>) -> f32 {
-    let hole_size = half_size - shadow.w;
+                   offset: vec2<f32>, spread: vec2<f32>, blur: f32,
+                   pixel_to_local: mat2x2<f32>) -> f32 {
+    let hole_size = half_size - spread;
     if any(hole_size <= vec2<f32>(0.0)) { return 0.0; }
-    let shifted = p - shadow.xy;
-    let radius_x = max(radii.x - shadow.w, vec4<f32>(0.0));
-    let radius_y = max(radii.y - shadow.w, vec4<f32>(0.0));
-    if shadow.z > 0.0 {
-        return blurred_rounded_rect(shifted, 2.0 * hole_size, min(radius_x, radius_y), shadow.z);
+    let shifted = p - offset;
+    let radius_x = max(radii.x - spread.x, vec4<f32>(0.0));
+    let radius_y = max(radii.y - spread.y, vec4<f32>(0.0));
+    if blur > 0.0 {
+        return blurred_rounded_rect(shifted, 2.0 * hole_size, min(radius_x, radius_y), blur);
     }
-    if elliptical && shadow.w != 0.0 {
+    if elliptical && any(spread != vec2<f32>(0.0)) {
         let span = vec2<f32>(max(radius_x.x + radius_x.y, radius_x.w + radius_x.z),
                              max(radius_y.x + radius_y.w, radius_y.y + radius_y.z));
         let fit = 2.0 * hole_size / max(span, vec2<f32>(1e-20));
@@ -351,6 +352,7 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
         }
         let shadow_count = (packed >> 2u) & 15u;
         let inset_mask = (packed >> 16u) & 255u;
+        let anisotropic_mask = packed >> 24u;
         let shadow_base = base + 2u + header.w;
         for (var index = 0u; index < shadow_count; index += 1u) {
             let address = shadow_base + index * 2u;
@@ -361,10 +363,13 @@ fn fs_main(input: FretVertex) -> @location(0) vec4<f32> {
                 let weight = outer_shadow_mask(p, size, radii, shadow, pixel_to_local);
                 outer = src_over(shadow_color * weight, outer);
             } else if inner_coverage > 0.0 {
-                let hole = inset_hole_mask(inner_p, inner_size, inner_radii, elliptical,
-                                           shadow, pixel_to_local);
+                let anisotropic = (anisotropic_mask & (1u << index)) != 0u;
+                let blur = select(shadow.z, 0.0, anisotropic);
+                let spread = vec2<f32>(shadow.w, select(shadow.w, shadow.z, anisotropic));
+                let hole = inset_hole_mask(inner_p, inner_size, inner_radii, elliptical || anisotropic,
+                                           shadow.xy, spread, blur, pixel_to_local);
                 var weight = 1.0 - hole;
-                if shadow.z == 0.0 {
+                if blur == 0.0 {
                     weight = max(inner_coverage - hole, 0.0) / inner_coverage;
                 }
                 inset = src_over(shadow_color * weight, inset);

@@ -1,6 +1,7 @@
 use fret_render::{
     BackgroundClip, BorderStyle, BorderWidths, BoxShadow, Color, Corners, GradientColorSpace,
-    GradientStop, GradientView, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, QuadDecorationView, Rect,
+    GradientStop, GradientView, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, PixelSnap, QuadDecorationView,
+    Rect,
 };
 
 use super::instances::{QuadContour, Word, unit_opacity};
@@ -96,7 +97,8 @@ pub(super) fn pack_quad_style(
     border_width: BorderWidths,
     corners: Corners,
     opacity: f32,
-    decoration: Option<(QuadDecorationView<'_>, bool, Option<f32>)>,
+    decoration: Option<(QuadDecorationView<'_>, bool)>,
+    snap: Option<PixelSnap>,
     projected: bool,
 ) -> PackedQuadStyle<'_> {
     let opacity = unit_opacity(opacity);
@@ -111,7 +113,7 @@ pub(super) fn pack_quad_style(
     let mut pad = 0.0;
     let mut flags = if projected { PROJECTED_AA_FLAG } else { 0 };
     let mut extra = None;
-    if let Some((decoration, ring_visible, ring_scale)) = decoration {
+    if let Some((decoration, ring_visible)) = decoration {
         let mut ring_width = finite_length(decoration.ring_width).max(0.0);
         let mut ring_offset = finite_length(decoration.ring_offset);
         let ring = if ring_visible {
@@ -120,8 +122,12 @@ pub(super) fn pack_quad_style(
             [0.0; 4]
         };
         let (ring, ring_width, ring_offset) = if ring_width > 0.0 && ring[3] > 0.0 {
-            if let Some(scale) = ring_scale {
-                let scale = f64::from(scale);
+            if let Some([x, y]) = snap.map(PixelSnap::density)
+                && x == y
+                && x.is_finite()
+                && x > 0.0
+            {
+                let scale = f64::from(x);
                 let inner = (f64::from(ring_offset) * scale).round();
                 let outer = ((f64::from(ring_offset) + f64::from(ring_width)) * scale).round();
                 let width = (outer - inner).max(1.0) / scale;
@@ -156,6 +162,7 @@ pub(super) fn pack_quad_style(
                 features,
                 shadows,
                 gradient,
+                snap,
             });
         }
     }
@@ -183,6 +190,7 @@ pub(super) struct PackedDecoration<'a> {
     features: u32,
     shadows: &'a [BoxShadow],
     gradient: Option<GradientView<'a>>,
+    snap: Option<PixelSnap>,
 }
 
 impl PackedDecoration<'_> {
@@ -204,15 +212,23 @@ impl PackedDecoration<'_> {
         words[base + 1][2] =
             self.features | ((self.shadows.len() as u32) << 2) | gradient_meta | (inset_mask << 16);
         words[base + 1][3] = gradient_words;
-        for &shadow in self.shadows {
-            let shadow = shadow.sanitized();
+        for (index, shadow) in self.shadows.iter().enumerate() {
+            let shadow = shadow.resolve(self.snap);
+            let [spread_x, spread_y] = shadow.spread;
+            // An anisotropically snapped hard inset uses the blur word for its Y spread.
+            let blur_or_spread_y = if spread_x != spread_y {
+                words[base + 1][2] |= 1 << (24 + index);
+                spread_y
+            } else {
+                shadow.blur
+            };
             words.push(premultiplied(shadow.color).map(f32::to_bits));
             words.push(
                 [
                     shadow.offset[0],
                     shadow.offset[1],
-                    shadow.blur,
-                    shadow.spread,
+                    blur_or_spread_y,
+                    spread_x,
                 ]
                 .map(f32::to_bits),
             );
@@ -342,7 +358,7 @@ fn premultiplied(color: Color) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fret_render::{Gradient, QuadDecoration};
+    use fret_render::{Affine2d, Gradient, QuadDecoration};
 
     fn words_for(decoration: &QuadDecoration) -> Vec<Word> {
         let mut words = Vec::new();
@@ -351,7 +367,8 @@ mod tests {
             BorderWidths::all(2.0),
             Corners::default(),
             1.0,
-            Some((decoration.as_view(), true, None)),
+            Some((decoration.as_view(), true)),
+            None,
             false,
         )
         .decoration
@@ -488,7 +505,8 @@ mod tests {
                 BorderWidths::default(),
                 Corners::default(),
                 1.0,
-                Some((decoration.as_view(), true, None)),
+                Some((decoration.as_view(), true)),
+                None,
                 false,
             )
         }
@@ -508,7 +526,7 @@ mod tests {
 
     #[test]
     fn ring_snaps_both_edges_and_keeps_positive_width_at_fractional_dpi() {
-        let pack = |ring_width, ring_offset, scale| {
+        let pack = |ring_width, ring_offset, scale: Option<f32>| {
             let decoration = QuadDecoration {
                 ring_width,
                 ring_offset,
@@ -520,7 +538,8 @@ mod tests {
                 BorderWidths::default(),
                 Corners::default(),
                 1.0,
-                Some((decoration.as_view(), true, scale)),
+                Some((decoration.as_view(), true)),
+                scale.and_then(|scale| PixelSnap::new(scale, Affine2d::IDENTITY)),
                 false,
             );
             let ring = style.has_ring();
