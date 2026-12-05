@@ -26,16 +26,30 @@ style (.app-toggle-group[data-orientation="vertical"]) {
     align-items: "start"
 }
 style (.app-toggle:checked:not(:disabled)) {
-    bg: $(accent.subtle)
-    border-color: $(border.strong)
+    bg: mix($(accent.subtle), $(accent.primary), 0.08)
+    border-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.info) : $(accent.primary)
 }
 style (.app-toggle:checked:hover:not(:disabled)) {
-    bg: $(surface.hover)
-    border-color: $(border.strong)
+    bg: mix($(accent.subtle), $(accent.primary), 0.10)
+    border-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.info) : $(accent.primary)
 }
 style (.app-toggle:checked:active:not(:disabled)) {
-    bg: $(surface.pressed)
-    border-color: $(border.strong)
+    bg: mix($(accent.subtle), $(accent.primary), 0.12)
+    border-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.info) : $(accent.primary)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-toggle:focus-visible:not(:disabled)) {
+    border-color: $(border.focus)
+    box-shadow: "none"
+    z-index: 2
+    ring-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 3
+    ring-offset: 0
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
+    @transition(border-color, 0.0ms, "linear")
+}
+style (.app-toggle:is(:invalid, .invalid):focus-visible:not(:disabled)) {
+    border-color: $(status.danger)
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)
 }
 style (.app-toggle-caption) {
     min-width: 0px
@@ -46,6 +60,7 @@ export template Toggle {
     param label: String = "Toggle"
     param size: ToggleSize = md
     param disabled: Bool = false
+    param aria_invalid: Bool = false
     event change(Bool)
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     toggle &toggle @part(root) ...root {
@@ -53,10 +68,11 @@ export template Toggle {
         value <=>? checked
         on change(value) => emit self::change(value)
         disabled: disabled
-        box &toggle_trigger @part(trigger) @fact(toggle-size, size) {
+        box &toggle_trigger @part(trigger) @fact(toggle-size, size) @class(invalid, aria_invalid) {
             key: "toggle_trigger"
             class: f"app-button app-button-text app-toggle app-button-variant-outline app-button-size-{size}"
             aria-label: label
+            aria-invalid: aria_invalid
             text &toggle_label {
                 class: f"app-button-text app-toggle-caption app-button-variant-outline app-button-size-{size}"
                 value: label
@@ -74,6 +90,7 @@ export template ToggleGroup {
     param orientation: String = "horizontal"
     param size: ToggleSize = md
     param disabled: Bool = false
+    param aria_invalid: Bool = false
     event change(Value?)
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     if ((len(items) ?? 0) > 0) {
@@ -81,6 +98,7 @@ export template ToggleGroup {
             key: "toggle_group"
             class: "app-toggle-group"
             aria-label: label
+            aria-invalid: aria_invalid
             value <=>? selected
             on change(value) => emit self::change(value)
             multiple: multiple
@@ -88,10 +106,11 @@ export template ToggleGroup {
             orientation: orientation
             disabled: disabled
             for item in (items) key (item.id) {
-                box &toggle_item @part(item) @fact(toggle-size, size) {
+                box &toggle_item @part(item) @fact(toggle-size, size) @class(invalid, aria_invalid) {
                     class: f"app-button app-button-text app-toggle app-button-variant-outline app-button-size-{size}"
                     item-key: item.id
                     labelled-by: "#toggle_item_label"
+                    aria-invalid: aria_invalid
                     disabled: item.disabled == true
                     text &toggle_item_label @fact(toggle-size, size) {
                         key: "toggle_item_label"

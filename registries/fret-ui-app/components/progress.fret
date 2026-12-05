@@ -86,7 +86,7 @@ style (.app-spinner) {
     align-self: "start"
     pointer-filter: "ignore-tree"
 }
-style (.app-spinner-icon) {
+style (.app-spinner-icon.animated) {
     @animation(
         track: "app-spinner-turn",
         frames: "app_spinner_turn",
@@ -147,6 +147,7 @@ export template Progress {
 export template Spinner {
     param label: String = "Loading"
     param size: Number = 16
+    param color: Color = $(accent.brand)
     param show_label: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &spinner export @part(root) ...root {
@@ -154,12 +155,12 @@ export template Spinner {
         role: "status"
         aria-live: "polite"
         aria-label: label
-        box &spinner_rotation {
+        box &spinner_rotation @class(animated, $(env.reduced-motion) != true) {
             class: "app-spinner-icon"
             icons::Icon &spinner_icon(
                 path: $(icons::icon.refresh),
                 size: size,
-                color: $(accent.brand),
+                color: color,
             )
         }
         if (show_label) {
