@@ -125,6 +125,35 @@ impl PaintDamage {
     }
 }
 
+impl super::PaintCache {
+    /// Borrows the conservative surface-space footprints of the last tracked
+    /// extraction. Each node can contribute several paint records. An individual
+    /// `None` footprint is unbounded. The outer `None` means no valid snapshot.
+    /// Enable damage tracking before extraction to make these records available.
+    pub fn inspect_paint_bounds(
+        &self,
+        tree: TreeId,
+        root: NodeId,
+    ) -> Option<impl Iterator<Item = (NodeId, Option<Rect>)> + '_> {
+        let snapshot = self.damage.as_ref()?.surfaces.get(&(tree, root))?;
+        Some(snapshot.records.iter().map(|record| {
+            let (RecordKey::Paint(key, _) | RecordKey::Layer(key, _)) = record.key;
+            let node = match key {
+                PaintKey::Node(node)
+                | PaintKey::Preview(node)
+                | PaintKey::Overlay(node)
+                | PaintKey::Scrim(node) => node,
+            };
+            let bounds = match record.bounds {
+                Footprint::Rect(rect) => Some(rect),
+                Footprint::Unbounded => None,
+                Footprint::Empty => Some(Rect::default()),
+            };
+            (node, bounds)
+        }))
+    }
+}
+
 #[derive(Debug, Default)]
 struct Snapshot {
     scale: u32,

@@ -7,6 +7,7 @@ pub mod diagnostics;
 pub mod docs;
 pub mod format;
 mod lint;
+pub mod oracle;
 mod overlay;
 mod parts;
 pub mod patch;

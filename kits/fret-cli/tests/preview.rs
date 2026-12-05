@@ -459,3 +459,103 @@ fn phantom_renders_offscreen_around_the_unavailable_host_render_slot() {
     assert!(remainder.is_empty());
     assert!(pixels.iter().any(|pixel| pixel[3] > 0));
 }
+
+#[test]
+fn oracle_reports_square_flush_corners_and_ellipsized_alerts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oracle.fret");
+    let source = r#"@fret(1)
+template Main {
+    box {
+        flex-direction: "column"
+        box {
+            width: 110px
+            height: 30px
+            radius: 8
+            clip-children: true
+            box {
+                key: "flush"
+                width: 110px
+                height: 24px
+                background: #fff
+            }
+        }
+        col {
+            role: "alert"
+            text {
+                key: "error"
+                value: "The provided account could not be verified"
+                width: 55px
+                height: 26px
+                font-size: 14px
+                wrap: false
+                text-overflow: "ellipsis"
+            }
+        }
+    }
+}
+"#;
+    fs::write(&path, source).unwrap();
+    let args = [
+        "--check",
+        path.to_str().unwrap(),
+        "--size=128x100",
+        "--text-scale=2",
+    ];
+    let report = preview(&args, false);
+    assert_eq!(report["oracle"]["schema_version"], 1);
+    assert_eq!(report["oracle"]["verdict"], "fail");
+    assert_eq!(phase(&report, "layout"), "failed");
+    let findings = report["oracle"]["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["rule_id"] == "FRT-RT-006"
+        && f["node_key"] == "flush"
+        && f["measurements"]["inner"] == 0.0
+        && f["related_spans"].as_array().unwrap().len() == 2));
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["rule_id"] == "truncated_text" && f["node_key"] == "error")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["coverage_limit"] == "non_scalable_px_fonts")
+    );
+
+    let ordinary = source
+        .replace("role: \"alert\"", "")
+        .replace("font-size: 14px", "font-size: 0.875rem")
+        .replace(
+            "background: #fff",
+            "background: #fff\n                radius: 8",
+        );
+    fs::write(&path, ordinary).unwrap();
+    let report = preview(&args, true);
+    let findings = report["oracle"]["findings"].as_array().unwrap();
+    assert!(!findings.iter().any(|f| f["rule_id"] == "FRT-RT-006"
+        || f["rule_id"] == "truncated_text"
+        || f["coverage_limit"] == "non_scalable_px_fonts"));
+}
+
+#[test]
+fn an_unreachable_focus_target_exits_with_constraint_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("focus.fret");
+    fs::write(
+        &path,
+        "@fret(1)\ntemplate Main { box { width: 40px; height: 40px } }\n",
+    )
+    .unwrap();
+    let report = preview(
+        &[
+            "--check",
+            path.to_str().unwrap(),
+            "--size=128x100",
+            "--focus=missing",
+        ],
+        false,
+    );
+    assert_eq!(report["oracle"]["cannot_satisfy_constraints"], true);
+    assert_eq!(report["oracle"]["verdict"], "fail");
+    assert_eq!(phase(&report, "layout"), "passed");
+}

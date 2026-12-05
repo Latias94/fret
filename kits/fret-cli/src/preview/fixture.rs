@@ -16,6 +16,7 @@ use fret_data::{
     patch::MountedBlueprint,
 };
 use fret_render::{Color, TextureId};
+use fret_tooling::oracle::OracleRepro;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -39,6 +40,12 @@ impl Fixture {
     pub(super) fn new(options: &PreviewOptions) -> CliResult<Self> {
         if !options.scale.is_finite() || options.scale <= 0.0 || options.size.contains(&0) {
             return Err("preview size and scale must be finite and positive".into());
+        }
+        if !options.text_scale.is_finite()
+            || options.text_scale <= 0.0
+            || options.text_scale > f32::MAX / 16.0
+        {
+            return Err("preview text scale must yield a finite, positive root font size".into());
         }
         let pixels = options
             .size
@@ -70,6 +77,19 @@ impl Fixture {
             frames: 3,
             step_ms: 16,
         })
+    }
+
+    pub(super) fn oracle_repro(&self) -> OracleRepro {
+        let theme = match self.theme {
+            PreviewTheme::Light => "light",
+            PreviewTheme::Dark => "dark",
+            PreviewTheme::HighContrast => "high-contrast",
+        };
+        OracleRepro {
+            viewport: self.logical_size,
+            theme: theme.into(),
+            steps: Vec::new(),
+        }
     }
 
     pub(super) fn step_seconds(&self) -> f32 {

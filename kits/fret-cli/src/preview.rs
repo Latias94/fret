@@ -1,6 +1,7 @@
 mod fixture;
 mod inspect;
 mod pixels;
+mod probe;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-use fret_base::{BaseRuntime, UiSurfaceRuntime};
+use fret_base::BaseRuntime;
 use fret_core::{UiTree, layout::ViewportMetrics, paint::PaintCache};
 use fret_data::{
     BlueprintError, DataStore, MountId, UiBlueprint,
@@ -21,7 +22,8 @@ use fret_data::{
     patch::{CompiledModule, CustomTagSpec, EnvironmentScope, MountOptions},
     sandbox::{BlueprintDraft, SandboxPolicy},
 };
-use fret_render::{DrawList, UiSurface};
+use fret_render::{Color, DrawList, Rect, UiSurface};
+use fret_tooling::oracle::{self, OracleFinding, OracleReport, OracleRepro, OracleVerdict};
 use fret_tooling::patch::PatchPreview;
 use fret_tooling::{Diagnostic, Severity, check_error, standard_tags};
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,7 @@ use self::{fixture::Fixture, inspect::NodeLocation, pixels::CpuReport};
 pub(super) const USAGE: &str = "Usage: fret preview <source.fret> [--entry <template>] [--check] \
 [-o|--output|--out <preview.png>] [--format human|json] [--theme light|dark|high-contrast] \
 [--size <width>x<height>] [--scale <dpi-scale>] [--rtl] [--pseudo-l10n] [--data <mock.json>] \
+[--text-scale <factor>] [--focus <key>] [--resting-border <key>] \
 [--backend cpu|gpu] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
@@ -66,6 +69,11 @@ pub(super) struct PreviewOptions {
     pub data: Option<Value>,
     pub backend: PreviewBackend,
     pub png: bool,
+    pub text_scale: f32,
+    pub focus: Option<String>,
+    pub resting_border: Option<String>,
+    #[serde(skip)]
+    pub probe_first_focus: bool,
 }
 
 impl Default for PreviewOptions {
@@ -80,6 +88,10 @@ impl Default for PreviewOptions {
             data: None,
             backend: PreviewBackend::default(),
             png: false,
+            text_scale: 1.0,
+            focus: None,
+            resting_border: None,
+            probe_first_focus: false,
         }
     }
 }
@@ -96,6 +108,7 @@ pub(super) struct PreviewReport {
     entry: Option<String>,
     backend: PreviewBackend,
     fixture: Fixture,
+    oracle: OracleReport,
     phases: Phases,
     diagnostics: Vec<Diagnostic>,
     issues: Vec<Issue>,
@@ -199,6 +212,7 @@ impl PreviewReport {
             entry: options.entry.clone(),
             backend: options.backend,
             fixture: Fixture::new(options)?,
+            oracle: OracleReport::default(),
             phases: Phases::default(),
             diagnostics: Vec::new(),
             issues: Vec::new(),
@@ -210,8 +224,16 @@ impl PreviewReport {
     }
 
     pub(super) fn has_failures(&self) -> bool {
-        self.phases.cannot_preview()
+        self.oracle.failed()
+            || self.phases.cannot_preview()
             || [self.phases.layout, self.phases.semantics].contains(&Status::Failed)
+    }
+
+    fn record_oracle(&mut self, mut finding: OracleFinding) {
+        finding
+            .repro
+            .get_or_insert_with(|| self.fixture.oracle_repro());
+        self.oracle.push(finding);
     }
 
     fn fail(
@@ -287,6 +309,15 @@ impl PreviewReport {
             }
             writeln!(out)?;
         }
+        for finding in &self.oracle.findings {
+            if finding.verdict != OracleVerdict::Pass {
+                writeln!(
+                    out,
+                    "oracle {} {:?} — {}",
+                    finding.rule_id, finding.verdict, finding.message
+                )?;
+            }
+        }
         if let Some(cpu) = &self.cpu {
             cpu.write_text(out)?;
         }
@@ -352,12 +383,20 @@ pub(super) fn preview_uri(
             for uri in uris {
                 report.limit(&Phase::ALL, "pending_source", uri.to_string(), None);
             }
+            report.oracle.limit(
+                oracle::CoverageLimit::SurfaceUnavailable,
+                "The source could not be loaded for runtime inspection",
+            );
             Ok(PreviewResult { report, png: None })
         }
         Err(error) => {
             let mut report = PreviewReport::new(uri, options)?;
             report.diagnostics = crate::check::load_diagnostics(&error, uri, &tags);
             report.phases.static_check = Status::Failed;
+            report.oracle.limit(
+                oracle::CoverageLimit::SurfaceUnavailable,
+                "The source could not be loaded for runtime inspection",
+            );
             Ok(PreviewResult { report, png: None })
         }
     }
@@ -476,6 +515,22 @@ fn preview_candidate(
         None
     };
     report.apply_coverage();
+    if report.phases.mount != Status::Passed {
+        report.oracle.limit(
+            oracle::CoverageLimit::SurfaceUnavailable,
+            "Static checks or mounting prevented a runtime inspection",
+        );
+    } else if report.coverage.iter().any(|limit| {
+        limit
+            .phases
+            .iter()
+            .any(|phase| matches!(phase, Phase::Layout | Phase::Semantics))
+    }) {
+        report.oracle.limit(
+            oracle::CoverageLimit::HostFixtureIncomplete,
+            "Host data, localization, or controllers limit the inspected fixture",
+        );
+    }
     Ok(PreviewResult { report, png })
 }
 
@@ -514,10 +569,12 @@ fn render_entry(
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let fixture = &report.fixture;
+    let warmup = fixture.frames;
     let blueprint = candidate.source();
     let locale = fixture.install_locale(&mut tree, &mut store);
     let mock = fixture::install_data(&mut store, blueprint, manifest, options.data.as_ref())?;
-    let viewport = ViewportMetrics::new(options.size.map(|n| n as f32));
+    let mut viewport = ViewportMetrics::new(options.size.map(|n| n as f32));
+    viewport.root_font_size *= options.text_scale;
     let mut mount = MountOptions {
         track_changes: true,
         environment: EnvironmentScope::Initial(fixture.environment(viewport)),
@@ -562,6 +619,9 @@ fn render_entry(
 
     let mut text = fixture::text_cache();
     let mut paint_cache = PaintCache::new();
+    if options.focus.is_some() || options.probe_first_focus {
+        paint_cache.enable_damage_tracking();
+    }
     let mut draw_list = DrawList::new();
     let [width, height] = viewport.size;
     let surface = UiSurface::Offscreen {
@@ -572,19 +632,77 @@ fn render_entry(
     let root = mounted.root();
     let input = SurfaceFrameInput::new(root, viewport, options.scale, fixture.step_seconds())
         .for_surface(surface);
-    for _ in 0..fixture.frames {
-        let _ = tree.take_anim_frame_request();
-        tree.tick_caret(input.delta_seconds);
-        let frame = SurfaceFrame {
+    let mut probe = probe::PreviewProbe {
+        runtime: SurfaceFrame {
             tree: &mut tree,
             store: &mut store,
             text: &mut text,
             paint_cache: &mut paint_cache,
             draw_list: &mut draw_list,
-        };
-        if let Err(error) = UiSurfaceRuntime::new(frame, &mut base).step(input, [&mut mounted]) {
+        },
+        base: &mut base,
+        mounted: &mut mounted,
+        input,
+    };
+    let (previous, idle) = match probe.settle(warmup) {
+        Ok(samples) => samples,
+        Err(error) => {
             report.blueprint_error(Phase::Mount, &error, tags);
             return Ok(None);
+        }
+    };
+    report.record_oracle(oracle::inspect_idle(&previous, idle));
+    if let Some(key) = &options.resting_border {
+        if let Some(finding) = probe.runtime.tree.find_by_key(root, key).and_then(|node| {
+            oracle::inspect_resting_border(probe.runtime.tree, node, Color::TRANSPARENT)
+        }) {
+            report.record_oracle(finding);
+        } else {
+            report.oracle.cannot_satisfy(
+                vec!["resting_border".into()],
+                "The requested node must have a painted resting border",
+            );
+        }
+    }
+    if options.focus.is_some() || options.probe_first_focus {
+        let baseline =
+            oracle::FocusBaseline::capture(probe.runtime.tree, probe.runtime.tree.node_ids());
+        let focused = probe.focus(options.focus.as_deref());
+        if focused {
+            let (previous, idle) = match probe.settle(warmup) {
+                Ok(samples) => samples,
+                Err(error) => {
+                    report.blueprint_error(Phase::Mount, &error, tags);
+                    return Ok(None);
+                }
+            };
+            let repro = OracleRepro {
+                steps: vec![
+                    "Move keyboard focus to the target".into(),
+                    "Advance the surface to settlement".into(),
+                ],
+                ..report.fixture.oracle_repro()
+            };
+            let mut finding = oracle::inspect_idle(&previous, idle);
+            finding.repro = Some(repro.clone());
+            report.record_oracle(finding);
+            let evidence = oracle::inspect_focus(
+                probe.runtime.tree,
+                root,
+                Rect::new(0.0, 0.0, width, height),
+                &baseline,
+                probe.runtime.paint_cache,
+                Color::TRANSPARENT,
+            );
+            if let Some(mut finding) = evidence {
+                finding.repro = Some(repro);
+                report.record_oracle(finding);
+            }
+        } else if options.focus.is_some() {
+            report.oracle.cannot_satisfy(
+                vec!["keyboard_focus".into(), "focus_indicator".into()],
+                "The requested focus target could not receive keyboard focus",
+            );
         }
     }
     report.phases.mount = Status::Passed;
@@ -597,7 +715,11 @@ fn render_entry(
         &mounted,
         &base,
         &mut text,
-        viewport.root_font_size,
+        inspect::LayoutFixture {
+            blueprint,
+            root_font_size: viewport.root_font_size,
+            text_scale: options.text_scale,
+        },
     );
     inspect::collect_accessibility(
         report,
@@ -622,13 +744,23 @@ fn render_entry(
     Ok(png)
 }
 
-pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
-    let mut options = PreviewOptions::default();
+pub(super) fn run(args: impl Iterator<Item = OsString>) -> CliResult<bool> {
+    run_with_defaults(args, false)
+}
+
+pub(super) fn run_with_defaults(
+    mut args: impl Iterator<Item = OsString>,
+    skin_check: bool,
+) -> CliResult<bool> {
+    let mut options = PreviewOptions {
+        probe_first_focus: skin_check,
+        ..PreviewOptions::default()
+    };
     let mut sources = Sources::default();
     let mut input = None;
     let mut output = None;
     let mut data = None;
-    let mut check = false;
+    let mut check = skin_check;
     let mut json = false;
     while let Some(arg) = args.next() {
         let mut value = || next(&mut args, &arg);
@@ -650,6 +782,13 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             Some("--pseudo-l10n") => options.pseudo_l10n = true,
             Some("--size") => options.size = logical_size(&utf8(value()?)?)?,
             Some("--scale") => options.scale = utf8(value()?)?.parse()?,
+            Some("--text-scale") => options.text_scale = utf8(value()?)?.parse()?,
+            Some("--focus") => set_once(&mut options.focus, utf8(value()?)?, "--focus")?,
+            Some("--resting-border") => set_once(
+                &mut options.resting_border,
+                utf8(value()?)?,
+                "--resting-border",
+            )?,
             Some("--theme") => {
                 options.theme = match utf8(value()?)?.as_str() {
                     "light" => PreviewTheme::Light,

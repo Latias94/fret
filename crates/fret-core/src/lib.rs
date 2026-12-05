@@ -4,6 +4,7 @@
 //! `fret-core` never owns a window, event loop, or GPU device.
 
 pub mod behaviors;
+pub mod diagnostics;
 mod eligibility;
 pub mod input;
 pub mod layout;

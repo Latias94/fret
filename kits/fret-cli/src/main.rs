@@ -8,6 +8,7 @@ mod l10n;
 mod mcp;
 mod patch;
 mod preview;
+mod skin;
 mod transaction;
 
 use std::{
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
         Some("mcp") => mcp::run(args),
         Some("patch") => patch::run(args),
         Some("preview") => preview::run(args),
+        Some("skin") => skin::run(args),
         Some("tokens") => tokens_command(args),
         Some("l10n") => l10n::run(args),
         Some("-h" | "--help") => {
@@ -89,6 +91,7 @@ fn print_help() {
         author::FMT_USAGE,
         author::DOCS_USAGE,
         preview::USAGE,
+        skin::USAGE,
         patch::USAGE,
         add::USAGE,
         mcp::USAGE,

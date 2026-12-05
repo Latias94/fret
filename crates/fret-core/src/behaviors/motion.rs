@@ -1220,6 +1220,100 @@ impl NodeMotion {
 }
 
 impl UiTree {
+    /// Inspects scheduler state without consuming requests or advancing time.
+    /// This opt-in diagnostic can traverse retained nodes. Tree-wide signals
+    /// with no public per-surface attribution are returned with no node ID.
+    pub fn active_wake_sources(&self, root: NodeId) -> Vec<crate::diagnostics::WakeSource> {
+        use crate::diagnostics::WakeSourceKind::*;
+
+        let mut sources = Vec::new();
+        if self.kind(root).is_none() {
+            return sources;
+        }
+        let mut add = |kind, node| sources.push(crate::diagnostics::WakeSource { kind, node });
+        let on_surface = |id| self.interaction_root(id) == root || self.is_within(id, root);
+        for &id in self.motion.active.iter().filter(|&&id| on_surface(id)) {
+            let node = &self.motion.nodes[&id];
+            if node.frozen {
+                continue;
+            }
+            for _ in node
+                .transitions
+                .iter()
+                .filter(|track| track.running.is_some() || track.retained_for_reopen)
+            {
+                add(Transition, Some(id));
+            }
+            if node.exit_phase.is_some() {
+                add(Exit, Some(id));
+            }
+            if let Some(player) = &node.player {
+                for timeline in player
+                    .timelines
+                    .iter()
+                    .filter_map(|slot| slot.timeline.as_ref())
+                    .chain(player.exit.as_ref())
+                    .filter(|timeline| timeline.needs_tick(self.motion.reduced))
+                {
+                    let kind = if timeline.animation.iterations == AnimationIterations::Infinite {
+                        RepeatingAnimation
+                    } else {
+                        Animation
+                    };
+                    add(kind, Some(id));
+                }
+            }
+        }
+        for &id in self.motion.starting.iter().filter(|&&id| on_surface(id)) {
+            add(Entrance, Some(id));
+        }
+        if self.motion.flips.running() {
+            for id in self.node_ids().filter(|&id| on_surface(id)) {
+                if self
+                    .bounds(id)
+                    .is_some_and(|bounds| self.motion.flips.affine(id, bounds).is_some())
+                {
+                    add(LayoutTransition, Some(id));
+                }
+            }
+        }
+        for &id in self.dirty_nodes().iter().filter(|&&id| on_surface(id)) {
+            if self.dirty_flags(id).contains(crate::DirtyFlags::LAYOUT) {
+                add(PendingLayout, Some(id));
+            }
+        }
+        if self.caret_redraw_after(root).is_some() {
+            add(CaretBlink, self.focused());
+        }
+        if self.text_selection_scroll_active(root) {
+            add(TextSelectionScroll, self.focused());
+        }
+        if self.keymap_needs_frame()
+            && self
+                .pending_key_chord()
+                .is_some_and(|chord| chord.surface == root)
+        {
+            add(ShortcutTimer, Some(root));
+        }
+        for (active, kind) in [
+            (self.has_tooltip_work(), TooltipTimer),
+            (self.has_safe_corridor_work(), SafeCorridorTimer),
+            (self.has_edge_scroll_work(), EdgeScroll),
+            (self.scroll_motion.running(), ScrollMotion),
+            (self.has_gamepad_work(), Gamepad),
+            (self.has_text_effect_work(), TextEffect),
+            (self.has_anim_frame_request(), ExternalFrameRequest),
+        ] {
+            if active {
+                add(kind, None);
+            }
+        }
+        sources.sort_unstable();
+        sources
+    }
+}
+
+impl UiTree {
     accessors! {
         pub fn reduced_motion(&self) -> bool = self.motion.reduced;
         /// Monotonic time accumulated from the caller's accepted animation ticks.

@@ -57,9 +57,12 @@ KIT_DEPS: dict[str, set[str]] = {
         "fret-inspector", "fret-syntax", "fret-table", "fret-tooling", "fret-ui-assets",
     },
     "fret-table": {"fret-base", "fret-core", "fret-data"},
-    "fret-test": {"fret-a11y", "fret-base", "fret-core", "fret-cpu", "fret-data", "fret-render", "fret-wgpu"},
+    "fret-test": {
+        "fret-a11y", "fret-base", "fret-core", "fret-cpu", "fret-data", "fret-render", "fret-tooling", "fret-wgpu",
+    },
     "fret-tooling": {
-        "fret-base", "fret-core", "fret-data", "fret-devtools", "fret-grid", "fret-inspector", "fret-syntax", "fret-table",
+        "fret-base", "fret-core", "fret-data", "fret-devtools", "fret-grid", "fret-inspector", "fret-render",
+        "fret-syntax", "fret-table",
     },
     "fret-ui-assets": {"fret-data", "fret-syntax"},
 }
@@ -282,6 +285,7 @@ def check_dependency_closures(manifest: str, packages: set[str], errors: list[st
     for label, roots, forbidden, families in (
         ("minimal embedding", MINIMAL_ROOTS, MINIMAL_FORBIDDEN, MINIMAL_FORBIDDEN_FAMILIES),
         ("LSP", {"fret-lsp"}, LSP_FORBIDDEN, LSP_FORBIDDEN_FAMILIES),
+        ("headless tooling", {"fret-tooling"}, LSP_FORBIDDEN | {"png"}, LSP_FORBIDDEN_FAMILIES),
     ):
         for root in sorted(roots & packages):
             # The all-target tree is a fast precheck, since it can combine edges
