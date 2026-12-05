@@ -1672,6 +1672,7 @@ impl BaseRuntime {
                 )
                 && Some(before) != after
                 && !dismissed.contains(&content)
+                && !input.tree.has_pending_outside_press(content)
                 && layer_live(input.tree, content)
                 && in_layer_branch(input.tree, input.surface, before, trigger, content)
                 && after.is_none_or(|after| {

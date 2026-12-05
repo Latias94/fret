@@ -477,9 +477,9 @@ mod tests {
         }
 
         for (scheme, high_contrast, panel) in [
-            (ColorScheme::Dark, false, "#222326"),
-            (ColorScheme::Light, false, "#EFF1F3"),
-            (ColorScheme::Dark, true, "#0A0A0A"),
+            (ColorScheme::Dark, false, "#232326"),
+            (ColorScheme::Light, false, "#ECECEF"),
+            (ColorScheme::Dark, true, "#111114"),
         ] {
             let mut environment = SurfaceEnvironment::new(Scene::viewport(), 96.0, 1.0);
             environment.color_scheme = Some(scheme);

@@ -111,6 +111,14 @@ impl UiTree {
             .is_some()
     }
 
+    /// Reports whether an intentional outside pointer press is pending dismissal for `root`.
+    pub fn has_pending_outside_press(&self, root: NodeId) -> bool {
+        self.input
+            .outside_presses
+            .iter()
+            .any(|press| press.root == root)
+    }
+
     /// Reports whether a press inside a swipe surface belongs to an interactive descendant.
     pub fn swipe_press_reserved(&self, target: NodeId, owner: NodeId) -> bool {
         self.ancestors(target)

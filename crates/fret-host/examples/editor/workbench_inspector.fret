@@ -3,6 +3,7 @@
 import "@fret-ui/studio/components/property_row.fret"
 import "@fret-ui/studio/components/workbench_color_picker.fret"
 import "@fret-ui/app/components/select.fret" as app
+import "@fret-ui/icons/index.fret" as icons
 import "@fret-ui/app/themes/dark.fret"
 
 extern readonly sv_material: Material? = "editor.sv_material" @codec("registered-material-id")
@@ -470,21 +471,23 @@ export template PropertyInspector {
                                                 class: "studio-inspector-checkbox"
                                                 aria-label: row.label
                                                 if (row.state == "mixed") @branch("bool-mixed") {
-                                                    icon {
-                                                        path: "M5 12h14"
-                                                        class: "studio-inspector-check"
-                                                        stroke-width: 2.2
-                                                        pointer-filter: "ignore-tree"
+                                                    icons::Icon(
+                                                        path: $(icons::icon.minus),
+                                                        size: 12,
+                                                        color: $(text.on-accent),
+                                                    ) {
+                                                        root { pointer-filter: "ignore-tree" }
                                                     }
                                                 }
                                                 if (row.state != "mixed" && row.value == true) @branch(
                                                     "bool-checked"
                                                 ) {
-                                                    icon {
-                                                        path: "M5 13l4 4L19 7"
-                                                        class: "studio-inspector-check"
-                                                        stroke-width: 2.2
-                                                        pointer-filter: "ignore-tree"
+                                                    icons::Icon(
+                                                        path: $(icons::icon.check),
+                                                        size: 12,
+                                                        color: $(text.on-accent),
+                                                    ) {
+                                                        root { pointer-filter: "ignore-tree" }
                                                     }
                                                 }
                                             }
