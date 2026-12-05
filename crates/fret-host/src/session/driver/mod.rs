@@ -35,6 +35,55 @@ pub(super) struct Driver<A> {
     pub(super) gpu_recovery: GpuRecovery,
 }
 
+impl HostSession {
+    fn accessibility_blocked(&mut self, id: HostWindowId, event: &AccessEventKind) -> bool {
+        let surface_has_modal = |surface| {
+            self.surfaces
+                .get(&surface)
+                .is_some_and(|(ui, _)| ui.tree.active_modal_for(ui.root, ui.root).is_some())
+        };
+        let owns_modal = |id| {
+            self.windows.get(&id).is_some_and(|window| {
+                !window.retiring
+                    && (window.active.is_some_and(surface_has_modal)
+                        || id == HostWindowId::PRIMARY
+                            && self.dock.as_ref().is_some_and(|dock| {
+                                dock.presented.as_ref().is_some_and(|frame| {
+                                    frame
+                                        .panes
+                                        .panes()
+                                        .iter()
+                                        .any(|pane| surface_has_modal(dock.surface(pane.item)))
+                                })
+                            }))
+            })
+        };
+        accessibility_blocked_by_modal(
+            id,
+            event,
+            &mut self.modal_lock_window_id,
+            self.windows.keys().copied(),
+            owns_modal,
+        )
+    }
+}
+
+fn accessibility_blocked_by_modal(
+    id: HostWindowId,
+    event: &AccessEventKind,
+    lock: &mut Option<HostWindowId>,
+    windows: impl Iterator<Item = HostWindowId>,
+    owns_modal: impl Fn(HostWindowId) -> bool,
+) -> bool {
+    if !matches!(event, AccessEventKind::ActionRequested(_)) {
+        return false;
+    }
+    if lock.is_none_or(|owner| !owns_modal(owner)) {
+        *lock = windows.filter(|&id| owns_modal(id)).min();
+    }
+    lock.is_some_and(|owner| owner != id)
+}
+
 pub(super) fn drain_actions(
     app: &mut impl HostApp,
     clipboard: &mut ClipboardService,
@@ -558,6 +607,9 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 let Some(&id) = self.session.native.get(&event.window_id) else {
                     return;
                 };
+                if self.session.accessibility_blocked(id, &event.window_event) {
+                    return;
+                }
                 if id == HostWindowId::PRIMARY
                     && let Some(dock) = &mut self.session.dock
                 {
@@ -693,6 +745,54 @@ mod workspace_tests {
         let mut tree = UiTree::new();
         let root = tree.spawn(NodeKind::Box, NodeStyle::default());
         HostedSurface::new(tree, Default::default(), Default::default(), root)
+    }
+
+    #[test]
+    fn sibling_accesskit_actions_require_the_modal_lock_owner() {
+        use accesskit::{Action, ActionRequest, NodeId, TreeId};
+
+        let owner = HostWindowId::PRIMARY;
+        let sibling = HostWindowId(2);
+        let event = AccessEventKind::ActionRequested(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: NodeId(1),
+            data: None,
+        });
+        let mut lock = None;
+        let windows = [sibling, owner];
+        let owns_modal = |id| id == owner;
+
+        assert!(accessibility_blocked_by_modal(
+            sibling,
+            &event,
+            &mut lock,
+            windows.into_iter(),
+            owns_modal,
+        ));
+        assert_eq!(lock, Some(owner));
+        assert!(!accessibility_blocked_by_modal(
+            owner,
+            &event,
+            &mut lock,
+            windows.into_iter(),
+            owns_modal,
+        ));
+        assert!(!accessibility_blocked_by_modal(
+            sibling,
+            &AccessEventKind::InitialTreeRequested,
+            &mut lock,
+            windows.into_iter(),
+            owns_modal,
+        ));
+        assert!(!accessibility_blocked_by_modal(
+            sibling,
+            &event,
+            &mut lock,
+            windows.into_iter(),
+            |_| false,
+        ));
+        assert_eq!(lock, None);
     }
 
     #[test]

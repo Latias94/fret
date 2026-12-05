@@ -54,6 +54,7 @@ const TOAST_ATTRS: &[&str] = &[
     "data-stack-depth",
     "data-peek-offset",
     "data-timer",
+    "data-tone",
     "data-urgent",
     "data-actionable",
     "data-swiping",
@@ -206,10 +207,41 @@ pub struct ToastPresentation<'a> {
 struct Entry {
     id: ToastId,
     toast: Toast,
+    tone: Option<SmolStr>,
     remaining: Option<Duration>,
     _timer: Option<MountTimer>,
     node: Option<NodeId>,
     announcement: Option<NodeId>,
+}
+
+#[derive(Debug)]
+struct SwipeClock {
+    input_start: f64,
+    motion_start: Duration,
+    elapsed: Duration,
+}
+
+impl SwipeClock {
+    fn new(tree: &UiTree) -> Self {
+        Self {
+            input_start: tree.input_time(),
+            motion_start: tree.motion_time(),
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    fn sample(&mut self, tree: &UiTree) -> Duration {
+        let now = tree.input_time();
+        // Hostless callers may only advance the motion clock between samples.
+        let elapsed = if now > 0.0 {
+            Duration::try_from_secs_f64(now - self.input_start).unwrap_or(Duration::MAX)
+        } else {
+            tree.motion_time().saturating_sub(self.motion_start)
+        };
+        let delta = elapsed.saturating_sub(self.elapsed);
+        self.elapsed += delta;
+        delta
+    }
 }
 
 #[derive(Debug)]
@@ -224,7 +256,9 @@ pub(crate) struct Deck {
     paused: bool,
     suspended: bool,
     manually_suspended: bool,
+    resumed_at: Option<f64>,
     swipe: Option<Swipe>,
+    swipe_clock: Option<SwipeClock>,
     release: Option<Swipe>,
     swipe_direction: SwipeDirection,
     swipe_threshold: f32,
@@ -245,7 +279,9 @@ impl Default for Deck {
             paused: false,
             suspended: false,
             manually_suspended: false,
+            resumed_at: None,
             swipe: None,
+            swipe_clock: None,
             release: None,
             swipe_direction: SwipeDirection::Right,
             swipe_threshold: 48.0,
@@ -318,7 +354,7 @@ impl Deck {
         }
     }
 
-    fn card(&self, tree: &UiTree, node: NodeId) -> Option<ToastPresentation<'_>> {
+    fn entry_at(&self, tree: &UiTree, node: NodeId) -> Option<(usize, &Entry)> {
         self.queue
             .iter()
             .take(self.slots.len())
@@ -327,8 +363,13 @@ impl Deck {
                 entry
                     .node
                     .filter(|&card| within(tree, node, card))
-                    .map(|_| self.presentation(index, entry))
+                    .map(|_| (index, entry))
             })
+    }
+
+    fn card(&self, tree: &UiTree, node: NodeId) -> Option<ToastPresentation<'_>> {
+        let (index, entry) = self.entry_at(tree, node)?;
+        Some(self.presentation(index, entry))
     }
 
     fn should_pause(&self, tree: &UiTree, root: NodeId) -> bool {
@@ -337,6 +378,19 @@ impl Deck {
             || tree
                 .focused_seats()
                 .any(|(_, focus)| within(tree, focus, root))
+    }
+
+    fn countdowns(&self) -> impl Iterator<Item = Duration> + '_ {
+        let count = if self.expanded { self.visible_count } else { 1 };
+        self.queue.iter().take(count).filter_map(|entry| {
+            entry.node?;
+            entry.remaining
+        })
+    }
+
+    fn needs_frames(&self) -> bool {
+        !self.exiting.is_empty()
+            || (!self.paused && !self.suspended && self.countdowns().next().is_some())
     }
 
     fn sync_slots(&mut self, tree: &mut UiTree, root: NodeId, nodes: &[NodeId]) {
@@ -403,13 +457,13 @@ impl Deck {
         self.slots = next;
         if self.swipe.is_some_and(|swipe| !swipe.has_capture(tree)) {
             self.swipe = None;
+            self.swipe_clock = None;
         }
         let surface = tree.interaction_root(root);
         let flags = tree.semantic_flags(root);
         self.suspended = self.manually_suspended
             || !tree.window_has_focus(surface)
             || flags.intersects(Flags::HIDDEN | Flags::DISABLED);
-        self.paused = self.should_pause(tree, root);
     }
 
     fn advance_timers(&mut self, elapsed: &mut Duration) -> bool {
@@ -418,13 +472,7 @@ impl Deck {
         }
         let expanded = self.expanded;
         let active = |index, entry: &Entry| entry.node.is_some() && (expanded || index == 0);
-        let Some(expiry) = self
-            .queue
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| active(index, entry).then_some(entry.remaining).flatten())
-            .min()
-        else {
+        let Some(expiry) = self.countdowns().min() else {
             return false;
         };
         let step = expiry.min(*elapsed);
@@ -489,7 +537,8 @@ impl Deck {
                 continue;
             }
             let part = binding.owner.part;
-            let card = self.card(tree, node);
+            let entry = self.entry_at(tree, node);
+            let card = entry.map(|(index, entry)| self.presentation(index, entry));
             let mut next = Projection::default();
             match part {
                 ITEM => {
@@ -524,6 +573,9 @@ impl Deck {
                             ToastTimer::Persistent => "persistent",
                         },
                     );
+                    if let Some(tone) = entry.and_then(|(_, entry)| entry.tone.as_ref()) {
+                        next.attr("data-tone", tone.as_str());
+                    }
                     if card.toast.urgent {
                         next.attr("data-urgent", "true");
                     }
@@ -787,6 +839,27 @@ impl BaseRuntime {
         viewport: ControlId,
         toast: Toast,
     ) -> Option<ToastId> {
+        self.enqueue_toast(tree, viewport, toast, None)
+    }
+
+    /// Enqueues a notification with a per-item `data-tone` value for the skin.
+    pub fn push_toast_with_tone(
+        &mut self,
+        tree: &mut UiTree,
+        viewport: ControlId,
+        toast: Toast,
+        tone: impl Into<SmolStr>,
+    ) -> Option<ToastId> {
+        self.enqueue_toast(tree, viewport, toast, Some(tone.into()))
+    }
+
+    fn enqueue_toast(
+        &mut self,
+        tree: &mut UiTree,
+        viewport: ControlId,
+        toast: Toast,
+        tone: Option<SmolStr>,
+    ) -> Option<ToastId> {
         if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
             return None;
         }
@@ -831,6 +904,7 @@ impl BaseRuntime {
         self.toast_deck_mut(viewport)?.queue.push_back(Entry {
             id,
             toast,
+            tone,
             remaining,
             _timer: timer,
             node: None,
@@ -923,6 +997,7 @@ impl BaseRuntime {
                 Some((seat, focused, index, deck.slots[index]))
             })
             .collect();
+        let was_paused = deck.paused || deck.suspended;
         deck.sync_slots(tree, root, &nodes);
         let displaced: SmallVec<[_; 2]> = displaced
             .into_iter()
@@ -930,11 +1005,6 @@ impl BaseRuntime {
                 !deck.slots.contains(&slot) || !deck.expanded && index > 0
             })
             .collect();
-        if deck.queue.is_empty() && deck.exiting.is_empty() {
-            self.timed.remove(&id);
-        } else {
-            self.timed.schedule_toast_deck(id);
-        }
         if !displaced.is_empty()
             && let Some(projector) = &self.projector
         {
@@ -988,6 +1058,24 @@ impl BaseRuntime {
                     }
                 }
             }
+        }
+        let Behavior::Feedback(feedback) = &mut control.behavior else {
+            return;
+        };
+        let Feedback::Toast(deck) = feedback.as_mut() else {
+            return;
+        };
+        deck.paused = deck.should_pause(tree, root);
+        if was_paused && !deck.paused && !deck.suspended {
+            deck.resumed_at = Some(tree.input_time());
+            if deck.countdowns().next().is_some() {
+                tree.request_anim_frame(root);
+            }
+        }
+        if deck.needs_frames() {
+            self.timed.schedule_toast_deck(id);
+        } else {
+            self.timed.remove(&id);
         }
     }
 
@@ -1082,12 +1170,15 @@ impl BaseRuntime {
     pub(super) fn route_feedback(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let mut consumed = false;
         let ids: SmallVec<[_; 4]> = self
-            .timed
+            .controls
             .iter()
-            .copied()
-            .filter(|&id| {
-                self.toast_deck(id).is_some()
-                    && input.tree.interaction_root(self.controls[id].root) == input.surface
+            .filter_map(|(id, control)| {
+                let Behavior::Feedback(feedback) = &control.behavior else {
+                    return None;
+                };
+                matches!(feedback.as_ref(), Feedback::Toast(deck) if !deck.slots.is_empty())
+                    .then_some(id)
+                    .filter(|_| input.tree.interaction_root(control.root) == input.surface)
             })
             .collect();
         for id in ids {
@@ -1106,6 +1197,9 @@ impl BaseRuntime {
             let mut swipe_changed = false;
             let mut dismissed = None;
             if let Some(node) = swipe_target {
+                if let (Some(swipe), Some(clock)) = (&mut deck.swipe, &mut deck.swipe_clock) {
+                    swipe.advance_sample(clock.sample(input.tree));
+                }
                 let result = route_swipe(
                     input,
                     &mut deck.swipe,
@@ -1115,6 +1209,12 @@ impl BaseRuntime {
                     Some(SWIPE_FLING_SPEED),
                     false,
                 );
+                if deck.swipe.is_some() {
+                    deck.swipe_clock
+                        .get_or_insert_with(|| SwipeClock::new(input.tree));
+                } else {
+                    deck.swipe_clock = None;
+                }
                 consumed |= result.consumed;
                 swipe_changed = result.changed;
                 if result.dismiss.is_some()
@@ -1159,10 +1259,15 @@ impl BaseRuntime {
         mut elapsed: Duration,
     ) {
         self.sync_feedback(tree, id);
+        if let Some(deck) = self.toast_deck_mut(id)
+            && let Some(resumed_at) = deck.resumed_at.take()
+            && tree.input_time() > resumed_at
+            && let Ok(since_resume) = Duration::try_from_secs_f64(tree.input_time() - resumed_at)
+        {
+            // An on-demand frame can include elapsed time from before the resume event.
+            elapsed = elapsed.min(since_resume);
+        }
         while let Some(deck) = self.toast_deck_mut(id) {
-            if let Some(swipe) = &mut deck.swipe {
-                swipe.advance_sample(elapsed);
-            }
             if !deck.advance_timers(&mut elapsed) {
                 break;
             }

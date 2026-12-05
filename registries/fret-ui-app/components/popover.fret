@@ -8,9 +8,14 @@ style (.app-popover) {
     align-items: "start"
 }
 style (.app-popover-panel) {
-    gap: $(space.sm)
     padding: $(space.md)
     radius: $(radius.md)
+}
+style (.app-popover-body) {
+    min-height: 0px
+    flex-direction: "column"
+    gap: $(space.sm)
+    overscroll-behavior: "contain"
 }
 style (.app-popover-title) {
     font-size: $(font.size-md)
@@ -38,9 +43,14 @@ export template Popover {
             delegate-open: request_open
             delegate-dismiss: request_dismiss
             trigger-wrapper: !attached && has_slot("trigger")
+            side: "bottom"
+            align: "start"
+            placement-gap: 8px
+            placement-margin: 4px
             if (!attached) {
                 if (has_slot("trigger")) {
                     box &popover_anchor @part(trigger) {
+                        focusable: false
                         slot trigger
                     }
                 } else {
@@ -55,14 +65,16 @@ export template Popover {
             }
             box &popover_panel @part(content) {
                 key: "popover_panel"
-                overscroll-behavior: "contain"
-                class: "app-overlay-surface app-popover-panel app-overlay-motion app-overlay-motion-anchored"
-                width: min(272, $(env.vw) - 2 * $(space.lg))
+                class: "app-overlay-surface app-popover-panel app-overlay-motion"
+                width: min(272, max(0, $(env.vw) - 2 * $(space.lg)))
+                placement-size: "fit-available-main"
+                max-height: max(0, $(self.available-height) ?? ($(env.vh) - 8))
                 on dismiss => emit self::dismiss()
                 labelled-by: "#popover_title"
                 described-by: "#popover_description"
-                col {
-                    gap: $(space.sm)
+                scroll_view &popover_body {
+                    class: "app-popover-body"
+                    scroll-axis: "vertical"
                     text &popover_title {
                         key: "popover_title"
                         class: "app-overlay-title app-popover-title"

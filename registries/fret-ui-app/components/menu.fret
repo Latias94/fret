@@ -79,9 +79,6 @@ style (.app-menu-option:open:not(:disabled)) {
 style (.app-menu-option.destructive:hover:not(:disabled)) {
     bg: $(status.danger-tint)
 }
-style (.app-menu-option.destructive:active:not(:disabled)) {
-    bg: mix($(status.danger-tint), $(status.danger), 0.15)
-}
 style (.app-menu-option:hover:not(:disabled):not(:focus-visible)) {
     inset-shadow-color: $(border.strong)
     inset-shadow-spread: $(env.high-contrast) == true ? 1px : 0px
@@ -93,6 +90,9 @@ style (.app-menu-option:active:not(:disabled):not(:focus-visible)) {
 style (.app-menu-option:active) {
     bg: $(surface.pressed)
     @transition(bg, 0.0ms, "linear")
+}
+style (.app-menu-option.destructive:active:not(:disabled)) {
+    bg: mix($(status.danger-tint), $(status.danger), 0.15)
 }
 style (.app-menu-option:focus-visible) {
     inset-shadow-color: $(border.focus)

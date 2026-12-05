@@ -261,6 +261,7 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
     let panel = keyed(&ui, "dialog_panel");
     let cancel = keyed(&ui, "dialog_cancel");
     let confirm = keyed(&ui, "dialog_confirm");
+    let close = keyed(&ui, "dialog_close");
     assert_eq!(ui.tree.focused(), Some(cancel));
     let tree = Tree::new(
         super::accessibility::project(&mut super::accessibility::bridge(), &ui),
@@ -274,6 +275,12 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
     );
     super::key(&mut ui, KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(confirm));
+    super::key(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(close));
+    assert_eq!(
+        ui.tree.semantic_node(close).unwrap().label.as_deref(),
+        Some("Close")
+    );
     super::key(&mut ui, KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(cancel));
     super::key(&mut ui, KeyCode::Escape);

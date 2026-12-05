@@ -111,6 +111,25 @@ impl UiTree {
             .is_some()
     }
 
+    /// Reports whether an intentional outside pointer press is pending dismissal for `root`.
+    pub fn has_pending_outside_press(&self, root: NodeId) -> bool {
+        self.input
+            .outside_presses
+            .iter()
+            .any(|press| press.root == root)
+    }
+
+    /// Reports whether a press inside a swipe surface belongs to an interactive descendant.
+    pub fn swipe_press_reserved(&self, target: NodeId, owner: NodeId) -> bool {
+        self.ancestors(target)
+            .take_while(|&node| self.is_within(node, owner))
+            .any(|node| {
+                self.activation_owner(&[node]).is_some()
+                    || self.selection_edit(node).is_some()
+                    || self.drag_source(node).is_some()
+            })
+    }
+
     pub(super) fn clear_outside_press(
         &mut self,
         surface: NodeId,
@@ -357,7 +376,7 @@ impl UiTree {
         if !self.capture_available(next) {
             return false;
         }
-        if old.spec.target != new_target {
+        if old.spec.target != new_target || old.touch_scroll.is_some() {
             next.press = None;
             next.touch_scroll = None;
             next.token = next.token.map(|_| super::TransactionId::allocate());
@@ -662,10 +681,70 @@ impl UiTree {
         self.clear_file_hover_in(matches);
         self.clear_hovers(Some(root));
     }
+    fn handoff_touch_scroll(&mut self, root: NodeId, event: &mut PointerInput) {
+        let mut remaining = match event.phase {
+            PointerPhase::Move(delta) => delta,
+            _ => return,
+        };
+        let PointerInput {
+            id: id @ PointerId::Touch(_),
+            point,
+            ..
+        } = *event
+        else {
+            return;
+        };
+        let Some(mut capture) = self.capture(id).filter(|capture| {
+            capture.surface == root && matches!(capture.touch_scroll, Some(TouchScroll::Active(_)))
+        }) else {
+            return;
+        };
+        let local_delta = |tree: &Self, node, delta: [f32; 2]| {
+            let world = tree.node_to_surface(node)?;
+            let from = world.unproject(point)?;
+            let to = world.unproject([point[0] - delta[0], point[1] - delta[1]])?;
+            Some([to[0] - from[0], to[1] - from[1]])
+        };
+        while capture.spec.target != root {
+            let target = capture.spec.target;
+            let Some(step) = local_delta(self, target, remaining) else {
+                break;
+            };
+            let axis = usize::from(step[1].abs() > step[0].abs());
+            if step[axis] == 0.0 || self.scroll_contains(target, step) {
+                break;
+            }
+            let limit = self.scroll_limit(target)[axis];
+            let offset = self.scroll_offset(target)[axis];
+            let applied = (offset + step[axis]).clamp(limit.min(0.0), limit.max(0.0)) - offset;
+            let fraction = (applied / step[axis]).abs().min(1.0);
+            if fraction >= 1.0 - f32::EPSILON {
+                break;
+            }
+            let next = self.routed_ancestors(root, target).skip(1).find(|&node| {
+                self.can_interact_in(root, node, Interaction::Pointer)
+                    && local_delta(self, node, remaining).is_some_and(|step| {
+                        let axis = usize::from(step[1].abs() > step[0].abs());
+                        self.scroll_can_move(node, axis, step[axis])
+                            || self.scroll_contains(node, step)
+                    })
+            });
+            let Some(next) = next else {
+                break;
+            };
+            self.stop_scroll_motion(target);
+            self.scroll_by(target, step.map(|value| value * fraction), false);
+            remaining = remaining.map(|value| value * (1.0 - fraction));
+            capture.spec.target = next;
+            self.set_capture(id, Some(capture));
+            event.phase = PointerPhase::Move(remaining);
+        }
+    }
+
     pub(super) fn pointer<const TRACE: bool>(
         &mut self,
         root: NodeId,
-        event: PointerInput,
+        mut event: PointerInput,
         path: &mut InputPath,
         filters: InputFilters<'_>,
     ) -> InputResponse {
@@ -675,6 +754,7 @@ impl UiTree {
             {
                 self.finish_smooth_wheel(root, id, false);
             }
+            self.handoff_touch_scroll(root, &mut event);
             return self.route_pointer::<TRACE>(root, event, path, filters);
         };
         let mut settled = scroll_phase == ScrollPhase::Started && self.begin_smooth_wheel(root, id);
@@ -996,7 +1076,7 @@ impl UiTree {
                 && !matches!(id, PointerId::Touch(_));
             self.break_click_sequence_in(root);
             if intentional {
-                let blocked = Self::blocks_outside_press(layer, dismissal_hit, shield);
+                let blocked = Self::blocks_outside_press(root, layer, dismissal_hit, shield);
                 if let Some(generation) = self.layer_open_generation(layer.root) {
                     let through = underlay
                         .filter(|_| !blocked && button == PointerButton::Primary)
@@ -1033,7 +1113,7 @@ impl UiTree {
             } else {
                 self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY);
                 (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
-                if Self::blocks_outside_press(layer, hit, shield) {
+                if Self::blocks_outside_press(root, layer, hit, shield) {
                     if TRACE {
                         self.trace_decision(RoutingReason::OverlayBoundary, Some(layer.root), None);
                     }
@@ -1388,8 +1468,15 @@ impl UiTree {
         response
     }
 
-    fn blocks_outside_press(layer: Layer, hit: Option<NodeId>, shield: Option<NodeId>) -> bool {
+    fn blocks_outside_press(
+        root: NodeId,
+        layer: Layer,
+        hit: Option<NodeId>,
+        shield: Option<NodeId>,
+    ) -> bool {
         layer.needs_dismiss_receipt()
+            && (layer.kind != crate::behaviors::LayerKind::Popover
+                || hit.is_none_or(|hit| hit == root))
             || !layer.click_through_dismiss
             || hit.is_none() && shield.is_some()
     }

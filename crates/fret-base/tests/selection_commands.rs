@@ -536,6 +536,33 @@ fn editable_collections_keep_physical_focus_and_only_autocomplete_commits_free_t
 }
 
 #[test]
+fn autocomplete_arrow_accepts_the_only_match_before_form_submit() {
+    for direction in [NavDirection::Up, NavDirection::Down] {
+        let skin = SKINS[0];
+        let source = skin.source("autocomplete", "");
+        let source = source.replace(
+            "template Beacon",
+            "action submit() = \"save\"\ntemplate Beacon",
+        );
+        let mut source = source.replacen("    box {", "    form { on submit => emit submit()", 1);
+        let collection = source.find("autocomplete &dial {").unwrap();
+        source.insert_str(collection, "field { box @part(input) {");
+        let form_end = source.rfind("    }\n}").unwrap();
+        source.insert_str(form_end, "        } }\n");
+        let mut ui = Harness::new(&source, skin.template);
+        let input = ui.node(skin.editor);
+        ui.focus(skin.editor);
+        ui.dispatch(InputEvent::TextCommit("Cyp".into()));
+        assert_eq!(ui.active(input), Some(ui.node(skin.rows[3])));
+        ui.key(KeyCode::Arrow(direction));
+        ui.key(KeyCode::Enter);
+        assert_eq!(ui.state(skin).accepted_value().as_str(), Some("cypress"));
+        assert_eq!(ui.collection(skin).inline_input_value(), "Cypress");
+        assert!(ui.tree.pending_actions().is_empty());
+    }
+}
+
+#[test]
 fn palette_uses_opening_context_shortcuts_stable_matches_and_ime() {
     const LOCKED: ActionId = ActionId(11);
     const RUN: ActionId = ActionId(12);
@@ -616,6 +643,15 @@ fn palette_uses_opening_context_shortcuts_stable_matches_and_ime() {
             ui.tree.state_attr(enabled, "data-match-graphemes"),
             Some("5:6")
         );
+        ui.stroke(
+            KeyCode::Enter,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(ui.tree.pending_actions().is_empty());
+        assert!(ui.collection(skin).open_state(&ui.tree).presented);
         ui.key(KeyCode::Enter);
         assert!(
             matches!(ui.tree.drain_actions().next(), Some(UiAction::Trigger {

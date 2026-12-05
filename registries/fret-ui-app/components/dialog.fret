@@ -1,8 +1,8 @@
 @fret(1)
 
 import "button.fret"
-import "edge_overlays.fret"
 import "overlay_motion.fret"
+import "@fret-ui/icons/index.fret" as icons
 export enum DialogPresentation { modal, embedded }
 
 @style-facts {
@@ -22,7 +22,35 @@ export style (.app-dialog-panel) {
 style (.app-dialog-panel[presentation=embedded]) {
     box-shadow: $(shadow.control)
 }
+export style (.app-dialog-panel.app-overlay-motion) {
+    max-height: max(0, $(env.vh) - 2 * $(space.lg))
+    @transition(opacity, 180ms, "ease-out")
+    @transition(scale-x, 180ms, "ease-out")
+    @transition(scale-y, 180ms, "ease-out")
+}
+export style (.app-dialog-layout) {
+    min-height: 0px
+    gap: $(space.md)
+}
+style (.app-dialog-header) {
+    align-items: "start"
+    justify-content: "space-between"
+    flex-shrink: 0
+    gap: $(space.sm)
+}
+style (.app-dialog-icon-close.app-button) {
+    width: $(control.height-xs)
+    flex-shrink: 0
+    padding: 0px
+}
+export style (.app-dialog-body) {
+    min-height: 0px
+    flex-direction: "column"
+    gap: $(space.md)
+    overscroll-behavior: "contain"
+}
 export style (.app-dialog-footer) {
+    flex-shrink: 0
     justify-content: "end"
     flex-wrap: "wrap"
     gap: $(space.sm)
@@ -61,6 +89,7 @@ export template Dialog {
             scrim-blur: ($(env.high-contrast) == true) || ($(env.reduced-transparency) == true) ? 0 : $(overlay.blur)
             if (has_slot("trigger")) {
                 box &dialog_anchor @part(trigger) {
+                    focusable: false
                     slot trigger
                 }
             } else {
@@ -73,7 +102,6 @@ export template Dialog {
             }
             box &dialog_panel @part(content) {
                 key: "dialog_panel"
-                overscroll-behavior: "contain"
                 class: "app-overlay-surface app-dialog-panel app-overlay-motion"
                 width: min(416, max(0, $(env.vw) - 2 * $(space.lg)))
                 on dismiss => {
@@ -87,25 +115,48 @@ export template Dialog {
                 labelled-by: "#dialog_title"
                 described-by: "#dialog_description"
                 col export @part(panel) {
-                    gap: $(space.md)
-                    text &dialog_title {
-                        key: "dialog_title"
-                        class: "app-overlay-title"
-                        value: title
-                    }
-                    if (description != "") {
-                        text &dialog_description {
-                            key: "dialog_description"
-                            class: "app-overlay-description"
-                            value: description
+                    class: "app-dialog-layout"
+                    row {
+                        class: "app-dialog-header"
+                        text &dialog_title {
+                            key: "dialog_title"
+                            class: "app-overlay-title"
+                            value: title
+                        }
+                        button &dialog_close @part(close) {
+                            key: "dialog_close"
+                            class: "app-button app-button-text app-button-variant-ghost app-button-size-xs app-dialog-icon-close"
+                            aria-label: "Close"
+                            on click => {
+                                if (request_close || !request_dismiss) { emit self::close() }
+                            }
+                            icons::Icon(path: $(icons::icon.close), size: 14, color: $(text.secondary)) {
+                                root {
+                                    pointer-filter: "ignore-tree"
+                                }
+                            }
                         }
                     }
-                    slot body
+                    scroll_view &dialog_body {
+                        class: "app-dialog-body"
+                        scroll-axis: "vertical"
+                        if (description != "") {
+                            text &dialog_description {
+                                key: "dialog_description"
+                                class: "app-overlay-description"
+                                value: description
+                                selectable: true
+                            }
+                        }
+                        slot body
+                    }
                     AppDialogFooter(
                         cancel_label: cancel_label, confirm_label: confirm_label,
                         show_cancel: show_cancel, show_confirm: show_confirm,
                     ) export @part(footer = footer, styles: [paint]) {
-                        on close => emit self::close()
+                        on close => {
+                            if (request_close || !request_dismiss) { emit self::close() }
+                        }
                         on confirm => emit self::confirm()
                         slot footer(relay: true)
                     }
@@ -147,6 +198,7 @@ export template Dialog {
                             key: "dialog_description"
                             class: "app-overlay-description"
                             value: description
+                            selectable: true
                         }
                     }
                     slot body

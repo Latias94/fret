@@ -14,6 +14,17 @@ style (.app-tooltip-panel) {
     padding: $(space.sm)
     gap: 0px
     pointer-filter: "ignore-tree"
+    opacity: 0
+}
+style (.app-tooltip-panel[data-state="closed"]) {
+    opacity: 0
+}
+style (.app-tooltip-panel[data-state="open"]) {
+    opacity: 1
+    @transition(opacity, 100ms, "ease-out")
+}
+style (.app-tooltip-panel[data-instant="group"]) {
+    @transition(opacity, 0ms, "linear")
 }
 style (.app-hover-card) {
     min-width: 0px
@@ -29,6 +40,7 @@ export template Tooltip {
     param message: String = ""
     param delay: Duration = 500ms
     param attached: Bool = false
+    param warm_group: String = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box {
         display: "contents"
@@ -37,6 +49,7 @@ export template Tooltip {
                 key: "tooltip"
                 class: "app-tooltip"
                 delay: delay
+                warm-group: warm_group
                 trigger-wrapper: !attached && has_slot("trigger")
                 if (!attached) {
                     box &tooltip_anchor @part(trigger) {
@@ -97,6 +110,7 @@ export template HoverCard {
     param description: String = ""
     param delay: Duration = 400ms
     param attached: Bool = false
+    param warm_group: String = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box {
         display: "contents"
@@ -105,18 +119,26 @@ export template HoverCard {
             class: "app-hover-card"
             trigger-wrapper: !attached && has_slot("trigger")
             delay: delay
+            warm-group: warm_group
+            side: "bottom"
+            align: "start"
+            placement-gap: 8px
+            placement-margin: 4px
             if (!attached) {
-                box &trigger_anchor_1 @part(trigger) {
-                    slot trigger {
-                        button {
-                            class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
-                            label: trigger_label
-                        }
+                if (has_slot("trigger")) {
+                    box &hover_card_anchor @part(trigger) {
+                        focusable: false
+                        slot trigger
+                    }
+                } else {
+                    button &hover_card_trigger @part(trigger) {
+                        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                        label: trigger_label
                     }
                 }
             }
             box &hover_card_panel @part(content) {
-                class: "app-overlay-surface app-overlay-motion app-overlay-motion-anchored app-hover-card-panel"
+                class: "app-overlay-surface app-overlay-motion app-hover-card-panel"
                 width: min(272, $(env.vw) - 2 * $(space.lg))
                 labelled-by: "#hover_card_title"
                 described-by: "#hover_card_description"

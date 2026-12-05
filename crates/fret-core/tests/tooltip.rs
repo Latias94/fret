@@ -1,4 +1,4 @@
-use fret_core::behaviors::Tooltip;
+use fret_core::behaviors::{FocusCause, Layer, LayerKind, Tooltip};
 use fret_core::input::PointerPhase;
 use fret_core::layout::{LayoutPass, Length, Position, ViewportMetrics};
 use fret_core::{
@@ -72,6 +72,7 @@ fn tooltip_transfers_across_a_six_pixel_gap_within_the_warm_window() {
     assert!(!tree.tick_tooltips(root, 0.44));
     assert!(tree.tick_tooltips(root, 0.02));
     assert!(tree.layers().contains(left_tip));
+    assert_eq!(tree.state_attr(left_tip, "data-instant"), None);
 
     assert_eq!(hover(&mut tree, root, [43.0, 20.0]).target, Some(root));
     assert!(!tree.layers().contains(left_tip));
@@ -80,15 +81,92 @@ fn tooltip_transfers_across_a_six_pixel_gap_within_the_warm_window() {
     let _ = tree.tick_animations(0.39);
     assert_eq!(hover(&mut tree, root, [58.0, 20.0]).target, Some(right));
     assert!(tree.layers().contains(right_tip));
+    assert_eq!(tree.state_attr(right_tip, "data-instant"), Some("group"));
 
     assert_eq!(hover(&mut tree, root, [43.0, 20.0]).target, Some(root));
     assert!(!tree.layers().contains(right_tip));
     let _ = tree.tick_animations(0.401);
     assert!(!tree.has_active_animations());
-    assert_eq!(hover(&mut tree, root, [25.0, 20.0]).target, Some(left));
-    assert!(!tree.layers().contains(left_tip));
+    assert_eq!(hover(&mut tree, root, [58.0, 20.0]).target, Some(right));
+    assert!(!tree.layers().contains(right_tip));
     assert!(tree.tick_tooltips(root, 0.46));
+    assert!(tree.layers().contains(right_tip));
+    assert_eq!(tree.state_attr(right_tip, "data-instant"), None);
+}
+
+#[test]
+fn an_interactive_tooltip_keeps_its_layer_when_its_body_is_pressed() {
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    let (anchor, content) = tooltip(&mut tree, root, 24.0);
+    let mut spec = Tooltip::new(content);
+    spec.interactive = true;
+    tree.set_tooltip(anchor, Some(spec)).unwrap();
+
+    assert!(key(&mut tree, root, KeyCode::Tab, false).consumed);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([140.0, 100.0])));
+    let bounds = tree.visual_bounds(content).unwrap();
+    let body = [bounds.x + 5.0, bounds.y + 5.0];
+    assert_eq!(
+        mouse(
+            &mut tree,
+            root,
+            PointerPhase::Down(PointerButton::Primary),
+            body
+        )
+        .target,
+        Some(content)
+    );
+    assert!(tree.layers().contains(content));
+    let _ = mouse(
+        &mut tree,
+        root,
+        PointerPhase::Up(PointerButton::Primary),
+        body,
+    );
+    let _ = tree.tick_tooltips(root, 1.0);
+    assert!(tree.layers().contains(content));
+
+    let _ = mouse(
+        &mut tree,
+        root,
+        PointerPhase::Down(PointerButton::Primary),
+        [125.0, 85.0],
+    );
+    assert!(!tree.layers().contains(content));
+}
+
+#[test]
+fn window_refocus_does_not_show_the_keyboard_focused_tooltip_again() {
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    let (_, left_tip) = tooltip(&mut tree, root, 12.0);
+    let (right, right_tip) = tooltip(&mut tree, root, 46.0);
+    let _ = key(&mut tree, root, KeyCode::Tab, false);
+    let _ = key(&mut tree, root, KeyCode::Tab, false);
+    assert_eq!(tree.focused(), Some(right));
+    assert!(tree.layers().contains(right_tip));
+
+    for focused in [false, true] {
+        let _ = tree.dispatch(root, InputEvent::WindowFocus(focused), Default::default());
+        assert!(!tree.tick_tooltips(root, 1.0));
+        assert!(!tree.layers().contains(right_tip));
+    }
+    assert_eq!(tree.focused(), Some(right));
+    let _ = key(&mut tree, root, KeyCode::Tab, true);
     assert!(tree.layers().contains(left_tip));
+
+    let modal = box_at(&mut tree, None, Rect::new(70.0, 0.0, 60.0, 60.0), true);
+    tree.open_layer(root, Layer::new(modal, LayerKind::Modal))
+        .unwrap();
+    assert!(tree.close_layer(modal));
+    assert_eq!(tree.focus_cause(), FocusCause::Restored);
+    assert!(tree.focus_visible());
+    for focused in [false, true] {
+        let _ = tree.dispatch(root, InputEvent::WindowFocus(focused), Default::default());
+        assert!(!tree.tick_tooltips(root, 1.0));
+        assert!(!tree.layers().contains(left_tip));
+    }
 }
 
 #[test]

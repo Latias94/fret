@@ -237,6 +237,64 @@ fn touch_slop_distinguishes_clicking_a_child_from_scrolling_its_parent() {
 }
 
 #[test]
+fn active_touch_scroll_hands_its_remainder_to_the_parent() {
+    for contain in [false, true] {
+        let mut tree = UiTree::new();
+        tree.set_reduced_motion(true);
+        let scroller = |height| {
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(80.0);
+                style.height = Length::Px(height);
+                style.flex_direction = FlexDirection::Column;
+                style.flex_shrink = 0.0;
+                style.overflow_y = Overflow::Scroll;
+            })
+        };
+        let root = tree.spawn(NodeKind::Box, scroller(80.0));
+        let inner = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                scroller(60.0).with(|style| {
+                    if contain {
+                        style.overscroll_behavior = fret_core::layout::OverscrollBehavior::Contain;
+                    }
+                }),
+            )
+            .unwrap();
+        for (parent, height) in [(inner, 80.0), (root, 100.0)] {
+            tree.spawn_child(
+                parent,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.height = Length::Px(height);
+                    style.flex_shrink = 0.0;
+                }),
+            )
+            .unwrap();
+        }
+        tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 80.0])));
+        let finger = PointerId::Touch(1);
+        for (phase, y) in [
+            (PointerPhase::Down(PointerButton::Primary), 50.0),
+            (PointerPhase::Move([0.0, -12.0]), 38.0),
+            (PointerPhase::Move([0.0, -18.0]), 20.0),
+        ] {
+            let _ = tree.dispatch(root, phase.at(finger, [20.0, y]), Default::default());
+        }
+        assert_eq!(tree.scroll_offset(inner)[1], 20.0);
+        assert_eq!(
+            tree.scroll_offset(root)[1],
+            if contain { 0.0 } else { 10.0 }
+        );
+        assert_eq!(
+            tree.pointer_capture(finger).unwrap().target,
+            if contain { inner } else { root }
+        );
+    }
+}
+
+#[test]
 fn rounded_hit_and_transformed_custom_shape_share_pointer_routing() {
     let mut tree = UiTree::new();
     let root = tree.spawn(

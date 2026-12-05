@@ -309,6 +309,8 @@ impl UiTree {
         pub fn focus_intent_revision_for_seat(&self, seat: SeatId) -> u64 =
             self.focus.seats.get(seat).map_or(0, |focus| focus.intent_revision);
         pub fn focus_cause(&self) -> FocusCause = self.focus.seats.primary.cause;
+        pub fn focus_cause_for_seat(&self, seat: SeatId) -> Option<FocusCause> =
+            self.focus.seats.get(seat).map(|focus| focus.cause);
         pub fn focus_visible(&self) -> bool = self.focus_visible_for_seat(SeatId::PRIMARY);
         pub fn focus_visible_for_seat(&self, seat: SeatId) -> bool =
             self.focus.seats.get(seat).is_some_and(|focus| focus.target.is_some() && focus.visible);
@@ -710,6 +712,11 @@ impl UiTree {
         if primary && changed && pointer_scope != self.pointer_scope(root) {
             self.invalidate_pointer_geometry();
         }
+        if cause == FocusCause::Restored
+            && id.is_some_and(|id| self.ancestors(id).any(|node| self.has_tooltip(node)))
+        {
+            self.cancel_tooltip_for_target(root, id, None);
+        }
         true
     }
 
@@ -827,9 +834,14 @@ impl UiTree {
         fn scope_traps_pointer(&self, id: NodeId) -> bool = self.focus_scope(id).is_some_and(|scope| scope.trap_pointer);
         pub(crate) fn focus_trap(&self, root: NodeId, seat: SeatId) -> Option<NodeId> =
             self.focus_trap_in(root, self.keyboard_layer(root, self.focused_for_seat(seat)), seat, self.focused_for_seat(seat));
-        fn top_popover(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = self.top_interactive_overlay_for(root, target)
-            .filter(|l| l.kind.is_popover() && !l.block_shortcuts
-                && target.is_some_and(|id| self.is_within(id, l.root))).map(|l| l.root);
+        fn top_popover(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = {
+            let target = target?;
+            let layer = self.layers.layer(self.routed_root(target))?;
+            (layer.kind.is_popover() && !layer.block_shortcuts
+                && self.layers.surface(layer.root) == Some(root)
+                && self.layer_applies_with_global_scope(root, layer)
+                && !self.pseudo_state(layer.root).contains(PseudoState::EXITING)).then_some(layer.root)
+        };
         fn keyboard_layer(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = {
             let blocking = self.layer_input_scope_for(root, target)?;
             Some(self.top_popover(root, target).unwrap_or(blocking))
@@ -875,22 +887,57 @@ impl UiTree {
     /// Advances the primary seat's sequential focus without dispatching a key event.
     pub fn tab_focus(&mut self, root: NodeId, backwards: bool) -> bool {
         let seat = SeatId::PRIMARY;
-        let (scope, mut current, trap) = self.navigation(root, seat);
+        let focused = self.focused_for_seat(seat);
         let eligible = |id| self.can_interact_in(root, id, Interaction::Focus);
-        if !trap && let Some(popover) = self.top_popover(root, self.focused_for_seat(seat)) {
-            let inside = self.focused_in(popover, seat);
+        let anchored = focused.filter(|_| !backwards).and_then(|opener| {
+            self.interactive_layers(root).rfind(|layer| {
+                layer.kind == LayerKind::Popover
+                    && !layer.block_shortcuts
+                    && layer
+                        .anchor
+                        .is_some_and(|anchor| self.is_within(opener, anchor))
+            })
+        });
+        if let Some(popup) = anchored
+            && let Some(next) = self.tab_candidate(popup.root, None, false, false, seat, &eligible)
+        {
+            return self.navigate_to(root, seat, Some(next));
+        }
+        let mut current = focused;
+        let mut popup = self.top_popover(root, current);
+        while let Some(panel) = popup {
             if let Some(next) =
-                self.tab_candidate(popover, inside, backwards, false, seat, &eligible)
+                self.tab_candidate(panel, current, backwards, false, seat, &eligible)
             {
                 return self.navigate_to(root, seat, Some(next));
             }
+            let anchor = self.layers.layer(panel).and_then(|layer| layer.anchor);
             current = self
                 .layers
-                .return_target(self, popover, seat)
-                .filter(|&id| self.is_within(id, scope));
+                .return_target(self, panel, seat)
+                .filter(|&id| anchor.is_none_or(|anchor| self.is_within(id, anchor)))
+                .or(anchor);
+            if backwards
+                && let Some(opener) = current
+                && let Some(target) =
+                    self.resolve_focus_for(opener, FocusCause::Navigated, &eligible)
+            {
+                return self.navigate_to(root, seat, Some(target));
+            }
+            popup = current
+                .filter(|&id| !self.is_within(id, panel))
+                .and_then(|id| self.top_popover(root, Some(id)));
         }
-        let next = self.tab_candidate(scope, current, backwards, trap, seat, &eligible);
-        self.navigate_to(root, seat, next) || trap
+        let trap = self.focus_trap_in(
+            root,
+            self.layer_input_scope_for(root, current),
+            seat,
+            current,
+        );
+        let scope = trap.unwrap_or(root);
+        let current = current.filter(|&id| self.is_within(id, scope));
+        let next = self.tab_candidate(scope, current, backwards, trap.is_some(), seat, &eligible);
+        self.navigate_to(root, seat, next) || trap.is_some()
     }
     /// Advances sequential focus relative to a live position such as a roving group root.
     pub fn tab_focus_from(&mut self, root: NodeId, anchor: NodeId, backwards: bool) -> bool {

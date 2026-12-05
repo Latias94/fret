@@ -324,6 +324,109 @@ impl TrackpadHandoff {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WheelOverlay {
+    pub(super) surface: crate::SurfaceId,
+    pub(super) root: fret_core::NodeId,
+    pub(super) opening: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+pub(super) struct FractionalWheelTail(Option<(DeviceId, EndedWheel, WheelOverlay)>);
+
+#[cfg(any(target_os = "windows", test))]
+impl FractionalWheelTail {
+    pub(super) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub(super) fn swallow(
+        &mut self,
+        device: DeviceId,
+        delta: [f32; 2],
+        point: [f32; 2],
+        now: Instant,
+        overlay_live: impl FnOnce(WheelOverlay) -> bool,
+    ) -> bool {
+        let compatible = self.0.is_some_and(|(owner, last, _)| {
+            owner == device
+                && now.saturating_duration_since(last.at) < MOMENTUM_HANDOFF_WINDOW
+                && last.near(point)
+                && WheelDirection::from_delta(delta) == Some(last.direction)
+        });
+        if !compatible {
+            self.clear();
+        }
+        self.0.is_some_and(|(_, _, overlay)| !overlay_live(overlay))
+    }
+
+    pub(super) fn record(
+        &mut self,
+        device: DeviceId,
+        delta: [f32; 2],
+        point: [f32; 2],
+        now: Instant,
+        overlay: Option<WheelOverlay>,
+    ) {
+        self.0 = overlay
+            .zip(WheelDirection::from_delta(delta))
+            .map(|(overlay, direction)| {
+                (
+                    device,
+                    EndedWheel {
+                        at: now,
+                        point,
+                        direction,
+                        surface: Some(overlay.surface),
+                    },
+                    overlay,
+                )
+            });
+    }
+}
+
+#[test]
+fn fractional_wheel_tail_is_stationary_directional_and_bounded() {
+    let mut tail = FractionalWheelTail::default();
+    let current = Instant::now();
+    let device = DeviceId::dummy();
+    let overlay = WheelOverlay {
+        surface: crate::SurfaceId::ROOT,
+        root: fret_core::NodeId::default(),
+        opening: 7,
+    };
+    let delta = [0.0, 2.5];
+    let point = [12.0, 24.0];
+    tail.record(device, delta, point, current, Some(overlay));
+    assert!(!tail.swallow(device, delta, point, current, |owner| {
+        assert_eq!(
+            (owner.surface, owner.root, owner.opening),
+            (overlay.surface, overlay.root, overlay.opening)
+        );
+        true
+    }));
+    assert!(tail.swallow(
+        device,
+        delta,
+        [13.0, 24.0],
+        current + Duration::from_millis(119),
+        |_| false
+    ));
+    assert!(!tail.swallow(
+        device,
+        delta,
+        point,
+        current + Duration::from_millis(120),
+        |_| false
+    ));
+    tail.record(device, delta, point, current, Some(overlay));
+    assert!(!tail.swallow(device, [0.0, -2.5], point, current, |_| false));
+    tail.record(device, delta, point, current, Some(overlay));
+    assert!(!tail.swallow(device, delta, [15.0, 24.0], current, |_| false));
+}
+
 #[derive(Debug, Default)]
 pub(super) struct TouchPositions {
     positions: HashMap<u64, PhysicalPosition<f64>>,
