@@ -6,6 +6,7 @@ use fret_a11y::{
 };
 use fret_core::{NodeId, UiTree, semantics::SemanticsFlags, text::TextLayoutCache};
 use fret_data::{DataStore, patch::MountedBlueprint};
+use fret_tooling::oracle::OracleFinding;
 use serde::Serialize;
 
 use super::{NodeLocation, Phase, PreviewReport, Status};
@@ -136,8 +137,9 @@ pub(in crate::preview) fn collect_accessibility(
             .and_then(|id| locations.get(&id))
     };
     let [update] = updates.as_slice() else {
-        report.fail(
-            Phase::Semantics,
+        fail(
+            report,
+            tree,
             "accesskit_tree",
             "expected one initial window tree",
             None,
@@ -145,8 +147,9 @@ pub(in crate::preview) fn collect_accessibility(
         return;
     };
     let Some(info) = &update.tree else {
-        report.fail(
-            Phase::Semantics,
+        fail(
+            report,
+            tree,
             "accesskit_tree",
             "initial window tree has no root",
             None,
@@ -155,7 +158,7 @@ pub(in crate::preview) fn collect_accessibility(
     };
     report.phases.semantics = Status::Passed;
     let nodes: BTreeMap<_, _> = update.nodes.iter().map(|(id, node)| (*id, node)).collect();
-    validate_topology(report, update, info.root, &nodes, location);
+    validate_topology(report, tree, update, info.root, &nodes, location);
     let path = |id| location(id).map(|node| node.path.as_str());
     let paths = |ids: &[AccessId]| {
         ids.iter()
@@ -215,16 +218,17 @@ pub(in crate::preview) fn collect_accessibility(
                     Some(at.clone()),
                 );
             } else {
-                report.fail(
-                    Phase::Semantics,
+                fail(
+                    report,
+                    tree,
                     "missing_accessible_name",
                     format!("{:?} needs an accessible name", node.role()),
-                    Some(at.clone()),
+                    Some((retained, at)),
                 );
             }
         }
         let mut issue =
-            |kind, message: String| report.fail(Phase::Semantics, kind, message, Some(at.clone()));
+            |kind, message: String| fail(report, tree, kind, message, Some((retained, at)));
         if secret
             && (node.label().is_some()
                 || node.value().is_some()
@@ -322,15 +326,36 @@ pub(in crate::preview) fn collect_accessibility(
     }
 }
 
+fn fail(
+    report: &mut PreviewReport,
+    tree: &UiTree,
+    rule: &'static str,
+    message: impl Into<String>,
+    at: Option<(NodeId, &NodeLocation)>,
+) {
+    let message = message.into();
+    let finding =
+        OracleFinding::accessibility_failure(rule, &message, tree, at.map(|(node, _)| node));
+    report.fail_oracle(
+        Phase::Semantics,
+        rule,
+        message,
+        at.map(|(_, at)| at.clone()),
+        finding,
+    );
+}
+
 fn validate_topology<'a>(
     report: &mut PreviewReport,
+    tree: &UiTree,
     update: &TreeUpdate,
     root: AccessId,
     nodes: &BTreeMap<AccessId, &Node>,
     location: impl Fn(AccessId) -> Option<&'a NodeLocation>,
 ) {
-    let mut issue = |kind, message: &str, id| {
-        report.fail(Phase::Semantics, kind, message, location(id).cloned())
+    let mut issue = |kind, message: &str, id: AccessId| {
+        let at = tree.node_for_semantics_id(id.0).zip(location(id));
+        fail(report, tree, kind, message, at);
     };
     if nodes.len() != update.nodes.len() {
         issue(

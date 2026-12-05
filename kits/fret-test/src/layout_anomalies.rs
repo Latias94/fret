@@ -3,7 +3,8 @@ use std::sync::Mutex;
 use fret_core::{NodeId, text::TextLayoutCache};
 use fret_render::FontScope;
 use fret_tooling::oracle::{
-    LayoutInput, LayoutInspection, LayoutIssueKind, LayoutPolicy, LayoutSource, inspect_layout,
+    LayoutInput, LayoutInspection, LayoutIssueKind, LayoutPolicy, LayoutSource, OracleVerdict,
+    inspect_layout,
 };
 
 use crate::{FretTester, bundled_text_cache};
@@ -81,6 +82,7 @@ impl FretTester {
         self.inspect_layout_oracle()
             .issues
             .into_iter()
+            .filter(|issue| issue.finding.verdict == OracleVerdict::Fail)
             .filter_map(|issue| {
                 let kind = match issue.kind {
                     LayoutIssueKind::ZeroWidth => LayoutAnomalyKind::ZeroWidth,

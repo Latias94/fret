@@ -112,6 +112,30 @@ fn studio_panel_renders_all_three_palettes() {
 }
 
 #[test]
+fn studio_outliner_guide_slots_can_have_zero_width() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let story = root.join("registries/stories/studio/editors.fret");
+    let report = preview(
+        &[
+            "--check",
+            story.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--builtin",
+            "--size=720x760",
+        ],
+        true,
+    );
+    assert!(
+        report["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding["rule_id"] != "zero_width")
+    );
+}
+
+#[test]
 fn coverage_names_host_dependencies_and_counts_skipped_cpu_draws() {
     let report = preview(&["--check", "coverage.fret", "--size=128x100"], true);
     assert_eq!(phase(&report, "static"), "passed", "{report}");
@@ -525,6 +549,8 @@ template Main {
     let ordinary = source
         .replace("role: \"alert\"", "")
         .replace("font-size: 14px", "font-size: 0.875rem")
+        .replace("The provided account could not be verified", "OK")
+        .replace("height: 26px", "height: 38px")
         .replace(
             "background: #fff",
             "background: #fff\n                radius: 8",
@@ -535,6 +561,139 @@ template Main {
     assert!(!findings.iter().any(|f| f["rule_id"] == "FRT-RT-006"
         || f["rule_id"] == "truncated_text"
         || f["coverage_limit"] == "non_scalable_px_fonts"));
+    let scale = findings
+        .iter()
+        .find(|finding| finding["rule_id"] == "text-scale-2x")
+        .unwrap();
+    assert_eq!(scale["verdict"], "pass");
+    assert_eq!(
+        scale["measurements"]["physical_ppem"],
+        json!([[14.0, 28.0]])
+    );
+    assert_eq!(scale["repro"]["text_scale"], 2.0);
+    assert_eq!(scale["repro"]["warmup_frames"], 3);
+    assert!(scale["repro"]["sampled_frames"].as_u64().unwrap() >= 2);
+}
+
+#[test]
+fn double_text_scale_rejects_flat_fonts_and_new_overlapping_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scaling.fret");
+    let source = r#"@fret(1)
+template Main {
+    row {
+        text("AA") { width: 26px; height: 40px; wrap: false; font-size: 0.75rem }
+        text("BB") { width: 80px; height: 40px; wrap: false; font-size: 0.75rem }
+    }
+}
+"#;
+    fs::write(&path, source).unwrap();
+    let args = ["--check", path.to_str().unwrap(), "--size=128x100"];
+    preview(&args, true);
+    let args = [args[0], args[1], args[2], "--text-scale=2"];
+    let failed = preview(&args, false);
+    let findings = failed["oracle"]["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["rule_id"] == "truncated_text")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["rule_id"] == "text-scale-2x"
+                && finding["measurements"]["new_overlap"].is_object())
+    );
+
+    fs::write(&path, source.replace("0.75rem", "12px")).unwrap();
+    let fixed = preview(&args, false);
+    assert!(
+        fixed["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| {
+                finding["rule_id"] == "text-scale-2x"
+                    && finding["verdict"] == "fail"
+                    && finding["coverage_limit"] == "non_scalable_px_fonts"
+            })
+    );
+}
+
+#[test]
+fn active_audit_waivers_keep_evidence_but_expired_waivers_do_not_change_exit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.fret");
+    fs::write(
+        &path,
+        "@fret(1)\ntemplate Main { button { width: 60px; height: 24px } }",
+    )
+    .unwrap();
+    let args = ["--check", path.to_str().unwrap(), "--size=128x100"];
+    let initial = preview(&args, false);
+    assert_eq!(initial["oracle"]["verdict"], "fail");
+    let baseline = r#"
+[[waiver]]
+rule = "missing_accessible_name"
+file = "audit.fret"
+owner = "design-system"
+rationale = "Verify the optional migration path"
+expires = 9999-12-31
+"#;
+    let baseline_file = dir.path().join("fret-audit-baseline.toml");
+    fs::write(&baseline_file, baseline).unwrap();
+    let report = preview(&args, true);
+    assert_eq!(report["issues"][0]["waived"], true);
+    assert_eq!(phase(&report, "semantics"), "passed");
+    let finding = |report: &Value| {
+        report["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["rule_id"] == "missing_accessible_name")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(finding(&report)["verdict"], "fail");
+    assert_eq!(finding(&report)["baseline"]["owner"], "design-system");
+    fs::write(baseline_file, baseline.replace("9999-12-31", "2000-01-01")).unwrap();
+    assert_eq!(finding(&preview(&args, false))["baseline"]["expired"], true);
+}
+
+#[test]
+fn check_distinguishes_bounded_animation_from_a_continuous_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wake.fret");
+    let source = r#"@fret(1)
+keyframes pulse {
+    0% { opacity: 0.4 }
+    100% { opacity: 1 }
+}
+template Main {
+    box @animation(track: "pulse", frames: "pulse", duration: 400ms, curve: "linear", iterations: 1) {
+        width: 40px
+        height: 24px
+        bg: #212121
+    }
+}
+"#;
+    let args = ["--check", path.to_str().unwrap(), "--size=128x100"];
+    fs::write(&path, source).unwrap();
+    let bounded = preview(&args, true);
+    let wake = &bounded["oracle"]["findings"][0];
+    assert_eq!(wake["rule_id"], "FRT-RT-008");
+    assert_eq!(wake["verdict"], "pass");
+    assert_eq!(wake["measurements"]["active"]["motion_busy"], true);
+    assert_eq!(wake["measurements"]["idle"]["motion_busy"], false);
+    fs::write(
+        &path,
+        source.replace("iterations: 1", r#"iterations: "infinite""#),
+    )
+    .unwrap();
+    let persistent = preview(&args, false);
+    let wake = &persistent["oracle"]["findings"][0];
+    assert_eq!(wake["verdict"], "fail");
+    assert_eq!(wake["repro"]["sampled_frames"], 117);
 }
 
 #[test]

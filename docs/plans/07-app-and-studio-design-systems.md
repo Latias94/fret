@@ -47,18 +47,18 @@
 
 ## Track B: `@fret-ui/studio` & Real `editor` Overhaul
 
-### 1. Matte Neutral Graphite Tokens & Precision Density
+### 1. Modern Precision Workbench Tokens
 - **Matte neutral graphite (`OKLab C <= 0.006` core surfaces) & opaque borders** (eliminating Dark `#ffffff12` "Border Soup" and Light 3-layer `#ffffff` collapse):
   - Dark: `track #111214`, `input #17181A`, `frame #1A1B1D`, `panel #222326`, `section #2A2B2F`, `control #303236`, `hover #383B41`, `pressed #42464E`, `overlay #323438`; opaque borders `hairline #111214`, `subtle #32343A`, `control #7D828C` (`>= 3:1`), `strong #969BA6`, `focus #6AB0FF`.
   - Light: distinct 6-tier ladder `track #D0D2D5`, `frame #DCDEE2`, `section #E4E6EA`, `panel #EFF1F3`, `control #F6F7F9`, `input #F9FAFB` + `border.control #707580`, `overlay #FFFFFF` + shadow.
-  - **Fix monotonic contrast bug**: strictly enforce `CR(text.primary) > CR(text.secondary) > CR(text.muted) >= 4.5 > CR(text.disabled) >= 3.0` (HC `>= 7.0:1`), removing `mix($text.disabled, $text.primary, 0.5)` from disabled scrub fields.
+  - **Text contrast**: keep primary, secondary, and muted text in descending contrast order, with muted text at `>= 4.5:1`. Disabled text uses the distinct `text.disabled` token, calibrated to `2.3–3.2:1` in Dark and Light and `>= 5.0:1` in High Contrast. Do not brighten disabled scrub fields by mixing in `text.primary`.
   - **Axis & status semantics**: preserve `axis.{x,y,z,w}.base` identity paired with theme-adapted `axis.{x,y,z,w}.ink` (`>= 4.5:1`), independent `override.bar`, 4-state `keyframe.{none,keyed,animated,driven}`, and `dirty.indicator`.
-- **Precision density ladder** (`compact 20px` / **`default 22px`** / `comfortable 24–28px`):
-  - Default `PropertyRow` / `TreeItem` / log row `22px` (nested input `20px`), `section.header` `24px`, `MenuBar`/`ToolStrip`/`DockTabBar` `26px`, `StatusBar` `22px`, `divider` `1px` visual / `6–8px` hit (`150ms` hover highlight delay), radii `xs 2 / sm 3 / md 4 / lg 6` (`0px` continuous dock panels).
+- **Typography and density**: `font.size-md` is `0.75rem` (12px at the default root font) and `font.size-sm` is `0.6875rem` (11px). The default density uses `density.row: 24`, `density.input: 22`, `density.section: 26`, `density.chrome: 28`, and `density.status: 22`, in logical pixels.
+  - Use row density for `PropertyRow`, `TreeItem`, and log rows, input density for nested editors, section density for headers, and chrome density for `MenuBar`, `ToolStrip`, and `DockTabBar`. Keep `divider` at `1px` visual / `6–8px` hit (`150ms` hover highlight delay), with radii `xs 2 / sm 3 / md 4 / lg 6` (`0px` continuous dock panels).
   - **Anti-SaaS rules**: remove `"PROPERTY | VALUE"` header bar, remove per-row `PropertyRow` bottom borders, fix value-column start and trailing action slot widths (narrow `280px` `Vec4` reflows `2×2` without crushing digits), and render mixed multi-select strictly as `—` without shifting layout.
 
 ### 2. Real `editor` Workbench End-to-End Integration
-- Mount real **`fret-dock`** in `examples/editor.fret` (`26px` `DockTabBar` with 4 tab states, `Dirty Dot` <-> `×` shared trailing slot, middle-click close, 5-way compass + edge drop guides + reused non-interactive ghost, `ContainedFloating` + native tear-out).
+- Mount real **`fret-dock`** in `examples/editor.fret` (`28px` `DockTabBar` with 4 tab states, `Dirty Dot` <-> `×` shared trailing slot, middle-click close, 5-way compass + edge drop guides + reused non-interactive ghost, `ContainedFloating` + native tear-out).
 - Wire real **`TreeOutliner`** on `VirtualRowPool` (`IndentGuides`, independent trailing Eye/Lock/Layer slots, search filter + grapheme highlights + temp ancestor expand/restore, **inline `F2` rename** replacing floating `rename_popup`, sticky parent, drop lines).
 - Wire real **`fret-inspector`** (`PropertyInspector` collapsible persisted sections, top filter bar, `VectorRow` `Vec2`/`Vec3`/`Vec4`, inline `Optional`/`List`/`Map` with `DraftId`, Prefab override/revert, 4-state keyframe diamonds, Pro `DragNumber` soft/hard/RMB-cancel, **swatch-anchored HDR/OKHSL `ColorPickerPopover`** replacing hardcoded `"Edit tint"` toolbar button).
 - Wire **`fret-canvas`** live interactive **1D Curve & Multi-Stop Gradient** pane (replacing static `ignore-tree` curve overlay), **`LogConsole`** on `VirtualRowPool` (removing `lists.rs` raw space-padded `NodeKind::Text`, adding collapse `×N` + per-severity raw/group counts + tail-follow `N new`), **`AssetGrid`** (`64–160px` zoom + marquee + anchor preservation), unified **`MenuBar`/`ToolStrip`/`CommandPalette`**, and 5-tab themed **`fret-devtools`**.
