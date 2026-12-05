@@ -226,42 +226,65 @@ pub(super) fn install_data(
     manifest: &BlueprintManifest,
     data: Option<&Value>,
 ) -> CliResult<BTreeSet<String>> {
-    let Some(data) = data else {
-        return Ok(BTreeSet::new());
-    };
-    let values = data
-        .as_object()
-        .ok_or("preview mock data must be a JSON object")?;
-    let types: BTreeMap<_, _> = blueprint
+    let extern_types: BTreeMap<_, _> = blueprint
         .declarations("extern")
-        .filter_map(|node| Some((node.arg(0)?.as_str()?, node.arg(1)?.as_str()?)))
+        .filter_map(|node| {
+            let name = node.arg(0)?.as_str()?;
+            let kind = node
+                .arg(1)
+                .or_else(|| node.prop("@type"))
+                .and_then(|entry| entry.as_str())?;
+            let nullable = node.prop("@nullable").is_some() || kind.ends_with('?');
+            Some((name, (kind, nullable)))
+        })
         .collect();
-    let mut paths: BTreeMap<_, _> = values
-        .iter()
-        .map(|(path, value)| (path.as_str(), value))
-        .collect();
-    let used_paths = manifest.read_paths.iter().chain(&manifest.write_paths);
-    for path in used_paths.filter(|path| !path.instance_local && host_path(&path.name)) {
-        if let std::collections::btree_map::Entry::Vacant(entry) = paths.entry(path.name.as_str())
-            && let Some(value) = path
-                .name
-                .split('.')
-                .try_fold(data, |value, part| value.get(part))
-        {
-            entry.insert(value);
+    let mut supplied = BTreeSet::new();
+    if let Some(data) = data {
+        let values = data
+            .as_object()
+            .ok_or("preview mock data must be a JSON object")?;
+        let mut paths: BTreeMap<_, _> = values
+            .iter()
+            .map(|(path, value)| (path.as_str(), value))
+            .collect();
+        let used_paths = manifest.read_paths.iter().chain(&manifest.write_paths);
+        for path in used_paths.filter(|path| !path.instance_local && host_path(&path.name)) {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                paths.entry(path.name.as_str())
+                && let Some(value) = path
+                    .name
+                    .split('.')
+                    .try_fold(data, |value, part| value.get(part))
+            {
+                entry.insert(value);
+            }
+        }
+
+        for (path, value) in paths {
+            if !host_path(path) {
+                return Err(format!("preview data key {path:?} must name a host path").into());
+            }
+            let kind = extern_types.get(path).map(|(kind, _)| *kind);
+            let value = mock_value(value, kind)
+                .map_err(|error| format!("preview data {path:?}: {error}"))?;
+            let id = store.path(path);
+            let _ = store.set(id, value);
+            supplied.insert(path.to_owned());
         }
     }
 
-    let mut supplied = BTreeSet::new();
-    for (path, value) in paths {
-        if !host_path(path) {
-            return Err(format!("preview data key {path:?} must name a host path").into());
+    // Strict @fret(1) conditions and ternaries reject Null on non-nullable Bool externs.
+    // Seed unprovided host Bool paths with false without marking them supplied so
+    // missing_host_data still reports them as host_data coverage limits.
+    for (path, (kind, nullable)) in extern_types {
+        if !nullable
+            && kind.eq_ignore_ascii_case("bool")
+            && host_path(path)
+            && !supplied.contains(path)
+        {
+            let id = store.path(path);
+            let _ = store.set(id, UiValue::Bool(false));
         }
-        let value = mock_value(value, types.get(path).copied())
-            .map_err(|error| format!("preview data {path:?}: {error}"))?;
-        let id = store.path(path);
-        let _ = store.set(id, value);
-        supplied.insert(path.to_owned());
     }
     Ok(supplied)
 }
@@ -281,20 +304,21 @@ fn mock_value(value: &Value, kind: Option<&str>) -> CliResult<UiValue> {
         let parts = value.as_array().filter(|parts| parts.len() == size)?;
         parts.iter().map(scalar).collect::<Option<Vec<_>>>()
     };
-    let typed = match kind {
-        Some("float" | "f32" | "f64") => number(value).map(UiValue::F64),
-        Some("vec2") => vector(2)
+    let base_kind = kind.map(|kind| kind.trim_end_matches('?'));
+    let typed = match base_kind {
+        Some("float" | "Float" | "f32" | "f64") => number(value).map(UiValue::F64),
+        Some("vec2" | "Vec2") => vector(2)
             .and_then(|parts| parts.try_into().ok())
             .map(UiValue::Vec2),
-        Some("vec3") => vector(3)
+        Some("vec3" | "Vec3") => vector(3)
             .and_then(|parts| parts.try_into().ok())
             .map(UiValue::Vec3),
-        Some("vec4") => vector(4)
+        Some("vec4" | "Vec4") => vector(4)
             .and_then(|parts| parts.try_into().ok())
             .map(UiValue::Vec4),
-        Some("color") => value.as_str().and_then(Color::from_hex).map(UiValue::Color),
-        Some("length") => scalar(value).map(|value| UiValue::Length(Length::Px(value))),
-        Some("texture") => value
+        Some("color" | "Color") => value.as_str().and_then(Color::from_hex).map(UiValue::Color),
+        Some("length" | "Length") => scalar(value).map(|value| UiValue::Length(Length::Px(value))),
+        Some("texture" | "Texture") => value
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
             .map(|id| UiValue::Texture(TextureId(id))),

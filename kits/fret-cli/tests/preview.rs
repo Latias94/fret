@@ -382,6 +382,45 @@ fn default_build_reports_that_gpu_preview_is_unavailable() {
     }));
 }
 
+#[test]
+fn unprovided_bool_extern_mounts_as_false_while_reporting_host_data_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bool_extern.fret");
+    fs::write(
+        &source,
+        r#"@fret(1)
+
+extern readonly show_banner: Bool = "hud.show_banner"
+template Main {
+    computed label: String = show_banner ? "Shown" : "Hidden"
+    box {
+        width: 120px
+        height: 40px
+        text { value: label }
+        if (show_banner) {
+            text { value: "Banner" }
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let report = preview(
+        &["--check", source.to_str().unwrap(), "--size=120x40"],
+        true,
+    );
+    assert_eq!(phase(&report, "static"), "passed", "{report}");
+    assert_eq!(phase(&report, "mount"), "passed", "{report}");
+    assert!(
+        report["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|limit| limit["kind"] == "host_data" && limit["resource"] == "hud.show_banner"),
+        "{report}"
+    );
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires a GPU adapter"]
