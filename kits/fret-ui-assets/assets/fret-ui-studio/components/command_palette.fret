@@ -161,12 +161,21 @@ export template CommandPalette {
         authored-results: commands != null
         placement-inset: 56
         scrim-color: $(scrim.modal)
-        box &palette_open @part(trigger) {
-            key: "palette-open"
-            class: "studio-palette-trigger"
-            aria-label: "Command palette"
-            on click => emit self::open()
-            slot trigger {
+        if (has_slot("trigger")) {
+            box &palette_anchor @part(trigger) {
+                key: "palette-open"
+                focusable: false
+                // The collection controller still claims focus on @part(trigger).
+                tab-index: -1
+                on click => emit self::open()
+                slot trigger
+            }
+        } else {
+            button &palette_open @part(trigger) {
+                key: "palette-open"
+                class: "studio-palette-trigger"
+                aria-label: "Command palette"
+                on click => emit self::open()
                 text("Commands") {
                     class: "studio-palette-trigger-label"
                 }

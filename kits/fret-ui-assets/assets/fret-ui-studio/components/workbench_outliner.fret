@@ -168,6 +168,7 @@ export template WorkbenchOutlinerRow {
                 }
             }
             button &outline_lock {
+                key: "outline-lock"
                 class: "outline-command"
                 aria-label: "Toggle object lock"
                 on click => emit editor_outliner_lock(row_key)

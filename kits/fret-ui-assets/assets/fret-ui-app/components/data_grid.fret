@@ -75,9 +75,6 @@ export style (.app-data-grid-tile:selected) {
     bg: $(accent.subtle)
     border-color: $(border.focus)
 }
-export style (.app-data-grid-tile:drag-over) {
-    border-color: $(accent.primary)
-}
 export style (.app-data-grid-tile:hover) {
     bg: $(surface.elevated)
     border-color: $(border.strong)
@@ -85,6 +82,9 @@ export style (.app-data-grid-tile:hover) {
 export style (.app-data-grid-tile:selected:hover) {
     bg: $(accent.subtle)
     border-color: $(border.focus)
+}
+export style (.app-data-grid-tile:drag-over) {
+    border-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.info) : $(accent.primary)
 }
 export template DataGrid {
     param label: String = "Data grid"

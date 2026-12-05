@@ -333,22 +333,19 @@ impl Grid {
             self.slots.parent = Some(parent);
         }
         self.slots.tree = Some(tree.id());
-        self.publish_collection_semantics(tree, parent);
+        self.recover_recycled_focus(tree, parent, &plan);
         tree.set_control_keys(
             parent,
             ControlKeys::HORIZONTAL
                 | ControlKeys::VERTICAL
+                | ControlKeys::EDGES
+                | ControlKeys::PAGE
+                | ControlKeys::SPACE
+                | ControlKeys::PRIMARY_SPACE
                 | ControlKeys::SELECT_ALL
                 | ControlKeys::TYPEAHEAD
                 | ControlKeys::ALT_UP
                 | ControlKeys::ALT_DOWN,
-        );
-        tree.set_control_typeahead_space(
-            parent,
-            self.typeahead.is_active(
-                std::time::Duration::try_from_secs_f64(tree.input_time())
-                    .unwrap_or(std::time::Duration::MAX),
-            ),
         );
         let responsive = self.geometry.flow().is_some();
         let previous_occupancies = std::mem::take(&mut self.slots.published_occupancies);
@@ -543,6 +540,37 @@ impl Grid {
         Ok(plan)
     }
 
+    fn recover_recycled_focus(&mut self, tree: &mut UiTree, parent: NodeId, plan: &GridPlan) {
+        let recoveries: Vec<_> =
+            tree.focused_seats()
+                .filter_map(|(seat, focused)| {
+                    let item = std::iter::successors(Some(focused), |&node| tree.parent(node))
+                        .take_while(|&node| node != parent)
+                        .find_map(|node| self.resident_item(tree, node))?;
+                    let stays = self.cell_of(item).is_some_and(|cell| {
+                        (plan.rows.contains(&cell.row) && plan.columns.contains(&cell.column))
+                            || plan.tiles.iter().any(|tile| {
+                                tile.cell == cell && matches!(tile.slot, GridSlot::Item(_))
+                            })
+                    });
+                    (!stays).then(|| {
+                        let surface = tree
+                            .focus_surface(seat)
+                            .unwrap_or_else(|| tree.interaction_root(parent));
+                        (seat, surface, item.clone())
+                    })
+                })
+                .collect();
+        for (seat, surface, item) in recoveries {
+            if tree.set_focus_for_seat(surface, seat, parent)
+                && self.cursor_for_seat(seat).is_none()
+                && self.locations.contains_key(&item)
+            {
+                self.set_cursor_for_seat(seat, item);
+            }
+        }
+    }
+
     fn matrix_row(
         &mut self,
         tree: &mut UiTree,
@@ -677,8 +705,12 @@ impl Grid {
         let active = self
             .selection_cursor
             .as_ref()
-            .and_then(|key| self.node(&GridSlot::Item(key.clone())))
-            .filter(|&node| tree.kind(node).is_some());
+            .and_then(|key| {
+                let slot = GridSlot::Item(key.clone());
+                let token = self.slots.pool.slot_token(&slot)?;
+                self.slots.pool.resolve_slot(tree, &slot, token)
+            })
+            .filter(|&node| self.slot_contains(tree, parent, node));
         self.slots.tree = Some(tree.id());
         let root = self.slots.collection.get_or_insert(CollectionRoot {
             node: parent,

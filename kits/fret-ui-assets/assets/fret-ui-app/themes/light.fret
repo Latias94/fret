@@ -9,7 +9,7 @@
     export surface.hover: Color = #F5F5F5
     export surface.pressed: Color = #EAEAEA
     export surface.clip: String = "padding-box"
-    export slider.track: Color = #909090
+    export slider.track: Color = #8E8E8E
     export text.primary: Color = #1F1F1F
     export text.secondary: Color = #4A4A4A
     export text.muted: Color = #5E5E5E

@@ -481,6 +481,135 @@ fn focus_requests_are_independent_by_seat_and_revoke_on_filter_aba() {
 }
 
 #[test]
+fn passive_row_recycling_restores_the_logical_focus_and_arrows_reveal_from_it() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_rows(["a", "b", "c", "d"].map(Row::new).into())
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [120.0, 10.5],
+        ..Default::default()
+    };
+    let show = |tree: &mut UiTree, table: &mut MountedTable, scroll| {
+        let window = table.table.window(WindowRequest { scroll, ..request });
+        table.reconcile_nodes(tree, &window, |_, _| {}).unwrap();
+        layout_and_settle(tree, table);
+        window
+    };
+    show(&mut ui.tree, table, [0.0, 0.0]);
+    let a = table.row_node(&row("a")).unwrap();
+    assert!(ui.tree.set_focus_in(surface, a));
+    show(&mut ui.tree, table, [0.0, 21.0]);
+    assert!(table.row_node(&row("a")).is_none());
+    assert_eq!(ui.tree.focused(), Some(ui.id));
+    assert_eq!(
+        ui.tree.semantic_node(ui.id).unwrap().active_descendant,
+        None
+    );
+    assert_eq!(table.take_scroll_request_in(&ui.tree), None);
+
+    show(&mut ui.tree, table, [0.0, 0.0]);
+    let a = table.row_node(&row("a"));
+    assert_eq!(ui.tree.focused(), a);
+    assert_eq!(ui.tree.semantic_node(ui.id).unwrap().active_descendant, a);
+
+    let away = show(&mut ui.tree, table, [0.0, 21.0]);
+    let down = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Down), Modifiers::default()),
+        repeat: false,
+    };
+    assert!(table.handle_row_key(&mut ui.tree, &away, &down));
+    let scroll = table.take_scroll_request_in(&ui.tree).unwrap();
+    assert_eq!(scroll, 10.5);
+    show(&mut ui.tree, table, [0.0, scroll]);
+    assert_eq!(ui.tree.focused(), table.row_node(&row("b")));
+
+    show(&mut ui.tree, table, [0.0, 21.0]);
+    assert_eq!(ui.tree.focused(), Some(ui.id));
+    let outside = ui
+        .tree
+        .spawn_child(surface, NodeKind::Box, Default::default())
+        .unwrap();
+    ui.tree
+        .set_control_focus_mode(outside, Some(fret_core::FocusMode::All));
+    assert!(ui.tree.set_focus_in(surface, outside));
+    show(&mut ui.tree, table, [0.0, 10.5]);
+    assert_eq!(ui.tree.focused(), Some(outside));
+    assert_eq!(
+        ui.tree.semantic_node(ui.id).unwrap().active_descendant,
+        None
+    );
+}
+
+#[test]
+fn passive_cell_recycling_rebinds_active_descendant_and_recovers_both_axes() {
+    let mut ui = Fixture::new();
+    let surface = ui.mounted.root();
+    let table = ui.tables.get_mut(ui.id).unwrap();
+    table
+        .table
+        .set_rows(["a", "b"].map(Row::new).into())
+        .unwrap();
+    table
+        .table
+        .set_columns(
+            ["first", "second", "third"]
+                .map(|key| ColumnDef::new(key, 40.0))
+                .into(),
+        )
+        .unwrap();
+    let request = WindowRequest {
+        viewport: [40.0, 10.5],
+        ..Default::default()
+    };
+    let show = |tree: &mut UiTree, table: &mut MountedTable, scroll| {
+        let window = table.table.window(WindowRequest { scroll, ..request });
+        table.reconcile_nodes(tree, &window, |_, _| {}).unwrap();
+        layout_and_settle(tree, table);
+        window
+    };
+    show(&mut ui.tree, table, [0.0, 0.0]);
+    let first = cell("a", "first");
+    let node = table.cell_node(&first).unwrap();
+    assert!(ui.tree.set_focus_in(surface, node));
+    show(&mut ui.tree, table, [80.0, 0.0]);
+    assert!(table.cell_node(&first).is_none());
+    assert_eq!(ui.tree.focused(), Some(ui.id));
+    assert_eq!(
+        ui.tree.semantic_node(ui.id).unwrap().active_descendant,
+        None
+    );
+    assert_eq!(table.take_scroll_offsets_in(&ui.tree), None);
+
+    show(&mut ui.tree, table, [0.0, 0.0]);
+    let first_node = table.cell_node(&first);
+    assert_eq!(ui.tree.focused(), first_node);
+    assert_eq!(
+        ui.tree.semantic_node(ui.id).unwrap().active_descendant,
+        first_node
+    );
+
+    let away = show(&mut ui.tree, table, [80.0, 10.5]);
+    let right = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Arrow(NavDirection::Right), Modifiers::default()),
+        repeat: false,
+    };
+    assert!(table.handle_row_key(&mut ui.tree, &away, &right));
+    let scroll = table.take_scroll_offsets_in(&ui.tree).unwrap();
+    assert_eq!(scroll, [40.0, 0.0]);
+    show(&mut ui.tree, table, scroll);
+    let second = table.cell_node(&cell("a", "second"));
+    assert_eq!(ui.tree.focused(), second);
+    assert_eq!(
+        ui.tree.semantic_node(ui.id).unwrap().active_descendant,
+        second
+    );
+}
+
+#[test]
 fn fixed_header_selection_and_pool_traversal_follow_the_current_table_order() {
     let mut ui = Fixture::from_source(
         r#"@fret(1)

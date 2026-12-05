@@ -36,6 +36,11 @@ layer components {
     style (.studio-color-plane:disabled) {
         cursor: "not-allowed"
     }
+    style (.studio-color-plane:focus-visible, .studio-color-picker-track:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
+    }
     style (.studio-color-cursor) {
         width: 12px
         height: 12px
@@ -55,6 +60,14 @@ layer components {
         radius: $(radius.pill)
         clip-children: true
         bg: $(surface.input)
+    }
+    style (.studio-color-picker-track) {
+        width: 234px
+        height: 14px
+        flex-shrink: 0
+        align-items: "center"
+        radius: $(radius.pill)
+        cursor: "ew-resize"
     }
     style (.studio-color-hue-thumb) {
         width: 14px
@@ -399,32 +412,41 @@ export template ColorPickerPopover {
                     }
                 }
                 box &picker_hue @part(hue-track) {
-                    class: "studio-color-hue-track"
+                    class: "studio-color-picker-track"
                     focusable: true
                     aria-label: "Hue"
                     display: picker_view == null ? "none" : "flex"
-                    custom {
-                        @material(sv_material, params: { float_4: 1.0 })
-                        width: 100%
-                        height: 100%
+                    box {
+                        class: "studio-color-hue-track"
                         pointer-filter: "ignore-tree"
+                        custom {
+                            @material(sv_material, params: { float_4: 1.0 })
+                            width: 100%
+                            height: 100%
+                        }
                     }
                     box {
                         class: "studio-color-hue-thumb"
                         position: "absolute"
-                        inset-left: picker_view.hue_x
+                        inset-left: max(0px, min((picker_view.hue_x ?? 0%) - 7px, 100% - 14px))
+                        inset-top: 0px
                         pointer-filter: "ignore-tree"
                     }
                 }
                 box &picker_alpha @part(alpha-track) {
-                    class: "studio-color-hue-track"
+                    class: "studio-color-picker-track"
                     focusable: true
                     aria-label: "Opacity"
                     display: picker_view == null || !has_alpha ? "none" : "flex"
                     box {
+                        class: "studio-color-hue-track"
+                        pointer-filter: "ignore-tree"
+                    }
+                    box {
                         class: "studio-color-hue-thumb"
                         position: "absolute"
-                        inset-left: picker_view.alpha_x
+                        inset-left: max(0px, min((picker_view.alpha_x ?? 100%) - 7px, 100% - 14px))
+                        inset-top: 0px
                         pointer-filter: "ignore-tree"
                     }
                 }

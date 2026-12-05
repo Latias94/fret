@@ -1,12 +1,13 @@
-// `row_height` is a positive pixel Length. `viewport_height` sizes the clipped viewport.
-// Slots: header (caption), columns (column cells), row, cell, empty. Supply `columns`
-// [{ id, label }] for equal-width headings, or project sized cells with role=columnheader.
-// Virtual table heading ids match their ColumnDef keys.
+// `row_height` and `viewport_height` are logical pixels.
+// Slots: header (caption), columns (column cells), row, cell, empty.
+// The default virtual headings use matching ColumnDef keys for sizing, sorting and resizing.
+// Use the columns slot to provide a separately laid out header.
 // The preview takes rows [{ id, cells [{ id, label }] }] and a `selected` row id.
 // The cell slot receives `row` in each preview row.
 // Project the row slot instead to customize the whole row collection.
 // For a virtual table, omit the preview rows and register DATA_TABLE_TAG. The kit
-// reconciles pooled nodes. The host positions them from TableWindow and supplies skin content.
+// positions pooled nodes and default headings from TableWindow. The host supplies body content.
+// Route default heading input through MountedTable::handle_input after core dispatch.
 // Give the last logical row the `last-row` class when projecting the row slot.
 // Use variant=card when the surrounding card already supplies the outer border.
 @fret(1)
@@ -44,6 +45,7 @@ style (.app-data-table[variant=card]) {
 export style (.app-data-table-columns) {
     width: 100%
     align-items: "center"
+    flex-shrink: 0
     border-bottom-width: 1
     border-color: $(border.subtle)
     bg: $(surface.elevated)
@@ -65,18 +67,8 @@ export style (.app-data-table-row) {
     border-color: $(border.subtle)
     @transition(bg, 80.0ms, "ease")
 }
-export style (.app-data-table-row:hover) {
+export style (.app-data-table-row:hover:not(:selected)) {
     bg: $(surface.elevated)
-}
-export style (.app-data-table-row:focus-visible) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
-}
-export style (.app-data-table-row:selected) {
-    bg: $(accent.subtle)
-}
-export style (.app-data-table-row:selected:hover) {
-    bg: $(accent.subtle)
 }
 export style (.app-data-table-row.last-row) {
     border-bottom-width: 0
@@ -101,12 +93,18 @@ export style (.app-data-table-cell.app-data-table-column) {
     font-size: $(font.size-sm)
     font-weight: 600
 }
-export style (.app-data-table-cell:selected) {
-    bg: $(accent.subtle)
+export style (.app-data-table-cell:not(.app-data-table-column):hover:not(:selected)) {
+    bg: alpha($(surface.elevated), 0.62)
 }
-export style (.app-data-table-cell:focus-visible) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
+export style (.app-data-table-row:selected, .app-data-table-cell:selected) {
+    bg: mix($(surface.elevated), $(accent.primary), 0.14)
+    inset-shadow-color: $(accent.primary)
+    inset-shadow-spread: 1px
+}
+export style (.app-data-table-row:focus-visible, .app-data-table-cell:focus-visible, .app-data-table-sort-header:focus-visible) {
+    ring-color: $(border.focus)
+    ring-width: 2
+    ring-offset: -3px
 }
 style (.app-data-table-empty) {
     width: 100%
@@ -143,18 +141,46 @@ export template DataTable {
             }
         }
         if (has_slot("columns") || len(columns) > 0) {
-            box &data_table_columns @part(columns) {
+            box &data_table_columns @part(columns) @class(app-data-table-windowed, rows == null && !has_slot("columns")) {
                 key: "data_table_columns"
                 class: "app-data-table-columns"
                 role: "row"
+                style (.app-data-table-windowed) { height: row_height }
                 slot columns {
                     if (rows == null) {
                         for column in (columns) key (column.id) {
-                            text @part(column) {
-                                key: column.id
-                                class: "app-data-table-cell app-data-table-column"
-                                role: "columnheader"
-                                value: column.label
+                            box @part(column-clip) {
+                                width: 0px
+                                height: 100%
+                                flex-grow: 1
+                                clip-children: true
+                                pointer-filter: "ignore-self"
+                                box @part(column) {
+                                    key: column.id
+                                    class: "app-data-table-sort-header"
+                                    width: 100%
+                                    height: 100%
+                                    align-items: "center"
+                                    role: "columnheader"
+                                    aria-label: column.label
+                                    cursor: "pointer"
+                                    style (:hover) { bg: mix($(surface.elevated), $(accent.primary), 0.08) }
+                                    text(column.label) {
+                                        class: "app-data-table-cell app-data-table-column"
+                                        role: "box"
+                                        pointer-filter: "ignore-tree"
+                                    }
+                                }
+                                box @part(resize-divider) {
+                                    key: "data_table_resize"
+                                    position: "absolute"
+                                    inset-right: 0px
+                                    width: 8px
+                                    height: 100%
+                                    cursor: "col-resize"
+                                    pointer-filter: "stop"
+                                    style (:hover, :active) { bg: alpha($(accent.primary), 0.24) }
+                                }
                             }
                         }
                     } else {
