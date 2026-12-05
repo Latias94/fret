@@ -172,7 +172,6 @@ impl WgpuUiRenderer {
             logical_size: surface.logical_size(),
             scale: surface.scale_factor(),
             world_space: matches!(surface, UiSurface::WorldSpace3D { .. }),
-            snap_screen: matches!(surface, UiSurface::ScreenOverlay { .. }),
             admission: self.admission_limits,
             target,
         };

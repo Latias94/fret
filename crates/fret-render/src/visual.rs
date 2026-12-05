@@ -2,7 +2,7 @@
 
 use smallvec::SmallVec;
 
-use crate::Color;
+use crate::{Color, PixelSnap};
 
 pub const MAX_BOX_SHADOWS: usize = 8;
 pub const MAX_GRADIENT_STOPS: usize = 8;
@@ -58,6 +58,24 @@ pub struct BoxShadow {
 }
 
 impl BoxShadow {
+    /// Resolves a shadow's physical contour before paint. Hard inset strokes
+    /// share the border's width rule and keep both edges on the pixel grid.
+    pub fn resolve(self, snap: Option<PixelSnap>) -> ResolvedShadow {
+        let shadow = self.sanitized();
+        let (spread, offset) = snap
+            .filter(|_| shadow.inset && shadow.blur == 0.0 && shadow.spread != 0.0)
+            .map(|snap| snap.hard_inset(shadow.spread, shadow.offset))
+            .filter(|(spread, offset)| spread.iter().chain(offset).all(|v| (12.0 * v).is_finite()))
+            .unwrap_or(([shadow.spread; 2], shadow.offset));
+        ResolvedShadow {
+            offset,
+            blur: shadow.blur,
+            spread,
+            color: shadow.color,
+            inset: shadow.inset,
+        }
+    }
+
     /// Sanitizes lengths before expanding or uploading the caster geometry.
     pub fn sanitized(self) -> Self {
         let finite = |value: f32| {
@@ -85,6 +103,15 @@ impl BoxShadow {
             + shadow.spread.max(0.0)
             + shadow.offset[0].abs().max(shadow.offset[1].abs())
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResolvedShadow {
+    pub offset: [f32; 2],
+    pub blur: f32,
+    pub spread: [f32; 2],
+    pub color: Color,
+    pub inset: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

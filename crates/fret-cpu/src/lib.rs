@@ -16,7 +16,9 @@ mod texture;
 use std::fmt;
 
 use fret_render::{
-    Color, DamageRegion, DrawList, FontResolver, MaterialId, Rect, TextureId, damage::MAX_RECTS,
+    Color, ColorTransfer, DamageRegion, DrawList, FontResolver, MaterialId, Rect, TextureId,
+    damage::MAX_RECTS,
+    glyph::{DEFAULT_GLYPH_DISPLAY_TRANSFER, GammaParams},
 };
 use rustc_hash::FxHashMap;
 
@@ -120,6 +122,7 @@ pub struct CpuUiRenderer {
     threads: usize,
     backdrop: BackdropPolicy,
     clear: Color,
+    glyph_presentation: (GammaParams, ColorTransfer),
     material: Option<Box<dyn CpuMaterialHook>>,
 }
 
@@ -147,6 +150,10 @@ impl Default for CpuUiRenderer {
             threads: 1,
             backdrop: BackdropPolicy::Blur,
             clear: Color::TRANSPARENT,
+            glyph_presentation: (
+                GammaParams::platform_default(),
+                DEFAULT_GLYPH_DISPLAY_TRANSFER,
+            ),
             material: None,
         }
     }
@@ -170,6 +177,13 @@ impl CpuUiRenderer {
     /// Changes the starting color for damaged pixels. Invalidate buffers after a change.
     pub fn set_clear_color(&mut self, color: Color) {
         self.clear = color;
+    }
+
+    /// Tunes grayscale text presentation. Invalidate affected buffers after a change.
+    pub fn set_glyph_presentation(&mut self, gamma: GammaParams, transfer: ColorTransfer) {
+        if gamma.is_valid() {
+            self.glyph_presentation = (gamma, transfer);
+        }
     }
 
     pub fn set_material_hook(&mut self, hook: Option<Box<dyn CpuMaterialHook>>) {
@@ -249,6 +263,7 @@ impl CpuUiRenderer {
                 material,
                 backdrop: self.backdrop,
                 clear: pixel::premultiply(self.clear),
+                glyph_presentation: self.glyph_presentation,
                 extent,
                 scale,
                 halo,

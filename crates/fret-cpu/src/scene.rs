@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use fret_render::{
     Affine2d, BlendMode, ClipShape, ColorMatrixId, DrawCmd, DrawList, FontResolver, GlyphRunSource,
-    PixelSnap, TextureId,
+    PixelSnap, Rect, TextureId,
 };
 use rustc_hash::FxHashMap;
 
@@ -49,6 +49,7 @@ pub(crate) struct Draw {
     pub clip: Option<usize>,
     pub bounds: PixelRect,
     pub masks: Range<usize>,
+    pub ring_visible: bool,
 }
 
 #[derive(Debug)]
@@ -72,6 +73,7 @@ struct Clip {
     space: Option<Space>,
     snap: Option<PixelSnap>,
     parent: Option<usize>,
+    surface_bounds: Rect,
     bounds: PixelRect,
 }
 
@@ -90,6 +92,7 @@ impl Scene {
         self.layer_stack.clear();
         self.transforms
             .push(Space::new(Affine2d::IDENTITY, setup.scale));
+        let surface = setup.logical_extent();
         let mut stats = CpuFrameStats::default();
         for (index, command) in setup.list.commands().iter().enumerate() {
             let space = self.transforms.last().copied().flatten();
@@ -125,23 +128,32 @@ impl Scene {
                         .list
                         .resolve_clip(shape, snap)
                         .ok_or(CpuRenderError::InvalidDrawList)?;
-                    let bounds = space.filter(|_| !contour.is_empty()).map_or(
-                        PixelRect::default(),
-                        |space| {
-                            PixelRect::cover(
-                                contour.coarse_bounds(space.world),
-                                clip_bounds,
-                                setup.scale,
-                                1.0,
-                            )
-                        },
-                    );
+                    let surface_bounds = space
+                        .filter(|_| !contour.is_empty())
+                        .and_then(|space| {
+                            let parent = clip.map_or(surface, |id| self.clips[id].surface_bounds);
+                            if contour.axes == [false; 2] {
+                                return Some(parent);
+                            }
+                            let mut bounds = contour.coarse_bounds(space.world);
+                            if contour.polygon().is_some()
+                                || contour.radii != [0.0; 4]
+                                || snap.is_none()
+                            {
+                                // Shaped clips include their AA fringe in the coarse bounds.
+                                bounds = bounds.outset(Default::default(), setup.scale.recip());
+                            }
+                            parent.intersection(bounds)
+                        })
+                        .unwrap_or_default();
+                    let bounds = PixelRect::cover(surface_bounds, clip_bounds, setup.scale, 0.0);
                     self.clip_stack.push(self.clips.len());
                     self.clips.push(Clip {
                         shape,
                         space,
                         snap,
                         parent: clip,
+                        surface_bounds,
                         bounds,
                     });
                 }
@@ -215,6 +227,7 @@ impl Scene {
                                 clip,
                                 bounds: clip_bounds,
                                 masks: 0..0,
+                                ring_visible: false,
                             },
                         );
                     } else {
@@ -247,18 +260,31 @@ impl Scene {
         let snapped = |rect| snap.map_or(rect, |snap| snap.rect(rect));
         let mut blur = 0;
         let bounds = match *command {
-            DrawCmd::SdfQuad { paint, .. } => {
-                let Some(quad) = Quad::new(setup.list, command, snap, draw.space.derivative) else {
+            DrawCmd::SdfQuad { .. } => {
+                let ring_visible = |caster| {
+                    let clip = draw.clip.map_or_else(
+                        || setup.logical_extent(),
+                        |id| self.clips[id].surface_bounds,
+                    );
+                    clip.intersection(draw.space.world.bounds(caster)).is_some()
+                };
+                let Some(quad) = Quad::new(
+                    setup.list,
+                    command,
+                    snap,
+                    draw.space.derivative,
+                    ring_visible,
+                ) else {
                     return;
                 };
-                let ring = paint
-                    .and_then(|id| setup.list.quad_paint(id))
-                    .and_then(|p| p.decoration)
-                    .and_then(|id| setup.list.decoration(id))
-                    .is_some_and(|d| d.ring_color.a > 0.0 && d.ring_width > 0.0);
+                draw.ring_visible = quad.has_ring();
                 draw.space.bounds(
                     quad.bounds(),
-                    if ring { setup.extent } else { draw.bounds },
+                    if draw.ring_visible {
+                        setup.extent
+                    } else {
+                        draw.bounds
+                    },
                     setup.scale,
                     quad.aa_padding(),
                 )
@@ -423,6 +449,15 @@ impl Scene {
 }
 
 impl Setup<'_> {
+    fn logical_extent(&self) -> Rect {
+        Rect::new(
+            0.0,
+            0.0,
+            self.extent.width() as f32 / self.scale,
+            self.extent.height() as f32 / self.scale,
+        )
+    }
+
     fn intersects(&self, bounds: PixelRect) -> bool {
         !bounds.is_empty()
             && self.dirty.iter().any(|&region| {

@@ -1,6 +1,8 @@
+use fret_cpu::{CpuPixelFormat, CpuTarget, CpuUiRenderer};
 use fret_render::{
-    ClipShape, Color, Corners, DrawCmd, DrawList, Gradient, GradientColorSpace, GradientStop, Icon,
-    IconPath, IconStyle, QuadDecoration, Rect, TextureId, UiSurface, UvRect,
+    BorderWidths, BoxShadow, ClipShape, Color, Corners, DamageRegion, DrawCmd, DrawList, Gradient,
+    GradientColorSpace, GradientStop, Icon, IconPath, IconStyle, QuadDecoration, QuadPaint, Rect,
+    TextureId, UiSurface, UvRect, font_resolver,
 };
 use fret_wgpu::{BackdropSource, RenderError, UiRenderPass, WgpuUiRenderer};
 
@@ -98,11 +100,8 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
         assert_eq!(at(&pixels, split_pixel - 1, 60), [255, 0, 0, 255]);
         assert_eq!(at(&pixels, split_pixel, 60), [0, 0, 255, 255]);
         assert_eq!(at(&pixels, 20, 22), [255, 0, 0, 255]);
-        let edge_pixels = scale_factor.round() as u32;
-        for y in 23..23 + edge_pixels {
-            assert_eq!(at(&pixels, 20, y), [255; 4]);
-        }
-        assert_eq!(at(&pixels, 20, 23 + edge_pixels), [0, 255, 0, 255]);
+        assert_eq!(at(&pixels, 20, 23), [255; 4]);
+        assert_eq!(at(&pixels, 20, 24), [0, 255, 0, 255]);
         assert_eq!(at(&pixels, 59, 22), [0, 0, 255, 255]);
         assert_eq!(at(&pixels, 60, 22), [255; 4]);
         assert_eq!(at(&pixels, 61, 22), [0, 0, 255, 255]);
@@ -117,6 +116,93 @@ fn fractional_dpi_keeps_shared_panel_edges_and_hairlines_on_the_same_pixels() {
             red.abs_diff(expected_red) <= 1,
             "scale {scale_factor}: {red}"
         );
+    }
+}
+
+#[test]
+fn root_offscreen_borders_and_hard_inset_rings_match_cpu_at_fractional_dpi() {
+    let (adapter, device, queue) = headless_gpu();
+    let mut gpu = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = gpu.create_pass_state();
+    let mut cpu = CpuUiRenderer::new();
+    let target = TARGET.with_color_format(wgpu::TextureFormat::Rgba8UnormSrgb);
+
+    for scale in [1.25, 1.5] {
+        let extent = SIDE as f32 / scale;
+        let surface = UiSurface::Offscreen {
+            width: extent,
+            height: extent,
+            scale_factor: scale,
+        };
+        let mut list = DrawList::new();
+        for (row, spread) in [1.0, 2.0].into_iter().enumerate() {
+            let decoration = list.push_decoration(&QuadDecoration {
+                shadows: [BoxShadow {
+                    spread,
+                    inset: true,
+                    color: BLUE,
+                    ..Default::default()
+                }]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            });
+            list.push_quad(
+                Rect::new(
+                    8.25 / scale,
+                    (8.25 + 32.0 * row as f32) / scale,
+                    32.0 / scale,
+                    24.0 / scale,
+                ),
+                GREEN,
+                BorderWidths::all(1.0),
+                1.0,
+                QuadPaint {
+                    border_color: RED,
+                    decoration: Some(decoration),
+                    ..Default::default()
+                },
+            );
+        }
+        gpu.prepare(&mut state, &queue, &list, target, surface)
+            .unwrap();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let readback = record_pixels(&device, &mut encoder, target, None, |pass| {
+            gpu.render_screen(&state, &mut UiRenderPass::new(pass, [SIDE; 2]))
+                .unwrap();
+        });
+        let gpu_pixels = read_pixels(&device, queue.submit([encoder.finish()]), &readback);
+        let mut cpu_pixels = vec![0; (SIDE * SIDE * 4) as usize];
+        cpu.render(
+            &list,
+            CpuTarget {
+                pixels: &mut cpu_pixels,
+                width: SIDE,
+                height: SIDE,
+                stride: (SIDE * 4) as usize,
+                format: CpuPixelFormat::Rgba8Srgb,
+                scale_factor: scale,
+            },
+            DamageRegion::FULL,
+            &font_resolver(|_| None),
+        )
+        .unwrap();
+        for (y, ring_width) in [(20, 1), (52, 3)] {
+            for x in 7..=40 {
+                let expected = match x {
+                    7 | 40 => [0; 4],
+                    8 | 39 => [255, 0, 0, 255],
+                    x if x < 9 + ring_width || x >= 39 - ring_width => [0, 0, 255, 255],
+                    _ => [0, 255, 0, 255],
+                };
+                assert_eq!(at(&gpu_pixels, x, y), expected, "GPU {scale}x ({x}, {y})");
+                assert_eq!(
+                    at(cpu_pixels.as_chunks::<4>().0, x, y),
+                    expected,
+                    "CPU {scale}x ({x}, {y})"
+                );
+            }
+        }
     }
 }
 

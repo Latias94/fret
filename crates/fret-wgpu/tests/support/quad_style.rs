@@ -1,6 +1,6 @@
 use fret_render::{
-    BackgroundClip, BorderStyle, BorderWidths, BoxShadow, ClipShape, Color, Corners, DrawCmd,
-    DrawList, Gradient, GradientColorSpace, GradientStop, QuadDecoration, QuadPaint, Rect,
+    Affine2d, BackgroundClip, BorderStyle, BorderWidths, BoxShadow, ClipShape, Color, Corners,
+    DrawCmd, DrawList, Gradient, GradientColorSpace, GradientStop, QuadDecoration, QuadPaint, Rect,
     TextureId, UiSurface,
 };
 use fret_wgpu::{WgpuUiRenderer, ortho_projection};
@@ -154,6 +154,8 @@ fn background_clip_keeps_dashes_on_the_fill_and_solids_can_use_either_box() {
 
 #[test]
 fn gradient_kinds_and_color_spaces_use_all_stop_words_and_premultiply_alpha() {
+    // An odd snapped size puts the center of each gradient at a pixel center.
+    const SIZE: f32 = 33.0;
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
@@ -191,7 +193,7 @@ fn gradient_kinds_and_color_spaces_use_all_stop_words_and_premultiply_alpha() {
                 46,
                 Gradient::Radial {
                     center: [0.5; 2],
-                    radius: [0.5, 0.375],
+                    radius: [16.0 / SIZE, 12.0 / SIZE],
                     stops: stops(),
                     color_space,
                 },
@@ -211,7 +213,7 @@ fn gradient_kinds_and_color_spaces_use_all_stop_words_and_premultiply_alpha() {
                 ..Default::default()
             });
             list.push_quad(
-                Rect::new(x as f32 + 0.5, y as f32 + 0.5, 32.0, 32.0),
+                Rect::new(x as f32, y as f32, SIZE, SIZE),
                 BLUE,
                 BorderWidths::default(),
                 1.0,
@@ -239,7 +241,9 @@ fn gradient_kinds_and_color_spaces_use_all_stop_words_and_premultiply_alpha() {
         for (mx, my) in [(x + 16, 20), (x + 24, 62), (x + 16, 56), (x + 16, 95)] {
             assert_pixel_near(&pixels, mx, my, [midpoint, midpoint, midpoint, 255]);
         }
-        for (tx, ty) in [(x + 28, 20), (x + 30, 62), (x + 22, 110)] {
+        // The linear sample is at 28.5 / 33, between the 0.8 and 0.9 stops.
+        assert_pixel_near(&pixels, x + 28, 20, [93; 4]);
+        for (tx, ty) in [(x + 30, 62), (x + 22, 110)] {
             assert_pixel_near(&pixels, tx, ty, [64; 4]);
         }
         assert_pixel_near(&pixels, x + 1, 20, [255, 0, 0, 255]);
@@ -320,8 +324,9 @@ fn focus_ring_clears_the_parent_clip_and_respects_surface_bounds_and_paint_order
     assert_eq!(at(&pixels, 82, 36), [0; 4]);
     assert_eq!(at(&pixels, 89, 27), [0; 4]);
     assert_eq!(at(&pixels, 89, 26), [0, 0, 255, 255]);
+    // The snapped outer distance is 3 px (1 px offset plus a 2 px stroke).
     assert_eq!(at(&pixels, 77, 36), [0, 0, 255, 255]);
-    assert_pixel_near(&pixels, 76, 36, [0, 0, 64, 64]);
+    assert_eq!(at(&pixels, 76, 36), [0; 4]);
     assert_eq!(at(&pixels, 75, 36), [0; 4]);
     assert_eq!(at(&pixels, 96, 36), [0; 4]);
     assert_eq!(at(&pixels, 17, 13), [0; 4]);
@@ -342,6 +347,8 @@ fn abutting_ring_keeps_edge_coverage_without_a_shadow_contact_band() {
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
+    // A vertical shear keeps the left edges at half-pixel X coordinates.
+    list.push_transform(Affine2d::from_cols([1.0, 1.0 / 32.0], [0.0, 1.0], [0.0; 2]).matrix());
     for (x, decoration) in [
         (
             16.5,
@@ -393,6 +400,7 @@ fn abutting_ring_keeps_edge_coverage_without_a_shadow_contact_band() {
             },
         );
     }
+    list.push(DrawCmd::PopTransform);
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();
@@ -603,6 +611,8 @@ fn inset_shadow_only_tints_the_covered_interior_of_a_translucent_border() {
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
     let mut state = renderer.create_pass_state();
     let mut list = DrawList::new();
+    // Keep the vertical edges fractional to exercise both partial-coverage bands.
+    list.push_transform(Affine2d::from_cols([1.0, 1.0 / 32.0], [0.0, 1.0], [0.0; 2]).matrix());
     let decoration = list.push_decoration(&QuadDecoration {
         background_clip: BackgroundClip::PaddingBox,
         shadows: [BoxShadow {
@@ -627,6 +637,7 @@ fn inset_shadow_only_tints_the_covered_interior_of_a_translucent_border() {
             decoration: Some(decoration),
         },
     );
+    list.push(DrawCmd::PopTransform);
     renderer
         .prepare(&mut state, &queue, &list, TARGET, SURFACE)
         .unwrap();

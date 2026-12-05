@@ -2,7 +2,7 @@
 
 use fret_render::{Affine2d, Homography2d, PixelSnap, Rect};
 
-use crate::atlas::{GlyphRaster, MAX_GLYPH_Q4};
+use crate::atlas::GlyphRaster;
 
 use super::{Bounds, IDENTITY, Matrix};
 
@@ -132,21 +132,13 @@ pub(super) fn glyph_raster(scale: f32, transform: Matrix, world_space: bool) -> 
     if affine_xy(transform) {
         let [x, y, ..] = transform;
         let zoom = x[0].hypot(x[1]).max(y[0].hypot(y[1]));
-        raster.zoom = zoom_bucket(zoom);
+        raster.zoom = GlyphRaster::zoom_bucket(zoom);
     }
     if let Some(offset) = translation_xy(transform).filter(|_| !world_space && raster.zoom == 1.0) {
         raster.offset = offset.map(|v| v * scale);
         raster.snap = true;
     }
     raster
-}
-
-fn zoom_bucket(zoom: f32) -> f32 {
-    if !zoom.is_finite() || zoom == 1.0 {
-        return 1.0;
-    }
-    let octave = zoom.clamp(0.25, f32::from(MAX_GLYPH_Q4)).log2();
-    ((octave * 4.0).round() * 0.25).exp2()
 }
 
 pub(super) fn icon_raster_bounds(
@@ -165,7 +157,7 @@ pub(super) fn icon_raster_bounds(
         (
             fitted,
             placement,
-            density.map(|axis| raster.scale * zoom_bucket(axis / raster.scale)),
+            density.map(|axis| raster.scale * GlyphRaster::zoom_bucket(axis / raster.scale)),
         )
     }
 }
@@ -268,9 +260,56 @@ fn glyph_scale_animation_preserves_resting_gpu_raster_size_and_snapping() {
             .unwrap();
         assert_eq!(placement.variant.glyph, glyph.key, "DPR {dpr}");
         assert_eq!(placement.variant.subpixel_x, subpixel_x, "DPR {dpr}");
-        assert_eq!(placement.variant.hint_mode, dpr < 2.0, "DPR {dpr}");
+        assert!(!placement.variant.hint_mode, "display size at DPR {dpr}");
         let bounds = placement.bounds(Rect::new(0.0, 0.0, 1.0, 1.0));
         assert_eq!(bounds.y, (glyph.y * dpr).round() / dpr, "DPR {dpr}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_one_to_one_screen_text_gets_exact_texels() {
+    use fret_render::{GlyphKey, PositionedGlyph, glyph::GlyphMaskKind};
+
+    let glyph = PositionedGlyph {
+        key: GlyphKey {
+            size_px_q4: 14 * 16,
+            ..GlyphKey::default()
+        },
+        x: 5.25,
+        y: 16.7,
+    };
+    let translation = glam::Mat4::from_translation(glam::vec3(0.25, 0.5, 0.0)).to_cols_array_2d();
+    let zoom = glam::Mat4::from_scale(glam::vec3(2.0, 2.0, 1.0)).to_cols_array_2d();
+    let rotation = glam::Mat4::from_rotation_z(0.125).to_cols_array_2d();
+    let mut skew = translation;
+    skew[1][0] = 0.125;
+    let bounds = Rect::new(-1.0, -10.0, 8.0, 11.0);
+
+    for (name, transform, world, exact) in [
+        ("screen", translation, false, true),
+        ("world", translation, true, false),
+        ("zoom", zoom, false, false),
+        ("rotation", rotation, false, false),
+        ("skew", skew, false, false),
+    ] {
+        let placement = glyph_raster(1.25, transform, world)
+            .placement(glyph, 0.0)
+            .unwrap();
+        let meta = |kind, extent| placement.mask_meta(kind, bounds, extent);
+        assert_eq!(
+            meta(GlyphMaskKind::MonochromeText, [8, 11]).exact_texel(),
+            exact,
+            "{name}"
+        );
+        assert!(
+            !meta(GlyphMaskKind::MonochromeText, [4, 5]).exact_texel(),
+            "reduced atlas tile: {name}"
+        );
+        assert!(
+            !meta(GlyphMaskKind::ColorBitmap, [8, 11]).exact_texel(),
+            "color emoji: {name}"
+        );
     }
 }
 

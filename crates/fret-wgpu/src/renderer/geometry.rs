@@ -78,14 +78,8 @@ impl WgpuUiRenderer {
         let world_space = pass.signature.world_space;
         let screen_scale = (!world_space).then_some(scale);
         let mut raster = glyph_raster(scale, IDENTITY, world_space);
-        // Root offscreen passes retain analytical subpixel coordinates. Isolated
-        // screen-space attachments share the screen overlay pixel grid.
-        let scope_snap = |matrix, scope| {
-            (pass.signature.snap_screen || (!world_space && scope != 0))
-                .then(|| screen_snap(scale, matrix))
-                .flatten()
-        };
-        let mut snap = scope_snap(IDENTITY, 0);
+        let scope_snap = |matrix| screen_scale.and_then(|scale| screen_snap(scale, matrix));
+        let mut snap = scope_snap(IDENTITY);
         for cmd in list.commands() {
             let hidden = geometry.layers.is_hidden();
             // Hidden scopes still validate clip and transform nesting.
@@ -143,10 +137,7 @@ impl WgpuUiRenderer {
                             && geometry
                                 .clipped_bounds(Bounds::from_rect(bounds), clip, transform)
                                 .is_some();
-                        let ring_scale = snap
-                            .map(|snap| snap.density())
-                            .and_then(|[x, y]| (x == y && x.is_finite() && x > 0.0).then_some(x));
-                        Some((data, ring_visible, ring_scale))
+                        Some((data, ring_visible))
                     } else {
                         None
                     };
@@ -156,6 +147,7 @@ impl WgpuUiRenderer {
                         paint.corners,
                         opacity,
                         decoration,
+                        snap,
                         projected,
                     );
                     let cull_clip = if style.has_ring() { surface_clip } else { clip };
@@ -327,12 +319,13 @@ impl WgpuUiRenderer {
                                     tile: Option<crate::atlas::Tile>,
                                     clipped: Option<Bounds>| {
                         if let (Some(tile), Some(clipped)) = (tile, clipped) {
-                            let mask_kind = if tint_color_glyphs
-                                && tile.mask_kind == crate::atlas::GlyphMaskKind::ColorBitmap
+                            use fret_render::glyph::{GlyphMaskKind, GlyphMaskMeta};
+                            let mask = if tint_color_glyphs
+                                && tile.mask.kind() == GlyphMaskKind::ColorBitmap
                             {
-                                crate::atlas::GlyphMaskKind::ColorTintMask
+                                GlyphMaskMeta::new(GlyphMaskKind::ColorTintMask, 0, false)
                             } else {
-                                tile.mask_kind
+                                tile.mask
                             };
                             geometry.push_visible(
                                 BatchKey::quad(Pipeline::Glyph(tile.page), transform),
@@ -341,12 +334,7 @@ impl WgpuUiRenderer {
                                 |_, clip| GlyphInstance {
                                     bounds: tile.bounds,
                                     color,
-                                    meta: [
-                                        clip,
-                                        tile.texels[0],
-                                        tile.texels[1],
-                                        u32::from(mask_kind as u8),
-                                    ],
+                                    meta: [clip, tile.texels[0], tile.texels[1], mask.bits()],
                                 },
                             );
                             stats.glyph_instances += 1;
@@ -504,7 +492,7 @@ impl WgpuUiRenderer {
                         let world = mul(geometry.transforms[transform], *local);
                         transform = geometry.intern_transform(world);
                         raster = glyph_raster(scale, world, world_space);
-                        snap = scope_snap(world, geometry.layers.scope());
+                        snap = scope_snap(world);
                     }
                 }
                 DrawCmd::PopTransform => {
@@ -522,7 +510,7 @@ impl WgpuUiRenderer {
                     if !hidden {
                         let world = geometry.transforms[transform];
                         raster = glyph_raster(scale, world, world_space);
-                        snap = scope_snap(world, geometry.layers.scope());
+                        snap = scope_snap(world);
                     }
                 }
                 DrawCmd::PushLayer {
@@ -532,13 +520,11 @@ impl WgpuUiRenderer {
                     color_matrix,
                 } => {
                     geometry.push_layer(opacity, blend_mode, bounds, clip, transform, color_matrix);
-                    snap = scope_snap(geometry.transforms[transform], geometry.layers.scope());
                     GpuAdmissionResource::NestingDepth
                         .check(u64::from(geometry.layers.depth()), limits.max_nesting_depth)?;
                 }
                 DrawCmd::PopLayer => {
                     geometry.pop_layer()?;
-                    snap = scope_snap(geometry.transforms[transform], geometry.layers.scope());
                 }
                 DrawCmd::RenderSlot { id, bounds } => {
                     geometry.push_render_slot(id, bounds, clip, transform, world_space)?;
@@ -747,6 +733,95 @@ impl Geometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn clipped_out_space_never_becomes_an_empty_atlas_entry() {
+        use fret_render::{ClipShape, GlyphKey, UiSurface, font_resolver};
+
+        let (adapter, device, queue) = super::super::noop_device();
+        let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+        let mut state = renderer.create_pass_state();
+        let font = font_test_data::AHEM;
+        let fonts = font_resolver(|_| {
+            Some(FontSource {
+                data: font,
+                index: 0,
+                normalized_coords: &[],
+                embolden: false,
+                skew_degrees: None,
+            })
+        });
+        let space = swash::FontRef::from_index(font, 0)
+            .unwrap()
+            .charmap()
+            .map(' ');
+        let mut list = DrawList::new();
+        list.push(DrawCmd::PushClip(ClipShape::rect(Rect::new(
+            0.0, 0.0, 32.0, 24.0,
+        ))));
+        let mut shifted = IDENTITY;
+        shifted[3][0] = 112.0;
+        list.push_transform(shifted);
+        list.push_glyph_run(
+            &[PositionedGlyph {
+                key: GlyphKey {
+                    font_id: 0,
+                    glyph_id: space,
+                    size_px_q4: 16 * 16,
+                },
+                x: 8.0,
+                y: 30.0,
+            }],
+            Color::WHITE,
+        );
+        list.push(DrawCmd::PopTransform);
+        list.push(DrawCmd::PopClip);
+        let DrawCmd::PushTransform(transform) = list.commands()[1] else {
+            unreachable!()
+        };
+        let target = super::super::PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
+        // The NOOP adapter has no reported color formats.
+        renderer
+            .pipelines
+            .insert(target, renderer.shaders.pipelines(&device, target));
+        let surface = UiSurface::Offscreen {
+            width: 128.0,
+            height: 128.0,
+            scale_factor: 1.0,
+        };
+        let stats = renderer
+            .prepare_with_resolver(&mut state, &queue, &list, target, surface, &fonts)
+            .unwrap();
+        assert_eq!(
+            (
+                stats.glyph_instances,
+                stats.atlas_rasterizations,
+                stats.atlas_upload_bytes
+            ),
+            (0, 0, 0)
+        );
+
+        *list.transform_mut(transform).unwrap() = IDENTITY;
+        assert!(matches!(
+            renderer.prepare(&mut state, &queue, &list, target, surface),
+            Err(RenderError::MissingFont(0))
+        ));
+
+        // Once a visible pen is resolved, its empty raster may be reused without a resolver.
+        list.glyphs_mut()[0].y = 20.0;
+        renderer
+            .prepare_with_resolver(&mut state, &queue, &list, target, surface, &fonts)
+            .unwrap();
+        list.glyphs_mut()[0].x = 10.0;
+        assert_eq!(
+            renderer
+                .prepare(&mut state, &queue, &list, target, surface)
+                .unwrap()
+                .glyph_instances,
+            0
+        );
+    }
     use bytemuck::Zeroable;
     use fret_render::BlendMode;
 

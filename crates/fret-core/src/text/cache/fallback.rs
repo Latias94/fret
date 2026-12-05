@@ -1,7 +1,7 @@
 use icu_properties::{props::Script, script::ScriptWithExtensions};
 use parley::{
-    FontFamilyName, GenericFamily, RangedBuilder, StyleProperty,
-    fontique::{Collection, Language},
+    FontFamilyName, FontWidth, GenericFamily, RangedBuilder, StyleProperty,
+    fontique::{Attributes, Collection, FamilyInfo, Language, QueryFamily, QueryFont},
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -185,6 +185,33 @@ impl TextLayoutCache {
 }
 
 impl TextShaper {
+    pub(super) fn primary_family(
+        &mut self,
+        style: ResolvedTextStyle<'_>,
+    ) -> Option<(QueryFont, FamilyInfo)> {
+        let fonts = &mut self.fonts;
+        let general =
+            self.fallbacks
+                .general
+                .available(&[], &mut fonts.collection, self.font_db_rev);
+        let (families, _) = base_families(style.font_family, general);
+        let primary = {
+            let mut query = fonts.collection.query(&mut fonts.source_cache);
+            query.set_families(families.iter().map(|family| match family {
+                FontFamilyName::Named(name) => QueryFamily::Named(name),
+                FontFamilyName::Generic(generic) => QueryFamily::Generic(*generic),
+            }));
+            query.set_attributes(Attributes {
+                width: FontWidth::from_ratio(style.font_width),
+                weight: style.font_weight,
+                style: style.font_style,
+            });
+            query.first_available_font()?
+        };
+        let family = fonts.collection.family(primary.family.0)?;
+        Some((primary, family))
+    }
+
     pub(super) fn font_builder<'a>(
         &'a mut self,
         text: &'a str,
@@ -214,27 +241,7 @@ impl TextShaper {
             builder.push_default(StyleProperty::FontFamily(authored.into()));
             return builder;
         }
-        let mut families: SmallVec<[_; 8]> = FontFamilyName::parse_css_list(authored)
-            .map_while(Result::ok)
-            .collect();
-        // Fontique tries every family in a generic before consulting script fallbacks.
-        let general_slot = families
-            .iter()
-            .position(|name| {
-                matches!(
-                    name,
-                    FontFamilyName::Generic(
-                        GenericFamily::SansSerif
-                            | GenericFamily::SystemUi
-                            | GenericFamily::UiSansSerif
-                    )
-                )
-            })
-            .unwrap_or(families.len());
-        families.insert_many(
-            general_slot,
-            general.iter().map(|name| FontFamilyName::named(name)),
-        );
+        let (mut families, general_slot) = base_families(authored, general);
         builder.push_default(StyleProperty::FontFamily(families.as_slice().into()));
         if !regional.is_empty() {
             let regional_slot = families[..general_slot]
@@ -256,6 +263,31 @@ impl TextShaper {
         }
         builder
     }
+}
+
+fn base_families<'a>(
+    authored: &'a str,
+    general: &'a [SmolStr],
+) -> (SmallVec<[FontFamilyName<'a>; 8]>, usize) {
+    let mut families: SmallVec<[_; 8]> = FontFamilyName::parse_css_list(authored)
+        .map_while(Result::ok)
+        .collect();
+    let general_slot = families
+        .iter()
+        .position(|name| {
+            matches!(
+                name,
+                FontFamilyName::Generic(
+                    GenericFamily::SansSerif | GenericFamily::SystemUi | GenericFamily::UiSansSerif
+                )
+            )
+        })
+        .unwrap_or(families.len());
+    families.insert_many(
+        general_slot,
+        general.iter().map(|name| FontFamilyName::named(name)),
+    );
+    (families, general_slot)
 }
 
 fn apply_regional_families(

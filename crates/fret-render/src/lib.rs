@@ -9,6 +9,7 @@ mod color_matrix;
 pub mod damage;
 pub mod draw_list;
 mod font;
+pub mod glyph;
 mod homography;
 mod icon;
 mod oklab;
@@ -48,5 +49,5 @@ pub use types::{
 pub use visual::{
     BackgroundClip, BlendMode, BorderStyle, BoxShadow, Gradient, GradientColorSpace, GradientStop,
     GradientView, Isolation, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, QuadDecoration,
-    QuadDecorationView,
+    QuadDecorationView, ResolvedShadow,
 };

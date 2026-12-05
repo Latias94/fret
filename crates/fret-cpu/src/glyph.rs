@@ -5,22 +5,14 @@ mod mask;
 use std::fmt;
 
 use fret_render::{
-    Affine2d, FontResolver, FontScope, FontSource, GlyphKey, Icon, IconId, PixelSnap,
-    PositionedGlyph, Rect,
+    Affine2d, FontResolver, FontScope, FontSource, Icon, IconId, PixelSnap, PositionedGlyph, Rect,
     raster::{
-        GlyphRaster, GlyphVariant, IconRasterSize, IconRasterizer, MAX_MASK_EXTENT, fit_image,
-        glyph_image_bounds, glyph_render, premultiply_color_image,
+        GlyphRaster, GlyphRasterizer, GlyphVariant, IconRasterSize, IconRasterizer,
+        MAX_MASK_EXTENT, fit_image, premultiply_color_image,
     },
 };
 use rustc_hash::FxHashMap;
-use swash::{
-    FontRef,
-    scale::{
-        ScaleContext,
-        image::{Content, Image},
-    },
-    zeno::{Angle, Transform, Vector},
-};
+use swash::scale::image::{Content, Image};
 
 pub(crate) use mask::PlacedMask;
 
@@ -61,9 +53,7 @@ pub struct CpuGlyphCache {
     newest: Option<MaskKey>,
     max_bytes: usize,
     resident_bytes: usize,
-    scaler: ScaleContext,
-    scaler_scope: Option<FontScope>,
-    scaler_epoch: u64,
+    rasterizer: GlyphRasterizer,
     icon_rasterizer: IconRasterizer,
     scratch: Image,
 }
@@ -93,9 +83,7 @@ impl CpuGlyphCache {
             newest: None,
             max_bytes,
             resident_bytes: 0,
-            scaler: ScaleContext::new(),
-            scaler_scope: None,
-            scaler_epoch: 0,
+            rasterizer: GlyphRasterizer::default(),
             icon_rasterizer: IconRasterizer::default(),
             scratch: Image::new(),
         }
@@ -122,9 +110,7 @@ impl CpuGlyphCache {
         self.oldest = None;
         self.newest = None;
         self.resident_bytes = 0;
-        self.scaler = ScaleContext::new();
-        self.scaler_scope = None;
-        self.scaler_epoch = 0;
+        self.rasterizer = GlyphRasterizer::default();
     }
 
     #[allow(
@@ -152,21 +138,41 @@ impl CpuGlyphCache {
             return Ok(None);
         };
         let key = MaskKey::Text(scope, placement.variant);
+        let unhinted = MaskKey::Text(scope, placement.variant.unhinted());
         let mask = if let Some(mask) = self.cached(key) {
             mask
+        } else if self.entries.get(&unhinted).is_some_and(|entry| {
+            entry
+                .mask
+                .as_ref()
+                .is_some_and(|mask| mask.hint_independent)
+        }) {
+            self.cached(unhinted).flatten()
         } else {
             let font_id = placement.variant.glyph.font_id;
             let source = fonts
                 .resolve_font(font_id)
                 .ok_or(GlyphError::MissingFont(font_id))?;
             let mask = self.rasterize_glyph(scope, placement.variant, source)?;
-            self.store(key, mask.clone());
+            if mask.as_ref().is_some_and(|mask| mask.hint_independent) {
+                if let Some(resident) = self
+                    .entries
+                    .get_mut(&unhinted)
+                    .and_then(|entry| entry.mask.as_mut())
+                {
+                    resident.hint_independent = true;
+                    return Ok(self
+                        .cached(unhinted)
+                        .flatten()
+                        .and_then(|mask| mask.place_glyph(placement)));
+                }
+                self.store(unhinted, mask.clone());
+            } else {
+                self.store(key, mask.clone());
+            }
             mask
         };
-        Ok(mask.and_then(|mask| {
-            let bounds = placement.bounds(mask.bounds);
-            mask.placed(bounds)
-        }))
+        Ok(mask.and_then(|mask| mask.place_glyph(placement)))
     }
 
     pub(crate) fn icon(
@@ -204,53 +210,20 @@ impl CpuGlyphCache {
         variant: GlyphVariant,
         source: FontSource<'_>,
     ) -> Result<Option<PlacedMask>, GlyphError> {
-        let GlyphKey {
-            font_id,
-            glyph_id,
-            size_px_q4,
-        } = variant.glyph;
-        let face = FontRef::from_index(source.data, source.index as usize)
-            .ok_or(GlyphError::InvalidFont(font_id))?;
-        if self.scaler_scope != Some(scope) {
-            self.scaler_scope = Some(scope);
-            self.scaler_epoch = self.scaler_epoch.wrapping_add(1);
-            if self.scaler_epoch == 0 {
-                self.scaler = ScaleContext::new();
-            }
-        }
-        // The font ID also distinguishes variation coordinates and synthetic styles.
         let mut scaler = self
-            .scaler
-            .builder_with_id(face, [self.scaler_epoch, u64::from(font_id)])
-            .size(f32::from(size_px_q4) / 16.0)
-            .hint(variant.hint_mode)
-            .normalized_coords(source.normalized_coords.iter())
-            .build();
-        let skew = source
-            .skew_degrees
-            .map(|skew| Transform::skew(Angle::from_degrees(skew), Angle::ZERO));
-        let bold = if source.embolden {
-            f32::from(size_px_q4) / 512.0
-        } else {
-            0.0
-        };
-        let x = f32::from(variant.subpixel_x) * 0.25;
-        self.scratch.clear();
-        let rendered = glyph_render(f32::from(variant.stroke_q4) / 16.0)
-            .transform(skew)
-            .offset(Vector::new(x, 0.0))
-            .embolden(bold)
-            .render_into(&mut scaler, glyph_id, &mut self.scratch);
-        let p = self.scratch.placement;
-        if !rendered || p.width == 0 || p.height == 0 {
+            .rasterizer
+            .scale(scope, source, variant, MAX_MASK_EXTENT)
+            .ok_or(GlyphError::InvalidFont(variant.glyph.font_id))?;
+        let Some(bitmap) = scaler.render_into(&mut self.scratch) else {
             return Ok(None);
-        }
-        let bounds = glyph_image_bounds(&self.scratch, x, 1.0);
+        };
         fit_image(&mut self.scratch, MAX_MASK_EXTENT);
         if self.scratch.content == Content::Color {
             premultiply_color_image(&mut self.scratch);
         }
-        Ok(Some(PlacedMask::from_image(&self.scratch, bounds)))
+        let mut mask = PlacedMask::from_image(&self.scratch, bitmap.bounds);
+        mask.hint_independent = bitmap.hint_independent;
+        Ok(Some(mask))
     }
 
     fn cached(&mut self, key: MaskKey) -> Option<Option<PlacedMask>> {

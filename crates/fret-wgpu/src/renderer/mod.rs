@@ -21,6 +21,7 @@ mod uniforms;
 
 use std::sync::{Arc, Mutex};
 
+use fret_render::glyph::DEFAULT_GLYPH_DISPLAY_TRANSFER;
 use fret_render::{
     BatchBreakCounts, BlendMode, ColorTransfer, DrawListCacheKey, MaterialId, TextureId, UiSurface,
 };
@@ -34,7 +35,7 @@ pub use admission::{GpuAdmissionLimits, GpuAdmissionResource};
 pub use backdrop::BackdropSource;
 use backdrop::{BackdropDraw, BackdropPipelines, BackdropState};
 use clip::ClipState;
-pub use fret_render::QUAD_SHADER_PRELUDE;
+pub use fret_render::{QUAD_SHADER_PRELUDE, glyph::GammaParams};
 pub(crate) use layers::bucket_extent;
 use layers::{LayerGeometry, LayerState};
 use pipeline::{BuiltinShaders, LayerBlendPipelines, PipelineSet};
@@ -69,83 +70,6 @@ const IDENTITY: Matrix = [
     [0.0, 0.0, 0.0, 1.0],
 ];
 type Matrix = [[f32; 4]; 4];
-
-/// Monochrome glyph coverage adjustment. Defaults preserve the rasterized mask.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GammaParams {
-    pub gamma: f32,
-    pub contrast: f32,
-    pub gamma_ratios: [f32; 4],
-}
-
-impl Default for GammaParams {
-    fn default() -> Self {
-        Self {
-            gamma: 1.0,
-            contrast: 0.0,
-            gamma_ratios: [0.0; 4],
-        }
-    }
-}
-
-impl GammaParams {
-    /// Builds grayscale glyph tuning using GPUI's DirectWrite-derived gamma fit.
-    ///
-    /// Selects coefficients at the nearest tenth in `1.0..=2.2` and floors contrast at zero.
-    /// Non-finite inputs use the neutral gamma or contrast, respectively.
-    pub fn from_gamma_and_contrast(gamma: f32, contrast: f32) -> Self {
-        const RATIOS: [[f32; 4]; 13] = [
-            [0.0000, 0.0000, 0.0000, 0.0000],
-            [0.0166, -0.0807, 0.2227, -0.0751],
-            [0.0350, -0.1760, 0.4325, -0.1370],
-            [0.0543, -0.2821, 0.6302, -0.1876],
-            [0.0739, -0.3963, 0.8167, -0.2287],
-            [0.0933, -0.5161, 0.9926, -0.2616],
-            [0.1121, -0.6395, 1.1588, -0.2877],
-            [0.1300, -0.7649, 1.3159, -0.3080],
-            [0.1469, -0.8911, 1.4644, -0.3234],
-            [0.1627, -1.0170, 1.6051, -0.3347],
-            [0.1773, -1.1420, 1.7385, -0.3426],
-            [0.1908, -1.2652, 1.8650, -0.3476],
-            [0.2031, -1.3864, 1.9851, -0.3501],
-        ];
-        const NORM_13: f32 = 65_536.0 / (255.0 * 255.0);
-        const NORM_24: f32 = 256.0 / 255.0;
-        let gamma = if gamma.is_finite() {
-            gamma.clamp(1.0, 2.2)
-        } else {
-            1.0
-        };
-        let contrast = if contrast.is_finite() {
-            contrast.max(0.0)
-        } else {
-            0.0
-        };
-        let index = (gamma * 10.0).round() as usize - 10;
-        let [bias_slope, bias, gain_slope, gain] = RATIOS[index];
-        Self {
-            gamma,
-            contrast,
-            gamma_ratios: [
-                bias_slope * NORM_13,
-                bias * NORM_24,
-                gain_slope * NORM_13,
-                gain * NORM_24,
-            ],
-        }
-    }
-
-    /// Calibrated coverage for native desktop text. Headless renderers default to neutral.
-    pub fn platform_default() -> Self {
-        if cfg!(target_os = "windows") {
-            Self::from_gamma_and_contrast(1.8, 0.5)
-        } else if cfg!(any(target_os = "macos", target_os = "linux")) {
-            Self::from_gamma_and_contrast(1.8, 1.0)
-        } else {
-            Self::default()
-        }
-    }
-}
 
 /// Pipeline and batching contract for one target of a named custom material.
 #[derive(Debug)]
@@ -355,7 +279,6 @@ struct PrepareSignature {
     logical_size: (f32, f32),
     scale: f32,
     world_space: bool,
-    snap_screen: bool,
     admission: GpuAdmissionLimits,
     target: PassTargetKey,
 }
@@ -458,9 +381,9 @@ impl UiPassState {
     }
 
     /// Sets the display transfer used to compensate the optical weight of grayscale text edges.
-    /// `Linear` is the default. Use `Srgb` for linear blending presented through an sRGB display
-    /// transfer. When the root blends in software sRGB, the root and its layers use the
-    /// unwarped edge weights. HDR white scale is configured separately.
+    /// Defaults to `Srgb` for linear blending presented through an sRGB display transfer.
+    /// When the root blends in software sRGB, the root and its layers skip display compensation.
+    /// HDR white scale is configured separately.
     /// Set this before recording the pass, including [`WgpuUiRenderer::prepare_layers`].
     pub fn set_glyph_display_transfer(&mut self, transfer: ColorTransfer) {
         self.glyph_display_transfer = transfer;
@@ -533,7 +456,7 @@ impl WgpuUiRenderer {
             material_names: FxHashMap::default(),
             materials: FxHashMap::default(),
             atlas,
-            gamma: GammaParams::default(),
+            gamma: GammaParams::platform_default(),
             registration_serial: 0,
             next_material_id: 1,
             pipeline_owners: FxHashMap::default(),
@@ -562,19 +485,14 @@ impl WgpuUiRenderer {
             last_stats: FrameStats::default(),
             hdr_white_scale: 1.0,
             target_encoding: ColorTransfer::Linear,
-            glyph_display_transfer: ColorTransfer::Linear,
+            glyph_display_transfer: DEFAULT_GLYPH_DISPLAY_TRANSFER,
         }
     }
 
     /// Tunes monochrome glyph coverage without reuploading glyphs or instances.
     /// Set this before recording, including [`Self::prepare_layers`].
     pub fn set_gamma(&mut self, gamma: GammaParams) {
-        if gamma.gamma.is_finite()
-            && gamma.gamma > 0.0
-            && gamma.contrast.is_finite()
-            && gamma.contrast >= 0.0
-            && gamma.gamma_ratios.into_iter().all(f32::is_finite)
-        {
+        if gamma.is_valid() {
             self.gamma = gamma;
         }
     }
@@ -606,56 +524,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glyph_gamma_matches_the_gpui_table_and_rounds_to_tenths() {
-        let tuning = GammaParams::from_gamma_and_contrast;
-        let tuned = tuning(1.8, 0.5);
-        let expected_ratios = [0.148_054_42, -0.894_594_5, 1.475_908, -0.324_668_23];
-        for (actual, expected) in tuned.gamma_ratios.into_iter().zip(expected_ratios) {
-            assert!((actual - expected).abs() < 1e-6);
-        }
-        assert_eq!(tuned.gamma, 1.8);
-        assert_eq!(tuned.contrast, 0.5);
-        assert_eq!(tuning(1.84, 0.5).gamma_ratios, tuned.gamma_ratios);
-        assert_eq!(
-            tuning(1.86, 0.5).gamma_ratios,
-            tuning(1.9, 0.5).gamma_ratios
-        );
-        assert_eq!(tuning(0.5, 0.0), GammaParams::default());
-        assert_eq!(tuning(8.0, 1.0), tuning(2.2, 1.0));
-    }
-
-    #[test]
-    fn glyph_gamma_uses_neutral_invalid_components_and_calibrates_desktop_defaults() {
-        for (gamma, contrast) in [
-            (0.0, 0.0),
-            (-1.0, 0.0),
-            (f32::NAN, 0.0),
-            (1.0, f32::INFINITY),
-        ] {
-            assert_eq!(
-                GammaParams::from_gamma_and_contrast(gamma, contrast),
-                GammaParams::default()
-            );
-        }
-        assert_eq!(
-            GammaParams::from_gamma_and_contrast(1.0, -0.5),
-            GammaParams::default()
-        );
-        let identity = GammaParams::default();
-        assert_eq!(
-            (identity.gamma, identity.contrast, identity.gamma_ratios),
-            (1.0, 0.0, [0.0; 4])
-        );
-        let platform = GammaParams::platform_default();
-        #[cfg(target_os = "windows")]
-        assert_eq!((platform.gamma, platform.contrast), (1.8, 0.5));
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        assert_eq!((platform.gamma, platform.contrast), (1.8, 1.0));
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        assert_eq!(platform, identity);
-    }
-
-    #[test]
     fn ortho_projection_maps_screen_corners_to_ndc() {
         let m = ortho_projection(800.0, 600.0);
         assert_eq!(m[3][0], -1.0);
@@ -666,7 +534,12 @@ mod tests {
 
     #[test]
     fn instance_layout_matches_wgsl_vec4_stride() {
-        use super::{clip::GpuClip, instances::MaterialInstance, uniforms::Globals};
+        use super::{
+            clip::GpuClip,
+            instances::{GlyphInstance, MaterialInstance},
+            uniforms::Globals,
+        };
+        assert_eq!(size_of::<GlyphInstance>(), 48);
         assert_eq!(size_of::<MaterialInstance>(), 96);
         assert_eq!(std::mem::offset_of!(MaterialInstance, payload), 16);
         assert_eq!(std::mem::offset_of!(MaterialInstance, clip), 80);

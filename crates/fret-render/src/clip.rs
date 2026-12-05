@@ -70,7 +70,7 @@ impl PixelSnap {
             let scale = if i < 2 { x } else { y }.abs();
             let width = widths[i];
             if width.is_finite() && width > 0.0 {
-                ((f64::from(width) * scale + 0.5).floor().max(1.0) / scale) as f32
+                snap_stroke(width, scale)
             } else {
                 width
             }
@@ -80,6 +80,51 @@ impl PixelSnap {
     /// Physical pixels per local unit along each snapped axis.
     pub fn density(self) -> [f32; 2] {
         self.scale.map(|scale| scale.abs() as f32)
+    }
+
+    pub(crate) fn hard_inset(self, spread: f32, offset: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+        let density = self.scale.map(f64::abs);
+        let spread = density.map(|scale| snap_stroke(spread.abs(), scale).copysign(spread));
+        let offset = std::array::from_fn(|axis| {
+            let scale = density[axis];
+            ((f64::from(offset[axis]) * scale).round() / scale) as f32
+        });
+        (spread, offset)
+    }
+}
+
+fn snap_stroke(width: f32, scale: f64) -> f32 {
+    let pixels = if width <= 1.0 && scale < f64::from(1.65_f32) {
+        1.0
+    } else {
+        (f64::from(width) * scale).round().max(1.0)
+    };
+    (pixels / scale) as f32
+}
+
+#[cfg(test)]
+#[test]
+fn hairlines_stay_one_physical_pixel_until_the_blink_threshold() {
+    for (scale, hairline, wide) in [
+        (1.0, 1, 2),
+        (1.25, 1, 3),
+        (1.5, 1, 3),
+        (1.65, 2, 3),
+        (2.0, 2, 4),
+    ] {
+        let snap = PixelSnap::new(scale, Affine2d::IDENTITY).unwrap();
+        let BorderWidths([left, right, top, bottom]) =
+            snap.border(BorderWidths([1.0, 0.0, 2.0, 0.99]));
+        assert!(
+            (left * scale - hairline as f32).abs() < 1e-6,
+            "scale {scale}"
+        );
+        assert!(
+            (bottom * scale - hairline as f32).abs() < 1e-6,
+            "scale {scale}"
+        );
+        assert!((top * scale - wide as f32).abs() < 1e-6, "scale {scale}");
+        assert_eq!(right, 0.0);
     }
 }
 

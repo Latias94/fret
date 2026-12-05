@@ -420,6 +420,19 @@ impl WgpuUiRenderer {
         // Isolated attachments are linear, but their glyph coverage must match the root blend.
         let root_blends_in_srgb = state.target_encoding == ColorTransfer::Srgb
             && !frame.signature.target.color_format().is_srgb();
+        let [x, y, width, height, ..] = viewport;
+        let exact_glyph_grid = !frame.signature.world_space
+            && (target.is_layer
+                || (target.view_proj
+                    == screen_plane(screen_projection(
+                        frame.signature.logical_size,
+                        frame.signature.target,
+                    ))
+                    && [x, y].into_iter().all(|origin| origin.fract() == 0.0)
+                    && [width, height]
+                        .into_iter()
+                        .zip(frame.viewport_size)
+                        .all(|(actual, expected)| (actual - expected).abs() < 0.001)));
         let globals = Globals {
             view_proj: target.view_proj,
             local_transform: IDENTITY,
@@ -431,7 +444,8 @@ impl WgpuUiRenderer {
                 target.encoding() == 2,
                 state.glyph_display_transfer == ColorTransfer::Srgb && !root_blends_in_srgb,
                 frame.signature.world_space && !target.is_layer,
-                self.gamma.gamma_ratios != [0.0; 4] || self.gamma.contrast != 0.0,
+                self.gamma.is_tuned(),
+                exact_glyph_grid,
             ),
             primitive_aux_start: state.geometry.instances.extra_start(),
             gamma_ratios: self.gamma.gamma_ratios,

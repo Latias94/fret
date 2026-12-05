@@ -12,21 +12,17 @@ use std::{
 };
 
 use etagere::{Allocation, Size, size2};
-pub(crate) use fret_render::raster::{GlyphRaster, MAX_GLYPH_Q4};
+pub(crate) use fret_render::raster::GlyphRaster;
 use fret_render::{
-    FontScope, FontSource, GlyphKey, IconId, PositionedGlyph, Rect,
+    FontScope, FontSource, IconId, PositionedGlyph, Rect,
+    glyph::{GlyphMaskKind, GlyphMaskMeta},
     raster::{
-        GlyphVariant, IconRasterizer, MAX_MASK_EXTENT, fit_image, glyph_image_bounds, glyph_render,
+        GlyphPlacement, GlyphRasterizer, GlyphVariant, IconRasterizer, MAX_MASK_EXTENT, fit_image,
         premultiply_color_image,
     },
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use swash::FontRef;
-use swash::scale::{
-    ScaleContext, Scaler,
-    image::{Content, Image},
-};
-use swash::zeno::{Angle, Transform, Vector};
+use swash::scale::image::{Content, Image};
 
 use crate::renderer::RenderError;
 use page::{Page, bytes_per_texel};
@@ -61,28 +57,34 @@ struct Variant {
     raster: GlyphVariant,
 }
 
-/// Encoded in the final word of `GlyphInstance`. The values match `glyph.wgsl`.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GlyphMaskKind {
-    MonochromeText = 0,
-    ColorBitmap = 1,
-    LinearIcon = 2,
-    ColorTintMask = 3,
-}
-
-impl GlyphMaskKind {
-    fn is_color(self) -> bool {
-        self == Self::ColorBitmap
+impl Variant {
+    fn unhinted(self) -> Self {
+        Self {
+            raster: self.raster.unhinted(),
+            ..self
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tile {
     pub page: u32,
-    pub mask_kind: GlyphMaskKind,
+    pub mask: GlyphMaskMeta,
     pub texels: [u32; 2],
     pub bounds: Rect,
+    hint_independent: bool,
+}
+
+impl Tile {
+    fn placed(self, placement: GlyphPlacement) -> Self {
+        let [min, max] = self.texels.map(|word| [word & 0xffff, word >> 16]);
+        let extent = [max[0] - min[0], max[1] - min[1]];
+        Self {
+            mask: placement.mask_meta(self.mask.kind(), self.bounds, extent),
+            bounds: placement.bounds(self.bounds),
+            ..self
+        }
+    }
 }
 
 /// Prepared states and recorded passes independently retain their tiles.
@@ -128,9 +130,7 @@ pub(crate) struct GlyphAtlas {
     serial: u64,
     revision: u64,
     pub(crate) rasterizations: u32,
-    scaler: ScaleContext,
-    scaler_scope: FontScope,
-    scaler_epoch: u64,
+    rasterizer: GlyphRasterizer,
     scratch: Image,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -161,9 +161,7 @@ impl GlyphAtlas {
             serial: 0,
             revision: 0,
             rasterizations: 0,
-            scaler: ScaleContext::new(),
-            scaler_scope: FontScope::new(0, 0),
-            scaler_epoch: 0,
+            rasterizer: GlyphRasterizer::default(),
             scratch: Image::new(),
             layout: layout.clone(),
             sampler: sampler.clone(),
@@ -180,9 +178,7 @@ impl GlyphAtlas {
         self.entries.clear();
         self.icons.clear();
         self.empty.clear();
-        self.scaler = ScaleContext::new();
-        self.scaler_scope = FontScope::new(0, 0);
-        self.scaler_epoch = 0;
+        self.rasterizer = GlyphRasterizer::default();
         self.release_retired_pages();
         // Prepared bindings own the textures. Keep charging their leases after cache invalidation.
         self.retired_pages
@@ -303,11 +299,17 @@ impl GlyphAtlas {
             font_scope,
             raster: placement.variant,
         };
-        if let Some(tile) = self.entries.get(&variant).copied() {
-            let bounds = placement.bounds(tile.bounds);
-            return Ok(visible(bounds).then(|| {
+        let unhinted = variant.unhinted();
+        let cached = self.entries.get(&variant).or_else(|| {
+            self.entries
+                .get(&unhinted)
+                .filter(|tile| tile.hint_independent)
+        });
+        if let Some(tile) = cached.copied() {
+            let tile = tile.placed(placement);
+            return Ok(visible(tile.bounds).then(|| {
                 self.pin(tile, pins);
-                Tile { bounds, ..tile }
+                tile
             }));
         }
         if self.empty.contains(&variant) {
@@ -326,13 +328,17 @@ impl GlyphAtlas {
             };
         };
         let pen_clipped = !visible(Rect::new(0.0, 0.0, 1.0, 1.0));
-        let Some(mut tile) = self.rasterize(device, variant, source, pen_clipped, visible)? else {
+        let Some(tile) = self.rasterize(device, variant, source, pen_clipped, visible)? else {
             return Ok(None);
         };
         self.pin(tile, pins);
-        self.entries.insert(variant, tile);
-        tile.bounds = placement.bounds(tile.bounds);
-        Ok(Some(tile))
+        let key = if tile.hint_independent {
+            unhinted
+        } else {
+            variant
+        };
+        self.entries.insert(key, tile);
+        Ok(Some(tile.placed(placement)))
     }
 
     fn pin(&mut self, tile: Tile, pins: &mut Vec<Arc<()>>) {
@@ -350,78 +356,39 @@ impl GlyphAtlas {
         pen_clipped: bool,
         mut visible: impl FnMut(Rect) -> bool,
     ) -> Result<Option<Tile>, RenderError> {
-        let GlyphVariant {
-            glyph:
-                GlyphKey {
-                    font_id,
-                    glyph_id,
-                    size_px_q4,
-                },
-            stroke_q4,
-            subpixel_x,
-            hint_mode,
-        } = variant.raster;
-        let face = FontRef::from_index(source.data, source.index as usize)
-            .ok_or(RenderError::InvalidFont(font_id))?;
-        // Each prepare has one font scope. Its serial gives Swash a distinct key on a scope switch.
-        if self.scaler_scope != variant.font_scope {
-            self.scaler_scope = variant.font_scope;
-            self.scaler_epoch = self.serial;
-        }
-        let scaler_id = [self.scaler_epoch, u64::from(font_id)];
-        let skew = source
-            .skew_degrees
-            .map(|skew| Transform::skew(Angle::from_degrees(skew), Angle::ZERO));
         let extent = PAGE_SIZE.min(device.limits().max_texture_dimension_2d);
         if extent <= 2 * PADDING {
             return Ok(None);
         }
         let usable = extent - 2 * PADDING;
-        let requested = f32::from(size_px_q4) / 16.0;
-        let size = requested.min(usable as f32);
-        let restore_scale = requested / size;
-        let stroke = f32::from(stroke_q4) / (16.0 * restore_scale);
-        let mut render = glyph_render(stroke);
-        render.transform(skew);
         let mut scaler = self
-            .scaler
-            .builder_with_id(face, scaler_id)
-            .size(size)
-            .hint(hint_mode)
-            .normalized_coords(source.normalized_coords.iter())
-            .build();
-        let bold = if source.embolden { size / 32.0 } else { 0.0 };
-        if pen_clipped
-            && size == requested
-            && !ink_may_reach_clip(
-                &mut scaler,
-                face,
-                glyph_id,
-                size,
-                (bold, skew, stroke),
-                &mut visible,
-            )
-        {
+            .rasterizer
+            .scale(variant.font_scope, source, variant.raster, usable)
+            .ok_or(RenderError::InvalidFont(variant.raster.glyph.font_id))?;
+        if pen_clipped && !scaler.ink_may_reach_clip(&mut visible) {
             return Ok(None);
         }
-        let x = f32::from(subpixel_x) * 0.25 / restore_scale;
-        self.scratch.clear();
         self.rasterizations += 1;
-        let rendered = render
-            .offset(Vector::new(x, 0.0))
-            .embolden(bold)
-            .render_into(&mut scaler, glyph_id, &mut self.scratch);
-        let p = self.scratch.placement;
-        if !rendered || p.width == 0 || p.height == 0 {
-            if self.empty.len() >= MAX_EMPTY_GLYPHS {
-                self.empty.clear();
+        let Some(bitmap) = scaler.render_into(&mut self.scratch) else {
+            // A clipped pen can reach rasterization to check for ink overhang.
+            // Admit an empty cache entry only when the pen itself reaches the clip.
+            if !pen_clipped {
+                if self.empty.len() >= MAX_EMPTY_GLYPHS {
+                    self.empty.clear();
+                }
+                self.empty.insert(variant);
             }
-            self.empty.insert(variant);
             return Ok(None);
-        }
-        let bounds = glyph_image_bounds(&self.scratch, x, restore_scale);
+        };
+        let bounds = bitmap.bounds;
         if !visible(bounds) {
             return Ok(None);
+        }
+        if bitmap.hint_independent
+            && let Some(tile) = self.entries.get_mut(&variant.unhinted())
+        {
+            tile.hint_independent = true;
+            return Ok(Some(*tile));
         }
         let mask_kind = if self.scratch.content == Content::Color {
             GlyphMaskKind::ColorBitmap
@@ -435,11 +402,16 @@ impl GlyphAtlas {
             return Err(RenderError::GlyphAtlasFull);
         };
         fit_image(&mut self.scratch, usable);
-        if mask_kind.is_color() {
+        if mask_kind == GlyphMaskKind::ColorBitmap {
             premultiply_color_image(&mut self.scratch);
         }
         self.store_image(device, extent, mask_kind, bounds)
-            .map(Some)
+            .map(|tile| {
+                Some(Tile {
+                    hint_independent: bitmap.hint_independent,
+                    ..tile
+                })
+            })
     }
 
     fn store_image(
@@ -455,7 +427,12 @@ impl GlyphAtlas {
             (placement.height + 2 * PADDING) as i32,
         );
         let (page, allocation) = self
-            .allocate(device, extent, size, mask_kind.is_color())
+            .allocate(
+                device,
+                extent,
+                size,
+                mask_kind == GlyphMaskKind::ColorBitmap,
+            )
             .ok_or(RenderError::GlyphAtlasFull)?;
         let min = allocation.rectangle.min;
         let texels = self.pages[page]
@@ -464,9 +441,10 @@ impl GlyphAtlas {
             .write((min.x as u32, min.y as u32), &self.scratch);
         Ok(Tile {
             page: page as u32,
-            mask_kind,
+            mask: GlyphMaskMeta::new(mask_kind, u16::MAX, false),
             texels,
             bounds,
+            hint_independent: true,
         })
     }
 
@@ -476,7 +454,7 @@ impl GlyphAtlas {
             .max_texture_dimension_2d
             .min(extent_for_bytes(
                 self.budget.max_bytes,
-                mask_kind.is_color(),
+                mask_kind == GlyphMaskKind::ColorBitmap,
             ))
     }
 
@@ -570,62 +548,44 @@ fn extent_for_bytes(bytes: u64, color: bool) -> u32 {
         .min(u64::from(PAGE_SIZE)) as u32
 }
 
-fn ink_may_reach_clip(
-    scaler: &mut Scaler<'_>,
-    face: FontRef<'_>,
-    glyph: u16,
-    size: f32,
-    (bold, skew, stroke): (f32, Option<Transform>, f32),
-    visible: &mut impl FnMut(Rect) -> bool,
-) -> bool {
-    // Swash exposes bitmap placements once the strike is decoded.
-    if stroke == 0.0
-        && [face.color_strikes(), face.alpha_strikes()]
-            .into_iter()
-            .any(|strikes| strikes.find_by_nearest_ppem(size as u16, glyph).is_some())
-    {
-        return true;
-    }
-    [
-        scaler.scale_outline(glyph),
-        (stroke == 0.0)
-            .then(|| scaler.scale_color_outline(glyph))
-            .flatten(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|mut outline| {
-        if bold != 0.0 && !outline.is_color() {
-            outline.embolden(bold, bold);
-        }
-        if let Some(skew) = skew {
-            outline.transform(&skew);
-        }
-        let bounds = outline.bounds();
-        // Include subpixel shifts and rounding when Swash produces the image.
-        let outset = 2.0 + stroke * 0.5;
-        visible(Rect::new(
-            bounds.min.x - outset,
-            -bounds.max.y - outset,
-            bounds.width() + 2.0 * outset,
-            bounds.height() + 2.0 * outset,
-        ))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swash::scale::Source;
+    use fret_render::GlyphKey;
+    use swash::{FontRef, scale::Source};
 
     #[test]
     fn stroked_glyph_uses_a_wider_monochrome_mask_with_a_hollow_center() {
         let font = FontRef::from_index(font_test_data::AHEM, 0).unwrap();
         let glyph = font.charmap().map('A');
-        let mut context = ScaleContext::new();
-        let mut scaler = context.builder(font).size(28.0).build();
-        let fill = glyph_render(0.0).render(&mut scaler, glyph).unwrap();
-        let stroke = glyph_render(6.0).render(&mut scaler, glyph).unwrap();
+        let mut context = GlyphRasterizer::default();
+        let mut render = |stroke_q4| {
+            let mut image = Image::new();
+            let source = FontSource {
+                data: font.data,
+                index: 0,
+                normalized_coords: &[],
+                embolden: false,
+                skew_degrees: None,
+            };
+            let variant = GlyphVariant {
+                glyph: GlyphKey {
+                    font_id: 0,
+                    glyph_id: glyph,
+                    size_px_q4: 28 * 16,
+                },
+                stroke_q4,
+                subpixel_x: 0,
+                hint_mode: false,
+            };
+            let mut scaler = context
+                .scale(FontScope::new(0, 0), source, variant, MAX_MASK_EXTENT)
+                .unwrap();
+            scaler.render_into(&mut image).unwrap();
+            image
+        };
+        let fill = render(0);
+        let stroke = render(6 * 16);
         let center = |image: &Image| {
             let width = image.placement.width as usize;
             image.data[image.placement.height as usize / 2 * width + width / 2]

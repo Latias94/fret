@@ -3,9 +3,9 @@
 use std::f32::consts::{FRAC_2_SQRT_PI, FRAC_PI_2, SQRT_2, TAU};
 
 use fret_render::{
-    BackgroundClip, BorderStyle, BorderWidths, BoxShadow, ClipBox, ClipContour, Color, DrawCmd,
-    DrawList, GradientColorSpace, GradientView, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, PixelSnap,
-    QuadDecorationView, Rect,
+    BackgroundClip, BorderStyle, BorderWidths, ClipBox, ClipContour, Color, DrawCmd, DrawList,
+    GradientColorSpace, GradientView, MAX_BOX_SHADOWS, MAX_GRADIENT_STOPS, PixelSnap,
+    QuadDecorationView, Rect, ResolvedShadow,
 };
 
 use crate::pixel::{Pixel, lerp, linear_to_srgb, premultiply, scale, src_over, srgb_to_linear};
@@ -17,17 +17,17 @@ const MIN_AA: f32 = 0.00001;
 type Footprint = [[f32; 2]; 2];
 
 #[derive(Debug)]
-pub(crate) struct Quad<'a> {
+pub(crate) struct Quad {
     rect: Rect,
     paint_bounds: Rect,
     fill: Pixel,
     opacity: f32,
     footprint: Footprint,
-    style: Option<QuadStyle<'a>>,
+    style: Option<QuadStyle>,
 }
 
 #[derive(Debug)]
-struct QuadStyle<'a> {
+struct QuadStyle {
     outer: RoundBox,
     padding: PaddingBox,
     padding_fill: bool,
@@ -35,7 +35,8 @@ struct QuadStyle<'a> {
     dash_period_min: Option<f32>,
     ring: Option<Ring>,
     gradient: Option<PreparedGradient>,
-    shadows: &'a [BoxShadow],
+    shadows: [ResolvedShadow; MAX_BOX_SHADOWS],
+    shadow_count: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,12 +53,13 @@ struct Ring {
     color: Pixel,
 }
 
-impl<'a> Quad<'a> {
+impl Quad {
     pub(crate) fn new(
-        list: &'a DrawList,
+        list: &DrawList,
         command: &DrawCmd,
         snap: Option<PixelSnap>,
         pixel_to_local: Footprint,
+        ring_visible: impl FnOnce(Rect) -> bool,
     ) -> Option<Self> {
         let DrawCmd::SdfQuad {
             mut bounds,
@@ -109,7 +111,9 @@ impl<'a> Quad<'a> {
         let gradient = decoration
             .and_then(|data| data.gradient)
             .and_then(|gradient| PreparedGradient::new(gradient, size));
-        let ring = decoration.and_then(|data| Ring::new(data, snap));
+        let ring = decoration
+            .and_then(|data| Ring::new(data, snap))
+            .filter(|_| ring_visible(bounds));
         let shadows = decoration.map_or(&[][..], |data| {
             &data.shadows[..data.shadows.len().min(MAX_BOX_SHADOWS)]
         });
@@ -170,7 +174,12 @@ impl<'a> Quad<'a> {
             dash_period_min,
             ring,
             gradient,
-            shadows,
+            shadows: std::array::from_fn(|index| {
+                shadows
+                    .get(index)
+                    .map_or_else(ResolvedShadow::default, |s| s.resolve(snap))
+            }),
+            shadow_count: shadows.len(),
         });
         Some(quad)
     }
@@ -178,6 +187,12 @@ impl<'a> Quad<'a> {
     /// Conservative local paint bounds before the caller's physical-pixel AA margin.
     pub(crate) fn bounds(&self) -> Rect {
         self.paint_bounds
+    }
+
+    pub(crate) fn has_ring(&self) -> bool {
+        self.style
+            .as_ref()
+            .is_some_and(|style| style.ring.is_some())
     }
 
     pub(crate) fn aa_padding(&self) -> f32 {
@@ -201,7 +216,7 @@ impl<'a> Quad<'a> {
     }
 }
 
-impl QuadStyle<'_> {
+impl QuadStyle {
     fn paint(&self, point: [f32; 2], footprint: Footprint, fill: Pixel, clip: f32) -> Pixel {
         let edge = self.outer.edge(point, footprint);
         let mut ring = CLEAR;
@@ -230,8 +245,14 @@ impl QuadStyle<'_> {
             CLEAR
         };
         let shadow_weight = (1.0 - color[3] - ring[3]).max(0.0);
-        if shadow_weight > 0.0 && !self.shadows.is_empty() {
-            let outer = paint_shadows(self.shadows, self.outer, point, footprint, None);
+        if shadow_weight > 0.0 && self.shadow_count > 0 {
+            let outer = paint_shadows(
+                &self.shadows[..self.shadow_count],
+                self.outer,
+                point,
+                footprint,
+                None,
+            );
             color = std::array::from_fn(|i| color[i] + outer[i] * shadow_weight);
         }
         std::array::from_fn(|i| ring[i] + color[i] * clip)
@@ -264,9 +285,9 @@ impl QuadStyle<'_> {
             }
             PaddingBox::Empty => (self.outer, point, 0.0),
         };
-        let inset = if inner_coverage > 0.0 && !self.shadows.is_empty() {
+        let inset = if inner_coverage > 0.0 && self.shadow_count > 0 {
             paint_shadows(
-                self.shadows,
+                &self.shadows[..self.shadow_count],
                 inner,
                 inner_point,
                 footprint,
@@ -610,7 +631,7 @@ fn dash_coverage([x, y]: [f32; 2], shape: RoundBox, min_period: f32, aa: f32) ->
 }
 
 fn paint_shadows(
-    shadows: &[BoxShadow],
+    shadows: &[ResolvedShadow],
     shape: RoundBox,
     point: [f32; 2],
     footprint: Footprint,
@@ -624,7 +645,6 @@ fn paint_shadows(
         {
             continue;
         }
-        let shadow = shadow.sanitized();
         let mask = shadow_mask(shadow, shape, point, footprint);
         let weight = match inset_coverage {
             // A sharp hole and its enclosing padding contour share the same edge coverage.
@@ -637,22 +657,27 @@ fn paint_shadows(
     color
 }
 
-fn shadow_mask(shadow: BoxShadow, shape: RoundBox, point: [f32; 2], footprint: Footprint) -> f32 {
-    let outset = if shadow.inset {
-        -shadow.spread
-    } else {
-        shadow.spread
-    };
-    let half = shape.half.map(|side| side + outset);
+fn shadow_mask(
+    shadow: ResolvedShadow,
+    shape: RoundBox,
+    point: [f32; 2],
+    footprint: Footprint,
+) -> f32 {
+    let outset = shadow
+        .spread
+        .map(|spread| if shadow.inset { -spread } else { spread });
+    let half = std::array::from_fn(|axis| shape.half[axis] + outset[axis]);
     let size = half.map(|side| 2.0 * side);
     if size.iter().any(|&side| side <= 0.0 || !side.is_finite()) {
         return 0.0;
     }
     let point = [point[0] - shadow.offset[0], point[1] - shadow.offset[1]];
-    let spread = |radii: [f32; 4]| radii.map(|radius| (radius + outset).max(0.0));
+    let spread =
+        |radii: [f32; 4], axis: usize| radii.map(|radius| (radius + outset[axis]).max(0.0));
     let radii = match shape.radii {
-        Radii::Circular(radii) => Radii::Circular(spread(radii)),
-        Radii::Elliptical(radii) => Radii::Elliptical(radii.map(spread)),
+        Radii::Circular(radii) if outset[0] == outset[1] => Radii::Circular(spread(radii, 0)),
+        Radii::Circular(radii) => Radii::Elliptical([spread(radii, 0), spread(radii, 1)]),
+        Radii::Elliptical([x, y]) => Radii::Elliptical([spread(x, 0), spread(y, 1)]),
     };
     if shadow.blur > 0.0 {
         let radii = match radii {
@@ -662,7 +687,9 @@ fn shadow_mask(shadow: BoxShadow, shape: RoundBox, point: [f32; 2], footprint: F
         return blurred_box(point, size, radii, shadow.blur);
     }
     let radii = match radii {
-        Radii::Elliptical(radii) if outset != 0.0 => Radii::Elliptical(fit_ellipses(size, radii)),
+        Radii::Elliptical(radii) if outset != [0.0; 2] => {
+            Radii::Elliptical(fit_ellipses(size, radii))
+        }
         _ => radii,
     };
     RoundBox { half, radii }
