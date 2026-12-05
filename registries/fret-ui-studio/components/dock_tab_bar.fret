@@ -49,15 +49,15 @@ style (.studio-dock-tab:active) {
 }
 style (.studio-dock-tab:selected) {
     bg: $(surface.panel)
-    border-color: $(accent.primary)
+    border-color: $(accent.text)
 }
 style (.studio-dock-tab:selected:hover) {
     bg: mix($(surface.raised), $(surface.hover), 0.6)
-    border-color: $(accent.primary)
+    border-color: $(accent.text)
 }
 style (.studio-dock-tab:selected:active) {
     bg: $(surface.pressed)
-    border-color: $(accent.primary)
+    border-color: $(accent.text)
 }
 style (.studio-dock-tab:focus-visible) {
     inset-shadow-color: $(border.focus)

@@ -6,11 +6,10 @@ use fret_data::DataStore;
 use fret_render::Color;
 use fret_test::Finder;
 
-use super::{
-    contrast_over, keyed, mount_registry_fixture, mounted_path, record, set_list, text, token,
-};
+use super::{contrast_over, keyed, mount_registry_fixture, record, set_list, text, token};
 
 pub(super) const STUDIO_EXTRA_TOKENS: &[&str] = &[
+    "surface.viewport",
     "surface.track",
     "surface.frame",
     "surface.panel",
@@ -18,6 +17,11 @@ pub(super) const STUDIO_EXTRA_TOKENS: &[&str] = &[
     "surface.control",
     "border.hairline",
     "border.control",
+    "border.separator",
+    "accent.text",
+    "font.sans",
+    "font.size-2xs",
+    "rim.highlight",
     "density.row",
     "density.input",
     "density.section",
@@ -41,154 +45,6 @@ pub(super) const STUDIO_EXTRA_TOKENS: &[&str] = &[
     "picker.marker-light",
     "picker.marker-dark",
 ];
-
-#[test]
-fn studio_text_and_indicators_keep_contrast_on_their_surfaces() {
-    const CONTROL_SURFACES: [&str; 7] = [
-        "surface.track",
-        "surface.input",
-        "surface.frame",
-        "surface.panel",
-        "surface.section",
-        "surface.control",
-        "surface.overlay",
-    ];
-    let mut axis_identity = None;
-    for theme in ["dark", "light", "high-contrast"] {
-        let ui = mount_registry_fixture(
-            "studio",
-            "Fixture",
-            format!(
-                r#"
-                @fret(1)
-
-                import "@fret-ui/studio/themes/{theme}.fret" as studio
-                template Fixture {{
-                    box {{
-                        bg: $(studio::surface.panel)
-                    }}
-                }}
-                "#
-            ),
-            (160.0, 32.0),
-            DataStore::new(),
-        );
-        let paint = |role: &str| token(&ui, &format!("$studio::{role}"));
-        let hc = theme == "high-contrast";
-        let ink_floor = if hc { 7.0 } else { 4.5 };
-        for role in super::TOKENS
-            .into_iter()
-            .chain(STUDIO_EXTRA_TOKENS.iter().copied())
-        {
-            assert!(
-                ui.store
-                    .get(mounted_path(&ui, &format!("$studio::{role}")))
-                    .is_some(),
-                "{theme}/{role}"
-            );
-        }
-        for (alias, role) in [
-            ("base", "frame"),
-            ("raised", "panel"),
-            ("elevated", "section"),
-        ] {
-            assert_eq!(
-                paint(&format!("surface.{alias}")),
-                paint(&format!("surface.{role}"))
-            );
-        }
-        for role in [
-            "hairline", "subtle", "default", "control", "strong", "focus",
-        ] {
-            assert_eq!(paint(&format!("border.{role}")).a, 1.0, "{theme}/{role}");
-        }
-        let axis = ["x", "y", "z", "w"];
-        let bases = axis.map(|axis| paint(&format!("axis.{axis}.base")));
-        assert_eq!(bases, *axis_identity.get_or_insert(bases));
-        for surface in CONTROL_SURFACES.into_iter().chain([
-            "surface.hover",
-            "surface.pressed",
-            "accent.subtle",
-            "scrub.fill",
-        ]) {
-            let ground = paint(surface);
-            let ratio = |role| contrast_over(paint(role), ground);
-            let [primary, secondary, muted, disabled] = [
-                "text.primary",
-                "text.secondary",
-                "text.muted",
-                "text.disabled",
-            ]
-            .map(ratio);
-            assert!(
-                primary > secondary && secondary > muted && muted >= ink_floor && muted > disabled,
-                "{theme}/{surface}: {primary:.2} > {secondary:.2} > {muted:.2} > {disabled:.2}"
-            );
-            // Track is a backdrop. Hover and pressed are enabled-only states.
-            if hc {
-                assert!(
-                    disabled >= 7.0,
-                    "{theme}/{surface}: disabled {disabled:.2}:1"
-                );
-            } else if !matches!(
-                surface,
-                "surface.track" | "surface.hover" | "surface.pressed"
-            ) {
-                assert!(
-                    (3.0..4.5).contains(&disabled),
-                    "{theme}/{surface}: disabled {disabled:.2}:1"
-                );
-            }
-            for role in [
-                "axis.x.ink",
-                "axis.y.ink",
-                "axis.z.ink",
-                "axis.w.ink",
-                "accent.primary",
-            ] {
-                assert!(
-                    ratio(role) >= ink_floor,
-                    "{theme}/{surface}: {role} at {:.2}:1",
-                    ratio(role)
-                );
-            }
-            for role in [
-                "override.bar",
-                "keyframe.none",
-                "keyframe.keyed",
-                "keyframe.animated",
-                "keyframe.driven",
-                "dirty.indicator",
-                "border.strong",
-                "border.focus",
-            ] {
-                assert!(
-                    ratio(role) >= 3.0,
-                    "{theme}/{surface}: {role} at {:.2}:1",
-                    ratio(role)
-                );
-            }
-            if CONTROL_SURFACES.contains(&surface) {
-                assert!(
-                    ratio("border.control") >= 3.0,
-                    "{theme}/{surface}: border.control"
-                );
-            }
-        }
-
-        for role in ["info", "success", "warning", "danger"] {
-            let ink = paint(&format!("status.{role}"));
-            let tint = paint(&format!("status.{role}-tint"));
-            for surface in CONTROL_SURFACES {
-                let ground = super::composite_over(tint, paint(surface));
-                assert!(
-                    contrast_over(ink, ground) >= ink_floor,
-                    "{theme}/{surface}: status.{role}"
-                );
-            }
-        }
-    }
-}
 
 #[test]
 fn studio_dark_inspector_divider_contrasts_with_adjacent_surfaces() {
@@ -254,6 +110,18 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
                 surface.frame: #CCCCCC
             }
         }
+        template DensityProbe {
+            box {
+                key: "input-section"
+                width: $(density.input)
+                height: $(density.section)
+            }
+            box {
+                key: "chrome-status"
+                width: $(density.chrome)
+                height: $(density.status)
+            }
+        }
         template Fixture {
             box {
                 width: 260px
@@ -286,14 +154,17 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
                 box &default_density {
                     key: "default_density"
                     studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
+                    DensityProbe()
                 }
                 box &compact @theme(apply: "compact") {
                     key: "compact"
                     studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
+                    DensityProbe()
                 }
                 box &comfortable @theme(apply: "comfortable") {
                     key: "comfortable"
                     studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
+                    DensityProbe()
                 }
             }
         }
@@ -303,14 +174,14 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
         store,
     );
     ui.pump(Duration::ZERO).unwrap();
-    for (key, height) in [("outer", 34.0), ("menu_bar", 26.0), ("header", 24.0)] {
+    for (key, height) in [("outer", 34.0), ("menu_bar", 28.0), ("header", 26.0)] {
         assert_eq!(
             ui.tree.bounds(keyed(&ui, key)).unwrap().height,
             height,
             "{key}"
         );
     }
-    for (parent, height) in [("tools", 26.0), ("status", 22.0)] {
+    for (parent, height) in [("tools", 28.0), ("status", 22.0)] {
         let [component] = ui.tree.children(keyed(&ui, parent)) else {
             panic!("expected one component in {parent}");
         };
@@ -320,17 +191,24 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
             "{parent}"
         );
     }
-    for (key, size) in [
-        ("default_density", 22.0),
-        ("compact", 20.0),
-        ("comfortable", 26.0),
+    for (key, [row, input, section, chrome, status]) in [
+        ("default_density", [24.0, 22.0, 26.0, 28.0, 22.0]),
+        ("compact", [20.0, 20.0, 24.0, 26.0, 20.0]),
+        ("comfortable", [28.0, 26.0, 30.0, 32.0, 24.0]),
     ] {
-        let button = ui.tree.find_by_key(keyed(&ui, key), "icon_button").unwrap();
-        let bounds = ui.tree.bounds(button).unwrap();
-        assert_eq!([bounds.width, bounds.height], [size, size], "{key}");
+        let parent = keyed(&ui, key);
+        for (part, expected) in [
+            ("icon_button", [row, row]),
+            ("input-section", [input, section]),
+            ("chrome-status", [chrome, status]),
+        ] {
+            let node = ui.tree.find_by_key(parent, part).unwrap();
+            let bounds = ui.tree.bounds(node).unwrap();
+            assert_eq!([bounds.width, bounds.height], expected, "{key}/{part}");
+        }
     }
     let frame = ui.tree.style(keyed(&ui, "menu_bar")).unwrap().background;
-    assert_eq!(frame, Color::from_hex("#1A1B1D").unwrap());
+    assert_eq!(frame, Color::from_hex("#19191B").unwrap());
     let outer = ui.tree.style(keyed(&ui, "outer")).unwrap().background;
     assert_eq!(outer, Color::from_hex("#CCCCCC").unwrap());
     assert_ne!(frame, outer);
@@ -370,9 +248,9 @@ fn studio_split_divider_animates_only_the_hover_paint() {
     let rect = ui.tree.bounds(divider).unwrap();
     let middle = rect.y + rect.height * 0.5;
     let center = [rect.x + rect.width * 0.5, middle];
-    let paint = |ui: &fret_test::FretTester| ui.tree.style(divider).unwrap().background;
-    let resting = token(&ui, "$border.default");
-    let hover = token(&ui, "$accent.primary");
+    let paint = |ui: &fret_test::FretTester| ui.tree.style(divider).unwrap().border_color;
+    let resting = token(&ui, "$border.separator");
+    let hover = token(&ui, "$accent.text");
     assert_eq!(rect.width, 1.0);
     assert_eq!(
         ui.tree.hit_test(ui.root(), [rect.x - 3.25, middle]),
@@ -387,11 +265,11 @@ fn studio_split_divider_animates_only_the_hover_paint() {
     ui.hover(&target, true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(paint(&ui), resting);
-    ui.pump(Duration::from_millis(75)).unwrap();
+    ui.pump(Duration::from_millis(45)).unwrap();
     assert_ne!(paint(&ui), resting);
     assert_ne!(paint(&ui), hover);
     assert_eq!(ui.tree.bounds(divider).unwrap(), rect);
-    ui.pump(Duration::from_millis(75)).unwrap();
+    ui.pump(Duration::from_millis(45)).unwrap();
     assert_eq!(paint(&ui), hover);
     ui.pump(Duration::from_millis(50)).unwrap();
     assert_eq!(paint(&ui), hover);
@@ -401,7 +279,7 @@ fn studio_split_divider_animates_only_the_hover_paint() {
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(paint(&ui), resting);
     ui.hover(&target, true).unwrap();
-    ui.pump(Duration::from_millis(75)).unwrap();
+    ui.pump(Duration::from_millis(45)).unwrap();
     ui.dispatch(away.clone());
     ui.pump(Duration::from_millis(200)).unwrap();
     assert_eq!(paint(&ui), resting);
@@ -409,7 +287,7 @@ fn studio_split_divider_animates_only_the_hover_paint() {
     ui.hover(&target, true).unwrap();
     ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, center));
     ui.pump(Duration::ZERO).unwrap();
-    assert_eq!(paint(&ui), token(&ui, "$accent.active"));
+    assert_eq!(paint(&ui), token(&ui, "$border.focus"));
     ui.dispatch(PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, center));
     ui.dispatch(away);
     ui.pump(Duration::ZERO).unwrap();

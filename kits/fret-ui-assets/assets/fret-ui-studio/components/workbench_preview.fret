@@ -13,6 +13,8 @@ layer components {
         gap: $(space.sm)
         flex-direction: "column"
         bg: $(surface.overlay)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
         border-width: 1
         border-color: $(border.control)
         radius: $(radius.lg)
@@ -32,6 +34,8 @@ layer components {
         min-width: 0px
         flex-direction: "column"
         bg: $(surface.overlay)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
         border-width: 1
         border-color: $(border.control)
         radius: $(radius.sm)
@@ -66,7 +70,7 @@ layer components {
         wrap: false
         text-overflow: "ellipsis"
         padding: $(space.sm)
-        color: $(text.muted)
+        color: $(text.secondary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
     }

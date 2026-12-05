@@ -71,6 +71,7 @@ layer components {
         text-overflow: "ellipsis"
         wrap: false
         cursor: "pointer"
+        @transition(bg, 80ms, "ease-out")
     }
     style (.studio-devtools-tab) {
         height: $(density.chrome)
@@ -81,12 +82,13 @@ layer components {
         bg: $(surface.hover)
         color: $(text.primary)
     }
-    style (.studio-devtools-button:active) {
-        bg: $(surface.pressed)
-    }
     style (.studio-devtools-button:selected) {
         bg: $(accent.subtle)
         color: $(text.primary)
+    }
+    style (.studio-devtools-button:active) {
+        bg: $(surface.pressed)
+        @transition(bg, 0ms, "linear")
     }
     style (.studio-devtools-tab:selected) {
         border-color: $(border.focus)

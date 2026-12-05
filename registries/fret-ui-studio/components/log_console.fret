@@ -32,7 +32,7 @@ layer components {
         font-variant-numeric: "tabular"
         text-box-trim: "cap-alphabetic"
         text-direction: "ltr"
-        color: $(text.muted)
+        color: $(text.secondary)
         wrap: false
     }
     style (.studio-console-summary) {

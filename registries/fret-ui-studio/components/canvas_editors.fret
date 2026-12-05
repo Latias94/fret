@@ -37,7 +37,7 @@ layer components {
         min-width: 0px
         flex-shrink: 0
         bg: $(surface.input)
-        color: $(accent.primary)
+        color: $(accent.text)
         border-width: 1
         border-color: $(border.default)
         cursor: "crosshair"

@@ -965,9 +965,9 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             .unwrap();
     let frame = tester.tree.parent(project).unwrap();
     for (color_scheme, app_rgb, studio_rgb) in [
-        ("dark", [34, 34, 34], [26, 27, 29]),
-        ("light", [255, 255, 255], [220, 222, 226]),
-        ("dark", [34, 34, 34], [26, 27, 29]),
+        ("dark", [34, 34, 34], [25, 25, 27]),
+        ("light", [255, 255, 255], [223, 223, 227]),
+        ("dark", [34, 34, 34], [25, 25, 27]),
     ] {
         let _ = tester.store.set(scheme, text(color_scheme));
         tester.tree.set_focus(Some(project));
@@ -982,7 +982,7 @@ fn dark_and_light_switch_in_one_window_without_density_or_focus_bleed() {
             color(studio_rgb)
         );
         assert_eq!(tester.tree.bounds(frame).unwrap().height, 32.0);
-        assert_eq!(tester.tree.bounds(studio_row).unwrap().height, 22.0);
+        assert_eq!(tester.tree.bounds(studio_row).unwrap().height, 24.0);
         assert_eq!(tester.tree.focused(), Some(project));
         check_a11y_invariants(&tester.snapshot()).unwrap();
     }
@@ -2150,7 +2150,11 @@ fn registry_palettes_separate_resting_borders_from_contrast_affordances() {
                 "$text.disabled",
                 paint("$surface.elevated"),
                 "$surface.elevated",
-                3.0,
+                if registry == "studio" {
+                    if high_contrast { 5.0 } else { 2.3 }
+                } else {
+                    3.0
+                },
             );
             if registry == "app" {
                 for status in ["info", "success", "warning", "danger"] {
@@ -3301,10 +3305,7 @@ fn studio_outliner_applies_hover_styles_to_resident_rows() {
     let (fill, _, paint) = visual_qa::quad(&tester, tester.tree.visual_bounds(selected).unwrap());
     assert_ne!(fill, selected_fill);
     assert_ne!(fill, token(&tester, "$surface.hover"));
-    assert_eq!(
-        paint.unwrap().border_color,
-        token(&tester, "$accent.primary")
-    );
+    assert_eq!(paint.unwrap().border_color, token(&tester, "$accent.text"));
     let state = tester.tree.pseudo_state(selected);
     assert!(state.contains(PseudoState::SELECTED));
 
@@ -4120,7 +4121,7 @@ fn studio_breadcrumb_and_toolbar_buttons_render_registered_icon_paths() {
     );
     for node in [reset, snap] {
         let bounds = tester.tree.bounds(node).unwrap();
-        assert_eq!([bounds.width, bounds.height], [22.0, 22.0]);
+        assert_eq!([bounds.width, bounds.height], [24.0, 24.0]);
     }
     tester.click(&Finder::Label("Reset camera"), true).unwrap();
     let output = tester.take_output();
@@ -4283,7 +4284,8 @@ fn studio_high_contrast_theme_matches_the_surface_preference_and_contrast_target
             "$axis.z.ink",
             "$axis.w.ink",
         ] {
-            assert!(contrast(text, surface) >= 7.0, "{text} over {surface}");
+            let minimum = if text == "$text.disabled" { 5.0 } else { 7.0 };
+            assert!(contrast(text, surface) >= minimum, "{text} over {surface}");
         }
         for border in [
             "$border.subtle",

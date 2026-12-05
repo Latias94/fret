@@ -181,7 +181,7 @@ fn studio_panel_headers_keep_their_layout_and_palette() {
             assert_eq!(title_style.flex_grow, 1.0, "{panel} {palette}");
             let header_bounds = tree.bounds(header).unwrap();
             let title_bounds = tree.bounds(title).unwrap();
-            assert_eq!(header_bounds.height, 24.0, "{panel} {palette}");
+            assert_eq!(header_bounds.height, 26.0, "{panel} {palette}");
             assert!(title_bounds.x > header_bounds.x, "{panel} {palette}");
             assert!(
                 title_bounds.width > 0.0 && title_bounds.width < header_bounds.width,
@@ -234,9 +234,9 @@ fn studio_log_details_align_with_the_message_column() {
         let message = bounds("message");
         let detail = bounds("detail");
         let repeat = bounds("repeats");
-        assert_eq!(message.height, 22.0, "{key}");
+        assert_eq!(message.height, 24.0, "{key}");
         assert_eq!(detail.y, message.y + message.height, "{key}");
-        assert_eq!(tree.bounds(row).unwrap().height, 38.0, "{key}");
+        assert_eq!(tree.bounds(row).unwrap().height, 40.0, "{key}");
         if key == "rtl" {
             assert!(bounds("time").x > message.x);
             assert_eq!(detail.x + detail.width, message.x + message.width);
@@ -247,5 +247,5 @@ fn studio_log_details_align_with_the_message_column() {
             assert_eq!(detail.x + detail.width, repeat.x + repeat.width);
         }
     }
-    assert_eq!(tree.bounds(plain).unwrap().height, 22.0);
+    assert_eq!(tree.bounds(plain).unwrap().height, 24.0);
 }
