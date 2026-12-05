@@ -762,13 +762,8 @@ fn convert_diagnostic(
         .then(|| project.files.package_roots().resolve(&issue.uri).ok())
         .flatten();
     let primary = foreign.as_ref().and_then(|uri| {
-        let location = lsp_location(
-            project,
-            SymbolLocation {
-                uri: uri.clone(),
-                span: issue.span,
-            },
-        )?;
+        let location =
+            versioned_lsp_location(project, uri.as_str(), issue.span, issue.version.as_deref()?)?;
         Some(DiagnosticRelatedInformation {
             location,
             message: issue.message.clone(),

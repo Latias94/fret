@@ -24,7 +24,7 @@ without edits are advice, not automatic fixes.
 | `W112` | A later rule in the same cascade tier masks interactive paint. |
 | `W113` | A recognizable icon-only button or interactive part has no accessible name. |
 | `W114` | A resize handle lacks a directional cursor. |
-| `W115` | A multiline editor has an unreachable `submit` action or Enter commit. `primary-enter-submit` enables value commit, not the `submit` event. |
+| `W115` | A multiline editor has an unreachable `submit` action or Enter commit. `primary-enter-submit` dispatches `submit` on Primary+Enter and enables Enter commits. |
 | `W116` | A string declaration narrows a `RowKey` port or a legacy keyed control with evidence of numeric keys. |
 | `W117` | A retained item or overlay has a timed motion pose without its opposite baseline. |
 | `W118` | Alert or validation error text uses ellipsis or a single-line restriction. |

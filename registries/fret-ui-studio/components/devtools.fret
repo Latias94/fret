@@ -227,7 +227,6 @@ layer components {
     style (.studio-devtools-detail-line, .studio-devtools-readout) {
         min-width: 0px
         max-width: 100%
-        selectable: true
         wrap: true
         white-space: "pre-wrap"
         overflow-wrap: "anywhere"
@@ -398,6 +397,7 @@ export template DevTools {
                 }
                 text {
                     class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
+                    selectable: true
                     value: f"{elements.count ?? 0} nodes"
                 }
             }
@@ -485,31 +485,38 @@ export template DevTools {
                         }
                         text {
                             class: "studio-devtools-detail-line"
+                            selectable: true
                             value: f"Role: {elements.accessibility.role}"
                         }
                         text {
                             class: "studio-devtools-detail-line"
+                            selectable: true
                             value: f"Label: {elements.accessibility.label ?? "None"}"
                         }
                         text {
                             class: "studio-devtools-detail-line"
+                            selectable: true
                             value: f"Description: {elements.accessibility.description ?? "None"}"
                         }
                         text {
                             class: "studio-devtools-detail-line"
+                            selectable: true
                             value: f"Flags: {elements.accessibility.flags ?? "None"}"
                         }
                         text {
                             class: "studio-devtools-detail-line"
+                            selectable: true
                             value: f"Actions: {elements.accessibility.actions ?? "None"}"
                         }
                         text {
                             class: "studio-devtools-detail-line"
+                            selectable: true
                             value: f"Value: {elements.accessibility.redacted ? "Redacted" : elements.accessibility.value ?? "None"}"
                         }
                         if (elements.accessibility.numeric != null) {
                             text {
                                 class: "studio-devtools-detail-line"
+                                selectable: true
                                 value: f"Numeric: {elements.accessibility.numeric.value} (min {elements.accessibility.numeric.min}, max {elements.accessibility.numeric.max}, step {elements.accessibility.numeric.step})"
                             }
                         }
@@ -529,6 +536,7 @@ export template DevTools {
                 if (cascade.available != true) {
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-readout"
+                        selectable: true
                         value: "Select an authored node in Elements."
                     }
                 }
@@ -537,6 +545,7 @@ export template DevTools {
                         class: "studio-devtools-group"
                         text {
                             class: "studio-devtools-row studio-devtools-heading studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                            selectable: true
                             value: property.property
                         }
                         for rule in (property.declarations) key (rule.id) {
@@ -545,15 +554,18 @@ export template DevTools {
                                 padding-start: $(space.md)
                                 text @class(studio-devtools-winner, rule.winner) {
                                     class: "studio-devtools-row studio-devtools-caption studio-devtools-readout"
+                                    selectable: true
                                     value: f"{rule.winner ? "Winner" : rule.matches ? "Overridden" : "Unmatched"} / {rule.selector ?? "Inline"}"
                                 }
                                 text {
                                     class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
+                                    selectable: true
                                     value: f"{rule.layer ?? "components"}  {rule.tier ?? "inline"}  {rule.source != null ? f"{rule.source.file_id ?? ""} {rule.source.start ?? ""}+{rule.source.length ?? ""}" : ""}"
                                 }
                                 for token in (rule.tokens) key (token.id) {
                                     text {
                                         class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
+                                        selectable: true
                                         value: token.redacted ? "Redacted token" : token.name ?? token.id
                                     }
                                 }
@@ -587,6 +599,7 @@ export template DevTools {
                 }
                 text {
                     class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
+                    selectable: true
                     value: f"{store_model.page ?? 1} / {store_model.count ?? 0} paths"
                 }
                 button &devtools_next_page {
@@ -632,43 +645,51 @@ export template DevTools {
                     min-height: 44px
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                        selectable: true
                         value: store_model.selected.name ?? "Redacted path"
                     }
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
+                        selectable: true
                         value: f"{store_model.selected.kind ?? "?"} / {store_model.selected.origin} / {store_model.selected.status}"
                     }
                     if (store_model.selected.status == "public") {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                            selectable: true
                             value: store_model.selected.value
                         }
                     }
                     if (store_model.issue != null) {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-error studio-devtools-readout"
+                            selectable: true
                             value: store_model.issue.message
                         }
                     }
                     for edge in (store_model.selected.dependencies) key (edge.id) {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                            selectable: true
                             value: f"Uses {edge.name ?? "redacted path"}"
                         }
                     }
                     for edge in (store_model.selected.dependents) key (edge.id) {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                            selectable: true
                             value: f"Used by {edge.name ?? "redacted path"}"
                         }
                     }
                     if (len(store_model.selected.subscribers) > 0) {
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
+                            selectable: true
                             value: f"{len(store_model.selected.subscribers)} subscribers"
                         }
                         text {
                             class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                            selectable: true
                             value: f"{store_model.selected.subscribers[0].node} / {store_model.selected.subscribers[0].property}  {store_model.selected.subscribers[0].last_invalidation.cause ?? ""}"
                         }
                     }
@@ -733,6 +754,7 @@ export template DevTools {
             text &devtools_event_count {
                 key: "devtools-event-count"
                 class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
+                selectable: true
                 value: f"{len(events.rows) ?? 0} events · {events.dropped ?? 0} dropped"
             }
             scroll_view &devtools_event_list {
@@ -742,17 +764,20 @@ export template DevTools {
                         class: "studio-devtools-row"
                         text {
                             class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
+                            selectable: true
                             width: 36px
                             flex-shrink: 0
                             value: event.id
                         }
                         text {
                             class: "studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                            selectable: true
                             flex-shrink: 0
                             value: event.kind
                         }
                         text {
                             class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-fill studio-devtools-readout"
+                            selectable: true
                             value: f"{event.detail.phase ?? event.category}  {(event.detail.redacted ?? false) ? "redacted" : event.detail.action_id ?? event.detail.path ?? event.detail.target ?? event.detail.source ?? ""}"
                         }
                     }
@@ -768,6 +793,7 @@ export template DevTools {
             focusable: true
             text &devtools_perf_status {
                 class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
+                selectable: true
                 value: f"{perf.available ? perf.frames : "No"} timing samples"
             }
             box &devtools_perf_plot @part(perf-plot) {
@@ -778,20 +804,24 @@ export template DevTools {
                 for series in (perf.series) key (series.id) {
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                        selectable: true
                         value: f"{series.device} / {series.stage}  {series.latest_ms:.2} ms"
                     }
                 }
                 if (perf.counters != null) {
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                        selectable: true
                         value: f"{perf.counters.live_nodes} nodes / {perf.counters.layout_passes} layouts"
                     }
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                        selectable: true
                         value: f"{perf.counters.draw_commands} draws / {perf.counters.glyphs} glyphs"
                     }
                     text {
                         class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
+                        selectable: true
                         value: f"{perf.counters.invalidations} invalidations / {perf.counters.input_events} inputs"
                     }
                 }

@@ -1,20 +1,41 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use fret_core::{NodeId, UiTree, layout::Length, semantics::SemanticsFlags, text::TextLayoutCache};
+use fret_core::{
+    NodeId, UiTree,
+    layout::Length,
+    paint::{PaintCache, extract_draw_list_unobserved},
+    semantics::SemanticsFlags,
+    text::TextLayoutCache,
+};
 use fret_render::{DrawList, Rect};
 
 use super::{CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict};
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PathSegment {
+    Key(String, usize),
+    Child(usize),
+}
+
+type NodePath = Vec<PathSegment>;
+
+#[derive(Debug)]
+struct TextSample {
+    node: NodeId,
+    key: Option<String>,
+    rem: bool,
+    ppem: u16,
+}
+
 #[derive(Debug)]
 pub struct TextScaleSample {
-    rem_sizes: BTreeSet<u16>,
-    glyphs: BTreeMap<u16, BTreeMap<u16, usize>>,
+    nodes: BTreeMap<NodePath, TextSample>,
+    has_glyphs: bool,
     overlaps: BTreeMap<(NodeId, NodeId), Rect>,
 }
 
 impl TextScaleSample {
-    /// Samples the laid-out surface and its actual presented glyphs. Font IDs
-    /// are cache-local, so the comparison uses glyph IDs within each size bin.
+    /// Samples the laid-out surface and emitted glyphs at its physical DPI.
     pub fn capture(
         tree: &UiTree,
         root: NodeId,
@@ -23,15 +44,15 @@ impl TextScaleSample {
         root_font_size: f32,
         dpi: f32,
     ) -> Self {
-        let mut rem_sizes = BTreeSet::new();
-        let mut glyphs = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut nodes = BTreeMap::new();
+        let mut presented = HashMap::<_, usize>::new();
+        let mut presented_sizes = BTreeSet::new();
         for glyph in draw.glyphs() {
-            *glyphs
-                .entry(glyph.key.size_px_q4)
-                .or_default()
-                .entry(glyph.key.glyph_id)
-                .or_default() += 1;
+            presented_sizes.insert(glyph.key.size_px_q4);
+            *presented.entry(glyph.key).or_default() += 1;
         }
+        let mut local_draw = DrawList::new();
+        let mut local_paint = PaintCache::new();
         let mut siblings = BTreeMap::<_, Vec<_>>::new();
         for node in tree.node_ids() {
             if tree.interaction_root(node) != root
@@ -69,22 +90,52 @@ impl TextScaleSample {
             if lines.is_empty() {
                 continue;
             }
-            let rem = tree
-                .text_style(node)
-                .and_then(|style| match style.font_size {
-                    Length::Rem(size) if size > 0.0 => Some(size),
-                    _ => None,
-                });
-            if let Some(rem) = rem {
-                rem_sizes.insert((rem * root_font_size * dpi * 16.0).round() as u16);
+            let font_size = tree.text_style(node).map(|style| style.font_size);
+            let rem = matches!(font_size, Some(Length::Rem(size)) if size > 0.0);
+            let size = match font_size {
+                Some(Length::Rem(size)) => size * root_font_size,
+                Some(Length::Px(size)) => size,
+                _ => 0.0,
+            };
+            let ppem = (size * dpi * 16.0).round() as u16;
+            if ppem > 0 && presented_sizes.contains(&ppem) {
+                // Probe this node's laid-out subtree so a same-size glyph on a
+                // sibling cannot stand in for a missing or unscaled label.
+                extract_draw_list_unobserved(
+                    tree,
+                    node,
+                    text,
+                    &mut local_paint,
+                    dpi,
+                    &mut local_draw,
+                );
+                if let Some(path) = node_path(tree, root, node)
+                    && local_draw.glyphs().iter().any(|glyph| {
+                        if glyph.key.size_px_q4 == ppem
+                            && let Some(remaining) = presented.get_mut(&glyph.key)
+                            && *remaining > 0
+                        {
+                            *remaining -= 1;
+                            return true;
+                        }
+                        false
+                    })
+                {
+                    nodes.insert(
+                        path,
+                        TextSample {
+                            node,
+                            key: super::public_key(tree, node).map(str::to_owned),
+                            rem,
+                            ppem,
+                        },
+                    );
+                }
             }
             if let Some(parent) = tree.parent(node)
                 && !tree.layers().is_layer_root(node)
             {
-                siblings
-                    .entry(parent)
-                    .or_default()
-                    .push((node, rem.is_some(), lines));
+                siblings.entry(parent).or_default().push((node, rem, lines));
             }
         }
         let mut overlaps = BTreeMap::new();
@@ -107,11 +158,32 @@ impl TextScaleSample {
             }
         }
         Self {
-            rem_sizes,
-            glyphs,
+            nodes,
+            has_glyphs: !draw.glyphs().is_empty(),
             overlaps,
         }
     }
+}
+
+fn node_path(tree: &UiTree, root: NodeId, mut node: NodeId) -> Option<NodePath> {
+    let mut path = Vec::new();
+    while node != root {
+        let parent = tree.parent(node)?;
+        let siblings = tree.children(parent);
+        let index = siblings.iter().position(|&child| child == node)?;
+        path.push(if let Some(key) = tree.key(node) {
+            let occurrence = siblings[..index]
+                .iter()
+                .filter(|&&child| tree.key(child) == Some(key))
+                .count();
+            PathSegment::Key(key.into(), occurrence)
+        } else {
+            PathSegment::Child(index)
+        });
+        node = parent;
+    }
+    path.reverse();
+    Some(path)
 }
 
 /// Compares independently presented 1× and 2× fixtures at the same viewport
@@ -122,47 +194,44 @@ pub fn inspect_text_scale(
     layout_failures: usize,
 ) -> OracleFinding {
     use OracleVerdict::*;
-    // A fixed-size label can supply the same glyph at the expected size
-    // in both frames. Require a change in the emitted size distribution.
-    let sizes_changed = baseline.glyphs != scaled.glyphs;
-    let observed: Vec<_> = baseline
-        .rem_sizes
-        .iter()
-        .filter(|_| sizes_changed)
-        .filter_map(|&before| {
-            let glyphs = baseline.glyphs.get(&before)?;
-            let expected = before.checked_mul(2)?;
-            ((expected.saturating_sub(1))..=(expected.saturating_add(1)))
-                .filter(|&after| after > before)
-                .find(|after| {
-                    scaled
-                        .glyphs
-                        .get(after)
-                        .is_some_and(|scaled| glyphs.keys().any(|glyph| scaled.contains_key(glyph)))
-                })
-                .map(|after| [f32::from(before) / 16.0, f32::from(after) / 16.0])
-        })
-        .collect();
+    let mut observed = Vec::new();
+    let mut expected_sizes = 0;
+    let mut missing = None;
+    for (path, before) in baseline.nodes.iter().filter(|(_, sample)| sample.rem) {
+        expected_sizes += 1;
+        let matched = scaled.nodes.get(path).filter(|after| {
+            after.ppem > before.ppem
+                && before
+                    .ppem
+                    .checked_mul(2)
+                    .is_some_and(|expected| after.ppem.abs_diff(expected) <= 1)
+        });
+        if let Some(after) = matched {
+            observed.push([f32::from(before.ppem) / 16.0, f32::from(after.ppem) / 16.0]);
+        } else {
+            missing.get_or_insert(before);
+        }
+    }
     let new_overlap = scaled
         .overlaps
         .iter()
         .find(|(pair, _)| !baseline.overlaps.contains_key(pair));
-    let (verdict, message, limit) = if baseline.glyphs.is_empty() && scaled.glyphs.is_empty() {
+    let (verdict, message, limit) = if !baseline.has_glyphs && !scaled.has_glyphs {
         (
             NeedsReview,
             "The fixture did not present any glyphs at either scale",
             None,
         )
-    } else if baseline.rem_sizes.is_empty() {
+    } else if expected_sizes == 0 {
         (
             Fail,
             "Rendered text has no measurable rem fonts at 1×",
             Some(CoverageLimit::NonScalablePxFonts),
         )
-    } else if observed.len() != baseline.rem_sizes.len() {
+    } else if missing.is_some() {
         (
             Fail,
-            "Not every sampled rem size doubled in the presented glyph stream",
+            "A visible 1× rem text node disappeared or failed to double its rendered glyph size",
             None,
         )
     } else if new_overlap.is_some() {
@@ -191,13 +260,16 @@ pub fn inspect_text_scale(
         message,
         Measurements::TextScalePair {
             physical_ppem: observed,
-            expected_sizes: baseline.rem_sizes.len(),
+            expected_sizes,
             new_overlap: new_overlap.map(|(_, bounds)| *bounds),
             layout_failures,
         },
     );
     finding.coverage_limit = limit;
-    finding.node_id = new_overlap.map(|((node, _), _)| *node);
+    finding.node_id = missing
+        .map(|sample| sample.node)
+        .or_else(|| new_overlap.map(|((node, _), _)| *node));
+    finding.node_key = missing.and_then(|sample| sample.key.clone());
     finding
 }
 
@@ -207,9 +279,17 @@ mod tests {
 
     #[test]
     fn emitted_glyphs_must_grow_even_if_the_fixture_claims_to_be_scaled() {
-        let sample = |size| TextScaleSample {
-            rem_sizes: BTreeSet::from([192]),
-            glyphs: BTreeMap::from([(size, BTreeMap::from([(7, 1)]))]),
+        let sample = |ppem| TextScaleSample {
+            nodes: BTreeMap::from([(
+                vec![],
+                TextSample {
+                    node: NodeId::default(),
+                    key: None,
+                    rem: true,
+                    ppem,
+                },
+            )]),
+            has_glyphs: true,
             overlaps: BTreeMap::new(),
         };
         let baseline = sample(192);
@@ -223,13 +303,6 @@ mod tests {
         );
         assert_eq!(
             inspect_text_scale(&baseline, &sample(384), 1).verdict,
-            OracleVerdict::Fail
-        );
-
-        let mut mixed = baseline;
-        mixed.glyphs.insert(384, BTreeMap::from([(7, 1)]));
-        assert_eq!(
-            inspect_text_scale(&mixed, &mixed, 0).verdict,
             OracleVerdict::Fail
         );
     }

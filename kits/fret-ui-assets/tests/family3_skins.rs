@@ -458,17 +458,18 @@ fn callback_popover_uses_the_same_trigger_and_dismissal_contract() {
 }
 
 #[test]
-fn dialog_close_and_cancel_emit_close_in_all_delegation_modes() {
+fn dialog_close_and_dismiss_use_single_events_in_all_delegation_modes() {
     for (request_dismiss, request_close) in
         [(false, false), (false, true), (true, false), (true, true)]
     {
-        for button in ["dialog_close", "dialog_cancel"] {
+        for gesture in ["dialog_close", "dialog_cancel", "escape", "backdrop"] {
             let mut ui = mount(
                 &format!(
                     r#"
                     Dialog(open <=> shown, show_cancel: true,
                         request_dismiss: {request_dismiss}, request_close: {request_close}) {{
                         on close => emit closed()
+                        on dismiss => emit dismissed()
                     }}
                     "#
                 ),
@@ -479,26 +480,51 @@ fn dialog_close_and_cancel_emit_close_in_all_delegation_modes() {
             let id = controller(&ui, "dialog");
             assert!(ui.base.overlay_state(&ui.tree, id).unwrap().presented);
             ui.take_output();
-            let position = point(&ui, find(&ui, button));
-            for phase in [
-                PointerPhase::Down(PointerButton::Primary),
-                PointerPhase::Up(PointerButton::Primary),
-            ] {
-                ui.dispatch(phase.at(PointerId::Mouse, position));
+            if gesture == "escape" {
+                key(&mut ui, KeyCode::Escape);
+            } else {
+                let position = if gesture == "backdrop" {
+                    [490.0, 380.0]
+                } else {
+                    point(&ui, find(&ui, gesture))
+                };
+                for phase in [
+                    PointerPhase::Down(PointerButton::Primary),
+                    PointerPhase::Up(PointerButton::Primary),
+                ] {
+                    ui.dispatch(phase.at(PointerId::Mouse, position));
+                }
             }
             pump(&mut ui, 0);
-            assert_eq!(
-                ui.take_output()
+            let output = ui.take_output();
+            let count = |name| {
+                output
                     .actions
                     .iter()
-                    .filter(|action| matches!(action, UiAction::Trigger { .. }))
-                    .count(),
-                1,
-                "{button} with request_dismiss={request_dismiss}, request_close={request_close}"
+                    .filter(|action| {
+                        matches!(action, UiAction::Trigger { action, .. }
+                        if ui.store.action_interner().resolve(*action) == Some(name))
+                    })
+                    .count()
+            };
+            let explicit = matches!(gesture, "dialog_close" | "dialog_cancel");
+            let remains_open = request_dismiss || (explicit && request_close);
+            assert_eq!(
+                (count("closed"), count("dismissed")),
+                (
+                    usize::from(explicit || !request_dismiss),
+                    usize::from(!explicit && request_dismiss)
+                ),
+                "{gesture} with request_dismiss={request_dismiss}, request_close={request_close}"
             );
+            let shown = ui
+                .store
+                .find_path(&ui.mounted().unwrap().namespace().qualify("shown"))
+                .unwrap();
+            assert_eq!(ui.store.get(shown), Some(&UiValue::Bool(remains_open)));
             assert_eq!(
                 ui.base.overlay_state(&ui.tree, id).unwrap().presented,
-                request_close || request_dismiss
+                remains_open
             );
         }
     }

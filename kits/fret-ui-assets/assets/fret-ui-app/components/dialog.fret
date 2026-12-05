@@ -81,7 +81,9 @@ export template Dialog {
             class: "app-dialog"
             open <=>? open
             delegate-open: request_open
-            delegate-close: request_close
+            // Explicit buttons emit close. Suppress the controller's dismiss
+            // fallback when the open port cannot settle the click itself.
+            delegate-close: request_close || request_dismiss || (provided(open) && !connected(open))
             delegate-dismiss: request_dismiss
             trigger-wrapper: has_slot("trigger")
             dismiss-on-backdrop: dismiss_on_backdrop

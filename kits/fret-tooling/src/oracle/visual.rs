@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use fret_core::{
     NodeId, NodeStyle, PseudoState, UiTree, paint::PaintCache, semantics::SemanticsFlags,
 };
-use fret_render::{BorderWidths, BoxShadow, Color, Rect};
+use fret_render::{Affine2d, BoxShadow, Color, PixelSnap, Rect};
 
 use super::{CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict};
 
@@ -35,12 +35,25 @@ impl IndicatorPaint {
 
 /// Unfocused paint sampled before sending keyboard focus to the target.
 #[derive(Debug, Default)]
-pub struct FocusBaseline(HashMap<NodeId, (IndicatorPaint, Vec<BoxShadow>)>);
+pub struct FocusBaseline {
+    nodes: HashMap<NodeId, (IndicatorPaint, Vec<BoxShadow>)>,
+    dpi: Option<f32>,
+}
 
 impl FocusBaseline {
     pub fn capture(tree: &UiTree, nodes: impl IntoIterator<Item = NodeId>) -> Self {
-        Self(
-            nodes
+        Self::capture_with_dpi(tree, nodes, 1.0)
+    }
+
+    /// Captures resting paint for an offscreen fixture with the given density.
+    /// A surface mapping, when present, supplies the renderer's density instead.
+    pub fn capture_with_dpi(
+        tree: &UiTree,
+        nodes: impl IntoIterator<Item = NodeId>,
+        dpi: f32,
+    ) -> Self {
+        Self {
+            nodes: nodes
                 .into_iter()
                 .filter_map(|node| {
                     let style = tree.style(node)?;
@@ -58,7 +71,8 @@ impl FocusBaseline {
                     ))
                 })
                 .collect(),
-        )
+            dpi: (dpi.is_finite() && dpi > 0.0).then_some(dpi),
+        }
     }
 }
 
@@ -88,6 +102,11 @@ pub fn inspect_focus(
     {
         return None;
     }
+    let mapping = tree.surface_mapping(root);
+    let dpi = mapping.map_or(baseline.dpi.unwrap_or(1.0), |mapping| mapping.scale());
+    let origin = mapping.map_or([0.0; 2], |mapping| {
+        mapping.physical_point([0.0; 2]).map(|pixel| pixel / dpi)
+    });
     let mut best: Option<Evidence> = None;
     for owner in ancestors(tree, target).take_while(|&node| tree.interaction_root(node) == root) {
         let Some(style) = tree.style(owner) else {
@@ -108,7 +127,7 @@ pub fn inspect_focus(
         let Some(bounds) = tree.visual_bounds(owner) else {
             continue;
         };
-        let Some((rest, resting_shadows)) = baseline.0.get(&owner) else {
+        let Some((rest, resting_shadows)) = baseline.nodes.get(&owner) else {
             continue;
         };
         let active = IndicatorPaint::from_style(tree, owner, &style);
@@ -128,19 +147,26 @@ pub fn inspect_focus(
                 }
             }
         };
-        if active.ring != rest.ring
-            && let Some((color, width, offset)) = active.ring
-        {
-            // Outward rings escape ancestor clip-children scopes. Only the surface
-            // bounds restrict the ring bands in this geometric inspection.
-            let inner = bounds.outset(BorderWidths::default(), offset);
-            let outer = inner.outset(BorderWidths::default(), width);
-            consider(
-                color,
-                visible_bands(outer, inner, surface),
-                offset < 0.0,
-                offset >= 0.0 || offset + width <= 0.0,
-            );
+        if active.ring != rest.ring {
+            let transform = ancestors(tree, owner).fold(Affine2d::IDENTITY, |world, node| {
+                tree.local_affine(node)
+                    .map_or(world, |local| local.compose(world))
+            });
+            let density = PixelSnap::new(dpi, transform).map(PixelSnap::density);
+            let snap = density.and_then(|_| PixelSnap::new(dpi, Affine2d::translation(origin)));
+            let geometry = |ring| ring_bands(ring, bounds, snap, density, dpi);
+            let resting = rest.ring.and_then(geometry);
+            if let Some(focused) = active.ring.and_then(geometry)
+                && Some(focused) != resting
+            {
+                // Outward rings escape ancestor clip-children scopes.
+                consider(
+                    focused.color,
+                    visible_bands(focused.outer, focused.inner, surface),
+                    focused.inset,
+                    focused.uniform_backdrop,
+                );
+            }
         }
         let clipped = |rect: Rect| clipped_box(tree, owner, rect, surface, paint, root);
         if active.border != rest.border
@@ -209,6 +235,71 @@ pub fn inspect_focus(
         finding.coverage_limit = Some(CoverageLimit::UnknownPaintBackdrop);
     }
     Some(finding)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RingBands {
+    color: Color,
+    outer: Rect,
+    inner: Rect,
+    inset: bool,
+    uniform_backdrop: bool,
+}
+
+fn ring_bands(
+    (color, width, offset): (Color, f32, f32),
+    bounds: Rect,
+    snap: Option<PixelSnap>,
+    density: Option<[f32; 2]>,
+    dpi: f32,
+) -> Option<RingBands> {
+    let finite_length = |value: f32| {
+        if (12.0 * value).is_finite() {
+            value
+        } else {
+            0.0
+        }
+    };
+    let mut width = finite_length(width);
+    let mut offset = finite_length(offset);
+    if width <= 0.0 {
+        return None;
+    }
+    if let Some([x, y]) = density
+        && x == y
+        && x.is_finite()
+        && x > 0.0
+    {
+        // Both renderers snap the two offsets independently and keep a band
+        // at least one physical pixel wide.
+        let scale = f64::from(x);
+        let near = (f64::from(offset) * scale).round();
+        let far = ((f64::from(offset) + f64::from(width)) * scale).round();
+        let snapped_width = ((far - near).max(1.0) / scale) as f32;
+        let snapped_offset = (near / scale) as f32;
+        if finite_length(snapped_width) > 0.0 && (12.0 * snapped_offset).is_finite() {
+            width = snapped_width;
+            offset = snapped_offset;
+        }
+    }
+    let bounds = snap.map_or(bounds, |snap| snap.rect(bounds));
+    let [x, y] = density.unwrap_or([dpi; 2]).map(|density| density / dpi);
+    let outset = |pad| {
+        Rect::new(
+            bounds.x - pad * x,
+            bounds.y - pad * y,
+            bounds.width + 2.0 * pad * x,
+            bounds.height + 2.0 * pad * y,
+        )
+    };
+    let far = offset + width;
+    Some(RingBands {
+        color,
+        outer: outset(far),
+        inner: outset(offset),
+        inset: offset < 0.0,
+        uniform_backdrop: offset >= 0.0 || far <= 0.0,
+    })
 }
 
 fn ancestors(tree: &UiTree, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
