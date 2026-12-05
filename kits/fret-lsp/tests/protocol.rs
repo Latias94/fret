@@ -1596,3 +1596,36 @@ export template Card {
         );
     }
 }
+
+#[tokio::test]
+async fn ineffective_scroll_warning_tracks_the_live_document() {
+    let directory = tempfile::tempdir().unwrap();
+    let uri = uri(&directory.path().join("entry.fret"));
+    let source = "@fret(1)\ntemplate Main {\n    box { overscroll-behavior: \"contain\"; }\n}\n";
+    let mut lsp = Session::new(directory.path()).await;
+    lsp.open(&uri, 1, source).await;
+    let items = lsp.diagnostics(&uri, Some(1)).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["code"], "W104_INEFFECTIVE_SCROLL_PROP");
+    assert_eq!(items[0]["severity"], 2);
+    assert_eq!(
+        items[0]["range"],
+        json!({
+            "start": {"line": 2, "character": 31},
+            "end": {"line": 2, "character": 40},
+        })
+    );
+    assert!(
+        items[0]["message"].as_str().unwrap().ends_with(
+            "Fix: switch the container to scroll_view or remove the no-op scroll property"
+        )
+    );
+
+    lsp.change(
+        &uri,
+        2,
+        json!([{"text": source.replace("box", "scroll_view")}]),
+    )
+    .await;
+    assert!(lsp.diagnostics(&uri, Some(2)).await.is_empty());
+}

@@ -1,7 +1,11 @@
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
 
 use fret_data::{
-    BlueprintError, SourceSpan, UiBlueprint,
+    BlueprintError, SourceSnapshot, SourceSpan, UiBlueprint,
     asset::{AssetProvider, AssetStatus},
     parse_blueprint,
     patch::{CompiledModule, CustomTagSpec},
@@ -103,7 +107,24 @@ impl Diagnostic {
         message: String,
         fix: String,
     ) -> Self {
-        let snapshot = blueprint.source_snapshot(span.file_id);
+        Self::warning_at(
+            blueprint.source_snapshot(span.file_id),
+            span,
+            uri,
+            code,
+            message,
+            fix,
+        )
+    }
+
+    pub(crate) fn warning_at(
+        snapshot: Option<&SourceSnapshot>,
+        span: SourceSpan,
+        uri: &str,
+        code: &'static str,
+        message: String,
+        fix: String,
+    ) -> Self {
         let source = snapshot.map(|source| source.bytes());
         let uri = snapshot
             .and_then(|source| source.uri())
@@ -145,7 +166,9 @@ impl fmt::Display for Diagnostic {
 
 /// Adapts parser, loader, and compiler diagnostics to one public wire format.
 pub fn check_error(error: &BlueprintError, uri: &str, tags: &[CustomTagSpec]) -> Vec<Diagnostic> {
-    adapt(error, uri, tags, Severity::Error)
+    let mut diagnostics = adapt(error, uri, tags, Severity::Error);
+    diagnostics.extend(crate::lint::rejected_duplicate_parts(error, uri));
+    diagnostics
 }
 
 fn adapt(
@@ -432,21 +455,22 @@ pub fn check_blueprint(
         .source_snapshot(0)
         .and_then(|source| source.uri())
         .map_or("<source>", |uri| uri.as_str());
-    let mut diagnostics = crate::lint::skin_contracts(blueprint, uri, tags);
     let compiled = match blueprint.clone().compile(tags) {
         Ok(compiled) => compiled,
         Err(error) => {
+            let mut diagnostics =
+                crate::lint::skin_contracts(blueprint, uri, tags, &Palettes::new());
             diagnostics.extend(check_error(&error, uri, tags));
             return (None, diagnostics);
         }
     };
-    let tokens = match palette_tokens(provider, blueprint) {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            diagnostics.push(*error);
-            BTreeSet::new()
-        }
+    let (palettes, palette_error) = match load_palettes(provider, blueprint) {
+        Ok(palettes) => (palettes, None),
+        Err(error) => (Palettes::new(), Some(*error)),
     };
+    let mut diagnostics = crate::lint::skin_contracts(blueprint, uri, tags, &palettes);
+    diagnostics.extend(palette_error);
+    let tokens = palette_tokens(blueprint, &palettes);
     let analysis = compiled.analyze_with_tokens(tokens.iter().map(String::as_str));
     diagnostics.extend(
         analysis
@@ -463,25 +487,53 @@ pub fn check_blueprint(
     (Some(compiled), diagnostics)
 }
 
-fn palette_tokens(
+pub(crate) type Palettes = BTreeMap<String, [UiBlueprint; 2]>;
+
+fn load_palettes(
     provider: &mut dyn AssetProvider,
     blueprint: &UiBlueprint,
-) -> Result<BTreeSet<String>, Box<Diagnostic>> {
-    use std::collections::BTreeMap;
-    let mut cache = BTreeMap::<&str, BTreeSet<String>>::new();
+) -> Result<Palettes, Box<Diagnostic>> {
+    let mut palettes = Palettes::new();
+    for package in blueprint
+        .dependencies
+        .iter()
+        .filter_map(|dep| palette_package(&dep.uri))
+    {
+        if !palettes.contains_key(package) {
+            let [light, dark] = palette_uris(package);
+            palettes.insert(
+                package.to_owned(),
+                [palette(provider, &light)?, palette(provider, &dark)?],
+            );
+        }
+    }
+    Ok(palettes)
+}
+
+fn palette_tokens(blueprint: &UiBlueprint, palettes: &Palettes) -> BTreeSet<String> {
+    let names = |palette: &UiBlueprint| -> BTreeSet<String> {
+        palette
+            .declarations("tokens")
+            .flat_map(|block| &block.children)
+            .map(|token| token.tag.trim_start_matches('$').to_owned())
+            .collect()
+    };
+    let cache: BTreeMap<_, _> = palettes
+        .iter()
+        .map(|(package, [light, dark])| {
+            (
+                package.as_str(),
+                names(light)
+                    .intersection(&names(dark))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
     let mut tokens = BTreeSet::new();
     for dep in &blueprint.dependencies {
-        let Some(package) = palette_package(&dep.uri) else {
+        let Some(names) = palette_package(&dep.uri).and_then(|package| cache.get(package)) else {
             continue;
-        };
-        let names = match cache.entry(package) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let [light, dark] = palette_uris(package);
-                let light = palette(provider, &light)?;
-                let dark = palette(provider, &dark)?;
-                entry.insert(light.intersection(&dark).cloned().collect())
-            }
         };
         tokens.extend(names.iter().map(|name| {
             if dep.namespace.is_empty() {
@@ -491,7 +543,7 @@ fn palette_tokens(
             }
         }));
     }
-    Ok(tokens)
+    tokens
 }
 
 pub(crate) fn palette_package(uri: &fret_data::asset::AssetUri) -> Option<&str> {
@@ -503,22 +555,14 @@ pub(crate) fn palette_uris(package: &str) -> [String; 2] {
     ["light", "dark"].map(|name| format!("{package}/themes/{name}.fret"))
 }
 
-fn palette(
-    provider: &mut dyn AssetProvider,
-    uri: &str,
-) -> Result<BTreeSet<String>, Box<Diagnostic>> {
+fn palette(provider: &mut dyn AssetProvider, uri: &str) -> Result<UiBlueprint, Box<Diagnostic>> {
     let fail = |message| Box::new(Diagnostic::unresolved(uri, message));
     let bytes = match provider.fetch(uri) {
         AssetStatus::Ready { bytes, .. } => bytes,
-        AssetStatus::NotFound => return Ok(BTreeSet::new()),
+        AssetStatus::NotFound => return Ok(UiBlueprint::default()),
         AssetStatus::Pending => return Err(fail("waiting for palette".into())),
         AssetStatus::Error(error) => return Err(fail(error.to_string())),
     };
     let text = std::str::from_utf8(bytes.as_ref()).map_err(|error| fail(error.to_string()))?;
-    let palette = parse_blueprint(text).map_err(|error| fail(error.to_string()))?;
-    Ok(palette
-        .declarations("tokens")
-        .flat_map(|block| &block.children)
-        .map(|token| token.tag.trim_start_matches('$').to_owned())
-        .collect())
+    parse_blueprint(text).map_err(|error| fail(error.to_string()))
 }
