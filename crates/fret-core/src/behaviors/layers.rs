@@ -39,6 +39,8 @@ records! {
         pub occlude: bool,
         /// Preserves anchor hover while the pointer travels toward this anchored layer.
         pub safe_corridor: bool,
+        /// Allows a dropdown menu trigger to toggle its layer through the menu shield.
+        pub toggle_opener: bool,
         pub scrim_color: Color, pub backdrop_blur: f32,
         /// Multiplier for the animated modal scrim presence.
         pub scrim_opacity: f32,
@@ -155,6 +157,7 @@ impl Layer {
             hide_when_detached: false,
             occlude: kind != LayerKind::Tooltip,
             safe_corridor: false,
+            toggle_opener: false,
             scrim_color: Color::TRANSPARENT,
             scrim_opacity: 1.0,
             backdrop_blur: 0.0,
@@ -207,9 +210,7 @@ impl Layer {
     }
 
     fn toggle_opener(self) -> Option<NodeId> {
-        (!matches!(self.placement_target, Some(PlacementTarget::Point(_))))
-            .then(|| self.opener())
-            .flatten()
+        self.toggle_opener.then(|| self.opener()).flatten()
     }
 }
 
@@ -353,7 +354,8 @@ impl UiTree {
         /// The seat's command context captured before this layer received focus.
         pub fn layer_command_context(&self, root: NodeId, seat: SeatId) -> Option<&Arc<CommandContext>> =
             self.layers.open_layer(root)?.command_openings.iter().find(|(owner, _)| *owner == seat).map(|(_, context)| context);
-        pub(crate) fn layer_open_generation(&self, root: NodeId) -> Option<u64> = self.layers.open_layer(root)
+        /// Identifies the current opening of a retained layer across close and reopen.
+        pub fn layer_open_generation(&self, root: NodeId) -> Option<u64> = self.layers.open_layer(root)
             .filter(|_| !self.pseudo_state(root).contains(PseudoState::EXITING) && self.portal_is_live(root))
             .map(|entry| entry.open_generation);
         pub(crate) fn layer_selection_context(&self, source: NodeId, seat: SeatId) -> Option<Arc<CommandContext>> = {
@@ -379,11 +381,7 @@ impl UiTree {
         pub(crate) fn dismissal_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
             let available = self.is_available(surface);
             self.layers.paint_order_in(surface).filter(move |layer| {
-                let eligibility = self.eligibility(layer.root);
-                available && !layer.is_passive_menu() && self.interaction_mount_live(layer.root) && self.portal_is_live(layer.root) && (eligibility.is_interaction_branch()
-                    || layer.kind == LayerKind::Tooltip && layer.managed_dismissal
-                        && eligibility.is_painted() && !eligibility.is_disabled()
-                        && !self.pseudo_state(layer.root).contains(PseudoState::EXITING))
+                available && self.layer_can_dismiss(*layer)
             })
         };
         pub(crate) fn active_modal(&self, surface: NodeId) -> Option<Layer> =
@@ -758,10 +756,14 @@ impl UiTree {
         if (trapping || layer.kind.is_popover()) && self.is_available(id) {
             for seat in seats {
                 if layer.initial_focus_or_root && trapping {
-                    if !layer.initial_focus.is_some_and(|child| {
-                        self.is_within(child, id)
-                            && self.restore_focus_directly(surface, seat, child)
-                    }) {
+                    if !self
+                        .autofocus_in(surface, id, seat)
+                        .or(layer.initial_focus)
+                        .is_some_and(|child| {
+                            self.is_within(child, id)
+                                && self.restore_focus_directly(surface, seat, child)
+                        })
+                    {
                         self.restore_focus_directly(surface, seat, id);
                     }
                     continue;
@@ -1303,9 +1305,10 @@ impl UiTree {
                     || !wheel
                         && layer.kind == LayerKind::Menu
                         && self.is_menu_toggle_opener(layer.root, hit)
-                    || layer
-                        .toggle_opener()
-                        .is_some_and(|anchor| self.is_within(hit, anchor))
+                    || (layer.kind != LayerKind::Menu || !wheel && layer.toggle_opener)
+                        && layer
+                            .opener()
+                            .is_some_and(|anchor| self.is_within(hit, anchor))
             }) || layer.kind == LayerKind::Modal
                 && self.portal_modal_panel(layer.root).is_none()
                 && self
@@ -1399,6 +1402,48 @@ impl UiTree {
             .collect()
     }
 
+    fn layer_can_dismiss(&self, layer: Layer) -> bool {
+        let eligibility = self.eligibility(layer.root);
+        !layer.is_passive_menu()
+            && self.interaction_mount_live(layer.root)
+            && self.portal_is_live(layer.root)
+            && (eligibility.is_interaction_branch()
+                || layer.kind == LayerKind::Tooltip
+                    && layer.managed_dismissal
+                    && eligibility.is_painted()
+                    && !eligibility.is_disabled())
+    }
+
+    /// Checks that a dismissal receipt still belongs to the live opening and its current policy.
+    pub fn is_current_dismiss_attempt(&self, attempt: DismissAttempt) -> bool {
+        self.layers.open_layer(attempt.root).is_some_and(|entry| {
+            let layer = entry.layer;
+            entry.dismiss_attempt == Some(attempt)
+                && self.is_available(attempt.surface)
+                && self.layer_can_dismiss(layer)
+                && !self.layer_is_retiring(layer.root)
+                && (layer.kind != LayerKind::Modal
+                    || self
+                        .active_modal_for(attempt.surface, layer.root)
+                        .is_some_and(|modal| modal.root == layer.root))
+                && match attempt.reason {
+                    DismissReason::Backdrop => layer.dismiss_on_backdrop,
+                    DismissReason::Escape => layer.dismiss_on_escape,
+                    DismissReason::Blur => layer.dismiss_on_blur,
+                    DismissReason::Wheel => layer.dismiss_on_wheel,
+                }
+        })
+    }
+
+    /// Clipped bounds of an available overlay anchor on its presenting surface.
+    pub fn overlay_anchor_bounds(
+        &self,
+        surface: NodeId,
+        anchor: NodeId,
+    ) -> Option<fret_render::Rect> {
+        self.visible_anchor_bounds(surface, anchor)
+    }
+
     /// Resolves a pending request. Rejection leaves edits, focus, and open state untouched.
     #[must_use]
     pub fn resolve_dismiss_attempt(&mut self, attempt: DismissAttempt, accept: bool) -> bool {
@@ -1421,6 +1466,7 @@ impl UiTree {
         accept: bool,
         port_settled: bool,
     ) -> bool {
+        let current = !accept || self.is_current_dismiss_attempt(attempt);
         let Some(entry) = self.layers.open_layer_mut(attempt.root) else {
             return false;
         };
@@ -1435,11 +1481,7 @@ impl UiTree {
         if !accept {
             return true;
         }
-        if layer.kind == LayerKind::Modal
-            && self
-                .active_modal_for(attempt.surface, attempt.root)
-                .is_none_or(|modal| modal.root != attempt.root)
-        {
+        if !current {
             return false;
         }
         if attempt.reason == DismissReason::Escape {

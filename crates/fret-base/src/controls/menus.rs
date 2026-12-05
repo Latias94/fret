@@ -1,3 +1,4 @@
+use super::layers::overlay::ControlledOverlay;
 use std::{f32::consts::TAU, sync::Arc, time::Duration};
 
 use fret_core::{
@@ -782,7 +783,7 @@ impl BaseRuntime {
                     menu.presentation = menu.presentation.wrapping_add(1);
                 }
                 if was_open {
-                    let _ = tree.retire_layer(content);
+                    let _ = ControlledOverlay::retire(tree, content, false);
                 }
                 if !tree.layers().is_layer_root(content) {
                     let _ = tree.park_layer(content);
@@ -810,6 +811,11 @@ impl BaseRuntime {
                         layer.anchor = anchor;
                         layer.parent_layer = parent;
                         layer.occlude = occlude;
+                        ControlledOverlay::menu_trigger(
+                            layer,
+                            menu.kind == ControlKind::Menu,
+                            trigger,
+                        );
                         layer.prefer_anchor_focus_on_close = parent.is_some();
                         layer.managed_dismissal = true;
                         layer.safe_corridor = parent.is_some();
@@ -840,7 +846,7 @@ impl BaseRuntime {
                     if let Some(context) = context {
                         let _ = tree.set_next_layer_command_context(content, context);
                     }
-                    let _ = menu.open.present(tree, surface, layer);
+                    ControlledOverlay::present(&mut menu.open, tree, surface, layer);
                     if menu.open.presented {
                         menu.presentation = menu.presentation.wrapping_add(1);
                     }
@@ -1527,6 +1533,23 @@ impl BaseRuntime {
                     .map(|parent| (parent.id, parent.presentation)),
             });
         }
+        if matches!(close.after, Some(MenuAfter::Tab(_))) {
+            let delegated: SmallVec<[_; 4]> = close
+                .steps
+                .iter()
+                .filter(|step| {
+                    let control = &self.controls[step.id];
+                    ControlledOverlay::can_delegate(control, store, tree, step.root)
+                })
+                .map(|step| step.root)
+                .collect();
+            if !delegated.is_empty() {
+                for root in delegated {
+                    let _ = ControlledOverlay::delegate(tree, root, close.seat, close.source, None);
+                }
+                return None;
+            }
+        }
         for step in &close.steps {
             if let Behavior::Menus(menu) = &mut self.controls[step.id].behavior {
                 menu.closing = true;
@@ -1596,7 +1619,7 @@ impl BaseRuntime {
             };
             for step in &close.steps {
                 let control = &mut self.controls[step.id];
-                let can_close = control.writable() && !control.port.is_secret(store);
+                let can_close = ControlledOverlay::can_propose(control, store);
                 let delegated = tree.has_node_event(step.root, &fret_core::EventKind::Dismiss);
                 if let Behavior::Menus(menu) = &mut control.behavior {
                     menu.closing = false;
@@ -1612,7 +1635,7 @@ impl BaseRuntime {
             }
             for step in close.steps {
                 if instant {
-                    let _ = tree.close_layer(step.root);
+                    let _ = ControlledOverlay::retire(tree, step.root, true);
                     // This is an accepted controller close, not external anchor detachment.
                     self.anchored_overlays.remove(&step.id);
                 }
@@ -1686,8 +1709,7 @@ impl BaseRuntime {
         };
         let control = &self.controls[step.id];
         if control.accepted == UiValue::Bool(false)
-            || !control.writable()
-            || control.port.is_secret(store)
+            || !ControlledOverlay::can_propose(control, store)
         {
             close.settled += 1;
             return self.continue_menu_close(tree, store, close);
@@ -1801,8 +1823,7 @@ impl BaseRuntime {
         {
             return None;
         }
-        if !control.writable()
-            || control.port.is_secret(store)
+        if !ControlledOverlay::can_propose(control, store)
             || intent.open && !self.menu_trigger_enabled(tree, id, intent.target)
         {
             if let Some(close) = intent.completion.take() {
@@ -1868,10 +1889,7 @@ impl BaseRuntime {
             });
         }
         menu.completion = intent.completion.map(|completion| (key, completion));
-        let draft = control.draft.as_mut()?;
-        draft.reason = reason;
-        draft.value = UiValue::Bool(intent.open);
-        draft.mode = fret_core::EditMode::Absolute(draft.value.clone());
+        ControlledOverlay::stage_open(control, intent.open, reason);
         let submitted = self.submit(tree, store, id);
         if submitted.is_none() {
             self.finish_menu_write(tree, key, false);
@@ -2000,27 +2018,23 @@ impl BaseRuntime {
             return false;
         }
         use fret_core::behaviors::DismissReason;
-        let (id, reason) = match attempt.reason {
-            DismissReason::Escape => (id, ChangeReason::Escape),
-            DismissReason::Backdrop => (
-                self.top_menu(tree, id).unwrap_or(id),
-                ChangeReason::OutsidePress,
-            ),
-            DismissReason::Blur => (self.top_menu(tree, id).unwrap_or(id), ChangeReason::Blur),
-            DismissReason::Wheel => (id, ChangeReason::Wheel),
+        let id = match attempt.reason {
+            DismissReason::Backdrop | DismissReason::Blur => self.top_menu(tree, id).unwrap_or(id),
+            DismissReason::Escape | DismissReason::Wheel => id,
         };
-        if !self.controls[id].writable()
-            && !self.controls[id].port.is_secret(store)
-            && tree.has_node_event(attempt.root, &fret_core::EventKind::Dismiss)
-        {
-            if tree.resolve_dismiss_attempt(attempt, false) {
-                let _ = tree.trigger_for_seat(
-                    attempt.root,
-                    &fret_core::EventKind::Dismiss,
-                    attempt.source,
-                    attempt.seat,
-                );
-            }
+        let reason = ControlledOverlay::dismiss_reason(attempt.reason);
+        if !tree.is_current_dismiss_attempt(attempt) {
+            let _ = tree.resolve_dismiss_attempt(attempt, false);
+            return false;
+        }
+        if ControlledOverlay::can_delegate(&self.controls[id], store, tree, attempt.root) {
+            let _ = ControlledOverlay::delegate(
+                tree,
+                attempt.root,
+                attempt.seat,
+                attempt.source,
+                Some(attempt),
+            );
             return true;
         }
         if self
@@ -2269,7 +2283,7 @@ impl BaseRuntime {
                 })
             {
                 menu.hover = None;
-                return menu.hover_leave.is_some();
+                return menu.hover_leave.is_some() || menu.context_hold.is_some();
             }
             true
         });
@@ -2321,7 +2335,7 @@ impl BaseRuntime {
                     return true;
                 }
                 menu.hover = None;
-                return false;
+                return menu.hover_leave.is_some() || menu.context_hold.is_some();
             }
             true
         });
@@ -3255,7 +3269,7 @@ impl BaseRuntime {
         if menu.closing {
             return false;
         }
-        let _ = tree.retire_layer(content);
+        let _ = ControlledOverlay::retire(tree, content, false);
         menu.open.retire();
         if opening.context.is_none() {
             opening.context = tree

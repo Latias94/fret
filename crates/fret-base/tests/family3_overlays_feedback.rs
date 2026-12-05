@@ -164,7 +164,7 @@ template Main {
                 }
                 dialog &child {
                     key: "child"
-                    open: child_open
+                    open <=> child_open
                     button @part(trigger) {
                         value: "Child"
                     }
@@ -1531,7 +1531,7 @@ fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
         template Main {
             dialog &dialog {
                 key: "dialog"
-                open: shown
+                open <=> shown
                 box &panel @part(content) {
                     key: "panel"
                     class: "panel"
@@ -1755,4 +1755,34 @@ template Main {
     assert!(!scene.presented(tip));
     scene.pump(1);
     assert!(scene.presented(tip));
+}
+
+#[test]
+fn stationary_scroll_clears_tooltip_dwell_and_visible_hover() {
+    for shown in [false, true] {
+        let mut scene = Scene::new(
+            r#"@fret(1)
+template Main {
+    scroll_view {
+        key: "scroll"; width: 180px; height: 100px;
+        box {
+            height: 280px; flex-shrink: 0;
+            tooltip { key: "tip"; delay: 250ms;
+                box @part(trigger) { key: "trigger"; width: 100px; height: 32px; }
+                text("Help") @part(content)
+            }
+        }
+    }
+}
+"#,
+        );
+        let tip = scene.control("tip");
+        scene.hover("trigger");
+        scene.pump(if shown { 250 } else { 200 });
+        assert_eq!(scene.presented(tip), shown);
+        let scroll = scene.node("scroll");
+        assert!(scene.tree.set_scroll_offset(scroll, [0.0, 25.0]));
+        scene.pump(250);
+        assert!(!scene.presented(tip));
+    }
 }

@@ -1013,13 +1013,10 @@ fn rich_hover_layers_keep_kind_local_warmth_follow_cursor_and_preserve_a_safe_pa
             PlacementTarget::Point(next)
         );
 
-        ui.advance(499);
         let _ = ui.press(next);
         let _ = ui.release(next);
-        assert!(ui.open(tooltip));
-        ui.advance(1);
-        let _ = ui.press(next);
-        let _ = ui.release(next);
+        assert!(!ui.open(tooltip));
+        ui.advance(500);
         assert!(!ui.open(tooltip));
         ui.move_pointer([402.0, 320.0]);
         ui.advance(399);
@@ -1563,6 +1560,48 @@ fn alert_dialog_focuses_content_when_the_safe_action_cannot_take_focus() {
         assert_eq!(ui.tree.focused(), Some(ui.part(alert, "content")));
         ui.dispatch(key(KeyCode::Enter));
         assert!(ui.actions().is_empty());
+    }
+}
+
+#[test]
+fn alert_controller_and_authored_alert_role_honor_explicit_autofocus() {
+    for authored_role in [false, true] {
+        let mut ui = Harness::new(&SKINS[0]);
+        let mut source = QUARRY.replace(
+            "button &seal { key: \"seal\";",
+            "button &seal { key: \"seal\"; autofocus: true;",
+        );
+        if authored_role {
+            source = source
+                .replace("alert_dialog &warning", "dialog &warning")
+                .replace(
+                    "width: 120px\n                height: 72px",
+                    "role: \"alertdialog\"; width: 120px; height: 72px",
+                );
+        }
+        ui.runtime
+            .reload(
+                &mut ui.tree,
+                &mut ui.store,
+                &mut ui.mount,
+                parse_blueprint(&source).unwrap(),
+            )
+            .unwrap();
+        ui.layout();
+        let alert = ui.control("warning");
+        ui.activate(ui.part(alert, "trigger"));
+        let content = ui.part(alert, "content");
+        assert_eq!(
+            ui.tree.semantic_node(content).unwrap().role,
+            SemanticsRole::AlertDialog
+        );
+        assert_eq!(ui.tree.focused(), ui.tree.find_by_key(ui.root(), "seal"));
+        let layer = ui
+            .tree
+            .surface_layers(ui.mount.root())
+            .find(|layer| layer.root == content)
+            .unwrap();
+        assert!(!layer.dismiss_on_backdrop);
     }
 }
 

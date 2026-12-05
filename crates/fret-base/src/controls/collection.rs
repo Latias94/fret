@@ -1,3 +1,4 @@
+use super::layers::overlay::ControlledOverlay;
 use std::{iter::successors, ops::Range, sync::Arc};
 
 use fret_core::{
@@ -2158,7 +2159,7 @@ impl BaseRuntime {
         if embedded {
             tree.set_control_hidden(content, false);
             collection.open.set_presented(true);
-        } else if collection.open.present(tree, surface, layer).is_err() {
+        } else if !ControlledOverlay::present(&mut collection.open, tree, surface, layer) {
             collection.open.set_requested_open(false);
             return false;
         } else if !palette {
@@ -2223,21 +2224,20 @@ impl BaseRuntime {
         else {
             return false;
         };
-        if !accept {
+        if !accept || !tree.is_current_dismiss_attempt(attempt) {
             return tree.resolve_dismiss_attempt(attempt, false);
         }
         if collection.authored_open.is_some() {
-            if !tree.resolve_dismiss_attempt(attempt, false) {
-                return false;
+            if collection.open_proposal == Some((frame, false)) {
+                return tree.resolve_dismiss_attempt(attempt, false);
             }
-            if collection.open_proposal != Some((frame, false)) {
-                let _ = tree.trigger_for_seat(
-                    attempt.root,
-                    &fret_core::EventKind::Dismiss,
-                    attempt.source,
-                    attempt.seat,
-                );
-            }
+            let _ = ControlledOverlay::delegate(
+                tree,
+                attempt.root,
+                attempt.seat,
+                attempt.source,
+                Some(attempt),
+            );
             self.propose_collection_open(
                 tree,
                 owner.control,
@@ -2313,6 +2313,7 @@ impl BaseRuntime {
             .pending_text
             .take_if(|(pending, _, _)| *pending == key)
         {
+            collection.querying = false;
             collection.free_text = (free
                 && control.value_state.accepted.as_str() == Some(text.as_str()))
             .then_some(text);
@@ -2415,18 +2416,15 @@ impl BaseRuntime {
         collection.open_seat = open.then_some(seat);
         let value = UiValue::Bool(open);
         if let Some(binding) = collection.open_binding {
-            return tree.with_input_origin(surface, seat, |tree| {
-                tree.edit_bound_value(
-                    root,
-                    "open",
-                    fret_core::input::ValueEdit {
-                        mode: EditMode::Absolute(value),
-                        phase: fret_core::input::EditPhase::Commit,
-                        trigger: binding.commit,
-                        source_kind: source,
-                    },
-                )
-            });
+            return ControlledOverlay::request_bound_open(
+                tree,
+                root,
+                surface,
+                seat,
+                open,
+                source,
+                binding.commit,
+            );
         }
         collection
             .open_request
@@ -2934,6 +2932,26 @@ impl BaseRuntime {
         .then_some((option, index))
     }
 
+    pub(super) fn collection_enter_precedes_form(&self, input: &RoutedInput<'_>) -> bool {
+        !input.composing
+            && matches!(input.event, InputEvent::KeyDown { stroke, repeat: false }
+            if matches!(stroke.key, KeyCode::Enter | KeyCode::NumpadEnter) && !stroke.modifiers.shortcut())
+            && input
+                .before
+                .and_then(|node| self.target(input.tree, node))
+                .is_some_and(|(id, target)| {
+                    self.collection(id).is_some_and(|collection| {
+                        collection.editor_owner(&self.controls[id]) == Some(target)
+                            && collection.open.presented
+                            && collection.active.is_some()
+                            && (collection.kind == ControlKind::Autocomplete
+                                && collection.explicit_highlight
+                                || collection.kind == ControlKind::Combobox
+                                    && collection.editable())
+                    })
+                })
+    }
+
     pub(super) fn route_collection(&mut self, input: &mut RoutedInput<'_>) -> bool {
         let seat = input.event.seat();
         for focus in [input.before, input.tree.focused_for_seat(seat)]
@@ -2992,6 +3010,8 @@ impl BaseRuntime {
             collection.reveals.remove(&seat);
         }
         if let Some(scroll) = input.event.scroll_delta()
+            && !matches!(input.event, InputEvent::Wheel { modifiers, .. }
+                | InputEvent::TrackpadScroll { modifiers, .. } if modifiers.ctrl)
             && let Some((id, _)) = input
                 .target
                 .and_then(|target| self.target(input.tree, target))
@@ -3192,6 +3212,7 @@ impl BaseRuntime {
             .is_some_and(|collection| collection.open.presented);
         if editable
             && !modifiers.shortcut()
+            && !(palette && modifiers.shift)
             && !repeat
             && matches!(key, KeyCode::Enter | KeyCode::NumpadEnter)
         {
@@ -3277,7 +3298,13 @@ impl BaseRuntime {
                         collection.active
                     }
                 } else {
-                    collection.move_active(input.tree, key, seat)
+                    collection.move_active(input.tree, key, seat).or_else(|| {
+                        (collection.kind == ControlKind::Autocomplete
+                            && matches!(key, KeyCode::Arrow(_)))
+                        .then_some(collection.active)
+                        .flatten()
+                        .filter(|&index| collection.enabled_live(input.tree, index))
+                    })
                 };
                 if let Some(index) = next {
                     let anchor = (modifiers.shift && collection.multiple).then(|| {
@@ -3609,8 +3636,8 @@ impl BaseRuntime {
             && let Some(collection) = self.collection(id)
             && let Some(node) = collection.active_node(tree)
         {
-            if collection.reveal_after_layout
-                && let Some(content) = collection.content
+            if let Some(content) = collection.content
+                && (collection.reveal_after_layout || tree.has_pending_layer_reveal(content))
             {
                 tree.reveal_after_layout(content, node);
             } else {
@@ -3667,7 +3694,7 @@ impl Collection {
             if self.embedded {
                 tree.set_control_hidden(content, true);
             } else {
-                let _ = tree.retire_layer(content);
+                let _ = ControlledOverlay::retire(tree, content, false);
             }
             self.exiting = tree.pseudo_state(content).contains(P::EXITING);
         }

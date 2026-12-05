@@ -1,14 +1,18 @@
+#[path = "overlay.rs"]
+pub(super) mod overlay;
+
+use overlay::ControlledOverlay;
 use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
 
 use fret_core::{
-    ChangeSource, CommandContext, EditMode, EventKind, FocusMode, InputEvent, KeyCode, NodeId,
-    PointerButton, PointerId, PseudoState as P, SeatId, UiTree,
+    ChangeSource, CommandContext, EventKind, FocusMode, InputEvent, KeyCode, NodeId, PointerButton,
+    PointerId, PseudoState as P, SeatId, UiTree,
     behaviors::{
         Interaction, Layer, LayerKind, Placement, PlacementAdjustments, PlacementAlign,
-        PlacementSide, PlacementTarget, SpringState,
+        PlacementSide, PlacementSize, PlacementTarget, SpringState,
     },
     input::{ControlKeys, PointerCapture, SafeCorridor},
     semantics::{HasPopup, SemanticsFlags as Flags, SemanticsRole as Role},
@@ -25,8 +29,8 @@ use smol_str::SmolStr;
 use super::{BaseRuntime, RoutedInput, within};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
-    ControlState, DismissAttempt, DismissReason, EditKey, OverlayOpenState,
-    PartCardinality as Count, PartId, PortDelta, PortKind,
+    ControlState, DismissAttempt, EditKey, OverlayOpenState, PartCardinality as Count, PartId,
+    PortDelta, PortKind,
     controls::{Behavior, drag_number::scalar},
     projector::{Projection, activatable, activation},
     registry::{CONTENT, HANDLE, TRIGGER, project, schema_parts, value_ports},
@@ -148,9 +152,15 @@ const DIALOG_PROJECTIONS: &[crate::ProjectionSpec] = &[ROOT, BUTTON, DISMISS, DI
 pub(crate) const DIALOG: ControlSpec = overlay_spec(
     "dialog",
     ControlKind::Dialog,
-    &MODAL_PARTS,
-    &schema_parts(MODAL_PARTS),
-    DIALOG_PROJECTIONS,
+    &ALERT_PARTS,
+    &schema_parts(ALERT_PARTS),
+    &[
+        ROOT,
+        BUTTON,
+        DISMISS,
+        DIALOG_CONTENT,
+        project(Some(SAFE_ACTION), Role::Button, P::empty(), ATTRS),
+    ],
 );
 pub(crate) const ALERT_DIALOG: ControlSpec = overlay_spec(
     "alert_dialog",
@@ -243,6 +253,7 @@ struct Hover {
     pointer: Option<HoverPointer>,
     follow_point: Option<[f32; 2]>,
     focus: Option<SeatId>,
+    suppressed_focus: Option<(SeatId, u64)>,
     dwell: Option<Duration>,
     warm: Duration,
     shown_for: Duration,
@@ -254,6 +265,39 @@ struct Hover {
 impl Hover {
     fn interested(&self) -> bool {
         self.focus.is_some() || self.pointer.is_some_and(HoverPointer::holds)
+    }
+
+    fn reconcile_pointer(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+        trigger: NodeId,
+        content: NodeId,
+        passthrough: bool,
+    ) -> bool {
+        let Some(pointer) = &mut self.pointer else {
+            return false;
+        };
+        let hit = tree.pointer_hit_in(surface, pointer.id);
+        let on_trigger = hit.is_some_and(|hit| within(tree, hit, trigger));
+        let on_content = hit.is_some_and(|hit| within(tree, hit, content))
+            || passthrough
+                && pointer.on_content
+                && layer_live(tree, content)
+                && tree
+                    .overlay_anchor_bounds(surface, content)
+                    .is_some_and(|bounds| bounds.contains(pointer.point[0], pointer.point[1]));
+        let lost_trigger = pointer.on_trigger && !on_trigger;
+        let lost_content = pointer.on_content && !on_content;
+        if lost_trigger || lost_content {
+            pointer.on_trigger = on_trigger;
+            pointer.on_content = on_content;
+            pointer.corridor = None;
+            self.dwell = None;
+            self.follow_point = None;
+            self.pointer = (on_trigger || on_content).then_some(*pointer);
+        }
+        lost_trigger || lost_content
     }
 
     fn update_pointer(
@@ -311,25 +355,21 @@ impl Hover {
         });
         let corridor = if open && !on_trigger && !on_content {
             previous.and_then(|pointer| {
-                let bounds =
-                    input
-                        .tree
-                        .visual_bounds(if toward_trigger { trigger } else { content })?;
-                let side = (!toward_trigger)
-                    .then(|| {
-                        input
-                            .tree
-                            .layer_placement(content)
-                            .map(|placed| placed.side)
-                    })
-                    .flatten();
+                let anchor = input.tree.overlay_anchor_bounds(input.surface, trigger)?;
+                let popup = input.tree.overlay_anchor_bounds(input.surface, content)?;
+                let placed = input.tree.layer_placement(content)?.side;
+                let (bounds, side) = if toward_trigger {
+                    (anchor, opposite(placed))
+                } else {
+                    (popup, placed)
+                };
                 let mut corridor = pointer.corridor.or_else(|| {
                     (pointer.on_trigger || pointer.on_content)
                         .then(|| SafeCorridor::new(pointer.point))
                 })?;
-                corridor
-                    .advance(bounds, side, pointer.point, point)
-                    .then_some(corridor)
+                (corridor.advance(bounds, Some(side), pointer.point, point)
+                    || corridor.is_active() && in_hover_bridge(anchor, popup, placed, point))
+                .then_some(corridor)
             })
         } else {
             None
@@ -376,6 +416,7 @@ pub(crate) struct Layers {
     placement: Placement,
     dismiss_escape: bool,
     dismiss_backdrop: bool,
+    allow_alert_backdrop: bool,
     dismiss_blur: bool,
     dismiss_wheel: bool,
     sloppy_outside_press: bool,
@@ -445,6 +486,7 @@ impl Layers {
             placement: Placement::default(),
             dismiss_escape: true,
             dismiss_backdrop: false,
+            allow_alert_backdrop: false,
             dismiss_blur: false,
             dismiss_wheel: false,
             sloppy_outside_press: false,
@@ -494,14 +536,10 @@ impl Layers {
         self.placement.gap = positive("placement-gap", if self.modal() { 0.0 } else { 8.0 });
         self.placement.margin = positive("placement-margin", if self.modal() { 0.0 } else { 4.0 });
         self.dismiss_escape = flag("dismiss-on-escape", true);
-        self.dismiss_backdrop = if self.kind == ControlKind::AlertDialog {
-            flag("allow-alert-backdrop", false)
-        } else {
-            flag("dismiss-on-backdrop", !self.hover_kind())
-        };
+        self.allow_alert_backdrop = flag("allow-alert-backdrop", false);
+        self.dismiss_backdrop = flag("dismiss-on-backdrop", !self.hover_kind());
         self.dismiss_blur = !self.modal() && flag("dismiss-on-blur", true);
-        self.dismiss_wheel =
-            self.kind != ControlKind::AlertDialog && flag("dismiss-on-wheel", false);
+        self.dismiss_wheel = flag("dismiss-on-wheel", false);
         self.sloppy_outside_press = flag("sloppy-outside-press", false);
         self.interactive = self.kind != ControlKind::Tooltip || flag("interactive", false);
         self.delegate_open = flag("delegate-open", false);
@@ -541,6 +579,14 @@ impl Layers {
         )
     }
 
+    fn alert(&self, tree: &UiTree, content: NodeId) -> bool {
+        self.kind == ControlKind::AlertDialog
+            || self.kind == ControlKind::Dialog
+                && tree
+                    .authored_semantics(content)
+                    .is_some_and(|node| node.role == Role::AlertDialog)
+    }
+
     fn at_edge(&self) -> bool {
         matches!(self.kind, ControlKind::Sheet | ControlKind::Drawer)
     }
@@ -555,6 +601,15 @@ impl Layers {
             .map(|swipe| swipe.offset)
             .or_else(|| self.release.map(|swipe| swipe.offset))
             .or_else(|| self.recovery.map(|spring| spring.pos))
+    }
+
+    fn swipe_extent(&self, tree: &UiTree, content: NodeId) -> Option<f32> {
+        let bounds = tree.local_bounds(content)?;
+        let extent = match self.placement.side {
+            PlacementSide::Above | PlacementSide::Below => bounds.height,
+            PlacementSide::Left | PlacementSide::Right => bounds.width,
+        };
+        (extent > 0.0).then_some(extent)
     }
 
     fn recover_swipe(&mut self, tree: &UiTree, previous: Option<Swipe>) {
@@ -607,12 +662,7 @@ impl Layers {
                         PlacementSide::Left | PlacementSide::Right => PlacementAdjustments::SLIDE_X,
                     });
                 }
-                placement.side = match placement.side {
-                    PlacementSide::Above => PlacementSide::Below,
-                    PlacementSide::Below => PlacementSide::Above,
-                    PlacementSide::Left => PlacementSide::Right,
-                    PlacementSide::Right => PlacementSide::Left,
-                };
+                placement.side = opposite(placement.side);
                 placement.align = PlacementAlign::Center;
                 placement
                     .adjustments
@@ -628,26 +678,40 @@ impl Layers {
         } else {
             anchor.map_or(PlacementTarget::ViewportCenter, PlacementTarget::Anchor)
         };
+        let alert = self.alert(tree, content);
         Layer::new(content, kind).with(|layer| {
             layer.anchor = anchor;
             layer.placement_target = Some(target);
             layer.placement = Some(placement);
             layer.initial_focus = safe;
-            layer.initial_focus_or_root = self.kind == ControlKind::AlertDialog;
+            layer.initial_focus_or_root = alert;
             layer.occlude = self.interactive;
             layer.safe_corridor = self.kind == ControlKind::Popover;
             layer.managed_dismissal = true;
+            layer.click_through_dismiss = self.kind == ControlKind::Popover;
+            if self.kind == ControlKind::Popover {
+                layer.placement_size = PlacementSize::FIT_AVAILABLE_MAIN;
+            }
             layer.hide_when_detached = !self.modal() && anchor.is_some();
             layer.dismiss_on_escape = self.dismiss_escape;
-            layer.dismiss_on_backdrop = self.dismiss_backdrop;
+            layer.dismiss_on_backdrop = if alert {
+                self.allow_alert_backdrop
+            } else {
+                self.dismiss_backdrop
+            };
             layer.dismiss_on_blur = self.dismiss_blur;
-            layer.dismiss_on_wheel = self.dismiss_wheel;
+            layer.dismiss_on_wheel = !alert && self.dismiss_wheel;
             if self.sloppy_outside_press {
                 layer.outside_press = fret_core::behaviors::OutsidePressPolicy::Sloppy;
             }
             if self.modal() {
                 layer.scrim_color = self.scrim;
                 layer.backdrop_blur = self.scrim_blur;
+                if let Some(offset) = self.swipe_offset()
+                    && let Some(extent) = self.swipe_extent(tree, content)
+                {
+                    layer.scrim_opacity = 1.0 - (offset.abs() / extent).min(1.0);
+                }
             }
         })
     }
@@ -715,7 +779,12 @@ impl Layers {
                 next.semantics.actions =
                     activatable(!self.trigger_wrapper && (writable || self.delegate_open));
             } else if matches!(part, CLOSE | SAFE_ACTION) {
-                next.semantics.actions = activatable(writable && presented);
+                let delegated = tree.has_node_event(binding.node, &EventKind::Click)
+                    || self
+                        .content
+                        .is_some_and(|content| ControlledOverlay::has_delegate(tree, content));
+                next.semantics.actions = activatable(presented && (writable || delegated));
+                next.pseudo.set(P::DISABLED, !writable && !delegated);
             }
             let spec = if part == TRIGGER && self.trigger_wrapper {
                 &ControlSpec {
@@ -818,6 +887,7 @@ impl BaseRuntime {
         let key = control.edit_key();
         let issue = control.issue.is_some();
         let bound = matches!(control.port, crate::ValuePort::TwoWay { .. });
+        let writable = control.writable();
         let Behavior::Layers(layers) = &mut control.behavior else {
             return;
         };
@@ -862,6 +932,10 @@ impl BaseRuntime {
             }
             if !committed && let Some(release) = layers.release.take() {
                 layers.recover_swipe(tree, Some(release));
+            }
+            if issue && layers.hover_kind() && layers.hover.automatic && !layers.hover.interested()
+            {
+                layers.hover.close_attempted = true;
             }
             layers.pending_close = None;
         }
@@ -921,12 +995,26 @@ impl BaseRuntime {
                 _ => {}
             }
         }
+        let has_exit = !layers.modal()
+            || writable
+            || ControlledOverlay::has_delegate(tree, content) && layers.dismiss_escape
+            || control.parts.iter().any(|binding| {
+                matches!(binding.owner.part, CLOSE | SAFE_ACTION)
+                    && tree.has_node_event(binding.node, &EventKind::Click)
+            });
         if requested
+            && has_exit
             && available
             && !layers.retired
             && !layers.anchor_hidden
             && (layers.modal() || trigger.is_some())
         {
+            if !live && layers.release.is_some() {
+                let release = layers.release.take();
+                if tree.pseudo_state(content).contains(P::EXITING) {
+                    layers.recover_swipe(tree, release);
+                }
+            }
             let mut layer = layers.spec(tree, surface, content, trigger, safe);
             if layers.modal()
                 && layers.delegate_open
@@ -944,26 +1032,29 @@ impl BaseRuntime {
                 {
                     let _ = tree.close_layer(content);
                 }
-                let opened = tree.open_layer(surface, layer);
-                if opened.is_ok() {
+                let mut opening = OverlayOpenState {
+                    requested_open: true,
+                    presented: false,
+                };
+                if ControlledOverlay::present(&mut opening, tree, surface, layer) {
                     layers.opening_generation = Some(fret_core::TransactionId::allocate().0);
                     layers.trigger = trigger_identity;
                     if layers.hover_kind() {
                         layers.hover.shown_for = Duration::ZERO;
                         layers.hover.warm = Duration::ZERO;
                     }
-                } else if matches!(opened, Err(fret_core::TreeError::MountOverlayLimit(_))) {
-                    let _ = tree.park_layer(content);
                 }
             }
         } else {
-            let exiting = live && !requested && tree.retire_layer(content);
+            let exiting = live && !requested && ControlledOverlay::retire(tree, content, false);
             if !exiting && (live || !tree.layers().is_layer_root(content)) {
                 let _ = tree.park_layer(content);
             }
             layers.opening_generation = None;
             cancel_swipe(tree, &mut layers.swipe);
-            layers.release = None;
+            if !tree.pseudo_state(content).contains(P::EXITING) {
+                layers.release = None;
+            }
             layers.recovery = None;
         }
         let presented = layers.presented(tree);
@@ -987,7 +1078,12 @@ impl BaseRuntime {
                 .hover
                 .pointer
                 .is_some_and(|pointer| pointer.corridor.is_some_and(SafeCorridor::is_active))
-            || presented && layers.hover_kind() && layers.hover.shown_for < PATIENT_CLICK
+            || presented
+                && layers.hover_kind()
+                && (layers.hover.shown_for < PATIENT_CLICK
+                    || layers.hover.automatic
+                        && !layers.hover.interested()
+                        && !layers.hover.close_attempted)
             || !layers.hover.warm.is_zero();
         if moving {
             if self.timed.insert(tree, id, root) {
@@ -1072,6 +1168,30 @@ impl BaseRuntime {
     }
 
     pub(super) fn sync_overlay_anchors(&mut self, tree: &mut UiTree, surface: Option<NodeId>) {
+        for &id in &self.anchored_overlays {
+            let Some(control) = self.controls.get_mut(id) else {
+                continue;
+            };
+            let owner = tree.interaction_root(control.root);
+            let (Some(trigger), Some(content)) = (control.part(TRIGGER), control.part(CONTENT))
+            else {
+                continue;
+            };
+            if surface.is_none_or(|surface| surface == owner)
+                && let Behavior::Layers(layers) = &mut control.behavior
+                && layers.hover_kind()
+                && layers.hover.reconcile_pointer(
+                    tree,
+                    owner,
+                    trigger,
+                    content,
+                    !layers.interactive,
+                )
+                && self.timed.insert(tree, id, control.root)
+            {
+                tree.request_anim_frame(control.root);
+            }
+        }
         let changed: SmallVec<[ControlId; 4]> = self
             .anchored_overlays
             .iter()
@@ -1128,6 +1248,9 @@ impl BaseRuntime {
         source: ChangeSource,
     ) -> Option<EditKey> {
         let control = self.controls.get_mut(id)?;
+        let can_delegate = control
+            .part(CONTENT)
+            .is_some_and(|content| ControlledOverlay::can_delegate(control, store, tree, content));
         let Behavior::Layers(layers) = &mut control.behavior else {
             return None;
         };
@@ -1136,7 +1259,9 @@ impl BaseRuntime {
         }
         let open = match self.owners.get(&target)?.part {
             TRIGGER => {
-                if layers.delegate_open && !layers.requested_open {
+                if layers.kind == ControlKind::Tooltip
+                    || layers.delegate_open && !layers.requested_open
+                {
                     return None;
                 }
                 let pointer = matches!(
@@ -1162,9 +1287,9 @@ impl BaseRuntime {
             layers.hover.suppressed = false;
             layers.hover.automatic = false;
         }
-        if !open && layers.delegate_dismiss {
+        if !open && (layers.delegate_dismiss || can_delegate) {
             if let Some(content) = layers.content.filter(|&node| layer_live(tree, node)) {
-                let _ = tree.trigger_for_seat(content, &EventKind::Dismiss, source, seat);
+                let _ = ControlledOverlay::delegate(tree, content, seat, source, None);
             }
             return None;
         }
@@ -1200,19 +1325,18 @@ impl BaseRuntime {
         if layers.content != Some(attempt.root) {
             return false;
         }
-        let allowed = layers.presented(tree)
-            && (!layers.modal()
-                || top_modal(tree, attempt.surface, attempt.root) == Some(attempt.root))
-            && (layers.dismiss_backdrop || attempt.reason != DismissReason::Backdrop);
-        if allowed && layers.delegate_dismiss {
-            if tree.resolve_dismiss_attempt(attempt, false) {
-                let _ = tree.trigger_for_seat(
-                    attempt.root,
-                    &EventKind::Dismiss,
-                    attempt.source,
-                    attempt.seat,
-                );
-            }
+        let allowed = layers.presented(tree) && tree.is_current_dismiss_attempt(attempt);
+        if allowed
+            && (layers.delegate_dismiss
+                || ControlledOverlay::can_delegate(control, store, tree, attempt.root))
+        {
+            let _ = ControlledOverlay::delegate(
+                tree,
+                attempt.root,
+                attempt.seat,
+                attempt.source,
+                Some(attempt),
+            );
             return true;
         }
         if !allowed
@@ -1228,12 +1352,7 @@ impl BaseRuntime {
                         source: attempt.source,
                         open: false,
                         attempt: Some(attempt),
-                        reason: match attempt.reason {
-                            DismissReason::Backdrop => fret_core::ChangeReason::OutsidePress,
-                            DismissReason::Escape => fret_core::ChangeReason::Escape,
-                            DismissReason::Blur => fret_core::ChangeReason::Blur,
-                            DismissReason::Wheel => fret_core::ChangeReason::Wheel,
-                        },
+                        reason: ControlledOverlay::dismiss_reason(attempt.reason),
                     },
                 )
                 .is_none()
@@ -1250,8 +1369,7 @@ impl BaseRuntime {
         request: LayerWrite,
     ) -> Option<EditKey> {
         let control = self.controls.get(request.id)?;
-        if !control.writable()
-            || control.port.is_secret(store)
+        if !ControlledOverlay::can_propose(control, store)
             || tree
                 .semantic_flags(control.root)
                 .intersects(Flags::HIDDEN | Flags::DISABLED | Flags::READ_ONLY)
@@ -1276,10 +1394,7 @@ impl BaseRuntime {
         let control = &mut self.controls[request.id];
         let previous_source = control.source;
         let previous_reason = control.reason;
-        let draft = control.draft.as_mut()?;
-        draft.reason = request.reason;
-        draft.value = UiValue::Bool(request.open);
-        draft.mode = EditMode::Absolute(draft.value.clone());
+        ControlledOverlay::stage_open(control, request.open, request.reason);
         if let Behavior::Layers(layers) = &mut control.behavior {
             layers.pending_close =
                 layers
@@ -1427,7 +1542,11 @@ impl BaseRuntime {
                 );
                 if result.changed {
                     consumed |= result.consumed;
-                    if let Some(release) = result.release {
+                    if let Some(mut release) = result.release {
+                        if let Some(extent) = layers.swipe_extent(input.tree, content) {
+                            let limit = extent * 0.8;
+                            release.offset = release.offset.clamp(-limit, limit);
+                        }
                         layers.release = Some(release);
                     } else if layers.swipe.is_none() {
                         layers.recover_swipe(input.tree, previous);
@@ -1474,6 +1593,23 @@ impl BaseRuntime {
                     layer_live(input.tree, content),
                     layers.delay,
                 );
+                if !matches!(input.event, InputEvent::PointerMove { .. }) {
+                    hover.reconcile_pointer(
+                        input.tree,
+                        input.surface,
+                        trigger,
+                        content,
+                        !layers.interactive,
+                    );
+                }
+                let tooltip = layers.kind == ControlKind::Tooltip;
+                if tooltip && matches!(input.event, InputEvent::WindowFocus(true)) {
+                    hover.suppressed_focus = input
+                        .tree
+                        .focused_for_seat(seat)
+                        .filter(|&focus| within(input.tree, focus, trigger))
+                        .map(|_| (seat, input.tree.focus_revision_for_seat(seat)));
+                }
                 if matches!(input.event, InputEvent::WindowFocus(false)) {
                     hover.focus = None;
                 } else if !input.composing {
@@ -1483,7 +1619,39 @@ impl BaseRuntime {
                         trigger,
                         content,
                         layers.interactive && presented,
+                        tooltip,
+                        hover.suppressed_focus,
                     );
+                }
+                if tooltip
+                    && input
+                        .tree
+                        .input_activation()
+                        .is_some_and(|target| within(input.tree, target, trigger))
+                {
+                    hover.dwell = None;
+                    hover.suppressed = true;
+                    hover.suppressed_focus = hover
+                        .focus
+                        .map(|seat| (seat, input.tree.focus_revision_for_seat(seat)));
+                    if presented {
+                        let source = input.source();
+                        self.write_layer(
+                            input.tree,
+                            input.store,
+                            LayerWrite {
+                                id,
+                                target: trigger,
+                                surface: input.surface,
+                                seat,
+                                source,
+                                open: false,
+                                attempt: None,
+                                reason: fret_core::ChangeReason::TriggerToggle,
+                            },
+                        );
+                    }
+                    continue;
                 }
                 hover_ids.push((hover.interested(), id));
             } else if layers.kind == ControlKind::Popover
@@ -1503,11 +1671,12 @@ impl BaseRuntime {
                 })
             {
                 if layers.delegate_dismiss {
-                    consumed |= input.tree.trigger_for_seat(
+                    consumed |= ControlledOverlay::delegate(
+                        input.tree,
                         content,
-                        &EventKind::Dismiss,
-                        input.source(),
                         seat,
+                        input.source(),
+                        None,
                     );
                     continue;
                 }
@@ -1626,6 +1795,9 @@ impl BaseRuntime {
             }
         }
         if layers.hover_kind() {
+            if layers.kind == ControlKind::Tooltip {
+                tree.reconcile_active_pointer_hover();
+            }
             let presented = layers.presented(tree);
             let hover = &mut layers.hover;
             if presented {
@@ -1650,12 +1822,15 @@ impl BaseRuntime {
                     hover.pointer = None;
                     hover.follow_point = None;
                 }
+                hover.reconcile_pointer(tree, surface, trigger, content, !layers.interactive);
                 hover.focus = hover_focus(
                     tree,
                     surface,
                     trigger,
                     content,
                     layers.interactive && presented,
+                    layers.kind == ControlKind::Tooltip,
+                    hover.suppressed_focus,
                 );
             }
             self.drive_hover(tree, store, id, surface);
@@ -1810,50 +1985,7 @@ fn anchor_visible(tree: &UiTree, surface: NodeId, anchor: NodeId) -> bool {
     if tree.interaction_root(anchor) != surface || !tree.is_available(anchor) {
         return false;
     }
-    let Some(mut visible) = tree.visual_bounds(anchor) else {
-        return tree.local_bounds(anchor).is_none();
-    };
-    if let Some(viewport) = tree
-        .surface_mapping(surface)
-        .map(|mapping| {
-            let [width, height] = mapping.logical_size();
-            fret_render::Rect::new(0.0, 0.0, width, height)
-        })
-        .or_else(|| tree.placement_viewport(surface))
-    {
-        let Some(clipped) = visible.intersection(viewport) else {
-            return false;
-        };
-        visible = clipped;
-    }
-    let parent = |node| {
-        (node != surface && !tree.layers().is_layer_root(node))
-            .then(|| tree.parent(node))
-            .flatten()
-    };
-    for parent in std::iter::successors(parent(anchor), |&node| parent(node)) {
-        let axes = tree.clip_axes(parent);
-        if axes.into_iter().any(|axis| axis)
-            && let Some(mut bounds) = tree
-                .scroll_viewport_rect(parent)
-                .and_then(|rect| tree.world_homography(parent)?.bounds(rect))
-                .or_else(|| tree.visual_bounds(parent))
-        {
-            if !axes[0] {
-                bounds.x = visible.x;
-                bounds.width = visible.width;
-            }
-            if !axes[1] {
-                bounds.y = visible.y;
-                bounds.height = visible.height;
-            }
-            let Some(clipped) = visible.intersection(bounds) else {
-                return false;
-            };
-            visible = clipped;
-        }
-    }
-    true
+    tree.local_bounds(anchor).is_none() || tree.overlay_anchor_bounds(surface, anchor).is_some()
 }
 
 struct LayerWrite {
@@ -1873,16 +2005,60 @@ fn hover_focus(
     trigger: NodeId,
     content: NodeId,
     interactive: bool,
+    tooltip: bool,
+    suppressed_focus: Option<(SeatId, u64)>,
 ) -> Option<SeatId> {
     if !tree.window_has_focus(surface) {
         return None;
     }
     tree.focused_seats().find_map(|(seat, node)| {
-        (tree.focus_visible_for_seat(seat) && within(tree, node, trigger)
+        (tree.focus_visible_for_seat(seat)
+            && within(tree, node, trigger)
+            && (!tooltip
+                || tree.focus_cause_for_seat(seat)
+                    != Some(fret_core::behaviors::FocusCause::Restored)
+                    && suppressed_focus != Some((seat, tree.focus_revision_for_seat(seat))))
             || interactive && within(tree, node, content))
         .then_some(seat)
         .filter(|&seat| tree.can_interact_for_seat(surface, seat, node, Interaction::Focus))
     })
+}
+
+fn opposite(side: PlacementSide) -> PlacementSide {
+    match side {
+        PlacementSide::Above => PlacementSide::Below,
+        PlacementSide::Below => PlacementSide::Above,
+        PlacementSide::Left => PlacementSide::Right,
+        PlacementSide::Right => PlacementSide::Left,
+    }
+}
+
+fn in_hover_bridge(
+    anchor: fret_render::Rect,
+    popup: fret_render::Rect,
+    side: PlacementSide,
+    point: [f32; 2],
+) -> bool {
+    let (on_axis, cross) = match side {
+        PlacementSide::Above => (
+            popup.y + popup.height..=anchor.y,
+            anchor.x.min(popup.x)..=(anchor.x + anchor.width).max(popup.x + popup.width),
+        ),
+        PlacementSide::Below => (
+            anchor.y + anchor.height..=popup.y,
+            anchor.x.min(popup.x)..=(anchor.x + anchor.width).max(popup.x + popup.width),
+        ),
+        PlacementSide::Left => (
+            popup.x + popup.width..=anchor.x,
+            anchor.y.min(popup.y)..=(anchor.y + anchor.height).max(popup.y + popup.height),
+        ),
+        PlacementSide::Right => (
+            anchor.x + anchor.width..=popup.x,
+            anchor.y.min(popup.y)..=(anchor.y + anchor.height).max(popup.y + popup.height),
+        ),
+    };
+    let axis = usize::from(matches!(side, PlacementSide::Above | PlacementSide::Below));
+    on_axis.contains(&point[axis]) && cross.contains(&point[1 - axis])
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2000,6 +2176,7 @@ pub(super) fn route_swipe(
         } = *input.event
             && point.into_iter().all(f32::is_finite)
             && let Some(pressed) = input.target.filter(|&target| within(tree, target, owner))
+            && !tree.swipe_press_reserved(pressed, owner)
             && let Some(capture) = tree.pointer_capture(id)
             && capture.target == pressed
             && tree.pointer_press_count(id).is_some()
@@ -2156,7 +2333,7 @@ fn at_scroll_edge(
     ));
     let toward_start = matches!(direction, SwipeDirection::Right | SwipeDirection::Down);
     std::iter::successors(Some(pressed), |&node| tree.parent(node))
-        .take_while(|&node| node != owner)
+        .take_while(|&node| within(tree, node, owner))
         .all(|node| {
             let limit = tree.scroll_limit(node)[axis];
             let offset = tree.scroll_offset(node)[axis];

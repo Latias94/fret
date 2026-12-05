@@ -121,7 +121,7 @@ impl WheelGesture {
 
     fn continues_from(&self, point: [f32; 2], direction: Option<(usize, bool)>) -> bool {
         self.point
-            .is_none_or(|[x, y]| (point[0] - x).hypot(point[1] - y) <= 0.001)
+            .is_none_or(|[x, y]| (point[0] - x).hypot(point[1] - y) <= 2.0)
             && direction
                 .zip(self.direction)
                 .is_none_or(|(next, previous)| next == previous)
@@ -574,6 +574,11 @@ impl UiTree {
             WheelGesture::new(WheelSequence::Phased, self.input_time()),
         );
         released
+    }
+
+    /// Whether a reveal is queued for the layer's next layout pass.
+    pub fn has_pending_layer_reveal(&self, layer: NodeId) -> bool {
+        self.layout.pending_layer_reveals.contains_key(&layer)
     }
 
     pub(crate) fn wheel_tombstone(&self, root: NodeId, pointer: PointerId) -> Option<NodeId> {

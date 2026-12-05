@@ -409,6 +409,8 @@ records! {
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
         pub(super) mouse_press: Option<PhysicalPosition<f64>>,
         pub(super) trackpad: TrackpadHandoff,
+        #[cfg(target_os = "windows")]
+        pub(super) fractional_wheel: super::input::FractionalWheelTail,
         pub(super) caret_clock: CaretClock,
         ime: ImeCache,
         pub(super) pane_placement: Option<fret_dockspace::PanePlacement>,
@@ -449,6 +451,8 @@ impl NativeWindow {
                 semantic_flush: false,
                 modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
                 mouse_press: None, trackpad: TrackpadHandoff::default(),
+                #[cfg(target_os = "windows")]
+                fractional_wheel: super::input::FractionalWheelTail::default(),
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
                 pane_placement: None, dock_mapping: None, dock_escape: false,
                 ui_cursor: CursorIcon::Default,
@@ -968,6 +972,30 @@ pub(super) fn window_attributes(config: &HostConfig) -> WindowAttributes {
     attributes
 }
 
+#[cfg(target_os = "macos")]
+fn allow_fullscreen_auxiliary(window: &Window) {
+    use objc2_app_kit::{NSApplication, NSWindowCollectionBehavior};
+    use objc2_foundation::MainThreadMarker;
+
+    let (Some(main), Ok(handle)) = (MainThreadMarker::new(), window.window_handle()) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    let windows = NSApplication::sharedApplication(main).windows();
+    if let Some(native) = windows.iter().find(|native| {
+        native.contentView().is_some_and(|view| {
+            std::ptr::from_ref(&*view).cast_mut().cast() == handle.ns_view.as_ptr()
+        })
+    }) {
+        let mut behavior = native.collectionBehavior();
+        behavior.remove(NSWindowCollectionBehavior::FullScreenPrimary);
+        behavior.insert(NSWindowCollectionBehavior::FullScreenAuxiliary);
+        native.setCollectionBehavior(behavior);
+    }
+}
+
 impl HostSession {
     pub(super) fn open(
         &mut self,
@@ -999,7 +1027,15 @@ impl HostSession {
         mut options: WindowOptions,
     ) -> Result<NativeWindow, HostError> {
         options.transparent = attributes.transparent;
+        #[cfg(target_os = "macos")]
+        let auxiliary = !attributes.decorations
+            && !attributes.resizable
+            && attributes.window_level == winit::window::WindowLevel::AlwaysOnTop;
         let window = Arc::new(event_loop.create_window(attributes.with_theme(options.theme))?);
+        #[cfg(target_os = "macos")]
+        if auxiliary {
+            allow_fullscreen_auxiliary(&window);
+        }
         if options.theme.is_some() {
             window.set_theme(options.theme);
         }

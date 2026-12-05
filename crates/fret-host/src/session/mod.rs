@@ -830,6 +830,7 @@ records! {
         config: HostConfig, surfaces: Surfaces, windows: Windows, native: HashMap<WindowId, HostWindowId>,
         text: TextLayoutCache,
         dock: Option<Box<DockContainer>>, drag: MouseDrag, mouse_motion: MouseMotionBatch,
+        modal_lock_window_id: Option<HostWindowId>,
         documents: Vec<ActiveDocumentPane>, next_close: u64,
         deferred_pane_close: HashMap<u64, (ClosePlan, dockspace::runtime::close::DockspaceClosePlan)>,
         pane_close_during_exit: HashMap<u64, (ClosePlan, CloseDecision)>,
@@ -921,7 +922,7 @@ impl HostSession {
         ) -> Self = Self {
             config, surfaces: HashMap::from([(SurfaceId::ROOT, (primary.into(), KeepLifecycle::Keep))]),
             text: native_fonts(),
-            windows: HashMap::new(), native: HashMap::new(), dock: None,
+            windows: HashMap::new(), native: HashMap::new(), dock: None, modal_lock_window_id: None,
             drag: MouseDrag::default(), mouse_motion: MouseMotionBatch::default(),
             documents: Vec::new(), next_close: 0, deferred_pane_close: HashMap::new(),
             pane_close_during_exit: HashMap::new(),
