@@ -3538,7 +3538,7 @@ impl BaseRuntime {
             .collection(id)
             .and_then(|collection| collection.editor_owner(&self.controls[id]));
         let collection = self.collection_mut(id).expect("attached collection");
-        let mut previous = std::mem::take(&mut collection.rows);
+        let previous = std::mem::take(&mut collection.rows);
         collection.rows.reserve(window.len());
         for (key, index, _) in window {
             if let Some(mount) = pool.row_mount(&key) {
@@ -3552,7 +3552,6 @@ impl BaseRuntime {
                     index,
                     ..Default::default()
                 });
-                previous.retain(|row| row.node != node);
             }
         }
         let owner = PartOwner {
@@ -3560,10 +3559,11 @@ impl BaseRuntime {
             part: OPTION,
         };
         let active: SmallVec<[NodeId; 32]> = collection.rows.iter().map(|row| row.node).collect();
+        let live: rustc_hash::FxHashSet<_> = active.iter().copied().collect();
         collection.index_rows();
         let mut seats: SmallVec<[_; 2]> = collection.reveals.keys().copied().collect();
         seats.sort_unstable();
-        for row in previous {
+        for row in previous.into_iter().filter(|row| !live.contains(&row.node)) {
             tree.clear_logical_focus_item(row.node);
             self.owners.remove(&row.node);
             tree.set_control_pointer_focus(row.node, None);

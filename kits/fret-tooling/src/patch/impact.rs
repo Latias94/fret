@@ -56,11 +56,20 @@ pub struct AbiChange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PrivacyChange {
+    pub path: String,
+    pub change: Change<Option<bool>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PatchImpactReport {
     pub survivors: Vec<ReloadSurvivor>,
     pub entering: Vec<NodeId>,
     pub cascade: Vec<CascadeChange>,
     pub bindgen_abi: Vec<AbiChange>,
+    /// Changes in effective path redaction, without exposing path values.
+    pub privacy: Vec<PrivacyChange>,
+    pub privacy_generation: Change<u64>,
     /// Present when a restricted preview's GPU reservation changes.
     pub gpu_quota: Option<Change<GpuAdmissionBudget>>,
 }
@@ -135,6 +144,8 @@ pub fn preview_patch_impact(
     let cascade_before = cascade(&mount, &tree, &store, &mounted.source_snapshots);
     let abi_before = bindgen(mount.module()).map_err(PatchError::Conflict)?;
     let gpu_before = mount.gpu_admission_budget();
+    let privacy_before = privacy(&store);
+    let generation_before = store.privacy_generation();
 
     patch_blueprint(&mut tree, &mut store, &mut mount, candidate)
         .map_err(|error| PatchError::Conflict(error.to_string()))?;
@@ -163,11 +174,25 @@ pub fn preview_patch_impact(
         bindgen_abi: diff(abi_before, abi_after)
             .map(|(symbol, change)| AbiChange { symbol, change })
             .collect(),
+        privacy: diff(privacy_before, privacy(&store))
+            .map(|(path, change)| PrivacyChange { path, change })
+            .collect(),
+        privacy_generation: Change {
+            before: generation_before,
+            after: store.privacy_generation(),
+        },
         gpu_quota: (restricted && gpu_before != gpu_after).then_some(Change {
             before: gpu_before,
             after: gpu_after,
         }),
     })
+}
+
+fn privacy(store: &DataStore) -> BTreeMap<String, bool> {
+    store
+        .inspect_paths(usize::MAX)
+        .map(|(path, name, _)| (name.to_owned(), store.is_diagnostic_redacted(path)))
+        .collect()
 }
 
 fn projection_identity(

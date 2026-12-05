@@ -224,30 +224,30 @@ fn injected_library_role_validates_effective_public_layers() {
 #[test]
 fn library_role_survives_provider_composition_and_checks_barrel_exports() {
     let mut roots = PackageRoots::new();
-    roots.insert_library("@library").unwrap();
+    roots.insert_library("@library/ui").unwrap();
     let primary = catalog(
         PackageRoots::new(),
         &[(
-            "@app/override.fret",
+            "@app/ui/override.fret",
             "@fret(1)\nexport style layer overrides (.x) { opacity: 0.5; }\n",
         )],
     );
     let fallback = catalog(
         roots,
         &[(
-            "@library/index.fret",
-            "@fret(1)\nexport import \"@app/override.fret\"\n",
+            "@library/ui/index.fret",
+            "@fret(1)\nexport import \"@app/ui/override.fret\"\n",
         )],
     );
     let mut provider = CompositeAssetProvider::new(primary, fallback).unwrap();
     let error = load_blueprint(
         &mut provider,
-        &AssetUri::new("@library/index.fret").unwrap(),
+        &AssetUri::new("@library/ui/index.fret").unwrap(),
     )
     .unwrap_err();
     assert!(error.message.contains("`overrides`"));
     assert_eq!(
         error.diagnostics[0].uri.as_deref(),
-        Some("@app/override.fret")
+        Some("@app/ui/override.fret")
     );
 }

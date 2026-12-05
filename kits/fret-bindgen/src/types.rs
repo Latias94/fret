@@ -49,6 +49,7 @@ impl<'a> Codecs<'a> {
     pub fn new(graph: &'a TypeGraph, edition: RustEdition) -> Self {
         let used_names = [
             "Action",
+            "ActionRef",
             "Actions",
             "Assets",
             "Bindings",
@@ -126,6 +127,11 @@ impl<'a> Codecs<'a> {
         }
         let (rust, encode, decode) = match self.get(id).clone() {
             Type::Scalar(_, kind) => self.scalar(kind),
+            Type::NodeRef => {
+                return Err(fret_data::BlueprintError::new(
+                    Default::default(), "NodeRef has no generic Rust wire codec"
+                ).into());
+            }
             Type::Value => {
                 self.dynamic = true;
                 (
@@ -138,18 +144,18 @@ impl<'a> Codecs<'a> {
                 "::fret_data::ValueKey".to_owned(),
                 format!(
                     "match value {{
-                    ::fret_data::ValueKey::Str(value) => Some({VALUE}::Str(value)),
-                    ::fret_data::ValueKey::I64(value) => Some({VALUE}::I64(value)),
-                    ::fret_data::ValueKey::U64(value) => Some({VALUE}::U64(value)),
-                    _ => None,
+                    ::fret_data::ValueKey::Str(value) => ::core::option::Option::Some({VALUE}::Str(value)),
+                    ::fret_data::ValueKey::I64(value) => ::core::option::Option::Some({VALUE}::I64(value)),
+                    ::fret_data::ValueKey::U64(value) => ::core::option::Option::Some({VALUE}::U64(value)),
+                    _ => ::core::option::Option::None,
                 }}"
                 ),
                 format!(
                     "match value {{
-                    {VALUE}::Str(value) => Some(::fret_data::ValueKey::Str(value.clone())),
-                    {VALUE}::I64(value) => Some(::fret_data::ValueKey::I64(*value)),
-                    {VALUE}::U64(value) => Some(::fret_data::ValueKey::U64(*value)),
-                    _ => None,
+                    {VALUE}::Str(value) => ::core::option::Option::Some(::fret_data::ValueKey::Str(value.clone())),
+                    {VALUE}::I64(value) => ::core::option::Option::Some(::fret_data::ValueKey::I64(*value)),
+                    {VALUE}::U64(value) => ::core::option::Option::Some(::fret_data::ValueKey::U64(*value)),
+                    _ => ::core::option::Option::None,
                 }}"
                 ),
             ),
@@ -158,7 +164,7 @@ impl<'a> Codecs<'a> {
                 (
                     format!("::std::vec::Vec<{}>", item.rust),
                     format!(
-                        "let items: ::std::vec::Vec<_> = value.into_iter().map({}).collect::<Option<_>>()?;\nSome({VALUE}::List(items.into()))",
+                        "let items: ::std::vec::Vec<_> = value.into_iter().map({}).collect::<{OPTION}<_>>()?;\n{OPTION}::Some({VALUE}::List(items.into()))",
                         item.encode()
                     ),
                     format!("value.as_list()?.iter().map({}).collect()", item.decode()),
@@ -169,11 +175,11 @@ impl<'a> Codecs<'a> {
                 (
                     format!("::std::collections::BTreeMap<{KEY}, {}>", item.rust),
                     format!(
-                        "let fields: ::fret_data::value::UiObject = value.into_iter().map(|(key, value)| {{\n    if key == \"$u64\" {{ return None; }}\n    Some((key, {}(value)?))\n}}).collect::<Option<_>>()?;\nSome({VALUE}::Object(fields.into()))",
+                        "let fields: ::fret_data::value::UiObject = value.into_iter().map(|(key, value)| {{\n    if key == \"$u64\" {{ return {OPTION}::None; }}\n    {OPTION}::Some((key, {}(value)?))\n}}).collect::<{OPTION}<_>>()?;\n{OPTION}::Some({VALUE}::Object(fields.into()))",
                         item.encode()
                     ),
                     format!(
-                        "value.as_object()?.iter().map(|(key, value)| {{\n    if key == \"$u64\" {{ return None; }}\n    Some((key.clone(), {}(value)?))\n}}).collect()",
+                        "value.as_object()?.iter().map(|(key, value)| {{\n    if key == \"$u64\" {{ return ::core::option::Option::None; }}\n    ::core::option::Option::Some((key.clone(), {}(value)?))\n}}).collect()",
                         item.decode()
                     ),
                 )
@@ -183,16 +189,23 @@ impl<'a> Codecs<'a> {
                 (
                     format!("{OPTION}<{}>", inner.rust),
                     format!(
-                        "match value {{\n    Some(value) => {}(value).filter(|value| value != &{VALUE}::Null),\n    None => Some({VALUE}::Null),\n}}",
+                        "match value {{\n    ::core::option::Option::Some(value) => {}(value).filter(|value| value != &{VALUE}::Null),\n    ::core::option::Option::None => ::core::option::Option::Some({VALUE}::Null),\n}}",
                         inner.encode()
                     ),
                     format!(
-                        "match value {{\n    {VALUE}::Null => Some(None),\n    value => {}(value).map(Some),\n}}",
+                        "match value {{\n    {VALUE}::Null => ::core::option::Option::Some(::core::option::Option::None),\n    value => {}(value).map(::core::option::Option::Some),\n}}",
                         inner.decode()
                     ),
                 )
             }
-            Type::Action(_) => scalar(ValueKind::Str),
+            Type::Action(payload) => {
+                let ty = payload.map(|id| self.codec(id)).transpose()?;
+                (
+                    format!("ActionRef<{}>", ty.as_ref().map_or("()", |ty| ty.rust.as_str())),
+                    format!("{OPTION}::Some({VALUE}::Str(value.name))"),
+                    format!("{OPTION}::Some(ActionRef::new(value.as_str()?.into()))"),
+                )
+            }
             Type::Union(names) => {
                 let labels = names
                     .iter()
@@ -254,6 +267,8 @@ impl<'a> Codecs<'a> {
             Type::Map(inner) => format!("Map<{}>", self.codecs[inner].signature),
             Type::Nullable(inner) => format!("{}?", self.codecs[inner].signature),
             Type::Consensus(inner) => format!("Consensus<{}>", self.codecs[inner].signature),
+            Type::Action(Some(inner)) => format!("Action<{}>", self.codecs[inner].signature),
+            Type::Action(None) => "Action".to_owned(),
             Type::Union(labels) => format!("{labels:?} ({rust})"),
             Type::Nominal(_) => rust.to_owned(),
             _ => rust.to_owned(),
@@ -268,6 +283,13 @@ impl<'a> Codecs<'a> {
     }
 
     pub fn finish(mut self) -> String {
+        if self
+            .codecs
+            .keys()
+            .any(|&id| matches!(self.get(id), Type::Action(_)))
+        {
+            self.code.push_str(ACTION_REF);
+        }
         if self.dynamic {
             self.code.push_str(DYNAMIC);
         }
@@ -286,7 +308,9 @@ impl<'a> Codecs<'a> {
                 format!(
                     "let value = {encode}?;\nfret_valid_wire_value(&value, 0).then_some(value)"
                 ),
-                format!("if !fret_valid_wire_value(value, 0) {{ return None; }}\n{decode}"),
+                format!(
+                    "if !fret_valid_wire_value(value, 0) {{ return ::core::option::Option::None; }}\n{decode}"
+                ),
             );
         }
         scalar(kind)
@@ -342,7 +366,7 @@ impl<'a> Codecs<'a> {
                         let _ = writeln!(self.code, "    {variant}({}),", payload.rust);
                         let _ = writeln!(
                             encode,
-                            "    {rust}::{variant}(value) => Some({VALUE}::Object(::std::collections::BTreeMap::from([({name:?}.into(), {}(value)?)]).into())),",
+                            "    {rust}::{variant}(value) => ::core::option::Option::Some({VALUE}::Object(::std::collections::BTreeMap::from([({name:?}.into(), {}(value)?)]).into())),",
                             payload.encode()
                         );
                         let _ = writeln!(
@@ -354,27 +378,30 @@ impl<'a> Codecs<'a> {
                         let _ = writeln!(self.code, "    {variant},");
                         let _ = writeln!(
                             encode,
-                            "    {rust}::{variant} => Some({VALUE}::from({name:?})),"
+                            "    {rust}::{variant} => ::core::option::Option::Some({VALUE}::from({name:?})),"
                         );
-                        let _ = writeln!(strings, "        {name:?} => Some({rust}::{variant}),");
+                        let _ = writeln!(
+                            strings,
+                            "        {name:?} => ::core::option::Option::Some({rust}::{variant}),"
+                        );
                     }
                 }
                 let mut decode = String::from("match value {\n");
                 if !strings.is_empty() {
                     let _ = write!(
                         decode,
-                        "    {VALUE}::Str(name) => match name.as_ref() {{\n{strings}        _ => None,\n    }},\n"
+                        "    {VALUE}::Str(name) => match name.as_ref() {{\n{strings}        _ => ::core::option::Option::None,\n    }},\n"
                     );
                 }
                 if !objects.is_empty() {
                     let _ = write!(
                         decode,
-                        "    {VALUE}::Object(fields) if fields.len() == 1 => {{\n        let (name, value) = fields.first_key_value()?;\n        match name.as_str() {{\n{objects}            _ => None,\n        }}\n    }},\n"
+                        "    {VALUE}::Object(fields) if fields.len() == 1 => {{\n        let (name, value) = fields.first_key_value()?;\n        match name.as_str() {{\n{objects}            _ => ::core::option::Option::None,\n        }}\n    }},\n"
                     );
                 }
                 self.code.push_str("}\n");
                 encode.push('}');
-                decode.push_str("    _ => None,\n}");
+                decode.push_str("    _ => ::core::option::Option::None,\n}");
                 self.type_signatures.insert(source, signature);
                 Ok((rust, encode, decode))
             }
@@ -394,7 +421,9 @@ impl<'a> Codecs<'a> {
                 );
                 let mut decode = String::from("let fields = value.as_object()?;\n");
                 if fields.is_empty() {
-                    decode.push_str("if !fields.is_empty() { return None; }\n");
+                    decode.push_str(
+                        "if !fields.is_empty() { return ::core::option::Option::None; }\n",
+                    );
                 } else {
                     let names = fields
                         .iter()
@@ -403,10 +432,10 @@ impl<'a> Codecs<'a> {
                         .join(" | ");
                     let _ = writeln!(
                         decode,
-                        "if fields.keys().any(|key| !matches!(key.as_str(), {names})) {{ return None; }}"
+                        "if fields.keys().any(|key| !matches!(key.as_str(), {names})) {{ return ::core::option::Option::None; }}"
                     );
                 }
-                let _ = writeln!(decode, "Some({rust} {{");
+                let _ = writeln!(decode, "::core::option::Option::Some({rust} {{");
                 let mut signature = format!("struct {rust}");
                 self.declare("struct", &rust);
                 for (name, field, codec, required) in fields {
@@ -428,17 +457,54 @@ impl<'a> Codecs<'a> {
                         let _ = writeln!(self.code, "    pub {field}: {OPTION}<{ty}>,");
                         let _ = writeln!(
                             encode,
-                            "if let Some(value) = value.{field} {{\n    fields.insert({name:?}.into(), {encoder}(value)?);\n}}"
+                            "if let ::core::option::Option::Some(value) = value.{field} {{\n    fields.insert({name:?}.into(), {encoder}(value)?);\n}}"
                         );
                         let _ = writeln!(
                             decode,
-                            "    {field}: match fields.get({name:?}) {{\n        Some(value) => Some({decoder}(value)?),\n        None => None,\n    }},"
+                            "    {field}: match fields.get({name:?}) {{\n        ::core::option::Option::Some(value) => ::core::option::Option::Some({decoder}(value)?),\n        ::core::option::Option::None => ::core::option::Option::None,\n    }},"
                         );
                     }
                 }
                 self.code.push_str("}\n");
-                let _ = write!(encode, "Some({VALUE}::Object(fields.into()))");
+                let _ = write!(
+                    encode,
+                    "::core::option::Option::Some({VALUE}::Object(fields.into()))"
+                );
                 decode.push_str("})");
+                self.type_signatures.insert(source, signature);
+                Ok((rust, encode, decode))
+            }
+            Members::Tagged(tag, cases) => {
+                let mut used = Default::default();
+                let mut encode = String::from("match value {\n");
+                let mut decode = format!("match value.as_object()?.get({tag:?})?.as_str()? {{\n");
+                let mut signature = format!("tagged {rust} {tag:?}");
+                let cases = cases
+                    .into_iter()
+                    .map(|(name, id)| {
+                        let variant = pascal_case(&name);
+                        unique(&mut used, "enum variant", &name, &variant)?;
+                        Ok((name, variant, self.codec(id)?))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                self.declare("enum", &rust);
+                for (name, variant, payload) in cases {
+                    let _ = writeln!(self.code, "    {variant}({}),", payload.rust);
+                    let _ = write!(signature, " {name:?}={variant}({})", payload.signature);
+                    let _ = writeln!(
+                        encode,
+                        "    {rust}::{variant}(record) => {}(record).filter(|value| value.as_object().and_then(|fields| fields.get({tag:?})).and_then({VALUE}::as_str) == {OPTION}::Some({name:?})),",
+                        payload.encode()
+                    );
+                    let _ = writeln!(
+                        decode,
+                        "    {name:?} => {}(value).map({rust}::{variant}),",
+                        payload.decode()
+                    );
+                }
+                self.code.push_str("}\n");
+                encode.push('}');
+                let _ = write!(decode, "    _ => {OPTION}::None,\n}}");
                 self.type_signatures.insert(source, signature);
                 Ok((rust, encode, decode))
             }
@@ -460,32 +526,46 @@ impl<'a> Codecs<'a> {
             format!("match value {{
     Consensus::Same(value) => {{
         let value = {}(value)?;
-        if value == {VALUE}::Null {{ return None; }}
-        Some({VALUE}::Object(::std::collections::BTreeMap::from([(\"Same\".into(), value)]).into()))
+        if value == {VALUE}::Null {{ return ::core::option::Option::None; }}
+        ::core::option::Option::Some({VALUE}::Object(::std::collections::BTreeMap::from([(\"Same\".into(), value)]).into()))
     }}
-    Consensus::SameNull => Some({VALUE}::from(\"SameNull\")),
-    Consensus::Mixed => Some({VALUE}::from(\"Mixed\")),
-    Consensus::Unavailable(reason) => Some({VALUE}::Object(::std::collections::BTreeMap::from([(\"Unavailable\".into(), {VALUE}::Str(reason))]).into())),
+    Consensus::SameNull => ::core::option::Option::Some({VALUE}::from(\"SameNull\")),
+    Consensus::Mixed => ::core::option::Option::Some({VALUE}::from(\"Mixed\")),
+    Consensus::Unavailable(reason) => ::core::option::Option::Some({VALUE}::Object(::std::collections::BTreeMap::from([(\"Unavailable\".into(), {VALUE}::Str(reason))]).into())),
 }}", inner.encode()),
             format!("match value {{
     {VALUE}::Str(name) => match name.as_ref() {{
-        \"SameNull\" => Some(Consensus::SameNull),
-        \"Mixed\" => Some(Consensus::Mixed),
-        _ => None,
+        \"SameNull\" => ::core::option::Option::Some(Consensus::SameNull),
+        \"Mixed\" => ::core::option::Option::Some(Consensus::Mixed),
+        _ => ::core::option::Option::None,
     }},
     {VALUE}::Object(fields) if fields.len() == 1 => {{
         let (name, value) = fields.first_key_value()?;
         match name.as_str() {{
             \"Same\" if value != &{VALUE}::Null => {}(value).map(Consensus::Same),
-            \"Unavailable\" => Some(Consensus::Unavailable(value.as_str()?.into())),
-            _ => None,
+            \"Unavailable\" => ::core::option::Option::Some(Consensus::Unavailable(value.as_str()?.into())),
+            _ => ::core::option::Option::None,
         }}
     }}
-    _ => None,
+    _ => ::core::option::Option::None,
 }}", inner.decode()),
         ))
     }
 }
+
+const ACTION_REF: &str = r#"
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRef<T> {
+    pub name: ::std::sync::Arc<::core::primitive::str>,
+    payload: ::core::marker::PhantomData<fn(T)>,
+}
+
+impl<T> ActionRef<T> {
+    pub fn new(name: ::std::sync::Arc<::core::primitive::str>) -> Self {
+        Self { name, payload: ::core::marker::PhantomData }
+    }
+}
+"#;
 
 pub(super) fn scalar_rust(kind: ValueKind) -> &'static str {
     match kind {
@@ -513,12 +593,14 @@ fn scalar(kind: ValueKind) -> (String, String, String) {
         ValueKind::F64 => (
             format!("value.is_finite().then_some({VALUE}::F64(value))"),
             format!(
-                "match value {{\n    {VALUE}::F64(value) if value.is_finite() => Some(*value),\n    {VALUE}::I64(value) if value.unsigned_abs() <= 1 << 53 => Some(*value as f64),\n    _ => None,\n}}"
+                "match value {{\n    {VALUE}::F64(value) if value.is_finite() => ::core::option::Option::Some(*value),\n    {VALUE}::I64(value) if value.unsigned_abs() <= 1 << 53 => ::core::option::Option::Some(*value as f64),\n    _ => ::core::option::Option::None,\n}}"
             ),
         ),
         ValueKind::Length => (
             format!("let value = {codec}::encode(value)?;\nvalue.length().map(|_| value)"),
-            format!("if matches!(value, {VALUE}::Length(_)) {{ value.length() }} else {{ None }}"),
+            format!(
+                "if matches!(value, {VALUE}::Length(_)) {{ value.length() }} else {{ ::core::option::Option::None }}"
+            ),
         ),
         ValueKind::Vec2 | ValueKind::Vec3 | ValueKind::Vec4 | ValueKind::Color => {
             let channels = if kind == ValueKind::Color {
@@ -528,7 +610,9 @@ fn scalar(kind: ValueKind) -> (String, String, String) {
             };
             let finite = format!("{channels}.iter().all(|channel| channel.is_finite())");
             (
-                format!("if !{finite} {{ return None; }}\n{codec}::encode(value)"),
+                format!(
+                    "if !{finite} {{ return ::core::option::Option::None; }}\n{codec}::encode(value)"
+                ),
                 format!("let value = {codec}::decode(value)?;\n{finite}.then_some(value)"),
             )
         }

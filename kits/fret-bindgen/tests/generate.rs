@@ -674,7 +674,7 @@ template Other {
 
 #[test]
 fn provider_resolves_package_imports_and_waits_for_pending_assets() {
-    const ROOT: &str = "@fret(1)\n\nimport \"@kit/widget.fret\" as widgets\nimport \"@kit/widget.fret\" as other\n";
+    const ROOT: &str = "@fret(1)\n\nimport \"@kit/assets/widget.fret\" as widgets\nimport \"@kit/assets/widget.fret\" as other\n";
     struct Provider {
         pending: bool,
     }
@@ -682,11 +682,11 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
         fn fetch(&mut self, uri: &str) -> AssetStatus {
             let source = match uri {
                 "root.fret" => ROOT,
-                "@kit/widget.fret" if self.pending => return AssetStatus::Pending,
-                "@kit/widget.fret" => {
+                "@kit/assets/widget.fret" if self.pending => return AssetStatus::Pending,
+                "@kit/assets/widget.fret" => {
                     "@fret(1)\n\nimport \"parts/common.fret\"\nextern host_ready: Bool = \"host.ready\"\nstate open: Bool = false\naction kit_open() = \"kit.open\"\n"
                 }
-                "@kit/parts/common.fret" => "@fret(1)\n\ntheme dark {\n}\n",
+                "@kit/assets/parts/common.fret" => "@fret(1)\n\ntheme dark {\n}\n",
                 _ => return AssetStatus::NotFound,
             };
             AssetStatus::Ready {
@@ -734,6 +734,10 @@ fn provider_resolves_package_imports_and_waits_for_pending_assets() {
             .iter()
             .map(AssetUri::as_str)
             .collect::<Vec<_>>(),
-        ["@kit/parts/common.fret", "@kit/widget.fret", "root.fret"]
+        [
+            "@kit/assets/parts/common.fret",
+            "@kit/assets/widget.fret",
+            "root.fret"
+        ]
     );
 }

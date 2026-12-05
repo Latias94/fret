@@ -4,6 +4,7 @@ use fret_core::{NodeId, TreeId, UiAction, UiTree, value::VectorChannel};
 use fret_data::{
     DataStore, PathPrivacy, UiValue, ValueKind,
     patch::{CustomTagSpec, MountedBlueprint},
+    reflect::FieldKind,
     schema::{
         FieldDescriptor, OutputDescriptor, OutputOwner, OutputUse, OutputVisibility, PartSpec,
         PortDescriptor, PortPhase, PropSpec, PropType, PublicCardinality, PublicPartDescriptor,
@@ -85,6 +86,7 @@ fn descriptor() -> TagDescriptor {
                 ("id", "RowKey", false),
                 ("label", "String", false),
                 ("channels", "List<InspectorChannel>", false),
+                ("scalar", "InspectorScalar", false),
             ],
         ),
         record(
@@ -99,8 +101,23 @@ fn descriptor() -> TagDescriptor {
             ],
         ),
         record(
+            "InspectorScalar",
+            [
+                ("id", "RowKey", false),
+                ("kind", "String", false),
+                ("number", "Consensus<Number>", false),
+                ("boolean", "Consensus<Bool>", false),
+                ("text", "Consensus<String>", false),
+                ("choices", "List<InspectorChoice>", false),
+                ("editable", "Bool", false),
+                ("driven", "Bool", false),
+                ("read_only_reason", "String", true),
+            ],
+        ),
+        record("InspectorChoice", [("id", "String", false)]),
+        record(
             "InspectorEditRequest",
-            [("channel", "RowKey", false), ("value", "Number", false)],
+            [("channel", "RowKey", false), ("value", "Value", false)],
         ),
     ];
     descriptor
@@ -162,7 +179,7 @@ impl InspectorModel {
 #[derive(Debug)]
 struct ChannelRoute {
     path: SmolStr,
-    channel: VectorChannel,
+    channel: Option<VectorChannel>,
     generation: (u64, u64),
 }
 
@@ -304,16 +321,22 @@ impl ModelInspectorParts {
             .and_then(UiValue::as_object)
             .filter(|fields| fields.len() == 2);
         let route = request.and_then(|fields| self.routes.get(fields.get("channel")?.as_str()?));
-        let value = request
-            .and_then(|fields| fields.get("value"))
-            .and_then(finite_number);
+        let value = request.and_then(|fields| fields.get("value"));
         let (Some(route), Some(value)) = (route, value) else {
             return InspectorAction::Handled;
         };
         if controller.row_generation(&route.path) != route.generation {
             return InspectorAction::Handled;
         }
-        match controller.apply_channel_request(&route.path, route.channel, value, sink) {
+        let value = if route.channel.is_some() {
+            let Some(value) = finite_number(value) else {
+                return InspectorAction::Handled;
+            };
+            value
+        } else {
+            value.clone()
+        };
+        match controller.apply_value_request(&route.path, route.channel, value, sink) {
             Ok(receipt) => InspectorAction::Applied(receipt),
             Err(issue) => InspectorAction::Rejected(issue),
         }
@@ -388,7 +411,7 @@ fn project_field(
                     id,
                     ChannelRoute {
                         path: path.clone(),
-                        channel: channel.channel,
+                        channel: Some(channel.channel),
                         generation,
                     },
                 );
@@ -396,6 +419,74 @@ fn project_field(
             record
         })
         .collect();
+    let scalar = match crate::collections::payload_kind(&field.meta.kind) {
+        FieldKind::Float { .. } => ("number", Vec::new()),
+        FieldKind::Bool => ("boolean", Vec::new()),
+        FieldKind::String => ("text", Vec::new()),
+        FieldKind::Enum(choices) => (
+            "enum",
+            choices
+                .iter()
+                .map(|choice| object([("id", choice.as_str().into())]))
+                .collect::<Vec<_>>(),
+        ),
+        _ => ("unavailable", Vec::new()),
+    };
+    let (kind, choices) = scalar;
+    let scalar = {
+        let editable = editable && kind != "unavailable";
+        let reading = channel_consensus(field.value.clone());
+        let unavailable = object([("Unavailable", "Unavailable".into())]);
+        let id = format_smolstr!("{row}/scalar");
+        if editable {
+            routes.insert(
+                id.clone(),
+                ChannelRoute {
+                    path: path.clone(),
+                    channel: None,
+                    generation,
+                },
+            );
+        }
+        object([
+            ("id", id.into()),
+            ("kind", kind.into()),
+            (
+                "number",
+                if kind == "number" {
+                    reading.clone()
+                } else {
+                    unavailable.clone()
+                },
+            ),
+            (
+                "boolean",
+                if kind == "boolean" {
+                    reading.clone()
+                } else {
+                    unavailable.clone()
+                },
+            ),
+            (
+                "text",
+                if matches!(kind, "text" | "enum") {
+                    reading
+                } else {
+                    unavailable
+                },
+            ),
+            ("choices", UiValue::List(choices.into())),
+            ("editable", editable.into()),
+            ("driven", field.driven.into()),
+            (
+                "read_only_reason",
+                field
+                    .read_only_reason
+                    .clone()
+                    .map_or(UiValue::Null, Into::into),
+            ),
+        ])
+    };
     let label = if field.meta.label.is_empty() {
         path.clone()
     } else {
@@ -405,6 +496,7 @@ fn project_field(
         ("id", row.into()),
         ("label", label.into()),
         ("channels", UiValue::List(channels)),
+        ("scalar", scalar),
     ]));
     for child in field.children {
         project_field(controller, child, has_request, rows, routes);

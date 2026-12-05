@@ -75,9 +75,9 @@ fn slot_output_tracks_selected_topology_and_independent_supply() {
 state shown: Bool = false
 template Receiver {
     box {
-        text &supply { key: "supply"; value: f"{has_slot(\"body\")}"; }
-        text &output { key: "output"; value: f"{slot_has_output(\"body\")}"; }
-        text &other { key: "other"; value: f"{slot_has_output(\"other\")}"; }
+        text &supply { key: "supply"; value: f"{has_slot(\"body\") ? \"true\" : \"false\"}"; }
+        text &output { key: "output"; value: f"{slot_has_output(\"body\") ? \"true\" : \"false\"}"; }
+        text &other { key: "other"; value: f"{slot_has_output(\"other\") ? \"true\" : \"false\"}"; }
         slot body { text("fallback"); }
         slot other
     }
@@ -288,7 +288,7 @@ fn relay_keeps_supply_scope_and_its_labeled_retained_hop() {
             r#"@fret(1)
 template Leaf {{ box &owner {{ key: "owner"; slot body(message: "exported") @key("projection") {{ text &fallback {{ key: "fallback"; value: "fallback"; }} }} }} }}
 template Wrapper {{
-    text &output {{ key: "output"; value: f"{{slot_has_output("body")}}"; }}
+    text &output {{ key: "output"; value: f"{{slot_has_output("body") ? "true" : "false"}}"; }}
     Leaf {{ slot body(relay: true) @key("{label}") }}
 }}
 template Main {{

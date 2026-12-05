@@ -291,7 +291,7 @@ fn traversal_stops_before_fetch_at_package_and_scheme_boundaries() {
     roots.insert("@org/kit").unwrap();
     assert!(matches!(
         roots.insert("@org"),
-        Err(PackageRootError::Overlap { .. })
+        Err(PackageRootError::Invalid { .. })
     ));
     let mut provider = Provider {
         catalog: MemoryAssetProvider::new(roots),

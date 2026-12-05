@@ -311,13 +311,6 @@ fn builtin_manifest(
             entry: "index.fret".into(),
             dependencies: dependencies
                 .iter()
-                .filter(|&&dependency| {
-                    dependency != "@fret-ui/hud"
-                        || catalog
-                            .packages
-                            .iter()
-                            .any(|package| package.package_id == dependency)
-                })
                 .map(|&recipe| Dependency {
                     recipe: recipe.into(),
                     version: version.clone(),

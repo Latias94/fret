@@ -30,7 +30,7 @@ or skipped CPU draws. Build with `--features gpu` to use `--backend gpu` on a ho
 
 Source commands resolve relative input paths under `--root`, or use the input file's directory by
 default. The nearest `fret-lock.json` supplies installed package directories. Imports resolve
-relative to the declaring file. Repeat `--package @org/pkg=<dir>` or `--package @kit=<dir>` to
+relative to the declaring file. Repeat `--package @org/pkg=<dir>` to
 mount a package directory explicitly. You can pass a package URI as the source file. `--builtin`
 adds the embedded App, Studio, and icon registries below filesystem mappings.
 
@@ -117,7 +117,7 @@ Send the following requests after substituting the source baseline as above.
 ## Generate bindings and convert tokens
 
 ```sh
-fret bindgen ui/hud.fret --root assets --package '@kit=vendor/kit' \
+fret bindgen ui/hud.fret --root assets --package '@org/pkg=vendor/pkg' \
   --entry Hud --module hud_bindings -o src/hud_bindings.rs \
   --path-type 'player.level=crate::Level' \
   --action-name hud.cast=cast_spell

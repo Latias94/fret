@@ -11,6 +11,7 @@ const LIMITS: Limits = Limits {
 };
 fn origin() -> Origin {
     Origin {
+        privacy_generation: 0,
         node: NodeId::default(),
         source: ChangeSource::Gamepad,
         seat: SeatId(3),

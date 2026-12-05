@@ -15,7 +15,6 @@ fret-data.workspace = true
 fret-syntax.workspace = true
 fret-tooling.workspace = true
 fret-ui-assets.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["io-std", "macros", "rt-multi-thread", "sync"] }

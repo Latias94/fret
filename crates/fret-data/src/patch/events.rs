@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use fret_core::{
     ActionId, AuthoredEvent, EditMode, EditPhase, EventKind, NodeId, UiAction, UiTree, UiValue,
@@ -7,7 +7,10 @@ use fret_core::{
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
-use super::CompiledModule;
+use super::{
+    CompiledModule,
+    submit::{SubmitPermit, SubmitReceiptError},
+};
 use crate::blueprint::{Parsed, PropExpr, SpanCheck, invalid};
 use crate::expr::{CompiledExpr, PathAccess};
 use crate::sandbox::{Checked, SandboxLimit};
@@ -18,7 +21,6 @@ use crate::{BlueprintEntry, BlueprintNode, PathId, PathOrigin, PathPrivacy, Sour
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventRoute {
     Authored(u64),
-    Legacy(ActionId),
 }
 
 impl EventRoute {
@@ -34,17 +36,6 @@ impl EventRoute {
             Self::Authored(generation) => {
                 tree.queue_scoped_authored_event(owner, origin, kind, generation, input)
             }
-            Self::Legacy(action) => tree.try_emit_action(UiAction::Trigger {
-                source: origin,
-                action,
-                payload: input.payload,
-                source_kind: input.source_kind,
-                seat: input.seat,
-                surface: input.surface,
-                tx: input.tx,
-                point: input.point,
-                command_context: input.command_context,
-            }),
         }
     }
 }
@@ -89,17 +80,12 @@ impl Handler {
         handlers: &mut Vec<Self>,
         event: EventKind,
         ops: Vec<Operation>,
-        observer: bool,
         span: SourceSpan,
     ) -> Checked<()> {
-        if let Some(previous) = handlers.iter().find(|handler| handler.event == event) {
-            span.ensure(observer, "duplicate event writer")?;
-            span.ensure(
-                !ops.iter().any(Operation::writes)
-                    || !previous.blocks.iter().flatten().any(Operation::writes),
-                "duplicate event writer",
-            )?;
-        }
+        span.ensure(
+            !handlers.iter().any(|handler| handler.event == event),
+            "duplicate event writer",
+        )?;
         Self::append(handlers, event, ops);
         Ok(())
     }
@@ -209,15 +195,7 @@ pub(crate) struct RegisteredEvents {
     program: Arc<CompiledModule>,
     handlers: Vec<(u64, Handler)>,
     retired_epoch: Option<u64>,
-    accepted_submit: Option<AcceptedSubmit>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct AcceptedSubmit {
-    pub generation: u64,
-    pub tx: fret_core::TransactionId,
-    pub value_revision: u64,
-    pub privacy_generation: u64,
+    submit_permits: Vec<Weak<SubmitPermit>>,
 }
 
 impl RegisteredEvents {
@@ -227,17 +205,6 @@ impl RegisteredEvents {
 }
 
 impl Operation {
-    fn writes(&self) -> bool {
-        match self {
-            Self::Set { .. } => true,
-            Self::Emit { .. }
-            | Self::Let { .. }
-            | Self::Payload { .. }
-            | Self::ForwardPayload { .. } => false,
-            Self::If { yes, no, .. } => yes.iter().chain(no).any(Self::writes),
-        }
-    }
-
     fn span(&self) -> SourceSpan {
         match self {
             Self::Payload { span, .. }
@@ -319,7 +286,7 @@ impl DataStore {
                 program: program.clone(),
                 handlers,
                 retired_epoch: None,
-                accepted_submit: None,
+                submit_permits: Vec::new(),
             },
         );
         true
@@ -340,7 +307,7 @@ impl DataStore {
         lifetime: &Arc<()>,
     ) {
         if let Some(routes) = self.events.get_mut(&(tree.id(), node)) {
-            routes.accepted_submit = None;
+            routes.submit_permits.clear();
             routes
                 .handlers
                 .retain(|(_, handler)| is_exit_completion(&handler.event));
@@ -461,11 +428,12 @@ impl DataStore {
                                 let Some(action) = deliver(self, action, false) else { continue; };
                                 if live && event.transition_epoch.is_none()
                                     && matches!(&action, UiAction::Trigger { .. }) {
-                                    routes.accepted_submit = Some(AcceptedSubmit {
-                                        generation: event.handler,
-                                        tx: event.tx,
-                                        value_revision: self.value_revision(),
-                                        privacy_generation: self.privacy_generation(),
+                                    routes.submit_permits.retain(|permit| {
+                                        let Some(permit) = permit.upgrade() else {
+                                            return false;
+                                        };
+                                        permit.accept(self, event.handler, tree.semantics_id(event.source), event.tx);
+                                        true
                                     });
                                 }
                                 append(action, event.transition_epoch.map(|epoch| (event.source, epoch)));
@@ -492,20 +460,24 @@ impl DataStore {
         forwarded
     }
 
-    pub(super) fn claim_submit(
+    pub(super) fn register_submit(
         &mut self,
         tree: &UiTree,
         node: NodeId,
-        expected: AcceptedSubmit,
-    ) -> bool {
-        let Some(routes) = self.events.get_mut(&(tree.id(), node)) else {
-            return false;
-        };
-        if routes.accepted_submit != Some(expected) {
-            return false;
+        permit: &Arc<SubmitPermit>,
+    ) -> Result<(), SubmitReceiptError> {
+        let routes = self
+            .events
+            .get_mut(&(tree.id(), node))
+            .ok_or(SubmitReceiptError::Expired)?;
+        routes
+            .submit_permits
+            .retain(|permit| permit.strong_count() != 0);
+        if routes.submit_permits.len() >= 32 {
+            return Err(SubmitReceiptError::Capacity);
         }
-        routes.accepted_submit = None;
-        true
+        routes.submit_permits.push(Arc::downgrade(permit));
+        Ok(())
     }
 }
 

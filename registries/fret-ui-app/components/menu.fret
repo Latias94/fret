@@ -132,7 +132,7 @@ style (.app-menu-check:disabled) {
     color: $(text.disabled)
 }
 template AppMenuCaption {
-    param item: MenuItem
+    param item: Value
     param marked: Bool = false
     param submenu: Bool = false
     param radio: Bool = false
@@ -171,7 +171,7 @@ template AppMenuCaption {
     }
 }
 template AppMenuCheck {
-    param item: MenuItem
+    param item: Value
     event select(RowKey)
     menu_item_checkbox &menu_check @part(entry) {
         class: "app-menu-option"
@@ -185,7 +185,7 @@ template AppMenuCheck {
     }
 }
 template AppMenuRadio {
-    param item: MenuItem
+    param item: Value
     event select(RowKey)
     menu_item_radio &menu_radio @part(entry) {
         class: "app-menu-option"
@@ -200,7 +200,7 @@ template AppMenuRadio {
     }
 }
 template AppMenuItem {
-    param item: MenuItem
+    param item: Value
     param selected: RowKey?
     event select(RowKey)
     if (item.separator == true) {
@@ -229,7 +229,7 @@ template AppMenuItem {
     }
 }
 template AppSubmenuFrame {
-    param item: MenuItem
+    param item: Value
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     menu &menu_submenu_entry @part(entry) ...root {
         disabled: item.disabled == true
@@ -253,7 +253,7 @@ template AppSubmenuFrame {
     }
 }
 template AppMenuLeaves {
-    param items: List<MenuItem>?
+    param items: List<Value>?
     param selected: RowKey?
     event select(RowKey)
     for child in (items) key (child.id) {

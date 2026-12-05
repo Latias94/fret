@@ -188,7 +188,7 @@ fn check_emits_deterministic_shared_descriptors_and_declarations() {
         named("tags", tag);
     }
     let text_input = named("tags", "text_input");
-    assert_eq!(text_input["aliases"], serde_json::json!(["text-input"]));
+    assert_eq!(text_input["aliases"], serde_json::json!([]));
     let text_value = text_input["properties"]
         .as_array()
         .unwrap()
@@ -406,7 +406,7 @@ fn check_exports_the_w2a_compositing_schema() {
         assert_eq!(general(prop)["kind"], "scalar", "{prop}");
     }
     let tag = |name| named(&schema["tags"], name);
-    let slot = named(&tag("render-slot")["properties"], "id");
+    let slot = named(&tag("render_slot")["properties"], "id");
     assert_eq!(slot["kind"], "i64");
     assert_eq!(slot["required"], true);
     assert_eq!(
@@ -689,7 +689,7 @@ fn builtin_galleries_use_standard_tags_and_emit_their_reachable_actions() {
 }
 
 #[test]
-fn cli_resolves_scoped_overlays_and_rejects_overlapping_roots() {
+fn cli_resolves_scoped_overlays_and_rejects_unscoped_roots() {
     let root = Path::new(FIXTURES).join("icons_overlay");
     let package = format!("@fret-ui/icons={}", root.display());
     let args = [
@@ -706,7 +706,7 @@ fn cli_resolves_scoped_overlays_and_rejects_overlapping_roots() {
     assert!(
         String::from_utf8(conflict.stderr)
             .unwrap()
-            .contains("overlaps")
+            .contains("expected `@org/pkg`")
     );
 }
 

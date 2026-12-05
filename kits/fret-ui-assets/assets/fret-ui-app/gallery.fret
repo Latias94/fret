@@ -40,7 +40,7 @@ layer base {
 }
 export template Gallery {
     param hosted_collections: Bool = false
-    param selected_render_quality: String? = render_quality
+    param selected_render_quality: String? = "Balanced"
     param show_palette: Bool = true
     box &app_gallery {
         class: "app-gallery"

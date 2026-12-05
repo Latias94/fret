@@ -33,7 +33,6 @@ use super::{
     utf8,
 };
 
-const LEGACY_LOCK: &str = "fret-registry.lock.json";
 pub(super) const USAGE: &str = "Usage: fret add <recipe> [--from <source>] [--mode copy|import] \
 [--root <dir>] [--dest <dir>] [--force]
 Sources are a local manifest or directory containing fret-registry.json, an HTTPS manifest URL,
@@ -197,18 +196,6 @@ fn install_in(
 ) -> CliResult<AddReport> {
     workspace.verify()?;
     let root = workspace.path();
-    if root.join(LEGACY_LOCK).is_file() {
-        if root.join(FRET_LOCK_FILE).try_exists()? {
-            return Err(format!(
-                "found both {LEGACY_LOCK} and {FRET_LOCK_FILE}. Review the legacy file and move it out of the workspace before installing."
-            )
-            .into());
-        }
-        return Err(format!(
-            "found legacy {LEGACY_LOCK}. To migrate, rename {LEGACY_LOCK} to {FRET_LOCK_FILE} before installing."
-        )
-        .into());
-    }
     let dest = relative_output(
         root,
         absolute_root,
@@ -474,12 +461,9 @@ impl RegistryLock {
             for recipe in &install.recipes {
                 recipe.validate()?;
                 let directory = join(&install.dest, package_path(&recipe.id)?);
-                let builtin = matches!(install.source, Origin::Builtin { .. });
-                if let Some((existing, previous, previous_builtin)) = locations.insert(
-                    directory.to_lowercase(),
-                    (directory.clone(), recipe, builtin),
-                ) && (existing != directory
-                    || !same_package(previous, recipe, previous_builtin && builtin))
+                if let Some((existing, previous)) =
+                    locations.insert(directory.to_lowercase(), (directory.clone(), recipe))
+                    && (existing != directory || !same_package(previous, recipe))
                 {
                     return Err(format!("incompatible registry recipes share {directory}").into());
                 }
@@ -535,10 +519,7 @@ impl RegistryLock {
     }
 }
 
-fn same_package(left: &Recipe, right: &Recipe, builtin: bool) -> bool {
-    // Legacy App and Studio installs owned a gallery wrapper that now lives outside the recipe.
-    let legacy_gallery = builtin && matches!(left.id.as_str(), "@fret-ui/app" | "@fret-ui/studio");
-    let files = |asset: &&registry::Asset| !legacy_gallery || asset.path != "gallery.fret";
+fn same_package(left: &Recipe, right: &Recipe) -> bool {
     left.id == right.id
         && left.version == right.version
         && left.license == right.license
@@ -548,13 +529,8 @@ fn same_package(left: &Recipe, right: &Recipe, builtin: bool) -> bool {
         && left
             .files
             .iter()
-            .filter(files)
             .map(|asset| (&asset.path, &asset.sha256))
-            .eq(right
-                .files
-                .iter()
-                .filter(files)
-                .map(|asset| (&asset.path, &asset.sha256)))
+            .eq(right.files.iter().map(|asset| (&asset.path, &asset.sha256)))
 }
 
 fn check_output_paths<'a>(paths: impl Iterator<Item = &'a str>) -> CliResult<()> {

@@ -89,12 +89,16 @@ fn lower_document(parse: &fret_syntax::Parse, file_id: u32) -> Parsed<UiBlueprin
         lower.module_layer = Some(lower.ident(&lower.get(&node, K::DirectivePayload)?, 0)?);
     }
     let mut signatures = FxHashMap::default();
+    let mut action_declarations = Vec::new();
     for node in children(&root, K::Action) {
+        let declaration = lower.value_declaration(&node)?;
         let alias = lower.ident(&node, 1)?;
-        let action = lower.action_name(&node, &alias, "host-action")?;
-        let payload = child(&node, K::TypeExpr);
-        let codec = lower.directive_string(&node, "codec")?;
-        let declared = (payload.as_ref().map(compact), codec);
+        let action = SmolStr::new(declaration.name()?);
+        let payload = declaration.text("@type");
+        let declared = (
+            payload.map(str::to_owned),
+            declaration.text("@codec").map(SmolStr::new),
+        );
         if let Some(registered) = signatures.get(&action) {
             lower.at(&node).ensure(
                 *registered == declared,
@@ -105,15 +109,25 @@ fn lower_document(parse: &fret_syntax::Parse, file_id: u32) -> Parsed<UiBlueprin
         }
         if lower
             .actions
-            .insert(alias, (action, payload.map(|ty| compact(&ty))))
+            .insert(alias, (action, payload.map(str::to_owned)))
             .is_some()
         {
             return Err(lower.error(&node, "duplicate action alias"));
         }
+        action_declarations.push(declaration);
     }
     let mut declarations = Vec::new();
+    let mut action_declarations = action_declarations.into_iter();
     for node in root.children().filter(|node| node.kind() != K::FretHeader) {
-        lower.declaration(&node, &mut declarations, None)?;
+        if node.kind() == K::Action {
+            declarations.push(
+                action_declarations
+                    .next()
+                    .expect("indexed action declaration"),
+            );
+        } else {
+            lower.declaration(&node, &mut declarations, None)?;
+        }
     }
     Ok(UiBlueprint {
         declarations,
@@ -172,8 +186,7 @@ impl Lower {
         )
     }
 
-    fn action_name(&self, node: &SyntaxNode, alias: &SmolStr, directive: &str) -> Parsed<SmolStr> {
-        let _ = directive;
+    fn action_name(&self, node: &SyntaxNode, alias: &SmolStr) -> Parsed<SmolStr> {
         strings(node)
             .next()
             .map(|token| self.string(&token).map(Into::into))
@@ -187,6 +200,32 @@ impl Lower {
             .and_then(|payload| strings(&payload).next())
             .map(|token| self.string(&token))
             .transpose()
+    }
+
+    fn validate_declaration_attachments(&self, node: &SyntaxNode) -> Parsed<()> {
+        let mut seen = rustc_hash::FxHashSet::default();
+        for attachment in children(node, K::DirectiveAttachment) {
+            let key = directive_key(&attachment).unwrap_or_default();
+            let allowed = match key.as_str() {
+                "anchor" => true,
+                "codec" => matches!(node.kind(), K::Extern | K::Action),
+                "theme" => node.kind() == K::Theme,
+                _ => false,
+            };
+            if !allowed {
+                return Err(self.error(
+                    &attachment,
+                    format!("unsupported declaration attachment @{key}"),
+                ));
+            }
+            if !seen.insert(key.clone()) {
+                return Err(self.error(
+                    &attachment,
+                    format!("duplicate declaration attachment @{key}"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn push_source_anchor(&self, anchor: &SyntaxNode, entries: &mut Vec<Entry>) -> Parsed<()> {
@@ -262,6 +301,15 @@ impl Lower {
         out: &mut Vec<Node>,
         layer: Option<&str>,
     ) -> Parsed<()> {
+        match node.kind() {
+            K::State | K::Computed | K::Extern | K::Action => {
+                out.push(self.value_declaration(node)?);
+                return Ok(());
+            }
+            K::SharedStyle => return self.style(node, layer, out),
+            _ => {}
+        }
+        self.validate_declaration_attachments(node)?;
         let mut declaration = match node.kind() {
             K::Import => {
                 let asset = need(strings(node).next(), self.at(node), "missing import path")?;
@@ -287,14 +335,24 @@ impl Lower {
                         !entries.iter().any(|entry| entry.field() == "@props-pack"),
                         "duplicate root grant",
                     )?;
+                    let mut groups = Vec::new();
+                    for token in tokens(&forward).filter(|t| t.kind() == K::Ident).skip(3) {
+                        let group = need(
+                            crate::schema::StyleGroup::named(token.text()),
+                            span(self.file_id, token.range()),
+                            "unknown Props group",
+                        )?;
+                        span(self.file_id, token.range())
+                            .ensure(!groups.contains(&group), "duplicate Props group")?;
+                        groups.push(group);
+                    }
                     entries.push(
                         self.literal(
                             &forward,
                             Some("@props-pack"),
-                            tokens(&forward)
-                                .filter(|t| t.kind() == K::Ident)
-                                .skip(3)
-                                .map(|t| t.text().to_owned())
+                            groups
+                                .iter()
+                                .map(|group| group.source_name())
                                 .collect::<Vec<_>>()
                                 .join(","),
                         ),
@@ -302,10 +360,6 @@ impl Lower {
                 }
                 let output = self.body(&body, false)?;
                 self.node(node, "template", entries, output)
-            }
-            K::State | K::Computed | K::Extern | K::Action => {
-                out.push(self.value_declaration(node)?);
-                return Ok(());
             }
             K::Enum | K::Struct => {
                 let mut members = Vec::new();
@@ -359,7 +413,6 @@ impl Lower {
                 }
                 return Ok(());
             }
-            K::SharedStyle => return self.style(node, layer, out),
             K::Theme => {
                 let offset = usize::from(
                     tokens(node)
@@ -411,19 +464,25 @@ impl Lower {
     }
 
     fn value_declaration(&self, node: &SyntaxNode) -> Parsed<Node> {
+        self.validate_declaration_attachments(node)?;
         let tag = self.ident(node, 0)?;
         let alias = need(
             tokens(node)
                 .filter(|token| token.kind() == K::Ident)
                 .skip(1)
-                .find(|token| !matches!(token.text(), "readonly" | "secret" | "inout"))
+                .find(|token| {
+                    !matches!(
+                        (tag.as_str(), token.text()),
+                        ("extern", "readonly" | "secret") | ("param", "inout")
+                    )
+                })
                 .map(|token| SmolStr::new(token.text())),
             self.at(node),
             "missing declaration name",
         )?;
         let name = match tag.as_str() {
-            "extern" => self.action_name(node, &alias, "host-path")?,
-            "action" => self.action_name(node, &alias, "host-action")?,
+            "extern" => self.action_name(node, &alias)?,
+            "action" => self.action_name(node, &alias)?,
             _ => alias.clone(),
         };
         let mut entries = vec![self.literal(node, None, name.as_str())];
@@ -538,6 +597,17 @@ fn items(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
                 | K::IfHandler
         )
     })
+}
+
+fn bindable(name: &str) -> bool {
+    !matches!(name, "true" | "false" | "null" | "match")
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name.split('_').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
 }
 
 fn expressions(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {

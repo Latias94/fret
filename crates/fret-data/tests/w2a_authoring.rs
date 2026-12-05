@@ -439,3 +439,27 @@ template Main {{
         assert!(error.span.len > 0, "{name} {value}: {error}");
     }
 }
+
+#[test]
+fn render_slot_handle_is_independent_of_the_numeric_id() {
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mounted = mount_blueprint(
+        &mut tree,
+        &mut store,
+        parse_blueprint(
+            r#"@fret(1)
+template Main { render_slot &scene { key: "preview"; id: 7 } }
+"#,
+        )
+        .unwrap(),
+        "Main",
+        None,
+    )
+    .unwrap();
+    let slot = tree.find_by_key(mounted.root(), "preview").unwrap();
+    assert!(matches!(
+        tree.kind(slot),
+        Some(NodeKind::RenderSlot { id: 7 })
+    ));
+}

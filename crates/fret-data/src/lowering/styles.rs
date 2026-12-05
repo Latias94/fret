@@ -24,6 +24,7 @@ impl Lower {
         enclosing: Option<&str>,
         out: &mut Vec<Node>,
     ) -> Parsed<()> {
+        self.validate_declaration_attachments(node)?;
         let mut entries = Vec::new();
         for selector in children(node, K::Selector) {
             entries.push(self.literal(&selector, None, selector.text().trim()));

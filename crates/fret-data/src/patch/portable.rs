@@ -99,6 +99,13 @@ struct ContainerPayload {
     proof: Proof,
 }
 
+#[derive(Serialize)]
+struct ContainerWrite<'a> {
+    manifest: &'a EngineSchemaManifest,
+    executable: &'a CompiledIr,
+    proof: Proof,
+}
+
 #[derive(Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proof {
@@ -200,9 +207,9 @@ impl CompiledIr {
     ) -> Result<Vec<u8>, FretbError> {
         check_manifest(manifest, tags)?;
         let (_, _, proof) = self.verify(tags, &SandboxPolicy::trusted())?;
-        let payload = crate::schema::canonical_json::executable_to_string(&ContainerPayload {
-            manifest: manifest.clone(),
-            executable: self.clone(),
+        let payload = crate::schema::canonical_json::executable_to_string(&ContainerWrite {
+            manifest,
+            executable: self,
             proof,
         })
         .map_err(invalid)?

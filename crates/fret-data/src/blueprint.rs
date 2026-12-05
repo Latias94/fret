@@ -150,7 +150,7 @@ impl BlueprintEntry {
 }
 accessors! {
     pub(crate) fn use_argument(entry: &BlueprintEntry) -> Option<&str> = entry.name.as_deref()
-        .filter(|name| !name.starts_with('@') && !matches!(*name, "id" | "key" | "theme" | "fallback" | "when" | "merge-props"));
+        .filter(|name| !name.starts_with('@') && !matches!(*name, "id" | "key" | "theme" | "fallback" | "when"));
 }
 
 pub(crate) fn parameter_name(argument: &str) -> &str {
@@ -165,7 +165,7 @@ impl BlueprintNode {
         pub(crate) fn args(&self) -> impl Iterator<Item = &BlueprintEntry> =
             self.entries.iter().filter(|entry| entry.name.is_none());
         pub(crate) fn text(&self, name: &str) -> Option<&str> = self.prop(name)?.as_str();
-        pub(crate) fn authored_id(&self) -> Option<&str> = (self.tag != "render-slot").then(|| self.text("@handle").or_else(|| self.text("id"))).flatten();
+        pub(crate) fn authored_id(&self) -> Option<&str> = self.text("@handle").or_else(|| (self.tag != "render-slot").then(|| self.text("id")).flatten());
         pub(crate) fn key(&self) -> Option<&str> = self.text("@site-key").or_else(|| self.text("key").filter(|_| self.tag != "for")).or_else(|| self.authored_id());
         pub(crate) fn require_arg(&self, index: usize) -> Parsed<&BlueprintEntry> = self.arg(index)
             .ok_or_else(|| invalid(self.span, format!("missing argument {}", index + 1)));

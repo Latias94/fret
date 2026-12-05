@@ -128,12 +128,7 @@ impl Lower {
         }
         if let Some(reference) = child(node, K::Ref) {
             let name = self.ident(&reference, 0)?;
-            let field = if tag == "render-slot" {
-                "id"
-            } else {
-                "@handle"
-            };
-            entries.push(self.literal(&reference, Some(field), name.as_str()));
+            entries.push(self.literal(&reference, Some("@handle"), name.as_str()));
         }
         if let Some(actuals) = child(node, K::Actuals) {
             for actual in children(&actuals, K::Actual) {
@@ -189,22 +184,19 @@ impl Lower {
             match item.kind() {
                 K::Property if !call => {
                     for mut entry in self.property(&item)? {
-                        match (tag, entry.field()) {
-                            ("hold_button", "hold-duration") => entry.name = Some("hold-ms".into()),
-                            ("hover_card", "delay") => entry.name = Some("delay-ms".into()),
-                            ("hold_button", "cancel-threshold") => {
-                                if let PropExpr::Literal(UiValue::Length(
-                                    fret_core::layout::Length::Px(value),
-                                )) = entry.value
-                                {
-                                    self.at(&item).ensure(
-                                        value >= 0.0,
-                                        "cancel threshold must be nonnegative",
-                                    )?;
-                                    entry.value = PropExpr::Literal(UiValue::F64(f64::from(value)));
-                                }
-                            }
-                            _ => {}
+                        if let Some(name) =
+                            crate::schema::duration_runtime_property(tag, entry.field())
+                        {
+                            entry.name = Some(name.into());
+                        }
+                        if (tag, entry.field()) == ("hold_button", "cancel-threshold")
+                            && let PropExpr::Literal(UiValue::Length(
+                                fret_core::layout::Length::Px(value),
+                            )) = entry.value
+                        {
+                            self.at(&item)
+                                .ensure(value >= 0.0, "cancel threshold must be nonnegative")?;
+                            entry.value = PropExpr::Literal(UiValue::F64(f64::from(value)));
                         }
                         if crate::schema::property_kind(tag, entry.field(), &[])
                             == Some(crate::schema::PropType::Asset)
@@ -691,19 +683,14 @@ impl Lower {
                     }
                     None => name.to_string(),
                 };
+                self.at(&arg).ensure(
+                    super::bindable(&alias),
+                    "slot alias must be a bindable name",
+                )?;
                 entries.push(self.literal(&arg, Some(&format!("@slot-import:{name}")), alias));
                 continue;
             }
             match name.as_str() {
-                "merge" => entries.push(
-                    self.literal(
-                        &arg,
-                        Some("merge-props"),
-                        expressions(&arg)
-                            .next()
-                            .is_some_and(|expr| compact(&expr) == "true"),
-                    ),
-                ),
                 "part" => entries.push(self.literal(
                     &arg,
                     Some("part"),
@@ -741,19 +728,7 @@ impl Lower {
             let name = entries[0].as_str().unwrap_or_default();
             entries.push(self.literal(node, Some("@derived-key"), format!("slot:{name}")));
         }
-        let merge_props = entries.iter().any(|entry| {
-            entry.field() == "merge-props"
-                && matches!(entry.value, PropExpr::Literal(UiValue::Bool(true)))
-        });
-        let mut body_items = Vec::new();
-        for item in items_of(node) {
-            if !call && merge_props && item.kind() == K::Property {
-                entries.extend(self.property(&item)?);
-            } else {
-                body_items.push(item);
-            }
-        }
-        let body = self.body(&body_items, false)?;
+        let body = self.body(&items_of(node), false)?;
         let mut slot = self.node(node, "slot", entries, body);
         slot.has_block |= slot.flag("@slot-relay");
         Ok(slot)

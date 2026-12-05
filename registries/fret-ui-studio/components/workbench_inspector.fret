@@ -27,6 +27,22 @@ layer components {
         min-height: 0px
         flex-direction: "column"
     }
+    style (.workbench-option) {
+        width: 100%
+        height: $(density.input)
+        flex-shrink: 0
+        padding-x: $(space.sm)
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        vertical-align: "center"
+        text-overflow: "ellipsis"
+        wrap: false
+        clip-children: true
+    }
+    style (.workbench-option[data-active="true"]) {
+        bg: $(surface.hover)
+    }
     style (.workbench-input) {
         height: $(density.input)
         width: 0px
@@ -257,6 +273,70 @@ template WorkbenchChannel {
     }
 }
 
+template WorkbenchScalar {
+    param scalar: InspectorScalar
+    param label: String
+    param edit_request: Action<InspectorEditRequest>?
+
+    if (scalar.kind == "number") {
+        WorkbenchChannel(channel: { id: scalar.id, label: "", value: scalar.number, driven: scalar.driven,
+            editable: scalar.editable, read_only_reason: scalar.read_only_reason }, field_label: label, edit_request: edit_request)
+    } else if (scalar.kind == "boolean") {
+        checkbox &scalar_checkbox {
+            value: match (scalar.boolean) { Same(value) => value, _ => null }
+            disabled: !scalar.editable
+            on change(value) => emit (edit_request)({ channel: scalar.id, value: value })
+            box @part(trigger) {
+                class: "studio-inspector-checkbox"
+                aria-label: label
+                if (match (scalar.boolean) { Same(value) => value, _ => false }) {
+                    icon {
+                        class: "studio-inspector-check"
+                        path: "M3 6l2 2 4-4"
+                        stroke-width: 1.5
+                    }
+                }
+            }
+        }
+    } else if (scalar.kind == "enum") {
+        select &scalar_select {
+            width: 100%
+            value: match (scalar.text) { Same(value) => value, _ => null }
+            disabled: !scalar.editable
+            on change(value) => emit (edit_request)({ channel: scalar.id, value: value })
+            box @part(trigger) {
+                class: "workbench-input"
+                aria-label: label
+                text(match (scalar.text) { Same(value) => value, SameNull => "Unset", Mixed => "Mixed", Unavailable(reason) => reason })
+            }
+            col @part(content) {
+                bg: $(surface.panel)
+                border-width: 1
+                border-color: $(border.control)
+                padding: $(space.xs)
+                for choice in (scalar.choices) key (choice.id) {
+                    text(choice.id) @part(option) {
+                        item-key: choice.id
+                        class: "workbench-option"
+                    }
+                }
+            }
+        }
+    } else {
+        field &scalar_text {
+            value: match (scalar.text) { Same(value) => value, _ => "" }
+            on change(value) => emit (edit_request)({ channel: scalar.id, value: value })
+            text_input @part(input) {
+                class: "workbench-input"
+                text-box-trim: "none"
+                aria-label: label
+                read-only: !scalar.editable
+                placeholder: match (scalar.text) { Same(value) => "", SameNull => "Unset", Mixed => "Mixed", Unavailable(reason) => reason }
+            }
+        }
+    }
+}
+
 template WorkbenchInspector {
     param model: InspectorModel
     param edit_request: Action<InspectorEditRequest>? = null
@@ -306,18 +386,20 @@ template WorkbenchInspector {
             col &inspector_sections @part(sections) export @part(sections) {
                 width: 100%
                 min-width: 0px
-                if (len(&property_inspector.rows) == 0) {
+                if ((len(filter_contains(&property_inspector.rows, "label", query)) ?? 0) == 0) {
                     text(len(model.targets) == 0 ? "No selection" : "No matching properties") {
                         class: "workbench-message"
                     }
                 }
                 for row in (&property_inspector.rows) key (row.id) {
                     if (contains(lower(row.label), lower(trim(query)))) {
-                        PropertyRow(label: row.label, label_width: 30%, label_max_width: 116px) {
+                        PropertyRow(label: row.label, label_width: 30%, label_max_width: 116px, reflow: len(row.channels) > 1) {
                             slot control {
                                 col {
                                     width: 100%
-                                    if (len(row.channels) == 0) {
+                                    if (row.scalar.kind != "unavailable") {
+                                        WorkbenchScalar(scalar: row.scalar, label: row.label, edit_request: edit_request)
+                                    } else if (len(row.channels) == 0) {
                                         text("Unavailable") { class: "workbench-channel-reading" }
                                     }
                                     for channel in (row.channels) key (channel.id) @bounded(max: 4) {

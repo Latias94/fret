@@ -172,6 +172,12 @@ impl ActionSignature {
         node: &crate::BlueprintNode,
         payload: Option<LinkedType>,
     ) -> Parsed<Self> {
+        if payload.as_ref().is_some_and(LinkedType::contains_node_ref) {
+            return Err(invalid(
+                node.span,
+                "NodeRef has no generic action wire codec",
+            ));
+        }
         let codec = node
             .text("@codec")
             .map(|name| WireCodec::named(name).ok_or_else(|| invalid(node.span, "unknown codec")))

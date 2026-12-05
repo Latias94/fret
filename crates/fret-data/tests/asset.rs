@@ -319,11 +319,11 @@ fn validates_package_prefixes_and_normalizes_asset_paths() {
         "/ui/card.fret",
         "@/card.fret",
         "@../card.fret",
-        "@ui/../card.fret",
-        "@ui/./",
+        "@ui/kit/../card.fret",
+        "@ui/kit/./",
         "@ /card.fret",
-        "./@ui/card.fret",
-        ".//@ui/card.fret",
+        "./@ui/kit/card.fret",
+        ".//@ui/kit/card.fret",
         "ui/name.",
         "ui/name ",
         "ui/name /card.fret",
@@ -344,8 +344,8 @@ fn validates_package_prefixes_and_normalizes_asset_paths() {
     }
     assert!(AssetUri::new("a/../b.fret").is_err());
     let root = AssetUri::new("ui/root.fret").unwrap();
-    let package_ref = AssetRef::new("@ui/./card.fret").unwrap();
-    let packaged = AssetUri::new("@ui/card.fret").unwrap();
+    let package_ref = AssetRef::new("@ui/kit/./card.fret").unwrap();
+    let packaged = AssetUri::new("@ui/kit/card.fret").unwrap();
     assert_eq!(root.resolve(&package_ref).unwrap(), packaged);
     let relative = AssetRef::new("./fonts//UI Sans.otf").unwrap();
     assert_eq!(
@@ -354,16 +354,16 @@ fn validates_package_prefixes_and_normalizes_asset_paths() {
     );
     assert_eq!(
         packaged.resolve(&relative).unwrap().as_str(),
-        "@ui/fonts/UI Sans.otf"
+        "@ui/kit/fonts/UI Sans.otf"
     );
     let parent = AssetRef::new("../shared/./card.fret").unwrap();
     assert_eq!(parent.as_str(), "../shared/card.fret");
     assert_eq!(root.resolve(&parent).unwrap().as_str(), "shared/card.fret");
     assert!(packaged.resolve(&parent).is_err());
-    let nested = AssetUri::new("@ui/nested/root.fret").unwrap();
+    let nested = AssetUri::new("@ui/kit/nested/root.fret").unwrap();
     assert_eq!(
         nested.resolve(&parent).unwrap().as_str(),
-        "@ui/shared/card.fret"
+        "@ui/kit/shared/card.fret"
     );
     for escape in ["../../outside.fret", "../@other/card.fret"] {
         assert!(root.resolve(&AssetRef::new(escape).unwrap()).is_err());
@@ -375,7 +375,10 @@ fn validates_package_prefixes_and_normalizes_asset_paths() {
 #[test]
 fn serde_deserialization_validates_canonical_asset_uris() {
     for (path, json) in [
-        ("@ui/./cards//card.fret", r#"["@ui","cards/card.fret"]"#),
+        (
+            "@ui/kit/./cards//card.fret",
+            r#"["@ui/kit","cards/card.fret"]"#,
+        ),
         ("ui/card.fret", r#"[null,"ui/card.fret"]"#),
         ("asset://ui/./card.fret", r#"[null,"asset://ui/card.fret"]"#),
     ] {
@@ -385,10 +388,10 @@ fn serde_deserialization_validates_canonical_asset_uris() {
     }
     for invalid in [
         r#"["@ui","../outside.fret"]"#,
-        r#"["@ui/theme","/outside.fret"]"#,
-        r#"["@ui/theme",""]"#,
-        r#"["@ui/theme/parts","outside.fret"]"#,
-        r#"[null,"@ui/inside.fret"]"#,
+        r#"["@ui/kit/theme","/outside.fret"]"#,
+        r#"["@ui/kit/theme",""]"#,
+        r#"["@ui/kit/theme/parts","outside.fret"]"#,
+        r#"[null,"@ui/kit/inside.fret"]"#,
         r#"[null,"ui/AUX.png"]"#,
         r#"[null,"ui/%2e%2e/outside.fret"]"#,
         r#"[null,"asset://ui/./card.fret"]"#,
@@ -404,7 +407,7 @@ fn aliased_diamond_fetches_one_canonical_snapshot_and_projects_entry_spans() {
     let shared = format!("@fret(1)\nexport template Card {{ text({shared_entry}); }}");
     let mut provider = Provider::new([
         (
-            "@ui/root.fret",
+            "@ui/kit/root.fret",
             Some(
                 r#"
 @fret(1)
@@ -416,30 +419,30 @@ import "right.fret" as right
             ),
         ),
         (
-            "@ui/parts/left.fret",
+            "@ui/kit/parts/left.fret",
             Some(
                 r#"@fret(1)
 import "../shared.fret" as common"#,
             ),
         ),
         (
-            "@ui/right.fret",
+            "@ui/kit/right.fret",
             Some(
                 r#"@fret(1)
 import "shared.fret" as common"#,
             ),
         ),
-        ("@ui/shared.fret", Some(shared.as_str())),
+        ("@ui/kit/shared.fret", Some(shared.as_str())),
     ]);
-    let root = AssetUri::new("@ui/root.fret").unwrap();
+    let root = AssetUri::new("@ui/kit/root.fret").unwrap();
     let blueprint = ready(&mut provider, &root);
     assert_eq!(
         provider.fetched,
         [
-            "@ui/root.fret",
-            "@ui/parts/left.fret",
-            "@ui/shared.fret",
-            "@ui/right.fret",
+            "@ui/kit/root.fret",
+            "@ui/kit/parts/left.fret",
+            "@ui/kit/shared.fret",
+            "@ui/kit/right.fret",
         ]
     );
     assert_eq!(blueprint.dependencies.len(), 5);
@@ -459,7 +462,7 @@ import "shared.fret" as common"#,
         let source = &blueprint.dependencies[file_id as usize];
         assert_eq!(source.file_id, file_id);
         assert_eq!(source.namespace.as_str(), name);
-        assert_eq!(source.uri.as_str(), "@ui/shared.fret");
+        assert_eq!(source.uri.as_str(), "@ui/kit/shared.fret");
         assert_eq!(source.rev, 4);
         let text = &template.children[0];
         let entry = text.prop("value").unwrap();
@@ -566,7 +569,7 @@ fn import_namespace_limit_stops_an_exponentially_aliased_graph() {
 
 #[test]
 fn relative_import_escape_is_rejected_before_fetch() {
-    for uri in ["root.fret", "@ui/root.fret"] {
+    for uri in ["root.fret", "@ui/kit/root.fret"] {
         let root = AssetUri::new(uri).unwrap();
         for source in [
             r#"@fret(1)
@@ -587,18 +590,18 @@ theme dark { import "../outside.fret" }"#,
 fn malformed_imported_document_keeps_canonical_uri_diagnostics() {
     let mut provider = Provider::new([
         (
-            "@ui/views/root.fret",
+            "@ui/kit/views/root.fret",
             Some(
                 r#"@fret(1)
 import "../lib/broken.fret" as lib"#,
             ),
         ),
-        ("@ui/lib/broken.fret", Some("@fret(1)\ntemplat Card {}")),
+        ("@ui/kit/lib/broken.fret", Some("@fret(1)\ntemplat Card {}")),
     ]);
-    let root = AssetUri::new("@ui/views/root.fret").unwrap();
+    let root = AssetUri::new("@ui/kit/views/root.fret").unwrap();
     let error = load_blueprint(&mut provider, &root).unwrap_err();
     let diagnostic = &error.diagnostics[0];
-    assert_eq!(diagnostic.uri.as_deref(), Some("@ui/lib/broken.fret"));
+    assert_eq!(diagnostic.uri.as_deref(), Some("@ui/kit/lib/broken.fret"));
     assert_eq!(diagnostic.span.file_id, 1);
     assert_eq!(diagnostic.line, 2);
     assert_eq!(diagnostic.snippet.as_str(), "templat Card {}");
@@ -783,7 +786,7 @@ template Main { }"#,
 fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
     let mut provider = Provider::new([
         (
-            "@ui/views/root.fret",
+            "@ui/kit/views/root.fret",
             Some(
                 r#"
                 @fret(1)
@@ -802,7 +805,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
             ),
         ),
         (
-            "@ui/kit.fret",
+            "@ui/kit/kit.fret",
             Some(
                 r#"
                 @fret(1)
@@ -825,7 +828,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
             ),
         ),
         (
-            "@ui/themes/palette.fret",
+            "@ui/kit/themes/palette.fret",
             Some(
                 r#"
                 @fret(1)
@@ -839,20 +842,20 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
                 "#,
             ),
         ),
-        ("@ui/themes/colors.fret", None),
+        ("@ui/kit/themes/colors.fret", None),
     ]);
-    let root = AssetUri::new("@ui/views/root.fret").unwrap();
+    let root = AssetUri::new("@ui/kit/views/root.fret").unwrap();
     assert!(matches!(
         load_blueprint(&mut provider, &root).unwrap(),
         LoadOutcome::Pending { uris, dependencies }
-            if uris.len() == 1 && uris[0].as_str() == "@ui/themes/colors.fret"
-                && dependencies.iter().any(|dep| dep.uri.as_str() == "@ui/themes/palette.fret")
+            if uris.len() == 1 && uris[0].as_str() == "@ui/kit/themes/colors.fret"
+                && dependencies.iter().any(|dep| dep.uri.as_str() == "@ui/kit/themes/palette.fret")
     ));
     let fetched = [
-        "@ui/views/root.fret",
-        "@ui/kit.fret",
-        "@ui/themes/palette.fret",
-        "@ui/themes/colors.fret",
+        "@ui/kit/views/root.fret",
+        "@ui/kit/kit.fret",
+        "@ui/kit/themes/palette.fret",
+        "@ui/kit/themes/colors.fret",
     ];
     assert_eq!(provider.fetched, fetched);
     provider.fetched.clear();
@@ -875,11 +878,11 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
     let span = style.children[0].arg(0).unwrap().span;
     assert_eq!(style.span.file_id, span.file_id);
     let dependency = &source.dependencies[span.file_id as usize];
-    assert_eq!(dependency.uri.as_str(), "@ui/themes/palette.fret");
+    assert_eq!(dependency.uri.as_str(), "@ui/kit/themes/palette.fret");
     assert_eq!(dependency.namespace, "app");
     let manifest = source.extract_manifest().unwrap();
     assert!(manifest.assets.iter().any(|entry| {
-        entry.name == "@ui/themes/colors.fret" && entry.span.file_id == span.file_id
+        entry.name == "@ui/kit/themes/colors.fret" && entry.span.file_id == span.file_id
     }));
 
     let mut tree = UiTree::new();
@@ -916,28 +919,31 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
 fn theme_imports_detect_cycles_by_canonical_uri_across_scopes() {
     let mut provider = Provider::new([
         (
-            "@ui/root.fret",
+            "@ui/kit/root.fret",
             Some(
                 r#"@fret(1)
 import "views/panel.fret" as ui"#,
             ),
         ),
         (
-            "@ui/views/panel.fret",
+            "@ui/kit/views/panel.fret",
             Some(
                 r#"@fret(1)
 theme dark { import "../root.fret" as outer }"#,
             ),
         ),
     ]);
-    let root = AssetUri::new("@ui/root.fret").unwrap();
+    let root = AssetUri::new("@ui/kit/root.fret").unwrap();
     let error = load_blueprint(&mut provider, &root).unwrap_err();
     assert_eq!(
         error.message,
-        "import cycle: @ui/root.fret -> @ui/views/panel.fret -> @ui/root.fret"
+        "import cycle: @ui/kit/root.fret -> @ui/kit/views/panel.fret -> @ui/kit/root.fret"
     );
     assert_eq!(error.span.file_id, 1);
-    assert_eq!(provider.fetched, ["@ui/root.fret", "@ui/views/panel.fret"]);
+    assert_eq!(
+        provider.fetched,
+        ["@ui/kit/root.fret", "@ui/kit/views/panel.fret"]
+    );
 }
 
 #[test]

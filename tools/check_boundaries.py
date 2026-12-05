@@ -101,7 +101,7 @@ ALLOWED_EXTERNAL_DEPS = {
     "fret-canvas": set(),
     "fret-cpu": {"rustc-hash", "smallvec", "swash"},
     "fret-dockspace": {"dockspace"},
-    "fret-lsp": {"dunce", "serde", "serde_json", "tempfile", "tokio", "tower-lsp-server"},
+    "fret-lsp": {"dunce", "serde_json", "tempfile", "tokio", "tower-lsp-server"},
     "fret-tooling": {"serde", "serde_json", "sha2", "thiserror"},
     "fret-wgpu": {"bytemuck", "etagere", "rustc-hash", "swash", "thiserror", "vello_gpu", "wgpu"},
 }

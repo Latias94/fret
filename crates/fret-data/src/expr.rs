@@ -71,6 +71,12 @@ pub(crate) struct NodeMetrics {
     pub(crate) available: Option<[f32; 2]>,
 }
 
+fn format_operand(ty: ExprType, precision: bool) -> bool {
+    !ty.nullable
+        && (matches!(ty.kind, ValueKind::I64 | ValueKind::U64 | ValueKind::F64)
+            || !precision && ty.kind == ValueKind::Str)
+}
+
 impl NodeMetrics {
     pub(crate) const LAYOUT: u8 = (1 << SelfMetric::AvailableWidth as u8) - 1;
     pub(crate) const PLACEMENT: u8 =
@@ -480,7 +486,31 @@ impl CompiledExpr {
     ) -> Option<ExprType> {
         let ops = match self {
             Direct(path) => return declared_type(*path),
-            Format(_) | Localize { .. } => return Some(ExprType::from_kind(ValueKind::Str)),
+            Format(code) => {
+                if strict {
+                    let mut segments = code.0.ops.iter();
+                    while let Some(op) = segments.next() {
+                        let (op, precision) = match op {
+                            FormatPrecision(precision) if *precision <= 18 => {
+                                (segments.next()?, true)
+                            }
+                            FormatPrecision(_) => return None,
+                            op => (op, false),
+                        };
+                        let operand = match op {
+                            Path(path) => declared_type(*path),
+                            Literal(value) => Some(ExprType::from_kind(ValueKind::from(value))),
+                            Nested(expr) => expr.infer_type(declared_type, true),
+                            _ => None,
+                        }?;
+                        if !format_operand(operand, precision) {
+                            return None;
+                        }
+                    }
+                }
+                return Some(ExprType::from_kind(ValueKind::Str));
+            }
+            Localize { .. } => return Some(ExprType::from_kind(ValueKind::Str)),
             StackOps(code) => &code.0.ops,
         };
         let mut stack = SmallVec::<[Option<ExprType>; 8]>::new();
@@ -683,13 +713,14 @@ impl CompiledExpr {
     pub(crate) fn op_count(&self, path_cost: &mut impl FnMut(PathId) -> usize) -> usize {
         let (ops, base) = match self {
             Direct(path) => return path_cost(*path),
-            Format(code) | StackOps(code) => (&code.0.ops, 0usize),
+            Format(code) => (&code.0.ops, 1usize),
+            StackOps(code) => (&code.0.ops, 0usize),
             Localize { args, .. } => (&args.program.ops, 1),
         };
         ops.iter().fold(base, |sum, op| {
             sum.saturating_add(match op {
                 Path(path) => path_cost(*path),
-                Nested(expr) => expr.op_count(path_cost),
+                Nested(expr) => 1usize.saturating_add(expr.op_count(path_cost)),
                 Match(table) => table
                     .branches()
                     .fold(table.comparison_count().saturating_add(1), |cost, expr| {
@@ -1024,7 +1055,15 @@ impl EvalScratch {
                 ),
                 op => (op, None),
             };
-            let value = self.operand(op, inputs, precision.is_none().then_some(end))?;
+            // Nested text programs append directly to this buffer and return a null sentinel.
+            if precision.is_none()
+                && let Nested(expr) = op
+                && matches!(expr.as_ref(), Format(_) | Localize { .. })
+            {
+                self.eval(expr, inputs, Some(end))?;
+                continue;
+            }
+            let value = self.operand(op, inputs, None)?;
             let mut out = BoundedText {
                 text: &mut self.text,
                 end,
@@ -1043,9 +1082,7 @@ impl EvalScratch {
                 }
                 (F64(value), None) if value.is_finite() => write!(out, "{value}"),
                 (Str(value), None) => out.write_str(value),
-                (Bool(value), None) => write!(out, "{value}"),
-                (_, Some(_)) => return Err(EvalError::InvalidOperand),
-                _ => Ok(()),
+                _ => return Err(EvalError::InvalidOperand),
             }?;
         }
         Ok(())

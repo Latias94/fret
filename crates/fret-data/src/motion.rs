@@ -436,7 +436,8 @@ impl Effect {
             }))?;
             let direction = node.prop("direction").map_or(Ok(AnimationDirection::Normal), |entry| Ok(match entry.as_str() {
                 Some("normal") => AnimationDirection::Normal, Some("alternate") => AnimationDirection::Alternate,
-                _ => return fail(entry.span, "expected normal or alternate"),
+                Some("reverse") => AnimationDirection::Reverse, Some("alternate-reverse") => AnimationDirection::AlternateReverse,
+                _ => return fail(entry.span, "expected normal, alternate, reverse, or alternate-reverse"),
             }))?;
             let iterations = node.prop("iterations").map_or(Ok(AnimationIterations::Count(NonZeroU32::MIN)), parse_iterations)?;
             node.span.ensure(tag != "exit" || iterations != AnimationIterations::Infinite, "exit animations must be finite")?;

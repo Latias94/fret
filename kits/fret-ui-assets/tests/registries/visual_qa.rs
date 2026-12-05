@@ -1510,7 +1510,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             assert!(ui.tree.surface_layers(ui.root()).next().is_none());
             key(&mut ui, KeyCode::Tab, Modifiers::default());
             ui.pump(Duration::ZERO).unwrap();
-            let trigger = ui.tree.parent(keyed(&ui, "tooltip_trigger")).unwrap();
+            let trigger = keyed(&ui, "tooltip_trigger");
             assert_eq!(ui.mounted().unwrap().part(trigger), Some("trigger"));
             assert_eq!(ui.tree.focused(), Some(trigger));
             assert!(
@@ -1638,7 +1638,7 @@ fn visual_qa_nested_scroll_area_isolated() {
                 width: 200px
                 height: 80px
                 flex-shrink: 0
-                ScrollArea() {
+                ScrollArea(overscroll: "contain") {
                     box {
                         width: 100%
                         height: 240px
@@ -1905,6 +1905,18 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
                 contains_ink(panel, cell),
                 "{theme}/{value}: cell {cell:?} outside inspector {panel:?}"
             );
+            let mut ancestor = ui.tree.parent(node);
+            while let Some(parent) = ancestor {
+                if ui.tree.key(parent) == Some("property") {
+                    let row = visual(&ui, parent);
+                    assert!(
+                        contains_ink(row, cell),
+                        "{theme}/{value}: cell {cell:?} escaped property row {row:?}"
+                    );
+                    break;
+                }
+                ancestor = ui.tree.parent(parent);
+            }
             let marker = Color::from_srgb8((cells.len() + 1).try_into().unwrap(), 71, 237, 255);
             cells.push((node, value.clone(), cell, marker));
         }
@@ -1918,14 +1930,16 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
                     .collect::<Vec<_>>()
             );
         }
-        assert_eq!(
-            cells
-                .iter()
-                .filter(|(_, text, _, _)| text.as_str() == "Unavailable")
-                .count(),
-            3,
-            "{theme}: scalar fields have no channel reading"
-        );
+        for reading in ["Sector 0001", "1.40"] {
+            assert!(
+                cells.iter().any(|(_, text, _, _)| text.as_str() == reading),
+                "{theme}: missing scalar reading {reading}: {:?}",
+                cells
+                    .iter()
+                    .map(|(_, text, _, _)| text.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
         for label in ["Name", "Position", "Size", "Visible", "Tint"] {
             assert!(
                 cells.iter().any(|(_, value, _, _)| value.as_str() == label),

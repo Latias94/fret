@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use fret_core::{
     ChangeSource, EventKind, FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton,
-    PointerId, PseudoState as P, SeatId, UiAction, UiTree,
+    PointerId, PseudoState as P, SeatId, UiTree,
     behaviors::{FocusScope, Interaction},
     input::{ControlKeys, CueTrigger, NavDirection, PointerCapture},
     semantics::{Orientation, SemanticsRole as Role},
@@ -923,39 +923,25 @@ fn emit_press(
 ) -> Option<EditKey> {
     let (owner, route) = press_target(control, target)?;
     let event = EventKind::named(PRESS);
-    let tx = match route {
-        fret_data::patch::EventRoute::Legacy(_) => {
-            let start = tree.pending_actions().len();
-            tree.with_input_origin(surface, seat, |tree| {
-                tree.trigger_for_seat(owner, &event, source, seat)
-            });
-            let UiAction::Trigger { tx, .. } = tree.pending_actions().get(start)? else {
-                return None;
-            };
-            *tx
-        }
-        fret_data::patch::EventRoute::Authored(_) => {
-            let tx = fret_core::TransactionId::allocate();
-            if !route.dispatch(
-                tree,
-                owner,
-                target,
-                &event,
-                fret_core::input::AuthoredEventInput {
-                    payload: None,
-                    source_kind: source,
-                    seat,
-                    surface: tree.surface_origin(surface),
-                    tx,
-                    point: None,
-                    command_context: None,
-                },
-            ) {
-                return None;
-            }
-            tx
-        }
-    };
+    let tx = fret_core::TransactionId::allocate();
+    if !route.dispatch(
+        tree,
+        owner,
+        target,
+        &event,
+        fret_core::input::AuthoredEventInput {
+            payload: None,
+            source_kind: source,
+            seat,
+            surface: tree.surface_origin(surface),
+            tx,
+            point: None,
+            command_context: None,
+        },
+    ) {
+        return None;
+    }
+
     Some(EditKey {
         control: id,
         generation: control.generation,

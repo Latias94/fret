@@ -170,6 +170,7 @@ impl Expression {
             }
             Self::Stack(instructions) => instructions,
             Self::Format(segments) => {
+                *remaining = remaining.checked_sub(1 + segments.len())?;
                 let mut ops = Ops::new();
                 for segment in segments {
                     if let Some(precision) = segment.precision {

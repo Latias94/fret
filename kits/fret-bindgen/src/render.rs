@@ -435,15 +435,15 @@ impl Bindings {
         action: &::fret_data::UiAction,
     ) -> ::core::result::Result<::core::option::Option<::fret_data::ActionWireEnvelope>, ::fret_data::ActionWireError> {
         let ::fret_data::UiAction::Trigger { action, payload, .. } = action else {
-            return Ok(None);
+            return Ok(::core::option::Option::None);
         };
-        let Some(name) = self.actions.name(*action) else {
-            return Ok(None);
+        let ::core::option::Option::Some(name) = self.actions.name(*action) else {
+            return Ok(::core::option::Option::None);
         };
-        if store.action_interner().resolve(*action) != Some(name) {
+        if store.action_interner().resolve(*action) != ::core::option::Option::Some(name) {
             return Err(::fret_data::ActionWireError::UnknownAction);
         }
-        Action::decode(name, payload.as_ref())?.into_envelope().map(Some)
+        Action::decode(name, payload.as_ref())?.into_envelope().map(::core::option::Option::Some)
     }
 }
 "#;
@@ -495,8 +495,8 @@ const SCHEMA_PATH: &str = r#"
 #[derive(::core::fmt::Debug)]
 pub struct SchemaPath<T> {
     id: ::fret_data::PathId,
-    decode: fn(&::fret_data::UiValue) -> Option<T>,
-    encode: fn(T) -> Option<::fret_data::UiValue>,
+    decode: fn(&::fret_data::UiValue) -> ::core::option::Option<T>,
+    encode: fn(T) -> ::core::option::Option<::fret_data::UiValue>,
 }
 
 impl<T> ::core::marker::Copy for SchemaPath<T> {}
@@ -509,7 +509,7 @@ impl<T> ::core::clone::Clone for SchemaPath<T> {
 impl<T> SchemaPath<T> {
     pub fn id(self) -> ::fret_data::PathId { self.id }
 
-    pub fn get(self, store: &::fret_data::DataStore) -> Option<T> {
+    pub fn get(self, store: &::fret_data::DataStore) -> ::core::option::Option<T> {
         (self.decode)(store.get(self.id)?)
     }
 
@@ -526,7 +526,7 @@ const READ_SCHEMA_PATH: &str = r#"
 #[derive(::core::fmt::Debug)]
 pub struct ReadSchemaPath<T> {
     id: ::fret_data::PathId,
-    decode: fn(&::fret_data::UiValue) -> Option<T>,
+    decode: fn(&::fret_data::UiValue) -> ::core::option::Option<T>,
 }
 
 impl<T> ::core::marker::Copy for ReadSchemaPath<T> {}
@@ -539,7 +539,7 @@ impl<T> ::core::clone::Clone for ReadSchemaPath<T> {
 impl<T> ReadSchemaPath<T> {
     pub fn id(self) -> ::fret_data::PathId { self.id }
 
-    pub fn get(self, store: &::fret_data::DataStore) -> Option<T> {
+    pub fn get(self, store: &::fret_data::DataStore) -> ::core::option::Option<T> {
         (self.decode)(store.get(self.id)?)
     }
 }
@@ -551,8 +551,8 @@ const SCHEMA_LOCAL_PATH: &str = r#"
 #[derive(::core::fmt::Debug)]
 pub struct SchemaLocalPath<T> {
     path: ::fret_data::patch::UntypedLocalPath,
-    decode: fn(&::fret_data::UiValue) -> Option<T>,
-    encode: fn(T) -> Option<::fret_data::UiValue>,
+    decode: fn(&::fret_data::UiValue) -> ::core::option::Option<T>,
+    encode: fn(T) -> ::core::option::Option<::fret_data::UiValue>,
 }
 
 impl<T> ::core::marker::Copy for SchemaLocalPath<T> {}
@@ -563,11 +563,11 @@ impl<T> ::core::clone::Clone for SchemaLocalPath<T> {
 
 #[allow(dead_code)]
 impl<T> SchemaLocalPath<T> {
-    pub fn path(self, mounted: &::fret_data::patch::MountedBlueprint, instance: ::fret_data::patch::InstanceId) -> Option<::fret_data::PathId> {
+    pub fn path(self, mounted: &::fret_data::patch::MountedBlueprint, instance: ::fret_data::patch::InstanceId) -> ::core::option::Option<::fret_data::PathId> {
         self.path.path(mounted, instance)
     }
 
-    pub fn get(self, mounted: &::fret_data::patch::MountedBlueprint, store: &::fret_data::DataStore, instance: ::fret_data::patch::InstanceId) -> Option<T> {
+    pub fn get(self, mounted: &::fret_data::patch::MountedBlueprint, store: &::fret_data::DataStore, instance: ::fret_data::patch::InstanceId) -> ::core::option::Option<T> {
         (self.decode)(self.path.get(mounted, store, instance)?)
     }
 

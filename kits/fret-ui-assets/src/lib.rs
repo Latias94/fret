@@ -58,17 +58,12 @@ mod decimal_u64 {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Revision {
-            Decimal(String),
-            Legacy(u64),
+        let text = String::deserialize(deserializer)?;
+        let value: u64 = text.parse().map_err(D::Error::custom)?;
+        if value.to_string() != text {
+            return Err(D::Error::custom("expected canonical decimal revision"));
         }
-
-        match Revision::deserialize(deserializer)? {
-            Revision::Decimal(value) => value.parse().map_err(D::Error::custom),
-            Revision::Legacy(value) => Ok(value),
-        }
+        Ok(value)
     }
 }
 

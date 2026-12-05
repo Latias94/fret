@@ -816,7 +816,8 @@ impl fmt::Debug for DataStore {
 }
 impl DataStore {
     pub(crate) fn advance_choreography(&mut self, tree: &mut UiTree) -> bool {
-        self.choreography.advance(tree, &mut self.state.actions)
+        self.choreography
+            .advance(tree, &mut self.state.actions, self.privacy_generation)
     }
 
     pub fn material_registry(&self) -> &MaterialRegistry {
@@ -1724,6 +1725,9 @@ impl DataStore {
         };
         pub(crate) fn register_extern(&mut self, name: &str, contract: Extern) -> Result<PathId, StoreError> = {
             let path = self.path(name);
+            if contract.linked.as_ref().is_some_and(crate::lowering::types::LinkedType::contains_node_ref) {
+                return Err(StoreError::Extern(path));
+            }
             let value = self.get(path).expect("interned extern path");
             let decoded = if let Some(codec) = contract.codec && *value != Null {
                 Some(codec.decode(value).ok_or(StoreError::Extern(path))?)
@@ -3019,8 +3023,7 @@ impl DataStore {
                     let mut value = match self.state.eval_binding(&binding.expr, &mut self.scratch, previous, (max_bytes, metrics)) {
                         Ok(value) => value,
                         Err(EvalError::Arithmetic(fault)) if !presence_only => {
-                            if binding.expr.dependencies().all(|path| self.state.interner.index(path)
-                                .is_some_and(|idx| self.state.paths[idx].secret.is_none())) {
+                            if binding.expr.dependencies().all(|path| !self.state.is_redacted(path)) {
                                 self.evaluation_faults.record(fault);
                             }
                             if previous.is_none() && let Some(mount) = self.mounts.get_mut(&binding.owner) {
@@ -3727,6 +3730,37 @@ impl Journal {
     }
 }
 impl StoreState {
+    fn is_redacted(&self, path: PathId) -> bool {
+        let mut pending = SmallVec::<[PathId; 8]>::from_slice(&[path]);
+        let mut visited = FxHashSet::default();
+        while let Some(path) = pending.pop() {
+            let Some(index) = self.interner.index(path) else {
+                return true;
+            };
+            if self.paths[index].secret.is_some() {
+                return true;
+            }
+            let mut deps = self.privacy_dependencies(path).peekable();
+            if deps.peek().is_some() && visited.insert(path) {
+                pending.extend(deps);
+            }
+        }
+        false
+    }
+
+    fn privacy_dependencies(&self, path: PathId) -> impl Iterator<Item = PathId> + '_ {
+        let slot = self.interner.index(path).map(|index| &self.paths[index]);
+        slot.and_then(|slot| slot.computed.as_deref())
+            .into_iter()
+            .flat_map(|computed| computed.expr.dependencies())
+            .chain(
+                slot.and_then(|slot| slot.state_default.as_deref())
+                    .into_iter()
+                    .flat_map(|expr| expr.dependencies()),
+            )
+            .chain(self.projection_parent(path))
+    }
+
     fn row_source_path(&self, mut path: PathId) -> PathId {
         while let Some(parent) = self.projection_parent(path) {
             path = parent;

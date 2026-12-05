@@ -106,16 +106,19 @@ fn scheme_paths_are_canonical_and_stay_within_their_root() {
         "plugin+media.v2-1://ui/sprites/hero.png"
     );
     assert_eq!(
-        base.resolve(&AssetRef::new("@kit/hero.png").unwrap())
+        base.resolve(&AssetRef::new("@kit/assets/hero.png").unwrap())
             .unwrap()
             .as_str(),
-        "@kit/hero.png"
+        "@kit/assets/hero.png"
     );
     assert!(
         base.resolve(&AssetRef::new("../../hero.png").unwrap())
             .is_err()
     );
-    assert_eq!(AssetUri::new("@kit/hero.png").unwrap().scheme_path(), None);
+    assert_eq!(
+        AssetUri::new("@kit/assets/hero.png").unwrap().scheme_path(),
+        None
+    );
     let scope = AssetUri::new("rt://preview").unwrap();
     assert_eq!(scope.scheme_path(), Some("preview"));
     assert_eq!(

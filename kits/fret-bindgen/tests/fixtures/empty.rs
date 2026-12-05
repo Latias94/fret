@@ -105,15 +105,15 @@ impl Bindings {
         action: &::fret_data::UiAction,
     ) -> ::core::result::Result<::core::option::Option<::fret_data::ActionWireEnvelope>, ::fret_data::ActionWireError> {
         let ::fret_data::UiAction::Trigger { action, payload, .. } = action else {
-            return Ok(None);
+            return Ok(::core::option::Option::None);
         };
-        let Some(name) = self.actions.name(*action) else {
-            return Ok(None);
+        let ::core::option::Option::Some(name) = self.actions.name(*action) else {
+            return Ok(::core::option::Option::None);
         };
-        if store.action_interner().resolve(*action) != Some(name) {
+        if store.action_interner().resolve(*action) != ::core::option::Option::Some(name) {
             return Err(::fret_data::ActionWireError::UnknownAction);
         }
-        Action::decode(name, payload.as_ref())?.into_envelope().map(Some)
+        Action::decode(name, payload.as_ref())?.into_envelope().map(::core::option::Option::Some)
     }
 }
 

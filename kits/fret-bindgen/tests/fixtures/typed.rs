@@ -23,16 +23,16 @@ fn fret_decode_1(value: &::fret_data::UiValue) -> ::core::option::Option<::std::
 #[allow(dead_code)]
 fn fret_encode_2(value: ::core::option::Option<::std::sync::Arc<::core::primitive::str>>) -> ::core::option::Option<::fret_data::UiValue> {
     match value {
-        Some(value) => fret_encode_1(value).filter(|value| value != &::fret_data::UiValue::Null),
-        None => Some(::fret_data::UiValue::Null),
+        ::core::option::Option::Some(value) => fret_encode_1(value).filter(|value| value != &::fret_data::UiValue::Null),
+        ::core::option::Option::None => ::core::option::Option::Some(::fret_data::UiValue::Null),
     }
 }
 
 #[allow(dead_code)]
 fn fret_decode_2(value: &::fret_data::UiValue) -> ::core::option::Option<::core::option::Option<::std::sync::Arc<::core::primitive::str>>> {
     match value {
-        ::fret_data::UiValue::Null => Some(None),
-        value => fret_decode_1(value).map(Some),
+        ::fret_data::UiValue::Null => ::core::option::Option::Some(::core::option::Option::None),
+        value => fret_decode_1(value).map(::core::option::Option::Some),
     }
 }
 
@@ -46,9 +46,9 @@ pub enum Status {
 #[allow(dead_code)]
 fn fret_encode_3(value: Status) -> ::core::option::Option<::fret_data::UiValue> {
     match value {
-        Status::Ready => Some(::fret_data::UiValue::from("Ready")),
-        Status::Failed(value) => Some(::fret_data::UiValue::Object(::std::collections::BTreeMap::from([("Failed".into(), fret_encode_0(value)?)]).into())),
-        Status::Note(value) => Some(::fret_data::UiValue::Object(::std::collections::BTreeMap::from([("Note".into(), fret_encode_2(value)?)]).into())),
+        Status::Ready => ::core::option::Option::Some(::fret_data::UiValue::from("Ready")),
+        Status::Failed(value) => ::core::option::Option::Some(::fret_data::UiValue::Object(::std::collections::BTreeMap::from([("Failed".into(), fret_encode_0(value)?)]).into())),
+        Status::Note(value) => ::core::option::Option::Some(::fret_data::UiValue::Object(::std::collections::BTreeMap::from([("Note".into(), fret_encode_2(value)?)]).into())),
     }
 }
 
@@ -56,18 +56,18 @@ fn fret_encode_3(value: Status) -> ::core::option::Option<::fret_data::UiValue> 
 fn fret_decode_3(value: &::fret_data::UiValue) -> ::core::option::Option<Status> {
     match value {
         ::fret_data::UiValue::Str(name) => match name.as_ref() {
-            "Ready" => Some(Status::Ready),
-            _ => None,
+            "Ready" => ::core::option::Option::Some(Status::Ready),
+            _ => ::core::option::Option::None,
         },
         ::fret_data::UiValue::Object(fields) if fields.len() == 1 => {
             let (name, value) = fields.first_key_value()?;
             match name.as_str() {
                 "Failed" => fret_decode_0(value).map(Status::Failed),
                 "Note" => fret_decode_2(value).map(Status::Note),
-                _ => None,
+                _ => ::core::option::Option::None,
             }
         },
-        _ => None,
+        _ => ::core::option::Option::None,
     }
 }
 
@@ -84,8 +84,8 @@ impl Status {
 
 #[allow(dead_code)]
 fn fret_encode_4(value: ::std::vec::Vec<::core::option::Option<::std::sync::Arc<::core::primitive::str>>>) -> ::core::option::Option<::fret_data::UiValue> {
-    let items: ::std::vec::Vec<_> = value.into_iter().map(fret_encode_2).collect::<Option<_>>()?;
-    Some(::fret_data::UiValue::List(items.into()))
+    let items: ::std::vec::Vec<_> = value.into_iter().map(fret_encode_2).collect::<::core::option::Option<_>>()?;
+    ::core::option::Option::Some(::fret_data::UiValue::List(items.into()))
 }
 
 #[allow(dead_code)]
@@ -109,24 +109,24 @@ fn fret_encode_5(value: Report) -> ::core::option::Option<::fret_data::UiValue> 
     fields.insert("status".into(), fret_encode_3(value.status)?);
     fields.insert("note".into(), fret_encode_2(value.note)?);
     fields.insert("aliases".into(), fret_encode_4(value.aliases)?);
-    if let Some(value) = value.known {
+    if let ::core::option::Option::Some(value) = value.known {
         fields.insert("known".into(), fret_encode_2(value)?);
     }
-    Some(::fret_data::UiValue::Object(fields.into()))
+    ::core::option::Option::Some(::fret_data::UiValue::Object(fields.into()))
 }
 
 #[allow(dead_code)]
 fn fret_decode_5(value: &::fret_data::UiValue) -> ::core::option::Option<Report> {
     let fields = value.as_object()?;
-    if fields.keys().any(|key| !matches!(key.as_str(), "sequence" | "status" | "note" | "aliases" | "known")) { return None; }
-    Some(Report {
+    if fields.keys().any(|key| !matches!(key.as_str(), "sequence" | "status" | "note" | "aliases" | "known")) { return ::core::option::Option::None; }
+    ::core::option::Option::Some(Report {
         sequence: fret_decode_0(fields.get("sequence")?)?,
         status: fret_decode_3(fields.get("status")?)?,
         note: fret_decode_2(fields.get("note")?)?,
         aliases: fret_decode_4(fields.get("aliases")?)?,
         known: match fields.get("known") {
-            Some(value) => Some(fret_decode_2(value)?),
-            None => None,
+            ::core::option::Option::Some(value) => ::core::option::Option::Some(fret_decode_2(value)?),
+            ::core::option::Option::None => ::core::option::Option::None,
         },
     })
 }
@@ -145,16 +145,16 @@ impl Report {
 #[allow(dead_code)]
 fn fret_encode_6(value: ::core::option::Option<Status>) -> ::core::option::Option<::fret_data::UiValue> {
     match value {
-        Some(value) => fret_encode_3(value).filter(|value| value != &::fret_data::UiValue::Null),
-        None => Some(::fret_data::UiValue::Null),
+        ::core::option::Option::Some(value) => fret_encode_3(value).filter(|value| value != &::fret_data::UiValue::Null),
+        ::core::option::Option::None => ::core::option::Option::Some(::fret_data::UiValue::Null),
     }
 }
 
 #[allow(dead_code)]
 fn fret_decode_6(value: &::fret_data::UiValue) -> ::core::option::Option<::core::option::Option<Status>> {
     match value {
-        ::fret_data::UiValue::Null => Some(None),
-        value => fret_decode_3(value).map(Some),
+        ::fret_data::UiValue::Null => ::core::option::Option::Some(::core::option::Option::None),
+        value => fret_decode_3(value).map(::core::option::Option::Some),
     }
 }
 
@@ -166,22 +166,22 @@ fn fret_encode_7(value: ::fret_core::layout::Length) -> ::core::option::Option<:
 
 #[allow(dead_code)]
 fn fret_decode_7(value: &::fret_data::UiValue) -> ::core::option::Option<::fret_core::layout::Length> {
-    if matches!(value, ::fret_data::UiValue::Length(_)) { value.length() } else { None }
+    if matches!(value, ::fret_data::UiValue::Length(_)) { value.length() } else { ::core::option::Option::None }
 }
 
 #[allow(dead_code)]
 fn fret_encode_8(value: ::core::option::Option<::fret_core::layout::Length>) -> ::core::option::Option<::fret_data::UiValue> {
     match value {
-        Some(value) => fret_encode_7(value).filter(|value| value != &::fret_data::UiValue::Null),
-        None => Some(::fret_data::UiValue::Null),
+        ::core::option::Option::Some(value) => fret_encode_7(value).filter(|value| value != &::fret_data::UiValue::Null),
+        ::core::option::Option::None => ::core::option::Option::Some(::fret_data::UiValue::Null),
     }
 }
 
 #[allow(dead_code)]
 fn fret_decode_8(value: &::fret_data::UiValue) -> ::core::option::Option<::core::option::Option<::fret_core::layout::Length>> {
     match value {
-        ::fret_data::UiValue::Null => Some(None),
-        value => fret_decode_7(value).map(Some),
+        ::fret_data::UiValue::Null => ::core::option::Option::Some(::core::option::Option::None),
+        value => fret_decode_7(value).map(::core::option::Option::Some),
     }
 }
 
@@ -203,8 +203,8 @@ pub const ENGINE_SCHEMA_DIGEST: &str = "f5659cd54bf0cacfe81d33b53b9c6f4f54386d01
 #[derive(::core::fmt::Debug)]
 pub struct SchemaPath<T> {
     id: ::fret_data::PathId,
-    decode: fn(&::fret_data::UiValue) -> Option<T>,
-    encode: fn(T) -> Option<::fret_data::UiValue>,
+    decode: fn(&::fret_data::UiValue) -> ::core::option::Option<T>,
+    encode: fn(T) -> ::core::option::Option<::fret_data::UiValue>,
 }
 
 impl<T> ::core::marker::Copy for SchemaPath<T> {}
@@ -217,7 +217,7 @@ impl<T> ::core::clone::Clone for SchemaPath<T> {
 impl<T> SchemaPath<T> {
     pub fn id(self) -> ::fret_data::PathId { self.id }
 
-    pub fn get(self, store: &::fret_data::DataStore) -> Option<T> {
+    pub fn get(self, store: &::fret_data::DataStore) -> ::core::option::Option<T> {
         (self.decode)(store.get(self.id)?)
     }
 
@@ -232,7 +232,7 @@ impl<T> SchemaPath<T> {
 #[derive(::core::fmt::Debug)]
 pub struct ReadSchemaPath<T> {
     id: ::fret_data::PathId,
-    decode: fn(&::fret_data::UiValue) -> Option<T>,
+    decode: fn(&::fret_data::UiValue) -> ::core::option::Option<T>,
 }
 
 impl<T> ::core::marker::Copy for ReadSchemaPath<T> {}
@@ -245,7 +245,7 @@ impl<T> ::core::clone::Clone for ReadSchemaPath<T> {
 impl<T> ReadSchemaPath<T> {
     pub fn id(self) -> ::fret_data::PathId { self.id }
 
-    pub fn get(self, store: &::fret_data::DataStore) -> Option<T> {
+    pub fn get(self, store: &::fret_data::DataStore) -> ::core::option::Option<T> {
         (self.decode)(store.get(self.id)?)
     }
 }
@@ -255,8 +255,8 @@ impl<T> ReadSchemaPath<T> {
 #[derive(::core::fmt::Debug)]
 pub struct SchemaLocalPath<T> {
     path: ::fret_data::patch::UntypedLocalPath,
-    decode: fn(&::fret_data::UiValue) -> Option<T>,
-    encode: fn(T) -> Option<::fret_data::UiValue>,
+    decode: fn(&::fret_data::UiValue) -> ::core::option::Option<T>,
+    encode: fn(T) -> ::core::option::Option<::fret_data::UiValue>,
 }
 
 impl<T> ::core::marker::Copy for SchemaLocalPath<T> {}
@@ -267,11 +267,11 @@ impl<T> ::core::clone::Clone for SchemaLocalPath<T> {
 
 #[allow(dead_code)]
 impl<T> SchemaLocalPath<T> {
-    pub fn path(self, mounted: &::fret_data::patch::MountedBlueprint, instance: ::fret_data::patch::InstanceId) -> Option<::fret_data::PathId> {
+    pub fn path(self, mounted: &::fret_data::patch::MountedBlueprint, instance: ::fret_data::patch::InstanceId) -> ::core::option::Option<::fret_data::PathId> {
         self.path.path(mounted, instance)
     }
 
-    pub fn get(self, mounted: &::fret_data::patch::MountedBlueprint, store: &::fret_data::DataStore, instance: ::fret_data::patch::InstanceId) -> Option<T> {
+    pub fn get(self, mounted: &::fret_data::patch::MountedBlueprint, store: &::fret_data::DataStore, instance: ::fret_data::patch::InstanceId) -> ::core::option::Option<T> {
         (self.decode)(self.path.get(mounted, store, instance)?)
     }
 
@@ -510,15 +510,15 @@ impl Bindings {
         action: &::fret_data::UiAction,
     ) -> ::core::result::Result<::core::option::Option<::fret_data::ActionWireEnvelope>, ::fret_data::ActionWireError> {
         let ::fret_data::UiAction::Trigger { action, payload, .. } = action else {
-            return Ok(None);
+            return Ok(::core::option::Option::None);
         };
-        let Some(name) = self.actions.name(*action) else {
-            return Ok(None);
+        let ::core::option::Option::Some(name) = self.actions.name(*action) else {
+            return Ok(::core::option::Option::None);
         };
-        if store.action_interner().resolve(*action) != Some(name) {
+        if store.action_interner().resolve(*action) != ::core::option::Option::Some(name) {
             return Err(::fret_data::ActionWireError::UnknownAction);
         }
-        Action::decode(name, payload.as_ref())?.into_envelope().map(Some)
+        Action::decode(name, payload.as_ref())?.into_envelope().map(::core::option::Option::Some)
     }
 }
 

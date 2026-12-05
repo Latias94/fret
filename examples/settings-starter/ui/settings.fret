@@ -21,6 +21,7 @@ template Settings {
         gap: 14px
         bg: #151f2c
         text &settings_heading {
+            key: "settings-heading"
             value: "Settings"
             height: 38px
             font-size: 26px
@@ -29,6 +30,7 @@ template Settings {
         switch &details {
             value <=> settings_show_details
             box &details_toggle @part(trigger) {
+                key: "details-toggle"
                 class: "details-switch"
                 width: 248px
                 height: 44px
@@ -43,7 +45,8 @@ template Settings {
             }
         }
         text &details_status {
-            text: settings_show_details == true ? "Connection: online" : "Connection details are hidden"
+            key: "details-status"
+            value: settings_show_details == true ? "Connection: online" : "Connection details are hidden"
             height: 24px
             font-size: 15px
             color: #becbd9

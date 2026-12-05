@@ -35,7 +35,7 @@ export template Form {
         } else if (show_submit) {
             button &form_submit @part(trigger) {
                 class: "app-button app-button-text"
-                align-self: "start"
+                align-self: "stretch"
                 label: submit_label
             }
         }

@@ -3101,7 +3101,7 @@ impl BaseRuntime {
     fn commit_tree_rename(
         &mut self,
         tree: &mut UiTree,
-        store: &DataStore,
+        _store: &DataStore,
         id: ControlId,
         restore_focus: bool,
     ) {
@@ -3143,36 +3143,13 @@ impl BaseRuntime {
                 point: None,
                 command_context: None,
             };
-            match route {
-                fret_data::patch::EventRoute::Authored(_) => {
-                    route.dispatch(
-                        tree,
-                        control.root,
-                        rename.editor,
-                        &fret_core::EventKind::named("rename"),
-                        input,
-                    );
-                }
-                fret_data::patch::EventRoute::Legacy(action) => {
-                    let action = UiAction::Trigger {
-                        source: rename.editor,
-                        action,
-                        payload: input.payload,
-                        source_kind: input.source_kind,
-                        seat: input.seat,
-                        surface: input.surface,
-                        tx: input.tx,
-                        point: input.point,
-                        command_context: input.command_context,
-                    };
-                    if let Some(action) = view
-                        .guard_action(tree, store, action)
-                        .and_then(|action| view.validate_action(tree, action))
-                    {
-                        tree.emit_action(action);
-                    }
-                }
-            }
+            route.dispatch(
+                tree,
+                control.root,
+                rename.editor,
+                &fret_core::EventKind::named("rename"),
+                input,
+            );
         }
         self.cancel_tree_rename(tree, id, restore_focus);
         self.project(tree, id);

@@ -128,7 +128,12 @@ export template WorkspacePage {
                                 min: 25,
                                 max: 100,
                             )
-                            Fieldset(appearance: "app-gallery-tools") {
+                            Fieldset() {
+                                root {
+                                    flex-direction: "row"
+                                    flex-wrap: "wrap"
+                                    align-items: "center"
+                                }
                                 Checkbox &grid_toggle(
                                     label: t("Show grid", fallback: "Show grid"),
                                     checked <=> show_grid,
@@ -192,7 +197,7 @@ export template WorkspacePage {
                     )
                     RecentExport(
                         name: "Review.png",
-                        detail: "PNG / 1920 × 1080",
+                        detail: "PNG · 1920 × 1080",
                         visible: contains("review.png", lower(trim(file_search))),
                         label: "Ready",
                         tone: success,

@@ -62,12 +62,6 @@ impl Localizer for MessageKeys {
 
 #[test]
 fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text() {
-    super::with_app_gallery_stack(
-        app_gallery_fits_its_three_viewports_with_expanded_rtl_text_fixture,
-    );
-}
-
-fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text_fixture() {
     for size in [(1220.0, 860.0), (960.0, 720.0), (720.0, 640.0)] {
         let mut store = gallery_data();
         store.set_localizer(Some(Box::new(PseudoLocalizer::new(
@@ -213,13 +207,6 @@ fn app_modal_samples_entrance_reversal_and_reduced_motion() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
-    super::with_app_gallery_stack(
-        app_gallery_keyboard_switches_sections_and_projects_modal_focus_fixture,
-    );
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn app_gallery_keyboard_switches_sections_and_projects_modal_focus_fixture() {
     use accesskit_consumer::Tree;
     use fret_a11y::accesskit::{Role, Toggled};
     use fret_core::{InputEvent, KeyCode, KeyStroke, NavDirection};

@@ -139,31 +139,29 @@ fn nested_records_use_the_registered_field_contract() {
 }
 
 const COMPOSED: &str = r#"@fret(1)
-extern incoming: List<Value>
+extern incoming: List<u64>
 state edited: Bool = false
 action first()
 action observed(Bool)
 action save(List<u64>)
 template Wrapper {
-    slot body(merge: true) {
-        on click => { emit observed(edited); emit save(incoming); }
-    }
+    slot body;
 }
 template Main {
     Wrapper {
         slot body {
-            button &run { key: "run"; on click => { set edited = true; emit first(); } }
+            button &run { key: "run"; on click => { set edited = true; emit first(); emit observed(edited); emit save([incoming[0]]); } }
         }
     }
 }
 "#;
 
 #[test]
-fn later_slot_observer_failure_rolls_back_projected_handler_and_action_ids() {
+fn later_operation_failure_rolls_back_projected_handler_and_action_ids() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let incoming = store.path("incoming");
-    assert!(store.set(incoming, UiValue::List([UiValue::I64(-1)].into())));
+    assert!(store.set(incoming, UiValue::List([].into())));
     let mounted = mount_blueprint(
         &mut tree,
         &mut store,
@@ -210,20 +208,29 @@ fn later_slot_observer_failure_rolls_back_projected_handler_and_action_ids() {
 }
 
 #[test]
-fn projected_handler_and_observer_cannot_both_write() {
-    let source = COMPOSED.replace("emit observed(edited)", "set edited = false");
-    let mut tree = UiTree::new();
-    let mut store = DataStore::new();
-    let error = mount_blueprint(
-        &mut tree,
-        &mut store,
-        parse_blueprint(&source).unwrap(),
-        "Main",
-        None,
-    )
-    .unwrap_err();
+fn projected_node_cannot_have_duplicate_event_writers() {
+    let source = COMPOSED.replace(
+        "emit observed(edited); emit save([incoming[0]]); }",
+        "} on click => set edited = false;",
+    );
+    let error = parse_blueprint(&source)
+        .and_then(|blueprint| blueprint.compile(&[]))
+        .unwrap_err();
     assert!(
         error.message.contains("duplicate event writer"),
         "{error:?}"
     );
+}
+
+#[test]
+fn dynamic_lists_do_not_implicitly_narrow_to_typed_action_payloads() {
+    let source = r#"@fret(1)
+extern incoming: List<Value>
+action save(List<Int>)
+template Main {
+    button { on click => emit save(incoming) }
+}
+"#;
+    let error = parse_blueprint(source).unwrap().compile(&[]).unwrap_err();
+    assert!(error.message.contains("expression type does not match"));
 }

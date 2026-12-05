@@ -116,7 +116,6 @@ struct Scope<'a> {
     caller: Option<(&'a Node, &'a Self)>,
     forwarded: &'a [CallProperty<'a, ()>],
     caller_classes: &'a [(&'a Entry, ())],
-    merged: &'a [CallProperty<'a, ()>],
     checked_scope: bool,
 }
 
@@ -137,7 +136,6 @@ struct TemplateContext {
     lexical: Rc<LexicalScope>,
     forwarded: SmallVec<[SourceSpan; 4]>,
     caller_classes: SmallVec<[SourceSpan; 2]>,
-    merged: SmallVec<[SourceSpan; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -258,11 +256,6 @@ impl<'a> ProjectAnalysis<'a> {
                     .iter()
                     .map(|(entry, _)| entry.span)
                     .collect(),
-                merged: scope
-                    .merged
-                    .iter()
-                    .map(|(_, entry, _)| entry.span)
-                    .collect(),
             })
         {
             return;
@@ -369,7 +362,6 @@ impl<'a> ProjectAnalysis<'a> {
             caller: Some((call, caller)),
             forwarded: &forwarded,
             caller_classes: &caller_classes,
-            merged: caller.merged,
             checked_scope: false,
         };
         self.template(index, &scope);
@@ -377,23 +369,13 @@ impl<'a> ProjectAnalysis<'a> {
 
     fn slot(&mut self, node: &Node, scope: &Scope<'_>) {
         let projection = scope.caller.and_then(|(call, caller)| {
-            let (nodes, owner) =
-                projected_slot(&call.children, node.name().ok()?, node.flag("merge-props"))?;
+            let (nodes, owner) = projected_slot(&call.children, node.name().ok()?)?;
             Some((caller, nodes, owner))
         });
         let (caller, nodes, owner) = projection.unwrap_or((scope, &node.children, Some(node)));
-        let mut merged = SmallVec::<[_; 8]>::from_slice(scope.merged);
-        if projection.is_some() && node.flag("merge-props") {
-            merged.extend(
-                node.entries
-                    .iter()
-                    .filter_map(|entry| Some((crate::blueprint::use_argument(entry)?, entry, ()))),
-            );
-        }
         let child = Scope {
             caller_classes: scope.caller_classes,
             forwarded: scope.forwarded,
-            merged: &merged,
             ..caller.children(self.lexical(&caller.lexical, owner, nodes))
         };
         self.token_blocks(nodes, &child);
@@ -401,13 +383,7 @@ impl<'a> ProjectAnalysis<'a> {
     }
 
     fn element(&mut self, node: &Node, parent: &Scope<'_>, openers: &Openers<'_>) {
-        let properties = element_declarations(
-            node,
-            (),
-            parent.forwarded,
-            parent.caller_classes,
-            parent.merged,
-        );
+        let properties = element_declarations(node, (), parent.forwarded, parent.caller_classes);
         let anchor = properties
             .iter()
             .find(|(name, ..)| *name == "anchor")
@@ -493,7 +469,7 @@ impl<'a> ProjectAnalysis<'a> {
             let slot = |name: &str| {
                 scope
                     .caller
-                    .is_some_and(|(call, _)| projected_slot(&call.children, name, false).is_some())
+                    .is_some_and(|(call, _)| projected_slot(&call.children, name).is_some())
             };
             match validation::known_value(self.module, entry, slot) {
                 Some(UiValue::Bool(true)) => Always,

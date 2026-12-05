@@ -168,8 +168,7 @@ fn merge_slot_types<'a>(previous: &mut Locals<'a>, next: &Locals<'a>) {
 struct Signature<'a> {
     params: FxHashMap<&'a str, Option<DeclaredType<'a>>>,
     required: Vec<&'a Node>,
-    slots: FxHashMap<&'a str, bool>,
-    merges: Vec<&'a Node>,
+    slots: FxHashSet<&'a str>,
     rest: SmallVec<[&'a Node; 2]>,
     events: FxHashSet<&'a str>,
 }
@@ -198,15 +197,12 @@ impl<'a> Signature<'a> {
         let mut pending: SmallVec<_> = nodes.iter().collect::<SmallVec<[&Node; 8]>>();
         while let Some(node) = pending.pop() {
             if node.tag == "slot" {
-                *signature.slots.entry(node.name()?).or_default() |= node.flag("merge-props");
-                if node.flag("merge-props") {
-                    signature.merges.push(node);
-                }
+                signature.slots.insert(node.name()?);
             }
             if node.tag == "use" {
                 for child in &node.children {
                     if child.flag("@slot-relay") {
-                        signature.slots.entry(child.name()?).or_default();
+                        signature.slots.insert(child.name()?);
                     } else if child.slot_input() {
                         pending.extend(&child.children);
                     } else {
@@ -605,7 +601,7 @@ impl<'a> SourceValidation<'a> {
             if node.flag("@slot-anchor") {
                 let part = node.text("part");
                 node.span.ensure(
-                    node.authored_id().is_some() && !node.flag("merge-props"),
+                    node.authored_id().is_some(),
                     "anchor slot requires a unique wrapper handle and part",
                 )?;
                 node.span.ensure(
@@ -851,7 +847,7 @@ impl<'a> SourceValidation<'a> {
                 }
             }
         }
-        if !signature.slots.contains_key("default")
+        if !signature.slots.contains("default")
             && let Some(child) = call
                 .children
                 .iter()
@@ -862,43 +858,14 @@ impl<'a> SourceValidation<'a> {
         let mut passed = FxHashSet::default();
         for slot in call.children.iter().filter(|node| node.slot_input()) {
             let name = slot.name()?;
-            if !signature.slots.contains_key(name) {
+            if !signature.slots.contains(name) {
                 return fail(slot.span, format!("unknown slot `{name}`"));
             }
             if !passed.insert(name) {
                 return fail(slot.span, format!("duplicate slot `{name}`"));
             }
         }
-        for (&name, &merge) in &signature.slots {
-            if merge
-                && let Some((children, input)) =
-                    super::expand::projected_slot(&call.children, name, true)
-                && !input.is_some_and(|slot| slot.flag("@slot-relay"))
-            {
-                let span = input.map_or(call.span, |input| input.span);
-                let bounds = self.roots_with(
-                    children,
-                    PartScope {
-                        skip_named_slots: input.is_none(),
-                        ..Default::default()
-                    },
-                    &mut |root| {
-                        for merge in signature
-                            .merges
-                            .iter()
-                            .filter(|merge| merge.name().ok() == Some(name))
-                        {
-                            self.check_merge_attachment(merge, root)?;
-                        }
-                        Ok(())
-                    },
-                )?;
-                span.ensure(
-                    bounds == (1, 1),
-                    "a merge slot requires exactly one concrete root on every branch",
-                )?;
-            }
-        }
+
         Ok(())
     }
 
@@ -935,30 +902,6 @@ impl<'a> SourceValidation<'a> {
             },
             false,
         )
-    }
-
-    fn check_merge_attachment(&self, merge: &Node, projected: &Node) -> Parsed<()> {
-        for field in ["part", "owner"] {
-            if let (Some(expected), Some(actual)) = (merge.prop(field), projected.prop(field))
-                && (expected.as_str().is_none() || expected.as_str() != actual.as_str())
-            {
-                return fail(
-                    actual.span,
-                    format!("conflicting structural {field} on merge slot root"),
-                );
-            }
-        }
-        for observer in merge.children.iter().filter(|node| node.tag == "on") {
-            for handler in projected.children.iter().filter(|node| node.tag == "on") {
-                handler.span.ensure(
-                    observer.name()? != handler.name()?
-                        || !event_writes(observer)
-                        || !event_writes(handler),
-                    "duplicate event writer for merged request",
-                )?;
-            }
-        }
-        Ok(())
     }
 
     fn topology_bounds(
@@ -1448,7 +1391,7 @@ impl<'a> SourceValidation<'a> {
                             self.call_slot_exports(self.callee(node)?, node, locals, scope)?;
                         for (name, bindings) in bindings {
                             if let Some((projected, owner)) =
-                                super::expand::projected_slot(&node.children, name, false)
+                                super::expand::projected_slot(&node.children, name)
                             {
                                 locals.extend(self.projected_bindings(owner, &bindings)?);
                                 self.collect_slot_exports(
@@ -1470,9 +1413,10 @@ impl<'a> SourceValidation<'a> {
                 "slot" => {
                     let bindings = self.slot_exports(node, locals);
                     let name = node.name()?;
-                    if scope.call.is_some_and(|call| {
-                        slot_content(call.node, name, node.flag("merge-props")).is_some()
-                    }) {
+                    if scope
+                        .call
+                        .is_some_and(|call| slot_content(call.node, name).is_some())
+                    {
                         exports
                             .entry(name)
                             .and_modify(|previous| merge_slot_types(previous, &bindings))
@@ -1777,9 +1721,7 @@ impl<'a> SourceValidation<'a> {
         caller: &PartScope<'_>,
     ) -> Parsed<()> {
         if !self.module.custom_tags.iter().any(has_part_constraints)
-            || call.children.is_empty()
-                && caller.merged_part.is_none()
-                && !self.empty_part_calls.insert(index)
+            || call.children.is_empty() && !self.empty_part_calls.insert(index)
         {
             return Ok(());
         }
@@ -1905,7 +1847,7 @@ impl<'a> SourceValidation<'a> {
             }
             "use" => {
                 let index = self.callee(node)?;
-                let key = (node.children.is_empty() && scope.merged_part.is_none()).then_some((
+                let key = node.children.is_empty().then_some((
                     index,
                     query,
                     matches!(parent, PartParent::Controller),
@@ -1978,14 +1920,7 @@ impl<'a> SourceValidation<'a> {
         node.entries
             .iter()
             .rfind(|entry| canonical_property(&node.tag, entry.field()) == "part")
-            .map_or_else(
-                || {
-                    scope
-                        .merged_part
-                        .map_or(Some(UiValue::Null), |entry| constant(self.module, entry))
-                },
-                |entry| self.static_value(entry, scope),
-            )
+            .map_or(Some(UiValue::Null), |entry| self.static_value(entry, scope))
     }
 
     fn condition(&self, entry: &Entry, scope: &PartScope<'_>) -> Option<bool> {
@@ -2001,13 +1936,9 @@ impl<'a> SourceValidation<'a> {
             return constant(self.module, entry);
         };
         known_value(self.module, entry, |name| {
-            slot_content(call.node, name, false).is_some()
+            slot_content(call.node, name).is_some()
         })
     }
-}
-
-fn event_writes(node: &Node) -> bool {
-    matches!(node.tag.as_str(), "set" | "write-intent") || node.children.iter().any(event_writes)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2023,7 +1954,6 @@ struct PartQuery {
 struct PartScope<'a> {
     call: Option<PartCall<'a>>,
     skip_named_slots: bool,
-    merged_part: Option<&'a Entry>,
 }
 
 #[derive(Clone, Copy)]
@@ -2037,15 +1967,11 @@ impl<'a> PartScope<'a> {
         Self {
             call: Some(PartCall { node, caller }),
             skip_named_slots: false,
-            merged_part: caller.merged_part,
         }
     }
 
     fn children(self) -> Self {
-        Self {
-            merged_part: None,
-            ..self.flow()
-        }
+        self.flow()
     }
 
     fn flow(self) -> Self {
@@ -2063,35 +1989,21 @@ impl<'a> PartScope<'a> {
         let Some(call) = self.call else {
             return Ok(None);
         };
-        let merged_part = if node.flag("merge-props") {
-            node.entries
-                .iter()
-                .rfind(|entry| parameter_name(entry.field()) == "part")
-        } else {
-            None
-        };
-        Ok(Some(
-            match slot_content(call.node, node.name()?, node.flag("merge-props")) {
-                Some((nodes, skip_named_slots)) => (
-                    nodes,
-                    Self {
-                        skip_named_slots,
-                        merged_part: merged_part.or(self.merged_part),
-                        ..*call.caller
-                    },
-                ),
-                None => (&node.children, self.flow()),
-            },
-        ))
+        Ok(Some(match slot_content(call.node, node.name()?) {
+            Some((nodes, skip_named_slots)) => (
+                nodes,
+                Self {
+                    skip_named_slots,
+                    ..*call.caller
+                },
+            ),
+            None => (&node.children, self.flow()),
+        }))
     }
 }
 
-fn slot_content<'a>(
-    call: &'a Node,
-    name: &str,
-    empty_fallback: bool,
-) -> Option<(&'a [Node], bool)> {
-    let (nodes, owner) = super::expand::projected_slot(&call.children, name, empty_fallback)?;
+fn slot_content<'a>(call: &'a Node, name: &str) -> Option<(&'a [Node], bool)> {
+    let (nodes, owner) = super::expand::projected_slot(&call.children, name)?;
     Some((nodes, owner.is_none()))
 }
 
@@ -2258,26 +2170,37 @@ pub(super) fn validate_effect_ownership(
     use super::PropertyValue;
     use crate::motion::Effect;
 
-    fn visit(module: &CompiledModule, store: &crate::DataStore, roots: &[Desired]) -> Parsed<bool> {
+    fn visit(
+        module: &CompiledModule,
+        store: &crate::DataStore,
+        roots: &[Desired],
+    ) -> Parsed<(bool, Option<Span>)> {
         let mut effects = false;
+        let mut private = None;
         for item in roots {
             let node = &item.node;
             let properties = || node.props.iter().chain(&node.rules.props);
-            let descendant_effects = visit(module, store, &item.children)?;
+            let (descendant_effects, descendant_private) = visit(module, store, &item.children)?;
             let local_effects = item.handlers.is_some()
-                || !node.event.actions.is_empty()
                 || properties().any(|property| {
                     matches!(
                         property.1,
                         PropertyValue::Declaration(_, Effect::Cue(_, Some(_)))
                     )
                 });
-            if descendant_effects || local_effects {
-                validate_private_geometry(module, store, node, properties())?;
+            if private.is_none() {
+                private = descendant_private
+                    .or_else(|| private_geometry(module, store, node, properties()));
             }
             effects |= descendant_effects || local_effects;
         }
-        Ok(effects)
+        if effects && let Some(span) = private {
+            return fail(
+                span,
+                "secret expression controls observable layout, picking or selector state",
+            );
+        }
+        Ok((effects, private))
     }
 
     visit(module, store, roots).map(|_| ())
@@ -2289,6 +2212,21 @@ pub(super) fn validate_private_geometry<'a>(
     node: &MountedNode,
     properties: impl Iterator<Item = &'a super::Property>,
 ) -> Parsed<()> {
+    if let Some(span) = private_geometry(module, store, node, properties) {
+        return fail(
+            span,
+            "secret expression controls observable layout, picking or selector state",
+        );
+    }
+    Ok(())
+}
+
+fn private_geometry<'a>(
+    module: &CompiledModule,
+    store: &crate::DataStore,
+    node: &MountedNode,
+    properties: impl Iterator<Item = &'a super::Property>,
+) -> Option<Span> {
     use crate::schema::PropertyEffect;
 
     for super::Property(name, value, span) in properties {
@@ -2309,13 +2247,10 @@ pub(super) fn validate_private_geometry<'a>(
                     .any(|effect| effects.contains(effect))
                 })
         {
-            return fail(
-                span.unwrap_or(node.span),
-                "secret expression controls observable layout, picking or selector state",
-            );
+            return Some(span.unwrap_or(node.span));
         }
     }
-    Ok(())
+    None
 }
 
 pub(super) fn validate_candidate_parts(module: &CompiledModule, roots: &[Desired]) -> Parsed<()> {

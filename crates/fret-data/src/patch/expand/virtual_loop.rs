@@ -52,7 +52,7 @@ impl Expansion<'_> {
     // `None` means the provider owns the viewport for this candidate.
     fn virtual_source(&mut self, scope: &Scope<'_>, node: &Node) -> Checked<Option<ViewportTier>> {
         let tier = if node.tag.rsplit("::").next() == Some("data_table") {
-            if scope.project_slot("row", false).is_some() {
+            if scope.project_slot("row").is_some() {
                 Some(ViewportTier::Slot)
             } else if let Some((Local::Expr(rows), "")) = scope.lookup("rows") {
                 self.watched.extend(rows.dependencies());
@@ -346,23 +346,21 @@ impl VirtualExpansion<'_> {
                 Expr::from_path_access(field.target),
             ));
         }
-        if windowed {
-            let current_payload = if region.is_some() {
-                row_field(&current, "value")
-                    .ok_or_else(|| invalid(span, "missing virtual cell payload"))?
-            } else {
-                &current
-            };
-            let ty = expansion
-                .program
-                .type_tables
-                .get(span)
-                .ok_or_else(|| invalid(span, "missing linked virtual adapter payload type"))?;
-            span.ensure(
-                ty.accepts(payload) && (fields.is_empty() || ty.accepts(current_payload)),
-                "virtual item does not match its declared adapter type",
-            )?;
-        }
+        let current_payload = if region.is_some() {
+            row_field(&current, "value")
+                .ok_or_else(|| invalid(span, "missing virtual cell payload"))?
+        } else {
+            &current
+        };
+        let ty = expansion
+            .program
+            .type_tables
+            .get(span)
+            .ok_or_else(|| invalid(span, "missing linked virtual adapter payload type"))?;
+        span.ensure(
+            ty.accepts(payload) && (fields.is_empty() || ty.accepts(current_payload)),
+            "virtual item does not match its declared adapter type",
+        )?;
         let ordinal = i64::try_from(self.ordinal)
             .map_err(|_| invalid(span, "virtual presentation index exceeds Int"))?;
         self.ordinal += 1;

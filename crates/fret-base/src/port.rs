@@ -136,10 +136,10 @@ impl ValuePort {
         if let Some(write) = mount.write_binding(root, spec.name) {
             Self::TwoWay { read, write }
         } else if mount.property_source(root, spec.name).is_some() {
-            let request = spec
-                .request_action
-                .and_then(|name| mount.event_action(root, &EventKind::named(name)));
-            Self::Controlled { read, request }
+            Self::Controlled {
+                read,
+                request: None,
+            }
         } else {
             Self::Local(LocalSlotId(control))
         }
@@ -196,13 +196,17 @@ impl WriteRoute {
         input: AuthoredEventInput,
     ) -> bool {
         match self {
-            Self::Request(action) => EventRoute::Legacy(action).dispatch(
-                tree,
-                root,
-                root,
-                &EventKind::named("change"),
-                input,
-            ),
+            Self::Request(action) => tree.try_emit_action(fret_core::UiAction::Trigger {
+                source: root,
+                action,
+                payload: input.payload,
+                source_kind: input.source_kind,
+                seat: input.seat,
+                surface: input.surface,
+                tx: input.tx,
+                point: input.point,
+                command_context: input.command_context,
+            }),
             Self::AuthoredRequest { event, generation } => EventRoute::Authored(generation)
                 .dispatch(tree, root, root, &EventKind::named(event), input),
             _ => false,

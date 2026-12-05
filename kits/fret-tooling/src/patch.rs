@@ -15,8 +15,8 @@ use super::catalog::TagScope;
 
 pub use impact::{
     AbiChange, CascadeChange, CascadeRule, CascadeState, CascadeTier, Change, PatchImpactReport,
-    PatchPreview, ReloadDecision, ReloadEvidence, ReloadResetReason, ReloadResources,
-    ReloadSurvivor, preview_patch_impact,
+    PatchPreview, PrivacyChange, ReloadDecision, ReloadEvidence, ReloadResetReason,
+    ReloadResources, ReloadSurvivor, preview_patch_impact,
 };
 pub use plan::{patch_declaration_digest, plan_patch};
 

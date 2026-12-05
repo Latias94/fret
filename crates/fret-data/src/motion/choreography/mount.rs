@@ -211,6 +211,7 @@ impl Store {
         &mut self,
         tree: &mut UiTree,
         actions: &mut fret_core::input::ActionInterner,
+        privacy_generation: u64,
     ) -> bool {
         let id = tree.id();
         let mut busy = false;
@@ -222,7 +223,7 @@ impl Store {
                 .mounts
                 .get_mut(&(id, *token))
                 .expect("active choreography mount");
-            busy |= mount.advance(tree, actions);
+            busy |= mount.advance(tree, actions, privacy_generation);
             !mount.active.is_empty()
         });
         if active.is_empty() {
@@ -343,7 +344,7 @@ impl Mount {
         &mut self,
         tree: &mut UiTree,
         actions: &mut fret_core::input::ActionInterner,
-        root: NodeId,
+        (root, privacy_generation): (NodeId, u64),
         plan: Plan,
     ) {
         let now = tree.motion_time();
@@ -353,6 +354,7 @@ impl Mount {
             node: root,
             source,
             seat,
+            privacy_generation,
         };
         for (lease, branch) in plan.exits {
             if self.exits.insert(lease, branch).is_none() {
@@ -368,6 +370,7 @@ impl Mount {
         let mut output = Output {
             tree,
             actions,
+            privacy_generation,
             nodes: &self.nodes,
             exits: &mut self.exits,
             roots: &mut self.roots,
@@ -404,12 +407,14 @@ impl Mount {
         &mut self,
         tree: &mut UiTree,
         actions: &mut fret_core::input::ActionInterner,
+        privacy_generation: u64,
     ) -> bool {
         let now = tree.motion_time();
         let reduced = tree.reduced_motion();
         let mut output = Output {
             tree,
             actions,
+            privacy_generation,
             nodes: &self.nodes,
             exits: &mut self.exits,
             roots: &mut self.roots,
@@ -612,6 +617,7 @@ impl Candidate for MountCandidate<'_, '_> {
 struct Output<'a> {
     tree: &'a mut UiTree,
     actions: &'a mut fret_core::input::ActionInterner,
+    privacy_generation: u64,
     nodes: &'a FxHashMap<Generation, NodeId>,
     exits: &'a mut FxHashMap<(Observer, Generation), NodeId>,
     roots: &'a mut FxHashMap<NodeId, usize>,
@@ -652,6 +658,9 @@ impl Output<'_> {
                 event,
                 ..
             } => {
+                if origin.privacy_generation != self.privacy_generation {
+                    return true;
+                }
                 let node = target
                     .and_then(|target| self.nodes.get(&target).copied())
                     .unwrap_or(origin.node);

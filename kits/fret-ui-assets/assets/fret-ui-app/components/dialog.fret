@@ -37,6 +37,7 @@ export template Dialog {
     param cancel_label: String = "Cancel"
     param confirm_label: String = "Save changes"
     param request_open: Bool = false
+    param request_close: Bool = false
     param request_dismiss: Bool = false
     param show_cancel: Bool = false
     param show_confirm: Bool = false
@@ -52,7 +53,7 @@ export template Dialog {
             class: "app-dialog"
             open <=>? open
             delegate-open: request_open
-            delegate-close: show_cancel
+            delegate-close: request_close
             delegate-dismiss: request_dismiss
             trigger-wrapper: has_slot("trigger")
             dismiss-on-backdrop: dismiss_on_backdrop

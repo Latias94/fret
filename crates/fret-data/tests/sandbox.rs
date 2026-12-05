@@ -147,7 +147,7 @@ template Main { text_input { value <=> host.page.edit.title } }"#,
 
 #[test]
 fn asset_prefixes_authorize_canonical_paths_without_granting_schemes() {
-    let root = AssetUri::new("@kit/panel/main.fret").unwrap();
+    let root = AssetUri::new("@kit/assets/panel/main.fret").unwrap();
     let mut assets = MemoryAssetProvider::default();
     assets
         .insert(
@@ -163,14 +163,14 @@ fn asset_prefixes_authorize_canonical_paths_without_granting_schemes() {
         .unwrap();
     assets
         .insert(
-            "@kit/panel/parts/label.fret",
+            "@kit/assets/panel/parts/label.fret",
             AssetBytes::Static(b"@fret(1)\nstyle (text) { width: 10px }"),
         )
         .unwrap();
     let mut policy = policy();
     policy
-        .allow_asset_prefix("@kit/panel/")
-        .allow_asset_prefix("@kit/./extra")
+        .allow_asset_prefix("@kit/assets/panel/")
+        .allow_asset_prefix("@kit/assets/./extra")
         .allow_asset_prefix("rt://preview");
     let LoadOutcome::Ready(blueprint) =
         load_blueprint_with_policy(&mut assets, &root, &policy).unwrap()
@@ -186,11 +186,11 @@ fn asset_prefixes_authorize_canonical_paths_without_granting_schemes() {
     let sprite = tree.children(mounted.root())[0];
     assert_eq!(
         mounted.asset_uri(&store, sprite, "texture"),
-        Some("@kit/panel/images/icon.png")
+        Some("@kit/assets/panel/images/icon.png")
     );
     for uri in [
-        "@kit/panels/icon.png",
-        "@kit/extra/icon.png",
+        "@kit/assets/panels/icon.png",
+        "@kit/assets/extra/icon.png",
         "rt://preview/icon",
     ] {
         let errors = draft

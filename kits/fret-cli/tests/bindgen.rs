@@ -84,7 +84,7 @@ fn cli_bindgen_output_keeps_the_existing_mtime_when_bytes_match() {
 fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
     let fixtures = Path::new(FIXTURES);
     let root = fixtures.join("project");
-    let mut package = std::ffi::OsString::from("@kit=");
+    let mut package = std::ffi::OsString::from("@kit/assets=");
     package.push(fixtures);
     let run = |entry: &str, map_package: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fret"));
@@ -114,9 +114,9 @@ fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
         "hud_tools",
         "footer",
         "host.message",
-        "@kit/project/shared.fret",
-        "@kit/hud.fret",
-        "@kit/fx/glow.wgsl",
+        "@kit/assets/project/shared.fret",
+        "@kit/assets/hud.fret",
+        "@kit/assets/fx/glow.wgsl",
     ] {
         assert!(
             code.contains(&format!("{source_name:?}")),
@@ -139,7 +139,7 @@ fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
     assert!(!missing.status.success());
     assert!(
         String::from_utf8_lossy(&missing.stderr)
-            .contains("no directory mapped for package \"@kit\"")
+            .contains("no directory mapped for package \"@kit/assets\"")
     );
     let unknown = run("Missing", true);
     assert!(!unknown.status.success());

@@ -121,7 +121,11 @@ fn checked_patches_resolve_package_imports_using_the_declared_boundary() {
     let entry = "@fret(1)\nimport \"@demo/skin/panel.fret\" as ui\ntemplate Main { ui::Panel }\n";
     for (package, import, model) in [
         ("@demo/skin", "model.fret", "@demo/skin/model.fret"),
-        ("@demo", "../model.fret", "@demo/model.fret"),
+        (
+            "@demo/skin",
+            "nested/../model.fret",
+            "@demo/skin/model.fret",
+        ),
     ] {
         let panel = PANEL.replace("model.fret", import);
         let mut snapshot = snapshot([

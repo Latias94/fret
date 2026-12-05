@@ -25,8 +25,8 @@ export template Pagination {
     param next_label: String = "Next"
     param disabled: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    computed last_page: Value = max(0, floor(page_count))
-    computed current_page: Value = normalized_page ??(last_page > 0 ? clamp(
+    computed last_page: Int = max(0, floor(page_count))
+    computed current_page: Int = normalized_page ??(last_page > 0 ? clamp(
         round(page ?? 1),
         1,
         last_page,

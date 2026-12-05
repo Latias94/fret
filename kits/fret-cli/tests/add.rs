@@ -514,28 +514,7 @@ fn custom_lock_flags_are_rejected() {
 }
 
 #[test]
-fn legacy_lock_prompts_for_rename_before_installing() {
-    let fixture = Fixture::new();
-    report(&fixture.install(&["--mode", "import"]));
-    let lock = fixture.workspace.join(LOCK);
-    let legacy = fixture.workspace.join("fret-registry.lock.json");
-    let bytes = fs::read(&lock).unwrap();
-    fs::rename(&lock, &legacy).unwrap();
-
-    let output = fixture.install(&["--mode", "import"]);
-    failure(&output, "rename fret-registry.lock.json to fret-lock.json");
-    assert!(!lock.exists());
-    assert_eq!(fs::read(&legacy).unwrap(), bytes);
-
-    fs::rename(&legacy, &lock).unwrap();
-    assert_eq!(
-        report(&fixture.install(&["--mode", "import"]))["lock_changed"],
-        false
-    );
-}
-
-#[test]
-fn legacy_mapping_only_lock_survives_rename_and_an_import_install() {
+fn mapping_only_lock_survives_an_import_install() {
     let fixture = Fixture::new();
     let root = &fixture.workspace;
     fs::create_dir_all(root.join("vendor/manual")).unwrap();
@@ -549,17 +528,11 @@ fn legacy_mapping_only_lock_survives_rename_and_an_import_install() {
         "@fret(1)\n\nimport \"@manual/ui/card.fret\"\ntemplate Main {\n    Card()\n}\n",
     )
     .unwrap();
-    let legacy = root.join("fret-registry.lock.json");
     fs::write(
-        &legacy,
+        root.join(LOCK),
         r#"{"schema_version":1,"packages":{"@manual/ui":"./vendor/manual/"}}"#,
     )
     .unwrap();
-    failure(
-        &fixture.install(&["--mode", "import"]),
-        "rename fret-registry.lock.json to fret-lock.json",
-    );
-    fs::rename(legacy, root.join(LOCK)).unwrap();
     let check = || {
         success(&command(
             root,
@@ -597,7 +570,7 @@ fn legacy_lock_name_can_be_an_install_directory() {
 }
 
 #[test]
-fn stories_install_preserves_legacy_gallery_ownership_and_local_edits() {
+fn stories_install_rejects_incompatible_gallery_ownership() {
     for (package, mode, dest) in [
         ("app", "import", ".fret/packages"),
         ("studio", "copy", "ui"),
@@ -632,17 +605,8 @@ fn stories_install_preserves_legacy_gallery_ownership_and_local_edits() {
         let edited_index = format!("// local edit\n{}", fs::read_to_string(&index).unwrap());
         fs::write(&index, &edited_index).unwrap();
 
-        let added = report(&command(
-            root,
-            &["add", "@fret-ui/stories", "--mode", mode],
-            &[],
-        ));
-        assert!(
-            added["preserved"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(format!("{dest}/fret-ui/{package}/index.fret")))
-        );
+        let added = command(root, &["add", "@fret-ui/stories", "--mode", mode], &[]);
+        failure(&added, "incompatible registry recipes");
         assert_eq!(fs::read_to_string(&index).unwrap(), edited_index);
         assert_eq!(
             fs::read_to_string(root.join(gallery)).unwrap(),
@@ -654,14 +618,6 @@ fn stories_install_preserves_legacy_gallery_ownership_and_local_edits() {
                 .as_array()
                 .unwrap()
                 .contains(&expected_record)
-        );
-        assert_eq!(
-            report(&command(
-                root,
-                &["add", "@fret-ui/stories", "--mode", mode],
-                &[]
-            ))["lock_changed"],
-            false
         );
     }
 }

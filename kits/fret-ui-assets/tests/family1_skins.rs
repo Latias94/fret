@@ -573,7 +573,20 @@ fn studio_numeric_row_is_focusable_and_distinguishes_driven_from_read_only() {
             ("read_only_reason", "Locked by permissions".into()),
             ("driven", driven.into()),
         ]);
+        let unavailable = object(&[("Unavailable", "Unavailable".into())]);
+        let scalar = object(&[
+            ("id", "mass/scalar".into()),
+            ("kind", "unavailable".into()),
+            ("number", unavailable.clone()),
+            ("boolean", unavailable.clone()),
+            ("text", unavailable),
+            ("choices", UiValue::List([].into())),
+            ("editable", false.into()),
+            ("driven", false.into()),
+            ("read_only_reason", UiValue::Null),
+        ]);
         let row = object(&[
+            ("scalar", scalar),
             ("id", "mass".into()),
             ("label", "Mass".into()),
             ("channels", UiValue::List([channel].into())),

@@ -521,16 +521,6 @@ pub(crate) fn builtin_tag(tag: &str) -> Option<&'static TagSpec> {
     BUILTIN_TAGS.iter().find(|spec| spec.tag == tag)
 }
 
-/// Authored spellings supported alongside the primary built-in tag names.
-pub fn tag_aliases(tag: &str) -> &'static [&'static str] {
-    match tag {
-        "scroll_view" => &["scroll-view"],
-        "text_input" => &["text-input"],
-        "text_area" => &["text-area"],
-        _ => &[],
-    }
-}
-
 /// Properties with a variable suffix. Material parameters require aligned byte offsets.
 pub const PATTERNED_PROPS: &[PropSpec] = &[
     PropSpec::new("class:*", Bool),

@@ -561,7 +561,7 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
         template Main {
             button &target {
                 label: "Target"
-                @cue(click, "@kit/audio/click.ogg", haptic: "light", param: 0.75)
+                @cue(click, "@kit/assets/audio/click.ogg", haptic: "light", param: 0.75)
             }
         }
     "#;
@@ -632,7 +632,7 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
             (
                 target,
                 CueTrigger::Click,
-                "@kit/audio/click.ogg",
+                "@kit/assets/audio/click.ogg",
                 HapticKind::Light,
                 Some(0.75),
             ),
@@ -649,7 +649,7 @@ fn style_and_element_cues_cascade_and_drain_separately_from_actions() {
 
     tree.set_pseudo_state(target, PseudoState::DISABLED, false);
     let clear = source.replace(
-        r#"@cue(click, "@kit/audio/click.ogg", haptic: "light", param: 0.75)"#,
+        r#"@cue(click, "@kit/assets/audio/click.ogg", haptic: "light", param: 0.75)"#,
         "@cue(click, null)",
     );
     patch_blueprint(

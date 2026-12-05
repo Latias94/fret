@@ -751,7 +751,7 @@ fn an_immutable_compiled_module_can_mount_twice_with_distinct_state() {
         template Counter {
             param label: String = ""
             text {
-                value: f"{counter} {label}"
+                value: f"{counter} {label ?? ""}"
             }
         }
         template Main {
@@ -3941,7 +3941,7 @@ fn runtime_flow_and_theme_refreshes_keep_unkeyed_sessions() {
 }
 
 #[test]
-fn reset_focus_recovers_after_a_surviving_value_binding_is_flushed() {
+fn unchanged_anonymous_leaf_preserves_focus_while_other_bindings_flush() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let value = store.key::<SmolStr>("value");
@@ -3958,7 +3958,7 @@ template Main { text_input; text_input &destination { value <=> value } }"#,
     tree.set_focus(Some(old));
     let _ = store.set_typed(value, "after".into());
     patch_blueprint(&mut tree, &mut store, &mut mount, source()).unwrap();
-    assert_eq!(tree.focused(), Some(next));
+    assert_eq!(tree.focused(), Some(old));
     assert_eq!(tree.text_edit(next).unwrap().draft(), "after");
 }
 

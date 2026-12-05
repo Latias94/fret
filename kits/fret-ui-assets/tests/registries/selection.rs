@@ -19,7 +19,7 @@ const SELECT: &str = r#"
 import "themes/light.fret"
 import "components/select.fret"
 extern chosen: RowKey?
-extern readonly presets: List<Value>
+extern readonly presets: List<ChoiceItem>
 template Main {
     box {
         width: 200px
@@ -45,8 +45,9 @@ const COMBOBOX: &str = r#"
 
 import "themes/light.fret"
 import "components/combobox.fret"
+import "components/select.fret"
 extern chosen: RowKey?
-extern readonly presets: List<Value>
+extern readonly presets: List<ChoiceItem>
 template Main {
     box {
         width: 200px

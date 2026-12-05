@@ -6,7 +6,7 @@ pub use cascade::{CascadeDeclarationTrace, CascadePropertyTrace};
 use std::sync::{Arc, Weak};
 
 use fret_core::behaviors::LayerKind;
-use fret_core::semantics::{SemanticsFlags, SemanticsNode};
+use fret_core::semantics::SemanticsNode;
 use fret_core::{
     ActionId, ContextSlotValue, ContextTag, EventKind, NodeId, NodeKind, NodeStyle, PseudoState,
     SeatId, TreeId, UiTree,
@@ -17,8 +17,8 @@ use smallvec::{SmallVec, smallvec};
 use smol_str::{SmolStr, format_smolstr};
 
 use super::configuration::{
-    DragConfig, EventConfig, FocusConfig, LayerRequest, drag_property, event_property,
-    focus_property, layer_property, patch_texture_resource_binding, sync_texture_resource,
+    DragConfig, FocusConfig, LayerRequest, drag_property, focus_property, layer_property,
+    patch_texture_resource_binding, sync_texture_resource,
 };
 use super::expand::{Expansion, Scope, StateDefaults};
 use super::instances::{InstanceId, Instances};
@@ -116,10 +116,10 @@ impl MountedNode {
     }
 
     accessors! {
-        fn session_compatibility(&self, next: &Self, ancestor_reset: bool, positional: bool, resets: &SessionResets) -> SessionCompatibility = {
+        fn session_compatibility(&self, next: &Self, ancestor_reset: bool, positional: bool, stable_leaf: bool, resets: &SessionResets) -> SessionCompatibility = {
             use SessionCompatibility::*;
             let same = if resets.reload {
-                !positional && next.identity.ordinal.is_none()
+                stable_leaf || !positional && next.identity.ordinal.is_none()
             } else {
                 let span = resets.style_spans.as_ref().and_then(|spans| spans.get(&self.span)).copied().unwrap_or(self.span);
                 self.identity == next.identity && span == next.span
@@ -163,6 +163,7 @@ pub enum SubtreeBindings {
 
 data_records! { [Default] pub(crate) struct MountChanges {
     pub(crate) structural_dirty: bool,
+    fact_privacy_generation: u64,
     values: FxHashMap<NodeId, ActiveProps>, pending: FxHashMap<NodeId, Change>,
     semantics: FxHashMap<NodeId, SmallVec<[SemanticProperty; 2]>>,
     proposed_parts: FxHashMap<NodeId, UiValue>,
@@ -340,7 +341,6 @@ impl MountChanges {
             )
             || prop.starts_with("class:")
             || context_slot_key(prop).is_some()
-            || event_property(prop)
             || drag_property(prop)
             || focus_property(prop)
             || layer_property(prop) && (prop == "layer" || has_layer)
@@ -653,16 +653,12 @@ impl MountedBlueprint {
                 _ => None,
             }
         };
-        /// Returns an event action after resolving its module and sandbox namespace.
-        pub fn event_action(&self, id: NodeId, event: &EventKind) -> Option<ActionId> =
-            self.nodes.get(id)?.event.actions.iter().find_map(|(name, action)| (name == event).then_some(*action));
-        /// Resolves the same live deferred route used by input dispatch, with legacy fallback.
+        /// Resolves the live deferred route used by input dispatch.
         pub fn event_route(&self, tree: &UiTree, id: NodeId, event: &EventKind) -> Option<super::EventRoute> = {
             if self.tree_id() != tree.id() || !self.is_live_node(id) {
                 return None;
             }
             tree.authored_handler(id, event).map(super::EventRoute::Authored)
-                .or_else(|| self.event_action(id, event).map(super::EventRoute::Legacy))
         };
         /// Returns this element's currently authored component part.
         pub fn part(&self, id: NodeId) -> Option<&str> = self.nodes.get(id)?.style.part.as_deref();
@@ -1079,7 +1075,8 @@ impl MountedBlueprint {
         )?;
         if store.choreography.contains(self.tree, self.token) {
             let mut choreography = store.choreography.take(self.tree, self.token);
-            choreography.advance(tree, store.action_interner_mut());
+            let privacy_generation = store.privacy_generation();
+            choreography.advance(tree, store.action_interner_mut(), privacy_generation);
             for id in choreography.take_released() {
                 self.forget_node(tree, store, id);
             }
@@ -1246,7 +1243,21 @@ impl MountedBlueprint {
         store: &mut DataStore,
         opened_popovers: &mut SmallVec<[NodeId; 1]>,
     ) -> bool {
-        let mut pending = std::mem::take(&mut store.mount_changes_mut(self.token).configuration);
+        let privacy_generation = store.privacy_generation();
+        let changes = store.mount_changes_mut(self.token);
+        let mut pending = std::mem::take(&mut changes.configuration);
+        if changes.fact_privacy_generation != privacy_generation {
+            changes.fact_privacy_generation = privacy_generation;
+            for (id, node) in &self.nodes {
+                if node
+                    .props
+                    .iter()
+                    .any(|property| property.0.starts_with("@fact:"))
+                {
+                    pending.insert(id, false);
+                }
+            }
+        }
         let rtl = tree.root_direction().is_rtl();
         if self.program.rtl_rules && self.rtl != rtl {
             pending.extend(self.nodes.keys().map(|id| (id, false)));
@@ -1367,22 +1378,6 @@ impl MountedBlueprint {
                 } else {
                     changes.proposed_parts.insert(id, value);
                 }
-            }
-            if node
-                .props
-                .iter()
-                .any(|Property(name, ..)| event_property(name))
-            {
-                let event = EventConfig::read(
-                    &self.program,
-                    store,
-                    &node.props,
-                    node.max_string_bytes,
-                    false,
-                )
-                .expect("lenient action reads skip invalid values");
-                let previous = std::mem::replace(&mut node.event, event);
-                sync_event(tree, id, &node.event, Some(&previous));
             }
             let changes = store.mount_changes(self.token).expect("live mount");
             let _ =
@@ -2068,7 +2063,13 @@ impl MountedBlueprint {
             self.refresh_selectors(tree, store);
             if let Some(plan) = resets.choreography {
                 let mut choreography = store.choreography.take(self.tree, self.token);
-                choreography.commit(tree, store.action_interner_mut(), self.root, plan);
+                let privacy_generation = store.privacy_generation();
+                choreography.commit(
+                    tree,
+                    store.action_interner_mut(),
+                    (self.root, privacy_generation),
+                    plan,
+                );
                 for id in choreography.take_released() {
                     self.forget_node(tree, store, id);
                 }
@@ -2459,6 +2460,43 @@ impl MountedBlueprint {
             .zip(&desired)
             .take_while(|(id, item)| self.nodes[**id].identity == item.node.identity)
             .count();
+        let stable_leaves: FxHashSet<_> = if resets.reload && !ancestor_reset {
+            let mut before = FxHashMap::default();
+            let mut after = FxHashMap::default();
+            for identity in old.iter().map(|id| &self.nodes[*id].identity) {
+                if identity.ordinal.is_some() {
+                    *before
+                        .entry((&identity.group, &identity.key))
+                        .or_insert(0usize) += 1;
+                }
+            }
+            for identity in desired.iter().map(|item| &item.node.identity) {
+                if identity.ordinal.is_some() {
+                    *after
+                        .entry((&identity.group, &identity.key))
+                        .or_insert(0usize) += 1;
+                }
+            }
+            old.iter()
+                .zip(&desired)
+                .enumerate()
+                .filter_map(|(index, (&id, item))| {
+                    let identity = &item.node.identity;
+                    let key = (&identity.group, &identity.key);
+                    (identity.ordinal.is_some()
+                        && item.children.is_empty()
+                        && !item.positional
+                        && tree.children(id).is_empty()
+                        && !tree.drag_source_active(id)
+                        && self.nodes[id].identity == *identity
+                        && before.get(&key) == Some(&1)
+                        && after.get(&key) == Some(&1))
+                    .then_some(index)
+                })
+                .collect()
+        } else {
+            FxHashSet::default()
+        };
         let mut keys: FxHashMap<_, _> = old
             .iter()
             .enumerate()
@@ -2499,6 +2537,7 @@ impl MountedBlueprint {
                     self.nodes.get(old[i]).is_some_and(|old| {
                         (old.tag != "host_slot" || node.tag == "host_slot")
                             && (!resets.reload
+                                || node.identity.key_kind != super::IdentityKeyKind::Derived
                                 || old
                                     .style
                                     .selector_id
@@ -2552,6 +2591,7 @@ impl MountedBlueprint {
                         &node,
                         ancestor_reset,
                         item.positional,
+                        stable_leaves.contains(&index),
                         resets,
                     ) == SessionCompatibility::Reset
                     || resumed;
@@ -2708,7 +2748,6 @@ impl MountedBlueprint {
                 old.as_ref(),
                 store.mount_changes_mut(self.token),
             );
-            sync_event(tree, id, &node.event, old.as_ref().map(|old| &old.event));
             let authored_route_changed = store.install_events(
                 tree,
                 id,
@@ -2717,9 +2756,12 @@ impl MountedBlueprint {
                 item.handlers.take(),
                 reset,
             );
-            if authored_route_changed || old.as_ref().is_some_and(|old| old.event != node.event) {
+            if authored_route_changed {
                 if resets.reload && old.is_some() {
                     resets.changed_routes.insert(id);
+                    if let Some(drag) = self.drag_rules.get(&id) {
+                        drag.renew_source(tree, id, Arc::downgrade(&self.lifetime));
+                    }
                 }
                 store.mount_changes_mut(self.token).changed(id);
             }
@@ -2951,10 +2993,6 @@ impl MountedBlueprint {
             } else {
                 store.retire_node_events(tree, id);
             }
-            node.event.actions.retain(|(event, _)| {
-                !choreographed && id == root && super::events::is_exit_completion(event)
-            });
-            tree.set_event_actions(id, &node.event.actions);
             tree.set_write_bindings(id, &[]);
         }
         if !choreographed {
@@ -3152,44 +3190,12 @@ fn seed_tag_semantics(
     }
     let mut semantics = defaults.map_or_else(SemanticsNode::default, |make| make());
     semantics.source_span = Some(node.span);
-    if node.event.confirmation {
-        semantics.flags.insert(SemanticsFlags::CONFIRM_REQUIRED);
-    }
     tree.node_mut(id)
         .and_then(|mut node| node.set_semantics(Some(semantics)))
         .expect("reconciled node is live");
     for field in SemanticProperty::ALL {
         if changes.prop(id, field.name()).is_some() {
             changes.mark_semantics(id, field);
-        }
-    }
-}
-
-fn sync_event(tree: &mut UiTree, id: NodeId, event: &EventConfig, old: Option<&EventConfig>) {
-    let actions = |config: &'_ EventConfig| !config.invalid_argument;
-    let previous = old
-        .filter(|config| actions(config))
-        .map_or(&[][..], |config| &config.actions);
-    let next = if actions(event) {
-        &event.actions[..]
-    } else {
-        &[]
-    };
-    if previous != next {
-        tree.set_event_actions(id, next);
-    }
-    if old.and_then(|old| old.argument.as_ref()) != event.argument.as_ref() {
-        tree.set_event_argument(id, event.argument.clone());
-    }
-    if old.is_some_and(|old| old.confirmation != event.confirmation)
-        || old.is_none() && event.confirmation
-    {
-        let mut semantics = tree.authored_semantics(id).cloned().unwrap_or_default();
-        semantics
-            .flags
-            .set(SemanticsFlags::CONFIRM_REQUIRED, event.confirmation);
-        if let Ok(mut node) = tree.node_mut(id) {
-            let _ = node.set_semantics(Some(semantics));
         }
     }
 }

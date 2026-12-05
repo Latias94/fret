@@ -6,7 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
-use super::configuration::{EventConfig, configuration_link};
+use super::configuration::configuration_link;
 use super::events::{self, Handler, Operation};
 use super::instances::{Definition, InstanceId, InstanceKey, Instances};
 use super::manifest::ManifestBody;
@@ -47,6 +47,13 @@ mod virtual_loop;
 
 type TagSpec = Option<CustomTagSpec>;
 
+struct PreparedElement {
+    desired: Desired,
+    child_values: SmallVec<[(&'static str, Expr); 1]>,
+    anchor_wrapper: Option<bool>,
+    part_outputs: Vec<(PathId, crate::schema::OutputDescriptor, Option<String>)>,
+}
+
 #[derive(Clone, Default)]
 struct CompileScope<'a> {
     template_depth: Option<usize>,
@@ -63,19 +70,19 @@ pub(crate) fn extract_manifest(
 ) -> Result<BlueprintManifest> {
     let mut linked = source.clone();
     let type_tables = crate::lowering::types::link(&mut linked, tags)?;
-    let source = &linked;
+    let source = Arc::new(linked);
     let mut program = CompiledModule {
         type_tables,
         custom_tags: tags.to_vec(),
-        source: Arc::new(source.clone()),
+        source: Arc::clone(&source),
         ..Default::default()
     };
-    program.index_declarations(source, false)?;
+    program.index_declarations(&source, false)?;
     for (index, node) in source.declarations.iter().enumerate() {
         if node.tag == "template" {
-            program.compile_body(source, &node.children, index, 1, false)?;
+            program.compile_body(&source, &node.children, index, 1, false)?;
         } else {
-            program.compile_declaration(source, node, index, false)?;
+            program.compile_declaration(&source, node, index, false)?;
         }
     }
     Ok(program.document_manifest())
@@ -1199,13 +1206,6 @@ impl CompiledModule {
                         "binding requires a path",
                     )?;
                 }
-                field if field.starts_with("on-") && !is_flow(&node.tag) => {
-                    if let Some(name) = entry.as_str()
-                        && !self.actions.is_empty()
-                    {
-                        span.ensure(self.actions.contains(name), "action is not declared")?;
-                    }
-                }
                 field if !is_flow(&node.tag) => {
                     Effect::inline(&self.source, node, field, entry)?;
                 }
@@ -1254,8 +1254,6 @@ pub(super) struct Scope<'a> {
     instance_styles: &'a [InstanceStyle<'a>],
     at_component_root: bool,
     caller_classes: &'a [(&'a Entry, DeclaringScope<'a>)],
-    merged: &'a [Forwarded<'a>],
-    handlers: &'a [(&'a Node, &'a Scope<'a>)],
     component_event: Option<(&'a Node, &'a Scope<'a>)>,
     pack_handlers: &'a [(&'a Node, &'a Scope<'a>)],
     anchor_wrapper: bool,
@@ -1383,8 +1381,6 @@ impl<'a> Scope<'a> {
         self.command_context = scope.command_context;
         self.bound_parameters = scope.bound_parameters;
         self.caller_classes = scope.caller_classes;
-        self.merged = scope.merged;
-        self.handlers = scope.handlers;
         self.at_component_root = scope.at_component_root;
     }
 
@@ -1421,12 +1417,12 @@ impl<'a> Scope<'a> {
             })?;
             Some(value)
         };
-        fn project_slot(&self, name: &str, empty_fallback: bool) -> Option<SlotContent<'a>> = {
+        fn project_slot(&self, name: &str) -> Option<SlotContent<'a>> = {
             let mut frame = self;
             let mut relays = SmallVec::new();
             loop {
                 let (caller, nodes) = frame.slots?;
-                let (children, slot) = projected_slot(nodes, name, empty_fallback)?;
+                let (children, slot) = projected_slot(nodes, name)?;
                 if slot.is_some_and(|slot| slot.flag("@slot-relay")) {
                     relays.extend(slot);
                     frame = caller;
@@ -1843,7 +1839,7 @@ impl Expansion<'_> {
                 return Expr::literal(UiValue::from(format_smolstr!("#{reference}")));
             }
             if let Some(slot) = name.strip_prefix("@slot:") {
-                return Expr::literal(Bool(scope.project_slot(slot, false).is_some()));
+                return Expr::literal(Bool(scope.project_slot(slot).is_some()));
             }
             if let Some(slot) = name.strip_prefix("@slot_has_output:") {
                 return match self.slot_has_output(scope, slot, entry.span) {
@@ -2321,11 +2317,11 @@ impl Expansion<'_> {
             let scope = if bindings.is_empty() {
                 scope
             } else {
-                lexical = Scope {
+                lexical = Box::new(Scope {
                     outer: Some(scope),
                     locals: &bindings,
                     ..scope.clone()
-                };
+                });
                 &lexical
             };
             if node.tag == "let" {
@@ -2348,93 +2344,14 @@ impl Expansion<'_> {
             if !projected_content(node) || scope.skip_named_slots && node.slot_input() {
                 continue;
             }
-            self.visit(node.span)?;
-            self.program
-                .check_limit(SandboxLimit::Depth, depth, node.span)?;
-            let tag = node.tag.as_str();
-            if matches!(tag, "if" | "else-if" | "else" | "for" | "match")
-                || node.prop("when").is_some()
-            {
-                self.conditional_parts += 1;
-            }
-            let continued = match tag {
-                "if" => false,
-                "else-if" | "else" => branch.ok_or_else(|| {
-                    invalid(node.span, "branch requires a preceding `if` or `else-if`")
-                })?,
-                _ => {
-                    branch = None;
-                    false
-                }
-            };
-            if matches!(tag, "if" | "else-if") {
-                let matched = !continued && self.condition(scope, node.require_arg(0)?)?;
-                branch = Some(continued || matched);
-                if !matched {
-                    continue;
-                }
-            } else if tag == "else" {
-                branch = None;
-                if continued {
-                    continue;
-                }
-            }
-            if let Some(guard) = node.prop("when")
-                && !self.condition(scope, guard)?
-            {
+            if !self.select_branch(scope, node, depth, &mut branch)? {
                 continue;
             }
+            let tag = node.tag.as_str();
             let flow = is_flow(tag);
-            let explicit_key = if !flow {
-                if let Some(entry) = node.prop("key") {
-                    let value = self.read(scope, entry)?;
-                    Some(match value {
-                        UiValue::Str(key) if !key.is_empty() => key.as_ref().into(),
-                        UiValue::I64(key) => format_smolstr!("{key}"),
-                        UiValue::U64(key) => format_smolstr!("{key}"),
-                        _ => {
-                            return Err(invalid(
-                                entry.span,
-                                "key requires nonempty text or an integer",
-                            )
-                            .into());
-                        }
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let key = explicit_key
-                .clone()
-                .or_else(|| node.key().map(SmolStr::new))
-                .or_else(|| {
-                    node.text("@derived-key")
-                        .filter(|key| {
-                            nodes
-                                .iter()
-                                .filter(|peer| peer.text("@derived-key") == Some(key))
-                                .take(2)
-                                .count()
-                                == 1
-                        })
-                        .map(SmolStr::new)
-                })
-                .or_else(|| {
-                    row_key.filter(|_| !flow).map(|key| match key {
-                        ValueKey::Str(text) => text.as_ref().into(),
-                        ValueKey::I64(value) => format_smolstr!("{value}"),
-                        ValueKey::U64(value) => format_smolstr!("{value}"),
-                        _ => format_smolstr!("{key:?}"),
-                    })
-                });
             let ordinal = ordinals.entry(tag).or_default();
-            let identity = Identity {
-                group: scope.group.clone(),
-                ordinal: key.is_none().then_some(*ordinal),
-                key: key.unwrap_or_else(|| tag.into()),
-            };
+            let (identity, explicit_key) =
+                self.child_identity(scope, nodes, node, row_key, *ordinal)?;
             *ordinal += 1;
             let mut child = Box::new(scope.child(SmolStr::default()));
             if !flow {
@@ -2451,11 +2368,10 @@ impl Expansion<'_> {
                     child.forwarded = scope.forwarded;
                 }
                 child.theme = self.theme_scope(&child, Some(node), &node.children)?;
-                let mut desired = self.element(&child, scope, node, identity, depth)?;
-                if explicit_key.is_some() {
-                    desired.public_key = explicit_key;
+                self.element(&child, scope, node, identity, depth, out)?;
+                if let Some(key) = explicit_key {
+                    out.last_mut().expect("expanded element").public_key = Some(key);
                 }
-                out.push(desired);
                 continue;
             }
             child.row_key = row_key;
@@ -2540,6 +2456,128 @@ impl Expansion<'_> {
     }
 
     #[inline(never)]
+    fn child_identity(
+        &mut self,
+        scope: &Scope<'_>,
+        nodes: &[Node],
+        node: &Node,
+        row_key: Option<&ValueKey>,
+        ordinal: usize,
+    ) -> Checked<(Identity, Option<SmolStr>)> {
+        let tag = node.tag.as_str();
+        let flow = is_flow(tag);
+        let mut key_kind = super::IdentityKeyKind::Derived;
+        let explicit_key = if !flow {
+            if let Some(entry) = node.prop("key") {
+                let value = self.read(scope, entry)?;
+                Some(match value {
+                    UiValue::Str(key) if !key.is_empty() => {
+                        key_kind = super::IdentityKeyKind::Text;
+                        key.as_ref().into()
+                    }
+                    UiValue::I64(key) => {
+                        key_kind = super::IdentityKeyKind::Signed;
+                        format_smolstr!("{key}")
+                    }
+                    UiValue::U64(key) => {
+                        key_kind = super::IdentityKeyKind::Unsigned;
+                        format_smolstr!("{key}")
+                    }
+                    _ => {
+                        return Err(invalid(
+                            entry.span,
+                            "key requires nonempty text or an integer",
+                        )
+                        .into());
+                    }
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let key = explicit_key
+            .clone()
+            .or_else(|| node.key().map(SmolStr::new))
+            .or_else(|| {
+                node.text("@derived-key")
+                    .filter(|key| {
+                        nodes
+                            .iter()
+                            .filter(|peer| peer.text("@derived-key") == Some(key))
+                            .take(2)
+                            .count()
+                            == 1
+                    })
+                    .map(SmolStr::new)
+            })
+            .or_else(|| {
+                row_key.filter(|_| !flow).map(|key| match key {
+                    ValueKey::Str(text) => text.as_ref().into(),
+                    ValueKey::I64(value) => format_smolstr!("{value}"),
+                    ValueKey::U64(value) => format_smolstr!("{value}"),
+                    _ => format_smolstr!("{key:?}"),
+                })
+            });
+
+        let identity = Identity {
+            group: scope.group.clone(),
+            ordinal: key.is_none().then_some(ordinal),
+            key: key.unwrap_or_else(|| tag.into()),
+            key_kind,
+        };
+
+        Ok((identity, explicit_key))
+    }
+
+    #[inline(never)]
+    fn select_branch(
+        &mut self,
+        scope: &Scope<'_>,
+        node: &Node,
+        depth: usize,
+        branch: &mut Option<bool>,
+    ) -> Checked<bool> {
+        self.visit(node.span)?;
+        self.program
+            .check_limit(SandboxLimit::Depth, depth, node.span)?;
+        let tag = node.tag.as_str();
+        if matches!(tag, "if" | "else-if" | "else" | "for" | "match") || node.prop("when").is_some()
+        {
+            self.conditional_parts += 1;
+        }
+        let continued = match tag {
+            "if" => false,
+            "else-if" | "else" => (*branch).ok_or_else(|| {
+                invalid(node.span, "branch requires a preceding `if` or `else-if`")
+            })?,
+            _ => {
+                *branch = None;
+                false
+            }
+        };
+        if matches!(tag, "if" | "else-if") {
+            let matched = !continued && self.condition(scope, node.require_arg(0)?)?;
+            *branch = Some(continued || matched);
+            if !matched {
+                return Ok(false);
+            }
+        } else if tag == "else" {
+            *branch = None;
+            if continued {
+                return Ok(false);
+            }
+        }
+        if let Some(guard) = node.prop("when")
+            && !self.condition(scope, guard)?
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn expand_slot(
         &mut self,
@@ -2551,7 +2589,7 @@ impl Expansion<'_> {
         out: &mut Vec<Desired>,
         depth: usize,
     ) -> Checked<()> {
-        let projected = scope.project_slot(node.name()?, node.flag("merge-props"));
+        let projected = scope.project_slot(node.name()?);
         let is_projected = projected.is_some();
         let SlotContent {
             caller,
@@ -2603,25 +2641,6 @@ impl Expansion<'_> {
         });
         next.theme = self.theme_scope(&next, slot, children)?;
         next.inherit_root_properties(scope);
-        let mut merged = Vec::<Forwarded<'_>>::new();
-        let mut handlers = Vec::new();
-        let merge = is_projected && node.flag("merge-props");
-        if merge {
-            let owner = DeclaringScope {
-                scope,
-                inherited_binding: false,
-            };
-            merged.extend(scope.merged.iter().copied());
-            merged.extend(node.entries.iter().filter_map(|entry| {
-                let field = use_argument(entry)?;
-                Some((field, entry, owner))
-            }));
-            handlers.push((node, scope));
-            handlers.extend_from_slice(scope.handlers);
-            next.merged = &merged;
-            next.handlers = &handlers;
-        }
-        let start = out.len();
         if node.flag("@slot-anchor") {
             node.span.ensure(
                 scope.anchor_wrapper,
@@ -2645,24 +2664,12 @@ impl Expansion<'_> {
                 has_block: false,
             };
             let empty_component = Box::new(Scope::default());
-            let mut retained = self.element(scope, &empty_component, &wrapper, identity, depth)?;
+            self.element(scope, &empty_component, &wrapper, identity, depth, out)?;
+            let retained = out.last_mut().expect("expanded slot wrapper");
             self.expand(&next, children, &mut retained.children, depth + 1)?;
-            out.push(retained);
             return Ok(());
         }
         self.expand(&next, children, out, depth + 1)?;
-        if merge && self.measuring_output.is_none() {
-            slot.or_else(|| {
-                children
-                    .iter()
-                    .find(|node| projected_content(node) && !node.slot_input())
-            })
-            .map_or(node.span, |root| root.span)
-            .ensure(
-                out.len() - start == 1,
-                "a `merge-props` slot requires exactly one projected element",
-            )?;
-        }
         Ok(())
     }
     pub(super) fn condition(&mut self, scope: &Scope<'_>, entry: &Entry) -> Checked<bool> {
@@ -2864,9 +2871,6 @@ impl Expansion<'_> {
             values.push((name, value));
             parameters.push((name, ParameterSupply::Omitted));
         }
-        let mut handlers = Vec::new();
-
-        handlers.extend_from_slice(caller.handlers);
         let mut pack_handlers = Vec::new();
         pack_handlers.extend(
             call.children
@@ -2968,10 +2972,8 @@ impl Expansion<'_> {
             forwarded: &forwarded,
             command_context: &command_context,
             caller_classes: &caller_classes,
-            handlers: &handlers,
             component_event: Some((call, caller)),
             pack_handlers: &pack_handlers,
-            merged: caller.merged,
             bound_parameters: &bound_parameters,
             parameters: &parameters,
             routes: &routes,
@@ -3170,7 +3172,6 @@ impl Expansion<'_> {
             },
             component.forwarded,
             component.caller_classes,
-            component.merged,
         );
         let anchor = if let Some((_, _, entry, declaring_scope)) =
             props.iter().find(|(name, ..)| *name == "anchor")
@@ -3237,7 +3238,47 @@ impl Expansion<'_> {
         node: &Node,
         identity: Identity,
         depth: usize,
-    ) -> Checked<Desired> {
+        out: &mut Vec<Desired>,
+    ) -> Checked<()> {
+        let mut prepared = self.prepare_element(scope, component, node, identity)?;
+        let conditional_before = self.conditional_parts;
+        let scoped = (prepared.anchor_wrapper.is_some()
+            || prepared.desired.virtual_viewport.is_some())
+        .then(|| {
+            let mut scoped = Box::new(scope.clone());
+            if let Some(anchor_wrapper) = prepared.anchor_wrapper {
+                scoped.anchor_wrapper = anchor_wrapper;
+            }
+            if let Some(owner) = &prepared.desired.virtual_viewport {
+                scoped.virtual_viewport_site = Some((node.span, owner.is_adapter()));
+            }
+            scoped
+        });
+        let scope = scoped.as_deref().unwrap_or(scope);
+        let child_scope = (!prepared.child_values.is_empty()).then(|| {
+            Box::new(Scope {
+                locals: &prepared.child_values,
+                theme_links: None,
+                ..scope.child(scope.group.clone())
+            })
+        });
+        prepared.desired.children = self.children(
+            child_scope.as_deref().unwrap_or(scope),
+            &node.children,
+            depth + 1,
+        )?;
+        prepared.desired.conditional_children = self.conditional_parts != conditional_before;
+        self.finish_element(scope, node, prepared, out)
+    }
+
+    #[inline(never)]
+    fn prepare_element(
+        &mut self,
+        scope: &Scope<'_>,
+        component: &Scope<'_>,
+        node: &Node,
+        identity: Identity,
+    ) -> Checked<Box<PreparedElement>> {
         if node
             .entries
             .iter()
@@ -3263,7 +3304,6 @@ impl Expansion<'_> {
             },
             component.forwarded,
             component.caller_classes,
-            component.merged,
         );
         for &(field, entry, owner) in component.command_context {
             let key = command_context_name(field);
@@ -3549,7 +3589,7 @@ impl Expansion<'_> {
                 }
             }
         }
-        let outputs = self.outputs(scope, node, spec);
+        let mut outputs = self.outputs(scope, node, spec);
         let mut controller_outputs = Vec::new();
         for (path, output, default) in outputs
             .iter()
@@ -3576,9 +3616,8 @@ impl Expansion<'_> {
                 &mut controller_outputs,
             )?;
         }
-        let event = EventConfig::read(self.program, self.store, &props, max_string_bytes, true)?;
-        let handlers = self.element_handlers(scope, component, node, &props)?;
-        if handlers.is_some() || !event.actions.is_empty() {
+        let handlers = self.element_handlers(scope, component, node)?;
+        if handlers.is_some() {
             for Property(name, value, span) in props.iter().chain(&rules.props) {
                 if !matches!(
                     name.as_str(),
@@ -3658,7 +3697,7 @@ impl Expansion<'_> {
                 .iter()
                 .chain(&props)
                 .map(|Property(name, value, span)| match value {
-                    PropertyValue::Bound(expr) if !super::configuration::event_property(name) => {
+                    PropertyValue::Bound(expr) => {
                         let max = max_string_bytes.unwrap_or(usize::MAX);
                         match self.store.evaluate_binding(expr, max) {
                             Ok(value) => Ok(Some(value)),
@@ -3726,9 +3765,7 @@ impl Expansion<'_> {
                         .any(|field| name == field.name())
             });
         self.has_links |= has_links;
-        let conditional_before = self.conditional_parts;
-        let controller_scope;
-        let scope = if spec.is_some_and(|spec| !spec.parts().is_empty()) {
+        let anchor_wrapper = if spec.is_some_and(|spec| !spec.parts().is_empty()) {
             let anchor_wrapper = if let Some(Property(_, value, span)) = props
                 .iter()
                 .find(|Property(name, ..)| name == "trigger-wrapper")
@@ -3741,13 +3778,9 @@ impl Expansion<'_> {
             } else {
                 false
             };
-            controller_scope = Scope {
-                anchor_wrapper,
-                ..scope.clone()
-            };
-            &controller_scope
+            Some(anchor_wrapper)
         } else {
-            scope
+            None
         };
         let public_key = node
             .text("key")
@@ -3772,61 +3805,10 @@ impl Expansion<'_> {
                 }
             }
         }
-        let viewport_scope;
-        let scope = if let Some(owner) = &virtual_viewport {
-            viewport_scope = Scope {
-                virtual_viewport_site: Some((node.span, owner.is_adapter())),
-                ..scope.clone()
-            };
-            &viewport_scope
-        } else {
-            scope
-        };
-        let children = if child_values.is_empty() {
-            self.children(scope, &node.children, depth + 1)?
-        } else {
-            self.children(
-                &Scope {
-                    locals: &child_values,
-                    theme_links: None,
-                    ..scope.child(scope.group.clone())
-                },
-                &node.children,
-                depth + 1,
-            )?
-        };
-        for (path, output, _) in outputs
-            .iter()
-            .filter(|(_, output, _)| output.source != "root")
-        {
-            let value = self.part_output_value(&children, output)?;
-            self.bind_output(
-                node.span,
-                &identity,
-                *path,
-                output,
-                value,
-                &mut controller_outputs,
-            )?;
-        }
-        let portal_opener = if node.flag("@portal-opener") {
-            node.prop("anchor")
-                .map(|entry| self.read(scope, entry))
-                .transpose()?
-        } else {
-            None
-        };
-        let mut portal_endpoint =
-            super::portal::Endpoint::read(program, node, scope.link_scope, portal_opener)?;
-        if let Some(endpoint) = &mut portal_endpoint {
-            endpoint.inherit_scopes(
-                std::iter::successors(scope.outer, |scope| scope.outer)
-                    .map(|scope| scope.link_scope),
-            );
-        }
-        Ok(Desired {
+        outputs.retain(|(_, output, _)| output.source != "root");
+        let desired = Desired {
             choreography_site: program.choreography.site(program, node, scope.instance),
-            portal_endpoint,
+            portal_endpoint: None,
             attachment_endpoint: (!endpoint.handles.is_empty() || endpoint.attachment.is_some())
                 .then(|| Box::new(endpoint)),
             node: MountedNode {
@@ -3844,7 +3826,6 @@ impl Expansion<'_> {
                 text_selectable,
                 max_string_bytes,
                 writes,
-                event,
                 presence,
                 controller_outputs: controller_outputs.into_boxed_slice(),
                 button_container: node.tag == "button"
@@ -3857,16 +3838,70 @@ impl Expansion<'_> {
             instance: scope.local_instance,
             seeds,
             handlers,
-            children,
+            children: Vec::new(),
             positional: scope.positional && node.authored_id().is_none(),
-            conditional_children: self.conditional_parts != conditional_before,
+            conditional_children: false,
             link_scope: scope.link_scope,
             public_key,
             has_links,
             virtual_viewport,
             virtual_row: None,
             visual,
-        })
+        };
+        Ok(Box::new(PreparedElement {
+            desired,
+            child_values,
+            anchor_wrapper,
+            part_outputs: outputs,
+        }))
+    }
+
+    #[inline(never)]
+    fn finish_element(
+        &mut self,
+        scope: &Scope<'_>,
+        node: &Node,
+        prepared: Box<PreparedElement>,
+        out: &mut Vec<Desired>,
+    ) -> Checked<()> {
+        let PreparedElement {
+            mut desired,
+            part_outputs,
+            ..
+        } = *prepared;
+        if !part_outputs.is_empty() {
+            let mut controller_outputs =
+                std::mem::take(&mut desired.node.controller_outputs).into_vec();
+            for (path, output, _) in &part_outputs {
+                let value = self.part_output_value(&desired.children, output)?;
+                self.bind_output(
+                    node.span,
+                    &desired.node.identity,
+                    *path,
+                    output,
+                    value,
+                    &mut controller_outputs,
+                )?;
+            }
+            desired.node.controller_outputs = controller_outputs.into_boxed_slice();
+        }
+        let portal_opener = if node.flag("@portal-opener") {
+            node.prop("anchor")
+                .map(|entry| self.read(scope, entry))
+                .transpose()?
+        } else {
+            None
+        };
+        desired.portal_endpoint =
+            super::portal::Endpoint::read(self.program, node, scope.link_scope, portal_opener)?;
+        if let Some(endpoint) = &mut desired.portal_endpoint {
+            endpoint.inherit_scopes(
+                std::iter::successors(scope.outer, |scope| scope.outer)
+                    .map(|scope| scope.link_scope),
+            );
+        }
+        out.push(desired);
+        Ok(())
     }
 
     fn element_handlers(
@@ -3874,59 +3909,25 @@ impl Expansion<'_> {
         scope: &Scope<'_>,
         component: &Scope<'_>,
         node: &Node,
-        props: &[Property],
     ) -> Checked<Option<Box<[Handler]>>> {
         let mut handlers = Vec::new();
-        for (owner, scope) in
-            std::iter::once((node, scope)).chain(component.handlers.iter().copied())
+        for handler in node
+            .children
+            .iter()
+            .filter(|node| node.tag == "on" && !node.flag("@pack-event"))
         {
-            if owner.tag == "slot" {
-                for entry in owner.entries.iter() {
-                    let Some(event) = entry.field().strip_prefix("on-") else {
-                        continue;
-                    };
-                    let arg = owner
-                        .prop("arg")
-                        .map(|arg| self.bind(scope, arg).map(Box::new))
-                        .transpose()?;
-                    let kind = fret_core::EventKind::named(event);
-                    let ops = vec![Operation::Emit {
-                        action: self.bind(scope, entry)?,
-                        arg,
-                        payload_type: None,
-                        span: entry.span,
-                    }];
-                    {
-                        Handler::append_checked(&mut handlers, kind, ops, true, entry.span)?;
-                    }
-                }
-            }
-            for handler in owner
-                .children
-                .iter()
-                .filter(|node| node.tag == "on" && !node.flag("@pack-event"))
-            {
-                let kind = fret_core::EventKind::named(handler.name()?);
-                let ops = self.bind_handler(scope, handler)?;
-                {
-                    Handler::append_checked(
-                        &mut handlers,
-                        kind,
-                        ops,
-                        owner.flag("merge-props"),
-                        handler.span,
-                    )?;
-                }
-            }
+            let kind = fret_core::EventKind::named(handler.name()?);
+            let ops = self.bind_handler(scope, handler)?;
+            Handler::append_checked(&mut handlers, kind, ops, handler.span)?;
         }
         if forwards_rest(node) {
             for &(handler, declaring) in component.pack_handlers {
                 let event = fret_core::EventKind::named(handler.name()?);
                 let ops = self.bind_operations(declaring, &handler.children)?;
-                Handler::append_checked(&mut handlers, event, ops, false, handler.span)?;
+                Handler::append_checked(&mut handlers, event, ops, handler.span)?;
             }
         }
-        self.finish_handlers(props, handlers, node.span)
+        self.finish_handlers(handlers, node.span)
     }
 
     fn bind_handler(&mut self, scope: &Scope<'_>, handler: &Node) -> Checked<Vec<Operation>> {
@@ -4086,29 +4087,9 @@ impl Expansion<'_> {
     }
     fn finish_handlers(
         &mut self,
-        props: &[Property],
         mut handlers: Vec<Handler>,
         node_span: Span,
     ) -> Checked<Option<Box<[Handler]>>> {
-        let arg = props.iter().find(|Property(name, ..)| name == "arg");
-        let dynamic_arg = arg.is_some_and(|Property(_, value, _)| {
-            self.program.sandbox.is_some() && matches!(value, PropertyValue::Bound(_))
-                || self.store.reads_mount_input(&handler_value(value))
-        });
-        for Property(name, value, _) in props {
-            if let Some(event) = name.strip_prefix("on-")
-                && (dynamic_arg || self.store.reads_mount_input(&handler_value(value)))
-            {
-                let event = fret_core::EventKind::named(event);
-                if !handlers.iter().any(|handler| handler.event == event) {
-                    handlers.push(Handler {
-                        event,
-                        blocks: SmallVec::new(),
-                        action_target: None,
-                    });
-                }
-            }
-        }
         if handlers.is_empty() {
             return Ok(None);
         }
@@ -4118,20 +4099,6 @@ impl Expansion<'_> {
             .as_ref()
             .map_or_else(SandboxLimits::default, |sandbox| sandbox.policy.limits);
         for handler in &mut handlers {
-            if let Some(Property(_, value, span)) = props.iter().find(|Property(name, ..)| {
-                name.strip_prefix("on-")
-                    .is_some_and(|event| fret_core::EventKind::named(event) == handler.event)
-            }) {
-                handler.blocks.insert(
-                    0,
-                    vec![Operation::Emit {
-                        action: handler_value(value),
-                        arg: arg.map(|Property(_, value, _)| Box::new(handler_value(value))),
-                        payload_type: None,
-                        span: span.unwrap_or(node_span),
-                    }],
-                );
-            }
             limits.check(
                 SandboxLimit::EventOps,
                 handler.blocks.iter().map(Vec::len).sum(),
@@ -4420,9 +4387,7 @@ pub(super) fn projected_content(node: &Node) -> bool {
 }
 
 pub(super) fn slot_arguments(node: &Node) -> impl Iterator<Item = &Entry> {
-    node.entries
-        .iter()
-        .filter(|entry| !node.flag("merge-props") && entry.field() != "part")
+    node.entries.iter().filter(|entry| entry.field() != "part")
 }
 
 pub(super) fn slot_alias<'a>(slot: Option<&'a Node>, name: &'a str) -> &'a str {
@@ -4462,16 +4427,12 @@ fn handler_value(value: &PropertyValue) -> Expr {
 pub(super) fn projected_slot<'a>(
     nodes: &'a [Node],
     name: &str,
-    empty_fallback: bool,
 ) -> Option<(&'a [Node], Option<&'a Node>)> {
     if let Some(slot) = nodes
         .iter()
         .find(|node| node.slot_input() && node.name().ok() == Some(name))
     {
-        return (!empty_fallback
-            || slot.flag("@slot-relay")
-            || slot.children.iter().any(projected_content))
-        .then_some((&slot.children, Some(slot)));
+        return Some((&slot.children, Some(slot)));
     }
     (name == "default"
         && nodes
@@ -4526,7 +4487,6 @@ pub(super) fn element_declarations<'a, T: Copy>(
     scope: T,
     forwarded: &'a [CallProperty<'a, T>],
     caller_classes: &[(&'a Entry, T)],
-    merged: &[CallProperty<'a, T>],
 ) -> SmallVec<[PropertyWinner<'a, T>; 12]> {
     let inline = node
         .entries
@@ -4538,14 +4498,7 @@ pub(super) fn element_declarations<'a, T: Copy>(
     let caller_classes = caller_classes
         .iter()
         .map(|&(entry, scope)| ("@caller-class", entry, scope));
-    let merged = merged
-        .iter()
-        .copied()
-        .filter(|(field, ..)| !field.starts_with("on-"));
-    property_winners(
-        &node.tag,
-        merged.chain(inline).chain(rest).chain(caller_classes),
-    )
+    property_winners(&node.tag, inline.chain(rest).chain(caller_classes))
 }
 
 pub(super) fn selector_key<'a, T>(

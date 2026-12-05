@@ -97,6 +97,13 @@ pub(super) fn selector_state(
             value.evaluate(store, limit)
         };
         if let Some(name) = name.strip_prefix("@fact:") {
+            if let PropertyValue::Bound(expr) = value
+                && expr
+                    .dependencies()
+                    .any(|path| store.is_diagnostic_redacted(path))
+            {
+                continue;
+            }
             if let Some((id, ty)) =
                 source.and_then(|span| program.type_tables.fact(span.file_id, name))
             {

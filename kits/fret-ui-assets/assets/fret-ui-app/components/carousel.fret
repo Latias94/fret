@@ -28,8 +28,8 @@ export template Carousel {
     param next_label: String = "Next slide"
     param disabled: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    computed page_count: Value = len(slides) ?? 0
-    computed current_page: Value = page_count > 0 ? clamp(round(page ?? 1), 1, page_count) : 0
+    computed page_count: Int = len(slides) ?? 0
+    computed current_page: Int = page_count > 0 ? clamp(round(page ?? 1), 1, page_count) : 0
     box &carousel export @part(root) ...root {
         class: "app-carousel"
         role: "group"

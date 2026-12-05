@@ -32,3 +32,33 @@ fn mounted_blueprint_releases_all_green_nodes() {
     assert_eq!(tree.children(mounted.root()).len(), NODE_COUNT - 1);
     assert!(green_handles.iter().all(|node| node.upgrade().is_none()));
 }
+
+#[test]
+fn declaration_attachments_are_consumed_once_and_checked_at_their_span() {
+    let source = r#"@fret(1)
+state count: Int = 1 @anchor("count")
+action save(Length) = "host.id" @codec("logical-px") @anchor("save")
+"#;
+    let parsed = parse_blueprint(source).unwrap();
+    let count = parsed.declarations("state").next().unwrap();
+    assert_eq!(count.prop("@anchor").unwrap().as_str(), Some("count"));
+    let action = parsed.declarations("action").next().unwrap();
+    assert_eq!(action.name().unwrap(), "host.id");
+    assert_eq!(action.text("@codec"), Some("logical-px"));
+    assert_eq!(action.text("@anchor"), Some("save"));
+    let duplicate = source.replace(
+        "@anchor(\"count\")",
+        "@anchor(\"count\") @anchor(\"second\")",
+    );
+    let error = parse_blueprint(&duplicate).unwrap_err();
+    assert!(error.message.contains("duplicate"), "{error:?}");
+    for (declaration, attachment) in [
+        ("action save()", "@host-action"),
+        ("extern path: String", "@host-path"),
+    ] {
+        let legacy = format!("@fret(1)\n{declaration} {attachment}(\"host.id\")\n");
+        let error = parse_blueprint(&legacy).unwrap_err();
+        assert!(error.message.contains(attachment), "{error:?}");
+        assert_eq!(error.span.start, legacy.find(attachment).unwrap());
+    }
+}

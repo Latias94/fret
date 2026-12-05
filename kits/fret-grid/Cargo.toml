@@ -11,10 +11,10 @@ exclude = ["/tests/"]
 fret-base.workspace = true
 fret-core.workspace = true
 fret-data.workspace = true
-fret-render.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+fret-render.workspace = true
 fret-inspector.workspace = true
 fret-table = { path = "../fret-table" }
 

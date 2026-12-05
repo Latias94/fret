@@ -681,6 +681,7 @@ impl Assist<'_> {
         let ty = match members {
             Members::Enum(cases) => cases.iter().find(|(label, _)| label == member)?.1?,
             Members::Struct(fields) => fields.iter().find(|(label, _, _)| label == member)?.1,
+            Members::Tagged(_, cases) => cases.iter().find(|(label, _)| label == member)?.1,
         };
         type_label(graph, ty)
     }
@@ -736,6 +737,7 @@ fn type_label(graph: &TypeGraph, ty: TypeId) -> Option<String> {
         Type::Scalar(name, _) => name.to_string(),
         Type::Value => "Value".into(),
         Type::RowKey => "RowKey".into(),
+        Type::NodeRef => "NodeRef".into(),
         Type::List(inner) => format!("List<{}>", type_label(graph, *inner)?),
         Type::Map(inner) => format!("Map<{}>", type_label(graph, *inner)?),
         Type::Nullable(inner) => format!("{}?", type_label(graph, *inner)?),

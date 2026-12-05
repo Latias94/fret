@@ -307,13 +307,10 @@ impl AssetPicker {
                 requirement: "must have a content part",
             })?;
         if let Some(clear) = parts.clear
-            && !match mount.event_route(tree, clear, &EventKind::Click) {
-                Some(EventRoute::Legacy(action)) => {
-                    store.action_interner().resolve(action) == Some(config.clear_action.as_str())
-                }
-                Some(EventRoute::Authored(_)) => true,
-                None => false,
-            }
+            && !matches!(
+                mount.event_route(tree, clear, &EventKind::Click),
+                Some(EventRoute::Authored(_))
+            )
         {
             return Err(AssetPickerError::Part {
                 part: CLEAR,

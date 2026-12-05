@@ -34,28 +34,38 @@ pub(super) fn standard_catalog() -> &'static DescriptorCatalog {
 fn build_standard_catalog() -> DescriptorCatalog {
     let mut catalog = DescriptorCatalog::default();
     for spec in crate::standard_tags() {
-        let descriptor = spec.authoring_descriptor().unwrap_or_else(|| {
-            let package = match spec.tag {
-                "data_grid" => "fret-grid",
-                "data_table" => "fret-table",
-                "devtools_panel" | "devtools_element" => "fret-devtools",
-                _ => "fret-inspector",
-            };
-            spec.descriptor(package, 1, &format!("{package}.{}", spec.tag))
-        });
+        let descriptor = authoring_descriptor(&spec);
         register_standard(&mut catalog, descriptor);
     }
     for spec in BUILTIN_TAGS {
-        let key = match spec.tag {
-            "render-slot" => "render_slot",
-            name if name.contains('-') => continue,
-            key => key,
-        };
-        let mut descriptor = spec.descriptor("fret-data", 1, &format!("fret-data.{key}"));
-        descriptor.key = key.into();
-        register_standard(&mut catalog, descriptor);
+        if let Some(descriptor) = builtin_authoring_descriptor(spec) {
+            register_standard(&mut catalog, descriptor);
+        }
     }
     catalog
+}
+
+pub(super) fn authoring_descriptor(spec: &TagSpec) -> TagDescriptor {
+    spec.authoring_descriptor().unwrap_or_else(|| {
+        let package = match spec.tag {
+            "data_grid" => "fret-grid",
+            "data_table" => "fret-table",
+            "devtools_panel" | "devtools_element" => "fret-devtools",
+            _ => "fret-inspector",
+        };
+        spec.descriptor(package, 1, &format!("{package}.{}", spec.tag))
+    })
+}
+
+pub(super) fn builtin_authoring_descriptor(spec: &TagSpec) -> Option<TagDescriptor> {
+    let key = match spec.tag {
+        "render-slot" => "render_slot",
+        name if name.contains('-') => return None,
+        key => key,
+    };
+    let mut descriptor = spec.descriptor("fret-data", 1, &format!("fret-data.{key}"));
+    descriptor.key = key.into();
+    Some(descriptor)
 }
 
 fn register_standard(catalog: &mut DescriptorCatalog, descriptor: TagDescriptor) {

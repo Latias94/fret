@@ -178,7 +178,7 @@ fn forwarded_event_block_keeps_all_effects_atomic() {
         action last() = "last"
         action snapshot(Value) = "snapshot"
         extern score: Int = "score"
-        extern incoming: List<Value>
+        extern incoming: List<u64>
         template Button {
             event activate()
             button("Run") { on click => emit self::activate() }
@@ -188,7 +188,7 @@ fn forwarded_event_block_keeps_all_effects_atomic() {
                 on activate => {
                     emit snapshot(score)
                     emit write_intent(score, 7)
-                    emit checked(incoming)
+                    emit checked([incoming[0]])
                     emit last()
                 }
             }
@@ -199,7 +199,7 @@ fn forwarded_event_block_keeps_all_effects_atomic() {
     let incoming = store.path("incoming");
     assert!(store.set(score, 3_i64.into()));
     let button = tree.children(mounted.root())[0];
-    assert!(store.set(incoming, UiValue::List([UiValue::I64(-1)].into())));
+    assert!(store.set(incoming, UiValue::List([].into())));
     assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Programmatic));
     assert!(store.drain_actions(&mut tree).is_empty());
 

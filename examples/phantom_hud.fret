@@ -152,7 +152,7 @@ export template PhantomHud {
         }
     }
 
-    box &hud_panel @portal-host(space: local, clip: panel, modal: local) {
+    box &hud_panel {
         width: 100vw
         height: 100vh
         pointer-filter: "ignore-self"
@@ -700,7 +700,7 @@ export template PhantomHud {
             }
         }
         if (cutin) {
-            box &cutin @portal(to: &hud_panel) {
+            box &cutin {
                 key: "cutin"
                 position: "absolute"
                 inset-top: 195px

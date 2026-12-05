@@ -646,7 +646,6 @@ dependencies = [
  "fret-syntax",
  "fret-tooling",
  "fret-ui-assets",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",

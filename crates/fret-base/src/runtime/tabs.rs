@@ -217,12 +217,9 @@ impl BaseRuntime {
     ) -> Option<EditKey> {
         let tab = self.closable_tab(tree, surface, id, target, seat)?;
         let key = UiValue::from(tab.key.as_str());
-        let payload = match self.control_action_route(id, target, "close")?.1 {
-            fret_data::patch::EventRoute::Authored(_) => UiValue::Object(std::sync::Arc::new(
-                [("key".into(), key)].into_iter().collect(),
-            )),
-            fret_data::patch::EventRoute::Legacy(_) => key,
-        };
+        let payload = UiValue::Object(std::sync::Arc::new(
+            [("key".into(), key)].into_iter().collect(),
+        ));
         self.emit_control_action(
             tree,
             id,

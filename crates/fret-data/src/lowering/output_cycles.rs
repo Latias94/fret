@@ -84,11 +84,38 @@ impl Linker<'_> {
                     continue;
                 };
                 self.summarize(callee)?;
+                let mut actuals = Dependencies::default();
+                for parameter in self.nodes[callee]
+                    .children
+                    .iter()
+                    .filter(|node| node.tag == "param")
+                {
+                    let name = parameter.name()?;
+                    let mut dependencies = if let Some(entry) = argument(call, name) {
+                        reads(Some(entry))
+                    } else {
+                        reads(parameter.arg(1).or_else(|| parameter.prop("default")))
+                            .into_iter()
+                            .filter_map(|dependency| actuals.get(&dependency))
+                            .flatten()
+                            .cloned()
+                            .collect()
+                    };
+                    dependencies.sort_unstable();
+                    dependencies.dedup();
+                    actuals.insert(name.into(), dependencies);
+                }
                 for (output, params) in self.summaries.get(&callee).into_iter().flatten() {
                     let dependencies = guards
                         .iter()
                         .cloned()
-                        .chain(params.iter().flat_map(|param| reads(argument(call, param))))
+                        .chain(
+                            params
+                                .iter()
+                                .filter_map(|param| actuals.get(param))
+                                .flatten()
+                                .cloned(),
+                        )
                         .collect();
                     graph.insert(format!("&{handle}.{output}").into(), dependencies);
                 }

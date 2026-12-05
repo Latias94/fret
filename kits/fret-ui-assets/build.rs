@@ -17,7 +17,6 @@ struct Package {
     id: &'static str,
     directory: &'static str,
     required_kits: &'static [&'static str],
-    optional: bool,
 }
 
 const PACKAGES: &[Package] = &[
@@ -25,31 +24,26 @@ const PACKAGES: &[Package] = &[
         id: "@fret-ui/app",
         directory: "fret-ui-app",
         required_kits: &["fret-base", "fret-grid", "fret-table"],
-        optional: false,
     },
     Package {
         id: "@fret-ui/hud",
         directory: "fret-ui-hud",
         required_kits: &["fret-base"],
-        optional: false,
     },
     Package {
         id: "@fret-ui/icons",
         directory: "fret-ui-icons",
         required_kits: &[],
-        optional: false,
     },
     Package {
         id: "@fret-ui/stories",
         directory: "fret-ui-stories",
         required_kits: &["fret-base", "fret-grid", "fret-table"],
-        optional: false,
     },
     Package {
         id: "@fret-ui/studio",
         directory: "fret-ui-studio",
         required_kits: &["fret-grid"],
-        optional: false,
     },
 ];
 
@@ -75,10 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut packages = Vec::new();
     for package in PACKAGES {
         let directory = assets.join(package.directory);
-        match require_directory(&directory) {
-            Err(error) if package.optional && error.kind() == io::ErrorKind::NotFound => continue,
-            result => result?,
-        }
+        require_directory(&directory)?;
         roots.insert(package.id)?;
         packages.push((package, directory));
     }

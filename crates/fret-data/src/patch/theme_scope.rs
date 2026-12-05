@@ -7,9 +7,7 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
 use super::expand::{Expansion, Scope, projected_content};
-use super::{
-    CompiledModule, InstanceId, Property, PropertyValue, configuration::event_property, is_flow,
-};
+use super::{CompiledModule, InstanceId, Property, PropertyValue, is_flow};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed, PropExpr, SourceSpan as Span,
     SpanCheck, UiBlueprint, invalid, namespace_segment,
@@ -623,8 +621,7 @@ impl Expansion<'_> {
                 let PropertyValue::Bound(expr) = value else {
                     return false;
                 };
-                let read_now = event_property(name)
-                    || self.program.selector_attrs.contains(name)
+                let read_now = self.program.selector_attrs.contains(name)
                     || name.starts_with("class:")
                     || matches!(name.as_str(), "class" | "@caller-class" | "part")
                     || self.program.rtl_rules && name == "direction";

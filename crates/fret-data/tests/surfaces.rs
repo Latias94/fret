@@ -16,7 +16,7 @@ fn reduced_motion_is_scoped_per_surface_and_uses_tree_fallback() {
 
 template Main {
     text {
-        value: f"motion={$(env.reduced-motion)}"
+        value: f"motion={$(env.reduced-motion) ? "true" : "false"}"
     }
     text {
         value: "constant"

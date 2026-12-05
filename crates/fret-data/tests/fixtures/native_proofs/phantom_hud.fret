@@ -64,7 +64,7 @@ style (.sector:selected) { color: $(ink); bg: $(amber); border-color: $(paper); 
 style (.meter) { height: 5px; bg: #4a2531; }
 style (.dialogue-copy) { font-size: 20px; line-height: 26px; color: $(paper); text-shadow-offset-y: 2px; text-shadow-color: #140d18; }
 
-template PhantomHud @input-seat(hud) {
+template PhantomHud {
     box {
         width: 100vw; height: 100vh; pointer-filter: "ignore-self";
         box {
@@ -177,12 +177,12 @@ template PhantomHud @input-seat(hud) {
             }
             text &charge_prompt { key: "charge_prompt";
                 class: "micro"; pointer-filter: "ignore-tree";
-                value: $(input.device) == "gamepad" ? "HOLD  A  /  ULTIMATE" : "HOLD  SPACE  /  ULTIMATE";
+                value: $(input.hud.device) == "gamepad" ? "HOLD  A  /  ULTIMATE" : "HOLD  SPACE  /  ULTIMATE";
             }
         }
         text &input_prompt { key: "input_prompt";
             class: "micro"; position: "absolute"; inset-left: 40px; inset-bottom: 10px; height: 17px; pointer-filter: "ignore-tree";
-            value: $(input.device) == "gamepad" ? "LS MOVE   /   RS AIM   /   A SELECT" : "ARROWS MOVE   /   ENTER SELECT   /   R RELAY";
+            value: $(input.hud.device) == "gamepad" ? "LS MOVE   /   RS AIM   /   A SELECT" : "ARROWS MOVE   /   ENTER SELECT   /   R RELAY";
         }
         text {
             class: "micro"; position: "absolute"; inset-right: 51px; inset-bottom: 10px; height: 17px; pointer-filter: "ignore-tree";

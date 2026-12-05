@@ -178,8 +178,8 @@ fn trigger(ui: &mut FretTester, finder: Finder<'_>) -> (fret_core::ActionId, Opt
             panic!(
                 "no action for {finder:?} on {node:?}; bounds {:?}; press {:?}; click {:?}",
                 ui.tree.visual_bounds(node),
-                mounted.event_action(node, &fret_core::EventKind::named("press")),
-                mounted.event_action(node, &fret_core::EventKind::Click),
+                mounted.event_route(&ui.tree, node, &fret_core::EventKind::named("press")),
+                mounted.event_route(&ui.tree, node, &fret_core::EventKind::Click),
             );
         })
 }

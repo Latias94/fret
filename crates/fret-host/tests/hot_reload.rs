@@ -499,10 +499,10 @@ export template Status { text &status { value: "After" } }"#,
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         assert!(root.as_os_str().to_string_lossy().starts_with(r"\\?\"));
-        let nested = root.join("@hud").join("themes");
+        let nested = root.join("@hud").join("ui").join("themes");
         fs::create_dir_all(&nested).unwrap();
         let path = nested.join("colors.fret");
-        let uri = "@hud/themes/colors.fret";
+        let uri = "@hud/ui/themes/colors.fret";
         fs::write(&path, b"original").unwrap();
         let (mut assets, wake) = watched(&root);
         let rev = ready_bytes(&mut assets, uri, b"original");

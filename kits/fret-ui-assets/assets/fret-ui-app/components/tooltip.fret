@@ -27,6 +27,7 @@ style (.app-hover-card-panel) {
 export template Tooltip {
     param trigger_label: String = "Help"
     param message: String = ""
+    param delay: Duration = 500ms
     param attached: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box {
@@ -35,12 +36,16 @@ export template Tooltip {
             tooltip &tooltip @part(root) @class(app-attached-overlay, attached) @class(custom-trigger, has_slot("trigger")) ...root {
                 key: "tooltip"
                 class: "app-tooltip"
+                delay: delay
                 trigger-wrapper: !attached && has_slot("trigger")
                 if (!attached) {
                     box &tooltip_anchor @part(trigger) {
+                        key: "tooltip_trigger"
                         focusable: !has_slot("trigger")
+                        class: has_slot("trigger") ? "" : "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                        labelled-by: has_slot("trigger") ? null : "#tooltip_label"
                         slot trigger(tooltip_text: message) {
-                            TooltipTrigger(label: trigger_label)
+                            TooltipCaption(label: trigger_label)
                         }
                     }
                 }
@@ -69,24 +74,28 @@ template TooltipTrigger {
         key: "tooltip_trigger"
         class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
         labelled-by: "#tooltip_label"
-        icons::Icon(path: $(icons::icon.info), size: 14, color: $(text.muted)) {
-            root {
-                pointer-filter: "ignore-tree"
-            }
-        }
-        text &tooltip_label @part(label) {
-            key: "tooltip_label"
-            class: "app-button-text app-button-variant-outline app-button-size-sm"
-            value: label
+        TooltipCaption(label: label)
+    }
+}
+template TooltipCaption {
+    param label: String
+    icons::Icon(path: $(icons::icon.info), size: 14, color: $(text.muted)) {
+        root {
             pointer-filter: "ignore-tree"
         }
+    }
+    text &tooltip_label {
+        key: "tooltip_label"
+        class: "app-button-text app-button-variant-outline app-button-size-sm"
+        value: label
+        pointer-filter: "ignore-tree"
     }
 }
 export template HoverCard {
     param trigger_label: String = "Preview"
     param title: String = "Details"
     param description: String = ""
-    param delay_ms: Int = 400
+    param delay: Duration = 400ms
     param attached: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box {
@@ -95,7 +104,7 @@ export template HoverCard {
             key: "hover_card"
             class: "app-hover-card"
             trigger-wrapper: !attached && has_slot("trigger")
-            delay-ms: delay_ms
+            delay: delay
             if (!attached) {
                 box &trigger_anchor_1 @part(trigger) {
                     slot trigger {

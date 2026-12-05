@@ -1168,7 +1168,7 @@ fn inspection_writes_use_live_extern_contracts() {
         extern readonly locked: Bool = "locked"
         template Main {
             text {
-                value: f"{count} {locked}"
+                value: f"{count} {locked ? "true" : "false"}"
             }
         }
         "#,

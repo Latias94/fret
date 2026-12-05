@@ -1,7 +1,7 @@
 @fret(1)
 
 import "../shared.fret"
-import "@kit/hud.fret" as hud
+import "@kit/assets/hud.fret" as hud
 template Main {
     hud::Hud()
 }

@@ -486,11 +486,11 @@ impl<'a, 'graph> Trace<'a, 'graph> {
     ) {
         let context = self.context(body);
         match site {
-            SiteEntry::Value(value) => self.describe_value(context, value, false, false, out),
+            SiteEntry::Value(value) => self.describe_value(context, value, false, out),
             SiteEntry::Provider(frame, index) => {
                 let scopes = &self.program.manifest.bodies[body].action_scopes;
                 if let SlotBinding::Providers(providers) = &scopes.frames[*frame].binding {
-                    self.describe_value(context, &providers[*index].value, false, false, out);
+                    self.describe_value(context, &providers[*index].value, false, out);
                 }
             }
             SiteEntry::Default(index) => self.describe_default(context, *index, out),
@@ -529,7 +529,6 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                     },
                     value,
                     false,
-                    false,
                     out,
                 );
             }
@@ -541,7 +540,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         let call = &bodies[caller.body].calls[index];
         let Some(callee) = call.callee else {
             for property in argument_winners(&call.arguments, |property| property.entry.field()) {
-                self.describe_value(caller, &property.value, false, false, out);
+                self.describe_value(caller, &property.value, false, out);
             }
             return;
         };
@@ -551,7 +550,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             } in self.arguments(context)
             {
                 if bodies[callee].receives(property.entry.field()) {
-                    self.describe_value(scope, &property.value, false, false, out);
+                    self.describe_value(scope, &property.value, false, out);
                 }
             }
         }
@@ -611,13 +610,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                     || forwarded
                     || declaration.scope == context
                         && self.passes_binding(body, &arguments, name, entry);
-                self.describe_value(
-                    declaration.scope,
-                    &declaration.property.value,
-                    binding,
-                    name.starts_with("on-"),
-                    out,
-                );
+                self.describe_value(declaration.scope, &declaration.property.value, binding, out);
             }
         }
     }
@@ -627,7 +620,6 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         context: Context,
         value: &'a ValueSite,
         binding: bool,
-        event: bool,
         out: &mut BlueprintManifest,
     ) {
         if let Some(asset) = &value.asset
@@ -642,9 +634,6 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             for path in &value.paths {
                 self.describe_access(context, path, Access::Read, out);
             }
-        }
-        if event && let Some(action) = &value.action {
-            self.describe_actions(context, action, &mut out.actions);
         }
     }
 

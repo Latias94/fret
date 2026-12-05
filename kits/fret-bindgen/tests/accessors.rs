@@ -133,7 +133,12 @@ fn instance_and_vector_handles_are_generated_and_work_on_the_live_store() {
     assert_eq!(store.get_typed(paths.pos_x), Some(99_i32));
     assert!(Locals::HOST_ONLY.set(&mounted, &mut store, a, 52));
     assert_eq!(Locals::HOST_ONLY.get(&mounted, &store, a), Some(52));
-    assert!(Locals::ON_HIT.set(&mounted, &mut store, a, Some(Arc::from("hit"))));
+    assert!(Locals::ON_HIT.set(
+        &mounted,
+        &mut store,
+        a,
+        Some(generated::ActionRef::new(Arc::from("hit")))
+    ));
     assert!(Locals::ON_HIT.set(&mounted, &mut store, a, None));
     assert_eq!(Locals::ON_HIT.get(&mounted, &store, a), Some(None));
     assert_eq!(

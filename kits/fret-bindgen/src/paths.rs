@@ -382,7 +382,6 @@ fn path_type(
     let ty = match *codecs.get(id) {
         Type::Scalar(_, kind) => PathType::Stored(Cow::Borrowed(scalar_rust(kind))),
         Type::Value => return Ok(None),
-        Type::Action(_) => PathType::Stored(Cow::Borrowed(scalar_rust(fret_data::ValueKind::Str))),
         Type::List(inner) | Type::Map(inner) if matches!(codecs.get(inner), Type::Value) => {
             return Ok(None);
         }

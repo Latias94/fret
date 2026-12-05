@@ -64,17 +64,14 @@ pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<St
 use std::sync::Arc;
 
 use fret_core::text::TextEditConfig;
-use fret_core::{ActionId, EventKind, NodeId, NodeKind, PseudoState, WriteBinding};
+use fret_core::{NodeId, NodeKind, PseudoState, WriteBinding};
 use fret_core::{layout::Overflow, semantics::SemanticsNode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use self::{
-    configuration::EventConfig,
-    style::{StyleRules, Theme},
-};
+use self::style::{StyleRules, Theme};
 use crate::SurfaceEnvironment;
 use crate::blueprint::{BlueprintEntry as Entry, SourceSpan as Span, UiBlueprint};
 use crate::expr::CompiledExpr as Expr;
@@ -134,7 +131,10 @@ data_records! {
 
 data_records! {
     [] enum PropertyValue { Literal(UiValue), Bound(BindingExpr), Declaration(Arc<[Entry]>, Effect), }
-    [PartialEq, Eq, Hash, Clone] struct Identity { group: SmolStr, key: SmolStr, ordinal: Option<usize>, }
+    [PartialEq, Eq, Hash, Clone] struct Identity {
+        group: SmolStr, key: SmolStr, ordinal: Option<usize>, key_kind: IdentityKeyKind,
+    }
+    [PartialEq, Eq, Hash, Clone, Copy] enum IdentityKeyKind { Derived, Text, Signed, Unsigned }
     /// Source-level properties and widget parts for an authored tag.
     #[non_exhaustive]
     [Clone, Copy] pub struct TagSpec {
@@ -212,7 +212,7 @@ data_records! {
         identity: Identity, owner: Option<InstanceId>, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
         style: NodeStyleState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
-        event: EventConfig, button_container: bool, presence: Option<PresenceProperties>,
+        button_container: bool, presence: Option<PresenceProperties>,
         controller_outputs: Box<[(SmolStr, PathId)]>,
     }
     [Clone, Copy, PartialEq, Eq] struct PresenceProperties { primary: &'static str, default: Option<&'static str>, }
@@ -540,7 +540,6 @@ impl PartialEq for PropertyValue {
         }
     }
 }
-type EventActions = SmallVec<[(EventKind, ActionId); 2]>;
 type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
 
 accessors! {

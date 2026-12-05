@@ -511,15 +511,15 @@ impl InspectorController {
 
     /// Settles an explicit channel request against the latest accepted snapshot. A receipt
     /// advances that snapshot before the next request is handled, even within one action drain.
-    pub(crate) fn apply_channel_request(
+    pub(crate) fn apply_value_request(
         &mut self,
         path: &SmolStr,
-        channel: VectorChannel,
+        channel: Option<VectorChannel>,
         value: UiValue,
         sink: &mut dyn TransactionSink,
     ) -> Result<EditReceipt, WriteRejection> {
         let draft = self.new_draft(path, None, EditMode::Absolute(value));
-        let receipt = sink.apply(self.field_edit(path, Some(channel), &draft)?)?;
+        let receipt = sink.apply(self.field_edit(path, channel, &draft)?)?;
         if let Some(field) = self.fields.get_mut(path) {
             let accepted: HashMap<_, _> = receipt
                 .applied

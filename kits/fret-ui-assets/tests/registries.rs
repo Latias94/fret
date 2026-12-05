@@ -48,19 +48,6 @@ mod style_scope;
 #[path = "registries/visual_qa.rs"]
 mod visual_qa;
 
-fn with_app_gallery_stack(test: fn()) {
-    // Debug builds mount the full gallery through deeply nested template expansion.
-    if let Err(panic) = std::thread::Builder::new()
-        .name("app gallery".into())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(test)
-        .unwrap()
-        .join()
-    {
-        std::panic::resume_unwind(panic);
-    }
-}
-
 fn tags() -> Vec<CustomTagSpec> {
     fret_base::CONTROL_TAGS
         .iter()
@@ -1551,10 +1538,6 @@ fn all_components_are_live<'a>(
 
 #[test]
 fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
-    with_app_gallery_stack(check_live_app_gallery_components);
-}
-
-fn check_live_app_gallery_components() {
     let mut pack = Pack::read("app");
     let gallery = revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false);
     let mut ui = mount_gallery(gallery.clone(), APP_SIZE, false);
@@ -1800,10 +1783,6 @@ fn slider_and_select_scoped_styles_pass_sandbox_and_binding_generation() {
 
 #[test]
 fn registries_preserve_live_nodes_and_focus_on_reload() {
-    with_app_gallery_stack(registries_preserve_live_nodes_and_focus_on_reload_fixture);
-}
-
-fn registries_preserve_live_nodes_and_focus_on_reload_fixture() {
     for (kind, size) in [("app", APP_SIZE), ("studio", STUDIO_SIZE)] {
         let mut pack = Pack::read(kind);
         let prefix = format!("@fret-ui/{kind}/");
@@ -2626,10 +2605,6 @@ fn official_command_palette_executes_against_the_outliner_before_it_opened() {
 
 #[test]
 fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
-    with_app_gallery_stack(app_form_publishes_edits_and_accessible_names_without_host_glue_fixture);
-}
-
-fn app_form_publishes_edits_and_accessible_names_without_host_glue_fixture() {
     let mut pack = Pack::read("app");
     let source = revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false);
     let manifest = source
@@ -3060,7 +3035,7 @@ fn app_select_scrolls_records_and_skips_disabled_options() {
         import "themes/light.fret"
         import "components/select.fret"
         extern chosen: RowKey?
-        extern readonly presets: List<Value>
+        extern readonly presets: List<ChoiceItem>
         template Fixture {
             box {
                 width: 200px
@@ -3152,12 +3127,6 @@ fn app_select_scrolls_records_and_skips_disabled_options() {
 
 #[test]
 fn copied_subdirectory_and_namespaced_imports_match_package_imports() {
-    with_app_gallery_stack(
-        copied_subdirectory_and_namespaced_imports_match_package_imports_fixture,
-    );
-}
-
-fn copied_subdirectory_and_namespaced_imports_match_package_imports_fixture() {
     for (kind, size, theme) in [("app", APP_SIZE, "light"), ("studio", STUDIO_SIZE, "dark")] {
         let prefix = format!("@fret-ui/{kind}/");
         let mut baseline = None;
@@ -3413,6 +3382,7 @@ fn mount_studio_component(component: &str, body: &str, store: DataStore) -> Fret
 
             import "themes/dark.fret"
             import "{component}.fret"
+            import "components/context_menu.fret"
             action camera_reset() = "camera.reset"
             action camera_snap(Value) = "camera.snap"
             action asset_folder(Value) = "asset.folder"
@@ -3423,7 +3393,7 @@ fn mount_studio_component(component: &str, body: &str, store: DataStore) -> Fret
             action position_reset(Value) = "position.reset"
             action position_keyframe(Value) = "position.keyframe"
             action position_copy(Value) = "position.copy"
-            extern readonly host_menus: List<Value> = "menus"
+            extern readonly host_menus: List<MenuItem> = "menus"
             extern checked: Bool
             extern snap_enabled: Bool
             extern split_ratio: Number
@@ -3743,7 +3713,7 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
             slot body {
                 text &projection {
                     key: "projection"
-                    value: f"{search}|{info}|{warning}|{error}|{success}"
+                    value: f"{search}|{info ? "true" : "false"}|{warning ? "true" : "false"}|{error ? "true" : "false"}|{success ? "true" : "false"}"
                 }
             }
         }
@@ -4335,6 +4305,35 @@ fn studio_high_contrast_theme_matches_the_surface_preference_and_contrast_target
     }
 }
 
+fn set_gallery_palette(tester: &mut FretTester, palette: &str) {
+    let name = if palette == "high-contrast" {
+        "high_contrast"
+    } else {
+        palette
+    };
+    tester
+        .with_mount(|tree, store, _, mount| mount.set_themes(tree, store, [name.into()]))
+        .unwrap()
+        .unwrap();
+    tester.pump_until_settled().unwrap();
+}
+
+#[test]
+fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
+    let mut pack = Pack::read("studio");
+    for theme in ["light", "dark", "high-contrast"] {
+        let blueprint = revision(&mut pack, theme, STUDIO_SIZE, "@fret-ui/studio/", false);
+        let mut tester = mount_gallery(blueprint, STUDIO_SIZE, false);
+        set_gallery_palette(&mut tester, theme);
+        let background = |key| tester.tree.style(keyed(&tester, key)).unwrap().background;
+        assert_eq!(
+            background("studio_gallery"),
+            background("viewport"),
+            "{theme}"
+        );
+    }
+}
+
 #[cfg(feature = "registry-goldens")]
 fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, bool)]) {
     let mut renderer = GoldenRenderer::new().unwrap();
@@ -4343,7 +4342,7 @@ fn compare_goldens(kind: &'static str, size: [u32; 2], cases: &[(&str, &str, boo
     for &(case, theme, rtl) in cases {
         let source = revision(&mut pack, theme, size, &prefix, false);
         let mut tester = mount_gallery(source, size, rtl);
-        tester.pump_until_settled().unwrap();
+        set_gallery_palette(&mut tester, theme);
         let glyphs = tester.draw_list().glyphs();
         assert!(!glyphs.is_empty());
         assert!(
@@ -4391,7 +4390,7 @@ fn app_checkbox_states_and_toast_dismiss_render_visible_strokes() {
 
         import "themes/light.fret"
         import "index.fret"
-        state checked: Bool = false
+        state checked: Bool? = false
         template Fixture {
             box {
                 width: 320px

@@ -514,7 +514,10 @@ pub(crate) fn query_path(node: &SyntaxNode) -> Parsed<Option<SmolStr>> {
     if node.kind() != K::Query {
         return Ok(None);
     }
-    let namespace = tokens(node).find(|token| token.kind() == K::Ident);
+    let mut namespaces = tokens(node)
+        .filter(|token| token.kind() == K::Ident)
+        .peekable();
+    let unqualified = namespaces.peek().is_none();
     let path = child(node, K::TokenPath)?;
     let mut segments: Vec<String> = Vec::new();
     for part in path.children_with_tokens() {
@@ -532,7 +535,7 @@ pub(crate) fn query_path(node: &SyntaxNode) -> Parsed<Option<SmolStr>> {
         return Err(error(node, MALFORMED));
     };
     let mut name = String::from("$");
-    if let Some(namespace) = namespace.as_ref() {
+    for namespace in namespaces {
         name.push_str(namespace.text());
         name.push_str("::");
     }
@@ -560,7 +563,7 @@ pub(crate) fn query_path(node: &SyntaxNode) -> Parsed<Option<SmolStr>> {
             name.push_str("\"]");
         }
     }
-    if namespace.is_none() && !tail.is_empty() {
+    if unqualified && !tail.is_empty() {
         let supported = match first.as_str() {
             "self" => SelfMetric::parse(&name).is_some(),
             "env" => {
@@ -869,18 +872,23 @@ where
 
     fn format_segment(&mut self, node: &SyntaxNode, depth: usize, ops: &mut Ops) -> Parsed<()> {
         let value = self.lower(&expression(node)?, depth)?;
-        if let Some(spec) = tokens(node).find(|token| token.kind() == K::FmtPrecision) {
+        let spec = tokens(node).find(|token| token.kind() == K::FmtPrecision);
+        if self
+            .result_type(&value)
+            .is_some_and(|ty| !super::format_operand(ty, spec.is_some()))
+        {
+            return Err(error(
+                node,
+                "format requires a non-null string or finite number (precision requires a number)",
+            ));
+        }
+        if let Some(spec) = spec {
             let precision = spec
                 .text()
                 .strip_prefix('.')
                 .and_then(|text| text.parse::<u8>().ok())
                 .filter(|precision| *precision <= 18)
                 .ok_or_else(|| token_error(&spec, "invalid format precision"))?;
-            if self.result_type(&value).is_some_and(|ty| {
-                !matches!(ty.kind, ValueKind::I64 | ValueKind::U64 | ValueKind::F64)
-            }) {
-                return Err(error(node, "format precision requires a number"));
-            }
             ops.push(FormatPrecision(precision));
         }
         ops.push(value.into_operand());

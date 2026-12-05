@@ -746,3 +746,19 @@ fn set_computed_validates_a_bounded_hard_newline_fragment() {
         assert!(replace(source).is_err(), "{source}");
     }
 }
+
+#[test]
+fn unqualified_interpolation_rejects_boolean_values() {
+    let expr = CompiledExpr::compile_expr_with_access(r#"f"{flag}""#, |_| {
+        Ok(PathAccess::whole(PathId(1)))
+    })
+    .unwrap();
+    assert_eq!(
+        expr.try_evaluate(
+            &[UiValue::Null, UiValue::Bool(true)],
+            None,
+            &mut EvalScratch::default(),
+        ),
+        Err(EvalError::InvalidOperand)
+    );
+}

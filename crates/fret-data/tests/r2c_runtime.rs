@@ -168,9 +168,6 @@ template Main { button { key: "submit"; on click => emit save(); } }
     let submit = tree.find_by_key(mount.root(), "submit").unwrap();
     assert_eq!(store.privacy(path), Some(PathPrivacy::Secret));
     let event = EventKind::Click;
-    let mut grant = mount
-        .grant_submit(&tree, &store, submit, event.clone(), path, "editor")
-        .unwrap();
     let dispatch = |tree: &mut UiTree, store: &mut DataStore| {
         assert!(tree.trigger(submit, &event, ChangeSource::Programmatic));
         let actions = store.drain_actions(tree);
@@ -184,11 +181,27 @@ template Main { button { key: "submit"; on click => emit save(); } }
         };
         *tx
     };
+    let before_grant = dispatch(&mut tree, &mut store);
+    let mut grant = mount
+        .grant_submit(&tree, &mut store, submit, event.clone(), path, "editor")
+        .unwrap();
+    assert!(matches!(
+        grant.issue(&mount, &tree, &mut store, before_grant),
+        Err(SubmitReceiptError::Expired)
+    ));
     assert!(matches!(
         grant.issue(&mount, &tree, &mut store, TransactionId::allocate()),
         Err(SubmitReceiptError::Expired)
     ));
     let tx = dispatch(&mut tree, &mut store);
+    let second_tx = dispatch(&mut tree, &mut store);
+    let unrelated = store.path("unrelated");
+    assert!(store.set(unrelated, true.into()));
+    let mut second = grant.issue(&mount, &tree, &mut store, second_tx).unwrap();
+    assert_eq!(
+        grant.consume(&mut second, &mount, &tree, &store, "editor", second_tx),
+        Ok(&"first".into())
+    );
     let mut receipt = grant.issue(&mount, &tree, &mut store, tx).unwrap();
     assert_eq!(
         grant.consume(&mut receipt, &mount, &tree, &store, "editor", tx),
@@ -592,7 +605,7 @@ fn a_failed_reload_does_not_restore_a_revoked_host_attachment() {
 }
 
 #[test]
-fn conflicting_handle_and_public_key_reset_the_editor() {
+fn stable_public_key_preserves_the_editor_on_handle_rename() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = "@fret(1)\ntemplate Main { text_input &first { key: \"editor\"; } }";
@@ -611,12 +624,12 @@ fn conflicting_handle_and_public_key_reset_the_editor() {
     )
     .unwrap();
     let current = tree.find_by_key(mount.root(), "editor").unwrap();
-    assert_ne!(previous, current);
+    assert_eq!(previous, current);
     let report = mount.reload_impact().unwrap();
-    assert!(report.entering.contains(&current));
+    assert!(!report.entering.contains(&current));
     assert!(
         report.survivors.iter().any(|entry| {
-            entry.previous == previous && entry.decision == ReloadDecision::Remove
+            entry.previous == previous && entry.decision == ReloadDecision::Preserve
         })
     );
 }

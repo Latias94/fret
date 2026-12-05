@@ -21,6 +21,7 @@ pub enum Type {
     Scalar(SmolStr, ValueKind),
     Value,
     RowKey,
+    NodeRef,
     List(TypeId),
     Map(TypeId),
     Nullable(TypeId),
@@ -33,6 +34,7 @@ pub enum Type {
 #[derive(Clone, Debug)]
 pub enum Members {
     Enum(Vec<(SmolStr, Option<TypeId>)>),
+    Tagged(SmolStr, Vec<(SmolStr, TypeId)>),
     /// Each field carries its name, type and requiredness.
     Struct(Vec<(SmolStr, TypeId, bool)>),
 }
@@ -42,6 +44,7 @@ pub enum Members {
 pub struct TypeGraph {
     types: Vec<Type>,
     nominal: Vec<(SmolStr, Members)>,
+    nominal_modules: FxHashMap<usize, SmolStr>,
     declarations: FxHashMap<SourceSpan, TypeId>,
     event_codecs: FxHashMap<SourceSpan, crate::action_wire::WireCodec>,
     facts: FxHashMap<(u32, SmolStr), (FactId, TypeId)>,
@@ -76,6 +79,28 @@ impl LinkedType {
 
     pub(crate) fn accepts_kind(&self, kind: ValueKind) -> bool {
         self.graph.accepts_kind(self.id, kind)
+    }
+
+    pub(crate) fn contains_node_ref(&self) -> bool {
+        let mut pending = vec![self.id];
+        let mut seen = FxHashSet::default();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match &self.graph.types[id.0] {
+                Type::NodeRef => return true,
+                Type::List(item)
+                | Type::Map(item)
+                | Type::Nullable(item)
+                | Type::Consensus(item) => {
+                    pending.push(*item);
+                }
+                Type::Nominal(index) => pending.extend(member_types(&self.graph.nominal[*index].1)),
+                _ => {}
+            }
+        }
+        false
     }
 }
 
@@ -223,7 +248,7 @@ impl TypeGraph {
             return true;
         }
         match (&self.types[actual.0], &self.types[self.nonnull(expected).0]) {
-            (Type::Value, _) | (_, Type::Value) => true,
+            (_, Type::Value) => true,
             (Type::List(actual), Type::List(expected))
             | (Type::Map(actual), Type::Map(expected)) => self.assignable(*actual, *expected),
             (Type::Scalar(_, ValueKind::I64 | ValueKind::U64 | ValueKind::Str), Type::RowKey) => {
@@ -235,23 +260,44 @@ impl TypeGraph {
     }
 
     fn same(&self, left: TypeId, other: &Self, right: TypeId) -> bool {
+        if std::ptr::eq(self, other) {
+            return left == right;
+        }
+        self.same_inner(left, other, right, &mut FxHashSet::default())
+    }
+
+    fn same_inner(
+        &self,
+        left: TypeId,
+        other: &Self,
+        right: TypeId,
+        visited: &mut FxHashSet<(TypeId, TypeId)>,
+    ) -> bool {
+        if !visited.insert((left, right)) {
+            return true;
+        }
         match (&self.types[left.0], &other.types[right.0]) {
             (Type::List(a), Type::List(b))
             | (Type::Map(a), Type::Map(b))
             | (Type::Nullable(a), Type::Nullable(b))
             | (Type::Consensus(a), Type::Consensus(b))
-            | (Type::Action(Some(a)), Type::Action(Some(b))) => self.same(*a, other, *b),
+            | (Type::Action(Some(a)), Type::Action(Some(b))) => {
+                self.same_inner(*a, other, *b, visited)
+            }
             (Type::Nominal(a), Type::Nominal(b)) => {
                 let (left, members) = &self.nominal[*a];
                 let (right, other_members) = &other.nominal[*b];
                 left == right
+                    && self.nominal_modules.get(a) == other.nominal_modules.get(b)
                     && match (members, other_members) {
                         (Members::Enum(a), Members::Enum(b)) => {
                             a.len() == b.len()
                                 && a.iter().zip(b).all(|((a, ty), (b, other_ty))| {
                                     a == b
                                         && match (ty, other_ty) {
-                                            (Some(a), Some(b)) => self.same(*a, other, *b),
+                                            (Some(a), Some(b)) => {
+                                                self.same_inner(*a, other, *b, visited)
+                                            }
                                             (None, None) => true,
                                             _ => false,
                                         }
@@ -263,9 +309,17 @@ impl TypeGraph {
                                     |((a, ty, req), (b, other_ty, other_req))| {
                                         a == b
                                             && req == other_req
-                                            && self.same(*ty, other, *other_ty)
+                                            && self.same_inner(*ty, other, *other_ty, visited)
                                     },
                                 )
+                        }
+                        (Members::Tagged(tag, a), Members::Tagged(other_tag, b)) => {
+                            tag == other_tag
+                                && a.len() == b.len()
+                                && a.iter().zip(b).all(|((name, ty), (other_name, other_ty))| {
+                                    name == other_name
+                                        && self.same_inner(*ty, other, *other_ty, visited)
+                                })
                         }
                         _ => false,
                     }
@@ -294,7 +348,7 @@ impl TypeGraph {
                 ValueKind::Object => "object",
             },
             Type::Action(_) => "action",
-            Type::Union(_) => "string",
+            Type::Union(_) | Type::NodeRef => "string",
             Type::List(_) => "list",
             Type::Map(_) => "object",
             Type::Nominal(index) => match &self.nominal[*index].1 {
@@ -302,7 +356,7 @@ impl TypeGraph {
                     "string"
                 }
                 Members::Enum(_) => "any",
-                Members::Struct(_) => "object",
+                Members::Struct(_) | Members::Tagged(..) => "object",
             },
             Type::Value | Type::RowKey | Type::Consensus(_) => "any",
             Type::Nullable(_) => unreachable!("nullable type is normalized"),
@@ -316,7 +370,7 @@ impl TypeGraph {
                 Members::Enum(cases) => cases
                     .iter()
                     .find_map(|(case, ty)| (case == name).then_some(*ty)),
-                Members::Struct(_) => None,
+                Members::Struct(_) | Members::Tagged(..) => None,
             },
             Type::Consensus(inner) => match name {
                 "Same" => Some(Some(*inner)),
@@ -360,7 +414,7 @@ impl TypeGraph {
             Type::Scalar(_, expected) => {
                 *expected == kind || *expected == ValueKind::F64 && kind == ValueKind::I64
             }
-            Type::Action(_) | Type::Union(_) => kind == ValueKind::Str,
+            Type::Action(_) | Type::Union(_) | Type::NodeRef => kind == ValueKind::Str,
             Type::List(_) => kind == ValueKind::List,
             Type::Map(_) => kind == ValueKind::Object,
             Type::Nominal(index) => match &self.nominal[*index].1 {
@@ -369,7 +423,7 @@ impl TypeGraph {
                     ValueKind::Object => cases.iter().any(|(_, payload)| payload.is_some()),
                     _ => false,
                 },
-                Members::Struct(_) => kind == ValueKind::Object,
+                Members::Struct(_) | Members::Tagged(..) => kind == ValueKind::Object,
             },
             Type::Consensus(_) => matches!(kind, ValueKind::Str | ValueKind::Object),
             Type::Nullable(_) => false,
@@ -400,6 +454,11 @@ impl TypeGraph {
                         })
                 }
                 Members::Enum(_) => self.accepts_variant(id, values.iter(), values.len(), next),
+                Members::Tagged(tag, cases) => values
+                    .get(tag)
+                    .and_then(UiValue::as_str)
+                    .and_then(|case| cases.iter().find(|(name, _)| name == case))
+                    .is_some_and(|(_, ty)| self.accepts(*ty, value, next)),
             },
             (Type::Consensus(_), UiValue::Object(values)) => {
                 values.get("Same") != Some(&UiValue::Null)
@@ -619,6 +678,7 @@ impl Linker {
                 }
                 ("Value" | "Any", []) => Type::Value,
                 ("RowKey", []) => Type::RowKey,
+                ("NodeRef", []) => Type::NodeRef,
                 ("Action", []) => Type::Action(None),
                 ("List" | "Map" | "Consensus" | "Action" | "VirtualCell", _) => {
                     return Err(invalid(
@@ -669,9 +729,7 @@ fn scalar(name: &str) -> Option<ValueKind> {
         "Int" | "I64" | "Material" => ValueKind::I64,
         "u64" | "U64" => ValueKind::U64,
         "Number" | "Angle" | "Duration" | "F64" => ValueKind::F64,
-        "String" | "Filter" | "Role" | "PartName" | "NodeRef" | "RichText" | "Asset" => {
-            ValueKind::Str
-        }
+        "String" | "Filter" | "Role" | "PartName" | "RichText" | "Asset" => ValueKind::Str,
         "Length" => ValueKind::Length,
         "Color" => ValueKind::Color,
         "Vec2" => ValueKind::Vec2,
@@ -699,8 +757,9 @@ pub(crate) fn portable_link(source: &UiBlueprint) -> Parsed<Arc<TypeGraph>> {
             continue;
         };
         let spelling = entry.require_text("invalid IR type")?;
-        let nullable = spelling.ends_with('?');
-        let name = spelling.trim_end_matches('?');
+        let suffix = spelling.strip_suffix('?');
+        let name = suffix.unwrap_or(spelling);
+        let nullable = suffix.is_some();
         let kind = need(scalar(name), entry.span, "unsupported portable type")?;
         let mut id = linker.intern(Type::Scalar(name.into(), kind));
         if nullable {
@@ -735,6 +794,14 @@ pub(crate) fn portable_link(source: &UiBlueprint) -> Parsed<Arc<TypeGraph>> {
     Ok(Arc::new(linker.graph))
 }
 
+fn member_types(members: &Members) -> Vec<TypeId> {
+    match members {
+        Members::Enum(cases) => cases.iter().filter_map(|(_, ty)| *ty).collect(),
+        Members::Struct(fields) => fields.iter().map(|(_, ty, _)| *ty).collect(),
+        Members::Tagged(_, cases) => cases.iter().map(|(_, ty)| *ty).collect(),
+    }
+}
+
 fn verify_acyclic(graph: &TypeGraph, span: SourceSpan) -> Parsed<()> {
     fn visit(
         graph: &TypeGraph,
@@ -754,11 +821,7 @@ fn verify_acyclic(graph: &TypeGraph, span: SourceSpan) -> Parsed<()> {
             2 => return Ok(()),
             _ => state[index] = 1,
         }
-        let ids: Vec<_> = match &graph.nominal[index].1 {
-            Members::Enum(cases) => cases.iter().filter_map(|(_, ty)| *ty).collect(),
-            Members::Struct(fields) => fields.iter().map(|(_, ty, _)| *ty).collect(),
-        };
-        for mut id in ids {
+        for mut id in member_types(&graph.nominal[index].1) {
             loop {
                 match graph.types[id.0] {
                     Type::Nominal(next) => {
@@ -780,6 +843,106 @@ fn verify_acyclic(graph: &TypeGraph, span: SourceSpan) -> Parsed<()> {
     let mut state = vec![0; graph.nominal.len()];
     for index in 0..state.len() {
         visit(graph, index, &mut state, 0, span)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_descriptor_types(descriptor: &crate::schema::TagDescriptor) -> Parsed<()> {
+    let mut linker = Linker::default();
+    link_descriptor_types(
+        &mut linker,
+        descriptor
+            .types
+            .iter()
+            .map(|record| (Some(descriptor.package.as_str()), record)),
+        descriptor
+            .variants
+            .iter()
+            .map(|variant| (descriptor.package.as_str(), variant)),
+    )?;
+    verify_acyclic(&linker.graph, SourceSpan::default())
+}
+
+fn link_descriptor_types<'a>(
+    linker: &mut Linker,
+    records: impl IntoIterator<Item = (Option<&'a str>, &'a crate::schema::TypeDescriptor)>,
+    variants: impl IntoIterator<Item = (&'a str, &'a crate::schema::VariantDescriptor)>,
+) -> Parsed<()> {
+    let span = SourceSpan {
+        file_id: u32::MAX,
+        ..SourceSpan::default()
+    };
+    let mut registered_records = Vec::new();
+    let mut registered_variants = Vec::new();
+    for (package, descriptor) in records {
+        if registered_records
+            .iter()
+            .any(|(existing, _)| *existing == descriptor)
+        {
+            continue;
+        }
+        let index = linker.reserve(span, &descriptor.id, true)?;
+        if let Some(package) = package {
+            linker.graph.nominal_modules.insert(index, package.into());
+        }
+        registered_records.push((descriptor, index));
+    }
+    for (package, descriptor) in variants {
+        if registered_variants
+            .iter()
+            .any(|(existing, _)| *existing == descriptor)
+        {
+            continue;
+        }
+        let index = linker.reserve(span, &descriptor.id, true)?;
+        linker.graph.nominal_modules.insert(index, package.into());
+        registered_variants.push((descriptor, index));
+    }
+    for (descriptor, index) in registered_records {
+        let mut fields = Vec::new();
+        for field in &descriptor.fields {
+            let ty = match field.kind.as_str() {
+                "List" => {
+                    let item = linker.intern(Type::Value);
+                    linker.intern(Type::List(item))
+                }
+                "Scalar" => linker.intern(Type::Scalar("Number".into(), ValueKind::F64)),
+                kind => linker.read(span, kind)?,
+            };
+            let ty = if field.nullable && linker.graph.nonnull(ty) == ty {
+                linker.intern(Type::Nullable(ty))
+            } else {
+                ty
+            };
+            fields.push((field.key.as_str().into(), ty, field.required));
+        }
+        linker.graph.nominal[index].1 = Members::Struct(fields);
+    }
+    for (descriptor, index) in registered_variants {
+        let mut cases = Vec::new();
+        for case in &descriptor.cases {
+            let ty = case
+                .payload
+                .as_deref()
+                .map(|kind| linker.read(span, kind))
+                .transpose()?;
+            cases.push((case.name.as_str().into(), ty));
+        }
+        linker.graph.nominal[index].1 = match descriptor.kind {
+            crate::schema::VariantKind::Enum => Members::Enum(cases),
+            crate::schema::VariantKind::Tagged => Members::Tagged(
+                need(
+                    descriptor.tag_field.as_deref(),
+                    span,
+                    "missing discriminant field",
+                )?
+                .into(),
+                cases
+                    .into_iter()
+                    .map(|(name, ty)| Ok((name, need(ty, span, "tagged case requires a record")?)))
+                    .collect::<Parsed<_>>()?,
+            ),
+        };
     }
     Ok(())
 }
@@ -831,10 +994,9 @@ fn resolve_nodes(
                     let PropExpr::Expression(text) = &entry.value else {
                         return Err(invalid(entry.span, "slot alias must be a lexical name"));
                     };
-                    entry.span.ensure(
-                        crate::blueprint::namespace_segment(text),
-                        "slot alias must be a lexical name",
-                    )?;
+                    entry
+                        .span
+                        .ensure(super::bindable(text), "slot alias must be a bindable name")?;
                     entry.name = Some(format!("@slot-import:{name}").into());
                     entry.value = PropExpr::Literal(UiValue::from(text.as_str()));
                 }
@@ -862,6 +1024,12 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
         match node.tag.as_str() {
             "@enum" | "@struct" => {
                 let index = linker.reserve(node.span, node.name()?, node.exported)?;
+                if let Some(dependency) = source.dependencies.get(node.span.file_id as usize) {
+                    linker
+                        .graph
+                        .nominal_modules
+                        .insert(index, dependency.uri.as_str().into());
+                }
                 let id = linker.intern(Type::Nominal(index));
                 linker.graph.declarations.insert(node.span, id);
                 nominals.push((index, node));
@@ -907,49 +1075,35 @@ pub(crate) fn link(source: &mut UiBlueprint, tags: &[CustomTagSpec]) -> Parsed<A
             _ => {}
         }
     }
-    let descriptors = tags
-        .iter()
-        .flat_map(|tag| {
-            tag.authoring_descriptor()
-                .map_or_else(|| tag.record_types(), |tag| tag.types)
-        })
-        .collect::<Vec<_>>();
-    let mut registered = Vec::new();
-    for descriptor in &descriptors {
-        if registered
+    let (descriptors, fallback) = tags.iter().fold(
+        (Vec::new(), Vec::new()),
+        |(mut descriptors, mut fallback), tag| {
+            if let Some(descriptor) = tag.authoring_descriptor() {
+                descriptors.push(descriptor);
+            } else {
+                fallback.extend(tag.record_types());
+            }
+            (descriptors, fallback)
+        },
+    );
+    link_descriptor_types(
+        &mut linker,
+        descriptors
             .iter()
-            .any(|(existing, _)| *existing == descriptor)
-        {
-            continue;
-        }
-        let span = SourceSpan {
-            file_id: u32::MAX,
-            ..SourceSpan::default()
-        };
-        registered.push((descriptor, linker.reserve(span, &descriptor.id, true)?));
-    }
-    for (descriptor, index) in registered {
-        let mut fields = Vec::new();
-        for field in &descriptor.fields {
-            let span = SourceSpan {
-                file_id: u32::MAX,
-                ..SourceSpan::default()
-            };
-            let ty = if field.kind == "List" {
-                let item = linker.intern(Type::Value);
-                linker.intern(Type::List(item))
-            } else {
-                linker.read(span, &field.kind)?
-            };
-            let ty = if field.nullable && linker.graph.nonnull(ty) == ty {
-                linker.intern(Type::Nullable(ty))
-            } else {
-                ty
-            };
-            fields.push((field.key.as_str().into(), ty, field.required));
-        }
-        linker.graph.nominal[index].1 = Members::Struct(fields);
-    }
+            .flat_map(|descriptor| {
+                descriptor
+                    .types
+                    .iter()
+                    .map(|record| (Some(descriptor.package.as_str()), record))
+            })
+            .chain(fallback.iter().map(|record| (None, record))),
+        descriptors.iter().flat_map(|descriptor| {
+            descriptor
+                .variants
+                .iter()
+                .map(|variant| (descriptor.package.as_str(), variant))
+        }),
+    )?;
     for &(index, node) in &nominals {
         let mut names = FxHashSet::default();
         let mut cases = Vec::new();
@@ -1408,7 +1562,7 @@ impl Linker {
                 }
             }
             let reference = format!("&{handle}");
-            let ty = self.intern(Type::Scalar("NodeRef".into(), ValueKind::Str));
+            let ty = self.intern(Type::NodeRef);
             locals.insert(reference.into(), ty);
         }
         Ok(())
@@ -1764,7 +1918,7 @@ impl Linker {
                 }
             }
         }
-        if node.tag == "slot" && node.prop("merge-props").is_none() {
+        if node.tag == "slot" {
             for entry in node.entries.iter().filter(|entry| {
                 entry.name.is_some() && !entry.field().starts_with('@') && entry.field() != "part"
             }) {
@@ -2065,7 +2219,7 @@ impl Linker {
                 let fields = match &self.graph.types[base.0] {
                     Type::Nominal(index) => match &self.graph.nominal[*index].1 {
                         Members::Struct(fields) => Some(fields.clone()),
-                        Members::Enum(_) => None,
+                        Members::Enum(_) | Members::Tagged(..) => None,
                     },
                     _ => None,
                 };

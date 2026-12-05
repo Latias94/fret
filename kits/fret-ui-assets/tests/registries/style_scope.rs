@@ -93,10 +93,6 @@ fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
 
 #[test]
 fn app_select_and_command_results_keep_their_chrome() {
-    super::with_app_gallery_stack(app_select_and_command_results_keep_their_chrome_fixture);
-}
-
-fn app_select_and_command_results_keep_their_chrome_fixture() {
     let mut pack = Pack::read("app");
     let mut tester = mount_gallery(
         revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false),

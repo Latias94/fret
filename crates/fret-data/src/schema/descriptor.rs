@@ -413,7 +413,8 @@ fn valid_wire(kind: &str, nullable: bool, value: &WireValue, d: &TagDescriptor) 
     match kind {
         "Any" | "Value" => true,
         "Bool" => matches!(value, Bool(_)),
-        "String" | "Asset" | "NodeRef" | "Filter" | "Action" | "Role" | "PartName" | "RichText" => {
+        "NodeRef" => false,
+        "String" | "Asset" | "Filter" | "Action" | "Role" | "PartName" | "RichText" => {
             matches!(value, String(_))
         }
         "Int" | "I64" => signed.is_some(),
@@ -965,6 +966,8 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
             "record field",
         )?;
     }
+    crate::lowering::types::validate_descriptor_types(d)
+        .map_err(|error| DescriptorError(error.message))?;
     validate_uniforms(&d.material_uniforms)?;
     for asset in &d.assets {
         require(

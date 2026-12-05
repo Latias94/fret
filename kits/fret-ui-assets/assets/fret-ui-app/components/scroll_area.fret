@@ -64,7 +64,7 @@ export template ScrollArea {
     param visibility: String = "scrolling"
     param reverse: Bool = false
     param content_padding: String = "none"
-    param overscroll: String = "contain"
+    param overscroll: String = "auto"
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     scroll_area &scroll_area ...root {
         class: "app-scroll-area"

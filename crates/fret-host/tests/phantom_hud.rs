@@ -313,6 +313,12 @@ fn deterministic_smoke() {
             ..
         }
     )));
+    step(&mut hud, 160);
+    let title = hud.node("cutin-title").unwrap();
+    let cutin = hud.node("cutin").unwrap();
+    assert_eq!(hud.tree.visual_bounds(cutin).unwrap().y, 195.0);
+    assert_eq!(hud.tree.visual_bounds(title).unwrap().y, 281.0);
+    assert_eq!(hud.tree.style(cutin).unwrap().opacity, 1.0);
     let cues: Vec<_> = hud.tree.drain_cues().collect();
     assert!(cues.iter().any(|cue| cue.cue.0 == "phantom/ultimate"
         && cue.haptic == HapticKind::Heavy

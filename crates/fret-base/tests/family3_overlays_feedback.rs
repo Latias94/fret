@@ -1736,3 +1736,23 @@ fn reducing_capacity_never_evicts_accepted_toasts() {
         Some(first.to_string().as_str())
     );
 }
+
+#[test]
+fn tooltip_duration_drives_hover_dwell() {
+    let mut scene = Scene::new(
+        r#"@fret(1)
+template Main {
+    tooltip { key: "tip"; delay: 250ms
+        box @part(trigger) { key: "trigger"; width: 100px; height: 32px; }
+        text("Help") @part(content)
+    }
+}
+"#,
+    );
+    let tip = scene.control("tip");
+    scene.hover("trigger");
+    scene.pump(249);
+    assert!(!scene.presented(tip));
+    scene.pump(1);
+    assert!(scene.presented(tip));
+}

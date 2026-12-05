@@ -90,7 +90,7 @@ pub struct AssetUri {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error(
-    "expected a portable asset path, `@package/path`, or `scheme://path` that stays within its root"
+    "expected a portable asset path, `@org/pkg/path`, or `scheme://path` that stays within its root"
 )]
 pub struct InvalidAssetUri;
 
@@ -245,7 +245,7 @@ fn normalize_path(path: &str, relative_parent: bool) -> Result<SmolStr, InvalidA
     let (first, tail) = segments.split_first().ok_or(InvalidAssetUri)?;
     let (names, allow_parent) = if let Some(package) = first.strip_prefix('@') {
         if !path.starts_with('@')
-            || tail.is_empty()
+            || tail.len() < 2
             || package.contains(|ch: char| ch == '@' || ch.is_whitespace())
             || !portable_segment(package)
         {

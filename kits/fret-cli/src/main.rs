@@ -282,7 +282,7 @@ fn source_option(
             let (name, dir) = pair
                 .split_once('=')
                 .filter(|(_, dir)| !dir.is_empty())
-                .ok_or("expected --package @org/pkg=<dir> or @kit=<dir>")?;
+                .ok_or("expected --package @org/pkg=<dir>")?;
             if sources
                 .packages
                 .insert(name.to_owned(), PathBuf::from(dir))

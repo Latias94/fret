@@ -631,7 +631,6 @@ impl ColorPickerController {
             }
             UiAction::Trigger {
                 source,
-                action,
                 payload,
                 tx,
                 seat,
@@ -641,7 +640,6 @@ impl ColorPickerController {
                     return Ok(false);
                 };
                 let click = match mount.event_route(tree, *source, &EventKind::Click) {
-                    Some(EventRoute::Legacy(id)) => id == *action,
                     Some(EventRoute::Authored(_)) => true,
                     None => false,
                 };

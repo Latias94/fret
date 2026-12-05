@@ -1,4 +1,7 @@
-use std::sync::{Arc, Weak};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
 
 use fret_core::{EventKind, NodeId, TransactionId, UiTree};
 use smol_str::SmolStr;
@@ -14,21 +17,21 @@ pub enum SubmitReceiptError {
     Mismatch,
     #[error("submit transaction was already issued or the receipt was already claimed")]
     Used,
+    #[error("too many active grants for this submit route")]
+    Capacity,
 }
 
 /// A host grant for a live authored submit route and its designated recipient.
 #[derive(Debug)]
 pub struct SubmitGrant {
     route: SubmitRoute,
-    recipient: SmolStr,
-    permit: Option<Arc<()>>,
-    last_issued: Option<TransactionId>,
+    permit: Option<Arc<SubmitPermit>>,
 }
 
 /// An opaque, single-use authorization. The draft stays in the store until consumption.
 #[derive(Debug)]
 pub struct SubmitReceipt {
-    permit: Weak<()>,
+    permit: Weak<SubmitPermit>,
     tx: TransactionId,
     draft_rev: u64,
     privacy_gen: u64,
@@ -46,36 +49,108 @@ struct SubmitRoute {
     path: PathId,
 }
 
+const MAX_PENDING: usize = 32;
+
+#[derive(Debug)]
+pub(super) struct SubmitPermit {
+    generation: u64,
+    occupant: u64,
+    path: PathId,
+    recipient: SmolStr,
+    accepted: Mutex<AcceptedTransactions>,
+}
+
+#[derive(Debug, Default)]
+struct AcceptedTransactions {
+    latest: Option<u64>,
+    pending: BTreeMap<u64, (u64, u64)>,
+    issued: VecDeque<u64>,
+}
+
+impl SubmitPermit {
+    pub(super) fn accept(
+        &self,
+        store: &DataStore,
+        generation: u64,
+        occupant: u64,
+        tx: TransactionId,
+    ) {
+        if self.generation != generation
+            || self.occupant != occupant
+            || store.privacy(self.path) != Some(PathPrivacy::Secret)
+        {
+            return;
+        }
+        let Some(revision) = store.revision(self.path) else {
+            return;
+        };
+        let mut accepted = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
+        if accepted.latest.is_some_and(|latest| latest >= tx.0) {
+            return;
+        }
+        accepted.latest = Some(tx.0);
+        if accepted.pending.len() == MAX_PENDING {
+            accepted.pending.pop_first();
+        }
+        accepted
+            .pending
+            .insert(tx.0, (revision, store.privacy_generation()));
+    }
+
+    fn claim(&self, tx: TransactionId, stamp: (u64, u64)) -> Result<(), SubmitReceiptError> {
+        let mut accepted = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
+        if accepted.issued.contains(&tx.0) {
+            return Err(SubmitReceiptError::Used);
+        }
+        if accepted.pending.remove(&tx.0) != Some(stamp) {
+            return Err(SubmitReceiptError::Expired);
+        }
+        if accepted.issued.len() == MAX_PENDING {
+            accepted.issued.pop_front();
+        }
+        accepted.issued.push_back(tx.0);
+        Ok(())
+    }
+}
+
 impl MountedBlueprint {
     /// Grants the host recipient a submit route for a private draft. Only the host can call this.
     #[allow(clippy::too_many_arguments)]
     pub fn grant_submit(
         &self,
         tree: &UiTree,
-        store: &DataStore,
+        store: &mut DataStore,
         node: NodeId,
         event: EventKind,
         path: PathId,
         recipient: impl Into<SmolStr>,
     ) -> Result<SubmitGrant, SubmitReceiptError> {
-        let Some(route @ EventRoute::Authored(_)) = self.event_route(tree, node, &event) else {
+        let Some(route @ EventRoute::Authored(generation)) = self.event_route(tree, node, &event)
+        else {
             return Err(SubmitReceiptError::Expired);
         };
+        let occupant = tree.semantics_id(node);
+        let permit = Arc::new(SubmitPermit {
+            generation,
+            occupant,
+            path,
+            recipient: recipient.into(),
+            accepted: Mutex::default(),
+        });
         let grant = SubmitGrant {
             route: SubmitRoute {
                 node,
                 event,
                 route,
                 instance: self.instance(node).unwrap_or_else(|| self.root_instance()),
-                occupant_gen: tree.semantics_id(node),
+                occupant_gen: occupant,
                 store: store.id(),
                 path,
             },
-            recipient: recipient.into(),
-            permit: Some(Arc::new(())),
-            last_issued: None,
+            permit: Some(permit.clone()),
         };
         grant.revision(self, tree, store)?;
+        store.register_submit(tree, node, &permit)?;
         Ok(grant)
     }
 }
@@ -93,31 +168,14 @@ impl SubmitGrant {
         tx: TransactionId,
     ) -> Result<SubmitReceipt, SubmitReceiptError> {
         let draft_rev = self.revision(mount, tree, store)?;
-        if self.last_issued.is_some_and(|previous| previous.0 >= tx.0) {
-            return Err(SubmitReceiptError::Used);
-        }
         let permit = self.permit.as_ref().ok_or(SubmitReceiptError::Expired)?;
-        let EventRoute::Authored(generation) = self.route.route else {
-            return Err(SubmitReceiptError::Expired);
-        };
-        if !store.claim_submit(
-            tree,
-            self.route.node,
-            super::events::AcceptedSubmit {
-                generation,
-                tx,
-                value_revision: store.value_revision(),
-                privacy_generation: store.privacy_generation(),
-            },
-        ) {
-            return Err(SubmitReceiptError::Expired);
-        }
-        self.last_issued = Some(tx);
+        let privacy_gen = store.privacy_generation();
+        permit.claim(tx, (draft_rev, privacy_gen))?;
         Ok(SubmitReceipt {
             permit: Arc::downgrade(permit),
             tx,
             draft_rev,
-            privacy_gen: store.privacy_generation(),
+            privacy_gen,
             claimed: false,
         })
     }
@@ -135,7 +193,7 @@ impl SubmitGrant {
             return Err(SubmitReceiptError::Used);
         }
         let permit = self.permit.as_ref().ok_or(SubmitReceiptError::Expired)?;
-        if recipient != self.recipient
+        if recipient != permit.recipient
             || tx != receipt.tx
             || !receipt.permit.ptr_eq(&Arc::downgrade(permit))
         {

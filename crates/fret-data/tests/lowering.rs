@@ -137,11 +137,11 @@ fn action_payload_arity_nullability_and_transaction_are_distinct() {
 action absent()
 action nullable(String?)
 action typed(String)
-state payload: Value = null
+state payload: List<String> = []
 state edited: Bool = false
 template Main {
     button &valid { key: "valid"; on click => { emit absent(); emit nullable(null); } }
-    button &invalid { key: "invalid"; on click => { set edited = true; emit absent(); emit typed(payload); } }
+    button &invalid { key: "invalid"; on click => { set edited = true; emit absent(); emit typed(payload[0]); } }
 }
 "#,
     )

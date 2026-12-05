@@ -106,7 +106,7 @@ export template SearchInput {
                 key: "search_match_count"
                 class: "app-search-count"
                 value: match_count
-                aria-label: f"{match_count} {match_count == 1 ? "match" : "matches"}"
+                aria-label: f"{match_count ?? 0} {match_count == 1 ? "match" : "matches"}"
                 role: "status"
                 aria-live: "polite"
             }

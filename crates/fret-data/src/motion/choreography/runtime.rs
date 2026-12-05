@@ -75,6 +75,7 @@ pub(crate) struct Origin {
     pub node: NodeId,
     pub source: ChangeSource,
     pub seat: SeatId,
+    pub privacy_generation: u64,
 }
 
 /// These effects belong to the paint/observation side of a single accepted commit.

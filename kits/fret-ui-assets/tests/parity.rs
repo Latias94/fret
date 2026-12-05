@@ -484,9 +484,18 @@ fn manifest_revision_is_a_lossless_decimal_string() {
     let json = serde_json::to_value(&entry).unwrap();
     assert_eq!(json["revision"].as_str(), Some("18446744073709551615"));
     assert_eq!(
-        serde_json::from_value::<fret_ui_assets::AssetEntry>(json).unwrap(),
+        serde_json::from_value::<fret_ui_assets::AssetEntry>(json.clone()).unwrap(),
         entry
     );
+    for revision in [
+        serde_json::json!(42),
+        serde_json::json!("042"),
+        serde_json::json!("+42"),
+    ] {
+        let mut invalid = json.clone();
+        invalid["revision"] = revision;
+        assert!(serde_json::from_value::<fret_ui_assets::AssetEntry>(invalid).is_err());
+    }
 }
 
 #[test]

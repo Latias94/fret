@@ -6,7 +6,7 @@ use fret_data::{
     patch::CustomTagSpec,
     schema::{
         BUILTIN_TAGS, GENERAL_PROPS, PATTERNED_PROPS, PartPlacement, PropSpec, PropType,
-        canonical_property, property_aliases, selector_variants, tag_aliases,
+        canonical_property, property_aliases, selector_variants,
     },
 };
 use serde::Serialize;
@@ -83,13 +83,26 @@ impl ProjectSchema {
     pub fn new(custom: &[CustomTagSpec]) -> Self {
         let general_props = GENERAL_PROPS
             .iter()
+            .filter(|spec| {
+                crate::catalog::general_descriptor_properties()
+                    .iter()
+                    .any(|p| p.key == spec.name)
+            })
             .map(|spec| (spec.name, property("", *spec)))
             .collect::<BTreeMap<_, _>>()
             .into_values()
             .collect();
         let mut tags = BTreeMap::new();
-        for tag in custom.iter().chain(BUILTIN_TAGS) {
-            tags.entry(tag.tag).or_insert_with(|| {
+        for (tag, descriptor) in custom
+            .iter()
+            .filter(|tag| !tag.tag.contains('-'))
+            .map(|tag| (tag, crate::catalog::authoring_descriptor(tag)))
+            .chain(BUILTIN_TAGS.iter().filter_map(|tag| {
+                crate::catalog::builtin_authoring_descriptor(tag)
+                    .map(|descriptor| (tag, descriptor))
+            }))
+        {
+            tags.entry(descriptor.key.clone()).or_insert_with(|| {
                 let specialized = GENERAL_PROPS.iter().copied().filter(|spec| {
                     canonical_property(tag.tag, spec.name) == spec.name
                         && property_aliases(tag.tag, spec.name).ne(property_aliases("", spec.name))
@@ -100,10 +113,14 @@ impl ProjectSchema {
                     .map(|spec| (spec.name, spec))
                     .collect();
                 props.extend(tag.properties().map(|spec| (spec.name, spec)));
-                let properties: Vec<_> = props
-                    .into_values()
-                    .map(|spec| property(tag.tag, spec))
-                    .collect();
+                let properties: Vec<_> = descriptor.properties.iter().filter_map(|author| {
+                    if author.key == "arg" || author.key.starts_with("on-") { return None; }
+                    if let Some(spec) = props.get(author.key.as_str()) {
+                        return Some(property(tag.tag, *spec));
+                    }
+                    if GENERAL_PROPS.iter().any(|spec| spec.name == author.key) { return None; }
+                    Some(json!({"name": author.key, "kind": author.kind.to_ascii_lowercase(), "enum_values": [], "aliases": author.aliases, "required": author.required}))
+                }).collect();
                 let parts: Vec<_> = tag
                     .parts()
                     .iter()
@@ -145,7 +162,7 @@ impl ProjectSchema {
                     .collect();
                 let control = tag.control_metadata();
                 let keyed_parts: Vec<_> = control.keyed_parts.iter().map(|part| part.0).collect();
-                json!({"name": tag.tag, "aliases": tag_aliases(tag.tag), "properties": properties,
+                json!({"name": descriptor.key, "aliases": [], "properties": properties,
                     "parts": parts, "ports": ports, "projections": projections,
                     "focus_owner": control.focus_owner.map(|part| part.0),
                     "active_descendant_target": control.active_descendant_target.map(|part| part.0),
@@ -539,4 +556,25 @@ pub(crate) fn entry_value(blueprint: &UiBlueprint, entry: &BlueprintEntry) -> Va
         PropExpr::Asset(value) => ("asset", json!(value.as_str())),
     };
     json!({"kind": result.0, "value": result.1, "annotation": entry.annotation.as_deref()})
+}
+
+#[cfg(test)]
+mod authoring_schema_tests {
+    use super::*;
+
+    #[test]
+    fn schema_only_exposes_author_visible_tags_and_properties() {
+        let schema = ProjectSchema::new(&crate::standard_tags());
+        for name in ["scroll-view", "text-input", "text-area", "render-slot"] {
+            assert!(schema.tag(name).is_none(), "{name}");
+        }
+        assert!(schema.tag("render_slot").is_some());
+        for property in ["arg", "on-click", "on-*"] {
+            assert!(schema.property(property).is_none(), "{property}");
+            assert!(
+                schema.property(&format!("button.{property}")).is_none(),
+                "{property}"
+            );
+        }
+    }
 }

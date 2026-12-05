@@ -123,18 +123,46 @@ fn mount_with_cues(
     cues: Option<&[u8]>,
 ) -> FretTester {
     let imports = imports.replacen("@fret(1)", "", 1);
+    let options_type = if body.contains("hud::Hotbar(") {
+        "hud::HotbarSlot"
+    } else if body.contains("hud::DialogBox(") {
+        "hud::DialogChoice"
+    } else if body.contains("hud::QuestTracker(") {
+        "hud::Quest"
+    } else if body.contains("hud::RadialWheel(") {
+        "hud::RadialItem"
+    } else {
+        "Value"
+    };
+    let items_type = if body.contains("Menu(") {
+        "MenuItem"
+    } else if body.contains("Stepper(") {
+        "StepItem"
+    } else {
+        "Value"
+    };
+    let slides_type = if imports.contains("carousel.fret") {
+        "CarouselSlide"
+    } else {
+        "Value"
+    };
+    let quests_type = if imports.contains("as hud") {
+        "hud::Quest"
+    } else {
+        "Value"
+    };
     let source = format!(
         r#"
         @fret(1)
 
         {imports}
-        extern options: List<Value> = "options"
-        extern items: List<Value> = "items"
-        extern slides: List<Value> = "slides"
+        extern options: List<{options_type}> = "options"
+        extern items: List<{items_type}> = "items"
+        extern slides: List<{slides_type}> = "slides"
         extern carousel_page: Int? = "carousel_page"
         extern progress: Number = "progress"
         extern speaker: String = "speaker"
-        extern quests: List<Value> = "quests"
+        extern quests: List<{quests_type}> = "quests"
         extern announcement: String = "announcement"
         action choose(Value) = "choose"
         action activate(Value) = "activate"
@@ -1541,7 +1569,7 @@ fn app_requests_remain_host_owned_and_carousel_is_bounded() {
     let official = r#"
     FileDropzone(show_browse: true) { on browse => emit browse() }
     Stepper(steps: items, current: current) { on request_step(id) => emit request_step(id) }
-    Carousel(slides: items, page <=> page)
+    Carousel(slides: slides, page <=> page)
     "#;
     let minimal = r##"
     box &file_dropzone {
@@ -1644,7 +1672,18 @@ fn app_requests_remain_host_owned_and_carousel_is_bounded() {
             "#
             ),
             body,
-            store([("items", items), ("current", "first".into())]),
+            store([
+                ("items", items),
+                (
+                    "slides",
+                    rows([
+                        item("first", "First"),
+                        item("second", "Second"),
+                        item("blocked", "Blocked"),
+                    ]),
+                ),
+                ("current", "first".into()),
+            ]),
             (440.0, 520.0),
         );
         let zone = node(&ui, "file_dropzone");
@@ -2365,7 +2404,7 @@ fn official_inspector_labels_enum_fields_without_a_numeric_edit_route() {
         }
     }
     assert!(texts.contains(&"Blend mode"));
-    assert!(texts.contains(&"Unavailable"));
+    assert!(texts.contains(&"Mixed"));
     assert!(ui.tree.find_by_key(field, "input").is_none());
 }
 
