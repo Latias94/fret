@@ -1220,9 +1220,9 @@ fn visual_qa_rtl_presentation_and_mirroring() {
 
         let image = pixels::capture(&mut gpu, &studio);
         let y = center(row_bounds)[1];
-        let right = pixels::at(&image, [row_bounds.x + row_bounds.width - 1.0, y]);
+        let right = pixels::at(&image, [row_bounds.x + row_bounds.width - 1.5, y]);
         pixels::assert_color(right, pixels::srgb(accent));
-        assert_ne!(pixels::at(&image, [row_bounds.x + 1.0, y]), right);
+        assert_ne!(pixels::at(&image, [row_bounds.x + 1.5, y]), right);
         let ground = pixels::at(&image, [breadcrumb.x, breadcrumb.y]);
         let ink = pixels::ink(&image, breadcrumb, ground).expect("mirrored Breadcrumb chevron ink");
         let middle = Rect::new(ink.x, center(ink)[1] - 0.5, ink.width, 1.0);

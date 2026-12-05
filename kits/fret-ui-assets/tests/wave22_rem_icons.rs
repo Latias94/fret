@@ -20,7 +20,7 @@ const APP_FONT_SIZES: &[(&str, u16)] = &[
     ("2xl", 20),
     ("3xl", 24),
 ];
-const STUDIO_FONT_SIZES: &[(&str, u16)] = &[("sm", 12), ("md", 13), ("lg", 16)];
+const STUDIO_FONT_SIZES: &[(&str, u16)] = &[("sm", 11), ("md", 12), ("lg", 16)];
 const KEYCAPS: [&str; 10] = [
     "key-command",
     "key-option",
@@ -92,7 +92,7 @@ template Fixture {{
 
         let mut ui = mount(source, VIEWPORT);
         // The first two labels exercise the components' own font.size-md styles.
-        let baseline = [14, 13].into_iter().chain(
+        let baseline = [14, 12].into_iter().chain(
             APP_FONT_SIZES
                 .iter()
                 .chain(STUDIO_FONT_SIZES)

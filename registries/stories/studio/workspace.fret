@@ -14,8 +14,6 @@ import "@fret-ui/studio/components/dock_tab_bar.fret"
 import "@fret-ui/studio/components/tool_strip.fret"
 import "@fret-ui/studio/components/status_bar.fret"
 import "@fret-ui/studio/themes/dark.fret"
-import "@fret-ui/studio/themes/dark.fret" as palette
-import "@fret-ui/studio/themes/high-contrast.fret" as hc
 
 extern readonly dock_tabs: List<DockTab>? = "gallery.dock_tabs"
 extern readonly tool_items: List<ToolItem>? = "gallery.tools"
@@ -28,15 +26,12 @@ extern readonly log_entries: List<LogEntry>? = "gallery.log"
 
 theme light {
     import "@fret-ui/studio/themes/light.fret"
-    import "@fret-ui/studio/themes/light.fret" as palette
 }
 theme dark {
     import "@fret-ui/studio/themes/dark.fret"
-    import "@fret-ui/studio/themes/dark.fret" as palette
 }
 theme high_contrast {
     import "@fret-ui/studio/themes/high-contrast.fret"
-    import "@fret-ui/studio/themes/high-contrast.fret" as palette
 }
 action fret_ui_studio_outliner_rename() = "fret-ui-studio.outliner.rename"
 action fret_ui_studio_dock_close(RowKey) = "fret-ui-studio.dock.close"
@@ -172,58 +167,7 @@ export template Story {
     Gallery()
 }
 export template Gallery {
-    // The host can own the system themes when it embeds this story.
-    let high_contrast: Bool = $(env.high-contrast) == true
     box &studio_gallery @part(workspace) {
-        @tokens {
-            surface.viewport: high_contrast ? $(hc::surface.viewport) : $(palette::surface.viewport)
-            surface.track: high_contrast ? $(hc::surface.track) : $(palette::surface.track)
-            surface.input: high_contrast ? $(hc::surface.input) : $(palette::surface.input)
-            surface.frame: high_contrast ? $(hc::surface.frame) : $(palette::surface.frame)
-            surface.panel: high_contrast ? $(hc::surface.panel) : $(palette::surface.panel)
-            surface.section: high_contrast ? $(hc::surface.section) : $(palette::surface.section)
-            surface.control: high_contrast ? $(hc::surface.control) : $(palette::surface.control)
-            surface.hover: high_contrast ? $(hc::surface.hover) : $(palette::surface.hover)
-            surface.pressed: high_contrast ? $(hc::surface.pressed) : $(palette::surface.pressed)
-            surface.overlay: high_contrast ? $(hc::surface.overlay) : $(palette::surface.overlay)
-            text.primary: high_contrast ? $(hc::text.primary) : $(palette::text.primary)
-            text.secondary: high_contrast ? $(hc::text.secondary) : $(palette::text.secondary)
-            text.muted: high_contrast ? $(hc::text.muted) : $(palette::text.muted)
-            text.disabled: high_contrast ? $(hc::text.disabled) : $(palette::text.disabled)
-            text.on-accent: high_contrast ? $(hc::text.on-accent) : $(palette::text.on-accent)
-            accent.primary: high_contrast ? $(hc::accent.primary) : $(palette::accent.primary)
-            accent.hover: high_contrast ? $(hc::accent.hover) : $(palette::accent.hover)
-            accent.active: high_contrast ? $(hc::accent.active) : $(palette::accent.active)
-            accent.text: high_contrast ? $(hc::accent.text) : $(palette::accent.text)
-            accent.subtle: high_contrast ? $(hc::accent.subtle) : $(palette::accent.subtle)
-            scrub.fill: high_contrast ? $(hc::scrub.fill) : $(palette::scrub.fill)
-            border.hairline: high_contrast ? $(hc::border.hairline) : $(palette::border.hairline)
-            border.subtle: high_contrast ? $(hc::border.subtle) : $(palette::border.subtle)
-            border.separator: high_contrast ? $(hc::border.separator) : $(palette::border.separator)
-            border.default: high_contrast ? $(hc::border.default) : $(palette::border.default)
-            border.control: high_contrast ? $(hc::border.control) : $(palette::border.control)
-            border.strong: high_contrast ? $(hc::border.strong) : $(palette::border.strong)
-            border.focus: high_contrast ? $(hc::border.focus) : $(palette::border.focus)
-            rim.highlight: high_contrast ? $(hc::rim.highlight) : $(palette::rim.highlight)
-            shadow.overlay: high_contrast ? $(hc::shadow.overlay) : $(palette::shadow.overlay)
-            status.info: high_contrast ? $(hc::status.info) : $(palette::status.info)
-            status.success: high_contrast ? $(hc::status.success) : $(palette::status.success)
-            status.warning: high_contrast ? $(hc::status.warning) : $(palette::status.warning)
-            status.danger: high_contrast ? $(hc::status.danger) : $(palette::status.danger)
-            status.info-tint: high_contrast ? $(hc::status.info-tint) : $(palette::status.info-tint)
-            status.success-tint: high_contrast ? $(hc::status.success-tint) : $(palette::status.success-tint)
-            status.warning-tint: high_contrast ? $(hc::status.warning-tint) : $(palette::status.warning-tint)
-            status.danger-tint: high_contrast ? $(hc::status.danger-tint) : $(palette::status.danger-tint)
-            axis.x.ink: high_contrast ? $(hc::axis.x.ink) : $(palette::axis.x.ink)
-            axis.y.ink: high_contrast ? $(hc::axis.y.ink) : $(palette::axis.y.ink)
-            axis.z.ink: high_contrast ? $(hc::axis.z.ink) : $(palette::axis.z.ink)
-            axis.w.ink: high_contrast ? $(hc::axis.w.ink) : $(palette::axis.w.ink)
-            export override.bar: Color = high_contrast ? $(hc::override.bar) : $(palette::override.bar)
-            keyframe.keyed: high_contrast ? $(hc::keyframe.keyed) : $(palette::keyframe.keyed)
-            keyframe.animated: high_contrast ? $(hc::keyframe.animated) : $(palette::keyframe.animated)
-            keyframe.driven: high_contrast ? $(hc::keyframe.driven) : $(palette::keyframe.driven)
-            dirty.indicator: high_contrast ? $(hc::dirty.indicator) : $(palette::dirty.indicator)
-        }
         key: "studio_gallery"
         class: "studio-gallery"
         box &masthead @part(masthead) {

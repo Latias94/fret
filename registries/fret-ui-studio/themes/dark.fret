@@ -16,11 +16,11 @@
     export surface.elevated: Color = $(surface.section)
     export text.primary: Color = #E8E8EC
     export text.secondary: Color = #A8A8B2
-    export text.muted: Color = #8A8A94
-    export text.disabled: Color = #5C5C66
+    export text.muted: Color = #92929C
+    export text.disabled: Color = #61616C
     export text.on-accent: Color = #FFFFFF
     export accent.primary: Color = #2E6FD8
-    export accent.hover: Color = #3D7FE8
+    export accent.hover: Color = #3273DC
     export accent.active: Color = #255DB8
     export accent.text: Color = #7CB4FF
     export accent.subtle: Color = #202634

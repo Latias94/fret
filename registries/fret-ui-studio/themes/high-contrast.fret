@@ -16,8 +16,8 @@
     export surface.elevated: Color = $(surface.section)
     export text.primary: Color = #FFFFFF
     export text.secondary: Color = #D8D8E0
-    export text.muted: Color = #B0B0BC
-    export text.disabled: Color = #848492
+    export text.muted: Color = #B7B7C4
+    export text.disabled: Color = #9A9AA8
     export text.on-accent: Color = #000000
     export accent.primary: Color = #66B2FF
     export accent.hover: Color = #8AC5FF
@@ -26,7 +26,7 @@
     export accent.subtle: Color = #1B2938
     export scrub.fill: Color = #23364B
     export border.hairline: Color = #52525E
-    export border.subtle: Color = #686876
+    export border.subtle: Color = #747484
     export border.separator: Color = #767686
     export border.default: Color = #828294
     export border.control: Color = #A8A8BA
@@ -49,10 +49,10 @@
     export axis.y.base: Color = #6FD078
     export axis.z.base: Color = #60A7FA
     export axis.w.base: Color = #B18CF2
-    export axis.x.ink: Color = #FE8886
+    export axis.x.ink: Color = #FF9C9A
     export axis.y.ink: Color = #80DA87
-    export axis.z.ink: Color = #58AEFF
-    export axis.w.ink: Color = #BD9AFE
+    export axis.z.ink: Color = #7AC2FF
+    export axis.w.ink: Color = #CEB2FF
     export override.bar: Color = #7EFAEC
     export keyframe.none: Color = $(text.secondary)
     export keyframe.keyed: Color = #FFD993

@@ -141,8 +141,10 @@ impl Fixture {
         if matches!(self.theme, PreviewTheme::HighContrast) {
             let system = themes().find(|node| is_contrast(node));
             let named = themes().find(|node| {
-                node.arg(0).and_then(|arg| arg.as_str()) == Some("high-contrast")
-                    && node.prop("color-scheme").is_none()
+                matches!(
+                    node.arg(0).and_then(|arg| arg.as_str()),
+                    Some("high-contrast" | "high_contrast")
+                ) && node.prop("color-scheme").is_none()
             });
             // A manually selected palette must still be below the contrast overrides.
             if let Some(contrast) = system

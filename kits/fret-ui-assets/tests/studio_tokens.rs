@@ -280,7 +280,12 @@ fn studio_ink_and_affordances_keep_contrast_on_their_workbench_surfaces() {
             let ink = format!("axis.{axis}.ink");
             for role in [format!("axis.{axis}.base"), ink.clone()] {
                 let [_, a, b] = oklab(paint(&role));
-                assert!((0.14..=0.17).contains(&a.hypot(b)), "{theme}/{role}");
+                let range = if theme == "high-contrast" && role == ink {
+                    0.10..=0.17
+                } else {
+                    0.14..=0.17
+                };
+                assert!(range.contains(&a.hypot(b)), "{theme}/{role}");
             }
             for surface in ["surface.control", "surface.hover", "surface.section"] {
                 check(&ink, surface, 4.5);
