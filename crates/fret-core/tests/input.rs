@@ -2202,6 +2202,20 @@ fn composite_press_can_release_on_a_sibling_with_the_same_activation_owner() {
     let _ = tree.dispatch(root, down(mouse, 9.0, 5.0), Default::default());
     assert!(active(&tree, icon) && active(&tree, button));
     assert!(!active(&tree, root) && !active(&tree, label));
+    for (point, expected) in [([70.0, 5.0], false), ([35.0, 5.0], true)] {
+        let _ = tree.dispatch(
+            root,
+            InputEvent::PointerMove {
+                id: mouse,
+                point,
+                delta: [0.0; 2],
+            },
+            Default::default(),
+        );
+        assert_eq!(active(&tree, icon), expected);
+        assert_eq!(active(&tree, button), expected);
+        assert_eq!(tree.pointer_capture(mouse).unwrap().target, icon);
+    }
     let released = tree.dispatch(root, up(mouse, 35.0, 5.0), Default::default());
     assert!(released.consumed);
     assert!(

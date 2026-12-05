@@ -2,10 +2,11 @@ use fret_base::{
     BaseRuntime, ControlEvent, ControlInput, ControlState, WriteOutcome, WriteRejection,
 };
 use fret_core::{
-    ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
-    PointerId, SeatId, UiAction, UiTree,
+    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
+    NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
     input::{PointerCapture, PointerPhase},
     layout::{LayoutPass, ViewportMetrics},
+    semantics::{SemanticActionRequest, SemanticsActions},
     text::TextLayoutCache,
 };
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
@@ -54,6 +55,8 @@ template Main {
                             width: 30px
                             height: 32px
                         }
+                        button &less @part(decrease) { key: "less"; width: 24px; height: 32px }
+                        button &more @part(increase) { key: "more"; width: 24px; height: 32px }
                     }
                 }
             }
@@ -164,9 +167,12 @@ struct Ui {
 
 impl Ui {
     fn new(source: &str) -> Self {
+        Self::with_store(source, DataStore::new())
+    }
+
+    fn with_store(source: &str, mut store: DataStore) -> Self {
         let mut base = BaseRuntime::default();
         let mut tree = UiTree::new();
-        let mut store = DataStore::new();
         let mount = base
             .mount(
                 &mut tree,
@@ -231,14 +237,18 @@ impl Ui {
     }
 
     fn key(&mut self, key: KeyCode, shift: bool) {
+        self.modified_key(
+            key,
+            Modifiers {
+                shift,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn modified_key(&mut self, key: KeyCode, modifiers: Modifiers) {
         self.dispatch(InputEvent::KeyDown {
-            stroke: KeyStroke::logical(
-                key,
-                Modifiers {
-                    shift,
-                    ..Default::default()
-                },
-            ),
+            stroke: KeyStroke::logical(key, modifiers),
             repeat: false,
         });
     }
@@ -471,6 +481,327 @@ fn number_press_blocks_steps_and_leaves_a_replacement_capture_intact() {
     assert_eq!(ui.tree.controller_capture_token(pointer), Some(replacement));
     ui.pointer(PointerPhase::Up(PointerButton::Primary), pointer, point);
     assert_eq!(ui.state("number").accepted_value(), &UiValue::I64(20));
+}
+
+#[test]
+fn numeric_modifiers_match_across_keys_wheel_and_scrub() {
+    let source = FORM.replace("scrub-input: true", "scrub-input: true; wheel-adjust: true");
+    let coarse = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    let fine = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    for (modifiers, scale) in [(coarse, 10.0), (fine, 0.1)] {
+        let mut ui = Ui::new(&source);
+        ui.focus("entry");
+        ui.modified_key(KeyCode::Arrow(NavDirection::Up), modifiers);
+        assert_eq!(
+            ui.state("number").accepted_value().as_f64(),
+            Some(20.0 + scale)
+        );
+
+        let mut ui = Ui::new(&source);
+        let point = ui.center("grip");
+        ui.pointer(
+            PointerPhase::Wheel([0.0, -1.0], modifiers),
+            PointerId::Mouse,
+            point,
+        );
+        assert_eq!(
+            ui.state("number").accepted_value().as_f64(),
+            Some(20.0 + scale)
+        );
+
+        let mut ui = Ui::new(&source);
+        let point = ui.center("grip");
+        let distance = ui.tree.gesture_slop(PointerId::Mouse) + 1.0;
+        ui.tree.set_input_modifiers(modifiers);
+        ui.pointer(
+            PointerPhase::Down(PointerButton::Primary),
+            PointerId::Mouse,
+            point,
+        );
+        ui.pointer(
+            PointerPhase::Move([distance, 0.0]),
+            PointerId::Mouse,
+            [point[0] + distance, point[1]],
+        );
+        assert_eq!(
+            ui.state("number").displayed_value().as_f64(),
+            Some(20.0 + f64::from(distance) * scale)
+        );
+    }
+}
+
+#[test]
+fn releasing_snap_reanchors_linear_and_logarithmic_curves() {
+    for logarithmic in [false, true] {
+        let source = FORM
+            .replace("default-value: 20", "value <=> reading")
+            .replace(
+                "min: 0\n                        max: 100",
+                "min: 1\n                        max: 100",
+            )
+            .replace(
+                "scrub-input: true",
+                &format!("scrub-input: true; snap-step: 10; log-scale: {logarithmic}"),
+            );
+        let mut store = DataStore::new();
+        let reading = store.path("reading");
+        assert!(store.set(reading, UiValue::F64(20.0)));
+        let mut ui = Ui::with_store(&source, store);
+        let point = ui.center("grip");
+        let pointer = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        ui.tree.set_input_modifiers(Modifiers {
+            ctrl: true,
+            ..Default::default()
+        });
+        ui.pointer(PointerPhase::Down(button), pointer, point);
+        let distance = 7.0;
+        let moved = [point[0] + distance, point[1]];
+        ui.pointer(PointerPhase::Move([distance, 0.0]), pointer, moved);
+        let snapped = ui.state("number").displayed_value().as_f64().unwrap();
+        assert_eq!(snapped, 30.0);
+        ui.tree.set_input_modifiers(Modifiers::default());
+        ui.pointer(PointerPhase::Move([0.0, 0.0]), pointer, moved);
+        assert_eq!(ui.state("number").displayed_value().as_f64(), Some(snapped));
+        let next = [moved[0] + 1.0, moved[1]];
+        ui.pointer(PointerPhase::Move([1.0, 0.0]), pointer, next);
+        let expected = if logarithmic {
+            (snapped.ln() + 100.0_f64.ln() / 99.0).exp()
+        } else {
+            snapped + 1.0
+        };
+        assert!((ui.state("number").displayed_value().as_f64().unwrap() - expected).abs() < 1e-10);
+        ui.pointer(PointerPhase::Up(button), pointer, next);
+        assert!(ui.store.drain_actions(&mut ui.tree).iter().any(|action| matches!(
+            action,
+            UiAction::SetPath { path, phase: EditPhase::Commit, mode: EditMode::RelativeDelta(delta), .. }
+                if *path == reading && (*delta - (expected - 20.0)).abs() < 1e-10
+        )));
+    }
+}
+
+#[test]
+fn only_a_short_handle_press_enters_edit_and_selects_all() {
+    let source = FORM.replace("select-all-on-focus: true", "select-all-on-focus: false");
+    let mut ui = Ui::new(&source);
+    let point = ui.center("grip");
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let vertical = ui.tree.gesture_slop(pointer) + 1.0;
+    ui.pointer(PointerPhase::Down(button), pointer, point);
+    ui.pointer(
+        PointerPhase::Move([0.0, vertical]),
+        pointer,
+        [point[0], point[1] + vertical],
+    );
+    assert!(ui.state("number").edit_key().is_none());
+    assert!(!ui.tree.pointer_capture(pointer).unwrap().pointer_lock);
+    ui.pointer(PointerPhase::Move([0.0, -vertical]), pointer, point);
+    ui.pointer(PointerPhase::Up(button), pointer, point);
+    let entry = ui.node("entry");
+    assert!(!ui.tree.is_text_editing(entry));
+
+    ui.pointer(PointerPhase::Down(button), pointer, point);
+    ui.pointer(
+        PointerPhase::Up(button),
+        pointer,
+        [point[0], point[1] + vertical],
+    );
+    assert!(!ui.tree.is_text_editing(entry));
+
+    ui.pointer(PointerPhase::Down(button), pointer, point);
+    ui.pointer(PointerPhase::Up(button), pointer, point);
+    assert!(ui.tree.is_text_editing(entry));
+    ui.dispatch(InputEvent::TextCommit("7".into()));
+    ui.key(KeyCode::Enter, false);
+    assert_eq!(ui.state("number").accepted_value().as_f64(), Some(7.0));
+}
+
+#[test]
+fn touch_scrub_handle_and_shared_input_yield_vertical_pan() {
+    let source = FORM.replace(
+        "template Main {",
+        "template Main {\n    scroll_view &scroll { key: \"scroll\"; scroll-axis: \"vertical\"; width: 240px; height: 70px;",
+    ).replace(
+        "form &form { key: \"form\";",
+        "form &form { key: \"form\"; height: 300px; flex-shrink: 0;",
+    ) + "}\n";
+    let mut ui = Ui::new(&source);
+    let pointer = PointerId::Touch(1);
+    let button = PointerButton::Primary;
+    let scroll = ui.node("scroll");
+    let entry = ui.node("entry");
+    for part in ["grip", "entry"] {
+        let point = ui.center(part);
+        let moved = [point[0], point[1] - ui.tree.gesture_slop(pointer) - 6.0];
+        ui.pointer(PointerPhase::Down(button), pointer, point);
+        let editing_after_press = ui.tree.is_text_editing(entry);
+        ui.pointer(
+            PointerPhase::Move([0.0, moved[1] - point[1]]),
+            pointer,
+            moved,
+        );
+        assert!(ui.tree.scroll_offset(scroll)[1] > 0.0, "{part}");
+        ui.pointer(PointerPhase::Up(button), pointer, moved);
+        assert!(ui.state("number").edit_key().is_none());
+        assert_eq!(ui.tree.is_text_editing(entry), editing_after_press);
+        assert!(ui.tree.set_scroll_offset(scroll, [0.0; 2]));
+        ui.layout();
+    }
+    let point = ui.center("grip");
+    let distance = ui.tree.gesture_slop(pointer) + 1.0;
+    ui.pointer(PointerPhase::Down(button), pointer, point);
+    ui.pointer(
+        PointerPhase::Move([2.0, 0.0]),
+        pointer,
+        [point[0] + 2.0, point[1]],
+    );
+    assert!(ui.state("number").edit_key().is_none());
+    let moved = [point[0] + distance, point[1]];
+    ui.pointer(PointerPhase::Move([distance - 2.0, 0.0]), pointer, moved);
+    assert_eq!(
+        ui.state("number").displayed_value().as_f64(),
+        Some(20.0 + f64::from(distance))
+    );
+    ui.pointer(PointerPhase::Up(button), pointer, moved);
+    assert_eq!(
+        ui.state("number").accepted_value().as_f64(),
+        Some(20.0 + f64::from(distance))
+    );
+    assert!(ui.state("number").edit_key().is_none());
+}
+
+#[test]
+fn scrub_with_overflowing_travel_reaches_the_bound() {
+    let source = FORM.replace("scrub-input: true", "scrub-input: true; drag-speed: 1e308");
+    let mut ui = Ui::new(&source);
+    let point = ui.center("grip");
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let distance = ui.tree.gesture_slop(pointer) + 1.0;
+    ui.pointer(PointerPhase::Down(button), pointer, point);
+    ui.pointer(
+        PointerPhase::Move([distance, 0.0]),
+        pointer,
+        [point[0] + distance, point[1]],
+    );
+    assert_eq!(ui.state("number").displayed_value().as_f64(), Some(100.0));
+    ui.pointer(PointerPhase::Move([-distance, 0.0]), pointer, point);
+    assert_eq!(ui.state("number").displayed_value().as_f64(), Some(20.0));
+}
+
+#[test]
+fn bound_steppers_do_not_offer_or_submit_an_edit() {
+    for (value, blocked, arrow) in [
+        (0, "less", NavDirection::Down),
+        (100, "more", NavDirection::Up),
+    ] {
+        let mut ui =
+            Ui::new(&FORM.replace("default-value: 20", &format!("default-value: {value}")));
+        let node = ui.node(blocked);
+        assert!(ui.tree.pseudo_state(node).contains(PseudoState::DISABLED));
+        assert!(!ui.tree.semantic_action_allowed(
+            ui.mount.root(),
+            node,
+            SemanticsActions::ACTIVATE
+        ));
+        let point = ui.center(blocked);
+        ui.pointer(
+            PointerPhase::Down(PointerButton::Primary),
+            PointerId::Mouse,
+            point,
+        );
+        ui.pointer(
+            PointerPhase::Up(PointerButton::Primary),
+            PointerId::Mouse,
+            point,
+        );
+        ui.focus("entry");
+        ui.key(KeyCode::Arrow(arrow), false);
+        assert!(ui.state("number").edit_key().is_none());
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    }
+}
+
+#[test]
+fn click_and_arrow_submit_one_step_from_a_valid_text_draft() {
+    let source = FORM
+        .replace(
+            r#"action save() = "save""#,
+            r#"action save() = "save"; action request(Value) = "request""#,
+        )
+        .replace(
+            "default-value: 20",
+            "value: 100; on change(value) => emit request(value)",
+        );
+    for click in [true, false] {
+        let mut ui = Ui::new(&source);
+        ui.replace_text("entry", "24");
+        let key = ui.state("number").edit_key().unwrap();
+        if click {
+            let point = ui.center("more");
+            ui.pointer(
+                PointerPhase::Down(PointerButton::Primary),
+                PointerId::Mouse,
+                point,
+            );
+            assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+            ui.pointer(
+                PointerPhase::Up(PointerButton::Primary),
+                PointerId::Mouse,
+                point,
+            );
+        } else {
+            ui.key(KeyCode::Arrow(NavDirection::Up), false);
+        }
+        assert!(matches!(
+            ui.store.drain_actions(&mut ui.tree).as_slice(),
+            [UiAction::Trigger { payload: Some(value), .. }] if value.as_f64() == Some(25.0)
+        ));
+        assert_eq!(ui.state("number").edit_key(), Some(key));
+    }
+}
+
+#[test]
+fn mixed_number_exposes_numeric_actions_and_accepts_precomputed_results() {
+    let mut ui = Ui::new(&FORM.replace("default-value: 20", "default-value: null"));
+    let target = ui.node("entry");
+    let surface = ui.mount.root();
+    let sem = ui.tree.semantic_node(target).unwrap();
+    let numeric = sem.numeric.unwrap();
+    assert!(numeric.is_valid());
+    assert_eq!([numeric.min, numeric.max], [0.0, 100.0]);
+    assert_eq!(sem.properties.unwrap().valuetext.as_deref(), Some("Mixed"));
+    for (action, numeric, expected) in [
+        (SemanticsActions::INCREMENT, None, 1.0),
+        (SemanticsActions::INCREMENT, Some(6.0), 6.0),
+        (SemanticsActions::DECREMENT, Some(2.0), 2.0),
+    ] {
+        let semantics_id = ui.tree.semantics_id(target);
+        assert!(
+            ui.base
+                .dispatch_semantic(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    surface,
+                    SeatId::PRIMARY,
+                    SemanticActionRequest {
+                        target,
+                        semantics_id,
+                        action,
+                        numeric
+                    },
+                )
+                .is_some()
+        );
+        assert_eq!(ui.state("number").accepted_value().as_f64(), Some(expected));
+    }
 }
 
 #[test]

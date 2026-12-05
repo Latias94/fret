@@ -15,10 +15,10 @@ use crate::{
     ControlId, ControlKind, DraftPhase, EditKey, EditOrigin, EffectOp, WriteIssue, WriteRejection,
     controls::{
         Behavior,
-        drag_number::{self, committed_text},
+        drag_number::{self, INVALID_NUMBER, committed_text},
         tabs,
     },
-    registry::{CLOSE, DECREASE, HANDLE, INCREASE, INPUT},
+    registry::{CLOSE, DECREASE, HANDLE, INCREASE, INPUT, TAB},
 };
 
 #[derive(Debug)]
@@ -44,6 +44,12 @@ pub struct SemanticDispatch {
     pub handled: bool,
     pub edit_key: Option<EditKey>,
     pub consumed_activate: bool,
+}
+
+struct MiddleTabPress {
+    credential: (ControlId, NodeId, u64),
+    surface: NodeId,
+    key: smol_str::SmolStr,
 }
 
 impl SemanticDispatch {
@@ -224,7 +230,7 @@ impl BaseRuntime {
                         INCREASE => 1.0,
                         _ => return None,
                     };
-                    if number.pressed.is_some() || control.draft.is_some() {
+                    if !number.can_step(control) {
                         return None;
                     }
                     let proposal = drag_number::step(
@@ -437,6 +443,8 @@ impl BaseRuntime {
                 ..Default::default()
             });
         }
+        self.pre_range_touch(tree, store, surface, event);
+        self.pre_number_touch(tree, surface, event);
         None
     }
 
@@ -568,16 +576,15 @@ impl BaseRuntime {
         if let InputEvent::PointerUp {
             id,
             button: PointerButton::Primary,
-            ..
+            point,
         } = *event
         {
-            response.consumed |= self.finish_scrub(
-                tree,
-                store,
-                id,
-                scrub_release.is_some_and(|target| response.target == Some(target)),
-                ChangeReason::CaptureLost,
-            );
+            let submit = scrub_release.is_some_and(|target| response.target == Some(target))
+                && self
+                    .number_press(id)
+                    .is_none_or(|press| press.click_armed && press.within_slop(tree, point));
+            response.consumed |=
+                self.finish_scrub(tree, store, id, submit, ChangeReason::CaptureLost);
         } else {
             response.consumed |= self.route_pointer(tree, store, surface, event, response.target);
         }
@@ -603,7 +610,7 @@ impl BaseRuntime {
         input.confirmed_field_edit |= collection_commit;
         let routed = text_edit
             | collection_commit
-            | self.route_tabs_close(&mut input)
+            | self.route_tabs_input(&mut input)
             | self.route_number_key(&mut input)
             | self.route_choices(&mut input)
             | self.route_form(&mut input)
@@ -616,7 +623,7 @@ impl BaseRuntime {
             | self.route_tree_view(&mut input);
         let confirmed_field_edit = input.confirmed_field_edit;
         response.consumed |= routed;
-        if let Some(target) = tree.input_control_key() {
+        if !routed && let Some(target) = tree.input_control_key() {
             let key = match event {
                 InputEvent::KeyDown { stroke, .. } => Some(stroke.key.clone()),
                 InputEvent::Navigate { direction, .. } => Some(KeyCode::Arrow(*direction)),
@@ -696,6 +703,84 @@ impl BaseRuntime {
         if let Some(lock) = tree.take_pointer_lock_request() {
             response.pointer_lock = Some(lock);
         }
+    }
+
+    fn route_tabs_input(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let (pointer, down) = match *input.event {
+            InputEvent::PointerDown {
+                id,
+                button: PointerButton::Middle,
+                ..
+            } => (id, true),
+            InputEvent::PointerUp {
+                id,
+                button: PointerButton::Middle,
+                ..
+            } => (id, false),
+            InputEvent::PointerLeave { id } => {
+                self.take_middle_tab_press(id);
+                input.tree.take_middle_click(input.surface, id);
+                return false;
+            }
+            _ => return self.route_tabs_close(input),
+        };
+        let previous = self.take_middle_tab_press(pointer);
+        let source = input.source();
+        let seat = input.event.seat();
+        let hit = input.target;
+        let surface = input.surface;
+        let tree = &mut *input.tree;
+        if !down && tree.take_middle_click(surface, pointer).is_none() {
+            return false;
+        }
+        let Some((id, target)) =
+            std::iter::successors(hit, |&node| tree.parent(node)).find_map(|node| {
+                let owner = self.part_owner(node)?;
+                matches!(owner.part, TAB | CLOSE).then_some((owner.control, node))
+            })
+        else {
+            return false;
+        };
+        let Behavior::Tabs(tabs) = &mut self.controls[id].behavior else {
+            return false;
+        };
+        let Some(tab) = tabs
+            .tabs
+            .iter()
+            .find(|tab| tab.closable && (tab.header == target || tab.close == Some(target)))
+        else {
+            return false;
+        };
+        let header = tab.header;
+        let press = (id, header, tree.semantics_id(header));
+        if down {
+            if tree.can_interact_for_seat(surface, seat, target, Interaction::Activate)
+                && tree.can_interact_for_seat(surface, seat, header, Interaction::Activate)
+            {
+                self.tab_close_presses.insert(pointer, press);
+                tabs.press_keys
+                    .insert(pointer, (surface, header, tab.key.clone()));
+            }
+            return false;
+        }
+        previous.is_some_and(|previous| {
+            previous.credential == press && previous.surface == surface && previous.key == tab.key
+        }) && self
+            .request_tab_close(tree, surface, id, target, seat, source)
+            .is_some()
+    }
+
+    fn take_middle_tab_press(&mut self, pointer: PointerId) -> Option<MiddleTabPress> {
+        let credential = self.tab_close_presses.remove(&pointer)?;
+        let Behavior::Tabs(tabs) = &mut self.controls.get_mut(credential.0)?.behavior else {
+            return None;
+        };
+        let (surface, _, key) = tabs.press_keys.remove(&pointer)?;
+        Some(MiddleTabPress {
+            credential,
+            surface,
+            key,
+        })
     }
 
     /// Whether a layer dismissal must be routed through its Base value port.
@@ -836,8 +921,13 @@ impl BaseRuntime {
                 match &control.behavior {
                     Behavior::DragNumber(number) if self.number_input(target).is_some() => {
                         let current = number.numeric(&control.accepted);
+                        let action = if request.numeric.is_some() {
+                            SemanticsActions::SET_VALUE
+                        } else {
+                            request.action
+                        };
                         ControlEvent::Commit(
-                            number.value(current.action_value(request.action, request.numeric)?),
+                            number.value(current.action_value(action, request.numeric)?),
                         )
                     }
                     Behavior::Range(_) => {
@@ -947,14 +1037,14 @@ impl BaseRuntime {
         let valid = value.is_some();
         if let Some(proposal) = value {
             let changed = draft.text.as_ref() != Some(&text);
-            if matches!(&control.value_state.issue, Some(WriteIssue::Rejected(rejection)) if rejection.code == "invalid-number" || changed)
+            if matches!(&control.value_state.issue, Some(WriteIssue::Rejected(rejection)) if rejection.code == INVALID_NUMBER || changed)
             {
                 control.value_state.issue = None;
             }
             draft.set_absolute(proposal.value);
         } else {
             control.value_state.issue = Some(WriteIssue::Rejected(WriteRejection {
-                code: "invalid-number".into(),
+                code: INVALID_NUMBER.into(),
                 message: "Enter a finite number".into(),
             }));
         }
@@ -1000,7 +1090,10 @@ impl BaseRuntime {
                 {
                     self.finish_scrub(tree, store, pointer, false, ChangeReason::CaptureLost);
                 }
-                let Some((id, target)) = target.and_then(|target| self.target(tree, target)) else {
+                let Some(hit) = target else {
+                    return false;
+                };
+                let Some((id, target)) = self.target(tree, hit) else {
                     return false;
                 };
                 let control = &self.controls[id];
@@ -1027,27 +1120,28 @@ impl BaseRuntime {
                 {
                     return false;
                 }
-                if !tree.capture_controller_edit_pointer(PointerCapture {
-                    id: pointer,
+                let mut press = drag_number::Pressed {
+                    pointer,
                     target,
-                    button: PointerButton::Primary,
-                    pointer_lock: false,
-                    cancel_on_escape: true,
-                }) {
+                    point,
+                    capture: None,
+                    click_armed: true,
+                };
+                let touch = matches!(pointer, PointerId::Touch(_));
+                if touch {
+                    if tree.pointer_press_count(pointer).is_none()
+                        || !tree.pointer_capture(pointer).is_some_and(|capture| {
+                            capture.target == hit && capture.button == PointerButton::Primary
+                        })
+                    {
+                        return false;
+                    }
+                } else if !Self::claim_number_press(tree, &mut press) {
                     return false;
                 }
-                if let Behavior::DragNumber(number) = &mut self.controls[id].behavior
-                    && let Some(capture) = tree.controller_capture_token(pointer)
-                {
-                    number.pressed = Some(drag_number::Pressed {
-                        pointer,
-                        target,
-                        point,
-                        capture,
-                    });
-                }
+                self.set_number_press(id, Some(press));
                 self.scrubs.insert(pointer, id);
-                true
+                !touch
             }
             InputEvent::PointerMove {
                 id: pointer,
@@ -1066,14 +1160,19 @@ impl BaseRuntime {
                 let Some(&id) = self.scrubs.get(&pointer) else {
                     return false;
                 };
-                let mut delta = delta[0];
-                if let Behavior::DragNumber(number) = &self.controls[id].behavior
-                    && let Some(press) = number.pressed
-                {
-                    let displacement = [point[0] - press.point[0], point[1] - press.point[1]];
-                    let distance = displacement[0].hypot(displacement[1]);
-                    if !distance.is_finite() || distance <= tree.gesture_slop(pointer) {
-                        return true;
+                let mut delta = f64::from(delta[0]);
+                if let Some(mut press) = self.number_press(pointer) {
+                    let [dx, dy] = press.displacement(point);
+                    if !press.within_slop(tree, point) && press.click_armed {
+                        press.click_armed = false;
+                        self.set_number_press(id, Some(press));
+                    }
+                    if press.capture.is_none()
+                        && (!matches!(pointer, PointerId::Touch(_)) || dx.abs() <= dy.abs())
+                        || !dx.is_finite()
+                        || dx.abs() <= f64::from(tree.gesture_slop(pointer))
+                    {
+                        return press.capture.is_some();
                     }
                     if !self.start_scrub(tree, store, surface, id, press) {
                         return self.finish_scrub(
@@ -1084,7 +1183,7 @@ impl BaseRuntime {
                             ChangeReason::CaptureLost,
                         );
                     }
-                    delta = displacement[0];
+                    delta = dx;
                 }
                 let control = &self.controls[id];
                 let Behavior::DragNumber(number) = &control.behavior else {
@@ -1093,14 +1192,12 @@ impl BaseRuntime {
                 let Some(scrub) = control.draft.as_ref().and_then(|draft| draft.scrub) else {
                     return false;
                 };
-                let modifiers = tree.input_modifiers();
                 let step = drag_number::step(
                     number,
                     drag_number::Event::Move {
                         scrub,
-                        delta: f64::from(delta),
-                        fine: modifiers.shift,
-                        snap: modifiers.ctrl,
+                        delta,
+                        modifiers: tree.input_modifiers(),
                     },
                     control.read_view(),
                 );
@@ -1142,6 +1239,70 @@ impl BaseRuntime {
                 }
                 false
             }
+        }
+    }
+
+    fn number_press(&self, pointer: PointerId) -> Option<drag_number::Pressed> {
+        let control = self.controls.get(*self.scrubs.get(&pointer)?)?;
+        let Behavior::DragNumber(number) = &control.behavior else {
+            return None;
+        };
+        number.pressed.filter(|press| press.pointer == pointer)
+    }
+
+    fn set_number_press(&mut self, id: ControlId, press: Option<drag_number::Pressed>) {
+        if let Behavior::DragNumber(number) = &mut self.controls[id].behavior {
+            number.pressed = press;
+        }
+    }
+
+    fn claim_number_press(tree: &mut UiTree, press: &mut drag_number::Pressed) -> bool {
+        if !tree.capture_controller_edit_pointer(PointerCapture {
+            id: press.pointer,
+            target: press.target,
+            button: PointerButton::Primary,
+            pointer_lock: false,
+            cancel_on_escape: true,
+        }) {
+            return false;
+        }
+        press.capture = tree.controller_capture_token(press.pointer);
+        press.capture.is_some()
+    }
+
+    fn pre_number_touch(&mut self, tree: &mut UiTree, surface: NodeId, event: &InputEvent) {
+        let InputEvent::PointerMove {
+            id: pointer @ PointerId::Touch(_),
+            point,
+            ..
+        } = *event
+        else {
+            return;
+        };
+        let Some(mut press) = self.number_press(pointer) else {
+            return;
+        };
+        if press.capture.is_some()
+            || tree.interaction_root(press.target) != surface
+            || press.within_slop(tree, point)
+        {
+            return;
+        }
+        let id = self.scrubs[&pointer];
+        let [dx, dy] = press.displacement(point);
+        if dx.abs() > dy.abs()
+            && dx.abs() > f64::from(tree.gesture_slop(pointer))
+            && self.captured_scrub(tree, pointer).is_some()
+            && Self::claim_number_press(tree, &mut press)
+        {
+            self.set_number_press(id, Some(press));
+        } else if !dx.is_finite() || !dy.is_finite() || dx.abs() <= dy.abs() {
+            tree.yield_touch_press_to_scroll(surface, pointer, press.target);
+            self.set_number_press(id, None);
+            self.scrubs.remove(&pointer);
+        } else {
+            press.click_armed = false;
+            self.set_number_press(id, Some(press));
         }
     }
 
@@ -1214,20 +1375,33 @@ impl BaseRuntime {
         let Behavior::DragNumber(number) = &control.behavior else {
             return None;
         };
+        let capture = tree.pointer_capture(pointer)?;
         let target = if let Some(press) = number.pressed.filter(|press| press.pointer == pointer) {
-            (tree.controller_capture_token(pointer) == Some(press.capture))
-                .then_some(press.target)?
+            if let Some(token) = press.capture {
+                if tree.controller_capture_token(pointer) != Some(token)
+                    || capture.target != press.target
+                {
+                    return None;
+                }
+            } else if tree.pointer_press_count(pointer).is_none()
+                || self.target(tree, capture.target) != Some((id, press.target))
+            {
+                return None;
+            }
+            press.target
         } else {
-            control.draft.as_ref()?.scrub?.target
+            let target = control.draft.as_ref()?.scrub?.target;
+            if capture.target != target {
+                return None;
+            }
+            target
         };
         let owner = self.part_owner(target)?;
-        let capture = tree.pointer_capture(pointer)?;
         (owner.control == id
             && (owner.part == HANDLE || number.scrub_input && owner.part == INPUT)
-            && capture.target == target
             && capture.button == PointerButton::Primary
             && tree.kind(target).is_some())
-        .then_some(target)
+        .then_some(capture.target)
     }
 
     fn route_number_key(&mut self, input: &mut RoutedInput<'_>) -> bool {
@@ -1248,19 +1422,15 @@ impl BaseRuntime {
         let Behavior::DragNumber(number) = &control.behavior else {
             return false;
         };
-        if number.pressed.is_some() || control.draft.is_some() {
+        if !number.can_step(control) {
             return false;
         }
-        let fine = if stroke.modifiers.shift || stroke.modifiers.alt {
-            0.1
-        } else {
-            1.0
-        };
+        let scale = drag_number::step_factor(stroke.modifiers);
         let event = match stroke.key {
-            KeyCode::Arrow(NavDirection::Up) => drag_number::Event::Step(fine),
-            KeyCode::Arrow(NavDirection::Down) => drag_number::Event::Step(-fine),
-            KeyCode::PageUp => drag_number::Event::Step(10.0),
-            KeyCode::PageDown => drag_number::Event::Step(-10.0),
+            KeyCode::Arrow(NavDirection::Up) => drag_number::Event::Step(scale),
+            KeyCode::Arrow(NavDirection::Down) => drag_number::Event::Step(-scale),
+            KeyCode::PageUp => drag_number::Event::Step(10.0 * scale),
+            KeyCode::PageDown => drag_number::Event::Step(-10.0 * scale),
             KeyCode::Home => drag_number::Event::Endpoint(false),
             KeyCode::End => drag_number::Event::Endpoint(true),
             _ => return false,
@@ -1334,8 +1504,7 @@ impl BaseRuntime {
         }
         let event = drag_number::Event::Wheel {
             steps: -f64::from(vertical.signum()),
-            fine: modifiers.shift,
-            snap: modifiers.ctrl,
+            modifiers,
         };
         let proposal = drag_number::step(number, event, control.read_view()).proposal?;
         self.handle_with_reason(
@@ -1374,7 +1543,7 @@ impl BaseRuntime {
         if let Behavior::DragNumber(number) = &mut self.controls[id].behavior
             && let Some(press) = number.pressed.take()
         {
-            if tree.controller_capture_token(pointer) == Some(press.capture) {
+            if press.capture.is_some() && tree.controller_capture_token(pointer) == press.capture {
                 let _ = tree.release_pointer_capture(pointer, press.target);
             }
             if submit
@@ -1382,8 +1551,14 @@ impl BaseRuntime {
                 && tree.set_focus_for_seat(tree.interaction_root(input), SeatId::PRIMARY, input)
             {
                 tree.set_text_editing(input, true);
+                if self.controls[id].part(HANDLE) == Some(press.target)
+                    && let Some(edit) = tree.text_edit(input)
+                {
+                    let end = edit.draft().encode_utf16().count();
+                    let _ = tree.set_text_selection_utf16(input, [0, end]);
+                }
             }
-            return true;
+            return submit || press.capture.is_some();
         }
         if let Some(draft) = self.controls[id].draft.as_mut()
             && let Some(scrub) = draft.scrub.take()
@@ -1453,7 +1628,8 @@ impl BaseRuntime {
             for pointer in pointers {
                 self.scrubs.remove(&pointer);
                 if let Some(press) = press.filter(|press| press.pointer == pointer)
-                    && tree.controller_capture_token(pointer) == Some(press.capture)
+                    && press.capture.is_some()
+                    && tree.controller_capture_token(pointer) == press.capture
                 {
                     let _ = tree.release_pointer_capture(pointer, press.target);
                 }

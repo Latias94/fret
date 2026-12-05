@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use fret_core::{
-    ChangeReason, EditPhase, FocusMode, NodeId, NodeKind, PointerId, PseudoState, TransactionId,
-    UiTree,
-    input::{ControlKeys, PointerButton, PointerCapture},
+    ChangeReason, EditPhase, FocusMode, FocusOnPointer, NodeId, NodeKind, PointerId, PseudoState,
+    TransactionId, UiTree,
+    input::{ControlKeys, Modifiers, PointerButton, PointerCapture},
     layout::Length,
     semantics::{SemanticsActions, SemanticsNumeric, SemanticsProperties, SemanticsRole as Role},
 };
@@ -15,7 +15,8 @@ use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
     ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlReadView, ControlSpec,
-    ControlState, EditProposal, EffectOp, PartCardinality as Count, PortKind, StepOutput,
+    ControlState, DraftPhase, EditProposal, EffectOp, PartCardinality as Count, PortKind,
+    StepOutput, WriteIssue,
     projector::{Projection, activation},
     registry::{
         DECREASE, HANDLE, INCREASE, INPUT, NUMBER_FEEDBACK, NUMBER_FILL,
@@ -25,6 +26,7 @@ use crate::{
 };
 
 const VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
+pub(crate) const INVALID_NUMBER: &str = "invalid-number";
 const PARTS: [ControlPartSpec; 6] = [
     ControlPartSpec::new(INPUT.0, Count::One),
     ControlPartSpec::new(HANDLE.0, Count::ZeroOrOne),
@@ -107,15 +109,29 @@ pub(crate) struct Pressed {
     pub pointer: PointerId,
     pub target: NodeId,
     pub point: [f32; 2],
-    pub capture: TransactionId,
+    pub capture: Option<TransactionId>,
+    pub click_armed: bool,
+}
+
+impl Pressed {
+    pub fn displacement(self, point: [f32; 2]) -> [f64; 2] {
+        std::array::from_fn(|axis| f64::from(point[axis]) - f64::from(self.point[axis]))
+    }
+
+    pub fn within_slop(self, tree: &UiTree, point: [f32; 2]) -> bool {
+        let [dx, dy] = self.displacement(point);
+        dx.hypot(dy) <= f64::from(tree.gesture_slop(self.pointer))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Scrub {
     pub pointer: PointerId,
     pub target: NodeId,
-    pub baseline: f64,
-    pub travel: f64,
+    baseline: f64,
+    anchor: f64,
+    travel: f64,
+    snapped: bool,
 }
 
 pub(crate) enum Event<'a> {
@@ -123,8 +139,7 @@ pub(crate) enum Event<'a> {
     Endpoint(bool),
     Wheel {
         steps: f64,
-        fine: bool,
-        snap: bool,
+        modifiers: Modifiers,
     },
     Text {
         text: &'a str,
@@ -138,8 +153,7 @@ pub(crate) enum Event<'a> {
     Move {
         scrub: Scrub,
         delta: f64,
-        fine: bool,
-        snap: bool,
+        modifiers: Modifiers,
     },
 }
 
@@ -154,7 +168,7 @@ pub(crate) fn step(
     }
     let (value, phase, reason) = match event {
         Event::Step(steps) => (
-            state.step_value(view.accepted, steps),
+            state.step_value(view.displayed, steps),
             EditPhase::Commit,
             ChangeReason::StepKey,
         ),
@@ -163,8 +177,8 @@ pub(crate) fn step(
             EditPhase::Commit,
             ChangeReason::StepKey,
         ),
-        Event::Wheel { steps, fine, snap } => (
-            state.wheel_value(view.accepted, steps, fine, snap),
+        Event::Wheel { steps, modifiers } => (
+            state.wheel_value(view.accepted, steps, modifiers),
             EditPhase::Commit,
             ChangeReason::Wheel,
         ),
@@ -179,7 +193,9 @@ pub(crate) fn step(
                     pointer,
                     target,
                     baseline,
+                    anchor: baseline,
                     travel: 0.0,
+                    snapped: false,
                 });
                 output.effects.push(EffectOp::Capture(PointerCapture {
                     id: pointer,
@@ -209,13 +225,32 @@ pub(crate) fn step(
         Event::Move {
             mut scrub,
             delta,
-            fine,
-            snap,
+            modifiers,
         } => {
-            scrub.travel += state.scrub_delta(delta, fine);
-            if let Some(value) = state.scrub_value(scrub.baseline, scrub.travel, snap) {
+            if !delta.is_finite() {
+                return output;
+            }
+            if scrub.snapped
+                && !modifiers.ctrl
+                && let Some(displayed) = scalar(view.displayed)
+            {
+                scrub.anchor = displayed;
+                scrub.travel = 0.0;
+            }
+            scrub.travel += delta * step_factor(modifiers);
+            let travel = (scrub.travel * state.speed).clamp(-f64::MAX, f64::MAX);
+            scrub.snapped = modifiers.ctrl;
+            if let Some(value) =
+                state.scrub_value(scrub.baseline, scrub.anchor, travel, scrub.snapped)
+            {
                 output.proposal = if state.relative {
                     let delta = scalar(&value).unwrap_or(scrub.baseline) - scrub.baseline;
+                    let (value, delta) = if delta.is_finite() {
+                        (value, delta)
+                    } else {
+                        let delta = delta.clamp(-f64::MAX, f64::MAX);
+                        (state.value(scrub.baseline + delta), delta)
+                    };
                     EditProposal::relative(value, delta, EditPhase::Live, ChangeReason::Drag)
                 } else {
                     Some(EditProposal::absolute(
@@ -363,16 +398,12 @@ impl DragNumber {
             .and_then(|value| scalar(&value))
     }
 
-    pub fn scrub_delta(&self, delta_px: f64, fine: bool) -> f64 {
-        delta_px * (self.speed * fine_factor(fine))
-    }
-
-    pub fn scrub_value(&self, baseline: f64, travel: f64, snap: bool) -> Option<UiValue> {
-        if !self.valid() || !baseline.is_finite() || !travel.is_finite() {
+    fn scrub_value(&self, baseline: f64, anchor: f64, travel: f64, snap: bool) -> Option<UiValue> {
+        if !self.valid() {
             return None;
         }
         let value = if self.logarithmic {
-            if baseline <= 0.0 {
+            if anchor <= 0.0 {
                 return None;
             }
             let (min, max) = if self.soft_min < self.soft_max {
@@ -381,28 +412,23 @@ impl DragNumber {
                 (self.min, self.max)
             };
             if travel == 0.0 {
-                baseline
+                anchor
             } else {
-                (baseline.ln() + (travel / (max - min)) * (max.ln() - min.ln())).exp()
+                (anchor.ln() + (travel / (max - min)) * (max.ln() - min.ln())).exp()
             }
         } else {
-            baseline + travel
+            anchor + travel
         };
         self.gesture_value(baseline, value, snap)
     }
 
-    pub fn wheel_value(
-        &self,
-        current: &UiValue,
-        steps: f64,
-        fine: bool,
-        snap: bool,
-    ) -> Option<UiValue> {
+    fn wheel_value(&self, current: &UiValue, steps: f64, modifiers: Modifiers) -> Option<UiValue> {
         let baseline = self.scrub_baseline(current)?;
         if !steps.is_finite() || steps == 0.0 {
             return None;
         }
-        self.scrub_value(baseline, steps * (self.step * fine_factor(fine)), snap)
+        let travel = ((steps * step_factor(modifiers)) * self.step).clamp(-f64::MAX, f64::MAX);
+        self.scrub_value(baseline, baseline, travel, modifiers.ctrl)
             .filter(|value| scalar(value) != scalar(current))
     }
 
@@ -434,9 +460,23 @@ impl DragNumber {
         (self.valid() && endpoint.abs() < f64::MAX).then(|| self.value(endpoint))
     }
 
-    pub fn step_value(&self, current: &UiValue, steps: f64) -> Option<UiValue> {
+    fn step_value(&self, current: &UiValue, steps: f64) -> Option<UiValue> {
         let baseline = self.scrub_baseline(current)?;
-        Some(self.value(baseline + self.step * steps))
+        let value = self.value(baseline + self.step * steps);
+        (*current == UiValue::Null || scalar(&value) != Some(baseline)).then_some(value)
+    }
+
+    pub fn can_step(&self, control: &ControlState) -> bool {
+        control.writable()
+            && self.pressed.is_none()
+            && (control.draft.is_none()
+                || control.draft.as_ref().is_some_and(|draft| {
+                    draft.phase == DraftPhase::Editing
+                        && draft.scrub.is_none()
+                        && draft.text.is_some()
+                        && scalar(&draft.value).is_some()
+                        && !matches!(control.issue(), Some(WriteIssue::Rejected(issue)) if issue.code == INVALID_NUMBER)
+                }))
     }
 
     pub fn label(&self, value: &UiValue) -> SmolStr {
@@ -508,12 +548,19 @@ impl DragNumber {
                 number_projection(pseudo, state, scrubbing),
             );
         }
-        for part in [DECREASE, INCREASE] {
+        for (part, steps) in [(DECREASE, -1.0), (INCREASE, 1.0)] {
             if let Some(node) = control.part(part) {
                 activation(tree, node, FocusMode::Click, ControlKeys::empty());
+                if let Some(input) = control.part(INPUT) {
+                    tree.set_focus_on_pointer(node, FocusOnPointer::Redirect(input));
+                }
                 let mut projection = number_projection(pseudo, state, scrubbing);
-                if valid && control.writable() {
+                if self.can_step(control)
+                    && self.step_value(control.displayed_value(), steps).is_some()
+                {
                     projection.semantics.actions = SemanticsActions::ACTIVATE;
+                } else {
+                    projection.pseudo.insert(PseudoState::DISABLED);
                 }
                 projector.project(tree, control.spec, node, Some(part), projection);
             }
@@ -547,13 +594,15 @@ impl DragNumber {
                     input,
                     fret_core::behaviors::Interaction::Edit,
                 );
-            let keys = if control.draft.is_none() && editable {
-                ControlKeys::VERTICAL
-                    | ControlKeys::PAGE
-                    | ControlKeys::EDGES
+            let keys = if editable && (control.draft.is_none() || self.can_step(control)) {
+                let mut keys = ControlKeys::VERTICAL
                     | ControlKeys::ALT_UP
                     | ControlKeys::ALT_DOWN
-                    | ControlKeys::EDITING
+                    | ControlKeys::EDITING;
+                if control.draft.is_none() {
+                    keys |= ControlKeys::PAGE | ControlKeys::EDGES;
+                }
+                keys
             } else {
                 ControlKeys::empty()
             };
@@ -563,9 +612,7 @@ impl DragNumber {
                 projection.pseudo.insert(PseudoState::READ_ONLY);
             }
             if valid {
-                if *control.accepted_value() != UiValue::Null {
-                    projection.semantics.numeric = Some(numeric);
-                }
+                projection.semantics.numeric = Some(numeric);
                 if editable {
                     projection.semantics.actions = SemanticsActions::SET_VALUE
                         | SemanticsActions::INCREMENT
@@ -577,9 +624,15 @@ impl DragNumber {
                 .is_some()
                 .then(|| control.part(NUMBER_FEEDBACK))
                 .flatten();
-            if error.is_some() {
+            let mixed_value_text = mixed
+                && tree
+                    .authored_semantics(input)
+                    .and_then(|sem| sem.properties.as_ref())
+                    .is_none_or(|props| props.valuetext.is_none());
+            if error.is_some() || mixed_value_text {
                 let mut props = SemanticsProperties::default();
                 props.error_message = error;
+                props.valuetext = mixed_value_text.then(|| "Mixed".into());
                 projection.semantics.properties = Some(Arc::new(props));
             }
             projector.project(tree, control.spec, input, Some(INPUT), projection);
@@ -620,8 +673,12 @@ fn number_projection(pseudo: PseudoState, state: &'static str, scrubbing: bool) 
     }
 }
 
-fn fine_factor(fine: bool) -> f64 {
-    if fine { 0.1 } else { 1.0 }
+pub(crate) fn step_factor(modifiers: Modifiers) -> f64 {
+    match (modifiers.shift, modifiers.alt) {
+        (true, false) => 0.1,
+        (false, true) => 10.0,
+        _ => 1.0,
+    }
 }
 
 struct Arithmetic<'a>(&'a str);

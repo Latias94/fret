@@ -4,8 +4,8 @@ use fret_base::{
     BaseRuntime, CONTROL_TAGS, ControlAttachErrorKind, ControlState, PartId, WriteOutcome,
 };
 use fret_core::{
-    EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
-    PointerButton, PointerId, PseudoState, ScrollPhase, SeatId, UiAction, UiTree,
+    CursorIcon, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
+    NodeId, PointerButton, PointerId, PseudoState, ScrollPhase, SeatId, UiAction, UiTree,
     layout::{LayoutPass, ViewportMetrics},
     semantics::{Orientation, SemanticActionRequest, SemanticsActions, SemanticsRole},
     text::TextLayoutCache,
@@ -570,6 +570,73 @@ template Orrery { slider { box @part(track) } }"#;
 }
 
 #[test]
+fn slider_decimal_steps_propose_the_exact_decimal_lattice_value() {
+    for (min, start) in [("0", 0.2), ("-0.2", 0.2)] {
+        let mut ui = Surface::new(
+            &SLIDER
+                .replace("@COLLISION@", "none")
+                .replace("min: 0", &format!("min: {min}"))
+                .replace("step: 5", "step: 0.1"),
+            &[("channels", values(&[start, 1.0, 2.0]))],
+        );
+        ui.focus("peg-a");
+        assert!(ui.key(KeyCode::Arrow(NavDirection::Right), Modifiers::default()));
+        assert_eq!(
+            ui.state("beam").displayed_value(),
+            &values(&[0.3, 1.0, 2.0])
+        );
+    }
+}
+
+#[test]
+fn slider_home_and_end_use_off_grid_sibling_limits_without_changing_the_sibling() {
+    let source = SLIDER
+        .replace("@COLLISION@", "none")
+        .replace("max: 100", "max: 10")
+        .replace("min-steps-between-values: 2", "min-steps-between-values: 0")
+        .replace(
+            r#"box @part(thumb) {
+                        id: "peg-c"
+                        width: 12px
+                        height: 18px
+                        aria-label: "Third collar"
+                    }"#,
+            "",
+        );
+    for (thumb, key, initial, expected) in [
+        ("peg-a", KeyCode::End, [0.0, 7.0], [7.0, 7.0]),
+        ("peg-b", KeyCode::Home, [3.0, 10.0], [3.0, 3.0]),
+    ] {
+        let mut ui = Surface::new(&source, &[("channels", values(&initial))]);
+        ui.focus(thumb);
+        assert!(ui.key(key, Modifiers::default()));
+        assert_eq!(ui.state("beam").displayed_value(), &values(&expected));
+        assert_eq!(ui.tree.focused(), Some(ui.node(thumb)));
+    }
+}
+
+#[test]
+fn slider_page_step_with_huge_finite_step_still_reaches_the_endpoint() {
+    let source = SLIDER
+        .replace("@COLLISION@", "none")
+        .replace("max: 100", "max: 1e308")
+        .replace("step: 5", "step: 1e308")
+        .replace("min-steps-between-values: 2", "min-steps-between-values: 0");
+    for (key, start, expected) in [
+        (KeyCode::PageUp, 5e307, 1e308),
+        (KeyCode::PageDown, 5e307, 0.0),
+    ] {
+        let mut ui = Surface::new(&source, &[("channels", values(&[start, 1e308, 1e308]))]);
+        ui.focus("peg-a");
+        assert!(ui.key(key, Modifiers::default()));
+        assert_eq!(
+            ui.state("beam").displayed_value(),
+            &values(&[expected, 1e308, 1e308])
+        );
+    }
+}
+
+#[test]
 fn split_pane_resizes_both_sides_and_publishes_the_constrained_range() {
     let mut ui = Surface::new(SPLIT, &[]);
     let divider = ui.node("spindle");
@@ -611,6 +678,58 @@ fn split_pane_resizes_both_sides_and_publishes_the_constrained_range() {
     assert!(ui.pointer(PointerButton::Primary, center, true));
     let _ = ui.pointer(PointerButton::Primary, center, false);
     near(ui.state("hinge").accepted_value().as_f64().unwrap(), 0.6);
+}
+
+#[test]
+fn split_pane_scales_infeasible_minima_to_the_space_after_the_handle_and_gaps() {
+    let source = SPLIT
+        .replace("min-first: 90", "min-first: 240")
+        .replace("min-second: 60", "min-second: 160")
+        .replace("max-second: 210", "max-second: 210\n            gap: 10px");
+    let mut ui = Surface::new(&source, &[]);
+    ui.layout();
+    let split = ui.tree.bounds(ui.node("hinge")).unwrap();
+    let first = ui.tree.bounds(ui.node("bay-west")).unwrap();
+    let handle = ui.tree.bounds(ui.node("spindle")).unwrap();
+    let second = ui.tree.bounds(ui.node("bay-east")).unwrap();
+    near(f64::from(first.width), 168.0);
+    near(f64::from(second.width), 112.0);
+    near(f64::from(handle.x - (first.x + first.width)), 10.0);
+    near(f64::from(second.x - (handle.x + handle.width)), 10.0);
+    near(
+        f64::from(second.x + second.width),
+        f64::from(split.x + split.width),
+    );
+    let numeric = ui
+        .tree
+        .semantic_node(ui.node("spindle"))
+        .unwrap()
+        .numeric
+        .unwrap();
+    near(numeric.min, 0.6);
+    assert_eq!(numeric.min, numeric.max);
+}
+
+#[test]
+fn split_pane_handle_publishes_the_physical_resize_cursor() {
+    for (source, cursor) in [
+        (SPLIT.to_owned(), CursorIcon::EwResize),
+        (
+            SPLIT
+                .replace("min-first: 90", "min-first: 20")
+                .replace("min-second: 60", "min-second: 20")
+                .replace(
+                    "reset-ratio: 0.6",
+                    "reset-ratio: 0.6\n            orientation: \"vertical\"",
+                )
+                .replace("width: 10px", "height: 10px"),
+            CursorIcon::NsResize,
+        ),
+    ] {
+        let mut ui = Surface::new(&source, &[]);
+        ui.motion([0.0, 0.0], ui.center("spindle"));
+        assert_eq!(ui.tree.cursor_icon(PointerId::Mouse), cursor);
+    }
 }
 
 #[test]
@@ -698,6 +817,98 @@ fn scroll_area_overlay_visibility_preserves_native_scrolling_and_fades() {
             ui.tree.style(track).unwrap().opacity,
             f32::from(visibility == "always")
         );
+    }
+}
+
+#[test]
+fn scrolling_scroll_area_restores_opacity_on_track_or_thumb_hover_and_restarts_idle() {
+    let source = SCROLL.replace(
+        "min-thumb-length: 20",
+        "min-thumb-length: 20\n            visibility: \"scrolling\"",
+    );
+    for hover_thumb in [false, true] {
+        let mut ui = Surface::new(&source, &[]);
+        let track = ui.node("latitude");
+        let rail = ui.tree.visual_bounds(track).unwrap();
+        let away = [40.0, 45.0];
+        assert!(ui.dispatch(InputEvent::Wheel {
+            id: PointerId::Mouse,
+            point: away,
+            delta: [0.0, 30.0],
+            modifiers: Modifiers::default(),
+        }));
+        ui.runtime
+            .advance(&mut ui.tree, &mut ui.store, 1, Duration::from_millis(700));
+        assert_eq!(ui.tree.style(track).unwrap().opacity, 0.5);
+        let hover = if hover_thumb {
+            ui.center("latitude-grip")
+        } else {
+            [rail.x + rail.width * 0.5, rail.y + rail.height - 2.0]
+        };
+        assert_eq!(
+            ui.tree.hit_test(ui.mount.root(), hover),
+            Some(if hover_thumb {
+                ui.node("latitude-grip")
+            } else {
+                track
+            })
+        );
+        ui.motion(away, hover);
+        assert_eq!(
+            ui.tree.style(track).unwrap().opacity,
+            1.0,
+            "hover thumb: {hover_thumb}"
+        );
+        ui.layout();
+        ui.tree.reconcile_active_pointer_hover();
+        ui.runtime
+            .advance(&mut ui.tree, &mut ui.store, 2, Duration::from_secs(2));
+        assert_eq!(ui.tree.style(track).unwrap().opacity, 1.0);
+        ui.motion(hover, away);
+        ui.layout();
+        ui.runtime
+            .advance(&mut ui.tree, &mut ui.store, 3, Duration::from_millis(590));
+        assert_eq!(ui.tree.style(track).unwrap().opacity, 1.0);
+        ui.runtime
+            .advance(&mut ui.tree, &mut ui.store, 4, Duration::from_millis(110));
+        assert_eq!(ui.tree.style(track).unwrap().opacity, 0.5);
+        ui.runtime
+            .advance(&mut ui.tree, &mut ui.store, 5, Duration::from_millis(100));
+        assert_eq!(ui.tree.style(track).unwrap().opacity, 0.0);
+    }
+}
+
+#[test]
+fn scroll_area_reserves_the_rtl_left_corner_for_the_vertical_bar() {
+    for (direction, rtl) in [("ltr", false), ("rtl", true)] {
+        let source = SCROLL
+            .replace(
+                "min-thumb-length: 20",
+                &format!("min-thumb-length: 20\n            direction: \"{direction}\""),
+            )
+            .replace(
+                "box &longitude @part(horizontal-track) {",
+                "box &longitude @part(horizontal-track) {\n               key: \"longitude\"",
+            );
+        let ui = Surface::new(&source, &[]);
+        let viewport = ui.tree.visual_bounds(ui.node("shelf")).unwrap();
+        let vertical = ui.tree.visual_bounds(ui.node("latitude")).unwrap();
+        let horizontal = ui.tree.visual_bounds(ui.node("longitude")).unwrap();
+        assert_eq!(vertical.y, viewport.y);
+        assert_eq!(
+            horizontal.y + horizontal.height,
+            viewport.y + viewport.height
+        );
+        assert_eq!(vertical.y + vertical.height, horizontal.y);
+        if rtl {
+            assert_eq!(vertical.x, viewport.x);
+            assert_eq!(horizontal.x, vertical.x + vertical.width);
+            assert_eq!(horizontal.x + horizontal.width, viewport.x + viewport.width);
+        } else {
+            assert_eq!(vertical.x + vertical.width, viewport.x + viewport.width);
+            assert_eq!(horizontal.x, viewport.x);
+            assert_eq!(horizontal.x + horizontal.width, vertical.x);
+        }
     }
 }
 
@@ -1191,19 +1402,39 @@ fn number_scrub_can_use_an_absolute_host_transaction() {
 }
 
 #[test]
-fn slider_projects_horizontal_rtl_and_vertical_single_thumb_geometry() {
-    let rtl = SLIDER.replace("@COLLISION@", "none").replace(
-        "slider &beam {\n            key: \"beam\"\n            class",
-        "slider &beam {\n            key: \"beam\"\n            direction: \"rtl\"\n            class",
-    );
-    let ui = Surface::new(&rtl, &[("channels", values(&[20.0, 50.0, 80.0]))]);
-    let rail = ui.tree.bounds(ui.node("groove")).unwrap();
-    let band = ui.tree.bounds(ui.node("band")).unwrap();
-    assert!(ui.center("peg-a")[0] > ui.center("peg-b")[0]);
-    assert!(ui.center("peg-b")[0] > ui.center("peg-c")[0]);
-    near(f64::from(band.x - rail.x), 60.0);
-    near(f64::from(band.width), 180.0);
+fn slider_range_fill_always_spans_the_outer_thumb_centers() {
+    for (axis, direction, index, reversed) in [
+        ("horizontal", "ltr", 0, false),
+        ("horizontal", "rtl", 0, true),
+        ("vertical", "ltr", 1, true),
+    ] {
+        let source = SLIDER
+            .replace("@COLLISION@", "none")
+            .replace(
+                "slider &beam {",
+                &format!("slider &beam {{\n            direction: \"{direction}\"\n            orientation: \"{axis}\""),
+            )
+            .replace("height: 24px", "height: 100px")
+            .replace("id: \"peg-c\"\n                        width: 12px\n                        height: 18px", "id: \"peg-c\"\n                        width: 24px\n                        height: 24px");
+        let ui = Surface::new(&source, &[("channels", values(&[5.0, 25.0, 45.0]))]);
+        let first = ui.center("peg-a")[index];
+        let middle = ui.center("peg-b")[index];
+        let last = ui.center("peg-c")[index];
+        assert_eq!(first > middle, reversed);
+        assert_eq!(middle > last, reversed);
+        let fill = ui.tree.visual_bounds(ui.node("band")).unwrap();
+        let [start, end] = if index == 0 {
+            [fill.x, fill.x + fill.width]
+        } else {
+            [fill.y, fill.y + fill.height]
+        };
+        near(f64::from(start), f64::from(first.min(last)));
+        near(f64::from(end), f64::from(first.max(last)));
+    }
+}
 
+#[test]
+fn vertical_single_thumb_fill_starts_at_the_low_track_edge_and_ends_at_the_thumb_center() {
     let vertical = r#"
         @fret(1)
 
@@ -1238,8 +1469,11 @@ fn slider_projects_horizontal_rtl_and_vertical_single_thumb_geometry() {
     let mut ui = Surface::new(vertical, &[]);
     let rail = ui.tree.bounds(ui.node("groove")).unwrap();
     let band = ui.tree.bounds(ui.node("band")).unwrap();
-    near(f64::from(band.y - rail.y), 25.0);
-    near(f64::from(band.height), 75.0);
+    near(f64::from(band.y), f64::from(ui.center("peg-a")[1]));
+    near(
+        f64::from(band.y + band.height),
+        f64::from(rail.y + rail.height),
+    );
     assert_eq!(
         ui.tree.semantic_node(ui.node("peg-a")).unwrap().orientation,
         Some(Orientation::Vertical)
@@ -1247,6 +1481,124 @@ fn slider_projects_horizontal_rtl_and_vertical_single_thumb_geometry() {
     ui.focus("peg-a");
     assert!(ui.key(KeyCode::Arrow(NavDirection::Up), Modifiers::default()));
     near(ui.state("beam").accepted_value().as_f64().unwrap(), 80.0);
+}
+
+#[test]
+fn horizontal_slider_touch_yields_vertical_motion_and_claims_horizontal_motion_after_slop() {
+    let source = |maximum| {
+        format!(
+            r#"@fret(1)
+template Orrery {{
+    scroll_view &shelf {{
+        key: "shelf"
+        scroll-axis: "vertical"
+        width: 300px
+        height: 160px
+        box {{
+            height: 500px
+            flex-shrink: 0
+            padding-top: 50px
+            slider &beam {{
+                key: "beam"
+                min: 0
+                max: {maximum}
+                default-value: 50.0
+                step: 1
+                width: 280px
+                height: 30px
+                box &groove @part(track) {{
+                    key: "groove"
+                    width: 280px
+                    height: 30px
+                    box @part(thumb) {{
+                        id: "peg-a"
+                        width: 20px
+                        height: 20px
+                    }}
+                }}
+            }}
+        }}
+    }}
+}}"#
+        )
+    };
+    let id = PointerId::Touch(1);
+    let down = |point| InputEvent::PointerDown {
+        id,
+        point,
+        button: PointerButton::Primary,
+    };
+    let up = |point| InputEvent::PointerUp {
+        id,
+        point,
+        button: PointerButton::Primary,
+    };
+    let movement = |from: [f32; 2], to: [f32; 2]| InputEvent::PointerMove {
+        id,
+        point: to,
+        delta: [to[0] - from[0], to[1] - from[1]],
+    };
+    for (maximum, orientation, hit_thumb) in [
+        (100, "horizontal", false),
+        (100, "horizontal", true),
+        (0, "horizontal", false),
+        (0, "horizontal", true),
+        (0, "vertical", false),
+        (0, "vertical", true),
+    ] {
+        let source = source(maximum).replace(
+            "default-value: 50.0",
+            &format!("default-value: 50.0\n                orientation: \"{orientation}\""),
+        );
+        let mut ui = Surface::new(&source, &[]);
+        let viewport = ui.node("shelf");
+        let accepted = ui.state("beam").accepted_value().clone();
+        let mut point = ui.center("peg-a");
+        if !hit_thumb {
+            point[0] += 45.0;
+        }
+        ui.dispatch(down(point));
+        assert_eq!(ui.tree.controller_capture_token(id), None);
+        let past_slop = [point[0] + 2.0, point[1] - 35.0];
+        ui.dispatch(movement(point, past_slop));
+        assert_eq!(ui.tree.pointer_capture(id).unwrap().target, viewport);
+        assert_eq!(ui.tree.scroll_offset(viewport)[1], 35.0);
+        ui.dispatch(up(past_slop));
+        assert_eq!(ui.state("beam").accepted_value(), &accepted);
+        assert!(ui.state("beam").draft_value().is_none());
+    }
+    for hit_thumb in [false, true] {
+        let mut ui = Surface::new(&source(100), &[]);
+        let viewport = ui.node("shelf");
+        let thumb = ui.node("peg-a");
+        let mut point = ui.center("peg-a");
+        if !hit_thumb {
+            point[0] += 45.0;
+        }
+        ui.dispatch(down(point));
+        let below_slop = [point[0] + 1.0, point[1] - 1.0];
+        ui.dispatch(movement(point, below_slop));
+        assert_eq!(ui.tree.controller_capture_token(id), None);
+        assert!(ui.state("beam").draft_value().is_none());
+        let past_slop = [point[0] + 45.0, point[1] - 5.0];
+        ui.dispatch(movement(below_slop, past_slop));
+        assert!(ui.tree.controller_capture_token(id).is_some());
+        assert_eq!(ui.tree.pointer_capture(id).unwrap().target, thumb);
+        assert_eq!(ui.tree.scroll_offset(viewport)[1], 0.0);
+        ui.dispatch(up(past_slop));
+        assert!(ui.state("beam").accepted_value().as_f64().unwrap() > 50.0);
+    }
+    let mut ui = Surface::new(&source(100), &[]);
+    let mut track = ui.center("peg-a");
+    track[0] += 45.0;
+    ui.dispatch(down(track));
+    assert_eq!(ui.state("beam").accepted_value().as_f64(), Some(50.0));
+    ui.dispatch(InputEvent::PointerCancel { id });
+    ui.dispatch(up(track));
+    assert_eq!(ui.state("beam").accepted_value().as_f64(), Some(50.0));
+    ui.dispatch(down(track));
+    ui.dispatch(up(track));
+    assert_eq!(ui.state("beam").accepted_value().as_f64(), Some(67.0));
 }
 
 #[test]

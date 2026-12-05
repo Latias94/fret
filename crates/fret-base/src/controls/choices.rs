@@ -249,7 +249,6 @@ pub(crate) struct Choices {
     manual: bool,
     enter_activates: bool,
     focus_order: Vec<NodeId>,
-    preferred: Option<NodeId>,
     duplicates: FxHashSet<NodeId>,
     item_keys: Vec<smol_str::SmolStr>,
     last_switch: bool,
@@ -299,10 +298,13 @@ struct SpacePress {
     generation: u32,
     action: Option<(NodeId, fret_data::patch::EventRoute)>,
     binding_version: u64,
-    stroke: KeyStroke,
 }
 
 impl SpacePress {
+    fn held(&self, tree: &UiTree, control: &ControlState) -> bool {
+        tree.control_space_pressed(self.target) && self.live(tree, control)
+    }
+
     fn live(&self, tree: &UiTree, control: &ControlState) -> bool {
         let Behavior::Choices(choices) = &control.behavior else {
             return false;
@@ -405,7 +407,6 @@ impl Choices {
             manual: false,
             enter_activates: kind == ControlKind::Switch,
             focus_order: Vec::new(),
-            preferred: None,
             duplicates: FxHashSet::default(),
             item_keys: Vec::new(),
             last_switch: false,
@@ -526,18 +527,19 @@ impl Choices {
     }
 
     fn activation_keys(&self) -> ControlKeys {
-        match self.kind {
-            ControlKind::Button => ControlKeys::SPACE,
-            ControlKind::HoldButton => ControlKeys::SPACE | ControlKeys::ENTER,
-            ControlKind::Checkbox | ControlKind::CheckboxGroup => ControlKeys::ENTER,
-            ControlKind::Switch | ControlKind::RadioGroup
-                if !self.enter_activates
-                    || self.kind == ControlKind::RadioGroup && !self.manual =>
-            {
-                ControlKeys::ENTER
+        ControlKeys::SPACE
+            | match self.kind {
+                ControlKind::Button if self.loading => ControlKeys::ENTER,
+                ControlKind::HoldButton => ControlKeys::SPACE | ControlKeys::ENTER,
+                ControlKind::Checkbox | ControlKind::CheckboxGroup => ControlKeys::ENTER,
+                ControlKind::Switch | ControlKind::RadioGroup
+                    if !self.enter_activates
+                        || self.kind == ControlKind::RadioGroup && !self.manual =>
+                {
+                    ControlKeys::ENTER
+                }
+                _ => ControlKeys::empty(),
             }
-            _ => ControlKeys::empty(),
-        }
     }
 
     fn items<'a>(&'a self, control: &'a ControlState) -> impl Iterator<Item = (NodeId, &'a str)> {
@@ -667,17 +669,30 @@ impl Choices {
             ControlKind::Checkbox => value.as_bool(),
             ControlKind::CheckboxGroup => {
                 let surface = tree.interaction_root(control.root);
+                let mut members = 0;
                 let mut checked = 0;
+                let mut available = 0;
+                let mut checked_available = 0;
                 for (node, key) in self.items(control) {
-                    if control.writable() && tree.can_interact_in(surface, node, Interaction::Edit)
-                    {
-                        writable_members += 1;
+                    let editable = tree.can_interact_in(surface, node, Interaction::Edit);
+                    if editable {
+                        members += 1;
                         checked += usize::from(selected.contains(key));
                     }
+                    if editable || tree.is_available(node) {
+                        available += 1;
+                        checked_available += usize::from(selected.contains(key));
+                    }
                 }
+                writable_members = if control.writable() { members } else { 0 };
+                let (checked, members) = if members == 0 {
+                    (checked_available, available)
+                } else {
+                    (checked, members)
+                };
                 if checked == 0 {
                     Some(false)
-                } else if checked == writable_members {
+                } else if checked == members {
                     Some(true)
                 } else {
                     None
@@ -742,6 +757,16 @@ impl Choices {
         if self.kind == ControlKind::Toolbar {
             return;
         }
+        let ordered_set = matches!(
+            self.kind,
+            ControlKind::RadioGroup | ControlKind::ToggleGroup
+        );
+        let set_size = if ordered_set {
+            self.items(control).count()
+        } else {
+            0
+        };
+        let mut position = 0;
         for binding in &control.parts {
             let node = binding.node;
             let part = binding.owner.part;
@@ -803,6 +828,11 @@ impl Choices {
             };
             projection.pseudo.set(P::CHECKED, checked);
             projection.state = Some(if checked { "checked" } else { "unchecked" });
+            if ordered_set && key.is_some() {
+                position += 1;
+                projection.semantics.position_in_set = Some(position);
+                projection.semantics.size_of_set = Some(set_size);
+            }
             if self.kind == ControlKind::ToggleGroup {
                 projection.semantics.pressed = Some(checked);
                 projection.attr("data-pressed", if checked { "true" } else { "false" });
@@ -835,6 +865,7 @@ impl Choices {
         if self.loading {
             projection.attr("data-loading", "true");
             projection.semantics.properties_mut().busy = Some(true);
+            projection.semantics.aria_disabled = true;
         }
         match self.kind {
             ControlKind::Switch | ControlKind::Checkbox | ControlKind::CheckboxGroup => {
@@ -1078,7 +1109,7 @@ impl BaseRuntime {
             || choices
                 .space_press
                 .as_ref()
-                .is_some_and(|press| !press.live(tree, control))
+                .is_some_and(|press| !press.held(tree, control))
         {
             self.end_hold(tree, id);
             return;
@@ -1116,37 +1147,20 @@ impl BaseRuntime {
                 }
             }
         }
-        let radio = choices.kind == ControlKind::RadioGroup;
-        let preferred = if radio {
-            let eligible = |node| tree.is_available(node);
-            let selected = control.accepted_value().as_str();
-            choices
-                .items(control)
-                .find_map(|(node, key)| (Some(key) == selected && eligible(node)).then_some(node))
-                .or_else(|| order.iter().copied().find(|&node| eligible(node)))
-        } else {
-            None
-        };
-        if order == choices.focus_order && preferred == choices.preferred {
+        if order == choices.focus_order {
             return;
         }
         tree.set_focus_scope(
             root,
             Some(FocusScope {
                 roving: true,
-                remember_last: !radio,
-                tab_order: if radio {
-                    preferred.into_iter().collect()
-                } else {
-                    order.clone()
-                },
-                last_focused: preferred,
+                remember_last: choices.kind != ControlKind::RadioGroup,
+                tab_order: order.clone(),
                 ..Default::default()
             }),
         );
         if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
             choices.focus_order = order;
-            choices.preferred = preferred;
         }
     }
 
@@ -1164,7 +1178,7 @@ impl BaseRuntime {
                     || choices
                         .space_press
                         .as_ref()
-                        .is_some_and(|press| !press.live(tree, control))
+                        .is_some_and(|press| !press.held(tree, control))
             })
             .collect();
         for id in cancelled {
@@ -1237,7 +1251,13 @@ impl BaseRuntime {
                 consumed_cancel |= explicit;
                 explicit
                     || hold.is_some_and(|hold| !hold.live(tree, control))
-                    || space.is_some_and(|press| input.composing || !press.live(tree, control))
+                    || space.is_some_and(|press| {
+                        let releasing = matches!(event, InputEvent::KeyUp { .. })
+                            && tree.input_control_key() == Some(press.target);
+                        input.composing
+                            || !(press.held(tree, control)
+                                || releasing && press.live(tree, control))
+                    })
             })
             .collect();
         for &id in &cancelled {
@@ -1247,7 +1267,8 @@ impl BaseRuntime {
         if input.composing {
             return consumed_cancel;
         }
-        let button_key = self.route_button_space(tree, surface, event);
+        let button_key = self.route_choice_space(input);
+        let tree = &mut *input.tree;
         let discrete_hold = if matches!(event, InputEvent::Confirm { .. }) {
             tree.input_activation()
                 .and_then(|node| self.target(tree, node))
@@ -1262,22 +1283,17 @@ impl BaseRuntime {
         button_key || discrete_hold || started || navigated || consumed_cancel
     }
 
-    fn route_button_space(
-        &mut self,
-        tree: &mut UiTree,
-        surface: NodeId,
-        event: &InputEvent,
-    ) -> bool {
-        let (target, stroke, down, repeat) = match event {
+    fn route_choice_space(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let tree = &mut *input.tree;
+        let surface = input.surface;
+        let (stroke, down, repeat) = match input.event {
             InputEvent::KeyDown { stroke, repeat } if stroke.key == KeyCode::Space => {
-                (tree.input_control_key(), stroke, true, *repeat)
+                (stroke, true, *repeat)
             }
-            InputEvent::KeyUp { stroke } if stroke.key == KeyCode::Space => {
-                (tree.focused(), stroke, false, false)
-            }
+            InputEvent::KeyUp { stroke } if stroke.key == KeyCode::Space => (stroke, false, false),
             _ => return false,
         };
-        let Some(target) = target else {
+        let Some(target) = tree.input_control_key() else {
             return false;
         };
         let Some(id) = self
@@ -1286,42 +1302,75 @@ impl BaseRuntime {
         else {
             return false;
         };
-        let control = &mut self.controls[id];
-        let generation = control.generation;
-        let action = press_target(control, target);
-        if button_trigger(control) != target {
-            return false;
-        }
-        let Behavior::Choices(choices) = &mut control.behavior else {
-            return false;
-        };
-        if choices.kind != ControlKind::Button {
-            return false;
-        }
-        if down {
-            if !repeat
-                && !choices.loading
-                && choices.space_press.is_none()
-                && tree.can_interact_in(surface, target, Interaction::Edit)
-                && self.timed.insert(tree, id, control.root)
+        let control = &self.controls[id];
+        let button = match &control.behavior {
+            Behavior::Choices(choices) if choices.kind == ControlKind::Button => true,
+            Behavior::Choices(choices)
+                if !matches!(choices.kind, ControlKind::HoldButton | ControlKind::Toolbar) =>
             {
-                choices.space_press = Some(SpacePress {
-                    surface,
-                    target,
-                    identity: tree.semantics_id(target),
-                    generation,
-                    action,
-                    binding_version: choices.press_binding.version,
-                    stroke: stroke.clone(),
+                false
+            }
+            Behavior::Toggle => false,
+            _ => return false,
+        };
+        if button && button_trigger(control) != target {
+            return false;
+        }
+        if !button {
+            if down {
+                if !repeat && control.writable() {
+                    tree.begin_control_space_press(surface, target, stroke);
+                }
+            } else if control.writable() {
+                let seat = SeatId::PRIMARY;
+                let source = ChangeSource::Keyboard;
+                let point = tree.bounds(target).map_or([0.0; 2], |rect| {
+                    [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
                 });
+                let _ = tree.emit_cue(target, CueTrigger::Click, source, seat, point);
+                let _ = tree.with_input_origin(surface, seat, |tree| {
+                    tree.trigger_for_seat(target, &EventKind::Click, source, seat)
+                });
+                self.handle_with_reason(
+                    tree,
+                    input.store,
+                    surface,
+                    ControlInput {
+                        target,
+                        source,
+                        seat,
+                        event: ControlEvent::Activate,
+                    },
+                    fret_core::ChangeReason::TriggerToggle,
+                );
             }
             return true;
         }
-        let matches = choices.space_press.as_ref().is_some_and(|press| {
-            press.surface == surface && press.stroke.physical_key == stroke.physical_key
-        });
-        if !matches {
+        let control = &mut self.controls[id];
+        let generation = control.generation;
+        let action = press_target(control, target);
+        let Behavior::Choices(choices) = &mut control.behavior else {
             return false;
+        };
+        if down {
+            if !repeat
+                && !choices.loading
+                && tree.begin_control_space_press(surface, target, stroke)
+            {
+                if self.timed.insert(tree, id, control.root) {
+                    choices.space_press = Some(SpacePress {
+                        surface,
+                        target,
+                        identity: tree.semantics_id(target),
+                        generation,
+                        action,
+                        binding_version: choices.press_binding.version,
+                    });
+                } else {
+                    tree.cancel_control_space_press(target);
+                }
+            }
+            return true;
         }
         let press = choices.space_press.take();
         self.timed.remove(&id);
@@ -1585,7 +1634,9 @@ impl BaseRuntime {
     fn end_hold(&mut self, tree: &mut UiTree, id: ControlId) {
         self.timed.remove(&id);
         if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
-            choices.space_press = None;
+            if let Some(press) = choices.space_press.take() {
+                tree.cancel_control_space_press(press.target);
+            }
             if let Some(Hold {
                 input: HoldInput::Pointer { id, .. },
                 target,
@@ -1613,7 +1664,7 @@ impl BaseRuntime {
             if choices
                 .space_press
                 .as_ref()
-                .is_some_and(|press| press.live(tree, control))
+                .is_some_and(|press| press.held(tree, control))
             {
                 return;
             }

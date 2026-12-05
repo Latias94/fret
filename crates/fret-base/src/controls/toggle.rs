@@ -84,7 +84,7 @@ pub(crate) fn project(projector: &ControlProjector, tree: &mut UiTree, control: 
         };
         projection.pseudo.set(PseudoState::CHECKED, pressed);
         if part.is_some() {
-            activation(tree, node, FocusMode::All, ControlKeys::empty());
+            activation(tree, node, FocusMode::All, ControlKeys::SPACE);
             projection.semantics.actions = activatable(control.writable());
             projection.semantics.pressed = Some(pressed);
             projection.attr("data-pressed", if pressed { "true" } else { "false" });
