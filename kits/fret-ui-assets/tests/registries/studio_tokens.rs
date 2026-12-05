@@ -192,43 +192,33 @@ fn studio_text_and_indicators_keep_contrast_on_their_surfaces() {
 
 #[test]
 fn studio_dark_inspector_divider_contrasts_with_adjacent_surfaces() {
-    let mut pack = super::Pack::read("studio");
-    pack.replace(
-        "fixture.fret",
+    let mut ui = mount_registry_fixture(
+        "studio",
+        "Fixture",
         r#"
         @fret(1)
-
         import "@fret-ui/studio/themes/dark.fret"
-        import "@fret-ui/studio/components/workbench_inspector.fret"
+        import "@fret-ui/studio/components/inspector_section.fret"
+        template Fixture {
+            InspectorSection(label: "Transform", default_expanded: false)
+        }
         "#
         .into(),
-    );
-    let mut ui = fret_test::FretTester::mount(
-        pack.load("fixture.fret"),
-        "PropertyInspector",
         (280.0, 80.0),
-        &super::tags(),
-    )
-    .unwrap();
-    let mount = ui.mounted().unwrap();
-    let rows = mount.local_path(mount.root_instance(), "rows").unwrap();
-    assert!(
-        ui.store.set(
-            rows,
-            fret_data::UiValue::List(
-                [record([
-                    ("id", text("transform")),
-                    ("role", text("section")),
-                    ("label", text("Transform")),
-                    ("expanded", false.into()),
-                ])]
-                .into()
-            )
-        )
+        DataStore::new(),
     );
     ui.pump(Duration::ZERO).unwrap();
-    let section = ui.tree.style(keyed(&ui, "section_fold")).unwrap();
-    let panel = ui.tree.style(keyed(&ui, "property_inspector")).unwrap();
+    let glyph = keyed(&ui, "collapsed_chevron");
+    let [toggle, header, panel] =
+        std::iter::successors(ui.tree.parent(glyph), |&node| ui.tree.parent(node))
+            .take(4)
+            .skip(1)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+    assert_eq!(ui.mounted().unwrap().part(toggle), Some("trigger"));
+    let section = ui.tree.style(header).unwrap();
+    let panel = ui.tree.style(panel).unwrap();
     assert_eq!(section.border_color, token(&ui, "$border.default"));
     for (name, background) in [("section", section.background), ("panel", panel.background)] {
         let ratio = contrast_over(section.border_color, background);
@@ -254,45 +244,55 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
         r#"
         @fret(1)
 
-        import "@fret-ui/studio/themes/dark.fret" as studio
-        import "@fret-ui/studio/themes/density.fret" as studio
-        import "@fret-ui/studio/components/breadcrumb.fret" as studio
-        import "@fret-ui/studio/components/icon_button.fret" as studio
-        import "@fret-ui/studio/components/inspector_section.fret" as studio
-        import "@fret-ui/studio/components/menu_bar.fret" as studio
-        import "@fret-ui/studio/components/status_bar.fret" as studio
-        import "@fret-ui/studio/components/tool_strip.fret" as studio
-        @tokens {
-            density.row: 34
-            surface.frame: #CCCCCC
+        import "@fret-ui/studio/themes/dark.fret"
+        import "@fret-ui/studio/themes/density.fret"
+        import "@fret-ui/studio/components/breadcrumb.fret"
+        import "@fret-ui/studio/index.fret" as studio
+        theme fixture_colors {
+            @tokens {
+                density.row: 34
+                surface.frame: #CCCCCC
+            }
         }
         template Fixture {
             box {
                 width: 260px
                 flex-direction: "column"
-                box &outer {
+                box &outer @theme(apply: "fixture_colors") {
+                    key: "outer"
                     height: $(density.row)
                     bg: $(surface.frame)
                 }
                 studio::MenuBar()
-                studio::ToolStrip()
+                box &tools {
+                    key: "tools"
+                    studio::ToolStrip()
+                }
                 studio::InspectorSection()
-                studio::StatusBar()
+                box &status {
+                    key: "status"
+                    studio::StatusBar()
+                }
                 studio::Breadcrumb(items: breadcrumbs) {
                     slot separator {
                         icon &custom_separator {
+                            key: "custom_separator"
+                            class: "studio-breadcrumb-chevron"
                             path: "M9 6l6 6-6 6"
                             stroke-width: 3
                         }
                     }
                 }
                 box &default_density {
+                    key: "default_density"
                     studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
                 }
-                box &compact @theme(apply: "studio::compact") {
+                box &compact @theme(apply: "compact") {
+                    key: "compact"
                     studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
                 }
-                box &comfortable @theme(apply: "studio::comfortable") {
+                box &comfortable @theme(apply: "comfortable") {
+                    key: "comfortable"
                     studio::IconButton(label: "Reset", icon: $(studio::icons-icon.reset))
                 }
             }
@@ -303,17 +303,21 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
         store,
     );
     ui.pump(Duration::ZERO).unwrap();
-    for (key, height) in [
-        ("outer", 34.0),
-        ("menu_bar", 26.0),
-        ("tool_strip", 26.0),
-        ("header", 24.0),
-        ("status_bar", 22.0),
-    ] {
+    for (key, height) in [("outer", 34.0), ("menu_bar", 26.0), ("header", 24.0)] {
         assert_eq!(
             ui.tree.bounds(keyed(&ui, key)).unwrap().height,
             height,
             "{key}"
+        );
+    }
+    for (parent, height) in [("tools", 26.0), ("status", 22.0)] {
+        let [component] = ui.tree.children(keyed(&ui, parent)) else {
+            panic!("expected one component in {parent}");
+        };
+        assert_eq!(
+            ui.tree.bounds(*component).unwrap().height,
+            height,
+            "{parent}"
         );
     }
     for (key, size) in [
@@ -327,14 +331,16 @@ fn studio_chrome_and_density_layers_resolve_in_the_registry_namespace() {
     }
     let frame = ui.tree.style(keyed(&ui, "menu_bar")).unwrap().background;
     assert_eq!(frame, Color::from_hex("#1A1B1D").unwrap());
-    assert_ne!(frame, token(&ui, "$surface.frame"));
+    let outer = ui.tree.style(keyed(&ui, "outer")).unwrap().background;
+    assert_eq!(outer, Color::from_hex("#CCCCCC").unwrap());
+    assert_ne!(frame, outer);
 
     let separator = keyed(&ui, "custom_separator");
     let bounds = ui.tree.bounds(separator).unwrap();
     assert_eq!([bounds.width, bounds.height], [12.0, 12.0]);
     assert_eq!(
         ui.tree.style(separator).unwrap().text_color,
-        token(&ui, "$studio::text.muted")
+        token(&ui, "$text.muted")
     );
     ui.tree.set_root_language(Direction::Rtl, Some("ar".into()));
     ui.pump(Duration::ZERO).unwrap();
@@ -352,7 +358,7 @@ fn studio_split_divider_animates_only_the_hover_paint() {
         import "@fret-ui/studio/themes/dark.fret"
         import "@fret-ui/studio/components/split_panel.fret"
         template Fixture {
-            SplitPanel(width: 240, height: 100)
+            SplitPanel() { root { width: 240px; height: 100px } }
         }
         "#
         .into(),

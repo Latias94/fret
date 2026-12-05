@@ -32,7 +32,8 @@ export template Tooltip {
     box {
         display: "contents"
         if (message != "") {
-            tooltip &tooltip @part(root) @class(custom-trigger, has_slot("trigger")) ...root {
+            tooltip &tooltip @part(root) @class(app-attached-overlay, attached) @class(custom-trigger, has_slot("trigger")) ...root {
+                key: "tooltip"
                 class: "app-tooltip"
                 trigger-wrapper: !attached && has_slot("trigger")
                 if (!attached) {
@@ -50,7 +51,8 @@ export template Tooltip {
                 }
             }
         } else {
-            box &tooltip @part(root) @class(custom-trigger, has_slot("trigger")) ...root {
+            box &tooltip @part(root) @class(app-attached-overlay, attached) @class(custom-trigger, has_slot("trigger")) ...root {
+                key: "tooltip"
                 class: "app-tooltip"
                 if (!attached) {
                     slot trigger(tooltip_text: message) {
@@ -64,9 +66,8 @@ export template Tooltip {
 template TooltipTrigger {
     param label: String
     row &tooltip_trigger {
-        class: "app-button app-button-text"
-        data-button-variant: "outline"
-        data-button-size: "sm"
+        key: "tooltip_trigger"
+        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
         labelled-by: "#tooltip_label"
         icons::Icon(path: $(icons::icon.info), size: 14, color: $(text.muted)) {
             root {
@@ -74,9 +75,8 @@ template TooltipTrigger {
             }
         }
         text &tooltip_label @part(label) {
-            class: "app-button-text"
-            data-button-variant: "outline"
-            data-button-size: "sm"
+            key: "tooltip_label"
+            class: "app-button-text app-button-variant-outline app-button-size-sm"
             value: label
             pointer-filter: "ignore-tree"
         }
@@ -91,7 +91,8 @@ export template HoverCard {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box {
         display: "contents"
-        hover_card &hover_card ...root {
+        hover_card &hover_card @class(app-attached-overlay, attached) ...root {
+            key: "hover_card"
             class: "app-hover-card"
             trigger-wrapper: !attached && has_slot("trigger")
             delay-ms: delay_ms
@@ -99,9 +100,7 @@ export template HoverCard {
                 box &trigger_anchor_1 @part(trigger) {
                     slot trigger {
                         button {
-                            class: "app-button app-button-text"
-                            data-button-variant: "outline"
-                            data-button-size: "sm"
+                            class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
                             label: trigger_label
                         }
                     }
@@ -112,12 +111,14 @@ export template HoverCard {
                 width: min(272, $(env.vw) - 2 * $(space.lg))
                 labelled-by: "#hover_card_title"
                 described-by: "#hover_card_description"
-                text &hover_card_title @part(title) {
+                text &hover_card_title {
+                    key: "hover_card_title"
                     class: "app-overlay-title"
                     value: title
                 }
                 if (description != "") {
-                    text &hover_card_description @part(description) {
+                    text &hover_card_description {
+                        key: "hover_card_description"
                         class: "app-overlay-description"
                         value: description
                     }

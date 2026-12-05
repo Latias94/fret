@@ -89,20 +89,24 @@ export template Switch {
     param inout checked: Bool
     param label: String = "Auto-save"
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    switch &switch_control @part(control) ...root {
+    switch &switch_control ...root {
+        key: "switch_control"
         value <=>? checked
         box &switch @part(trigger) {
             key: "switch"
             class: "app-switch"
             labelled-by: "#switch_label"
-            text &switch_label @part(caption) {
+            text &switch_label {
+                key: "switch_label"
                 class: "app-switch-label"
                 value: label
                 pointer-filter: "ignore-tree"
             }
             box &switch_track @part(track) {
+                key: "switch_track"
                 class: "app-switch-track"
                 box &switch_thumb @part(thumb) {
+                    key: "switch_thumb"
                     class: "app-switch-thumb"
                     pointer-filter: "ignore-tree"
                 }

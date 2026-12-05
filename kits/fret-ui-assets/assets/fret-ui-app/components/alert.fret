@@ -50,19 +50,21 @@ export template Alert {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &alert export @part(root) ...root @fact(tone, tone) {
         class: "app-alert app-status-tint"
-        role: tone == StatusTone::danger ? "alert" : "status"
-        aria-live: tone == StatusTone::danger ? "assertive" : "polite"
+        role: match (tone) { danger => "alert", _ => "status" }
+        aria-live: match (tone) { danger => "assertive", _ => "polite" }
         labelled-by: "#alert_title"
         described-by: "#alert_description"
         StatusIcon &alert_icon(tone: tone, margin_top: $(space.xs) / 2) export @part(icon = icon)
         box &alert_body @part(body) {
             class: "app-alert-body"
             text &alert_title @part(title) @fact(tone, tone) {
+                key: "alert_title"
                 class: "app-alert-title app-status-ink"
                 value: title
             }
             if (description != "") {
                 text &alert_description @part(description) {
+                    key: "alert_description"
                     class: "app-alert-description"
                     value: description
                 }

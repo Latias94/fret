@@ -2434,6 +2434,7 @@ version = "0.2.0"
 dependencies = [
  "fret-core",
  "fret-render",
+ "fret-syntax",
  "rustc-hash 2.1.3",
  "serde",
  "slotmap",
@@ -2451,6 +2452,10 @@ dependencies = [
  "smallvec",
  "swash",
 ]
+
+[[package]]
+name = "fret-syntax"
+version = "0.2.0"
 
 [[package]]
 name = "fret-wgpu"

@@ -37,11 +37,13 @@ export template ToggleButton {
     event activate()
     param disabled: Bool = false
     forward root: Props<Layout, Paint, A11y>
-    toggle &toggle_button_control @part(button) ...root {
+    toggle &toggle_button_control ...root {
+        key: "toggle_button_control"
         value <=>? checked
         default-value: false
         disabled: disabled
         button &toggle_button @part(trigger) {
+            key: "toggle_button"
             class: "studio-icon-button studio-toggle-button"
             aria-label: label
             tooltip: label

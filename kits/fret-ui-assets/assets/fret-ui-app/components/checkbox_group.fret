@@ -84,6 +84,7 @@ export template CheckboxGroup {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     if ((len(items) ?? 0) > 0) {
         checkbox_group &checkbox_group @part(root) ...root {
+            key: "checkbox_group"
             class: "app-checkbox-group"
             aria-label: label
             value <=>? selected

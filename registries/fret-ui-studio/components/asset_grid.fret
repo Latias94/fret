@@ -116,8 +116,10 @@ export template AssetGrid {
         class: "studio-asset-grid"
         on context-menu => emit self::context_menu()
         box &header @part(header) {
+            key: "header"
             class: "studio-panel-header"
             text &title @part(title) {
+                key: "title"
                 class: "studio-panel-title"
                 value: label
             }
@@ -125,6 +127,7 @@ export template AssetGrid {
         }
         if (virtual) {
             scroll_view &assets_scroll @part(grid) {
+                key: "assets-scroll"
                 role: "listbox"
                 labelled-by: "#title"
                 scroll-axis: "vertical"
@@ -134,6 +137,7 @@ export template AssetGrid {
                 border-color: $(border.focus)
                 overscroll-behavior: "contain"
                 box &assets_content {
+                    key: "assets-content"
                     width: 100%
                     height: content_height
                     flex-shrink: 0
@@ -142,6 +146,7 @@ export template AssetGrid {
             }
         } else {
             data_grid &grid @part(grid) {
+                key: "grid"
                 class: "studio-asset-viewport"
                 height: view_height
                 tile-width: tile_width
@@ -175,6 +180,7 @@ export template AssetTile {
     event select(RowKey)
     forward root: Props<Layout, Paint, A11y>
     button &tile @part(tile) ...root {
+        key: "tile"
         class: "studio-asset-card"
         role: "option"
         selected: selected
@@ -186,6 +192,7 @@ export template AssetTile {
         aria-label: label
         on click => emit self::select(asset_key)
         box &preview export @part(preview) {
+            key: "preview"
             class: "studio-asset-preview"
             pointer-filter: "ignore-tree"
             slot preview {
@@ -204,6 +211,7 @@ export template AssetTile {
             }
         }
         text &caption export @part(caption) {
+            key: "caption"
             class: "studio-asset-caption"
             value: label
             pointer-filter: "ignore-tree"

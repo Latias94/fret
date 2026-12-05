@@ -72,6 +72,7 @@ export template Breadcrumb {
             if (index > 0) {
                 slot separator {
                     icon &separator @part(separator) {
+                        key: "separator"
                         path: $(icons::icon.chevron-right)
                         stroke-width: 3
                         stroke-linecap: "round"
@@ -83,15 +84,18 @@ export template Breadcrumb {
             }
             if (index + 1 == len(items) || !navigable) {
                 text &current @part(current) @class(current, index + 1 == len(items)) {
+                    key: "current"
                     class: "studio-breadcrumb-label"
                     value: item.label
                 }
             } else {
                 button &segment @part(segment) {
+                    key: "segment"
                     class: "studio-breadcrumb-item"
                     aria-label: item.label
                     on click => emit self::select(item.id)
                     text &label @part(caption) {
+                        key: "label"
                         class: "studio-breadcrumb-label"
                         value: item.label
                     }

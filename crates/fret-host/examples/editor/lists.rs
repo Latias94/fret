@@ -26,7 +26,7 @@ use fret_host::session::HostedSurface;
 use fret_render::{Color, DrawList, Rect};
 
 use super::model::{GROUP_SIZE, SceneObject};
-use super::{Result, token_color};
+use super::{Result, local_color};
 
 const INDENT: f32 = 12.0;
 const DROP_ACTION: &str = "editor.outliner_drop";
@@ -428,8 +428,8 @@ impl Hierarchy {
         store: &DataStore,
         objects: &[SceneObject],
     ) -> Result<()> {
-        let ink = token_color(store, &self.mount, "$studio::accent.primary")?;
-        self.paint.color = token_color(store, &self.mount, "$studio::border.subtle")?;
+        let ink = local_color(store, &self.mount, "match_color")?;
+        self.paint.color = local_color(store, &self.mount, "guide_color")?;
         self.paint.rtl = tree
             .style(self.outline)
             .is_some_and(|style| style.direction == LayoutDirection::Rtl);

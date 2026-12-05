@@ -34,6 +34,7 @@ export template Separator {
     param label: String = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &separator export @part(root) @class(vertical, orientation == "vertical") ...root {
+        key: "separator"
         class: "app-separator"
         role: "separator"
         aria-label: label == "" ? null : label

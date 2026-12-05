@@ -54,6 +54,7 @@ export template GalleryCommandPalette {
             for command in (palette_results) key (command.id) {
                 if (contains(lower(command.label), lower(trim(search_query)))) {
                     button &showcase_palette_result @part(option) {
+                        key: "showcase_palette_result"
                         item-key: command.id
                         class: "app-command-result"
                         width: 100%
@@ -68,6 +69,7 @@ export template GalleryCommandPalette {
                             pointer-filter: "ignore-tree"
                         }
                         text &showcase_palette_shortcut {
+                            key: "showcase_palette_shortcut"
                             value: command.shortcut
                             color: command.disabled ? $(text.disabled) : $(text.secondary)
                             font-family: $(font.mono)

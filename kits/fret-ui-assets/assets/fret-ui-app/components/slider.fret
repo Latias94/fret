@@ -86,7 +86,7 @@ export template Slider {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     Field &slider_field(label: label) ...root {
         slot default(label_ref) {
-            slider &slider @part(control) @class(vertical, orientation == "vertical") {
+            slider &slider @class(vertical, orientation == "vertical") {
                 class: "app-slider"
                 labelled-by: label_ref
                 value <=>? value
@@ -97,16 +97,20 @@ export template Slider {
                 collision: collision
                 min-steps-between-values: min_steps_between_values
                 box &slider_track @part(track) @class(vertical, orientation == "vertical") {
+                    key: "slider_track"
                     class: "app-slider-track"
                     box &slider_fill @part(fill) @class(vertical, orientation == "vertical") {
+                        key: "slider_fill"
                         class: "app-slider-fill"
                     }
                     box &slider_thumb @part(thumb) {
+                        key: "slider_thumb"
                         class: "app-slider-thumb"
                         aria-label: range ? lower_label : label
                     }
                     if (range) {
                         box &slider_upper_thumb @part(thumb) {
+                            key: "slider_upper_thumb"
                             class: "app-slider-thumb"
                             aria-label: upper_label
                         }

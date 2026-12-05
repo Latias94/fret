@@ -124,6 +124,7 @@ export template CommandPalette {
         placement-inset: 56
         scrim-color: $(scrim.modal)
         box &palette_trigger @part(trigger) {
+            key: "palette-open"
             aria-label: "Command palette"
             on click => emit self::open()
             slot trigger {
@@ -136,11 +137,13 @@ export template CommandPalette {
             }
         }
         col &palette_panel @part(content) export @part(panel) {
+            key: "palette-panel"
             class: "studio-palette-panel"
             role: "dialog"
             aria-label: "Command palette"
             on dismiss => emit self::close()
             text_input &palette_query @part(input) {
+                key: "palette-query"
                 class: "studio-palette-search"
                 value <=>? query using change
                 autofocus: true

@@ -22,7 +22,7 @@ action editor_row_mode() = "editor.row_mode"
 action editor_undo() = "editor.undo"
 action editor_window() = "editor.window"
 import "@fret-ui/studio/index.fret" as studio
-import "@fret-ui/studio/themes/dark.fret" as palette
+import "@fret-ui/studio/themes/dark.fret"
 import "@fret-ui/studio/themes/density.fret" as density
 
 struct EditorGridTile {
@@ -38,7 +38,7 @@ struct EditorGridTile {
 
 extern readonly editor_menus: List<studio::MenuItem> = "editor.menus"
 extern readonly palette_visible: Bool = "editor.palette_open"
-extern readonly editor_palette_query: String = "editor.palette_query"
+extern editor_palette_query: String = "editor.palette_query"
 extern readonly editor_palette_rows: List<studio::CommandItem> = "editor.palette_rows"
 extern readonly editor_workbench_tools: List<studio::ToolItem> = "editor.workbench_tools"
 extern readonly editor_scene_texture: Texture? = "editor.scene_texture"
@@ -56,19 +56,19 @@ extern readonly editor_context_items: List<studio::MenuEntry> = "editor.context_
 extern readonly editor_window_action: String = "editor.window_action"
 extern readonly editor_log_count: String? = "editor.log_count"
 extern readonly editor_log_severity_counts: studio::LogSeverityCounts? = "editor.log_severity_counts"
-extern readonly editor_log_new_count: Int = "editor.log_new_count"
+extern readonly editor_log_new_count: Int? = "editor.log_new_count"
 extern readonly editor_row_mode_text: String = "editor.row_mode"
 extern readonly editor_preview_window_action: String = "editor.preview_window_action"
 extern readonly editor_preview_status: String = "editor.preview_status"
 
 theme dark @theme(palette: "dark") {
-    import "@fret-ui/studio/themes/dark.fret" as palette
+    import "@fret-ui/studio/themes/dark.fret"
 }
 theme light @theme(palette: "light") {
-    import "@fret-ui/studio/themes/light.fret" as palette
+    import "@fret-ui/studio/themes/light.fret"
 }
 theme high_contrast @theme(contrast: true) {
-    import "@fret-ui/studio/themes/high-contrast.fret" as palette
+    import "@fret-ui/studio/themes/high-contrast.fret"
 }
 keymap {
     @shortcut("Primary+Z", editor_undo)
@@ -85,33 +85,33 @@ layer components {
         flex-direction: "column"
         min-width: 0px
         min-height: 0px
-        color: $(palette::text.primary)
-        font-family: $(palette::font.ui)
-        bg: $(palette::surface.frame)
+        color: $(text.primary)
+        font-family: $(font.ui)
+        bg: $(surface.frame)
     }
     style (.toolbar) {
-        height: $(palette::density.chrome)
+        height: $(density.chrome)
         min-width: 0px
         flex-shrink: 0
         align-items: "center"
-        gap: $(palette::space.sm)
-        padding-x: $(palette::space.sm)
-        bg: $(palette::surface.section)
+        gap: $(space.sm)
+        padding-x: $(space.sm)
+        bg: $(surface.section)
         border-bottom-width: 1
-        border-color: $(palette::border.subtle)
+        border-color: $(border.subtle)
     }
     style (.button) {
-        height: $(palette::density.input)
+        height: $(density.input)
         min-width: 0px
         align-items: "center"
         justify-content: "center"
-        bg: $(palette::surface.control)
-        color: $(palette::text.primary)
+        bg: $(surface.control)
+        color: $(text.primary)
         border-width: 1
-        border-color: $(palette::border.control)
-        radius: $(palette::radius.xs)
-        padding-x: $(palette::space.md)
-        font-size: $(palette::font.size-sm)
+        border-color: $(border.control)
+        radius: $(radius.xs)
+        padding-x: $(space.md)
+        font-size: $(font.size-sm)
         text-box-trim: "cap-alphabetic"
         wrap: false
         text-overflow: "ellipsis"
@@ -119,24 +119,24 @@ layer components {
         @transition(bg, 80.0ms, "ease-out")
     }
     style (.button:hover) {
-        bg: $(palette::surface.hover)
+        bg: $(surface.hover)
     }
     style (.button:active) {
-        bg: $(palette::surface.pressed)
+        bg: $(surface.pressed)
         @transition(bg, 0.0ms, "linear")
     }
     style (.button:focus-visible) {
-        ring-color: $(palette::border.focus)
+        ring-color: $(border.focus)
         ring-width: 2
     }
     style (.button:disabled) {
-        color: $(palette::text.disabled)
-        border-color: $(palette::border.subtle)
+        color: $(text.disabled)
+        border-color: $(border.subtle)
     }
     style (.label) {
         min-width: 0px
-        color: $(palette::text.secondary)
-        font-size: $(palette::font.size-sm)
+        color: $(text.secondary)
+        font-size: $(font.size-sm)
         text-box-trim: "cap-alphabetic"
         wrap: false
         text-overflow: "ellipsis"
@@ -160,11 +160,11 @@ layer components {
         min-width: 0px
         min-height: 0px
         flex-direction: "column"
-        bg: $(palette::surface.panel)
+        bg: $(surface.panel)
     }
     style (.scene-view) {
         min-width: 0px
-        bg: $(palette::surface.track)
+        bg: $(surface.track)
     }
     style (.asset-tile) {
         position: "absolute"
@@ -187,7 +187,7 @@ template EditorWorkspace {
             }
             studio::CommandPalette(
                 open: palette_visible,
-                query: editor_palette_query,
+                query <=> editor_palette_query,
                 commands: editor_palette_rows,
             ) {
                 on open => emit editor_palette_open()
@@ -196,9 +196,11 @@ template EditorWorkspace {
                 on submit => emit editor_palette_submit()
                 slot trigger {
                     button &palette_open {
+                        key: "palette-open"
                         class: "button"
                         label: t("editor-commands", fallback: "Commands")
                         aria-label: t("editor-command-palette", fallback: "Command palette")
+                        on click => emit editor_palette_open()
                     }
                 }
             }
@@ -244,6 +246,7 @@ template EditorWorkspace {
                                 on activate(key) => emit editor_toolbar_command(key)
                             }
                             viewport &viewport {
+                                key: "viewport"
                                 class: "fill scene-view"
                                 texture: editor_scene_texture
                                 interactive: true
@@ -353,11 +356,13 @@ template EditorWorkspace {
     }
 }
 template EditorConsole {
+    computed console_row_height: Number = $(density.row)
     box &console {
         class: "screen"
         box {
             class: "toolbar"
             button &console_window {
+                key: "console_window"
                 class: "button"
                 label: editor_window_action
                 on click => emit editor_window()
@@ -368,7 +373,7 @@ template EditorConsole {
             count: editor_log_count,
             collapsible: true,
             severity_counts: editor_log_severity_counts,
-            new_count: editor_log_new_count,
+            new_count: editor_log_new_count ?? 0,
         ) {
             root {
                 height: 0
@@ -389,6 +394,7 @@ template EditorConsole {
                     on click => emit editor_latest()
                 }
                 button &append {
+                    key: "append"
                     class: "button"
                     label: "Append entry"
                     on click => emit editor_append()

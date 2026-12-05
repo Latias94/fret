@@ -52,6 +52,7 @@ export template Pagination {
             }
         }
         text &pagination_page @part(page) {
+            key: "pagination_page"
             class: "app-pagination-reading"
             role: "status"
             aria-live: "polite"

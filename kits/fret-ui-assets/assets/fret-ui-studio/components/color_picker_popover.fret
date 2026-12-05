@@ -213,6 +213,7 @@ export template ColorPickerPalette {
         box {
             class: "studio-palette-line"
             button &save_swatch @part(save-swatch) {
+                key: "save-swatch"
                 value: "Save swatch"
                 class: "studio-palette-command"
                 disabled: disabled
@@ -220,6 +221,7 @@ export template ColorPickerPalette {
             }
             if (sample_scope != null && picker_view.sampling != true) {
                 button &eyedropper @part(eyedropper) {
+                    key: "eyedropper"
                     value: "Eyedropper"
                     class: "studio-palette-command"
                     disabled: disabled
@@ -252,6 +254,7 @@ export template ColorPickerPalette {
                 }
                 for swatch in (swatches.saved) key (swatch.id) {
                     button &saved_swatch @part(saved-swatch) {
+                        key: "saved-swatch"
                         class: "studio-palette-color"
                         bg: swatch.display
                         aria-label: swatch.label
@@ -307,6 +310,7 @@ export template ColorPickerPopover {
     state cursor_x: Length = 0%
     state cursor_y: Length = 100%
     popover &color_picker ...root {
+        key: "color-picker"
         open <=>? open
         delegate-open: delegate_open
         trigger-wrapper: has_slot("trigger")
@@ -316,6 +320,7 @@ export template ColorPickerPopover {
             }
         } else {
             button &color_picker_trigger @part(trigger) {
+                key: "color_picker_trigger"
                 label: label
                 on click => {
                     if (delegate_open && !open) { emit self::open() }
@@ -323,6 +328,7 @@ export template ColorPickerPopover {
             }
         }
         scroll_view &color_picker_panel @part(content) export @part(panel) {
+            key: "color-picker-panel"
             class: "studio-color-panel"
             aria-label: label
             pointer-filter: "stop"
@@ -330,24 +336,29 @@ export template ColorPickerPopover {
             focusable: false
             overscroll-behavior: "contain"
             max-height: max(1px, 100vh - 2 * $(space.sm))
-            col @part(panel) {
+            hdr_color_picker &picker {
+                key: "color-picker-controls"
+                picker-view: picker_view
+                picker-swatches: picker_swatches
+                flex-direction: "column"
                 flex-shrink: 0
                 align-items: "start"
                 gap: $(space.lg)
                 viewport &color_picker_sv @part(plane) {
+                    key: "color-picker-sv"
                     class: "studio-color-plane"
                     interactive: true
                     focusable: picker_view != null
                     disabled: read_only && picker_view == null
                     cursor: "crosshair"
                     aria-label: "Saturation and value"
-                    custom &color_picker_sv_material @part(sv-material) {
+                    custom &color_picker_sv_material {
                         @material(sv_material, params: { float_0: picker_view.hue ?? plane_hue })
                         width: 100%
                         height: 100%
                         pointer-filter: "ignore-tree"
                     }
-                    box &color_picker_cursor @part(sv-cursor) {
+                    box &color_picker_cursor {
                         class: "studio-color-cursor"
                         position: "absolute"
                         inset-left: picker_view.plane_x ?? cursor_x
@@ -355,7 +366,7 @@ export template ColorPickerPopover {
                         pointer-filter: "ignore-tree"
                     }
                 }
-                slider &color_picker_hue @part(hue) {
+                slider &color_picker_hue {
                     width: 234px
                     height: 24px
                     align-items: "center"
@@ -371,6 +382,7 @@ export template ColorPickerPopover {
                     box &hue_track @part(track) {
                         class: "studio-color-hue-track"
                         custom &color_picker_hue_material {
+                            key: "color_picker_hue_material"
                             @material(sv_material, params: { float_4: 1.0 })
                             width: 100%
                             height: 100%
@@ -523,6 +535,7 @@ export template ColorPickerPopover {
                     gap: $(space.lg)
                     align-items: "center"
                     text &hex_label {
+                        key: "hex_label"
                         value: "Hex"
                         class: "studio-color-label"
                     }
@@ -537,7 +550,8 @@ export template ColorPickerPopover {
                     }
                 }
                 if (hex_invalid || picker_view.invalid_part == "hex") {
-                    text &hex_feedback @part(feedback) {
+                    text &hex_feedback {
+                        key: "hex_feedback"
                         class: "studio-color-error"
                         value: "Enter #RRGGBB or #RRGGBBAA."
                     }

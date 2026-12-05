@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use fret_core::{
     NodeId,
-    layout::{AvailableSpace, Direction, LayoutDirection, Length, ViewportMetrics},
+    layout::{AvailableSpace, Direction, Display, LayoutDirection, Length, ViewportMetrics},
     semantics::{SemanticsFlags, SemanticsRole},
     text::{TextBoxTrim, TextContent, TextLayoutCache, TextOverflow, TextStyle},
 };
@@ -120,18 +120,22 @@ impl FretTester {
             let collapsed = [bounds.width, bounds.height].map(|extent| extent <= 0.0);
             let dimensions = [style.width, style.height];
             let mut zero_axes = [false; 2];
-            for (axis, kind) in [LayoutAnomalyKind::ZeroWidth, LayoutAnomalyKind::ZeroHeight]
-                .into_iter()
-                .enumerate()
-            {
-                if collapsed[axis] {
-                    zero_axes[axis] = visit.zero_axes[axis] || is_zero_length(dimensions[axis]);
-                    if !zero_axes[axis] {
-                        report(kind);
+            if style.display != Display::Contents {
+                for (axis, kind) in [LayoutAnomalyKind::ZeroWidth, LayoutAnomalyKind::ZeroHeight]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if collapsed[axis] {
+                        zero_axes[axis] = visit.zero_axes[axis] || is_zero_length(dimensions[axis]);
+                        if !zero_axes[axis] {
+                            report(kind);
+                        }
                     }
                 }
+            } else {
+                zero_axes = visit.zero_axes;
             }
-            if !collapsed.contains(&true) {
+            if style.display != Display::Contents && !collapsed.contains(&true) {
                 if !clips.is_empty()
                     && let Some(bounds) = tree.visual_bounds(node)
                     && let Some(container) = clipped_by(bounds, &clips)

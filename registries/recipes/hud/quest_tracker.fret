@@ -165,6 +165,7 @@ export template QuestTracker {
                             let completed = objective.completed ?? false
                             let progress = objective.progress
                             col &quest_objective {
+                                key: "quest_objective"
                                 class: "hud-quest-objective"
                                 role: "listitem"
                                 row &objective_heading {

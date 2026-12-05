@@ -112,6 +112,7 @@ export template AssetPickerPopover {
             }
         }
         box &asset_picker_panel @part(panel) @anchor-to(&asset_picker_anchor) {
+            key: "asset-picker-panel"
             class: "studio-asset-picker-panel"
             role: "dialog"
             aria-label: f"Choose {label}"
@@ -137,7 +138,8 @@ export template AssetPickerPopover {
                     on click => emit self::clear()
                 }
             }
-            tree_view &asset_picker_results @part(results) {
+            tree_view &asset_picker_results {
+                key: "asset_picker_results"
                 width: 100%
                 row-height: 24
                 indentation: 0
@@ -145,14 +147,15 @@ export template AssetPickerPopover {
                 aria-label: "Matching assets"
                 activate-on-click: true
                 on activate(key) => emit self::pick(key)
-                scroll_view &asset_picker_viewport @part(viewport) {
+                scroll_view &asset_picker_viewport {
                     width: 100%
                     height: 168px
                     focusable: false
                     flex-direction: "column"
                     overscroll-behavior: "contain"
                     if (empty) {
-                        text &asset_picker_empty @part(empty) {
+                        text &asset_picker_empty {
+                            key: "asset_picker_empty"
                             value: "No matching assets"
                             class: "studio-asset-picker-empty"
                             role: "status"

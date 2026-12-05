@@ -29,6 +29,7 @@ export template FileDropzone {
     event browse()
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &file_dropzone export @part(root) ...root {
+        key: "file_dropzone"
         class: "app-file-dropzone"
         role: "group"
         aria-label: label

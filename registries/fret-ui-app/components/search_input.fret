@@ -93,6 +93,7 @@ export template SearchInput {
             }
         }
         text_input &search_input @part(input) {
+            key: "search_input"
             class: "app-search-editor"
             aria-label: label
             placeholder: placeholder
@@ -102,6 +103,7 @@ export template SearchInput {
         }
         if (match_count != null) {
             text &search_match_count @part(count) {
+                key: "search_match_count"
                 class: "app-search-count"
                 value: match_count
                 aria-label: f"{match_count} {match_count == 1 ? "match" : "matches"}"
@@ -111,6 +113,7 @@ export template SearchInput {
         }
         if ((query ?? "") != "") {
             button &search_clear @part(clear) {
+                key: "search_clear"
                 class: "app-search-clear"
                 aria-label: clear_label
                 clear-text: "#search_input"

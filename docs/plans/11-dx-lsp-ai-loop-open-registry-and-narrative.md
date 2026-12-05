@@ -8,7 +8,7 @@
 ---
 
 ## Goal
-Make `.fret` (KDL v2) easy to author and verify for humans and coding agents. Use the same tooling
+Make `@fret(1)` modules easy to author and verify for humans and coding agents. Use the same tooling
 for game HUDs, 3D/GPU studio panels, and native companion apps on `@fret-ui/app` and optional `fret-cpu`.
 
 ---
@@ -44,7 +44,7 @@ version and reject duplicate or overlapping edits before modifying a source. Com
 an output file use `-o` / `--output`, with `--out` as an alias for the same flag.
 
 1. **Did-You-Mean & CSS-Habit Diagnostics**:
-   - Emit structured diagnostic codes (e.g., `E001_KDL_BARE_BOOL`, `E012_INVALID_ENUM`, `E021_UNKNOWN_PROP`, `E031_DISALLOWED_CSS_COMBINATOR`) with edit-distance suggestions AND curated CSS/HTML habit hints (`>` / `+` / `~` / `::before`, `true`/`false`/`null` -> `#true`/`#false`/`#null`, `16px` -> `16` or `"16px"`, `#18181b` -> `"#18181b"`, `pointer-events` -> `pointer-filter`, `overflow: hidden` -> `clip-children #true`).
+   - Emit structured diagnostic codes such as `E012_INVALID_ENUM`, `E021_UNKNOWN_PROP`, and `E031_DISALLOWED_CSS_COMBINATOR`, with edit-distance suggestions and CSS/HTML guidance. Suggest `pointer-filter` for `pointer-events` and `clip-children: true` for `overflow: hidden`.
    - Specifically for `E031_DISALLOWED_CSS_COMBINATOR`, emit concrete O(1) rewrite guidance pointing authors and AI to Fret's three canonical cross-level patterns (`provide`/`consume`, `:checked`/`data-*` state projection, or semantic `part` in a `ControlSpec`).
    - **Skin Contract Lints (Zero-Runtime Static Guardrails from `ControlSpec`)**: leverage `ControlSpec`'s authoritative `parts`, `ports`, and `projections` metadata inside `fret check` to catch silent skin wiring mistakes at edit/CI time:
      - `W101_UNSTYLED_CONTROL_STATE` / dead-pseudo lint (e.g., styling `:focus-visible` on `select`'s `part=option` when `SELECT` keeps focus on `part=trigger` and projects `[data-active="true"]` onto active options, with an exact `fix:` hint).
@@ -60,11 +60,11 @@ an output file use `-o` / `--output`, with `--out` as an alias for the same flag
    - `--format=json` prints severity, diagnostic code, logical URI, source version, byte spans,
      and machine-applicable `edits: [{ start, end, replacement }]`.
 3. **100% Unambiguous Safe Auto-Fix (`fret check --fix`)**:
-   - Applies ONLY provably safe, unambiguous mechanical fixes in place (e.g., bare KDL v1 `true`/`false`/`null` -> `#true`/`#false`/`#null`, unquoted hex color literals `#rrggbb` -> `"#rrggbb"`, unambiguous enum typo when edit distance == 1 with a single match) and re-checks cleanly.
+   - Apply provably safe, unambiguous mechanical fixes in place, such as an enum typo with a single match at edit distance one. Re-check the edited source.
 4. **Canonical Formatter (`fret fmt`)**:
-   - Add a deterministic KDL v2 formatter with `--check` for CI. Round-trip line comments, block
-     comments, and slashdash (`/-`) nodes and entries. Assert equivalent parsed meaning and
-     unchanged output on a second format.
+   - Add a deterministic `.fret` formatter with `--check` for CI. Preserve line comments, block
+     comments, and documentation comments. Assert equivalent parsed meaning and unchanged output
+     on a second format.
 5. **On-Demand Symbol Lookup (`fret docs <symbol>`)**:
    - Query the live compiler schema for tags, properties, parts, ports, projections, enums,
      expressions, tokens, and registry templates. Include the compiled entry's `extern` contracts
@@ -114,14 +114,14 @@ an output file use `-o` / `--output`, with `--out` as an alias for the same flag
   - Scope each write to an explicitly writable workspace file and an unambiguous target
     within that source and template scope. Pin the preview's source baseline, including
     imports that affect target resolution. Reject stale commits and ambiguous targets.
-  - Perform localized KDL edits that preserve comments, imports, and unrelated source.
+  - Perform localized `.fret` edits that preserve comments, imports, and unrelated source.
     Re-parse and revalidate the candidate before publishing. For multi-file writes, stage
     and verify all candidates and restore the original files if publication fails.
   - `SetLocalState` edits an authored `state` declaration. Preview mock values use a separate
     data input and never become source edits.
 - **Single-Authority Agent Skill (`skills/fret-authoring/SKILL.md`) & Drop-In `AGENTS.md` Snippet**:
   - Maintain ONE canonical, CI-pinned Agent Skill at `skills/fret-authoring/SKILL.md` (`< 300` lines, natively discovered by Claude Code, Codex CLI, Cursor, and Gemini CLI — zero passive standalone `llms.txt` duplication), paired with a tiny (~20-line) drop-in `docs/ai/AGENTS-snippet.md` for downstream repositories to route agents to `SKILL.md` + CLI tools.
-  - Include a KDL v2 pitfall card, canonical syntax and O(1) cross-level styling patterns.
+  - Include canonical `@fret(1)` syntax, common authoring pitfalls, and single-node styling patterns.
     Keep runnable Game HUD, Studio Inspector, and App Settings snippets in `skills/fret-authoring/SKILL.md`.
   - **Zero-Drift CI Enforcement**: automated tests in `kits/fret-cli/tests/` extract and run `fret check --deny-warnings` + `fret preview --check` on EVERY fenced `.fret` template in `skills/fret-authoring/SKILL.md`, and verify its embedded enum/property reference matches `fret check --schema-json` (CI fails immediately if compiler and `SKILL.md` diverge!).
   - From a downstream checkout, follow the routes to the pinned tool and schema version.

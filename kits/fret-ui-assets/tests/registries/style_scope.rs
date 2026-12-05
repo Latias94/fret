@@ -93,6 +93,10 @@ fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
 
 #[test]
 fn app_select_and_command_results_keep_their_chrome() {
+    super::with_app_gallery_stack(app_select_and_command_results_keep_their_chrome_fixture);
+}
+
+fn app_select_and_command_results_keep_their_chrome_fixture() {
     let mut pack = Pack::read("app");
     let mut tester = mount_gallery(
         revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false),
@@ -150,12 +154,16 @@ fn studio_panel_headers_keep_their_layout_and_palette() {
         );
         let tree = &tester.tree;
         let snapshot = tester.snapshot();
-        for panel in ["outliner", "asset_browser", "console"] {
-            let [header] = Finder::Key("header")
-                .within(Finder::Key(panel))
-                .find(&snapshot)
+        let mount = tester.mounted().unwrap();
+        for panel in ["outliner", "asset-browser", "console"] {
+            let [panel_root] = snapshot
+                .nodes
+                .iter()
+                .filter_map(|node| (mount.part(node.id) == Some(panel)).then_some(node.id))
+                .collect::<Vec<_>>()
                 .try_into()
                 .unwrap();
+            let header = tree.find_by_key(panel_root, "header").unwrap();
             let title = tree.children(header)[0];
             let header_style = tree.style(header).unwrap();
             let title_style = tree.style(title).unwrap();
@@ -209,17 +217,23 @@ fn studio_log_details_align_with_the_message_column() {
         "components/log_console",
         r#"
         LogRow &ltr(entry: entry)
-        LogRow &rtl(entry: entry, direction: "rtl")
+        box {
+            direction: "rtl"
+            LogRow &rtl(entry: entry)
+        }
         LogRow &plain()
         "#,
         store,
     );
     let tree = &tester.tree;
-    let [ltr, rtl, plain] = tree
+    let [ltr, rtl_wrapper, plain] = tree
         .children(keyed(&tester, "component_fixture"))
         .try_into()
         .unwrap();
-    for (key, row) in [("ltr", ltr), ("rtl", rtl)] {
+    let [rtl] = tree.children(rtl_wrapper) else {
+        panic!("expected one RTL log row");
+    };
+    for (key, row) in [("ltr", ltr), ("rtl", *rtl)] {
         let bounds = |part| tree.bounds(tree.find_by_key(row, part).unwrap()).unwrap();
         let message = bounds("message");
         let detail = bounds("detail");

@@ -116,7 +116,7 @@ export template ToolStrip {
     event activate(RowKey)
     param orientation: "horizontal" | "vertical" = "horizontal"
     forward root: Props<Layout, Paint, A11y>
-    toolbar &tool_strip @part(toolbar) @class(vertical, orientation == "vertical") ...root {
+    toolbar &tool_strip @class(vertical, orientation == "vertical") ...root {
         class: "studio-tool-strip"
         orientation: orientation
         aria-label: label
@@ -124,7 +124,7 @@ export template ToolStrip {
             display: "none"
             pointer-filter: "ignore-tree"
         }
-        scroll_view &tools @part(tools) export @part(tools) @class(vertical, orientation == "vertical") {
+        scroll_view &tools export @part(tools) @class(vertical, orientation == "vertical") {
             class: "studio-tool-list"
             focusable: false
             scroll-axis: orientation
@@ -147,7 +147,8 @@ export template ToolStrip {
                             pointer-filter: "ignore-tree"
                         }
                     }
-                    text &label @part(label) @class(studio-tool-current, tool.id == active_key) {
+                    text &label @class(studio-tool-current, tool.id == active_key) {
+                        key: "label"
                         class: "studio-tool-label studio-tool-ink"
                         value: tool.label
                         pointer-filter: "ignore-tree"

@@ -44,7 +44,9 @@ export template IconButton {
     param part: String = "button"
     forward root: Props<Layout, Paint, A11y>
     base_button &icon_button_control @part(name: part) {
+        key: "icon_button_control"
         box &icon_button @part(trigger) export @part(trigger) ...root {
+            key: "icon_button"
             class: "studio-icon-button"
             aria-label: label
             tooltip: label

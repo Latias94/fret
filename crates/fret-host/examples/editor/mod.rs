@@ -65,6 +65,19 @@ use vector::CanvasEditors;
 
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[cfg(test)]
+fn with_workbench_stack(test: fn() -> Result<()>) -> Result<()> {
+    // Debug builds of the nested workbench blueprints can exhaust libtest's 2 MiB stack.
+    let thread = std::thread::Builder::new()
+        .name("editor-workbench".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || test().map_err(|error| error.to_string()))?;
+    match thread.join() {
+        Ok(result) => Ok(result?),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 const SCENE: SurfaceId = SurfaceId::ROOT;
 const CONSOLE: SurfaceId = SurfaceId(2);
 const OVERFLOW: SurfaceId = SurfaceId(3);
@@ -637,7 +650,6 @@ impl Editor {
             &console_ui,
             &console_mount,
             find(&console_ui, "console_list")?,
-            blueprint.clone().compile(CONTROL_TAGS)?,
             "studio::LogRow",
         )?;
         console_ui.layout(screen(SIZE), text);
@@ -1349,6 +1361,8 @@ const OUTLINER: &[u8] = br#"
     extern outliner_query: String = "editor.outliner_query"
     action commit_rename(Value) = "editor.outliner_commit"
     template EditorOutliner {
+        computed guide_color: Color = $(border.subtle)
+        computed match_color: Color = $(accent.primary)
         studio::WorkbenchOutliner(query <=> outliner_query) {
             on rename(request) => emit commit_rename(request)
         }
@@ -1357,7 +1371,7 @@ const OUTLINER: &[u8] = br#"
 
 const INSPECTOR: &[u8] = br#"
     @fret(1)
-    import "@fret-ui/studio/components/workbench_inspector.fret" as studio
+    import "workbench_inspector.fret" as studio
     import "@fret-ui/studio/components/workbench_preview.fret" as preview
     import "@fret-ui/studio/themes/dark.fret"
     theme dark @theme(palette: "dark") { import "@fret-ui/studio/themes/dark.fret" }
@@ -1380,6 +1394,10 @@ fn load_editor_sources() -> Result<(UiBlueprint, Arc<CompiledModule>, UiBlueprin
     )?;
     sources.insert("outliner.fret", AssetBytes::Static(OUTLINER))?;
     sources.insert("inspector.fret", AssetBytes::Static(INSPECTOR))?;
+    sources.insert(
+        "workbench_inspector.fret",
+        AssetBytes::Static(include_bytes!("workbench_inspector.fret")),
+    )?;
     let mut assets = CompositeAssetProvider::new(sources, BuiltinAssetProvider::new())?;
     let mut load = |path| -> Result<UiBlueprint> {
         match load_blueprint(&mut assets, &AssetUri::new(path)?)? {
@@ -1461,11 +1479,10 @@ fn set_label(store: &mut DataStore, name: &str, text: impl AsRef<str>) {
     }
 }
 
-fn token_color(store: &DataStore, mount: &MountedBlueprint, name: &str) -> Result<Color> {
-    let path = mount.namespace().qualify(name);
-    match store.find_path(&path).and_then(|path| store.get(path)) {
+fn local_color(store: &DataStore, mount: &MountedBlueprint, name: &str) -> Result<Color> {
+    match mount.get_local(store, mount.root_instance(), name) {
         Some(UiValue::Color(color)) => Ok(*color),
-        _ => Err(format!("editor blueprint is missing color token `{path}`").into()),
+        _ => Err(format!("editor blueprint is missing color `{name}`").into()),
     }
 }
 

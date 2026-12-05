@@ -20,6 +20,7 @@ export template Fieldset {
     param appearance: String = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     fieldset &fieldset @part(root) ...root {
+        key: "fieldset"
         class: f"app-fieldset {appearance}"
         disabled: disabled
         if (label != "") {

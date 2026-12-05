@@ -346,6 +346,7 @@ fn app_accordion_and_field_project_controller_and_authored_state() {
         Accordion(items: sections, multiple: true, expanded: expanded)
         Field(label: "Name", description: "Use a short name", error: error, disabled: disabled) {
             text_input &input {
+                key: "input"
                 width: 140px
                 height: 24px
             }
@@ -553,7 +554,7 @@ fn embedded_toast_paints_its_dismiss_icon_on_the_first_frame() {
 
         import "@fret-ui/app/components/toast.fret"
         "#,
-        r#"Toast(open: true, on_dismiss: "test.dismiss")"#,
+        r#"Toast(open: true, show_dismiss: true)"#,
         DataStore::new(),
     );
     tester.pump(Duration::ZERO).unwrap();
@@ -580,8 +581,9 @@ fn vertical_slider_drags_up_and_fills_from_the_bottom() {
         @fret(1)
 
         import "@fret-ui/app/components/slider.fret"
+        extern slider_level: Number = "host.level"
         "#,
-        r#"Slider(value: host.level, orientation: "vertical")"#,
+        r#"Slider(value <=> slider_level, orientation: "vertical")"#,
         store,
     );
     tester.pump(Duration::ZERO).unwrap();
@@ -629,6 +631,7 @@ fn field_text_is_centered_and_invalid_border_survives_keyboard_focus() {
         "#,
         r#"
         button &before {
+            key: "before"
             width: 70px
             height: 28px
             aria-label: "Before"
@@ -738,16 +741,18 @@ fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
             import "@fret-ui/app/components/segmented_control.fret"
             import "@fret-ui/app/components/tabs.fret"
             import "@fret-ui/app/components/password_input.fret"
+            action test_submit() = "test.submit"
             "#,
             r#"
             button &before {
+                key: "before"
                 width: 70px
                 height: 28px
                 aria-label: "Before"
             }
             SegmentedControl(items: host.items, selected: host.selected)
             Tabs(items: host.items, selected: host.selected)
-            PasswordInput(on_submit: "test.submit")
+            PasswordInput(show_submit: true) { on submit => emit test_submit() }
             "#,
             store,
         );
@@ -814,6 +819,7 @@ fn datagrid_tiles_keep_selected_fill_and_border_on_hover() {
         DataGrid() {
             slot tile {
                 box &tile {
+                    key: "tile"
                     class: "app-data-grid-tile"
                     width: 92px
                     height: 54px
@@ -854,7 +860,7 @@ fn split_panel_paints_a_one_pixel_resting_divider_with_a_wider_hit_target() {
 
             import "@fret-ui/studio/components/split_panel.fret"
             "#,
-            r#"SplitPanel(width: 320, height: 100)"#,
+            r#"SplitPanel() { root { width: 320px; height: 100px } }"#,
             DataStore::new(),
         );
         tester.pump(Duration::ZERO).unwrap();
@@ -882,12 +888,14 @@ fn datagrid_viewport_is_a_tab_stop_and_routes_arrow_navigation() {
         "#,
         r#"
         button &before {
+            key: "before"
             width: 70px
             height: 28px
             aria-label: "Before"
         }
         DataGrid()
         button &after {
+            key: "after"
             width: 70px
             height: 28px
             aria-label: "After"
@@ -1002,6 +1010,7 @@ fn custom_tooltip_trigger_has_one_tab_stop_and_shows_on_focus_or_hover() {
         Tooltip(message: "Open document settings") {
             slot trigger {
                 button &custom {
+                    key: "custom"
                     width: 120px
                     height: 28px
                     aria-label: "Settings"
@@ -1009,6 +1018,7 @@ fn custom_tooltip_trigger_has_one_tab_stop_and_shows_on_focus_or_hover() {
             }
         }
         button &after {
+            key: "after"
             width: 70px
             height: 28px
             aria-label: "After"

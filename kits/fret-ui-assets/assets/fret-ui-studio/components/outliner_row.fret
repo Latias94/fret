@@ -126,6 +126,7 @@ template OutlinerRowBody {
                 slot guides
             }
             box &outline_fold {
+                key: "outline-fold"
                 class: "studio-outliner-fold"
                 width: 16px
                 OutlinerDisclosure &disclosure(compact: true)
@@ -138,6 +139,7 @@ template OutlinerRowBody {
                 slot guides
             }
             box &fold {
+                key: "fold"
                 class: "studio-outliner-fold"
                 width: $(density.row)
                 OutlinerDisclosure &disclosure()
@@ -153,6 +155,7 @@ template OutlinerRowBody {
         pointer-filter: "ignore-self"
         if (compact) {
             text &outline_label {
+                key: "outline-label"
                 class: "studio-outliner-label studio-outliner-compact-text"
                 value: label
                 pointer-filter: "ignore-tree"
@@ -163,11 +166,13 @@ template OutlinerRowBody {
             }
         } else {
             text &label {
+                key: "label"
                 class: "studio-outliner-label"
                 value: label
                 pointer-filter: "ignore-tree"
             }
             text_input &rename @part(input) {
+                key: "rename"
                 class: "studio-outliner-rename"
                 aria-label: t("fret-ui-studio-tree-outliner-rename", fallback: "Object name")
             }
@@ -180,6 +185,7 @@ export template OutlinerRow {
     forward root: Props<Layout, Paint, A11y>
     if (compact) {
         box &outline_row @part(item) ...root {
+            key: "outline_row"
             class: "studio-outliner-row studio-outliner-compact"
             focus-mode: "accessibility"
             OutlinerRowBody &body(label: label, compact: true) {
@@ -197,6 +203,7 @@ export template OutlinerRow {
         }
     } else {
         box &row @part(item) ...root {
+            key: "row"
             class: "studio-outliner-row"
             focus-mode: "accessibility"
             OutlinerRowBody &body(label: label) {

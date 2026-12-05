@@ -16,6 +16,7 @@ export template Form {
     param disabled: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     form &form export @part(root) ...root {
+        key: "form"
         class: "app-form"
         aria-label: label
         labelled-by: labelled_by

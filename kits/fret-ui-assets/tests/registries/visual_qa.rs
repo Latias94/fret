@@ -11,7 +11,8 @@ use fret_core::{
 };
 use fret_data::{DataStore, FieldKind, PathPrivacy, UiReflect, UiSchema, UiValue, fret_schema};
 use fret_inspector::{
-    DocumentId, InspectorController, InspectorParts, InspectorTargets, TargetId, TargetRef,
+    DocumentId, InspectorController, InspectorParts, InspectorTargets, ModelInspectorParts,
+    TargetId, TargetRef,
 };
 use fret_render::{
     Affine2d, BackgroundClip, BorderWidths, Color, DrawCmd, GlyphRunSource, PixelSnap,
@@ -40,8 +41,13 @@ fn mount(registry: &'static str, theme: &str, body: &str, store: DataStore) -> F
         import "@fret-ui/{registry}/themes/{theme}.fret"
         action open_overlay() = "open.overlay"
         action login_submit() = "login.submit"
+        extern overlay_open: Bool = "open"
+        extern overlay_point: Vec2?
+        extern checked: Bool
+        extern chosen: RowKey?
         template Fixture {{
             box &canvas {{
+                key: "canvas"
                 width: {width}px
                 height: {height}px
                 padding: 20px
@@ -304,32 +310,37 @@ fn contains_ink(cell: Rect, ink: Rect) -> bool {
 #[test]
 fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
     const BODY: &str = r#"
-    DataTable(width: 264, viewport_height: 30, columns: columns, rows: rows) {
+    DataTable(viewport_height: 30, columns: columns, rows: rows) { root { width: 264px }
         slot header {
             text &table_title {
+                key: "table_title"
                 value: "Exports"
                 color: $(text.primary)
                 font-size: $(font.size-md)
             }
         }
     }
-    DataGrid(width: 264, viewport_height: 56, tile_width: 106) {
+    DataGrid(viewport_height: 56, tile_width: 106) { root { width: 264px }
         slot tile {
             box &tile_a {
+                key: "tile_a"
                 class: "app-data-grid-tile"
                 width: 106px
                 height: 54px
                 text &atlas {
+                    key: "atlas"
                     value: "Atlas"
                     color: $(text.primary)
                     font-size: $(font.size-md)
                 }
             }
             box &tile_b {
+                key: "tile_b"
                 class: "app-data-grid-tile"
                 width: 106px
                 height: 54px
                 text &meshes {
+                    key: "meshes"
                     value: "Meshes"
                     color: $(text.primary)
                     font-size: $(font.size-md)
@@ -364,36 +375,47 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
         // Distinct ink identifies each complete run regardless of where it lands.
         let labels = [
             (
-                "table_title",
+                keyed(&ui, "table_title"),
                 "Exports",
                 Color::from_srgb8(16, 114, 236, 255),
             ),
             (
-                "data_table_column",
+                keyed(&ui, "file"),
                 "File",
                 Color::from_srgb8(216, 70, 32, 255),
             ),
             (
-                "data_table_cell",
+                only(
+                    &ui,
+                    Finder::Role(SemanticsRole::Cell).within(Finder::Key("data_table")),
+                ),
                 "AtlasPreview",
                 Color::from_srgb8(24, 142, 78, 255),
             ),
-            ("atlas", "Atlas", Color::from_srgb8(167, 58, 199, 255)),
-            ("meshes", "Meshes", Color::from_srgb8(11, 147, 158, 255)),
+            (
+                keyed(&ui, "atlas"),
+                "Atlas",
+                Color::from_srgb8(167, 58, 199, 255),
+            ),
+            (
+                keyed(&ui, "meshes"),
+                "Meshes",
+                Color::from_srgb8(11, 147, 158, 255),
+            ),
         ];
-        let label_nodes = labels.map(|(key, _, color)| (keyed(&ui, key), color));
+        let label_nodes = labels.map(|(node, _, color)| (node, color));
         for (node, color) in label_nodes {
             set_text_ink(&mut ui, node, color);
         }
         settle(&mut ui);
         let mut outlines = ScaleContext::new();
-        let glyph_ink = labels.map(|(key, expected, color)| {
+        let glyph_ink = labels.map(|(_, expected, color)| {
             let glyphs = text_glyphs(&ui)
                 .filter_map(|(ink, glyph)| (ink == color).then_some(glyph))
                 .collect::<Vec<_>>();
             assert_glyph_text(&ui, &glyphs, expected);
             (
-                key,
+                expected,
                 glyphs
                     .into_iter()
                     .map(|glyph| glyph_outline(&ui, &mut outlines, glyph))
@@ -435,9 +457,9 @@ fn visual_qa_rounded_corner_clearance_data_table_and_grid() {
             settle(&mut ui);
             let clipped_blank = pixels::capture(&mut gpu, &ui);
             for key in [
-                "data-table",
+                "data_table",
                 "data_table_viewport",
-                "data-grid",
+                "data_grid",
                 "data_grid_viewport",
                 "tile_a",
                 "tile_b",
@@ -499,14 +521,14 @@ fn visual_qa_straight_edge_border_contrast_across_themes() {
         let number = store.path("number");
         assert!(store.set(number, 12.0.into()));
         let control = if registry == "app" {
-            r#"Button(label: "Apply", variant: "outline", width: 136)"#
+            r#"Button(label: "Apply", variant: "outline") { root { width: 136px } }"#
         } else {
-            r#"ScrubNumber(target: number, width: 136)"#
+            r#"ScrubNumber(target: number) { root { width: 136px } }"#
         };
         let body = SURFACES
             .map(|surface| {
                 format!(
-                    "box &{surface} {{ bg: $(surface.{surface}); padding: 10px; width: 220px; {control}; }}"
+                    "box &{surface} {{ key: \"{surface}\"; bg: $(surface.{surface}); padding: 10px; width: 220px; {control}; }}"
                 )
             })
             .join("\n");
@@ -729,7 +751,7 @@ fn visual_qa_disabled_button_contrast() {
     let body = VARIANTS
         .map(|variant| {
             format!(
-                r#"Button(label: "MMMM {variant}", variant: "{variant}", disabled: true, width: 172)"#,
+                r#"Button(label: "MMMM {variant}", variant: "{variant}", disabled: true) {{ root {{ width: 172px }} }}"#,
             )
         })
         .join("\n");
@@ -905,9 +927,10 @@ fn visual_qa_deterministic_motion_clock_and_work_budget() {
         "app",
         "dark",
         r#"
-        Switch(checked: checked)
+        Switch(checked <=> checked)
         Dialog(open: open, title: "Build settings")
         text_input &edited {
+            key: "edited"
             value: "A"
             width: 150px
             height: 32px
@@ -915,6 +938,7 @@ fn visual_qa_deterministic_motion_clock_and_work_budget() {
             bg: $(surface.raised)
         }
         text_input &sibling {
+            key: "sibling"
             value: "Neighbor"
             width: 150px
             height: 32px
@@ -1096,10 +1120,10 @@ fn visual_qa_rtl_presentation_and_mirroring() {
         "app",
         "light",
         r#"
-        Switch(checked: checked, width: 148)
+        Switch(checked <=> checked) { root { width: 148px } }
         box {
             width: 220px
-            Select(items: options, value: chosen)
+            Select(options: options, value <=> chosen)
         }
         "#,
         store,
@@ -1137,7 +1161,7 @@ fn visual_qa_rtl_presentation_and_mirroring() {
         "studio",
         "light",
         r#"
-        TreeOutliner(width: 240, selection: gallery.outliner_selection)
+        TreeOutliner(selection: gallery.outliner_selection) { root { width: 240px } }
         Breadcrumb(items: breadcrumbs)
         "#,
         store,
@@ -1145,7 +1169,7 @@ fn visual_qa_rtl_presentation_and_mirroring() {
     studio
         .tree
         .set_root_language(Direction::Rtl, Some("ar".into()));
-    super::attach_outliner(&mut studio, "TreeOutlinerRow");
+    super::attach_outliner(&mut studio);
     settle(&mut studio);
     let row = super::outliner(&studio).row_node("camera").unwrap();
     assert!(
@@ -1214,7 +1238,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             "dialog_panel",
             "dialog_title",
             LayerKind::Modal,
-            r#"Dialog(open: open, title: "Export settings", on_open: "open.overlay")"#,
+            r#"Dialog(open <=> overlay_open, title: "Export settings", show_cancel: true, request_open: true) { on open => emit open_overlay() }"#,
         ),
         (
             "app",
@@ -1231,7 +1255,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             r#"
             box {
                 width: 220px
-                Select(label: "Profiles", items: options, value: chosen, max_popup_height: 112)
+                Select(label: "Profiles", options: options, value <=> chosen, max_popup_height: 112)
             }
             "#,
         ),
@@ -1241,9 +1265,11 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             "label",
             LayerKind::Menu,
             r#"
-            ContextMenu(open: open, items: commands, on_open: open_overlay) {
+            ContextMenu(open: overlay_open, point: overlay_point, items: commands) {
+                on open => emit open_overlay()
                 slot target {
                     button &context_source {
+                        key: "context_source"
                         label: "Scene"
                         width: 80px
                         height: 28px
@@ -1261,10 +1287,10 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
         ),
         (
             "studio",
-            "color_picker_panel",
+            "color-picker-panel",
             "hex_label",
             LayerKind::Popover,
-            r#"ColorPickerPopover(open: open, sv_material: sv_material, on_open: "open.overlay")"#,
+            r#"ColorPickerPopover(open <=> overlay_open, sv_material: sv_material, delegate_open: true) { on open => emit open_overlay() }"#,
         ),
     ];
     #[cfg(feature = "registry-goldens")]
@@ -1309,7 +1335,8 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             "menu_panel" => click(&mut ui, "menu_trigger"),
             "select_options" => click(&mut ui, "select_trigger"),
             "context_panel" => {
-                click(&mut ui, "context_source");
+                let source = keyed(&ui, "context_source");
+                assert!(ui.tree.set_focus_in(ui.root(), source));
                 key(
                     &mut ui,
                     KeyCode::Function(10),
@@ -1319,7 +1346,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
                     },
                 );
             }
-            "color_picker_panel" => ui
+            "color-picker-panel" => ui
                 .click(
                     &Finder::Label("Color").and(Finder::Role(SemanticsRole::Button)),
                     true,
@@ -1334,7 +1361,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
         }
         let context_point = if matches!(
             panel_key,
-            "dialog_panel" | "context_panel" | "color_picker_panel"
+            "dialog_panel" | "context_panel" | "color-picker-panel"
         ) {
             let output = ui.take_output();
             let [UiAction::Trigger { action, point, .. }] = output.actions.as_slice() else {
@@ -1344,6 +1371,11 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
                 ui.store.action_interner().resolve(*action),
                 Some("open.overlay")
             );
+            if panel_key == "context_panel" {
+                let point = point.expect("keyboard context menu placement");
+                let path = ui.store.path("overlay_point");
+                assert!(ui.store.set(path, UiValue::Vec2(point)));
+            }
             assert!(ui.store.set(open, true.into()));
             *point
         } else {
@@ -1357,16 +1389,28 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             .try_into()
             .unwrap();
         assert_eq!(layer.kind, kind, "{panel_key}");
-        if !panel_key.is_empty() {
+        if panel_key == "menu_panel" {
+            assert_eq!(ui.mounted().unwrap().part(layer.root), Some("content"));
+        } else if !panel_key.is_empty() {
             assert_eq!(layer.root, keyed(&ui, panel_key));
         }
         let label = match panel_key {
+            "menu_panel" => {
+                let [label] = ui.mounted().unwrap().live_nodes().filter(|&node| {
+                    matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == "Rename scene")
+                }).collect::<Vec<_>>().try_into().unwrap();
+                label
+            }
             "select_options" => {
                 let option = only(
                     &ui,
                     Finder::Label("Profile 0").and(Finder::Role(SemanticsRole::Option)),
                 );
-                ui.tree.find_by_key(option, label_key).unwrap()
+                *ui.tree
+                    .children(option)
+                    .iter()
+                    .find(|&&node| ui.mounted().unwrap().part(node) == Some("option-label"))
+                    .expect("Select option label part")
             }
             "" => layer.root,
             _ => keyed(&ui, label_key),
@@ -1415,9 +1459,9 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
                 layer.placement_target,
                 context_point.map(PlacementTarget::Point)
             ),
-            "color_picker_panel" => {
-                let [sv, hue] = ["color_picker_sv_material", "color_picker_hue_material"]
-                    .map(|name| bounds(&ui, name));
+            "color-picker-panel" => {
+                let [sv, hue] =
+                    ["color-picker-sv", "color_picker_hue_material"].map(|name| bounds(&ui, name));
                 let payload = |region| {
                     commands()
                         .skip(overlay + 1)
@@ -1456,7 +1500,7 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
                     .any(|pixel| pixels::contrast_ratio(pixel, background) >= 2.0)
             );
             assert!(!pixels::region(&image, ink).eq(pixels::region(&before, ink)));
-            if panel_key == "color_picker_panel" {
+            if panel_key == "color-picker-panel" {
                 pixels::assert_color_picker(&ui, &image);
             }
         }
@@ -1466,7 +1510,9 @@ fn visual_qa_open_overlays_visible_above_backdrop() {
             assert!(ui.tree.surface_layers(ui.root()).next().is_none());
             key(&mut ui, KeyCode::Tab, Modifiers::default());
             ui.pump(Duration::ZERO).unwrap();
-            assert_eq!(ui.tree.focused(), Some(keyed(&ui, "tooltip_trigger")));
+            let trigger = ui.tree.parent(keyed(&ui, "tooltip_trigger")).unwrap();
+            assert_eq!(ui.mounted().unwrap().part(trigger), Some("trigger"));
+            assert_eq!(ui.tree.focused(), Some(trigger));
             assert!(
                 ui.tree
                     .surface_layers(ui.root())
@@ -1545,8 +1591,8 @@ fn gpu_app_empty_input_placeholder_glyphs_meet_contrast_targets() {
             "app",
             theme,
             r#"
-            Input(width: 260, value: empty_value, placeholder: hint)
-            SearchInput(width: 260, query: empty_value, placeholder: hint)
+            Input(value: empty_value, placeholder: hint) { root { width: 260px } }
+            SearchInput(query: empty_value, placeholder: hint) { root { width: 260px } }
             "#,
             store,
         );
@@ -1578,6 +1624,7 @@ fn visual_qa_nested_scroll_area_isolated() {
         "light",
         r#"
         scroll_view &outer {
+            key: "outer"
             width: 240px
             height: 192px
             flex-direction: "column"
@@ -1666,7 +1713,7 @@ fn visual_qa_password_input_symmetric_inset() {
         let mut ui = mount(
             "app",
             theme,
-            r#"PasswordInput(width: 260, on_submit: login_submit)"#,
+            r#"PasswordInput(show_submit: true) { root { width: 260px }; on submit => emit login_submit() }"#,
             DataStore::new(),
         );
         settle(&mut ui);
@@ -1800,7 +1847,7 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
                             width: 368px
                             height: 344px
                             flex-direction: "column"
-                            PropertyInspector()
+                            PropertyInspector(model: {{ document: 1u64, targets: [1u64] }})
                         }}
                     }}
                 }}
@@ -1816,46 +1863,18 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
             )
             .unwrap(),
         );
-        let inspector = keyed(&ui, "property_inspector");
+        let inspector = keyed(&ui, "property-inspector");
         let mut controller = InspectorController::default();
-        controller.set_selection(DocumentId(1), [TargetId(1)]);
-        controller.refresh(&InspectorScene);
         ui.with_mount(|tree, store, _, mount| {
-            InspectorParts::attach(tree, store, mount, inspector)
+            ModelInspectorParts::attach(tree, store, mount, inspector)
                 .unwrap()
-                .publish(&mut controller, tree, store, mount)
+                .publish(&mut controller, &InspectorScene, tree, store, mount)
                 .unwrap();
         })
         .unwrap();
         settle(&mut ui);
         let panel = visual(&ui, inspector);
         assert_eq!(panel.width, 368.0, "{theme}");
-
-        let editor = keyed(&ui, "property_text");
-        assert_eq!(
-            ui.tree.kind(editor),
-            Some(&NodeKind::Text("Sector 0001".into()))
-        );
-        let value_nodes = Finder::Role(SemanticsRole::SpinButton).find(&ui.snapshot());
-        assert_eq!(value_nodes.len(), 4);
-        for value in ["-1.25", "0.20", "2.75", "1.40"] {
-            assert!(
-                value_nodes
-                    .iter()
-                    .any(|&node| ui.tree.kind(node) == Some(&NodeKind::Text(value.into()))),
-                "{theme}: missing numeric value {value}"
-            );
-        }
-        let visible = Finder::Label("Visible")
-            .and(Finder::Role(SemanticsRole::CheckBox))
-            .find(&ui.snapshot())[0];
-        assert!(
-            ui.tree
-                .semantic_flags(visible)
-                .contains(SemanticsFlags::CHECKED)
-        );
-        #[cfg(feature = "registry-goldens")]
-        let check = ui.tree.children(visible)[0];
 
         #[cfg(feature = "registry-goldens")]
         let painted = pixels::capture(&mut gpu, &ui);
@@ -1889,6 +1908,24 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
             let marker = Color::from_srgb8((cells.len() + 1).try_into().unwrap(), 71, 237, 255);
             cells.push((node, value.clone(), cell, marker));
         }
+        for value in ["-1.25", "0.20", "2.75", "0.18", "0.37", "0.69", "1.00"] {
+            assert!(
+                cells.iter().any(|(_, text, _, _)| text.as_str() == value),
+                "{theme}: missing numeric value {value}: {:?}",
+                cells
+                    .iter()
+                    .map(|(_, text, _, _)| text.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            cells
+                .iter()
+                .filter(|(_, text, _, _)| text.as_str() == "Unavailable")
+                .count(),
+            3,
+            "{theme}: scalar fields have no channel reading"
+        );
         for label in ["Name", "Position", "Size", "Visible", "Tint"] {
             assert!(
                 cells.iter().any(|(_, value, _, _)| value.as_str() == label),
@@ -1900,7 +1937,7 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
         }
         settle(&mut ui);
         let mut outlines = ScaleContext::new();
-        for (node, value, cell, marker) in &cells {
+        for (_, value, cell, marker) in &cells {
             let glyphs = text_glyphs_with_clip(&ui)
                 .filter_map(|(ink, glyph, clip)| (ink == *marker).then_some((glyph, clip)))
                 .collect::<Vec<_>>();
@@ -1915,9 +1952,6 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
                     contains_ink(*cell, ink),
                     "{theme}/{value}: glyph {ch:?} ink {ink:?} escaped cell {cell:?}"
                 );
-                if value_nodes.contains(node) {
-                    assert!(clip.is_some(), "{theme}/{value}: missing text clip");
-                }
                 if let Some(clip) = clip {
                     assert!(
                         contains_ink(clip, ink),
@@ -1932,31 +1966,193 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
             for &(node, _, _, _) in &cells {
                 set_text_ink(&mut ui, node, Color::TRANSPARENT);
             }
-            set_text_ink(&mut ui, check, Color::TRANSPARENT);
             settle(&mut ui);
             let blank = pixels::capture(&mut gpu, &ui);
-            let checkbox = visual(&ui, visible);
-            let mut check_ratio = 0.0_f32;
             let mut ratios = vec![0.0_f32; cells.len()];
             for ([x, y], pixel, ground) in pixels::changed_points(&painted, &blank) {
                 let ratio = pixels::contrast_ratio(pixel, ground);
-                if checkbox.contains(x, y) {
-                    check_ratio = check_ratio.max(ratio);
-                    continue;
-                }
                 let index = cells
                     .iter()
                     .position(|(_, _, cell, _)| cell.contains(x, y))
                     .unwrap_or_else(|| panic!("{theme}: ink escaped cells at {x}, {y}"));
                 ratios[index] = ratios[index].max(ratio);
             }
-            assert!(
-                check_ratio >= 3.0,
-                "{theme}: checkbox mark at {check_ratio:.2}:1"
-            );
             for ((_, value, _, _), ratio) in cells.iter().zip(ratios) {
                 assert!(ratio >= 4.5, "{theme}/{value}: ink at {ratio:.2}:1");
             }
+        }
+    }
+}
+
+struct LegacyInspectorScene;
+
+impl UiReflect for LegacyInspectorScene {
+    fn schema(&self) -> Cow<'static, UiSchema> {
+        Cow::Owned(fret_schema!("Scene Object";
+            "name" => "Name", FieldKind::String, read_only = true;
+            "x" => "X", FieldKind::Float { min: None, max: None, drag_speed: 0.012 }, category = "Transform";
+            "y" => "Y", FieldKind::Float { min: None, max: None, drag_speed: 0.012 }, category = "Transform";
+            "z" => "Z", FieldKind::Float { min: None, max: None, drag_speed: 0.012 }, category = "Transform";
+            "size" => "Size", FieldKind::Float { min: None, max: None, drag_speed: 0.009 }, category = "Transform";
+            "visible" => "Visible", FieldKind::Bool, category = "Rendering";
+        ))
+    }
+
+    fn get_field(&self, path: &str) -> Option<UiValue> {
+        match path {
+            "x" => Some((-1.25).into()),
+            "y" => Some(0.2.into()),
+            "z" => Some(2.75.into()),
+            _ => InspectorScene.get_field(path),
+        }
+    }
+
+    fn set_field(&mut self, _: &str, _: UiValue) -> bool {
+        false
+    }
+}
+
+impl InspectorTargets for LegacyInspectorScene {
+    fn resolve(&self, target: TargetRef) -> Option<&dyn UiReflect> {
+        (target.document == DocumentId(1) && target.target == TargetId(1)).then_some(self)
+    }
+
+    fn resolve_mut(&mut self, target: TargetRef) -> Option<&mut dyn UiReflect> {
+        (target.document == DocumentId(1) && target.target == TargetId(1)).then_some(self)
+    }
+}
+
+#[test]
+fn legacy_inspector_projects_text_numeric_controls_and_a_checked_mark() {
+    #[cfg(feature = "registry-goldens")]
+    let mut gpu = pixels::renderer();
+    for theme in ["dark", "light"] {
+        let mut pack = Pack::read("studio");
+        pack.replace(
+            "legacy-inspector.fret",
+            format!(
+                r#"
+                @fret(1)
+
+                import "@fret-ui/studio/components/scrub_number.fret"
+                import "@fret-ui/studio/themes/{theme}.fret"
+                template Fixture {{ LegacyInspector() }}
+                template LegacyInspector {{
+                    state query: String = ""
+                    state rows: List<Value> = []
+                    reflection_inspector {{
+                        key: "legacy-inspector"
+                        width: 368px
+                        flex-direction: "column"
+                        bg: $(surface.panel)
+                        padding: 16px
+                        text_input @part(filter) {{ value <=> query; aria-label: "Filter properties" }}
+                        col @part(sections) {{
+                            gap: 4px
+                            for property in (rows) key (property.id) {{
+                                if (property.kind == "string") {{
+                                    text {{ key: "property_text"; value: property.editor }}
+                                }}
+                                if (property.kind == "float") {{
+                                    ScrubNumber(target: property.value, accessible_name: property.label, feedback: false)
+                                }}
+                                if (property.kind == "bool") {{
+                                    checkbox {{
+                                        value: property.value
+                                        box @part(trigger) {{
+                                            aria-label: property.label
+                                            width: 24px
+                                            height: 24px
+                                            icon {{
+                                                key: "legacy-checked-mark"
+                                                path: "M5 13l4 4L19 7"
+                                                width: 20px
+                                                height: 20px
+                                                stroke-width: 2
+                                                color: $(text.primary)
+                                            }}
+                                        }}
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+                "#,
+            ),
+        );
+        let mut tags = tags();
+        tags.retain(|tag| tag.tag != InspectorParts::TAG_SPEC.tag);
+        tags.push(InspectorParts::TAG_SPEC);
+        let mut ui = configure(
+            FretTester::mount(
+                pack.load("legacy-inspector.fret"),
+                "Fixture",
+                logical_size(),
+                &tags,
+            )
+            .unwrap(),
+        );
+        let inspector = keyed(&ui, "legacy-inspector");
+        let mut controller = InspectorController::default();
+        controller.set_selection(DocumentId(1), [TargetId(1)]);
+        controller.refresh(&LegacyInspectorScene);
+        ui.with_mount(|tree, store, _, mount| {
+            InspectorParts::attach(tree, store, mount, inspector)
+                .unwrap()
+                .publish(&mut controller, tree, store, mount)
+                .unwrap();
+        })
+        .unwrap();
+        settle(&mut ui);
+        assert_eq!(
+            ui.tree.kind(keyed(&ui, "property_text")),
+            Some(&NodeKind::Text("Sector 0001".into()))
+        );
+        let values = Finder::Role(SemanticsRole::SpinButton).find(&ui.snapshot());
+        assert_eq!(values.len(), 4, "{theme}");
+        for (index, value) in ["-1.25", "0.20", "2.75", "1.40"].into_iter().enumerate() {
+            let node = *values
+                .iter()
+                .find(|&&node| ui.tree.kind(node) == Some(&NodeKind::Text(value.into())))
+                .unwrap_or_else(|| panic!("{theme}: missing numeric value {value}"));
+            let marker = Color::from_srgb8(index as u8 + 1, 71, 237, 255);
+            set_text_ink(&mut ui, node, marker);
+            settle(&mut ui);
+            let glyphs = text_glyphs_with_clip(&ui)
+                .filter(|(ink, _, _)| *ink == marker)
+                .collect::<Vec<_>>();
+            assert_eq!(glyphs.len(), value.chars().count(), "{theme}/{value}");
+            let mut outlines = ScaleContext::new();
+            for (_, glyph, clip) in glyphs {
+                let clip = clip.unwrap_or_else(|| panic!("{theme}/{value}: missing text clip"));
+                assert!(contains_ink(clip, glyph_outline(&ui, &mut outlines, glyph)));
+            }
+        }
+        let visible = only(
+            &ui,
+            Finder::Label("Visible").and(Finder::Role(SemanticsRole::CheckBox)),
+        );
+        assert!(
+            ui.tree
+                .semantic_flags(visible)
+                .contains(SemanticsFlags::CHECKED)
+        );
+        #[cfg(feature = "registry-goldens")]
+        {
+            let painted = pixels::capture(&mut gpu, &ui);
+            let mark = keyed(&ui, "legacy-checked-mark");
+            set_text_ink(&mut ui, mark, Color::TRANSPARENT);
+            settle(&mut ui);
+            let blank = pixels::capture(&mut gpu, &ui);
+            let checkbox = visual(&ui, visible);
+            let ratio = pixels::changed_points(&painted, &blank)
+                .map(|([x, y], pixel, ground)| {
+                    assert!(checkbox.contains(x, y));
+                    pixels::contrast_ratio(pixel, ground)
+                })
+                .fold(0.0_f32, f32::max);
+            assert!(ratio >= 3.0, "{theme}: checkbox mark at {ratio:.2}:1");
         }
     }
 }
@@ -2052,7 +2248,7 @@ fn typed_password(password: &str) -> (FretTester, NodeId) {
     let mut ui = mount(
         "app",
         "light",
-        r#"PasswordInput(label: "Account password", description: "Required to unlock", on_submit: login_submit)"#,
+        r#"PasswordInput(label: "Account password", description: "Required to unlock", show_submit: true) { on submit => emit login_submit() }"#,
         DataStore::new(),
     );
     settle(&mut ui);
@@ -2116,6 +2312,7 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
     import "@fret-ui/app/themes/light.fret"
     template Fixture {
         box &canvas {
+            key: "canvas"
             width: 512px
             height: 384px
             bg: $(surface.base)
@@ -2403,7 +2600,7 @@ mod pixels {
         let mut picker = ColorPicker::new(Color::from_linear(1.0, 0.0, 0.0, 1.0)).unwrap();
         picker.set_plane(ColorPlane::Sv);
 
-        let plane = super::bounds(ui, "color_picker_sv_material");
+        let plane = super::bounds(ui, "color-picker-sv");
         let hue = super::bounds(ui, "color_picker_hue_material");
         let physical_center = |point: [f32; 2]| point.map(|v| ((v * SCALE).floor() + 0.5) / SCALE);
         let point = physical_center(super::center(plane));

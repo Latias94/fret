@@ -23,6 +23,12 @@ fn mount(store: DataStore, body: &str) -> FretTester {
 
         import "@fret-ui/app/index.fret"
         import "@fret-ui/app/themes/light.fret"
+        action password_submit() = "password.submit"
+        extern selected: String?
+        extern query: String
+        extern notes: String
+        extern dialog_open: Bool = "open"
+        extern readonly progress: Number?
         template Main {{
             {body}
         }}
@@ -129,13 +135,16 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
         box {
             flex-direction: "column"
             button &before {
+                key: "before"
                 value: "Before"
             }
-            RadioGroup(items: options, selected: selected, orientation: axis, label: "Quality")
+            RadioGroup(items: options, selected <=> selected, orientation: axis, label: "Quality")
             button &after {
+                key: "after"
                 value: "After"
             }
             box &pressed_color {
+                key: "pressed_color"
                 bg: $(accent.subtle)
             }
         }
@@ -233,12 +242,13 @@ fn password_enter_and_button_send_the_same_intent_with_public_label_and_error() 
     const SECRET: &str = "F6a-private-draft";
     let mut ui = mount(
         DataStore::new(),
-        r#"PasswordInput(label: "Preview password", error: "Password is required", on_submit: "password.submit")"#,
+        r#"PasswordInput(label: "Preview password", error: "Password is required", show_submit: true) { on submit => emit password_submit() }"#,
     );
     let input = one(&ui, Finder::Role(SemanticsRole::TextInput));
     let button = one(&ui, Finder::Key("password_submit"));
     let label = one(&ui, Finder::Key("field_label"));
     let error = one(&ui, Finder::Key("field_hint"));
+    let error_message = one(&ui, Finder::Key("field_error"));
     assert!(ui.tree.set_focus_in(ui.root(), input));
     assert!(ui.dispatch(InputEvent::TextCommit(SECRET.into())).consumed);
     assert!(ui.tree.set_text_selection_utf16(input, [0, SECRET.len()]));
@@ -248,7 +258,11 @@ fn password_enter_and_button_send_the_same_intent_with_public_label_and_error() 
     let editor = published(&update, &ui, input);
     assert_eq!(editor.role(), Role::PasswordInput);
     assert_eq!(editor.labelled_by(), [access_id(&ui, label)]);
-    assert_eq!(editor.described_by(), [access_id(&ui, error)]);
+    assert_eq!(
+        editor.described_by(),
+        [access_id(&ui, error), access_id(&ui, error_message)]
+    );
+    assert_eq!(published(&update, &ui, error_message).role(), Role::Alert);
     assert_eq!(
         published(&update, &ui, label).value(),
         Some("Preview password")
@@ -290,7 +304,7 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     let mut store = DataStore::new();
     let query = store.path("query");
     assert!(store.set(query, "png".into()));
-    let mut ui = mount(store, r#"SearchInput(query: query, match_count: 2)"#);
+    let mut ui = mount(store, r#"SearchInput(query <=> query, match_count: 2)"#);
     let input = one(&ui, Finder::Key("search_input"));
     let clear = one(&ui, Finder::Key("search_clear"));
     let count = one(&ui, Finder::Key("search_match_count"));
@@ -344,10 +358,11 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
     assert!(store.set(open, true.into()));
     let mut ui = mount(
         store,
-        r#"ConfirmDialog(open <=> open, title: "Clear notes?")"#,
+        r#"ConfirmDialog(open <=> dialog_open, title: "Clear notes?")"#,
     );
     settle(&mut ui);
     let panel = one(&ui, Finder::Key("dialog_panel"));
+    let controller = one(&ui, Finder::Key("confirm_dialog"));
     let cancel = one(&ui, Finder::Key("confirm_dialog_cancel"));
     let update = project(&mut bridge(), &ui);
     let dialog = published(&update, &ui, panel);
@@ -356,7 +371,7 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
     assert_eq!(ui.tree.focused(), Some(cancel));
     ui.click(&Finder::Key("confirm_dialog_cancel"), true)
         .unwrap();
-    accept_write(&mut ui, cancel, open, false);
+    accept_write(&mut ui, controller, open, false);
     settle(&mut ui);
     assert_eq!(ui.store.get(open).and_then(UiValue::as_bool), Some(false));
     assert!(
@@ -377,8 +392,8 @@ fn progress_and_alerts_publish_numeric_values_and_explicit_live_priority() {
         box {
             flex-direction: "column"
             ProgressBar(label: "Export", value: progress)
-            Alert(title: "Export rejected", tone: "danger")
-            Alert(title: "Export queued", tone: "info")
+            Alert(title: "Export rejected", tone: danger)
+            Alert(title: "Export queued", tone: info)
         }
         "#,
     );
@@ -420,8 +435,9 @@ fn text_area_commits_on_blur_and_shows_a_ring_only_for_keyboard_focus() {
         r#"
         box {
             flex-direction: "column"
-            TextArea(value: notes, commit: "blur")
+            TextArea(value <=> notes, commit: "blur")
             button &after {
+                key: "after"
                 value: "After"
             }
         }

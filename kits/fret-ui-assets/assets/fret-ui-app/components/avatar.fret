@@ -27,12 +27,14 @@ export template Avatar {
     param size: Int = $(control.height)
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &avatar export @part(root) ...root {
+        key: "avatar"
         class: "app-avatar"
         role: "img"
         aria-label: label
         width: size
         height: size
         text &avatar_initials @part(initials) {
+            key: "avatar_initials"
             class: "app-avatar-initials"
             role: "box"
             value: initials

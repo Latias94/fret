@@ -212,6 +212,7 @@ export template WorkbenchColorPicker {
     state blue: String = ""
     state opacity: String = ""
     box &color_picker {
+        key: "color-picker"
         width: 100%
         min-width: 0px
         row &tint_anchor export @part(trigger) {
@@ -223,6 +224,7 @@ export template WorkbenchColorPicker {
                 }
             } else {
                 button &tint_swatch @part(trigger) {
+                    key: "tint-swatch"
                     class: "studio-hdr-swatch"
                     disabled: read_only
                     aria-label: mixed ? "Choose color for mixed selection" : label
@@ -245,6 +247,7 @@ export template WorkbenchColorPicker {
             }
         }
         hdr_color_picker &color_picker_panel @anchor-to(&tint_anchor) {
+            key: "color-picker-panel"
             class: "studio-hdr-popup"
             picker-view: picker_view
             picker-swatches: picker_swatches
@@ -253,7 +256,7 @@ export template WorkbenchColorPicker {
             layer: "popover"
             placement: "below-end"
             placement-size: "fit-available-main fit-available-cross"
-            open <=> popup_open
+            open: popup_open
             dismiss-on-escape: true
             dismiss-on-backdrop: true
             hide-when-detached: true
@@ -277,6 +280,7 @@ export template WorkbenchColorPicker {
                         chosen,
                         picker_view.plane_mode == 1
                     ) {
+                        key: "color-picker-okhsl"
                         value: "OKHSL"
                         class: "studio-hdr-button"
                         on click => emit editor_color_okhsl()
@@ -286,6 +290,7 @@ export template WorkbenchColorPicker {
                         flex-grow: 1
                     }
                     button &color_picker_close @part(close) {
+                        key: "color-picker-close"
                         value: "×"
                         class: "studio-hdr-button"
                         aria-label: "Close color picker"
@@ -293,6 +298,7 @@ export template WorkbenchColorPicker {
                     }
                 }
                 box &color_picker_sv @part(plane) {
+                    key: "color-picker-sv"
                     class: "studio-hdr-plane"
                     focusable: true
                     aria-label: "Color plane"
@@ -330,6 +336,7 @@ export template WorkbenchColorPicker {
                         focusable: true
                         aria-label: "Hue"
                         custom &color_picker_hue_material {
+                            key: "color_picker_hue_material"
                             @material(
                                 material,
                                 params: {
@@ -357,6 +364,7 @@ export template WorkbenchColorPicker {
                         width: 14px
                     }
                     box &color_picker_alpha @part(alpha-track) {
+                        key: "color-picker-alpha"
                         class: "studio-hdr-track"
                         focusable: true
                         aria-label: "Opacity"
@@ -397,6 +405,7 @@ export template WorkbenchColorPicker {
                         }
                     }
                     text_input &color_picker_ev @part(exposure-number) {
+                        key: "color-picker-ev"
                         class: "studio-inspector-input studio-hdr-text"
                         width: 62px
                         aria-label: "Exposure in stops"

@@ -32,8 +32,10 @@ import "@fret-ui/app/components/popover.fret"
 import "@fret-ui/app/components/tooltip.fret"
 import "@fret-ui/app/components/toast.fret"
 import "@fret-ui/app/components/progress.fret"
-import "@fret-ui/studio/themes/dark.fret" as studio
 import "@fret-ui/studio/components/color_picker_popover.fret" as studio
+theme dark @theme(palette: "dark") {
+    import "@fret-ui/studio/themes/dark.fret" as studio
+}
 "#;
 
 fn mount(content: &str, official: bool) -> FretTester {
@@ -56,6 +58,7 @@ fn mount(content: &str, official: bool) -> FretTester {
                 flex-direction: "column"
                 gap: 4px
                 button &outside {{
+                    key: "outside"
                     value: "Outside"
                     width: 100px
                     height: 24px
@@ -80,14 +83,16 @@ fn mount(content: &str, official: bool) -> FretTester {
     else {
         panic!("fixture must resolve");
     };
-    let mut ui = FretTester::mount_with_store(
-        blueprint,
-        "Main",
-        (520.0, 400.0),
+    let tags = [
         CONTROL_TAGS,
-        DataStore::new(),
-    )
-    .unwrap();
+        &[fret_inspector::color::ColorPickerParts::tag(
+            "hdr_color_picker",
+        )],
+    ]
+    .concat();
+    let mut ui =
+        FretTester::mount_with_store(blueprint, "Main", (520.0, 400.0), &tags, DataStore::new())
+            .unwrap();
     pump(&mut ui, 0);
     ui
 }
@@ -213,7 +218,7 @@ impl Overlay {
             Self::Popover => "popover",
             Self::Tooltip => "tooltip",
             Self::HoverCard => "hover_card",
-            Self::ColorPicker => "color_picker",
+            Self::ColorPicker => "color-picker",
         }
     }
 
@@ -228,14 +233,14 @@ impl Overlay {
     fn source(self, official: bool) -> String {
         if official {
             return match self {
-                Self::Dialog => r#"Dialog(open: shown, title: "Context")"#,
-                Self::Alert => r#"ConfirmDialog(open: shown, title: "Keep this project?")"#,
-                Self::Sheet => r#"Sheet(open: shown, swipe: true)"#,
-                Self::Drawer => r#"Drawer(open: shown)"#,
-                Self::Popover => r#"Popover(open: shown)"#,
+                Self::Dialog => r#"Dialog(open <=> shown, title: "Context")"#,
+                Self::Alert => r#"ConfirmDialog(open <=> shown, title: "Keep this project?", description: "A description")"#,
+                Self::Sheet => r#"Sheet(open <=> shown, swipe: true)"#,
+                Self::Drawer => r#"Drawer(open <=> shown)"#,
+                Self::Popover => r#"Popover(open <=> shown)"#,
                 Self::Tooltip => r#"Tooltip(trigger_label: "Help", message: "A description")"#,
                 Self::HoverCard => r#"HoverCard(title: "Context")"#,
-                Self::ColorPicker => r#"studio::ColorPickerPopover(open: shown)"#,
+                Self::ColorPicker => r#"studio::ColorPickerPopover(open <=> shown)"#,
             }
             .into();
         }
@@ -271,7 +276,8 @@ impl Overlay {
         };
         format!(
             r##"
-            {tag} &{} {{
+            {tag} &{handle} {{
+                key: "{key}"
                 {open}
                 box {{
                     button @part(trigger) {{
@@ -300,7 +306,8 @@ impl Overlay {
                 }}
             }}
             "##,
-            self.key()
+            handle = tag,
+            key = self.key(),
         )
     }
 }
@@ -381,15 +388,19 @@ fn callback_popover_uses_the_same_trigger_and_dismissal_contract() {
     for dismiss in [KeyCode::Escape, KeyCode::Tab, KeyCode::Enter] {
         let mut ui = mount(
             r#"
-            Popover(open: shown, on_open: "delegate_open", on_dismiss: "dismissed") {
+            Popover(open: shown, request_open: true, request_dismiss: true) {
+                on open => emit delegate_open()
+                on dismiss => emit dismissed()
                 slot body {
                     button &inside {
+                        key: "inside"
                         value: "Inside"
                         autofocus: true
                     }
                 }
             }
             button &next {
+                key: "next"
                 value: "Next"
                 width: 100px
                 height: 24px
@@ -448,11 +459,11 @@ fn callback_popover_uses_the_same_trigger_and_dismissal_contract() {
 #[test]
 fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
     for (component, controller_key) in [
-        ("Dialog(open: shown)", "dialog"),
-        ("ConfirmDialog(open: shown)", "confirm_dialog"),
-        ("Popover(open: shown)", "popover"),
+        ("Dialog(open <=> shown)", "dialog"),
+        ("ConfirmDialog(open <=> shown)", "confirm_dialog"),
+        ("Popover(open <=> shown)", "popover"),
         (r#"Tooltip(message: "Helpful")"#, "tooltip"),
-        ("studio::ColorPickerPopover(open: shown)", "color_picker"),
+        ("studio::ColorPickerPopover(open <=> shown)", "color-picker"),
     ] {
         let mut ui = mount(
             &format!(
@@ -460,10 +471,12 @@ fn migrated_trigger_slots_accept_siblings_and_conditional_roots() {
                 {component} {{
                     slot trigger {{
                         button &first {{
+                            key: "first"
                             value: "First"
                         }}
                         if (extra) {{
                             button &second {{
+                                key: "second"
                                 value: "Second"
                             }}
                         }}
@@ -501,6 +514,7 @@ fn stationary_scroll_anchor_does_not_keep_frames_running() {
     let mut ui = mount(
         r#"
         scroll_view &scroller {
+            key: "scroller"
             width: 280px
             height: 120px
             box {
@@ -511,7 +525,7 @@ fn stationary_scroll_anchor_does_not_keep_frames_running() {
                     height: 40px
                     flex-shrink: 0
                 }
-                Popover(open: shown)
+                Popover(open <=> shown)
             }
         }
         "#,
@@ -533,8 +547,9 @@ fn empty_tooltip_keeps_the_custom_trigger_parameter() {
             &format!(
                 r#"
                 Tooltip(message: "{message}") {{
-                    slot trigger {{
+                    slot trigger(tooltip_text) {{
                         button &custom {{
+                            key: "custom"
                             label: f"Help: {{tooltip_text}}!"
                         }}
                     }}
@@ -564,12 +579,21 @@ fn empty_tooltip_keeps_the_custom_trigger_parameter() {
 #[test]
 fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
     for (source, id) in [
-        (r#"Dialog(open: shown, role: "alertdialog")"#, "dialog"),
         (
             r#"
-            ConfirmDialog(open: shown) {
+            Dialog(open <=> shown, role: "alertdialog") {
+                style (::part(panel)) { opacity: 0.5 }
+            }
+            "#,
+            "dialog",
+        ),
+        (
+            r#"
+            ConfirmDialog(open <=> shown) {
+                style (::part(panel)) { opacity: 0.5 }
                 slot footer {
                     button &custom {
+                        key: "custom"
                         value: "Custom action"
                     }
                 }
@@ -586,12 +610,12 @@ fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
             ui.tree.semantic_node(content).unwrap().role,
             fret_core::semantics::SemanticsRole::AlertDialog
         );
-        let mounted = ui.mounted().unwrap();
         assert!(
-            ui.tree
-                .children(content)
-                .iter()
-                .any(|&node| mounted.part(node) == Some("panel"))
+            ui.tree.children(content).iter().any(|&node| ui
+                .tree
+                .style(node)
+                .is_some_and(|style| style.opacity == 0.5)),
+            "{id} must expose its panel child for instance styling"
         );
         if id == "confirm_dialog" {
             find(&ui, "custom");
@@ -615,6 +639,7 @@ fn modal_alert_role_and_confirm_footer_replacement_remain_public() {
 fn expanded_cards_have_distinct_rects_and_urgent_events_have_no_slot_dependency() {
     let raw = r#"
     toast_viewport &toast_viewport {
+        key: "toast_viewport"
         flex-direction: "column"
         gap: 3px
         box {
@@ -833,6 +858,7 @@ fn collapsed_toast_dismiss_promotes_focus_and_reserves_the_exit_row() {
 fn normalized_meter_values_match_the_live_consumer_in_both_skins() {
     let raw = r##"
     meter &meter {
+        key: "meter"
         min: 0
         max: maximum
         value: level
@@ -910,14 +936,15 @@ enum UiOp {
 fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
     let source = if official {
         r#"
-        Dialog(open: shown)
+        Dialog(open <=> shown)
         ToastViewport()
         Meter(value: level, max: maximum)
         "#
     } else {
         r#"
         dialog &dialog {
-            open: shown
+            key: "dialog"
+            open <=> shown
             box {
                 box @part(content) {
                     width: 160px
@@ -929,6 +956,7 @@ fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
             }
         }
         toast_viewport &toast_viewport {
+            key: "toast_viewport"
             box {
                 button @part(trigger) {
                     value: "Expand"
@@ -949,6 +977,7 @@ fn replay_ops(official: bool, ops: &[UiOp]) -> Result<(), &'static str> {
             }
         }
         meter &meter {
+            key: "meter"
             value: level
             max: maximum
             box {

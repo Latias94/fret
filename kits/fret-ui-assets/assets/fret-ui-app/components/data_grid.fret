@@ -101,6 +101,7 @@ export template DataGrid {
     param empty_label: String = "No items"
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     col &data_grid export @part(root) ...root {
+        key: "data_grid"
         class: "app-data-grid"
         if (has_slot("header")) {
             row &data_grid_header @part(header) {
@@ -117,6 +118,7 @@ export template DataGrid {
         box &data_grid_inset {
             class: "app-data-grid-inset"
             data_grid &data_grid_viewport @part(viewport) {
+                key: "data_grid_viewport"
                 class: "app-data-grid-viewport"
                 aria-label: label
                 focusable: true

@@ -88,7 +88,7 @@ export template SegmentedControl {
             value <=>? selected
             on change(value) => emit self::change(value)
             disabled: disabled
-            box &segment_track @part(strip) {
+            box &segment_track {
                 class: "app-segments-track"
                 for item in (items) key (item.id) {
                     box &segment @part(item) {
@@ -97,7 +97,8 @@ export template SegmentedControl {
                         item-key: item.id
                         disabled: item.disabled == true
                         labelled-by: "#segment_caption"
-                        text &segment_caption @part(label) {
+                        text &segment_caption {
+                            key: "segment_caption"
                             class: "app-segments-caption"
                             value: item.label
                         }

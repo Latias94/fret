@@ -82,14 +82,17 @@ export template TextArea {
         class: "app-text-area-field"
         disabled: disabled
         text &text_area_label @part(label) {
+            key: "text_area_label"
             class: "app-text-area-label"
             value: label
         }
         col &text_area_frame export @part(frame) @part(frame) @class(invalid, invalid || error != "") {
+            key: "text_area_frame"
             class: "app-text-area-frame"
             height: height
             ScrollArea &text_area_scroll(label: label, visibility: "hover", overscroll: "auto") {
                 text_area &text_area export @part(input) @part(input) {
+                    key: "text_area"
                     class: "app-text-area-editor"
                     labelled-by: "#text_area_label"
                     described-by: "#text_area_hint"
@@ -103,6 +106,7 @@ export template TextArea {
         }
         if (description != "" || error != "") {
             text &text_area_hint @part(description) @class(error, error != "") {
+                key: "text_area_hint"
                 class: "app-text-area-hint"
                 value: error == "" ? description : error
             }

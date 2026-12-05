@@ -62,6 +62,12 @@ impl Localizer for MessageKeys {
 
 #[test]
 fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text() {
+    super::with_app_gallery_stack(
+        app_gallery_fits_its_three_viewports_with_expanded_rtl_text_fixture,
+    );
+}
+
+fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text_fixture() {
     for size in [(1220.0, 860.0), (960.0, 720.0), (720.0, 640.0)] {
         let mut store = gallery_data();
         store.set_localizer(Some(Box::new(PseudoLocalizer::new(
@@ -97,6 +103,9 @@ fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text() {
                 .into_iter()
                 .map(|anomaly| {
                     let node = snapshot.nodes.iter().find(|node| node.id == anomaly.node);
+                    let source = ui.mounted().and_then(|mount| {
+                        Some((mount.tag(anomaly.node)?, mount.source_span(anomaly.node)?))
+                    });
                     let ancestry: Vec<_> =
                         std::iter::successors(Some(anomaly.node), |&node| ui.tree.parent(node))
                             .take(5)
@@ -108,6 +117,7 @@ fn app_gallery_fits_its_three_viewports_with_expanded_rtl_text() {
                         ancestry,
                         node.and_then(|node| node.semantics.label.as_deref()),
                         anomaly.kind,
+                        source,
                     )
                 })
                 .collect();
@@ -203,6 +213,13 @@ fn app_modal_samples_entrance_reversal_and_reduced_motion() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
+    super::with_app_gallery_stack(
+        app_gallery_keyboard_switches_sections_and_projects_modal_focus_fixture,
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn app_gallery_keyboard_switches_sections_and_projects_modal_focus_fixture() {
     use accesskit_consumer::Tree;
     use fret_a11y::accesskit::{Role, Toggled};
     use fret_core::{InputEvent, KeyCode, KeyStroke, NavDirection};
@@ -210,7 +227,7 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
     let mut ui = mount_gallery((1220.0, 860.0), gallery_data());
     ui.pump(Duration::ZERO).unwrap();
     let selected = mounted_path(&ui, "gallery_tab");
-    let segment = Finder::Key("segment").within(Finder::Key("gallery_toolbar"));
+    let segment = Finder::Key("segment").within(Finder::Label("Gallery section"));
     let [workspace, craft, data] = segment.find(&ui.snapshot()).try_into().unwrap();
     let root = ui.root();
     assert!(ui.tree.set_focus_in(root, workspace));
@@ -273,12 +290,18 @@ fn app_gallery_keyboard_switches_sections_and_projects_modal_focus() {
     super::key(&mut ui, KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(cancel));
     super::key(&mut ui, KeyCode::Escape);
-    // Gallery's host accepts the request and settles the authored open binding.
-    let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
-    for attempt in attempts {
-        assert_eq!(attempt.root, panel);
-        assert!(ui.tree.resolve_dismiss_attempt(attempt, true));
-    }
+    let [attempt] = ui.tree.drain_dismiss_attempts().collect::<Vec<_>>()[..] else {
+        panic!("expected one dismissal request from Escape");
+    };
+    assert_eq!(attempt.root, panel);
+    assert_eq!(attempt.surface, root);
+    assert_eq!(attempt.reason, fret_core::behaviors::DismissReason::Escape);
+    assert!(
+        ui.tree
+            .surface_layers(root)
+            .any(|layer| layer.root == panel)
+    );
+    assert!(ui.tree.resolve_dismiss_attempt(attempt, true));
     ui.pump(Duration::from_millis(200)).unwrap();
     assert_eq!(ui.tree.focused(), Some(trigger));
     assert_eq!(ui.tree.surface_layers(root).count(), 0);

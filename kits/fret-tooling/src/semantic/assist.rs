@@ -165,21 +165,17 @@ fn handle_owner(
 }
 
 fn part_owner(node: &SyntaxNode, catalog: &DescriptorCatalog, scope: &TagScope) -> Option<String> {
-    let mut owners = std::iter::successors(node.parent(), |parent| parent.parent())
+    let target = node.parent()?;
+    std::iter::successors(target.parent(), |parent| parent.parent())
         .filter(|parent| parent.kind() == K::Node)
-        .filter_map(name);
-    let tagged_node = owners.next()?;
-    let is_control = |name: &str| {
-        scope
-            .resolve(catalog, name)
-            .ok()
-            .flatten()
-            .is_some_and(|tag| !tag.parts.is_empty())
-    };
-    owners.find(|owner| is_control(owner)).or_else(|| {
-        let part = key(&child(node, K::DirectivePayload)?)?;
-        (trimmed(&part).0 != "root" && is_control(&tagged_node)).then_some(tagged_node)
-    })
+        .filter_map(name)
+        .find(|owner| {
+            scope
+                .resolve(catalog, owner)
+                .ok()
+                .flatten()
+                .is_some_and(|tag| !tag.parts.is_empty())
+        })
 }
 
 impl DocumentIndex {

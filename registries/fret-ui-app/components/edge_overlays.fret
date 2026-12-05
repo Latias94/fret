@@ -62,11 +62,13 @@ template EdgePanel {
             }
         }
         text &edge_title @part(title) {
+            key: "edge_title"
             class: "app-overlay-title"
             value: title
         }
         if (description != "") {
             text &edge_description @part(description) {
+                key: "edge_description"
                 class: "app-overlay-description"
                 value: description
             }
@@ -79,9 +81,7 @@ template EdgePanel {
         box &edge_footer {
             class: "app-edge-footer"
             button &edge_close @part(close) {
-                class: "app-button app-button-text"
-                data-button-variant: "outline"
-                data-button-size: "md"
+                class: "app-button app-button-text app-button-variant-outline app-button-size-md"
                 label: close_label
             }
         }
@@ -98,6 +98,7 @@ export template Sheet {
     param swipe: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     sheet &sheet ...root {
+        key: "sheet"
         side: side
         swipe: swipe
         open <=>? open
@@ -108,9 +109,7 @@ export template Sheet {
             aria-label: trigger_label
             slot trigger {
                 button {
-                    class: "app-button app-button-text"
-                    data-button-variant: "outline"
-                    data-button-size: "sm"
+                    class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
                     label: trigger_label
                 }
             }
@@ -137,6 +136,7 @@ export template Drawer {
     param side: String = "bottom"
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     drawer &drawer ...root {
+        key: "drawer"
         side: side
         open <=>? open
         on open-change => emit self::open_change()
@@ -146,9 +146,7 @@ export template Drawer {
             aria-label: trigger_label
             slot trigger {
                 button {
-                    class: "app-button app-button-text"
-                    data-button-variant: "outline"
-                    data-button-size: "sm"
+                    class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
                     label: trigger_label
                 }
             }

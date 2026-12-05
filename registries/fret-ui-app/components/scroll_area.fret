@@ -1,5 +1,7 @@
 @fret(1)
 
+@style-facts { padding-size: String }
+
 style (.app-scroll-area) {
     width: 100%
     height: 100%
@@ -14,13 +16,13 @@ style (.app-scroll-area-viewport) {
     min-width: 0px
     min-height: 0px
 }
-style (.app-scroll-area-viewport[data-padding="xs"]) {
+style (.app-scroll-area-viewport[padding-size="xs"]) {
     padding: $(space.xs)
 }
-style (.app-scroll-area-viewport[data-padding="sm"]) {
+style (.app-scroll-area-viewport[padding-size="sm"]) {
     padding: $(space.sm)
 }
-style (.app-scroll-area-viewport[data-padding="md"]) {
+style (.app-scroll-area-viewport[padding-size="md"]) {
     padding: $(space.md)
 }
 style (.app-scroll-area-track) {
@@ -68,11 +70,11 @@ export template ScrollArea {
         class: "app-scroll-area"
         min-thumb-length: 18
         visibility: visibility
-        scroll_view &scroll_area_viewport export @part(viewport) @part(viewport) {
+        scroll_view &scroll_area_viewport export @part(viewport) @part(viewport) @fact(padding-size, content_padding) {
+            key: "scroll_area_viewport"
             class: "app-scroll-area-viewport"
             focusable: orientation == "both"
             scroll-axis: orientation
-            data-padding: content_padding
             overscroll-behavior: overscroll
             aria-label: label
             flex-direction: orientation == "horizontal" ?(reverse ? "row-reverse" : "row") :(reverse ? "column-reverse" : "column")
@@ -80,6 +82,7 @@ export template ScrollArea {
         }
         if (orientation != "horizontal") {
             box &scroll_area_track export @part(vertical-track) @part(vertical-track) {
+                key: "scroll_area_track"
                 class: "app-scroll-area-track vertical"
                 box &scroll_area_thumb export @part(vertical-thumb) @part(vertical-thumb) {
                     class: "app-scroll-area-thumb"
@@ -89,6 +92,7 @@ export template ScrollArea {
         }
         if (orientation != "vertical") {
             box &scroll_area_horizontal_track export @part(horizontal-track) @part(horizontal-track) {
+                key: "scroll_area_horizontal_track"
                 class: "app-scroll-area-track horizontal"
                 box &scroll_area_horizontal_thumb export @part(horizontal-thumb) @part(horizontal-thumb) {
                     class: "app-scroll-area-thumb"

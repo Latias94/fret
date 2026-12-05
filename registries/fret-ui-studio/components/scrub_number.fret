@@ -167,6 +167,7 @@ export template ScrubNumber {
     param compact: Bool = false
     param joined: Bool = false
     param disabled: Bool = false
+    param read_only: Bool = false
     param accessible_name: String = "Value"
     param label_ref: NodeRef? = null
     param reason_ref: NodeRef? = null
@@ -179,10 +180,11 @@ export template ScrubNumber {
     param feedback: Bool = true
     param grow: Number = 0
     forward root: Props<Layout, Paint, A11y>
-    drag_number &scrub @part(scrub) ...root {
+    drag_number &scrub ...root {
         class: "studio-scrub-number"
         value <=>? target
         disabled: disabled
+        read-only: read_only
         flex-grow: grow
         focusable: false
         hide-scrub-cursor: true
@@ -192,10 +194,12 @@ export template ScrubNumber {
         precision: precision
         drag-speed: drag_speed
         unit: unit
-        box &frame @part(frame) @class(joined, joined) @class(standalone, !joined) {
+        box &frame @class(joined, joined) @class(standalone, !joined) {
+            key: "frame"
             class: "studio-scrub-frame"
             if (min != null && max != null) {
                 box &fill @part(fill) {
+                    key: "fill"
                     class: "studio-scrub-fill"
                 }
             }
@@ -212,6 +216,7 @@ export template ScrubNumber {
                 }
             }
             text_input &input @part(input) export @part(input) @class(compact, compact) @class(joined, joined) {
+                key: "input"
                 class: "studio-scrub-input"
                 aria-label: accessible_name
                 placeholder: target == null ? "—" : ""

@@ -59,10 +59,12 @@ export template CanvasEditors {
         col {
             class: "studio-canvas-section"
             text &curve_title {
+                key: "curve_title"
                 class: "studio-canvas-title"
                 value: "Curve"
             }
             viewport &curve_plot export @part(curve) {
+                key: "curve-plot"
                 class: "studio-canvas-plot"
                 interactive: true
                 focusable: true
@@ -72,10 +74,12 @@ export template CanvasEditors {
         col {
             class: "studio-canvas-section"
             text &gradient_title {
+                key: "gradient_title"
                 class: "studio-canvas-title"
                 value: "Gradient"
             }
             viewport &gradient_ramp export @part(gradient) {
+                key: "gradient-ramp"
                 class: "studio-canvas-plot studio-gradient-ramp"
                 interactive: true
                 focusable: true

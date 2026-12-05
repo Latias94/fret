@@ -98,6 +98,7 @@ export template PreviewInspector {
     state open: Bool = false
     state feedback: String = ""
     asset_picker &preview_inspector {
+        key: "preview-inspector"
         model: inventory
         width: 100%
         min-width: 0px
@@ -122,13 +123,14 @@ export template PreviewInspector {
                         }
                     }
                     box &asset_picker_panel @anchor-to(&asset_field) {
+                        key: "asset-picker-panel"
                         class: "studio-reference-panel"
                         role: "dialog"
                         aria-label: "Choose a mesh"
                         layer: "popover"
                         placement: "below-start"
                         placement-size: "fit-available-main fit-available-cross"
-                        open <=> open
+                        open: open
                         dismiss-on-escape: true
                         dismiss-on-backdrop: true
                         on dismiss => emit editor_preview_asset_dismissed()
@@ -176,6 +178,7 @@ export template PreviewInspector {
                             }
                         }
                         tree_view &asset_picker_results @part(results) {
+                            key: "asset_picker_results"
                             width: 100%
                             height: 88px
                             row-height: $(density.row)

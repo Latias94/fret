@@ -167,18 +167,20 @@ export template DockTabBar {
     param inout active: RowKey?
     event close(TabCloseRequest)
     forward root: Props<Layout, Paint, A11y>
-    tabs &tabs @part(tabs) ...root {
+    tabs &tabs ...root {
+        key: "tabs"
         class: "studio-dock-tab-bar"
         value <=>? active
         on close(request) => emit self::close(request)
         selection-fallback: "recent"
-        box &dock_line @part(bar) {
+        box &dock_line {
             class: "studio-dock-line"
             row &strip @part(strip) export @part(strip) {
                 class: "studio-dock-strip"
                 aria-label: label
                 for tab in (tabs) key (tab.id) {
                     box &tab @part(tab) {
+                        key: "tab"
                         class: "studio-dock-tab"
                         dirty: tab.dirty == true
                         item-key: tab.id
@@ -186,7 +188,7 @@ export template DockTabBar {
                         focusable: true
                         closable: tab.closable == true
                         disabled: tab.disabled == true
-                        text &tab_label @part(label) {
+                        text &tab_label {
                             class: "studio-dock-label"
                             value: tab.label
                             pointer-filter: "ignore-tree"
@@ -198,6 +200,7 @@ export template DockTabBar {
                                 hover,
                                 focus-within
                             ) {
+                                key: "dirty"
                                 class: "studio-dock-dot"
                                 item-key: tab.id
                                 position: "absolute"
@@ -205,6 +208,7 @@ export template DockTabBar {
                                 inset-top: 9px
                             }
                             button &close @part(close) @visual-from(&tab, hover, focus-within) {
+                                key: "close"
                                 class: "studio-dock-close"
                                 item-key: tab.id
                                 label: "×"

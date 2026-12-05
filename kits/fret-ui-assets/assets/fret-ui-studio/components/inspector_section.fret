@@ -92,9 +92,11 @@ export template InspectorSection {
         default-open: default_expanded
         atomic-change: provided(expanded)
         reveal-duration: ($(env.reduced-motion) == true) ? 0ms : reveal_duration
-        box &header @part(toggle) {
+        box &header {
+            key: "header"
             class: "studio-panel-header"
             box &toggle @part(trigger) {
+                key: "toggle"
                 class: "studio-inspector-disclosure"
                 aria-label: label
                 @cue(click, "@fret-ui/studio/cues/click", haptic: "light")
@@ -104,6 +106,7 @@ export template InspectorSection {
                     flex-shrink: 0
                     pointer-filter: "ignore-tree"
                     icon &collapsed_chevron @visual-from(&toggle, open) {
+                        key: "collapsed_chevron"
                         path: $(icons::icon.chevron-right)
                         class: "studio-inspector-chevron collapsed"
                         width: 16px
@@ -115,6 +118,7 @@ export template InspectorSection {
                         pointer-filter: "ignore-tree"
                     }
                     icon &expanded_chevron @visual-from(&toggle, open) {
+                        key: "expanded_chevron"
                         path: $(icons::icon.chevron-down)
                         class: "studio-inspector-chevron expanded"
                         position: "absolute"
@@ -129,7 +133,8 @@ export template InspectorSection {
                         pointer-filter: "ignore-tree"
                     }
                 }
-                text &title @part(title) {
+                text &title {
+                    key: "title"
                     class: "studio-panel-title studio-inspector-label"
                     value: label
                     pointer-filter: "ignore-tree"
@@ -138,7 +143,9 @@ export template InspectorSection {
             slot tools
         }
         col &body_content @part(content) export @part(content) {
-            col &body @part(body) {
+            key: "body_content"
+            col &body {
+                key: "body"
                 class: "studio-inspector-body"
                 slot default
             }

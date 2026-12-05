@@ -1,5 +1,12 @@
 @fret(1)
 
+// An attached overlay borrows its trigger's geometry and needs no in-flow box.
+export style (.app-attached-overlay) {
+    position: "absolute"
+    width: 0px
+    height: 0px
+    pointer-filter: "ignore-self"
+}
 export style (.app-overlay-surface) {
     flex-direction: "column"
     gap: $(space.md)

@@ -114,6 +114,7 @@ export template Tabs {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     if (len(items) > 0 || has_slot("tabs")) {
         tabs &tabs @part(root) ...root {
+            key: "tabs"
             class: "app-tabs"
             activation: activation
             orientation: orientation
@@ -121,16 +122,19 @@ export template Tabs {
             value <=>? selected
             indicator-duration: indicator_duration
             box &tabs_list @part(strip) {
+                key: "tabs_list"
                 class: "app-tabs-list"
                 aria-label: label
                 slot tabs {
                     for tab in (items) key (tab.id) {
                         box &tab @part(tab) {
+                            key: "tab"
                             class: "app-tab"
                             item-key: tab.id
                             labelled-by: "#tab_label"
                             disabled: tab.disabled == true
-                            text &tab_label @part(label) {
+                            text &tab_label {
+                                key: "tab_label"
                                 class: "app-tab-label"
                                 value: tab.label
                                 pointer-filter: "ignore-tree"

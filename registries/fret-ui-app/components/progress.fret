@@ -105,6 +105,7 @@ export template ProgressBar {
         progress.percent: f"{clamp(value ?? 0, 0, 100):.0}%"
     }
     box &progress_bar export @part(root) ...root {
+        key: "progress_bar"
         class: "app-progress"
         role: "progressbar"
         aria-valuenow: value
@@ -182,6 +183,7 @@ export template Meter {
     param value_text: String? = null
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     meter &meter @part(root) ...root {
+        key: "meter"
         class: "app-progress"
         labelled-by: "#meter_label"
         value: value
@@ -194,7 +196,8 @@ export template Meter {
         value-text: value_text
         box &meter_header {
             class: "app-progress-header"
-            text &meter_label @part(label) {
+            text &meter_label {
+                key: "meter_label"
                 class: "app-progress-label"
                 value: label
             }
@@ -205,7 +208,7 @@ export template Meter {
                 }
             }
         }
-        box &meter_track @part(track) {
+        box &meter_track {
             class: "app-progress-track"
             box &meter_fill @part(fill) {
                 class: "app-progress-fill app-meter-fill"

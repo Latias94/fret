@@ -176,7 +176,9 @@ const TREE_SKINS: [(&str, &str, &str); 2] = [
         import "@fret-ui/studio/components/tree_outliner.fret"
         state selection: String = "scene"
         template Main {
-            TreeOutliner(width: 300, view_height: 120, selection_mode: "single", selection: selection)
+            TreeOutliner(view_height: 120, selection_mode: "single", selection <=> selection) {
+                root { width: 300px }
+            }
         }
         "#,
         "TreeOutlinerRow",
@@ -190,7 +192,9 @@ const TREE_SKINS: [(&str, &str, &str); 2] = [
         import "@fret-ui/studio/components/workbench_outliner.fret"
         state search: String = ""
         template Main {
-            WorkbenchOutliner(width: 300, query: search, height: 208)
+            WorkbenchOutliner(query <=> search) {
+                root { width: 300px; height: 208px }
+            }
         }
         "#,
         "WorkbenchOutlinerRow",
@@ -311,8 +315,11 @@ const TABLE_SKINS: [(&str, &str, &str, &str); 2] = [
 
         import "@fret-ui/app/themes/light.fret"
         import "@fret-ui/app/components/data_table.fret"
+        extern headings: List<DataTableColumn>
         template Main {
-            DataTable(width: 300, label: "Files", viewport_height: 90, columns: headings)
+            DataTable(label: "Files", viewport_height: 90, columns: headings) {
+                root { width: 300px }
+            }
         }
         "#,
         "data_table",
@@ -325,6 +332,7 @@ const TABLE_SKINS: [(&str, &str, &str, &str); 2] = [
 
         template Main {
             box &sheet {
+                key: "sheet"
                 role: "table"
                 aria-label: "Files"
                 width: 300px
@@ -335,11 +343,13 @@ const TABLE_SKINS: [(&str, &str, &str, &str); 2] = [
                     height: 24px
                 }
                 box &fixed_header @part(columns) {
+                    key: "fixed_header"
                     role: "row"
                     height: 26px
                     box {
                         role: "box"
                         box &name {
+                            key: "name"
                             role: "columnheader"
                             aria-label: "Name"
                             width: 100px
@@ -351,6 +361,7 @@ const TABLE_SKINS: [(&str, &str, &str, &str); 2] = [
                     box {
                         role: "box"
                         box &rank {
+                            key: "rank"
                             role: "columnheader"
                             aria-label: "Rank"
                             width: 100px
@@ -361,6 +372,7 @@ const TABLE_SKINS: [(&str, &str, &str, &str); 2] = [
                     }
                 }
                 data_table &body {
+                    key: "body"
                     role: "box"
                     height: 90px
                     row-height: 30
@@ -598,7 +610,8 @@ const GRID_SKINS: [(&str, &str); 2] = [
         import "@fret-ui/app/themes/light.fret"
         import "@fret-ui/app/components/data_grid.fret"
         template Main {
-            DataGrid(width: 300, viewport_height: 72, tile_width: 42, tile_height: 24) {
+            DataGrid(viewport_height: 72, tile_width: 42, tile_height: 24) {
+                root { width: 300px }
                 slot header {
                     text {
                         value: "Assets"
@@ -616,7 +629,9 @@ const GRID_SKINS: [(&str, &str); 2] = [
         import "@fret-ui/studio/themes/light.fret"
         import "@fret-ui/studio/components/asset_grid.fret"
         template Main {
-            AssetGrid(width: 300, view_height: 72, tile_width: 42, tile_height: 24)
+            AssetGrid(view_height: 72, tile_width: 42, tile_height: 24) {
+                root { width: 300px }
+            }
         }
         "#,
         "grid",

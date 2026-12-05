@@ -90,6 +90,7 @@ export template DialogBox {
             aria-label: f"{speaker}{speaker == "" ? "" : ": "}{line}"
         }
         text &dialog_line export @part(line) {
+            key: "dialog_line"
             class: "hud-dialog-line"
             value: line
             visible-ratio: ($(env.reduced-motion) == true) ? 1 : clamp(reveal_progress, 0, 1)
@@ -113,6 +114,7 @@ export template DialogBox {
             }
             if (show_cancel) {
                 button &dialog_cancel export @part(cancel) {
+                    key: "dialog_cancel"
                     class: "hud-dialog-action"
                     label: cancel_label
                     on click => emit self::cancel()

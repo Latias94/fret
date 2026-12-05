@@ -32,7 +32,8 @@ export template MenuBar {
     param menus: List<MenuItem> = []
     event select(RowKey)
     forward root: Props<Layout, Paint, A11y>
-    menu_bar &menu_bar @part(menu-bar) ...root {
+    menu_bar &menu_bar ...root {
+        key: "menu_bar"
         class: "studio-menu-bar"
         aria-label: label
         for menu in (menus) key (menu.id) {

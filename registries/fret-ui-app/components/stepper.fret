@@ -59,6 +59,7 @@ export template Stepper {
     event request_step(RowKey)
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &stepper export @part(root) ...root {
+        key: "stepper"
         class: "app-stepper"
         role: "navigation"
         aria-label: label
@@ -96,6 +97,7 @@ export template Stepper {
                 }
                 if (step.completed == true) {
                     text &step_completed {
+                        key: "step_completed"
                         value: "Completed"
                         class: "app-stepper-number"
                         pointer-filter: "ignore-tree"

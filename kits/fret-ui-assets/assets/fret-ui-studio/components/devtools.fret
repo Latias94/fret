@@ -249,10 +249,12 @@ export template DevTools {
         box {
             class: "studio-devtools-tabs"
             box &devtools_tabs {
+                key: "devtools_tabs"
                 class: "studio-devtools-tablist"
                 role: "tablist"
                 aria-label: "DevTools"
                 button &devtools_tab_elements {
+                    key: "devtools-tab-elements"
                     class: "studio-devtools-button studio-devtools-tab"
                     role: "tab"
                     label: "Elements"
@@ -260,6 +262,7 @@ export template DevTools {
                     on click => emit fret_devtools_view("elements")
                 }
                 button &devtools_tab_cascade {
+                    key: "devtools-tab-cascade"
                     class: "studio-devtools-button studio-devtools-tab"
                     role: "tab"
                     label: "Cascade"
@@ -267,6 +270,7 @@ export template DevTools {
                     on click => emit fret_devtools_view("cascade")
                 }
                 button &devtools_tab_store {
+                    key: "devtools-tab-store"
                     class: "studio-devtools-button studio-devtools-tab"
                     role: "tab"
                     label: "Store"
@@ -274,6 +278,7 @@ export template DevTools {
                     on click => emit fret_devtools_view("store")
                 }
                 button &devtools_tab_events {
+                    key: "devtools-tab-events"
                     class: "studio-devtools-button studio-devtools-tab"
                     role: "tab"
                     label: "Events"
@@ -281,6 +286,7 @@ export template DevTools {
                     on click => emit fret_devtools_view("events")
                 }
                 button &devtools_tab_perf {
+                    key: "devtools-tab-perf"
                     class: "studio-devtools-button studio-devtools-tab"
                     role: "tab"
                     label: "Perf"
@@ -300,6 +306,7 @@ export template DevTools {
                     on click => emit fret_devtools_pick()
                 }
                 button &devtools_close {
+                    key: "devtools-close"
                     class: "studio-devtools-button"
                     label: "×"
                     aria-label: "Close DevTools"
@@ -603,6 +610,7 @@ export template DevTools {
                 role: "toolbar"
                 aria-label: "Event trace filters"
                 button &devtools_pause {
+                    key: "devtools-pause"
                     class: "studio-devtools-button"
                     label: events.paused == true ? "Resume" : "Pause"
                     selected: events.paused ?? false
@@ -621,6 +629,7 @@ export template DevTools {
                     on click => emit fret_devtools_filter_events("input")
                 }
                 button &devtools_filter_routing {
+                    key: "devtools-filter-routing"
                     class: "studio-devtools-button"
                     label: "Routing"
                     selected: events.filter == "routing"
@@ -646,6 +655,7 @@ export template DevTools {
                 }
             }
             text &devtools_event_count {
+                key: "devtools-event-count"
                 class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
                 value: f"{len(events.rows) ?? 0} events · {events.dropped ?? 0} dropped"
             }
@@ -667,7 +677,7 @@ export template DevTools {
                         }
                         text {
                             class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-fill"
-                            value: f"{event.detail.phase ?? event.category}  {event.detail.redacted ? "redacted" : event.detail.action_id ?? event.detail.path ?? event.detail.target ?? event.detail.source ?? ""}"
+                            value: f"{event.detail.phase ?? event.category}  {(event.detail.redacted ?? false) ? "redacted" : event.detail.action_id ?? event.detail.path ?? event.detail.target ?? event.detail.source ?? ""}"
                         }
                     }
                 }
@@ -740,6 +750,7 @@ export template DevToolsElement {
                 on click => emit fret_devtools_toggle_branch()
             }
             button &inspect_node {
+                key: "inspect-node"
                 class: "studio-devtools-button studio-devtools-tree-label studio-devtools-fill studio-devtools-mono"
                 height: 22px
                 label: label == "" ? "Inspect element" : label

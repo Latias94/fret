@@ -73,7 +73,7 @@ impl Kind {
             (Self::Combobox, true) => ("combobox_trigger", "combobox_search"),
             (Self::Autocomplete, true) => ("autocomplete_input", "autocomplete_input"),
             (Self::Palette, true) => ("command_palette_trigger", "command_palette_search"),
-            (Self::StudioPalette, true) => ("palette_open", "palette_query"),
+            (Self::StudioPalette, true) => ("palette-open", "palette-query"),
             (Self::Select, false) => ("launcher", "launcher"),
             (Self::Palette | Self::StudioPalette, false) => ("launcher", "search"),
             _ => ("search", "search"),
@@ -82,25 +82,49 @@ impl Kind {
 
     fn source(self, official: bool) -> String {
         if official && !matches!(self, Self::Listbox) {
-            let (package, template, params) = match self {
-                Self::Select => ("app", "Select", "items: options, value <=> selected"),
-                Self::Combobox => ("app", "Combobox", "items: options, value <=> selected"),
-                Self::Autocomplete => ("app", "Autocomplete", "items: options, value <=> selected"),
-                Self::Palette => ("app", "CommandPalette", ""),
+            let (package, module, template, params) = match self {
+                Self::Select => (
+                    "app",
+                    "select",
+                    "Select",
+                    "options: options, value <=> selected",
+                ),
+                Self::Combobox => (
+                    "app",
+                    "combobox",
+                    "Combobox",
+                    "items: options, value <=> selected",
+                ),
+                Self::Autocomplete => (
+                    "app",
+                    "combobox",
+                    "Autocomplete",
+                    "items: options, value <=> selected",
+                ),
+                Self::Palette => ("app", "command_palette", "CommandPalette", ""),
                 Self::StudioPalette => (
                     "studio",
+                    "command_palette",
                     "CommandPalette",
-                    "open: false, query <=> query, commands: null, on_open: null, on_close: null, on_select: null, on_submit: null",
+                    "open: false, query <=> query",
                 ),
                 Self::Listbox => unreachable!(),
+            };
+            let options = if matches!(self, Self::Select) {
+                r#"extern options: List<ChoiceItem> = "options""#
+            } else if matches!(self, Self::Combobox | Self::Autocomplete) {
+                r#"import "@fret-ui/app/components/select.fret"
+                extern options: List<ChoiceItem> = "options""#
+            } else {
+                ""
             };
             return format!(
                 r#"
                 @fret(1)
 
-                import "@fret-ui/{package}/index.fret" as official
+                import "@fret-ui/{package}/components/{module}.fret"
                 import "@fret-ui/{package}/themes/dark.fret"
-                extern options: List<Value> = "options"
+                {options}
                 template Main {{
                     state selected: String = ""
                     state query: String = ""
@@ -108,7 +132,7 @@ impl Kind {
                         flex-direction: "column"
                         width: 100%
                         height: 100%
-                        official::{template} &widget({params})
+                        {template} &widget({params})
                         button &after {{
                             key: "after"
                             value: "After"
@@ -413,7 +437,10 @@ fn replay(
                 .as_deref(),
             Some("Aster")
         );
-        assert!(ui.take_output().actions.is_empty());
+        assert!(
+            ui.take_output().actions.is_empty(),
+            "opening emitted a host action for {kind:?} official={official}"
+        );
     }
     for operation in operations {
         match operation {

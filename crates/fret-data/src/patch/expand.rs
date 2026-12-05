@@ -57,12 +57,16 @@ struct CompileScope<'a> {
     loops: SmallVec<[(&'a str, &'a Node); 2]>,
 }
 
-pub(crate) fn extract_manifest(source: &UiBlueprint) -> Result<BlueprintManifest> {
+pub(crate) fn extract_manifest(
+    source: &UiBlueprint,
+    tags: &[CustomTagSpec],
+) -> Result<BlueprintManifest> {
     let mut linked = source.clone();
-    let type_tables = crate::lowering::types::link(&mut linked, &[])?;
+    let type_tables = crate::lowering::types::link(&mut linked, tags)?;
     let source = &linked;
     let mut program = CompiledModule {
         type_tables,
+        custom_tags: tags.to_vec(),
         source: Arc::new(source.clone()),
         ..Default::default()
     };
@@ -757,14 +761,12 @@ impl CompiledModule {
                     check_reads(self, value, writes)?;
                     if let Some(access) = access {
                         let name = self.symbols.resolve(access.base).unwrap_or_default();
-                        let host = self.externs.contains_key(name);
+                        let lexical = scope.kinds.contains_key(path_head(name))
+                            || scope.locals.contains(&path_head(name));
+                        let host = !lexical && self.externs.contains_key(name);
                         let intent = op.tag == "write-intent";
                         op.span.ensure(
-                            (!host || intent)
-                                && (!intent
-                                    || host
-                                    || scope.kinds.contains_key(path_head(name))
-                                    || scope.locals.contains(&path_head(name))),
+                            (!host || intent) && (!intent || host || lexical),
                             "set requires a UI-local route and write_intent requires a host route",
                         )?;
                         if intent {
@@ -1991,7 +1993,10 @@ impl Expansion<'_> {
         } else {
             None
         };
-        let alternate_name = alternate.and_then(name);
+        let alternate_access = alternate.and_then(Expr::path_access);
+        let alternate_name = alternate_access
+            .and_then(|access| self.program.symbols.resolve(access.base))
+            .or_else(|| alternate.and_then(name));
         let selected = alternate.or(expression);
         if (omitted && alternate.is_none()
             || alternate_name
@@ -2026,13 +2031,20 @@ impl Expansion<'_> {
             selected
         };
         let value = self.bind_compiled(scope, entry, selected)?;
-        let writer = route.map(|route| route.path).or_else(|| {
-            alternate_name.filter(|name| scope.parameter_supply(name).is_none())?;
-            value.path_access().filter(|path| {
-                self.store.origin(path.base) == Some(PathOrigin::Local)
-                    && self.check_write(path.base, entry.span).is_ok()
+        let writer = route
+            .map(|route| PathAccess {
+                base: route.path.base,
+                channel: alternate_access
+                    .and_then(|access| access.channel)
+                    .or(route.path.channel),
             })
-        });
+            .or_else(|| {
+                alternate_name.filter(|name| scope.parameter_supply(name).is_none())?;
+                value.path_access().filter(|path| {
+                    self.store.origin(path.base) == Some(PathOrigin::Local)
+                        && self.check_write(path.base, entry.span).is_ok()
+                })
+            });
         let inherited = route.and_then(|route| route.policy);
         entry.span.ensure(
             explicit.zip(inherited).is_none_or(|(a, b)| a == b),

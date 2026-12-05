@@ -227,6 +227,7 @@ template StudioMenuCaption {
     param marked: Bool = false
     param submenu: Bool = false
     box &caption {
+        key: "caption"
         class: "studio-context-caption"
         pointer-filter: "ignore-tree"
         box {
@@ -234,6 +235,7 @@ template StudioMenuCaption {
             flex-shrink: 0
             if (item.icon != null) {
                 icon &icon @part(icon) {
+                    key: "icon"
                     path: item.icon
                     class: "studio-context-icon studio-context-ink"
                     width: 16px
@@ -245,12 +247,16 @@ template StudioMenuCaption {
             }
         }
         text &label @part(caption) {
+            key: "label"
             class: "studio-context-label studio-context-ink"
             value: item.label
         }
         if (indicator) {
             icon &checkmark @part(indicator) @class(marked, marked) {
-                path: item.kind == MenuEntryKind::radio ? "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10" : $(icons::icon.check)
+                path: match (item.kind) {
+                    radio => "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10",
+                    _ => $(icons::icon.check),
+                }
                 class: "studio-context-check studio-context-ink"
                 width: 14px
                 height: 14px
@@ -272,6 +278,7 @@ template StudioMenuCaption {
         }
         if (item.shortcut != null && item.shortcut != "") {
             text &shortcut @part(shortcut) {
+                key: "shortcut"
                 class: "studio-context-shortcut studio-context-ink"
                 value: item.shortcut
             }
@@ -312,14 +319,15 @@ template StudioMenuEntry {
     event select(RowKey)
     if (item.separator == true) {
         box &separator @part(separator) {
+            key: "separator"
             class: "studio-context-separator"
             role: "separator"
         }
-    } else if (item.kind == MenuEntryKind::radio) {
+    } else if (match (item.kind) { radio => true, _ => false }) {
         StudioMenuRadio &menu_radio(item: item) {
             on select(key) => emit self::select(key)
         }
-    } else if (item.kind == MenuEntryKind::checkbox || item.checked != null) {
+    } else if (match (item.kind) { checkbox => true, _ => item.checked != null }) {
         StudioMenuCheck &menu_check(item: item) {
             on select(key) => emit self::select(key)
         }
@@ -411,11 +419,13 @@ export template ContextMenu {
             menu-group: menu_group
             disabled: disabled
             button &menu_trigger @part(trigger) {
+                key: "menu_trigger"
                 class: "studio-menu-trigger"
                 aria-label: label
                 slot trigger
             }
             box &context_panel @part(content) {
+                key: "context_panel"
                 class: "studio-context-panel"
                 aria-label: label
                 on dismiss => emit self::dismiss()
@@ -426,18 +436,20 @@ export template ContextMenu {
                 }
             }
         }
-    } else if (open != null || point != null || anchor != null) {
+    } else if (provided(open) || point != null || anchor != null) {
         context_menu &context_menu @part(root) @anchor-to(anchor) ...root {
             open <=>? open
             placement-point: point
             on context-menu => emit self::open()
             if (has_slot("target")) {
                 box &context_target @part(trigger) {
+                    key: "context_target"
                     on context-menu => emit self::open()
                     slot target
                 }
             }
             box &context_panel @part(content) {
+                key: "context_panel"
                 class: "studio-context-panel"
                 aria-label: label
                 on dismiss => emit self::dismiss()
@@ -452,6 +464,7 @@ export template ContextMenu {
         context_menu &context_menu @part(root) ...root {
             open <=> context_open
             box &context_target @part(trigger) {
+                key: "context_target"
                 focusable: true
                 aria-label: label
                 on context-menu => {
@@ -465,6 +478,7 @@ export template ContextMenu {
                 }
             }
             box &context_panel @part(content) {
+                key: "context_panel"
                 class: "studio-context-panel"
                 aria-label: label
                 on dismiss => emit self::dismiss()

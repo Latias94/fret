@@ -88,12 +88,13 @@ export template Vec3Row {
             on copy => emit self::copy()
             slot control {
                 row &axes export @part(axes) {
+                    key: "axes"
                     class: "studio-vec3-axes"
                     ScrubNumber &scrub_x(
                         target <=>? (x ?? value[0]), label: "X", axis: "x",
                         indicator: $(axis.x.base), accessible_name: f"{label} X",
                         compact: true, joined: true, step: step, precision: precision,
-                        drag_speed: drag_speed, feedback: false, grow: 1,
+                        drag_speed: drag_speed, read_only: read_only, disabled: disabled, feedback: false, grow: 1,
                     ) {
                         root { width: 50px }
                     }
@@ -101,7 +102,7 @@ export template Vec3Row {
                         target <=>? (y ?? value[1]), label: "Y", axis: "y",
                         indicator: $(axis.y.base), accessible_name: f"{label} Y",
                         compact: true, joined: true, step: step, precision: precision,
-                        drag_speed: drag_speed, feedback: false, grow: 1,
+                        drag_speed: drag_speed, read_only: read_only, disabled: disabled, feedback: false, grow: 1,
                     ) {
                         root { width: 50px }
                     }
@@ -109,7 +110,7 @@ export template Vec3Row {
                         target <=>? (z ?? value[2]), label: "Z", axis: "z",
                         indicator: $(axis.z.base), accessible_name: f"{label} Z",
                         compact: true, joined: true, step: step, precision: precision,
-                        drag_speed: drag_speed, feedback: false, grow: 1,
+                        drag_speed: drag_speed, read_only: read_only, disabled: disabled, feedback: false, grow: 1,
                     ) {
                         root { width: 50px }
                     }

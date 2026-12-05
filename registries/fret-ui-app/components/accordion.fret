@@ -95,6 +95,7 @@ template AppAccordionFrame {
     param heading_level: Int
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     accordion &accordion_sections @part(root) ...root {
+        key: "accordion_sections"
         class: "app-accordion"
         value: expanded == false ? null : expanded
         on change(selection) => emit self::toggle(selection)
@@ -136,16 +137,19 @@ export template Accordion {
                                     labelled-by: "#accordion_title"
                                     disabled: section.disabled == true
                                     text &accordion_title @part(title) {
+                                        key: "accordion_title"
                                         class: "app-accordion-title"
                                         value: section.label
                                         pointer-filter: "ignore-tree"
                                     }
                                     box &accordion_mark @part(indicator) {
+                                        key: "accordion_mark"
                                         width: 16px
                                         height: 16px
                                         flex-shrink: 0
                                         pointer-filter: "ignore-tree"
                                         icon &accordion_glyph @visual-from(&accordion_toggle, open) {
+                                            key: "accordion_glyph"
                                             path: "m6 9 6 6 6-6"
                                             stroke-width: 2
                                             class: "app-accordion-icon app-accordion-collapsed"
@@ -192,6 +196,7 @@ export template Collapsible {
         open <=>? open
         reveal-duration: ($(env.reduced-motion) == true) ? 0 : reveal_duration
         box &trigger_anchor_1 @part(trigger) {
+            key: "collapsible_toggle"
             class: "app-accordion-toggle"
             aria-label: label
             slot trigger {
@@ -208,12 +213,12 @@ export template Collapsible {
                         height: 16px
                         flex-shrink: 0
                         pointer-filter: "ignore-tree"
-                        icon @visual-from(&collapsible_toggle, open) {
+                        icon @visual-from(&trigger_anchor_1, open) {
                             path: "m6 9 6 6 6-6"
                             stroke-width: 2
                             class: "app-accordion-icon app-accordion-collapsed"
                         }
-                        icon @visual-from(&collapsible_toggle, open) {
+                        icon @visual-from(&trigger_anchor_1, open) {
                             position: "absolute"
                             inset-start: 0px
                             inset-top: 0px
@@ -226,6 +231,7 @@ export template Collapsible {
             }
         }
         box &collapsible_body @part(content) {
+            key: "collapsible_body"
             class: "app-accordion-body"
             slot default
         }

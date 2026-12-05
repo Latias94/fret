@@ -379,7 +379,15 @@ accessors! {
 impl UiBlueprint {
     /// Describes the whole document, treating `Main` as an independent entry point.
     pub fn extract_manifest(&self) -> Parsed<BlueprintManifest> {
-        extract_manifest(self)
+        self.extract_manifest_with_tags(&[])
+    }
+
+    /// Describes the whole document using the types and event contracts from the supplied tags.
+    pub fn extract_manifest_with_tags(
+        &self,
+        tags: &[crate::patch::CustomTagSpec],
+    ) -> Parsed<BlueprintManifest> {
+        extract_manifest(self, tags).map_err(|error| self.attach_error_source(error))
     }
 }
 accessors! {

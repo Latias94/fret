@@ -5,7 +5,7 @@ use std::{collections::HashMap, fmt};
 use fret_base::BaseRuntime;
 use fret_core::{
     NodeId, NodeKind, UiTree,
-    layout::{AvailableSpace, Direction, LayoutDirection, Length},
+    layout::{AvailableSpace, Direction, Display, LayoutDirection, Length},
     semantics::{SemanticsFlags as Flags, SemanticsRole},
     text::{TextBoxTrim, TextContent, TextLayoutCache, TextOverflow},
 };
@@ -129,7 +129,7 @@ pub(super) fn collect_layout(
         let tag = mounted.tag(node);
         host_limits(report, tree, store, mounted, base, node, &location);
         let mut zero_axes = intentional_zero;
-        if inspect_geometry {
+        if inspect_geometry && style.display != Display::Contents {
             if let Some(rect) = rect.filter(|rect| valid_rect(*rect)) {
                 let local = tree.local_bounds(node).unwrap_or(rect);
                 let zero = [local.width == 0.0, local.height == 0.0];

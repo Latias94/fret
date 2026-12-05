@@ -147,6 +147,7 @@ export template Combobox {
                     value <=>? value
                     width: 100%
                     button &combobox_trigger @part(trigger) {
+                        key: "combobox_trigger"
                         class: "app-input-group app-combobox-trigger"
                         labelled-by: label_ref
                         if (value == null || value == "") {
@@ -157,7 +158,7 @@ export template Combobox {
                         }
                         for option in (items) key (option.id) {
                             if (option.id == value) {
-                                text &combobox_value @part(label) {
+                                text &combobox_value {
                                     class: "app-combobox-caption"
                                     value: option.label
                                 }
@@ -173,14 +174,17 @@ export template Combobox {
                         }
                     }
                     box &combobox_popup @part(content) {
+                        key: "combobox_popup"
                         class: "app-combobox-popup app-overlay-motion app-overlay-motion-anchored"
                         labelled-by: label_ref
                         text_input &combobox_search @part(input) {
+                            key: "combobox_search"
                             class: "app-combobox-search"
                             aria-label: search_label
                             placeholder: search_label
                         }
                         scroll_view &scroll_area_viewport {
+                            key: "scroll_area_viewport"
                             class: "app-combobox-results"
                             height: results_height
                             scroll-axis: "vertical"
@@ -209,6 +213,7 @@ export template Combobox {
                                 }
                             }
                             text &combobox_empty @part(empty) {
+                                key: "combobox_empty"
                                 class: "app-combobox-empty"
                                 role: "status"
                                 aria-live: "polite"
@@ -237,6 +242,7 @@ export template Autocomplete {
                 value <=>? value
                 width: 100%
                 text_input &autocomplete_input @part(input) {
+                    key: "autocomplete_input"
                     class: "app-input-group app-field-control"
                     labelled-by: label_ref
                     described-by: description_ref

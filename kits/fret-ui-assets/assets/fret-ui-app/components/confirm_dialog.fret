@@ -18,6 +18,7 @@ export template ConfirmDialog {
     param dismiss_on_backdrop: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     alert_dialog &confirm_dialog @part(root) ...root {
+        key: "confirm_dialog"
         class: "app-dialog"
         open <=>? open
         delegate-open: request_open
@@ -33,57 +34,51 @@ export template ConfirmDialog {
             }
         } else {
             button &confirm_dialog_open @part(trigger) {
-                class: "app-button app-button-text"
-                data-button-variant: "outline"
+                class: "app-button app-button-text app-button-variant-outline"
                 label: trigger_label
                 on click => emit self::open()
             }
         }
         box &dialog_panel @part(content) {
+            key: "dialog_panel"
             overscroll-behavior: "contain"
             class: "app-overlay-surface app-overlay-motion app-dialog-panel"
             width: min(416, $(env.vw) - 2 * $(space.lg))
             on dismiss => emit self::cancel()
             labelled-by: "#dialog_title"
             described-by: "#dialog_description"
-            col @part(panel) {
+            col export @part(panel) {
                 gap: $(space.md)
-                text &dialog_title @part(title) {
+                text &dialog_title {
+                    key: "dialog_title"
                     class: "app-overlay-title"
                     value: title
                 }
-                text &dialog_description @part(description) {
+                text &dialog_description {
+                    key: "dialog_description"
                     class: "app-overlay-description"
                     value: description == "" ? title : description
                 }
                 slot body
-                box &dialog_footer @part(footer) {
+                box &dialog_footer {
                     class: "app-dialog-footer"
                     slot footer {
-                        if (!request_cancel) {
+                        if (request_cancel) {
                             button &confirm_dialog_cancel @part(safe-action) {
-                                class: "app-button app-button-text"
-                                data-button-variant: "outline"
-                                label: cancel_label
-                                on click => {
-                                    if (provided(open) && local_route(open)) {
-                                        set open = false
-                                    } else if (connected(open)) {
-                                        emit write_intent(open, false)
-                                    }
-                                }
-                            }
-                        } else {
-                            button &confirm_dialog_cancel @part(safe-action) {
-                                class: "app-button app-button-text"
-                                data-button-variant: "outline"
+                                key: "confirm_dialog_cancel"
+                                class: "app-button app-button-text app-button-variant-outline"
                                 label: cancel_label
                                 on click => emit self::cancel()
                             }
+                        } else {
+                            button &confirm_dialog_cancel @part(safe-action) {
+                                key: "confirm_dialog_cancel"
+                                class: "app-button app-button-text app-button-variant-outline"
+                                label: cancel_label
+                            }
                         }
                         button &confirm_dialog_confirm {
-                            class: "app-button app-button-text"
-                            data-button-variant: destructive ? "destructive" : "solid"
+                            class: f"app-button app-button-text {destructive ? "app-button-variant-destructive" : "app-button-variant-solid"}"
                             label: confirm_label
                             on click => emit self::confirm()
                         }
@@ -116,8 +111,7 @@ export template AlertDialog {
             }
         } else {
             button &alert_dialog_open @part(trigger) {
-                class: "app-button app-button-text"
-                data-button-variant: "outline"
+                class: "app-button app-button-text app-button-variant-outline"
                 label: trigger_label
             }
         }
@@ -127,13 +121,15 @@ export template AlertDialog {
             width: min(416, $(env.vw) - 2 * $(space.lg))
             labelled-by: "#alert_dialog_title"
             described-by: "#alert_dialog_description"
-            col @part(panel) {
+            col {
                 gap: $(space.md)
-                text &alert_dialog_title @part(title) {
+                text &alert_dialog_title {
+                    key: "alert_dialog_title"
                     class: "app-overlay-title"
                     value: title
                 }
-                text &alert_dialog_description @part(description) {
+                text &alert_dialog_description {
+                    key: "alert_dialog_description"
                     class: "app-overlay-description"
                     value: description == "" ? title : description
                 }
@@ -141,14 +137,12 @@ export template AlertDialog {
                 box &alert_dialog_footer {
                     class: "app-dialog-footer"
                     button &alert_dialog_cancel @part(safe-action) {
-                        class: "app-button app-button-text"
-                        data-button-variant: "outline"
+                        class: "app-button app-button-text app-button-variant-outline"
                         label: cancel_label
                     }
                     slot actions {
                         button &alert_dialog_confirm {
-                            class: "app-button app-button-text"
-                            data-button-variant: destructive ? "destructive" : "solid"
+                            class: f"app-button app-button-text {destructive ? "app-button-variant-destructive" : "app-button-variant-solid"}"
                             label: confirm_label
                             on click => emit self::confirm()
                         }

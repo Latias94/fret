@@ -33,6 +33,15 @@ fn step(hud: &mut Hud, ms: u64) {
     hud.advance(SURFACE, Duration::from_millis(ms)).unwrap();
 }
 
+fn hold_frames(hud: &mut Hud, mut ms: u64) {
+    // The hold controller counts at most 50 ms of input time per frame.
+    while ms > 0 {
+        let frame = ms.min(50);
+        step(hud, frame);
+        ms -= frame;
+    }
+}
+
 fn key(hud: &mut Hud, key: KeyCode, pressed: bool) {
     let stroke = KeyStroke::logical(key, Default::default());
     let event = if pressed {
@@ -79,10 +88,11 @@ fn axis(hud: &mut Hud, axis: GamepadAxis, value: f32) {
 
 fn text<'a>(hud: &'a Hud, name: &str) -> &'a str {
     let id = hud.node(name).unwrap();
-    let fret_core::NodeKind::Text(value) = hud.tree.kind(id).unwrap() else {
-        panic!("expected text: {name}")
-    };
-    value.as_str()
+    match hud.tree.kind(id) {
+        Some(fret_core::NodeKind::Text(value)) => value.as_str(),
+        Some(fret_core::NodeKind::RichText(value)) => value.text.as_str(),
+        _ => panic!("expected text: {name}"),
+    }
 }
 
 fn dialogue_glyphs(hud: &Hud) -> &[PositionedGlyph] {
@@ -271,7 +281,7 @@ fn deterministic_smoke() {
     let trigger = hud.node("ult-trigger").unwrap();
     assert!(hud.tree.set_focus_in(hud.root(), trigger));
     key(&mut hud, KeyCode::GamepadSouth, true);
-    step(&mut hud, 450);
+    hold_frames(&mut hud, 450);
     let progress: f64 = hud
         .tree
         .state_attr(trigger, "data-progress")
@@ -283,12 +293,13 @@ fn deterministic_smoke() {
     step(&mut hud, 450);
     assert_eq!(hud.ultimates, 0);
     key(&mut hud, KeyCode::GamepadSouth, true);
-    step(&mut hud, 699);
+    hold_frames(&mut hud, 699);
     assert_eq!(hud.ultimates, 0);
     step(&mut hud, 1);
     assert_eq!(hud.ultimates, 1);
     key(&mut hud, KeyCode::GamepadSouth, false);
     assert!(hud.cutin_active());
+    step(&mut hud, 16);
     assert!(
         hud.list
             .commands()
@@ -550,8 +561,10 @@ fn metal_offscreen_capture() -> hud::Result<()> {
     let control = hud.node("ult-trigger").unwrap();
     assert!(hud.tree.set_focus_in(hud.root(), control));
     key(&mut hud, KeyCode::GamepadSouth, true);
-    step(&mut hud, 700);
+    hold_frames(&mut hud, 700);
     key(&mut hud, KeyCode::GamepadSouth, false);
+    // Capture after the authored 160 ms entrance has reached full opacity.
+    step(&mut hud, 160);
     let cutin = capture(&hud, "cutin_mask")?;
     assert!(
         region(&cutin, [145, 298, 575, 357], amber) > 700,

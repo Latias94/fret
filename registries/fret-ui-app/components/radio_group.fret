@@ -104,11 +104,13 @@ export template RadioGroup {
         class: "app-radio-group"
         disabled: disabled
         text &radio_group_label @part(label) {
+            key: "radio_group_label"
             class: "app-radio-title"
             value: label
         }
         if ((len(items) ?? 0) > 0) {
-            radio_group &radio_options @part(options) {
+            radio_group &radio_options {
+                key: "radio_options"
                 class: "app-radio-options"
                 labelled-by: "#radio_group_label"
                 orientation: orientation
@@ -125,11 +127,13 @@ export template RadioGroup {
                             class: "app-radio-marker"
                             pointer-filter: "ignore-tree"
                             box &radio_dot @part(dot) {
+                                key: "radio_dot"
                                 class: "app-radio-dot"
                                 pointer-filter: "ignore-tree"
                             }
                         }
                         text &radio_caption {
+                            key: "radio_caption"
                             class: "app-radio-caption"
                             value: item.label
                         }

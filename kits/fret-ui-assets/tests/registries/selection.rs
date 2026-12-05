@@ -18,6 +18,8 @@ const SELECT: &str = r#"
 
 import "themes/light.fret"
 import "components/select.fret"
+extern chosen: RowKey?
+extern readonly presets: List<Value>
 template Main {
     box {
         width: 200px
@@ -27,8 +29,9 @@ template Main {
             space.sm: 13
             space.lg: 21
         }
-        Select(label: "Quality", items: presets, value: chosen, max_popup_height: 112)
+        Select(label: "Quality", options: presets, value <=> chosen, max_popup_height: 112)
         button &after {
+            key: "after"
             width: 80px
             height: 24px
             label: "After"
@@ -42,11 +45,13 @@ const COMBOBOX: &str = r#"
 
 import "themes/light.fret"
 import "components/combobox.fret"
+extern chosen: RowKey?
+extern readonly presets: List<Value>
 template Main {
     box {
         width: 200px
         flex-direction: "column"
-        Combobox(label: "Quality", items: presets, value: chosen)
+        Combobox(label: "Quality", items: presets, value <=> chosen)
     }
 }
 "#;

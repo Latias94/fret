@@ -31,28 +31,40 @@ import "@fret-ui/app/components/checkbox.fret"
 import "@fret-ui/app/components/checkbox_group.fret"
 import "@fret-ui/app/components/radio_group.fret"
 import "@fret-ui/app/components/switch.fret"
+import "@fret-ui/app/components/select.fret"
 import "@fret-ui/app/components/tabs.fret"
 import "@fret-ui/app/components/toggle.fret"
-import "@fret-ui/studio/themes/dark.fret" as studio
+
 import "@fret-ui/studio/components/dock_tab_bar.fret" as dock
 import "@fret-ui/studio/components/icon_button.fret" as icon
 import "@fret-ui/studio/components/inspector_section.fret" as inspector
+extern accordion_rows: List<AccordionItem>
+extern tab_rows: List<TabItem>
+extern choices: List<ChoiceItem>
+extern dock_rows: List<dock::DockTab>
+extern enabled: Bool
 template StudioTest {
     box @theme(apply: "inspector_audit") {
         width: 320px
         flex-direction: "column"
         gap: 8px
         button &before {
+            key: "before"
             value: "Before"
             height: 24px
         }
-        dock::DockTabBar(tabs: dock_rows, active: tab_selection, on_close: close)
+        dock::DockTabBar(tabs: dock_rows, active: tab_selection) {
+            on close(request) => emit close(request)
+        }
         button &after {
+            key: "after"
             value: "After"
             height: 24px
         }
         toolbar {
-            icon::IconButton(part: "item", label: "Save", icon: "m0 0 8 8", on_click: press_payload, action_arg: "studio")
+            icon::IconButton(part: "item", label: "Save", icon: "m0 0 8 8") {
+                on activate => emit press_payload("studio")
+            }
         }
         inspector::InspectorSection(label: "Inspector", default_expanded: true) {
             text {
@@ -62,6 +74,7 @@ template StudioTest {
     }
 }
 theme inspector_audit {
+    import "@fret-ui/studio/themes/dark.fret"
     export style (.studio-panel-header) {
         padding-start: 9px
     }
@@ -73,8 +86,12 @@ template ControlledTest {
     box {
         flex-direction: "column"
         width: 320px
-        Accordion(items: rows, expanded: accordion_value, on_toggle: "select", reveal_duration: 0)
-        Button(part: "item", label: "Save", action: button_action, payload: "save", disabled: blocked)
+        Accordion(items: accordion_rows, expanded: accordion_value, reveal_duration: 0) {
+            on toggle(value) => emit select(value)
+        }
+        Button(part: "item", label: "Save", disabled: blocked) {
+            on activate => emit (button_action)("save")
+        }
     }
 }
 template AutomaticTest {
@@ -83,23 +100,27 @@ template AutomaticTest {
         on change(value) => emit select(value)
         box @part(strip) {
             box &tab_a @part(tab) {
+                key: "tab_a"
                 item-key: "a"
                 width: 80px
                 height: 24px
                 on click => emit close("a")
             }
             box &tab_b @part(tab) {
+                key: "tab_b"
                 item-key: "b"
                 width: 80px
                 height: 24px
             }
             box &tab_c @part(tab) {
+                key: "tab_c"
                 item-key: "c"
                 width: 80px
                 height: 24px
                 forward-focus: "#destination"
                 on click => emit close("c")
                 button &destination {
+                    key: "destination"
                     value: "Destination"
                     width: 80px
                     height: 24px
@@ -113,12 +134,15 @@ template TabsTest {
         width: 320px
         flex-direction: "column"
         button &before {
+            key: "before"
             value: "Before"
             height: 24px
         }
-        Tabs(items: rows, selected: tab_selection, activation: "manual", orientation: "vertical", on_close: close) {
+        Tabs(items: tab_rows, selected <=> tab_selection, activation: "manual", orientation: "vertical") {
+            on close(item) => emit close(item)
             slot tabs {
                 box &tab_a @part(tab) {
+                    key: "tab_a"
                     item-key: first_key
                     aria-label: "Alpha"
                     height: 28px
@@ -127,6 +151,7 @@ template TabsTest {
                 }
                 if (middle) {
                     box &tab_b @part(tab) {
+                        key: "tab_b"
                         item-key: "b"
                         aria-label: "Beta"
                         height: 28px
@@ -136,6 +161,7 @@ template TabsTest {
                     }
                 }
                 box &tab_c @part(tab) {
+                    key: "tab_c"
                     item-key: "c"
                     aria-label: "Gamma"
                     height: 28px
@@ -150,6 +176,7 @@ template TabsTest {
             }
         }
         button &after {
+            key: "after"
             value: "After"
             height: 24px
         }
@@ -159,8 +186,8 @@ template DisclosureTest {
     box {
         width: 320px
         flex-direction: "column"
-        Accordion(items: rows, expanded: expanded, multiple: multiple, collapsible: false, reveal_duration: 0, heading_level: 4)
-        Collapsible(open: disclosure_open, reveal_duration: 0) {
+        Accordion(items: accordion_rows, expanded: expanded, multiple: multiple, collapsible: false, reveal_duration: 0, heading_level: 4)
+        Collapsible(open <=> disclosure_open, reveal_duration: 0) {
             text {
                 value: "More details"
             }
@@ -172,8 +199,12 @@ template ButtonsTest {
         width: 320px
         flex-direction: "column"
         gap: 12px
-        Button(label: "Save", action: press_payload, payload: "save")
-        Button(label: "Commit", action: press_payload, payload: "commit", hold_ms: 100)
+        Button(label: "Save") {
+            on activate => emit press_payload("save")
+        }
+        Button(label: "Commit", hold_ms: 100) {
+            on activate => emit press_payload("commit")
+        }
     }
 }
 template ChoicesTest {
@@ -181,16 +212,17 @@ template ChoicesTest {
         width: 320px
         flex-direction: "column"
         gap: 8px
-        Toggle(checked: pressed)
-        ToggleGroup(items: rows, selected: toggles, allow_empty: false)
-        Checkbox(checked: checked)
-        CheckboxGroup(items: rows, selected: checks, select_all_label: "Select all")
-        Switch(checked: enabled)
+        Toggle(checked <=> pressed)
+        ToggleGroup(items: choices, selected <=> toggles, allow_empty: false)
+        Checkbox(checked <=> checked)
+        CheckboxGroup(items: choices, selected <=> checks, select_all_label: "Select all")
+        Switch(checked <=> enabled)
         button &before {
+            key: "before"
             value: "Before"
             height: 24px
         }
-        RadioGroup(items: rows, selected: radio_selection, activation: "manual")
+        RadioGroup(items: choices, selected: radio_selection, activation: "manual")
     }
 }
 "##;
@@ -198,23 +230,29 @@ template ChoicesTest {
 const INDEPENDENT: &str = r#"
 @fret(1)
 
+extern rows: List<Value>
+extern enabled: Value
 template TabsTest {
     box {
         width: 320px
         flex-direction: "column"
         button &before {
+            key: "before"
             value: "Before"
             height: 24px
         }
         tabs &tabs {
+            key: "tabs"
             flex-direction: "column"
             value <=> tab_selection
             activation: "manual"
             orientation: "vertical"
-            on close(value) => emit close(value)
+            on close(request) => emit close(request.key)
             box &tabs_list @part(strip) {
+                key: "tabs_list"
                 flex-direction: "column"
                 text &tab_a @part(tab) {
+                    key: "tab_a"
                     value: "Alpha"
                     item-key: first_key
                     height: 28px
@@ -223,6 +261,7 @@ template TabsTest {
                 }
                 if (middle) {
                     text &tab_b @part(tab) {
+                        key: "tab_b"
                         value: "Beta"
                         item-key: "b"
                         height: 28px
@@ -232,6 +271,7 @@ template TabsTest {
                     }
                 }
                 text &tab_c @part(tab) {
+                    key: "tab_c"
                     value: "Gamma"
                     item-key: "c"
                     height: 28px
@@ -256,6 +296,7 @@ template TabsTest {
             }
         }
         button &after {
+            key: "after"
             value: "After"
             height: 24px
         }
@@ -266,6 +307,7 @@ template DisclosureTest {
         width: 320px
         flex-direction: "column"
         accordion &accordion_sections {
+            key: "accordion_sections"
             value: expanded
             multiple: multiple
             collapsible: false
@@ -284,6 +326,7 @@ template DisclosureTest {
                             }
                         }
                         box &accordion_mark @visual-from(&accordion_toggle, open) {
+                            key: "accordion_mark"
                             width: 14px
                             height: 14px
                             pointer-filter: "ignore-tree"
@@ -302,11 +345,13 @@ template DisclosureTest {
             reveal-duration: 0
             flex-direction: "column"
             text &collapsible_toggle @part(trigger) {
+                key: "collapsible_toggle"
                 value: "Details"
                 width: 180px
                 height: 28px
             }
             text &collapsible_body @part(content) {
+                key: "collapsible_body"
                 value: "More details"
                 width: 180px
                 height: 24px
@@ -320,6 +365,7 @@ template ButtonsTest {
         gap: 12px
         base_button {
             text &button @part(trigger) {
+                key: "button"
                 value: "Save"
                 width: 96px
                 height: 36px
@@ -329,6 +375,7 @@ template ButtonsTest {
         hold_button {
             hold-ms: 100
             box &hold_button @part(trigger) {
+                key: "hold_button"
                 height: 42px
                 width: 110px
                 aria-label: "Commit"
@@ -336,6 +383,7 @@ template ButtonsTest {
                 box {
                     align-items: "center"
                     text &caption {
+                        key: "caption"
                         value: "Commit"
                         width: 60px
                         height: 28px
@@ -353,11 +401,13 @@ template ChoicesTest {
         toggle {
             value <=> pressed
             text &toggle_trigger @part(trigger) {
+                key: "toggle_trigger"
                 value: "Toggle"
                 height: 26px
             }
         }
         toggle_group &toggle_group {
+            key: "toggle_group"
             value <=> toggles
             allow-empty: false
             for row in (rows) key (row.id) {
@@ -372,9 +422,11 @@ template ChoicesTest {
         checkbox {
             value <=> checked
             box &checkbox @part(trigger) {
+                key: "checkbox"
                 aria-label: "Show grid"
                 height: 28px
                 box &checkbox_glyph @part(glyph) {
+                    key: "checkbox_glyph"
                     width: 16px
                     height: 16px
                     pointer-filter: "ignore-tree"
@@ -382,9 +434,11 @@ template ChoicesTest {
             }
         }
         checkbox_group &checkbox_group {
+            key: "checkbox_group"
             value <=> checks
             flex-direction: "column"
             text &checkbox_group_all @part(trigger) {
+                key: "checkbox_group_all"
                 value: "Select all"
                 height: 26px
             }
@@ -400,9 +454,11 @@ template ChoicesTest {
         switch {
             value <=> enabled
             box &switch @part(trigger) {
+                key: "switch"
                 aria-label: "Auto-save"
                 height: 28px
                 box &switch_thumb @part(thumb) {
+                    key: "switch_thumb"
                     width: 14px
                     height: 14px
                     pointer-filter: "ignore-tree"
@@ -410,11 +466,13 @@ template ChoicesTest {
             }
         }
         button &before {
+            key: "before"
             value: "Before"
             height: 24px
         }
         radio_group &radio_options {
-            value <=> radio_selection
+            key: "radio_options"
+            value: radio_selection
             orientation: "vertical"
             activation: "manual"
             flex-direction: "column"
@@ -425,6 +483,7 @@ template ChoicesTest {
                     aria-label: row.label
                     height: 26px
                     box &radio_dot @part(dot) {
+                        key: "radio_dot"
                         width: 12px
                         height: 12px
                         pointer-filter: "ignore-tree"
@@ -438,10 +497,8 @@ template ChoicesTest {
 
 const CONTRACT: &str = r#"
 
-extern rows: List<Value> = "rows"
-extern dock_rows: List<Value> = "dock_rows"
 state accordion_value: Value = "c"
-state button_action: Value = "press"
+state button_action: Action<Value>? = press_payload
 extern expanded: List<Value> = "expanded"
 extern multiple: Bool = "multiple"
 extern tab_selection: String = "tab_selection"
@@ -449,12 +506,12 @@ extern first_key: String = "first_key"
 extern middle: Bool = "middle"
 extern blocked: Bool = "blocked"
 extern radio_selection: String = "radio_selection"
-extern initial_checks: List<Value> = "initial_checks"
+extern initial_checks: List<RowKey> = "initial_checks"
 state disclosure_open: Bool = false
 state pressed: Bool = false
 state toggles: String = "a"
-state checked: Value = null
-state checks: Value = initial_checks
+state checked: Bool? = null
+state checks: List<RowKey> = initial_checks
 action press_payload(Value) = "press"
 action close(Value) = "close"
 action select(Value) = "select"
@@ -493,6 +550,21 @@ fn mount(source: &str, template: &str) -> FretTester {
             .into(),
         ))
     });
+    let choices = [
+        ("a", "Alpha", false),
+        ("b", "Beta", true),
+        ("c", "Gamma", false),
+    ]
+    .map(|(key, label, disabled)| {
+        UiValue::Object(Arc::new(
+            [
+                ("id".into(), key.into()),
+                ("label".into(), label.into()),
+                ("disabled".into(), disabled.into()),
+            ]
+            .into(),
+        ))
+    });
     let dock_rows = ["a", "b", "c"].map(|key| {
         UiValue::Object(Arc::new(
             [
@@ -505,7 +577,10 @@ fn mount(source: &str, template: &str) -> FretTester {
         ))
     });
     for (path, value) in [
-        ("rows", UiValue::List(rows.into())),
+        ("accordion_rows", UiValue::List(rows.clone().into())),
+        ("rows", UiValue::List(rows.clone().into())),
+        ("tab_rows", UiValue::List(rows.into())),
+        ("choices", UiValue::List(choices.into())),
         ("dock_rows", UiValue::List(dock_rows.into())),
         ("expanded", vec!["a".into(), "c".into()].into()),
         ("multiple", true.into()),
@@ -906,10 +981,10 @@ fn controlled_null_accordion_and_disabled_button_retain_their_nodes() {
     assert_eq!(part(&ui, "accordion_sections", "trigger", "a"), alpha);
     assert_eq!(native.node(&ui, alpha).data().is_expanded(), Some(false));
     let id = ui.base.control(accordion).unwrap();
-    assert!(matches!(
-        ui.base.state(id).unwrap().port(),
-        fret_base::ValuePort::Controlled { .. }
-    ));
+    assert_eq!(
+        ui.base.state(id).unwrap().port().mode(),
+        fret_base::PortMode::Controlled
+    );
     focus(&mut ui, alpha);
     tap(&mut ui, KeyCode::Enter);
     assert_eq!(payloads(&mut ui, "select"), [Some("a".into())]);
@@ -1105,7 +1180,9 @@ fn button_and_hold_skins_deliver_one_payload_after_a_valid_press() {
         for cancel in [true, false] {
             focus(&mut ui, hold);
             pointer(&mut ui, child, PointerPhase::Down(PointerButton::Primary));
-            ui.pump(Duration::from_millis(99)).unwrap();
+            for millis in [50, 49] {
+                ui.pump(Duration::from_millis(millis)).unwrap();
+            }
             assert_eq!(ui.tree.state_attr(hold, "data-state"), Some("holding"));
             assert!(payloads(&mut ui, "press").is_empty());
             if cancel {
@@ -1121,7 +1198,9 @@ fn button_and_hold_skins_deliver_one_payload_after_a_valid_press() {
             native.update(&ui);
         }
         assert!(native.deliver(&mut ui, hold, Action::Click));
-        ui.pump(Duration::from_millis(100)).unwrap();
+        for _ in 0..2 {
+            ui.pump(Duration::from_millis(50)).unwrap();
+        }
         assert_eq!(ui.tree.state_attr(hold, "data-state"), Some("ready"));
         assert!(payloads(&mut ui, "press").is_empty());
         assert!(native.deliver(&mut ui, hold, Action::Click));
@@ -1198,7 +1277,13 @@ fn choices_replay_accepted_state_and_controlled_roving() {
             ("mixed".into(), true),
             (false.into(), false),
         ] {
-            set(&mut ui, "enabled", value);
+            if source == OFFICIAL && !matches!(value, UiValue::Bool(_)) {
+                // The typed template rejects values that the raw switch port ignores.
+                let enabled = ui.store.find_path("enabled").unwrap();
+                assert!(!ui.store.set(enabled, value));
+            } else {
+                set(&mut ui, "enabled", value);
+            }
             native.update(&ui);
             assert_eq!(
                 native.node(&ui, switch).data().toggled(),
@@ -1337,7 +1422,9 @@ fn replay_controls(source: &str, ops: &[ControlOp]) -> Result<(), &'static str> 
                 hold = Some(false);
             }
             Tick => {
-                buttons.pump(Duration::from_millis(100)).unwrap();
+                for _ in 0..2 {
+                    buttons.pump(Duration::from_millis(50)).unwrap();
+                }
                 if hold == Some(false) {
                     hold = Some(true);
                     expected = Some("commit");

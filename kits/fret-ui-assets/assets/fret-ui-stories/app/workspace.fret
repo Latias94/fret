@@ -53,6 +53,7 @@ export template WorkspacePage {
         box {
             class: "app-gallery-heading"
             text &gallery_title {
+                key: "gallery_title"
                 class: "app-gallery-title"
                 role: "heading"
                 value: t("Project workspace", fallback: "Project workspace")
@@ -93,6 +94,7 @@ export template WorkspacePage {
                                 box {
                                     width: 100%
                                     text_input &workspace_name @part(input) {
+                                        key: "workspace_name"
                                         class: "app-field-control app-input-group"
                                         labelled-by: label_ref
                                         described-by: description_ref

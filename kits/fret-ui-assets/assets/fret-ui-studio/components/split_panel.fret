@@ -46,6 +46,7 @@ export template SplitPanel {
     param label: String = "Primary pane"
     forward root: Props<Layout, Paint, A11y>
     split_pane &split_panel @part(root) ...root {
+        key: "split_panel"
         class: "studio-split-panel"
         orientation: orientation
         value <=>? ratio
@@ -54,16 +55,19 @@ export template SplitPanel {
         min-first: min_first
         min-second: min_second
         col &first @part(first) export @part(first) {
+            key: "first"
             class: "studio-split-pane"
             role: "group"
             aria-label: label
             slot first
         }
         box &divider @part(handle) export @part(divider) {
+            key: "divider"
             class: f"studio-split-divider {orientation}"
             aria-label: label
         }
         col &second @part(second) export @part(second) {
+            key: "second"
             class: "studio-split-pane"
             slot second
         }

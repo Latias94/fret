@@ -127,6 +127,7 @@ export template DataTable {
     param empty_label: String = "No rows"
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &data_table export @part(root) @fact(variant, variant) ...root {
+        key: "data_table"
         class: "app-data-table"
         role: "table"
         aria-label: label
@@ -143,12 +144,14 @@ export template DataTable {
         }
         if (has_slot("columns") || len(columns) > 0) {
             box &data_table_columns @part(columns) {
+                key: "data_table_columns"
                 class: "app-data-table-columns"
                 role: "row"
                 slot columns {
                     if (rows == null) {
                         for column in (columns) key (column.id) {
                             text @part(column) {
+                                key: column.id
                                 class: "app-data-table-cell app-data-table-column"
                                 role: "columnheader"
                                 value: column.label
@@ -157,6 +160,7 @@ export template DataTable {
                     } else {
                         for column in (columns) key (column.id) {
                             text &data_table_column @part(column) {
+                                key: column.id
                                 class: "app-data-table-cell app-data-table-column"
                                 role: "columnheader"
                                 value: column.label
@@ -167,6 +171,7 @@ export template DataTable {
             }
         }
         data_table &data_table_viewport @part(viewport) {
+            key: "data_table_viewport"
             class: "app-data-table-viewport"
             role: "box"
             row-height: row_height
@@ -182,6 +187,7 @@ export template DataTable {
             slot row {
                 for row, index in (rows) key (row.id) {
                     box &data_table_row @part(row) @class(last-row, index + 1 == len(rows)) {
+                        key: "data_table_row"
                         class: "app-data-table-row"
                         role: "row"
                         height: row_height

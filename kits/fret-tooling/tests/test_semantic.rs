@@ -620,7 +620,7 @@ fn part_typo_fixes_respect_control_cardinality_placement_and_duplicates() {
     };
     for body in [
         "Scrubber { box @part(track); box @part(trak) }",
-        "Scrubber @part(trak) {}",
+        "Scrubber { Scrubber @part(trak) {} }",
         "Scrubber { box @part(trak) @part(marker) }",
         "Scrubber { box @part(track); Scrubber { box @part(trak) } }",
     ] {

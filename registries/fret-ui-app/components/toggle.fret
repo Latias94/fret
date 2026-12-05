@@ -49,19 +49,16 @@ export template Toggle {
     event change(Bool)
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     toggle &toggle @part(root) ...root {
+        key: "toggle"
         value <=>? checked
         on change(value) => emit self::change(value)
         disabled: disabled
         box &toggle_trigger @part(trigger) @fact(toggle-size, size) {
             key: "toggle_trigger"
-            class: "app-button app-button-text app-toggle"
-            data-button-variant: "outline"
-            data-button-size: match (size) { xs => "xs", sm => "sm", md => "md", lg => "lg", xl => "xl", icon => "icon" }
+            class: f"app-button app-button-text app-toggle app-button-variant-outline app-button-size-{size}"
             aria-label: label
-            text &toggle_label @part(label) {
-                class: "app-button-text app-toggle-caption"
-                data-button-variant: "outline"
-                data-button-size: match (size) { xs => "xs", sm => "sm", md => "md", lg => "lg", xl => "xl", icon => "icon" }
+            text &toggle_label {
+                class: f"app-button-text app-toggle-caption app-button-variant-outline app-button-size-{size}"
                 value: label
             }
         }
@@ -81,6 +78,7 @@ export template ToggleGroup {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     if ((len(items) ?? 0) > 0) {
         toggle_group &toggle_group @part(root) ...root {
+            key: "toggle_group"
             class: "app-toggle-group"
             aria-label: label
             value <=>? selected
@@ -91,17 +89,13 @@ export template ToggleGroup {
             disabled: disabled
             for item in (items) key (item.id) {
                 box &toggle_item @part(item) @fact(toggle-size, size) {
-                    class: "app-button app-button-text app-toggle"
-                    data-button-variant: "outline"
-                    data-button-size: match (size) { xs => "xs", sm => "sm", md => "md", lg => "lg", xl => "xl", icon => "icon" }
+                    class: f"app-button app-button-text app-toggle app-button-variant-outline app-button-size-{size}"
                     item-key: item.id
                     labelled-by: "#toggle_item_label"
                     disabled: item.disabled == true
                     text &toggle_item_label @fact(toggle-size, size) {
                         key: "toggle_item_label"
-                        class: "app-button-text app-toggle-caption"
-                        data-button-variant: "outline"
-                        data-button-size: match (size) { xs => "xs", sm => "sm", md => "md", lg => "lg", xl => "xl", icon => "icon" }
+                        class: f"app-button-text app-toggle-caption app-button-variant-outline app-button-size-{size}"
                         value: item.label
                     }
                 }

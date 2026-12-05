@@ -58,6 +58,7 @@ export template StatusBar {
         role: "status"
         aria-label: label
         box &indicator export @part(indicator) @fact(tone, tone) {
+            key: "indicator"
             class: "studio-status-indicator"
             width: 6px
             height: 6px
@@ -66,6 +67,7 @@ export template StatusBar {
             pointer-filter: "ignore-tree"
             }
         text &label export @part(label) {
+            key: "label"
             class: "studio-status-label"
             value: label
         }

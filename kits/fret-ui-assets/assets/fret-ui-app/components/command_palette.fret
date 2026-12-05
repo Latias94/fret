@@ -11,6 +11,8 @@ export struct CommandItem {
     shortcut: String? = null
 }
 
+@style-facts { presentation: String }
+
 style (.app-command-palette) {
     min-width: 0px
     flex-direction: "column"
@@ -21,7 +23,7 @@ style (.app-command-panel.app-overlay-surface) {
     gap: $(space.sm)
     padding: $(space.lg)
 }
-style (.app-command-panel[data-presentation="embedded"]) {
+style (.app-command-panel[presentation="embedded"]) {
     box-shadow: $(shadow.control)
 }
 style (.app-command-header) {
@@ -148,12 +150,11 @@ export template CommandPalette {
         scrim-color: $(scrim.modal)
         backdrop-blur: presentation != "embedded" && ($(env.high-contrast) != true) && ($(env.reduced-transparency) != true) ? $(overlay.blur) : 0
         if (presentation != "embedded" || has_slot("trigger")) {
-            box &command_palette_anchor @part(anchor) {
+            box &command_palette_anchor {
                 slot trigger {
                     button &command_palette_trigger @part(trigger) {
-                        class: "app-button app-button-text"
-                        data-button-variant: "outline"
-                        data-button-size: "sm"
+                        key: "command_palette_trigger"
+                        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
                         aria-label: trigger_label
                         aria-expanded: open
                         on click => emit self::open()
@@ -163,9 +164,7 @@ export template CommandPalette {
                             }
                         }
                         text {
-                            class: "app-button-text"
-                            data-button-variant: "outline"
-                            data-button-size: "sm"
+                            class: "app-button-text app-button-variant-outline app-button-size-sm"
                             value: trigger_label
                             pointer-filter: "ignore-tree"
                         }
@@ -173,37 +172,38 @@ export template CommandPalette {
                 }
             }
         }
-        box &command_palette_panel @part(content) @class(
+        box &command_palette_panel @part(content) @fact(presentation, presentation) @class(
             app-overlay-motion,
             presentation != "embedded"
         ) {
+            key: "command_palette_panel"
             class: "app-overlay-surface app-command-panel"
-            data-presentation: presentation
             width: presentation == "embedded" ? "100%" : min(416, $(env.vw) - 2 * $(space.lg))
             role: presentation == "embedded" ? "box" : "dialog"
             labelled-by: "#command_palette_title"
             on dismiss => emit self::dismiss()
-            box &command_palette_header @part(header) {
+            box &command_palette_header {
                 class: "app-command-header"
-                text &command_palette_title @part(title) {
+                text &command_palette_title {
+                    key: "command_palette_title"
                     class: "app-overlay-title"
                     value: title
                 }
                 if (show_close) {
                     button &command_palette_close @part(close) {
-                        class: "app-button app-button-text"
-                        data-button-variant: "ghost"
-                        data-button-size: "sm"
+                        class: "app-button app-button-text app-button-variant-ghost app-button-size-sm"
                         label: close_label
                         on click => emit self::dismiss()
                     }
                 }
             }
-            text &command_palette_search_label @part(search-label) {
+            text &command_palette_search_label {
+                key: "command_palette_search_label"
                 class: "app-field-label"
                 value: search_label
             }
             text_input &command_palette_search @part(input) {
+                key: "command_palette_search"
                 class: "app-input-group app-field-control"
                 labelled-by: "#command_palette_search_label"
                 value <=>? (query ?? local_query) using change
@@ -227,6 +227,7 @@ export template CommandPalette {
                 ) {
                     for item in (items) key (item.id) {
                         button &command_palette_item @part(option) {
+                            key: "command_palette_item"
                             item-key: item.id
                             class: "app-command-result"
                             aria-label: item.label

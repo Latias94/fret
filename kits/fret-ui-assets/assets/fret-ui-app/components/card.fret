@@ -129,6 +129,7 @@ export template Card {
     param description: String = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     col &card export @part(root) ...root {
+        key: "card"
         class: "app-panel-surface app-card"
         if (title != "" || description != "" || has_slot("header")) {
             box &card_header @part(header) {

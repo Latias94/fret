@@ -36,7 +36,13 @@ fn mount(blueprint: UiBlueprint, story: &Story<'_>) -> FretTester {
     let [width, height] = story.header.viewport.map(|dimension| dimension as f32);
     let tags = [
         fret_base::CONTROL_TAGS,
-        &[fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG],
+        &[
+            fret_table::DATA_TABLE_TAG,
+            fret_grid::DATA_GRID_TAG,
+            fret_inspector::ModelInspectorParts::TAG_SPEC,
+            fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
+            fret_inspector::asset::ASSET_PICKER_TAG,
+        ],
         fret_devtools::DevToolsParts::TAGS,
     ]
     .concat();
@@ -349,6 +355,7 @@ export template Story {{
     {control} {{
         value <=> {path}
         box &alternate_trigger @part(trigger) {{
+            key: "alternate_trigger"
             width: 236px
             height: 48px
             aria-label: "{label}"

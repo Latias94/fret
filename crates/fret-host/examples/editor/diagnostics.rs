@@ -407,7 +407,7 @@ mod tests {
             self.ui
                 .tree
                 .find_by_key(self.diagnostics.tools.root().unwrap(), key)
-                .unwrap()
+                .unwrap_or_else(|| panic!("missing Studio DevTools control `{key}`"))
         }
 
         fn click(&mut self, key: &str) {
@@ -533,9 +533,9 @@ mod tests {
             EventTrace::Route(RouteTrace { target: Some(route), kind: RouteKind::PointerCapture, .. }),
             EventTrace::Action { kind: ActionKind::Trigger(_), source: Some(source), .. },
         ] if *target == subject && *route == subject && *source == subject));
-        assert_eq!(scene.rendered_event_count(), "3 events / 0 dropped");
+        assert_eq!(scene.rendered_event_count(), "3 events \u{b7} 0 dropped");
         scene.click("devtools-filter-routing");
-        assert_eq!(scene.rendered_event_count(), "1 events / 0 dropped");
+        assert_eq!(scene.rendered_event_count(), "1 events \u{b7} 0 dropped");
 
         scene.click("devtools-pause");
         scene.diagnostics.record_action(&scene.ui.store, &action);

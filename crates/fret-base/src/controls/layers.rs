@@ -665,8 +665,11 @@ impl Layers {
             );
         }
         let projection = || {
+            // The open port controls presentation. It does not govern edits inside the overlay.
+            let mut pseudo = control.projected_state() - P::READ_ONLY;
+            pseudo.set(P::OPEN, presented);
             let mut projection = Projection {
-                pseudo: control.projected_state() | if presented { P::OPEN } else { P::empty() },
+                pseudo,
                 state: Some(if self.requested_open {
                     "open"
                 } else {

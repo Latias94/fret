@@ -37,6 +37,7 @@ export template Carousel {
         for slide, index in (slides) key (slide.id) {
             if (index + 1 == current_page) {
                 box &slide @part(slide) {
+                    key: "slide"
                     class: "app-carousel-slide"
                     role: "group"
                     aria-label: slide.label

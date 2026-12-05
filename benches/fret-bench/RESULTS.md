@@ -63,7 +63,7 @@ Binary sizes cover these benchmark executables and their selected backends. Fret
 - fret B4 · Window planning, NodePool, layout, extraction, and completed wgpu offscreen frame for a 100,000-row list and a dual-axis grid
 - fret B5 · Taffy layout and draw extraction with Parley text wraps across 500 nested Flex/Grid nodes
 - fret B6 · Seed write and eager flush through the 1,000-path DAG with 999 derived evaluations per sample. First-fork equality cutoff checked before warmup
-- fret B7 · KDL parse and in-place blueprint patch of one color rule across 500 keyed authored nodes
+- fret B7 parses the document and patches one color rule in place across 500 keyed authored nodes
 - egui B1 · 100 × 100 tile UI pass with one fill update, 2,000 labels and CPU tessellation
 - egui B2 · 100 × 100 tile UI pass with one clipped A/AA edit, native text layout and CPU tessellation
 - egui B3 · 10,000-row immediate layout and selection move with CPU tessellation of visible rows

@@ -151,12 +151,6 @@ layer components {
     style (.workbench-number-input:disabled) {
         color: $(text.disabled)
     }
-    style (.workbench-number-input.mixed) {
-        placeholder-color: $(text.secondary)
-    }
-    style (.workbench-number-input.mixed:disabled) {
-        placeholder-color: $(text.disabled)
-    }
     style (.workbench-message) {
         min-width: 0px
         padding: $(space.sm)
@@ -198,6 +192,7 @@ template WorkbenchChannel {
         Unavailable(reason) => reason,
     }
     let read_only_reason: String = channel.read_only_reason ?? ""
+    let channel_label: String = channel.label == "" ? field_label : f"{field_label} {channel.label}"
     row {
         gap: $(space.sm)
         align-items: "center"
@@ -221,8 +216,9 @@ template WorkbenchChannel {
                     class: "workbench-handle"
                 }
                 text_input &input @part(input) {
+                    key: "input"
                     class: "workbench-number-input"
-                    aria-label: channel.label == "" ? field_label : f"{field_label} {channel.label}"
+                    aria-label: channel_label
                     placeholder: caption
                 }
             }
@@ -230,13 +226,33 @@ template WorkbenchChannel {
             if (channel.label != "") {
                 text(channel.label) { class: "workbench-channel-label" }
             }
-            text(caption) {
-                class: "workbench-channel-reading"
-                tooltip: read_only_reason
+            drag_number &read_only_number {
+                flex-grow: 1
+                min-width: 0px
+                focusable: false
+                read-only: true
+                value: match (reading) { Same(n) => n, _ => null }
+                allow-empty: true
+                precision: 2
+                text_input &input @part(input) {
+                    key: "input"
+                    class: "workbench-number-input workbench-channel-reading"
+                    aria-label: channel_label
+                    aria-valuetext: caption
+                    placeholder: caption
+                    read-only: true
+                    text-box-trim: "none"
+                    tooltip: read_only_reason
+                }
             }
         }
         if (channel.driven) {
-            text("Driven") { class: "workbench-channel-label" }
+            text("Driven") {
+                key: "keyframe"
+                class: "workbench-channel-label"
+                role: "status"
+                aria-label: f"Driven {channel_label}"
+            }
         }
     }
 }

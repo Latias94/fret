@@ -4,10 +4,7 @@ use fret_base::{BandInsert, ReadingAnchor, ScrollAnchor, SegmentTree, SizeModel,
 use fret_core::behaviors::Interaction;
 use fret_core::layout::{Length, OverflowAnchor, Position};
 use fret_core::{InputEvent, InputResponse, NodeId, NodeKind, NodeStyle, PathId, UiTree, UiValue};
-use fret_data::{
-    DataStore, VirtualRowPool,
-    patch::{CompiledModule, MountedBlueprint},
-};
+use fret_data::{DataStore, VirtualRowPool, patch::MountedBlueprint};
 use fret_host::session::HostedSurface;
 
 use super::{Result, set_label, set_value};
@@ -38,14 +35,17 @@ impl Console {
     pub fn new(
         ui: &HostedSurface,
         mount: &MountedBlueprint,
-        panel: NodeId,
-        module: Arc<CompiledModule>,
+        content: NodeId,
         template: &str,
     ) -> Result<Self> {
-        if !mount.is_host_container(panel) || !ui.tree.scroll_axes(panel)[1] {
+        let Some(panel) = ui
+            .tree
+            .parent(content)
+            .filter(|&parent| mount.is_host_container(content) && ui.tree.scroll_axes(parent)[1])
+        else {
             return Err("LogConsole requires a vertically scrolling host slot".into());
-        }
-        let paths = FilterPaths::new(&ui.tree, mount, panel)?;
+        };
+        let paths = FilterPaths::new(mount, panel)?;
         let row_height = paths.row_height(&ui.store);
         let filter = paths.filter(&ui.store);
         let view = LogView::new(LOG_COUNT, &filter);
@@ -53,9 +53,10 @@ impl Console {
         let axis = view.axis(row_height, variable);
         let rows = ConsoleRows {
             panel,
+            content,
             offset: axis.total_size(),
             axis,
-            pool: VirtualRowPool::new(module, template, ROW_CAPACITY, ROW_FIELDS),
+            pool: VirtualRowPool::new(mount.module().clone(), template, ROW_CAPACITY, ROW_FIELDS),
             window: 0..0,
             pinned: Vec::new(),
             canvas: None,
@@ -203,6 +204,7 @@ impl Console {
 
 pub(super) struct ConsoleRows {
     pub panel: NodeId,
+    content: NodeId,
     pub axis: VirtualAxis,
     pub pool: VirtualRowPool<usize>,
     pub offset: f64,
@@ -332,7 +334,7 @@ impl ConsoleRows {
             canvas
         } else {
             let canvas = ui.tree.spawn_child(
-                self.panel,
+                self.content,
                 NodeKind::Box,
                 NodeStyle::default().with(|style| {
                     style.width = Length::Percent(100.0);
@@ -468,30 +470,32 @@ struct FilterPaths {
 }
 
 impl FilterPaths {
-    fn new(tree: &UiTree, mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
-        let instance = successors(tree.parent(panel), |&node| tree.parent(node))
-            .filter_map(|node| mount.instance(node))
-            .find(|&instance| mount.local_path(instance, "row_height").is_some())
+    fn new(mount: &MountedBlueprint, panel: NodeId) -> Result<Self> {
+        let instance = mount
+            .instance(panel)
             .ok_or("LogConsole stateful instance")?;
         let path = |name| {
             mount
                 .local_path(instance, name)
-                .ok_or("LogConsole local binding")
+                .ok_or_else(|| format!("LogConsole local binding `{name}`"))
         };
         let [info, warning, error, success] = LEVEL_NAMES.map(path);
         Ok(Self {
             search: path("search")?,
             levels: [info?, warning?, error?, success?],
             collapse: path("collapse")?,
-            row_height: path("row_height")?,
+            row_height: mount
+                .local_path(mount.root_instance(), "console_row_height")
+                .ok_or("Missing console_row_height projection")?,
         })
     }
 
     fn row_height(&self, store: &DataStore) -> f64 {
-        match store.get(self.row_height).and_then(UiValue::length) {
-            Some(Length::Px(height)) if height > 0.0 => f64::from(height),
-            _ => ROW_HEIGHT,
-        }
+        store
+            .get(self.row_height)
+            .and_then(UiValue::as_f64)
+            .filter(|height| height.is_finite() && *height > 0.0)
+            .unwrap_or(ROW_HEIGHT)
     }
 
     fn filter(&self, store: &DataStore) -> LogFilter {
@@ -699,12 +703,13 @@ mod tests {
         import "@fret-ui/studio/components/log_console.fret" as studio
         import "@fret-ui/studio/themes/dark.fret"
         extern readonly log_title: String = "editor.log_title"
-        extern readonly log_count: String = "editor.log_count"
-        extern readonly log_severity_counts: studio::LogSeverityCounts = "editor.log_severity_counts"
-        extern readonly log_new_count: Int = "editor.log_new_count"
+        extern readonly log_count: String? = "editor.log_count"
+        extern readonly log_severity_counts: studio::LogSeverityCounts? = "editor.log_severity_counts"
+        extern readonly log_new_count: Int? = "editor.log_new_count"
         action latest() = "editor.latest"
 
         template Fixture {
+            computed console_row_height: Number = $(density.row)
             box {
                 width: 100vw
                 height: 100vh
@@ -714,7 +719,7 @@ mod tests {
                     label: log_title,
                     count: log_count,
                     severity_counts: log_severity_counts,
-                    new_count: log_new_count,
+                    new_count: log_new_count ?? 0,
                 ) {
                     root { height: 0px; flex-grow: 1 }
                     on latest => emit latest()
@@ -745,13 +750,8 @@ mod tests {
             let mut store = DataStore::new();
             set_label(&mut store, "editor.log_title", "Log Console");
             let (mut ui, mount) = mount_surface(blueprint, "Fixture", store, &mut text)?;
-            let mut console = Console::new(
-                &ui,
-                &mount,
-                find(&ui, "console_list")?,
-                mount.module().clone(),
-                "studio::LogRow",
-            )?;
+            let mut console =
+                Console::new(&ui, &mount, find(&ui, "console_list")?, "studio::LogRow")?;
             console.clear(&mut ui);
             for _ in 0..count {
                 console.append(&mut ui);

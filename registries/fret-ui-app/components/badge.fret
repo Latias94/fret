@@ -62,7 +62,12 @@ export template StatusIcon {
         margin-top: margin_top
         flex-shrink: 0
         pointer-filter: "ignore-tree"
-        path: tone == StatusTone::success ? $(icons::icon.success) : tone == StatusTone::warning ? $(icons::icon.warning) : tone == StatusTone::danger ? $(icons::icon.error) : $(icons::icon.info)
+        path: match (tone) {
+            success => $(icons::icon.success),
+            warning => $(icons::icon.warning),
+            danger => $(icons::icon.error),
+            _ => $(icons::icon.info),
+        }
         view-box: "0 0 24 24"
         stroke-width: 36 / size
         stroke-linecap: "round"
@@ -77,7 +82,7 @@ export template Badge {
         class: "app-badge app-status-tint"
         pointer-filter: "ignore-tree"
         slot prefix {
-            if (tone == StatusTone::info || tone == StatusTone::success || tone == StatusTone::warning || tone == StatusTone::danger) {
+            if (match (tone) { info | success | warning | danger => true, _ => false }) {
                 StatusIcon(tone: tone, size: 12) export @part(icon = icon)
             }
         }

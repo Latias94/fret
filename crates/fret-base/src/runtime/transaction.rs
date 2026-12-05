@@ -936,13 +936,10 @@ fn authored_read(
                 .and_then(|name| mount.active_prop(store, root, name))
                 .unwrap_or(fallback),
         )
-    } else if port.writes_locally(store) {
-        Some(
-            port.read_path()
-                .and_then(|path| store.public_value(path))
-                .cloned()
-                .unwrap_or_default(),
-        )
+    } else if port.writes_locally(store)
+        && let Some(path) = port.read_path()
+    {
+        Some(store.public_value(path).cloned().unwrap_or_default())
     } else {
         Some(
             mount

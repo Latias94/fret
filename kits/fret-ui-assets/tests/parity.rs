@@ -39,7 +39,7 @@ fn tags() -> Vec<CustomTagSpec> {
         .chain([
             DATA_TABLE_TAG,
             DATA_GRID_TAG,
-            fret_inspector::InspectorParts::TAG_SPEC,
+            fret_inspector::ModelInspectorParts::TAG_SPEC,
             fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
             fret_inspector::asset::ASSET_PICKER_TAG,
         ])
@@ -377,8 +377,22 @@ fn story_palettes_follow_the_host_environment_without_remounting() {
 
 #[test]
 fn app_gallery_keeps_its_palette_and_flat_workspace_state() {
+    // Debug builds mount the full gallery through deeply nested template expansion.
+    if let Err(panic) = std::thread::Builder::new()
+        .name("app gallery".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(check_app_gallery_palette_and_state)
+        .unwrap()
+        .join()
+    {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn check_app_gallery_palette_and_state() {
     use std::time::Duration;
 
+    use fret_data::{ColorScheme, SurfaceEnvironment};
     use fret_test::FretTester;
 
     let mut assets = overlay();
@@ -388,8 +402,10 @@ fn app_gallery_keeps_its_palette_and_flat_workspace_state() {
             "legacy.fret",
             AssetBytes::Static(
                 br#"@fret(1)
-import "@fret-ui/app/themes/dark.fret" as app
 import "@fret-ui/app/gallery.fret" as app
+theme dark @theme(palette: "dark") {
+    import "@fret-ui/app/themes/dark.fret" as app
+}
 template Shell { box &shell { app::Gallery(show_palette: false); } }
 "#,
             ),
@@ -420,6 +436,10 @@ template Shell { box &shell { app::Gallery(show_palette: false); } }
         MountOptions::default(),
     )
     .unwrap();
+    let mut environment = SurfaceEnvironment::new(ViewportMetrics::new([1220., 860.]), 1., 1.);
+    environment.color_scheme = Some(ColorScheme::Dark);
+    ui.store
+        .set_surface_environment(&ui.tree, ui.root(), environment);
     let namespace = ui.mounted().unwrap().namespace();
     let manifest = ui.mounted().unwrap().module().manifest("Shell").unwrap();
     let local_path = |name: &str| {
@@ -577,6 +597,7 @@ fn every_embedded_blueprint_compiles() {
 #[test]
 fn manifest_lists_declared_cues() {
     let mut assets = BuiltinAssetProvider::new();
+    let tags = tags();
     for package in &assets.manifest().packages {
         let prefix = format!("{}/cues/", package.package_id);
         let mut cues = BTreeSet::new();
@@ -587,7 +608,7 @@ fn manifest_lists_declared_cues() {
                 cues.extend(
                     load(&mut assets, &entry.uri)
                         .unwrap()
-                        .extract_manifest()
+                        .extract_manifest_with_tags(&tags)
                         .unwrap()
                         .assets
                         .into_iter()
@@ -649,6 +670,20 @@ fn memory_overlay_replaces_a_transitive_component() {
     const MAIN: &str = "main.fret";
     const BUTTON: &str = "@fret-ui/app/components/button.fret";
     let mut provider = overlay();
+    let (original, _) = embedded(provider.fallback_mut(), BUTTON);
+    let replacement = std::str::from_utf8(original)
+        .unwrap()
+        .replacen(
+            "@fret(1)",
+            "@fret(1)\naction overlay_click() = \"overlay.click\"",
+            1,
+        )
+        .replacen(
+            "if (hold_ms == null) { emit self::activate() }",
+            "if (hold_ms == null) { emit overlay_click(); emit self::activate() }",
+            1,
+        )
+        .into_bytes();
     let memory = provider.primary_mut();
     memory
         .insert(
@@ -662,12 +697,11 @@ template Main { Button; }
             ),
         )
         .unwrap();
-    let replacement = br#"@fret(1)
-action overlay_click() = "overlay.click"
-export template Button { button("Override") { on click => emit overlay_click(); } }
-"#;
     memory
-        .insert(BUTTON, AssetBytes::Static(replacement))
+        .insert(
+            BUTTON,
+            AssetBytes::Shared(Arc::from(replacement.as_slice())),
+        )
         .unwrap();
     let source = load(&mut provider, MAIN).unwrap();
     let button = source
@@ -906,7 +940,11 @@ fn embedded_app_controls_mount_and_update_live() {
     )
     .unwrap();
     ui.pump(Duration::ZERO).unwrap();
-    let node = |ui: &FretTester, key| ui.tree.find_by_key(ui.root(), key).unwrap();
+    let node = |ui: &FretTester, key| {
+        ui.tree
+            .find_by_key(ui.root(), key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
     let path = |ui: &FretTester, name| {
         let mount = ui.mounted().unwrap();
         ui.store

@@ -31,7 +31,8 @@ export template Popover {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box {
         display: "contents"
-        popover &popover ...root {
+        popover &popover @class(app-attached-overlay, attached) ...root {
+            key: "popover"
             class: "app-popover"
             open <=>? open
             delegate-open: request_open
@@ -44,9 +45,7 @@ export template Popover {
                     }
                 } else {
                     button &popover_trigger @part(trigger) {
-                        class: "app-button app-button-text"
-                        data-button-variant: "outline"
-                        data-button-size: "sm"
+                        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
                         label: trigger_label
                         on click => {
                             if (!open) { emit self::open() }
@@ -55,20 +54,23 @@ export template Popover {
                 }
             }
             box &popover_panel @part(content) {
+                key: "popover_panel"
                 overscroll-behavior: "contain"
                 class: "app-overlay-surface app-popover-panel app-overlay-motion app-overlay-motion-anchored"
                 width: min(272, $(env.vw) - 2 * $(space.lg))
                 on dismiss => emit self::dismiss()
                 labelled-by: "#popover_title"
                 described-by: "#popover_description"
-                col @part(panel) {
+                col {
                     gap: $(space.sm)
-                    text &popover_title @part(title) {
+                    text &popover_title {
+                        key: "popover_title"
                         class: "app-overlay-title app-popover-title"
                         value: title
                     }
                     if (description != "") {
-                        text &popover_description @part(description) {
+                        text &popover_description {
+                            key: "popover_description"
                             class: "app-overlay-description app-popover-description"
                             value: description
                         }

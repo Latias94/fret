@@ -59,11 +59,13 @@ export template EmptyState {
             }
         }
         text &empty_state_title @part(title) {
+            key: "empty_state_title"
             class: "app-empty-state-title"
             value: title
         }
         if (description != "") {
             text &empty_state_description @part(description) {
+                key: "empty_state_description"
                 class: "app-empty-state-description"
                 value: description
             }

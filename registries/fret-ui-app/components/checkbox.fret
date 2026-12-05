@@ -93,7 +93,7 @@ export template Checkbox {
     param label: String = "Show grid"
     param aria_invalid: Bool = false
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    checkbox &checkbox_control @part(control) ...root {
+    checkbox &checkbox_control ...root {
         value <=>? checked
         box &checkbox @part(trigger) {
             key: "checkbox"
@@ -101,6 +101,7 @@ export template Checkbox {
             labelled-by: "#checkbox_label"
             aria-invalid: aria_invalid
             box &checkbox_mark @part(indicator) @visual-from(&checkbox, invalid) {
+                key: "checkbox_mark"
                 class: "app-checkbox-mark"
                 box &checkbox_glyph @part(glyph) {
                     key: "checkbox_glyph"
@@ -120,7 +121,8 @@ export template Checkbox {
                     }
                 }
             }
-            text &checkbox_label @part(caption) {
+            text &checkbox_label {
+                key: "checkbox_label"
                 class: "app-checkbox-label"
                 value: label
                 pointer-filter: "ignore-tree"

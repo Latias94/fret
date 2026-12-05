@@ -48,6 +48,7 @@ export template Dialog {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     if (presentation != embedded) {
         dialog &dialog ...root {
+            key: "dialog"
             class: "app-dialog"
             open <=>? open
             delegate-open: request_open
@@ -64,8 +65,7 @@ export template Dialog {
             } else {
                 button &dialog_trigger @part(trigger) {
                     key: "dialog_trigger"
-                    class: "app-button app-button-text"
-                    data-button-variant: "outline"
+                    class: "app-button app-button-text app-button-variant-outline"
                     label: trigger_label
                     on click => emit self::open()
                 }
@@ -85,14 +85,16 @@ export template Dialog {
                 role: role
                 labelled-by: "#dialog_title"
                 described-by: "#dialog_description"
-                col @part(panel) {
+                col export @part(panel) {
                     gap: $(space.md)
-                    text &dialog_title @part(title) {
+                    text &dialog_title {
+                        key: "dialog_title"
                         class: "app-overlay-title"
                         value: title
                     }
                     if (description != "") {
-                        text &dialog_description @part(description) {
+                        text &dialog_description {
+                            key: "dialog_description"
                             class: "app-overlay-description"
                             value: description
                         }
@@ -111,13 +113,14 @@ export template Dialog {
         }
     } else {
         box &dialog ...root {
+            key: "dialog"
             class: "app-dialog"
             if (has_slot("trigger")) {
                 box &dialog_anchor @part(trigger) {
                     slot trigger {
                         button &dialog_trigger {
-                            class: "app-button app-button-text"
-                            data-button-variant: "outline"
+                            key: "dialog_trigger"
+                            class: "app-button app-button-text app-button-variant-outline"
                             label: trigger_label
                             aria-expanded: open
                             on click => emit self::open()
@@ -134,11 +137,13 @@ export template Dialog {
                     labelled-by: "#dialog_title"
                     described-by: "#dialog_description"
                     text &dialog_title @part(title) {
+                        key: "dialog_title"
                         class: "app-overlay-title"
                         value: title
                     }
                     if (description != "") {
                         text &dialog_description @part(description) {
+                            key: "dialog_description"
                             class: "app-overlay-description"
                             value: description
                         }
@@ -172,8 +177,7 @@ template AppDialogFooter {
             if (show_cancel) {
                 button &dialog_cancel @part(close) {
                     key: "dialog_cancel"
-                    class: "app-button app-button-text"
-                    data-button-variant: "outline"
+                    class: "app-button app-button-text app-button-variant-outline"
                     label: cancel_label
                     autofocus: true
                     on click => emit self::close()

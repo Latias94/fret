@@ -1,5 +1,7 @@
 @fret(1)
 
+@style-facts { level: String }
+
 import "inspector_section.fret"
 layer components {
     style (.studio-console) {
@@ -152,16 +154,16 @@ layer components {
         vertical-align: "center"
         text-overflow: "ellipsis"
     }
-    style (.studio-console-level[data-level="info"]) {
+    style (.studio-console-level[level="info"]) {
         color: $(status.info)
     }
-    style (.studio-console-level[data-level="warning"]) {
+    style (.studio-console-level[level="warning"]) {
         color: $(status.warning)
     }
-    style (.studio-console-level[data-level="error"]) {
+    style (.studio-console-level[level="error"]) {
         color: $(status.danger)
     }
-    style (.studio-console-level[data-level="success"]) {
+    style (.studio-console-level[level="success"]) {
         color: $(status.success)
     }
     style (.studio-console-repeat) {
@@ -218,7 +220,7 @@ template LogSeverityFilter {
     param inout checked: Bool
     param counts: LogSeverityCount? = null
     forward root: Props<Layout, Paint, A11y>
-    toggle &severity_control @part(filter) ...root {
+    toggle &severity_control ...root {
         value <=>? checked
         box &severity_toggle @part(trigger) {
             class: "studio-console-control studio-console-filter"
@@ -230,7 +232,8 @@ template LogSeverityFilter {
                 color: checked ? $(text.primary) : $(text.secondary)
                 pointer-filter: "ignore-tree"
             }
-            text &totals @part(severity-count) {
+            text &totals {
+                key: "totals"
                 class: "studio-console-meta"
                 display: counts != null ? "flex" : "none"
                 value: f"{counts.raw ?? 0}/{counts.groups ?? 0}"
@@ -253,24 +256,27 @@ export template LogRow {
         box &line {
             class: "studio-console-line"
             text &time @part(time) {
+                key: "time"
                 class: "studio-console-meta studio-console-column"
                 value: entry.time ?? time
             }
-            text &level @part(severity) {
+            text &level @part(severity) @fact(level, entry.level ?? level) {
                 class: "studio-console-meta studio-console-column studio-console-level"
-                data-level: entry.level ?? level
                 value: entry.level_label ??((entry.level ?? level) == "error" ? "Error" :(entry.level ?? level) == "warning" ? "Warn" :(entry.level ?? level) == "success" ? "Success" : "Info")
             }
             text &message @part(message) {
+                key: "message"
                 class: "studio-console-message"
                 value: entry.message ?? message
                 selectable: true
             }
             text &repeats @part(repeat) {
+                key: "repeats"
                 class: "studio-console-meta studio-console-column studio-console-repeat"
                 value: f"{(entry.repeats ?? repeats) > 1 ? "×" : ""}{(entry.repeats ?? repeats) > 1 ? (entry.repeats ?? repeats) : ""}"
             }
             text &detail @part(detail) {
+                key: "detail"
                 class: "studio-console-detail"
                 value: entry.detail ?? detail
                 display:(entry.detail ?? detail) != "" ? "flex" : "none"
@@ -305,8 +311,10 @@ export template LogConsole {
         class: "studio-console"
         key-context: key_context
         box &header @part(header) {
+            key: "header"
             class: "studio-panel-header studio-console-header"
             text &title @part(title) {
+                key: "title"
                 class: "studio-panel-title studio-console-title"
                 value: label
             }
@@ -318,6 +326,7 @@ export template LogConsole {
             }
             if (new_count > 0) {
                 button &new_entries @part(new-entries) {
+                    key: "new-entries"
                     class: "studio-console-control studio-console-latest"
                     label: f"{new_count} new"
                     aria-label: f"Show {new_count} new entries"
@@ -327,6 +336,7 @@ export template LogConsole {
             }
             if (can_clear) {
                 button &clear @part(clear) {
+                    key: "clear"
                     class: "studio-console-control"
                     aria-label: f"{clear_label} {label}"
                     on click => emit self::clear()
@@ -351,6 +361,7 @@ export template LogConsole {
             box &filters @part(filters) {
                 class: "studio-console-filters"
                 text_input &search @part(search) {
+                    key: "search"
                     class: "studio-console-search"
                     aria-label: "Search log messages"
                     placeholder: "Search logs"
@@ -373,7 +384,7 @@ export template LogConsole {
                     counts: severity_counts.success,
                 )
                 if (collapsible) {
-                    toggle &collapse_control @part(collapse) {
+                    toggle &collapse_control {
                         value <=> collapse
                         box &collapse @part(trigger) {
                             class: "studio-console-control studio-console-filter"
@@ -391,6 +402,7 @@ export template LogConsole {
         }
         if (has_slot("viewport")) {
             scroll_view &viewport @part(viewport) {
+                key: "viewport"
                 bg: $(surface.input)
                 width: 100%
                 height: 0px

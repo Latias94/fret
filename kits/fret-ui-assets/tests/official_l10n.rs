@@ -22,20 +22,25 @@ use fret_ui_assets::BuiltinAssetProvider;
 const SOURCE: &[u8] = br#"
 @fret(1)
 import "@fret-ui/app/components/field.fret" as app
-import "@fret-ui/app/themes/dark.fret" as app
 import "@fret-ui/studio/components/tree_outliner.fret" as studio
-import "@fret-ui/studio/themes/dark.fret" as studio
+import "@fret-ui/studio/themes/dark.fret"
+theme dark @theme(palette: "dark") {
+    import "@fret-ui/app/themes/dark.fret" as app
+}
 
 extern field_label: String
 state samples: Int = 8
 state selection: String = "scene"
+action rename(Object) = "scene.rename"
 
 template Main {
-    box {
+    box @theme(apply: "dark") {
         width: 400px
         flex-direction: "column"
         app::NumberField(label: field_label, value: samples)
-        studio::TreeOutliner(selection: selection, selection_mode: "single", on_rename: "scene.rename")
+        studio::TreeOutliner(selection <=> selection, selection_mode: "single") {
+            on rename(request) => emit rename(request)
+        }
     }
 }
 "#;

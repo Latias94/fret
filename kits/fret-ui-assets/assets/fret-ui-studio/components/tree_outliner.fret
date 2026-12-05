@@ -48,14 +48,16 @@ export template TreeOutliner {
         height: fill ? 0px : null
         flex-grow: fill ? 1 : 0
         box &header @part(header) {
+            key: "header"
             class: "studio-panel-header"
             text &title @part(title) {
+                key: "title"
                 class: "studio-panel-title"
                 value: label
             }
             slot tools
         }
-        tree_view &outline @part(outline) {
+        tree_view &outline {
             key: "outline"
             class: "studio-outline-branch"
             labelled-by: "#title"
@@ -75,13 +77,14 @@ export template TreeOutliner {
             on rename(request) => emit self::rename(request)
             on delete(request) => emit self::delete(request)
             on drop(request) => emit self::drop(request)
-            scroll_view &rows @part(viewport) {
+            scroll_view &rows {
+                key: "rows"
                 class: "studio-outline-scroll"
                 height: 100%
                 focusable: false
                 if (empty) {
                     slot empty {
-                        text &outline_empty @part(empty) {
+                        text &outline_empty {
                             class: "studio-outliner-empty"
                             value: empty_label
                         }

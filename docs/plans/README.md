@@ -63,7 +63,7 @@ flowchart TD
 - **Plan 12 (Done).** `12a` Kernel, GPU, and host hardening plus the cookbook (Done) → `12b` Stateful
   oracle fuzzer and dual-tier goldens (Done).
 - **Plan 13 (Done).** `13a` Kernel projection, unified Presence, LayerStack graph & multimodal normalization (Done) → `13b` `fret-base` canonical exemplar & public authoring seam (Done) → `13c` 6 parallel family reference audits & official skin convergence (Done).
-- **Plan 14 (In Progress).** `14a` Retire `fret-dock` for `dockspace` + `kits/fret-dockspace`, Studio pillars hardening, quick-win registry additions, HUD recipes, single-source stories & canonical `fret-lock.json` (In Progress) → Post-Cutover UI Visual, Interaction & Base FSM Hardening Gate → parallel `14b` (`fret-base` extensions, `kits/fret-datetime` on `jiff`, theme/skin DX) | `14c` (`kits/fret-graph` & `kits/fret-timeline`) | `14d` (Browser Playground, Native CST transactional `fret diff`/`fret upgrade` & Zero-Prior AI Tooling) | `14e` (Game UI Mechanics Kit `kits/fret-game` & Tactical Whitebox Registry `@fret-ui/game`).
+- **Plan 14 (In Progress).** `14a` Retire `fret-dock` for `dockspace` + `kits/fret-dockspace`, Studio pillars hardening, quick-win registry additions, HUD recipes, single-source stories & canonical `fret-lock.json` (In Progress) → UI Visual, Interaction & Base FSM Hardening Gate → parallel `14b` (`fret-base` extensions, `kits/fret-datetime` on `jiff`, theme/skin DX) | `14c` (`kits/fret-graph` & `kits/fret-timeline`) | `14d` (Browser Playground, Native CST transactional `fret diff`/`fret upgrade` & Zero-Prior AI Tooling) | `14e` (Game UI Mechanics Kit `kits/fret-game` & Tactical Whitebox Registry `@fret-ui/game`).
 
 ## Shared Non-Negotiable Invariants (Every Plan)
 

@@ -22,12 +22,15 @@ use fret_ui_assets::BuiltinAssetProvider;
 
 const APP: &str = r#"
 @fret(1)
-action choose(Value) = "choose"
+action choose(RowKey) = "choose"
 
 action move() = "move"
 action zoom() = "zoom"
+extern items: List<skin::MenuItem>
+extern orientation: String
+extern show_move: Bool
 import "@fret-ui/app/components/menu.fret" as skin
-import "@fret-ui/app/components/toolbar.fret" as skin
+import "@fret-ui/app/components/toolbar.fret" as tools_skin
 import "@fret-ui/app/themes/dark.fret"
 template Main {
     box {
@@ -37,14 +40,20 @@ template Main {
         gap: 10px
         padding: 24px
         menu_bar &bar {
+            key: "bar"
             aria-label: "Commands"
-            skin::Menu &commands(part: "entry", trigger_label: "Actions", items: items, on_select: choose)
+            skin::Menu &commands(part: "entry", trigger_label: "Actions", items: items) {
+                on select(item) => emit choose(item)
+            }
         }
-        skin::ContextMenu &context(label: "Scene", items: items, on_select: choose)
+        skin::ContextMenu &context(label: "Scene", items: items) {
+            on select(item) => emit choose(item)
+        }
         button &before_tools {
+            key: "before_tools"
             value: "Before tools"
         }
-        skin::Toolbar(label: "Tools", orientation: orientation) {
+        tools_skin::Toolbar(label: "Tools", orientation: orientation) {
             if (show_move) {
                 button &move @part(item) {
                     value: "Move"
@@ -61,19 +70,23 @@ template Main {
             }
         }
         button &after {
+            key: "after"
             value: "After tools"
         }
         radial_menu &dial {
+            key: "dial"
             aria-label: "Dial"
             height: 112px
             width: 174px
             box &east @part(item) {
+                key: "east"
                 aria-label: "East"
                 item-key: "east"
                 width: 60px
                 height: 28px
             }
             box &west @part(item) {
+                key: "west"
                 aria-label: "West"
                 item-key: "west"
                 width: 60px
@@ -86,10 +99,17 @@ template Main {
 
 const STUDIO: &str = r#"
 @fret(1)
-action choose(Value) = "choose"
+action choose(RowKey) = "choose"
 
-import "@fret-ui/studio/index.fret" as skin
+import "@fret-ui/studio/components/menu_bar.fret"
+import "@fret-ui/studio/components/context_menu.fret"
+import "@fret-ui/studio/components/tool_strip.fret" as tools_skin
 import "@fret-ui/studio/themes/dark.fret"
+extern items: List<MenuEntry>
+extern menus: List<MenuItem>
+extern tools: List<tools_skin::ToolItem>
+extern orientation: "horizontal" | "vertical"
+action tool(RowKey)
 template Main {
     box {
         width: 100%
@@ -97,8 +117,11 @@ template Main {
         flex-direction: "column"
         gap: 12px
         padding: 22px
-        skin::MenuBar &bar(label: "Commands", menus: menus, on_select: choose)
-        skin::ContextMenu &context(label: "Scene", items: items, on_select: choose) {
+        MenuBar &bar(label: "Commands", menus: menus) {
+            on select(item) => emit choose(item)
+        }
+        ContextMenu &context(label: "Scene", items: items) {
+            on select(item) => emit choose(item)
             slot target {
                 button {
                     value: "Target"
@@ -108,19 +131,25 @@ template Main {
             }
         }
         button &before_tools {
+            key: "before_tools"
             value: "Before tools"
         }
-        skin::ToolStrip(label: "Tools", tools: tools, orientation: orientation, on_activate: "tool")
+        tools_skin::ToolStrip(label: "Tools", tools: tools, orientation: orientation) {
+            on activate(item) => emit tool(item)
+        }
         button &after {
+            key: "after"
             value: "After tools"
         }
         radial_menu &dial {
+            key: "dial"
             aria-label: "Dial"
             height: 112px
             width: 174px
             box {
                 flex-direction: "column"
                 text &east @part(item) {
+                    key: "east"
                     value: "East"
                     aria-label: "East"
                     item-key: "east"
@@ -128,6 +157,7 @@ template Main {
                     height: 28px
                 }
                 text &west @part(item) {
+                    key: "west"
                     value: "West"
                     aria-label: "West"
                     item-key: "west"
@@ -142,7 +172,9 @@ template Main {
 
 const INDEPENDENT: &str = r#"
 @fret(1)
-action choose(Value) = "choose"
+action choose(RowKey) = "choose"
+extern orientation: String
+extern show_move: Bool
 
 template Main {
     box {
@@ -237,6 +269,7 @@ template Main {
             }
         }
         button &before_tools {
+            key: "before_tools"
             value: "Before tools"
         }
         toolbar {
@@ -259,6 +292,7 @@ template Main {
             }
         }
         button &after {
+            key: "after"
             value: "After tools"
         }
         radial_menu {
@@ -266,12 +300,14 @@ template Main {
             height: 112px
             width: 174px
             box &east @part(item) {
+                key: "east"
                 aria-label: "East"
                 item-key: "east"
                 width: 60px
                 height: 28px
             }
             box &west @part(item) {
+                key: "west"
                 aria-label: "West"
                 item-key: "west"
                 width: 60px
@@ -335,6 +371,7 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
         );
     }
     let mut store = fret_data::DataStore::new();
+    let command = if source == STUDIO { "command" } else { "item" };
     let record = |id: &str, label: &str, kind: &str, checked: bool| {
         UiValue::Object(Arc::new(
             [
@@ -343,7 +380,7 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
                 ("kind".into(), kind.into()),
                 (
                     "checked".into(),
-                    if kind.is_empty() {
+                    if kind == command {
                         UiValue::Null
                     } else {
                         checked.into()
@@ -360,7 +397,7 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
             ("label".into(), "More".into()),
             (
                 "items".into(),
-                UiValue::List(vec![record("nested", "Nested", "", false)].into()),
+                UiValue::List(vec![record("nested", "Nested", command, false)].into()),
             ),
         ]
         .into_iter()
@@ -368,7 +405,7 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
     ));
     let items = UiValue::List(
         vec![
-            record("copy", "Copy", "", false),
+            record("copy", "Copy", command, false),
             record("snap", "Snap", "checkbox", false),
             record("linear", "Linear", "radio", true),
             record("log", "Log", "radio", false),
@@ -569,20 +606,24 @@ fn app_context_menu_preserves_one_custom_button_tab_stop() {
 
     import "@fret-ui/app/components/menu.fret" as skin
     import "@fret-ui/app/themes/dark.fret"
+    extern items: List<skin::MenuItem>
     template Main {
         box {
             flex-direction: "column"
             button &before {
+                key: "before"
                 value: "Before"
             }
             skin::ContextMenu(label: "Scene", items: items) {
                 button &custom {
+                    key: "custom"
                     value: "Custom"
                     width: 110px
                     height: 32px
                 }
             }
             button &after {
+                key: "after"
                 value: "After"
             }
         }

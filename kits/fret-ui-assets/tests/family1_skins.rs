@@ -29,8 +29,10 @@ import "@fret-ui/app/themes/light.fret"
 import "@fret-ui/app/components/field.fret"
 import "@fret-ui/app/components/form.fret"
 import "@fret-ui/app/components/scroll_area.fret"
-import "@fret-ui/studio/themes/dark.fret" as studio
 import "@fret-ui/studio/components/split_panel.fret" as studio
+theme dark @theme(palette: "dark") {
+    import "@fret-ui/studio/themes/dark.fret" as studio
+}
 extern issue: String = "issue"
 state title: String = "Origin"
 action save() = "save"
@@ -40,9 +42,11 @@ template Main {
         height: 380px
         flex-direction: "column"
         gap: 10px
-        Form(on_submit: "save") {
+        Form(show_submit: true) {
+            on submit => emit save()
             slot label {
                 text &heading {
+                    key: "heading"
                     value: "Project settings"
                 }
             }
@@ -59,14 +63,16 @@ template Main {
                 }
             }
         }
-        ScrollArea(orientation: "both", visibility: "always", width: 220, height: 95) {
+        ScrollArea(orientation: "both", visibility: "always") {
+            root { width: 220px; height: 95px }
             box {
                 width: 460px
                 height: 280px
                 flex-shrink: 0
             }
         }
-        studio::SplitPanel(width: 220, height: 50, ratio: 0.65) {
+        studio::SplitPanel(default_ratio: 0.65, reset_ratio: 0) {
+            root { width: 220px; height: 50px }
             slot first {
                 text {
                     value: "Primary"
@@ -95,13 +101,16 @@ template Main {
         flex-direction: "column"
         gap: 10px
         form &form {
+            key: "form"
             on submit => emit save()
             flex-direction: "column"
             text &heading @part(label) {
+                key: "heading"
                 value: "Project settings"
                 height: 20px
             }
             field &field {
+                key: "field"
                 error: issue
                 required: true
                 flex-direction: "column"
@@ -112,6 +121,7 @@ template Main {
                 box @part(input) {
                     height: 30px
                     text_input &input {
+                        key: "input"
                         value <=> title
                         described-by: "#help"
                         width: 180px
@@ -119,10 +129,12 @@ template Main {
                     }
                 }
                 text &help {
+                    key: "help"
                     value: "Public title"
                     height: 20px
                 }
                 text &field_error @part(error) {
+                    key: "field_error"
                     value: ""
                     height: 20px
                 }
@@ -134,6 +146,7 @@ template Main {
             }
         }
         scroll_area &scroll_area {
+            key: "scroll_area"
             width: 220px
             height: 95px
             scroll_view @part(viewport) {
@@ -147,12 +160,14 @@ template Main {
                 }
             }
             box &scroll_area_track @part(vertical-track) {
+                key: "scroll_area_track"
                 width: 10px
                 box @part(vertical-thumb) {
                     width: 10px
                 }
             }
             box &scroll_area_horizontal_track @part(horizontal-track) {
+                key: "scroll_area_horizontal_track"
                 height: 10px
                 box @part(horizontal-thumb) {
                     height: 10px
@@ -160,11 +175,13 @@ template Main {
             }
         }
         split_pane &split_panel {
+            key: "split_panel"
             width: 220px
             height: 50px
             default-value: 0.65
             box @part(first)
             box &divider @part(handle) {
+                key: "divider"
                 width: 4px
                 aria-label: "Primary pane"
             }
@@ -230,7 +247,7 @@ fn mount(source: &'static str) -> FretTester {
     let tags: Vec<_> = CONTROL_TAGS
         .iter()
         .copied()
-        .chain([fret_inspector::InspectorParts::TAG_SPEC])
+        .chain([fret_inspector::ModelInspectorParts::TAG_SPEC])
         .collect();
     let mut ui =
         FretTester::mount_with_store(blueprint, "Main", (350.0, 380.0), &tags, store).unwrap();
@@ -311,18 +328,26 @@ fn form_feedback_keeps_an_active_submit_stable_during_consumer_replay() {
         replay.update(&ui);
         let form = replay.node(&ui, "form");
         assert_eq!(form.data().role(), Role::Form);
+        let form_control = ui.base.control(node(&ui, "form")).unwrap();
+        let label = ui
+            .base
+            .state(form_control)
+            .unwrap()
+            .part(PartId("label"))
+            .unwrap();
+        assert_eq!(
+            ui.tree.find_by_key(label, "heading"),
+            Some(node(&ui, "heading"))
+        );
         assert_eq!(
             form.data().labelled_by(),
-            [accesskit::NodeId(
-                ui.tree.semantics_id(node(&ui, "heading"))
-            )]
+            [accesskit::NodeId(ui.tree.semantics_id(label))]
         );
         let input_id = replay.node(&ui, "input").id();
         assert!(replay.node(&ui, "input").data().is_required());
-        let form = ui.base.control(node(&ui, "form")).unwrap();
         let save = ui
             .base
-            .state(form)
+            .state(form_control)
             .unwrap()
             .part(PartId("trigger"))
             .unwrap();
@@ -419,6 +444,7 @@ fn app_custom_field_error_replaces_default_text_in_the_alert() {
                 }
                 slot error {
                     text &custom_error {
+                        key: "custom_error"
                         value: "Custom error"
                     }
                 }
@@ -527,34 +553,40 @@ fn app_composite_editors_register_and_text_area_keeps_its_label() {
 #[test]
 fn studio_numeric_row_is_focusable_and_distinguishes_driven_from_read_only() {
     let mut ui = mount(INSPECTOR);
-    let root = node(&ui, "property_inspector");
-    let rows =
-        fret_inspector::InspectorParts::attach(&ui.tree, &ui.store, ui.mounted().unwrap(), root)
-            .unwrap()
-            .rows;
+    let inspector = node(&ui, "property-inspector");
     let surface = ui.root();
     let mut replay = Replay::default();
+    let object = |fields: &[(&str, UiValue)]| {
+        UiValue::Object(Arc::new(
+            fields
+                .iter()
+                .map(|(key, value)| ((*key).into(), value.clone()))
+                .collect(),
+        ))
+    };
     for driven in [false, true] {
-        let row = UiValue::Object(Arc::new(
-            [
-                ("id", "mass".into()),
-                ("path", "mass".into()),
-                ("role", "field".into()),
-                ("kind", "float".into()),
-                ("label", "Mass".into()),
-                ("value", 42.0.into()),
-                ("depth", 0.into()),
-                ("keyframe", "unsupported".into()),
-                ("error", "".into()),
-                ("read_only", true.into()),
-                ("read_only_reason", "Locked by permissions".into()),
-                ("driven", driven.into()),
-            ]
-            .into_iter()
-            .map(|(key, value)| (key.into(), value))
-            .collect(),
-        ));
-        assert!(ui.store.set(rows, UiValue::List([row].into())));
+        let channel = object(&[
+            ("id", "mass/value".into()),
+            ("label", "".into()),
+            ("value", object(&[("Same", 42.0.into())])),
+            ("editable", false.into()),
+            ("read_only_reason", "Locked by permissions".into()),
+            ("driven", driven.into()),
+        ]);
+        let row = object(&[
+            ("id", "mass".into()),
+            ("label", "Mass".into()),
+            ("channels", UiValue::List([channel].into())),
+        ]);
+        assert!(
+            ui.with_mount(|_, store, _, mount| mount.publish_typed_controller_output(
+                store,
+                inspector,
+                "rows",
+                &UiValue::List([row].into()),
+            ))
+            .unwrap()
+        );
         ui.pump(Duration::ZERO).unwrap();
         let editor = node(&ui, "input");
         assert!(ui.tree.set_focus_in(surface, editor));

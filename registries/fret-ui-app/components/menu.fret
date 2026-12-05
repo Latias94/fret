@@ -333,17 +333,17 @@ template AppMenuItems {
 export template Menu {
     param items: List<MenuItem>? = null
     param selected: RowKey? = null
+    param part: "root" | "entry" = "root"
     param title: String = ""
     param trigger_label: String = "Open menu"
     event select(RowKey)
     event dismiss()
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    menu &menu @part(root) ...root {
+    menu &menu @part(name: part) ...root {
         class: "app-menu"
         box &menu_trigger @part(trigger) {
             key: "menu_trigger"
-            class: "app-button app-button-text app-menu-trigger"
-            data-button-variant: "outline"
+            class: "app-button app-button-text app-menu-trigger app-button-variant-outline"
             aria-label: trigger_label
             slot trigger {
                 text &menu_trigger_label {
@@ -364,7 +364,7 @@ export template Menu {
             aria-label: title == "" ? trigger_label : title
             on dismiss => emit self::dismiss()
             if (title != "") {
-                text &menu_title @part(title) {
+                text &menu_title {
                     class: "app-menu-title"
                     value: title
                 }
@@ -392,8 +392,7 @@ export template ContextMenu {
             slot default {
                 button @part(trigger) {
                     label: label
-                    class: "app-button app-button-text"
-                    data-button-variant: "outline"
+                    class: "app-button app-button-text app-button-variant-outline"
                     on context-menu => {
                         set context_open = true
                     }

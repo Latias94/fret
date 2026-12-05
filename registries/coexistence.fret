@@ -34,12 +34,13 @@ template Fixture {
         ) {
             on open => emit preview_settings_open()
             on close => emit preview_settings_close()
+            on dismiss => emit preview_settings_close()
             on confirm => emit preview_settings_save()
             slot body {
                 app::Input &settings_name(
                     label: "Project name",
                     description: "Used for the project and export folder.",
-                    value: project_name,
+                    value <=> project_name,
                 )
                 app::NumberField &settings_samples(
                     label: "Samples",

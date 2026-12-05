@@ -150,7 +150,7 @@ export template Field {
     param required: Bool = false
     param required_message: String = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    field &field @part(field) ...root {
+    field &field ...root {
         class: "app-field"
         disabled: disabled
         error: error
@@ -159,6 +159,7 @@ export template Field {
         labelled-by: "#field_label"
         if (label != "") {
             text &field_label export @part(label) @visual-from(&field, invalid, disabled) {
+                key: "field_label"
                 class: "app-field-label"
                 value: label
             }
@@ -173,14 +174,16 @@ export template Field {
                 invalid: error != "",
             )
         }
-        text &field_hint @part(description) @visual-from(&field, invalid, disabled) @class(
+        text &field_hint @visual-from(&field, invalid, disabled) @class(
             error-description,
             description == ""
         ) {
+            key: "field_hint"
             class: "app-field-hint app-field-feedback"
             value: description != "" ? description : error
         }
         col &field_error @part(error) {
+            key: "field_error"
             class: "app-field-feedback"
             role: "alert"
             slot error {
@@ -205,6 +208,8 @@ export template Input {
     param label: String = "Text"
     param description: String = ""
     param error: String = ""
+    param required: Bool = false
+    param required_message: String = ""
     param placeholder: String = ""
     param disabled: Bool = false
     param read_only: Bool = false
@@ -212,7 +217,10 @@ export template Input {
     param numeric: Bool = false
     param inout value: String
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    Field &input_field(label: label, description: description, error: error, disabled: disabled) ...root {
+    Field &input_field(
+        label: label, description: description, error: error, disabled: disabled,
+        required: required, required_message: required_message,
+    ) ...root {
         slot default(label_ref, description_ref, invalid) {
             InputGroup &input_frame(invalid: invalid) {
                 slot prefix(relay: true)
@@ -243,7 +251,7 @@ export template NumberField {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     Field &number_field(label: label, description: description) ...root {
         slot default(label_ref, description_ref, invalid) {
-            drag_number &number @part(number) {
+            drag_number &number {
                 value <=>? value
                 min: min
                 max: max
@@ -256,6 +264,7 @@ export template NumberField {
                     slot prefix {
                         slot prefix
                         button &number_decrease @part(decrease) {
+                            key: "number_decrease"
                             class: "app-number-step"
                             aria-label: t(
                                 "fret-ui-app-number-field-decrease",
@@ -278,6 +287,7 @@ export template NumberField {
                     }
                     slot suffix {
                         button &number_increase @part(increase) {
+                            key: "number_increase"
                             class: "app-number-step"
                             aria-label: t(
                                 "fret-ui-app-number-field-increase",
