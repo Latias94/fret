@@ -5,8 +5,8 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{
-    Interaction, Layer, LayerKind, MountTimer, Placement, PlacementSide, PlacementTarget, finite,
-    rect_axes,
+    FocusCause, Interaction, Layer, LayerKind, MountTimer, Placement, PlacementSide,
+    PlacementTarget, finite, rect_axes,
 };
 use crate::{NodeId, PointerId, TreeError, UiTree, layout::Display};
 
@@ -73,7 +73,7 @@ struct Shown {
 
 #[derive(Debug, Clone, Copy)]
 enum Trigger {
-    Hover(Hover),
+    Hover { sample: Hover, warm: bool },
     Focus,
     Semantic,
 }
@@ -328,7 +328,10 @@ impl UiTree {
             return None;
         }
         self.focused_seats().find_map(|(seat, focus)| {
-            if self.focus_surface(seat) != Some(root) || !self.focus_visible_for_seat(seat) {
+            if self.focus_surface(seat) != Some(root)
+                || !self.focus_visible_for_seat(seat)
+                || self.focus_cause_for_seat(seat) == Some(FocusCause::Restored)
+            {
                 return None;
             }
             let anchor = self.tooltip_anchor_for_focus(focus)?;
@@ -407,6 +410,13 @@ impl UiTree {
             let _ = self.style_mut(spec.content, |style| style.display = display);
             return None;
         }
+        let channel = self.intern_state_attr_channel("core-tooltip");
+        self.set_state_attr(
+            spec.content,
+            channel,
+            "data-instant",
+            matches!(trigger, Trigger::Hover { warm: true, .. }).then_some("group"),
+        );
         Some(Shown {
             anchor,
             content: spec.content,
@@ -498,6 +508,24 @@ impl UiTree {
         self.cancel_tooltip_except_focus(root, None);
     }
 
+    pub(crate) fn interactive_tooltip_contains_press(
+        &self,
+        root: NodeId,
+        pointer: PointerId,
+        target: Option<NodeId>,
+    ) -> bool {
+        self.tooltips
+            .surfaces
+            .get(&root)
+            .and_then(|surface| surface.shown)
+            .is_some_and(|shown| {
+                self.tooltips.providers[&shown.anchor].spec.interactive
+                    && self.tooltip_is_open(root, shown)
+                    && (target.is_some_and(|target| self.is_within(target, shown.content))
+                        || self.pointer_hits_layer(root, pointer, shown.content))
+            })
+    }
+
     pub(crate) fn cancel_tooltip_for_target(
         &mut self,
         root: NodeId,
@@ -529,7 +557,7 @@ impl UiTree {
             .map(|(hover, _)| hover)
             .or(surface.pending)
             .or_else(|| match surface.shown?.trigger {
-                Trigger::Hover(hover) => Some(hover),
+                Trigger::Hover { sample, .. } => Some(sample),
                 _ => None,
             })
             .or(surface.suppressed_hover);
@@ -613,11 +641,14 @@ impl UiTree {
 
         let hover = self.tooltip_candidate(root);
         if let Some(shown) = surface.shown
-            && let Trigger::Hover(last) = shown.trigger
-            && hover.map_or_else(
-                || self.tooltip_bridge_contains(root, shown, last.pointer),
-                |(hover, _)| last.same_trigger(hover),
-            )
+            && (self.tooltips.providers[&shown.anchor].spec.interactive
+                && self
+                    .hovered_trigger(root, |node| self.is_within(node, shown.content))
+                    .is_some()
+                || matches!(shown.trigger, Trigger::Hover { sample, .. } if hover.map_or_else(
+                    || self.tooltip_bridge_contains(root, shown, sample.pointer),
+                    |(hover, _)| sample.same_trigger(hover),
+                )))
         {
             return false;
         }
@@ -640,9 +671,11 @@ impl UiTree {
             .filter(|last| last.within_jitter(hover, jitter));
         let mut pending = previous.unwrap_or(hover);
         pending.elapsed += dt;
-        let warm =
-            surface.warm_remaining > 0.0 && surface.warm_mount == self.mount_scope(hover.anchor);
-        if !warm && pending.elapsed < finite(provider.spec.dwell_seconds).max(0.0) {
+        let dwelling = pending.elapsed < finite(provider.spec.dwell_seconds).max(0.0);
+        let warm = dwelling
+            && surface.warm_remaining > 0.0
+            && surface.warm_mount == self.mount_scope(hover.anchor);
+        if dwelling && !warm {
             if previous.is_none() {
                 surface.pending_timer = None;
                 let Ok(timer) = self.reserve_mount_timer(hover.anchor) else {
@@ -655,7 +688,15 @@ impl UiTree {
             return closed;
         }
         surface.pending = None;
-        surface.shown = self.open_tooltip(root, hover.anchor, provider, Trigger::Hover(hover));
+        surface.shown = self.open_tooltip(
+            root,
+            hover.anchor,
+            provider,
+            Trigger::Hover {
+                sample: hover,
+                warm,
+            },
+        );
         if surface.shown.is_some() {
             surface.warm_remaining = 0.0;
         }
@@ -674,14 +715,15 @@ impl UiTree {
     }
 
     fn tooltip_bridge_contains(&self, root: NodeId, shown: Shown, pointer: PointerId) -> bool {
-        if self.tooltips.providers[&shown.anchor].spec.interactive {
-            return self.pointer_hits_layer(root, pointer, shown.content);
-        }
         if self.active_input_device() != pointer.device()
             || !self.window_has_focus(root)
             || !self.can_interact_in(root, shown.anchor, Interaction::Pointer)
         {
             return false;
+        }
+        let interactive = self.tooltips.providers[&shown.anchor].spec.interactive;
+        if interactive && self.pointer_hits_layer(root, pointer, shown.content) {
+            return true;
         }
         let Some(point) = self.pointer_point_in(root, pointer) else {
             return false;
@@ -698,6 +740,9 @@ impl UiTree {
         else {
             return false;
         };
+        if interactive && popup.contains(point[0], point[1]) {
+            return false;
+        }
         hover_bridge_contains(anchor, popup, placement.side, point)
     }
 }
@@ -710,17 +755,18 @@ fn hover_bridge_contains(anchor: Rect, popup: Rect, side: PlacementSide, point: 
     let [a, p] = [anchor, popup].map(rect_axes);
     let [a0, a_size] = a[axis];
     let [p0, p_size] = p[axis];
-    let (start, end) = if a0 + a_size <= p0 {
-        (a0 + a_size, p0)
-    } else if p0 + p_size <= a0 {
-        (a0, p0 + p_size)
-    } else {
-        return false;
+    let (anchor_edge, gap) = match side {
+        PlacementSide::Below | PlacementSide::Right => (a0 + a_size, p0 - (a0 + a_size)),
+        PlacementSide::Above | PlacementSide::Left => (a0, a0 - (p0 + p_size)),
     };
-    if start == end {
+    if gap <= 0.0 {
         return false;
     }
-    let progress = (point[axis] - start) / (end - start);
+    let distance = match side {
+        PlacementSide::Below | PlacementSide::Right => point[axis] - anchor_edge,
+        PlacementSide::Above | PlacementSide::Left => anchor_edge - point[axis],
+    };
+    let progress = distance / gap;
     if !(0.0..=1.0).contains(&progress) {
         return false;
     }
@@ -730,4 +776,61 @@ fn hover_bridge_contains(anchor: Rect, popup: Rect, side: PlacementSide, point: 
     let start = a0 + (p0 - a0) * progress;
     let size = a_size + (p_size - a_size) * progress;
     (start..=start + size).contains(&point[cross])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_bridges_widen_toward_the_popup_on_all_four_sides() {
+        use PlacementSide::{Above, Below, Left, Right};
+
+        for (side, anchor, popup, near_anchor, near_popup) in [
+            (
+                Above,
+                Rect::new(10.0, 30.0, 10.0, 10.0),
+                Rect::new(40.0, 0.0, 50.0, 20.0),
+                [20.0, 27.5],
+                [50.0, 22.5],
+            ),
+            (
+                Below,
+                Rect::new(10.0, 20.0, 10.0, 10.0),
+                Rect::new(40.0, 40.0, 50.0, 20.0),
+                [20.0, 32.5],
+                [50.0, 37.5],
+            ),
+            (
+                Left,
+                Rect::new(30.0, 10.0, 10.0, 10.0),
+                Rect::new(0.0, 40.0, 20.0, 50.0),
+                [27.5, 20.0],
+                [22.5, 50.0],
+            ),
+            (
+                Right,
+                Rect::new(20.0, 10.0, 10.0, 10.0),
+                Rect::new(40.0, 40.0, 20.0, 50.0),
+                [32.5, 20.0],
+                [37.5, 50.0],
+            ),
+        ] {
+            assert!(
+                hover_bridge_contains(anchor, popup, side, near_anchor),
+                "{side:?}"
+            );
+            assert!(
+                hover_bridge_contains(anchor, popup, side, near_popup),
+                "{side:?}"
+            );
+            let cross = usize::from(matches!(side, Left | Right));
+            let mut outside = near_anchor;
+            outside[cross] = near_popup[cross];
+            assert!(
+                !hover_bridge_contains(anchor, popup, side, outside),
+                "{side:?}"
+            );
+        }
+    }
 }

@@ -56,6 +56,7 @@ const ATTRS: &[&str] = &[
     "data-swipe-offset",
     "data-swipe-recovering",
     "data-anchor-hidden",
+    "data-instant",
 ];
 const PROPERTIES: &[PropSpec] = &[
     OPEN.value_properties()[0],
@@ -256,6 +257,7 @@ struct Hover {
     suppressed_focus: Option<(SeatId, u64)>,
     dwell: Option<Duration>,
     warm: Duration,
+    warm_open: bool,
     shown_for: Duration,
     automatic: bool,
     suppressed: bool,
@@ -773,6 +775,9 @@ impl Layers {
         for binding in &control.parts {
             let part = binding.owner.part;
             let mut next = projection();
+            if part == CONTENT && self.requested_open && self.hover.warm_open {
+                next.attr("data-instant", "group");
+            }
             if part == TRIGGER && self.kind != ControlKind::Tooltip {
                 next.semantics.has_popup = Some(HasPopup::Dialog);
                 next.semantics.controls.extend(self.content);
@@ -1058,6 +1063,9 @@ impl BaseRuntime {
             layers.recovery = None;
         }
         let presented = layers.presented(tree);
+        if !layers.requested_open && key.is_none() {
+            layers.hover.warm_open = false;
+        }
         if was_presented && !presented && layers.hover_kind() {
             layers.hover.warm = WARM_GRACE;
         }
@@ -1871,6 +1879,10 @@ impl BaseRuntime {
                 && tree.same_interaction_mount(control.root, other.root)
         });
         let target = control.part(TRIGGER);
+        let warm_open = layers.kind == ControlKind::Tooltip
+            && focus.is_none()
+            && warming
+            && layers.hover.dwell.is_some_and(|delay| !delay.is_zero());
         let ready = focus.is_some()
             || layers.hover.pointer.is_some_and(|pointer| {
                 pointer.on_trigger && (warming || layers.hover.dwell == Some(Duration::ZERO))
@@ -1915,6 +1927,9 @@ impl BaseRuntime {
         if request_open || can_close {
             layers.hover.automatic |= request_open;
             layers.hover.close_attempted |= can_close;
+            if request_open {
+                layers.hover.warm_open = warm_open;
+            }
             if let Some(target) = target {
                 let submitted = self.write_layer(
                     tree,
@@ -1935,6 +1950,7 @@ impl BaseRuntime {
                     && let Behavior::Layers(layers) = &mut self.controls[id].behavior
                 {
                     layers.hover.automatic = false;
+                    layers.hover.warm_open = false;
                 }
             }
         }
