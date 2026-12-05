@@ -13,22 +13,25 @@ layer components {
         flex-direction: "column"
     }
     style (.studio-split-divider) {
-        bg: $(border.default)
+        border-color: $(border.separator)
         flex-shrink: 0
         hit-slop: 3.5px
     }
     style (.studio-split-divider.horizontal) {
         width: 1px
+        border-start-width: 1px
     }
     style (.studio-split-divider.vertical) {
         height: 1px
+        border-top-width: 1px
     }
     style (.studio-split-divider:hover:not(:active, :disabled)) {
-        bg: $(accent.primary)
-        @transition(bg, 150ms, "ease-in")
+        border-color: $(accent.text)
+        @transition(border-color, 90ms, "ease-out")
     }
     style (.studio-split-divider:active) {
-        bg: $(accent.active)
+        border-color: $(border.focus)
+        @transition(border-color, 0ms, "linear")
     }
     style (.studio-split-divider:focus-visible) {
         ring-width: 2
@@ -64,6 +67,7 @@ export template SplitPanel {
         box &divider @part(handle) export @part(divider) {
             key: "divider"
             class: f"studio-split-divider {orientation}"
+            cursor: orientation == "horizontal" ? "col-resize" : "row-resize"
             aria-label: label
         }
         col &second @part(second) export @part(second) {

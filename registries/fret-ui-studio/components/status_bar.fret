@@ -35,7 +35,7 @@ layer components {
         flex-shrink: 0
         font-family: $(font.mono)
         font-size: $(font.size-sm)
-        color: $(text.muted)
+        color: $(text.secondary)
         text-box-trim: "cap-alphabetic"
         font-variant-numeric: "tabular"
         text-direction: "ltr"

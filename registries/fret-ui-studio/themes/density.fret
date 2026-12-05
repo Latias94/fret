@@ -4,18 +4,18 @@
 export theme compact {
     @tokens {
         density.row: 20
-        density.input: 18
-        density.section: 22
-        density.chrome: 24
+        density.input: 20
+        density.section: 24
+        density.chrome: 26
         density.status: 20
     }
 }
 export theme comfortable {
     @tokens {
-        density.row: 26
-        density.input: 24
-        density.section: 28
-        density.chrome: 28
+        density.row: 28
+        density.input: 26
+        density.section: 30
+        density.chrome: 32
         density.status: 24
     }
 }

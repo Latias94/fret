@@ -61,7 +61,7 @@ layer components {
         bg: $(surface.hover)
     }
     style (.outline-command:checked) {
-        color: $(accent.primary)
+        color: $(accent.text)
         bg: $(accent.subtle)
     }
     style (.outline-command:focus-visible) {

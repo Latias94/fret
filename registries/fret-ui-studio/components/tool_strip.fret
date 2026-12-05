@@ -60,15 +60,15 @@ layer components {
     }
     style (.studio-tool-button:selected) {
         bg: $(accent.subtle)
-        border-color: $(accent.primary)
+        border-color: $(accent.text)
     }
     style (.studio-tool-button:selected:hover) {
         bg: mix($(accent.subtle), $(surface.hover), 0.35)
-        border-color: $(accent.primary)
+        border-color: $(accent.text)
     }
     style (.studio-tool-button:selected:active) {
         bg: mix($(accent.subtle), $(surface.pressed), 0.6)
-        border-color: $(accent.primary)
+        border-color: $(accent.text)
     }
     style (.studio-tool-button:focus-visible) {
         inset-shadow-color: $(border.focus)

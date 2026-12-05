@@ -4,11 +4,13 @@ import "icon_button.fret"
 layer components {
     style (.studio-toggle-button) {
         bg: $(surface.control)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
         border-color: $(border.control)
     }
     style (.studio-toggle-button:checked:not(:disabled)) {
         bg: $(accent.subtle)
-        border-color: $(accent.primary)
+        border-color: $(accent.text)
     }
     style (.studio-toggle-button:checked:hover:not(:disabled)) {
         bg: mix($(accent.subtle), $(surface.hover), 0.3)
@@ -24,7 +26,7 @@ layer components {
         color: $(text.secondary)
     }
     style (.studio-toggle-icon[data-state="checked"]) {
-        color: $(accent.primary)
+        color: $(accent.text)
     }
     style (.studio-toggle-icon:disabled) {
         color: $(text.disabled)
