@@ -4325,6 +4325,69 @@ fn set_gallery_palette(tester: &mut FretTester, palette: &str) {
 }
 
 #[test]
+fn app_gallery_keeps_checked_styles_in_rtl() {
+    let mut pack = Pack::read("app");
+    let source = revision(&mut pack, "light", APP_SIZE, "@fret-ui/app/", false);
+    let mut ltr = mount_gallery(source.clone(), APP_SIZE, false);
+    let mut rtl = mount_gallery(source, APP_SIZE, true);
+    set_gallery_palette(&mut ltr, "light");
+    set_gallery_palette(&mut rtl, "light");
+
+    let parts = |tester: &FretTester| {
+        let find_parent = |key, label| {
+            let caption = tester
+                .mounted()
+                .unwrap()
+                .live_nodes()
+                .find(|&node| {
+                    tester.tree.key(node) == Some(key)
+                        && matches!(tester.tree.kind(node), Some(fret_core::NodeKind::Text(text)) if text == label)
+                })
+                .unwrap_or_else(|| panic!("missing {label} {key}"));
+            tester.tree.parent(caption).unwrap()
+        };
+        let track = keyed(tester, "switch_track");
+        let thumb = keyed(tester, "switch_thumb");
+        let balanced = find_parent("radio_caption", "Balanced");
+        let dot = tester.tree.find_by_key(balanced, "radio_dot").unwrap();
+        [
+            ("Auto-save track", track),
+            ("Auto-save thumb", thumb),
+            ("Balanced marker", tester.tree.parent(dot).unwrap()),
+            ("Balanced dot", dot),
+            (
+                "Workspace & Settings segment",
+                find_parent("segment_caption", "Workspace & Settings"),
+            ),
+            (
+                "Overview segment",
+                find_parent("segment_caption", "Overview"),
+            ),
+        ]
+    };
+    for ((name, ltr_id), (_, rtl_id)) in parts(&ltr).into_iter().zip(parts(&rtl)) {
+        let left = ltr.tree.style(ltr_id).unwrap();
+        let right = rtl.tree.style(rtl_id).unwrap();
+        assert_eq!(right.background, left.background, "{name} background");
+        assert_eq!(right.corners, left.corners, "{name} corners");
+        assert_eq!(right.border_color, left.border_color, "{name} border");
+        assert_eq!(right.decoration, left.decoration, "{name} decoration");
+        let [x, y] = ltr.tree.transform(ltr_id).unwrap_or_default().translate;
+        let expected = if name == "Auto-save thumb" {
+            assert!(x > 0.0, "checked thumb must translate in LTR");
+            [-x, y]
+        } else {
+            [x, y]
+        };
+        assert_eq!(
+            rtl.tree.transform(rtl_id).unwrap_or_default().translate,
+            expected,
+            "{name} translation"
+        );
+    }
+}
+
+#[test]
 fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
     let mut pack = Pack::read("studio");
     for theme in ["light", "dark", "high-contrast"] {

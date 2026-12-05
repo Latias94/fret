@@ -145,8 +145,11 @@ impl MountedNode {
             (store.origin(*path) == Some(PathOrigin::Asset)).then_some(*path)
         };
         fn sync_selector_states(&mut self, tree: &UiTree, id: NodeId, actual: PseudoState) -> bool = {
+            self.sync_selector_states_with_seeds(tree, id, actual, &mut [])
+        };
+        fn sync_selector_states_with_seeds(&mut self, tree: &UiTree, id: NodeId, actual: PseudoState, seeds: &mut [Option<UiValue>]) -> bool = {
             self.style.pseudo = self.forced.unwrap_or(actual);
-            self.rules.sync(&self.tag, &self.style, Some((tree, id)))
+            self.rules.sync(&self.tag, &self.style, Some((tree, id)), seeds)
         };
     }
 }
@@ -2799,7 +2802,12 @@ impl MountedBlueprint {
                     node.active = old.active;
                     node.forced = old.forced;
                 }
-                node.sync_selector_states(tree, id, tree.pseudo_state(id));
+                node.sync_selector_states_with_seeds(
+                    tree,
+                    id,
+                    tree.pseudo_state(id),
+                    &mut item.seeds,
+                );
                 let retagged = old.tag != node.tag;
                 if retagged || old.style.part != node.style.part {
                     store.mount_changes_mut(self.token).part_changed(id);
@@ -2820,7 +2828,12 @@ impl MountedBlueprint {
                     || old.max_string_bytes != node.max_string_bytes
             });
             if spawned {
-                node.sync_selector_states(tree, id, tree.pseudo_state(id));
+                node.sync_selector_states_with_seeds(
+                    tree,
+                    id,
+                    tree.pseudo_state(id),
+                    &mut item.seeds,
+                );
             }
             if changed {
                 let seeds = &mut item.seeds;

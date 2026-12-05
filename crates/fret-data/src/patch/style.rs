@@ -210,7 +210,7 @@ impl StyleRules {
         });
     }
 
-    pub(super) fn finish(&mut self) {
+    pub(super) fn finish(&mut self, seeds: &mut [Option<UiValue>]) {
         let key = |rule: &RuleCondition| {
             let rule = &rule.cascade;
             (rule.layer, rule.class, rule.tier, rule.order)
@@ -234,6 +234,10 @@ impl StyleRules {
             while moves[index] != index {
                 let target = moves[index];
                 self.props.swap(index, target);
+                // Reconciliation may rematch the rules after expansion seeded their values.
+                if !seeds.is_empty() {
+                    seeds.swap(index, target);
+                }
                 moves.swap(index, target);
             }
         }
@@ -304,7 +308,7 @@ impl StyleRules {
                 cascade,
             });
         }
-        self.finish();
+        self.finish(&mut []);
     }
 
     pub(super) fn sync(
@@ -312,6 +316,7 @@ impl StyleRules {
         tag: &str,
         state: &NodeStyleState,
         runtime: RuntimeAttrs<'_>,
+        seeds: &mut [Option<UiValue>],
     ) -> bool {
         let mut changed = false;
         let mut tier_changed = false;
@@ -324,7 +329,7 @@ impl StyleRules {
             changed |= std::mem::replace(&mut condition.matches, matches) != matches;
         }
         if tier_changed {
-            self.finish();
+            self.finish(seeds);
         }
         changed || tier_changed
     }

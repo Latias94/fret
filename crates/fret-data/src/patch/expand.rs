@@ -3090,7 +3090,7 @@ impl Expansion<'_> {
         for (_, rule, selector) in rules {
             self.append_style(&mut styles, (tag, state, runtime), &scope, rule, selector)?;
         }
-        styles.finish();
+        styles.finish(&mut []);
         Ok(styles)
     }
 
@@ -3567,7 +3567,7 @@ impl Expansion<'_> {
                 )?;
             }
         }
-        rules.finish();
+        rules.finish(&mut []);
         if props
             .iter()
             .chain(&rules.props)
