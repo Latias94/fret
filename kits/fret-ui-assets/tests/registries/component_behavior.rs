@@ -4,7 +4,7 @@ use fret_core::{
     EditMode, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, PointerButton,
     PointerId, PseudoState, UiAction, UiValue,
     behaviors::LayerKind,
-    input::PointerPhase,
+    input::{CursorIcon, PointerPhase},
     layout::Length,
     semantics::{Orientation, SemanticsFlags, SemanticsRole},
     text::TextVerticalAlign,
@@ -854,7 +854,20 @@ fn datagrid_tiles_keep_selected_fill_and_border_on_hover() {
 
 #[test]
 fn split_panel_paints_a_one_pixel_resting_divider_with_a_wider_hit_target() {
-    for theme in ["light", "dark"] {
+    for (theme, orientation, expected_border, cursor) in [
+        (
+            "light",
+            "horizontal",
+            [1.0, 0.0, 0.0, 0.0],
+            CursorIcon::ColResize,
+        ),
+        (
+            "dark",
+            "vertical",
+            [0.0, 0.0, 1.0, 0.0],
+            CursorIcon::RowResize,
+        ),
+    ] {
         let mut tester = mount(
             "studio",
             theme,
@@ -863,20 +876,152 @@ fn split_panel_paints_a_one_pixel_resting_divider_with_a_wider_hit_target() {
 
             import "@fret-ui/studio/components/split_panel.fret"
             "#,
-            r#"SplitPanel() { root { width: 320px; height: 100px } }"#,
+            &format!(
+                r#"SplitPanel(orientation: "{orientation}") {{ root {{ width: 320px; height: 100px }} }}"#
+            ),
             DataStore::new(),
         );
         tester.pump(Duration::ZERO).unwrap();
         let divider = keyed(&tester, "divider");
         let bounds = tester.tree.visual_bounds(divider).unwrap();
-        assert_eq!(bounds.width, 1.0, "{theme}");
-        assert_eq!(quad(&tester, bounds).0, token(&tester, "$border.default"));
-        let hit_slop_point = [bounds.x - 3.0, bounds.y + bounds.height / 2.0];
+        let [offset_x, offset_y] = if orientation == "horizontal" {
+            assert_eq!(bounds.width, 1.0);
+            [-3.0, bounds.height / 2.0]
+        } else {
+            assert_eq!(bounds.height, 1.0);
+            [bounds.width / 2.0, -3.0]
+        };
+        let (_, border, paint) = quad(&tester, bounds);
+        assert_eq!(border.0, expected_border, "{theme}");
+        assert_eq!(
+            paint.unwrap().border_color,
+            token(&tester, "$border.separator")
+        );
+        let hit_slop_point = [bounds.x + offset_x, bounds.y + offset_y];
         assert_eq!(
             tester.tree.hit_test(tester.root(), hit_slop_point),
             Some(divider)
         );
+        tester.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, hit_slop_point));
+        assert_eq!(tester.tree.cursor_icon(PointerId::Mouse), cursor);
     }
+}
+
+#[test]
+fn studio_checked_checkbox_keeps_its_keyboard_focus_stroke_visible() {
+    for theme in ["dark", "light", "high-contrast"] {
+        let mut ui = mount(
+            "studio",
+            theme,
+            r#"import "@fret-ui/studio/components/property_row.fret""#,
+            r#"
+            checkbox {
+                default-value: true
+                box @part(trigger) {
+                    key: "studio-check"
+                    class: "studio-inspector-checkbox"
+                    aria-label: "Visible"
+                }
+            }
+            "#,
+            DataStore::new(),
+        );
+        ui.pump(Duration::ZERO).unwrap();
+        key(&mut ui, KeyCode::Tab);
+        ui.pump(Duration::ZERO).unwrap();
+        let checkbox = keyed(&ui, "studio-check");
+        assert_eq!(ui.tree.focused(), Some(checkbox));
+        let style = ui.tree.style(checkbox).unwrap();
+        let decoration = style.decoration.unwrap();
+        let stroke = decoration
+            .shadows
+            .iter()
+            .find(|shadow| shadow.inset)
+            .unwrap();
+        assert_eq!(stroke.spread, 2.0);
+        assert_eq!(stroke.blur, 0.0);
+        assert_eq!(stroke.color, token(&ui, "$text.on-accent"));
+        assert!(
+            contrast_over(stroke.color, style.background) >= 3.0,
+            "{theme}"
+        );
+    }
+}
+
+#[test]
+fn studio_destructive_menu_option_paints_its_press_with_readable_ink() {
+    for theme in ["dark", "light", "high-contrast"] {
+        let mut ui = mount(
+            "studio",
+            theme,
+            r#"import "@fret-ui/studio/components/context_menu.fret""#,
+            r#"
+            ContextMenu(items: [{ id: "delete", label: "Delete selection", variant: "destructive" }]) {
+                slot trigger { text("Actions") }
+            }
+            "#,
+            DataStore::new(),
+        );
+        ui.pump(Duration::ZERO).unwrap();
+        ui.click(&Finder::Key("menu_trigger"), true).unwrap();
+        ui.pump_until_settled().unwrap();
+        let option = only(
+            &ui,
+            &Finder::Label("Delete selection").and(Finder::Role(SemanticsRole::MenuItem)),
+        );
+        let label = ui.tree.find_by_key(option, "label").unwrap();
+        let rect = ui.tree.visual_bounds(option).unwrap();
+        let point = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
+        ui.dispatch(PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, point));
+        ui.pump(Duration::ZERO).unwrap();
+        ui.pump(Duration::from_millis(80)).unwrap();
+        assert_eq!(
+            ui.tree.style(option).unwrap().background,
+            token(&ui, "$status.danger-tint")
+        );
+        ui.dispatch(PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point));
+        ui.pump(Duration::ZERO).unwrap();
+        let background = ui.tree.style(option).unwrap().background;
+        let ink = ui.tree.style(label).unwrap().text_color;
+        assert_eq!(ink, token(&ui, "$status.danger"));
+        assert_ne!(background, token(&ui, "$status.danger-tint"));
+        assert!(contrast_over(ink, background) >= 4.5, "{theme}");
+    }
+}
+
+#[test]
+fn studio_palette_launcher_focus_and_result_highlight_paint_independently() {
+    let mut ui = mount(
+        "studio",
+        "dark",
+        r#"
+        import "@fret-ui/studio/components/command_palette.fret"
+        state open: Bool = false
+        state query: String = ""
+        "#,
+        r#"CommandPalette(open <=> open, query <=> query, commands: [{ id: "snap", label: "Snap to grid" }])"#,
+        DataStore::new(),
+    );
+    ui.pump(Duration::ZERO).unwrap();
+    key(&mut ui, KeyCode::Tab);
+    ui.pump(Duration::ZERO).unwrap();
+    let launcher = keyed(&ui, "palette-open");
+    assert_eq!(ui.tree.focused(), Some(launcher));
+    let style = ui.tree.style(launcher).unwrap();
+    let decoration = style.decoration.unwrap();
+    assert!(decoration.shadows.iter().any(|stroke| {
+        stroke.inset && stroke.spread == 2.0 && stroke.color == token(&ui, "$border.focus")
+    }));
+
+    key(&mut ui, KeyCode::Enter);
+    ui.pump(Duration::from_millis(200)).unwrap();
+    let search = keyed(&ui, "palette-query");
+    assert_eq!(ui.tree.focused(), Some(search));
+    let option = only(&ui, &Finder::Label("Snap to grid"));
+    assert_eq!(
+        ui.tree.style(option).unwrap().background,
+        token(&ui, "$accent.subtle")
+    );
 }
 
 #[test]

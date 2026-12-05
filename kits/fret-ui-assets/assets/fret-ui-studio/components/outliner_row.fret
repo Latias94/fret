@@ -23,7 +23,7 @@ style (.studio-outliner-row:hover) {
 }
 style (.studio-outliner-row:selected) {
     bg: $(accent.subtle)
-    border-color: $(accent.primary)
+    border-color: $(accent.text)
 }
 style (.studio-outliner-row:selected:hover) {
     bg: mix($(accent.subtle), $(surface.hover), 0.35)

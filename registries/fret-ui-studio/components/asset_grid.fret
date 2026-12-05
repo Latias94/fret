@@ -47,15 +47,15 @@ style (.studio-asset-card:active) {
 }
 style (.studio-asset-card:selected) {
     bg: $(accent.subtle)
-    border-color: $(accent.primary)
+    border-color: $(accent.text)
 }
 style (.studio-asset-card:selected:hover) {
     bg: mix($(accent.subtle), $(surface.hover), 0.35)
-    border-color: $(accent.primary)
+    border-color: $(accent.text)
 }
 style (.studio-asset-card:selected:active) {
     bg: mix($(accent.subtle), $(surface.pressed), 0.6)
-    border-color: $(accent.primary)
+    border-color: $(accent.text)
 }
 style (.studio-asset-card:focus-visible) {
     inset-shadow-color: $(border.focus)
@@ -80,7 +80,7 @@ style (.studio-asset-type) {
     font-family: $(font.ui)
     font-size: $(font.size-sm)
     line-height: 16px
-    color: $(text.muted)
+    color: $(text.secondary)
     wrap: false
     text-overflow: "ellipsis"
     text-box-trim: "cap-alphabetic"

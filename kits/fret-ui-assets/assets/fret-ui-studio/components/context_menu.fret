@@ -28,15 +28,15 @@ layer components {
     }
     export style (.studio-menu-trigger:open) {
         bg: $(accent.subtle)
-        border-color: $(accent.primary)
+        border-color: $(accent.text)
     }
     export style (.studio-menu-trigger:open:hover:not(:disabled)) {
         bg: mix($(accent.subtle), $(surface.hover), 0.35)
-        border-color: $(accent.primary)
+        border-color: $(accent.text)
     }
     export style (.studio-menu-trigger:open:active:not(:disabled)) {
         bg: mix($(accent.subtle), $(surface.pressed), 0.6)
-        border-color: $(accent.primary)
+        border-color: $(accent.text)
     }
     export style (.studio-menu-trigger:focus-visible) {
         inset-shadow-color: $(border.focus)
@@ -53,6 +53,8 @@ layer components {
         padding: $(space.xs)
         radius: $(radius.lg)
         bg: $(surface.overlay)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
         border-width: 1
         border-color: $(border.default)
         shadow-color: $(shadow.overlay)
@@ -92,7 +94,7 @@ layer components {
     }
     style (.studio-context-heading) {
         flex-shrink: 0
-        color: $(text.muted)
+        color: $(text.secondary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
         font-weight: 500
@@ -116,14 +118,15 @@ layer components {
         bg: $(surface.pressed)
         @transition(bg, 0.0ms, "linear")
     }
-    style (.studio-context-option:open:not(:disabled)) {
+    style (.studio-context-option:open:not(:active, :disabled)) {
         bg: $(accent.subtle)
     }
     style (.studio-context-option.destructive:hover:not(:disabled)) {
         bg: $(status.danger-tint)
     }
     style (.studio-context-option.destructive:active:not(:disabled)) {
-        bg: mix($(status.danger-tint), $(status.danger), 0.15)
+        bg: mix($(status.danger-tint), $(status.danger), 0.08)
+        @transition(bg, 0.0ms, "linear")
     }
     style (.studio-context-option:hover:not(:disabled):not(:focus-visible)) {
         inset-shadow-color: $(border.strong)
@@ -174,7 +177,7 @@ layer components {
         color: $(text.secondary)
     }
     style (.studio-context-check) {
-        color: $(accent.primary)
+        color: $(accent.text)
         opacity: 0
         pointer-filter: "ignore-tree"
     }

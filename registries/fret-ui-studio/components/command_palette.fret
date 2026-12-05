@@ -27,6 +27,8 @@ layer components {
         padding: $(space.md)
         gap: $(space.sm)
         bg: $(surface.overlay)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
         radius: $(radius.lg)
         border-width: 1
         border-color: $(border.control)
@@ -58,6 +60,7 @@ layer components {
         border-color: $(border.control)
         radius: $(radius.sm)
         color: $(text.primary)
+        font-family: $(font.ui)
         font-size: $(font.size-md)
         text-box-trim: "cap-alphabetic"
     }
@@ -73,6 +76,7 @@ layer components {
         align-items: "center"
         padding-x: $(space.md)
         color: $(text.primary)
+        font-family: $(font.ui)
         font-size: $(font.size-sm)
         text-align: "start"
         text-box-trim: "cap-alphabetic"
@@ -101,6 +105,35 @@ layer components {
         inset-shadow-spread: 0px
         color: $(text.disabled)
     }
+    style (.studio-palette-trigger) {
+        min-height: $(density.row)
+        align-items: "center"
+        padding-x: $(space.md)
+        radius: $(radius.sm)
+        cursor: "pointer"
+        bg: $(surface.control)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
+        @transition(bg, 80ms, "ease-out")
+    }
+    style (.studio-palette-trigger:hover) {
+        bg: $(surface.hover)
+    }
+    style (.studio-palette-trigger:active) {
+        bg: $(surface.pressed)
+        @transition(bg, 0ms, "linear")
+    }
+    style (.studio-palette-trigger:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    style (.studio-palette-trigger-label) {
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        pointer-filter: "ignore-tree"
+    }
 }
 export struct CommandItem {
     id: RowKey
@@ -128,16 +161,14 @@ export template CommandPalette {
         authored-results: commands != null
         placement-inset: 56
         scrim-color: $(scrim.modal)
-        box &palette_trigger @part(trigger) {
+        box &palette_open @part(trigger) {
             key: "palette-open"
+            class: "studio-palette-trigger"
             aria-label: "Command palette"
             on click => emit self::open()
             slot trigger {
-                button &palette_open {
-                    class: "studio-palette-option"
-                    label: "Commands"
-                    aria-label: "Command palette"
-                    on click => emit self::open()
+                text("Commands") {
+                    class: "studio-palette-trigger-label"
                 }
             }
         }

@@ -50,6 +50,7 @@ layer components {
         max-width: 24%
         font-family: $(font.ui)
         font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
         color: $(text.muted)
         wrap: false
         text-overflow: "ellipsis"
@@ -118,6 +119,7 @@ layer components {
     style (.studio-property-group-label) {
         font-family: $(font.ui)
         font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
         font-weight: 600
         color: $(text.secondary)
         wrap: false
@@ -139,6 +141,7 @@ layer components {
         color: $(text.secondary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
         font-weight: 600
         letter-spacing: 0.6px
         wrap: false
@@ -148,10 +151,11 @@ layer components {
         width: 1px
         align-self: "stretch"
         flex-shrink: 0
-        bg: $(border.default)
+        border-start-width: 1px
+        border-color: $(border.separator)
     }
     export style (.studio-inspector-divider:hover) {
-        bg: $(accent.primary)
+        border-color: $(accent.text)
     }
     export style (.studio-inspector-editors.reflow) {
         flex-wrap: "wrap"
@@ -163,6 +167,7 @@ layer components {
         color: $(text.primary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
         wrap: false
         text-overflow: "ellipsis"
         clip-children: true
@@ -195,7 +200,7 @@ layer components {
     }
     export style (.studio-inspector-checkbox:checked:active) {
         bg: $(accent.active)
-        border-color: $(accent.primary)
+        border-color: $(accent.active)
     }
     export style (.studio-inspector-checkbox:indeterminate) {
         bg: $(accent.primary)
@@ -207,17 +212,14 @@ layer components {
     }
     export style (.studio-inspector-checkbox:indeterminate:active) {
         bg: $(accent.active)
-        border-color: $(accent.primary)
+        border-color: $(accent.active)
     }
     export style (.studio-inspector-checkbox:focus-visible) {
         inset-shadow-color: $(border.focus)
         inset-shadow-spread: 2px
     }
-    export style (.studio-inspector-check) {
-        width: 12px
-        height: 12px
-        color: $(text.on-accent)
-        pointer-filter: "ignore-tree"
+    export style (.studio-inspector-checkbox:focus-visible:is(:checked, :indeterminate)) {
+        inset-shadow-color: $(text.on-accent)
     }
     export style (.studio-inspector-input) {
         height: $(density.input)
@@ -252,6 +254,7 @@ layer components {
         color: $(text.primary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
         wrap: false
         text-overflow: "ellipsis"
     }
@@ -266,6 +269,8 @@ layer components {
         width: 144px
         flex-direction: "column"
         bg: $(surface.overlay)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
         border-width: 1
         border-color: $(border.control)
         radius: $(radius.sm)
@@ -276,7 +281,8 @@ layer components {
         color: $(text.primary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
-        line-height: 22px
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
         wrap: false
         text-overflow: "ellipsis"
     }
@@ -332,6 +338,7 @@ layer components {
         bg: $(surface.section)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
         font-weight: 600
         line-height: 18px
         text-align: "center"
@@ -348,6 +355,7 @@ layer components {
         color: $(text.primary)
         font-family: $(font.mono)
         font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
         font-variant-numeric: "tabular"
         line-height: 18px
         text-direction: "ltr"

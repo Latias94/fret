@@ -16,6 +16,8 @@ layer components {
         max-width: --available - width ?? 304
         max-height: --available - height
         bg: $(surface.overlay)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
         border-width: 1
         border-color: $(border.control)
         radius: $(radius.lg)
@@ -60,7 +62,7 @@ layer components {
     }
     style (.studio-hdr-button.chosen) {
         bg: $(accent.subtle)
-        color: $(accent.primary)
+        color: $(accent.text)
     }
     style (.studio-hdr-button:focus-visible) {
         ring-width: 1
@@ -130,7 +132,7 @@ layer components {
         padding-x: $(space.xs)
     }
     style (.studio-hdr-note) {
-        color: $(text.muted)
+        color: $(text.secondary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
     }

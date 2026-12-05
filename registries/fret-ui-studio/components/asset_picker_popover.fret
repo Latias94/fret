@@ -8,6 +8,8 @@ layer components {
         gap: $(space.sm)
         padding: $(space.sm)
         bg: $(surface.overlay)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
         border-width: 1
         border-color: $(border.control)
         radius: $(radius.lg)

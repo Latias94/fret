@@ -1,6 +1,7 @@
 @fret(1)
 
 import "property_row.fret"
+import "@fret-ui/icons/index.fret" as icons
 
 layer components {
     style (.workbench-inspector) {
@@ -96,7 +97,7 @@ layer components {
     }
     style (.workbench-command.pinned) {
         bg: $(accent.subtle)
-        color: $(accent.primary)
+        color: $(accent.text)
     }
     style (.workbench-command:focus-visible) {
         inset-shadow-color: $(border.focus)
@@ -130,6 +131,8 @@ layer components {
         width: 16px
         flex-shrink: 0
         bg: $(surface.control)
+        inset-shadow-color: $(rim.highlight)
+        inset-shadow-spread: 1px
         border-start-width: 2
         border-color: $(border.control)
         color: $(text.secondary)
@@ -170,7 +173,7 @@ layer components {
     style (.workbench-message) {
         min-width: 0px
         padding: $(space.sm)
-        color: $(text.muted)
+        color: $(text.secondary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
     }
@@ -183,7 +186,7 @@ layer components {
     }
     style (.workbench-channel-label) {
         min-width: 10px
-        color: $(text.muted)
+        color: $(text.secondary)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
         flex-shrink: 0
@@ -291,10 +294,8 @@ template WorkbenchScalar {
                 class: "studio-inspector-checkbox"
                 aria-label: label
                 if (match (scalar.boolean) { Same(value) => value, _ => false }) {
-                    icon {
-                        class: "studio-inspector-check"
-                        path: "M3 6l2 2 4-4"
-                        stroke-width: 1.5
+                    icons::Icon(path: $(icons::icon.check), size: 12, color: $(text.on-accent)) {
+                        root { pointer-filter: "ignore-tree" }
                     }
                 }
             }
@@ -373,7 +374,7 @@ template WorkbenchInspector {
                     width: 13px
                     height: 13px
                     stroke-width: 1.6
-                    color: pinned ? $(accent.primary) : $(text.secondary)
+                    color: pinned ? $(accent.text) : $(text.secondary)
                     pointer-filter: "ignore-tree"
                 }
             }
