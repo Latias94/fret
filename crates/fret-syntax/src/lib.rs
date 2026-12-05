@@ -11,6 +11,7 @@ mod parser;
 mod revision;
 mod source;
 mod span;
+mod string_literal;
 
 pub use cst::*;
 pub use diagnostic::*;
@@ -19,6 +20,7 @@ use parser::Entry;
 pub use source::*;
 pub use span::*;
 use std::sync::Arc;
+pub use string_literal::decode_string_literal;
 
 /// Resource budgets for lexing and parsing untrusted source text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -38,6 +38,8 @@ records! {
         /// Preserves anchor hover while the pointer travels toward this anchored layer.
         pub safe_corridor: bool,
         pub scrim_color: Color, pub backdrop_blur: f32,
+        /// Multiplier for the animated modal scrim presence.
+        pub scrim_opacity: f32,
         pub dismiss_on_escape: bool, pub dismiss_on_backdrop: bool, pub dismiss_on_blur: bool,
         pub outside_press: OutsidePressPolicy, pub dismiss_on_wheel: bool,
         /// Waits for a dismissal receipt before closing a non-modal overlay.
@@ -140,6 +142,7 @@ impl Layer {
             occlude: kind != LayerKind::Tooltip,
             safe_corridor: false,
             scrim_color: Color::TRANSPARENT,
+            scrim_opacity: 1.0,
             backdrop_blur: 0.0,
             dismiss_on_escape: false,
             dismiss_on_backdrop: false,

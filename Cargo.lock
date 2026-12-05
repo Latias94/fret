@@ -1254,7 +1254,6 @@ dependencies = [
  "fret-render",
  "rustc-hash 2.1.3",
  "swash",
- "ttf-noto-sans",
 ]
 
 [[package]]

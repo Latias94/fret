@@ -4,16 +4,17 @@ use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, DamageRegion, DrawCmd,
+    Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, Color, DamageRegion, DrawCmd,
     DrawList, Icon, Isolation, PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
 };
 use rustc_hash::FxHashMap;
 
+use crate::behaviors::{Layer, LayerKind};
 use crate::semantics::SemanticsFlags;
 use crate::spatial::TransformSpace;
 use crate::text::TextLayoutCache;
 use crate::tree::{TreeId, style::VisualStyle};
-use crate::{NodeId, NodeKind, SurfaceMapping, UiTree};
+use crate::{NodeId, NodeKind, PseudoState, SurfaceMapping, UiTree};
 
 mod damage;
 mod isolation;
@@ -326,9 +327,7 @@ fn extract(
         && styles.paint_borders.is_empty()
         && styles.decorations.is_empty()
         && styles.backdrop_blurs.is_empty());
-    let mut scrim = tree
-        .active_modal(root)
-        .filter(|layer| layer.scrim_color.a > 0.0 || layer.backdrop_blur > 0.0);
+    let mut scrim = modal_scrim(tree, root, None);
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: mapped_clip,
@@ -398,9 +397,8 @@ fn extract(
             .is_none()
             .then(|| {
                 let mount = tree.layer_local_extent(id)?;
-                let modal = tree.active_modal_for(root, id)?;
-                (modal.root == id && (modal.scrim_color.a > 0.0 || modal.backdrop_blur > 0.0))
-                    .then_some((modal, mount))
+                let modal = modal_scrim(tree, root, Some(id))?;
+                (modal.root == id).then_some((modal, mount))
             })
             .flatten();
         if let Some((layer, bounds, panel_clip)) = scrim
@@ -768,6 +766,67 @@ fn overlay_bounds(overlay: Option<&dyn PaintOverlay>, node: NodeId, bounds: Rect
     overlay?
         .bounds(node, bounds)
         .filter(|&rect| isolation::has_area(rect))
+}
+
+// Resolve one scrim per interaction extent, using the paint lifetime of each modal.
+// A transitioning upper modal crossfades the lower scrim in premultiplied color.
+fn modal_scrim(tree: &UiTree, surface: NodeId, target: Option<NodeId>) -> Option<Layer> {
+    if !tree.is_available(surface) {
+        return None;
+    }
+    let mut result: Option<Layer> = None;
+    for mut layer in tree.surface_layers(surface).filter(|layer| {
+        if layer.kind != LayerKind::Modal {
+            return false;
+        }
+        let eligibility = tree.eligibility(layer.root);
+        let exiting = tree.pseudo_state(layer.root).contains(PseudoState::EXITING);
+        (eligibility.is_interaction_branch()
+            && tree.interaction_mount_live(layer.root)
+            && tree.portal_is_live(layer.root)
+            || exiting && eligibility.is_painted())
+            && match target {
+                None => tree.layer_local_extent(layer.root).is_none(),
+                Some(id) => {
+                    tree.layer_local_extent(layer.root).is_some()
+                        && tree.layer_matches_mount(*layer, Some(id))
+                        && tree.layer_applies_with_global_scope(surface, *layer)
+                }
+            }
+    }) {
+        let presence = paint_opacity(tree.styles.flags[layer.root].opacity)
+            * paint_opacity(layer.scrim_opacity);
+        if presence < 1.0 {
+            let lower_color = result.map_or(Color::TRANSPARENT, |lower| lower.scrim_color);
+            let upper = layer.scrim_color;
+            let lower_weight = lower_color.a * (1.0 - presence);
+            let upper_weight = upper.a * presence;
+            let alpha = lower_weight + upper_weight;
+            let clamped_alpha = paint_opacity(alpha);
+            layer.scrim_color = if lower_weight == 0.0 {
+                Color {
+                    a: clamped_alpha,
+                    ..upper
+                }
+            } else if upper_weight == 0.0 {
+                Color {
+                    a: clamped_alpha,
+                    ..lower_color
+                }
+            } else {
+                Color::from_linear(
+                    (lower_color.r * lower_weight + upper.r * upper_weight) / alpha,
+                    (lower_color.g * lower_weight + upper.g * upper_weight) / alpha,
+                    (lower_color.b * lower_weight + upper.b * upper_weight) / alpha,
+                    clamped_alpha,
+                )
+            };
+            let lower_blur = result.map_or(0.0, |lower| lower.backdrop_blur);
+            layer.backdrop_blur = lower_blur * (1.0 - presence) + layer.backdrop_blur * presence;
+        }
+        result = Some(layer);
+    }
+    result.filter(|layer| layer.scrim_color.a > 0.0 || layer.backdrop_blur > 0.0)
 }
 
 fn paint_opacity(opacity: f32) -> f32 {

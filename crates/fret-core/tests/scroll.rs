@@ -1684,3 +1684,54 @@ fn routing_trace_reports_the_exact_wheel_path_without_allocations_when_disabled(
     tree.enable_routing_trace(false);
     assert!(tree.take_routing_trace().is_none());
 }
+
+#[test]
+fn keyboard_paging_skips_contained_axis_without_overflow() {
+    use fret_core::{KeyCode, KeyStroke, NavDirection};
+
+    for overflow in [false, true] {
+        let (mut tree, root, inner, row) = nested_viewports(OverscrollBehavior::Contain);
+        tree.node_mut(inner)
+            .unwrap()
+            .edit_style(|style| style.focus_mode = fret_core::FocusMode::All)
+            .unwrap();
+        if !overflow {
+            tree.node_mut(row)
+                .unwrap()
+                .edit_style(|style| style.height = Length::Px(70.0))
+                .unwrap();
+        }
+        layout(&mut tree);
+        assert!(tree.set_focus_in(root, inner));
+        assert_eq!(
+            tree.scroll_limit(inner)[1],
+            if overflow { 30.0 } else { 0.0 }
+        );
+        for (key, expected_outer) in [
+            (KeyCode::PageDown, 100.0),
+            (KeyCode::End, 200.0),
+            (KeyCode::PageUp, 100.0),
+            (KeyCode::Home, 0.0),
+            (KeyCode::Space, 100.0),
+            (KeyCode::Arrow(NavDirection::Down), 140.0),
+            (KeyCode::Arrow(NavDirection::Up), 100.0),
+            (KeyCode::Home, 0.0),
+        ] {
+            assert!(
+                tree.dispatch(
+                    root,
+                    InputEvent::KeyDown {
+                        stroke: KeyStroke::logical(key, Modifiers::default()),
+                        repeat: false
+                    },
+                    Default::default()
+                )
+                .consumed
+            );
+            assert_eq!(
+                tree.scroll_offset(root)[1],
+                if overflow { 0.0 } else { expected_outer }
+            );
+        }
+    }
+}

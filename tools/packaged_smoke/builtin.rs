@@ -18,31 +18,38 @@ use fret_table::{ColumnDef, DATA_TABLE_TAG, Row, Tables};
 use fret_test::FretTester;
 use fret_ui_assets::BuiltinAssetProvider;
 
-const SOURCE: &[u8] = br#"
-import "@fret-ui/app/index.fret" as=app
-import "@fret-ui/studio/gallery.fret" as=studio
-import "@fret-ui/icons/index.fret" as=icons
-theme dark color-scheme=dark {
-    import "@fret-ui/app/themes/dark.fret" as=app
-    import "@fret-ui/studio/themes/dark.fret" as=studio
+const SOURCE: &[u8] = br#"@fret(1)
+import "@fret-ui/app/index.fret" as app
+import "@fret-ui/studio/index.fret" as studio
+import "@fret-ui/studio/gallery.fret" as gallery
+import "@fret-ui/icons/index.fret" as icons
+theme dark @theme(palette: "dark") {
+    import "@fret-ui/app/themes/dark.fret" as app
+    import "@fret-ui/studio/themes/dark.fret" as studio
 }
-extern settings_open bool
-extern row_height float
-extern tile_width float
-action "settings.open"
+extern readonly settings_open: Bool? = "settings_open"
+extern readonly row_height: Int? = "row_height"
+extern readonly tile_width: Int? = "tile_width"
+action settings_open_action() = "settings.open"
 template Root {
-    box width=960 height=640 flex-direction=column {
-        box id=icon-holder { use "icons::Icon" path=$icons::icon.settings size=16; }
-        use "studio::InspectorSection" id=settings-section label="Studio settings" default_expanded=#true {
+    col @theme(apply: "dark") {
+        width: 960
+        height: 640
+        box &icon_holder {
+            key: "icon_holder"
+            icons::Icon(path: $(icons::icon.settings), size: 16)
+        }
+        studio::InspectorSection(label: "Studio settings", default_expanded: true) {
             slot default {
-                use "app::Dialog" id=settings open="{settings_open}" title="Settings" on_open="settings.open" {
-                    slot body { text "Settings body"; }
+                app::Dialog(open: settings_open ?? false, title: "Settings", request_open: true) {
+                    on open => emit settings_open_action()
+                    slot body { text("Settings body") }
                 }
             }
         }
-        use "app::DataTable" row_height="{row_height}"
-        use "app::DataGrid" tile_width="{tile_width}"
-        use "studio::Gallery" id=studio
+        app::DataTable(row_height: row_height ?? 24)
+        app::DataGrid(tile_width: tile_width ?? 72)
+        gallery::Gallery
     }
 }
 "#;
@@ -88,8 +95,8 @@ fn main() {
     let tile_width = store.key("tile_width");
     let dock_tabs = store.path("gallery.dock_tabs");
     assert!(store.set_typed(open, false));
-    assert!(store.set_typed(row_height, 24.0_f64));
-    assert!(store.set_typed(tile_width, 72.0_f64));
+    assert!(store.set_typed(row_height, 24_i64));
+    assert!(store.set_typed(tile_width, 72_i64));
     let scene_tab = UiValue::Object(Arc::new(BTreeMap::from([
         ("id".into(), UiValue::from("scene")),
         ("label".into(), UiValue::from("Scene")),
@@ -126,22 +133,22 @@ fn main() {
             surface.tree.key(node) == Some(key)
         })
     };
-    let studio = keyed("studio-gallery");
+    let studio = keyed("studio_gallery");
     assert_eq!(surface.mounted().unwrap().part(studio), Some("workspace"));
-    let icon = surface.tree.children(keyed("icon-holder"))[0];
+    let icon = surface.tree.children(keyed("icon_holder"))[0];
     assert!(
         matches!(surface.tree.kind(icon), Some(NodeKind::Icon(icon)) if !icon.paths().is_empty())
     );
-    let trigger = keyed("dialog-trigger");
+    let trigger = keyed("dialog_trigger");
     assert!(surface.tree.activate_semantic(root, trigger));
-    let settings_open = surface.tree.drain_actions().any(|action| matches!(action,
+    let settings_open = surface.take_output().actions.into_iter().any(|action| matches!(action,
         UiAction::Trigger { action, .. } if surface.store.action_interner().resolve(action) == Some("settings.open")
     ));
     assert!(settings_open);
     assert!(surface.store.set_typed(open, true));
     step(&mut surface, &mut tables, &mut grids);
-    let dialog = find(&surface.tree, root, "dialog-panel", |node| {
-        surface.tree.key(node) == Some("dialog-panel")
+    let dialog = find(&surface.tree, root, "dialog_panel", |node| {
+        surface.tree.key(node) == Some("dialog_panel")
     });
     assert_eq!(surface.tree.layer_surface(dialog), Some(root));
     assert_eq!(
@@ -176,8 +183,8 @@ fn main() {
     assert!(tiles.item_at(Cell::new(0, 0)).is_some());
     tiles.set_viewport([288., 108.]).unwrap();
     assert_eq!(tiles.lanes(), 4);
-    assert!(surface.store.set_typed(row_height, 30.0));
-    assert!(surface.store.set_typed(tile_width, 96.0));
+    assert!(surface.store.set_typed(row_height, 30_i64));
+    assert!(surface.store.set_typed(tile_width, 96_i64));
     step(&mut surface, &mut tables, &mut grids);
     assert_eq!(tables.get(table).unwrap().table.row_height(), 30.);
     let tiles = grids.get(grid).unwrap();

@@ -520,7 +520,10 @@ impl UiTree {
                             && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)
                             && owns_text_key.is_none()
                             && selectable.is_some_and(|id| self.edit_text_key(root, id, &stroke))
-                        || self.scroll_key(path, &stroke))
+                        || matches!(
+                            stroke.key,
+                            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
+                        ) && self.scroll_key(path, &stroke))
                 {
                     true
                 } else {
@@ -552,12 +555,16 @@ impl UiTree {
                                 || owns_text_key.is_none()
                                     && selectable
                                         .is_some_and(|id| self.edit_text_key(root, id, &stroke))
+                                || !stroke.modifiers.shift && self.scroll_key(path, &stroke)
                         }
-                        (
-                            Enter | KeyCode::NumpadEnter | Space | KeyCode::GamepadSouth,
-                            true,
-                            None,
-                        ) if !repeat => activate(self),
+                        (Space, true, None) if !repeat => {
+                            activate(self) || self.scroll_key(path, &stroke)
+                        }
+                        (Enter | KeyCode::NumpadEnter | KeyCode::GamepadSouth, true, None)
+                            if !repeat =>
+                        {
+                            activate(self)
+                        }
                         _ => {
                             let handled = self.bubble(path, &EventKind::KeyDown, source)
                                 | (owns_text_key.is_none()
