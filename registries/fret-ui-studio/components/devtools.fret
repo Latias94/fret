@@ -477,7 +477,7 @@ export template DevTools {
                                 }
                                 text {
                                     class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
-                                    value: f"{rule.layer ?? "components"}  {rule.specificity[0]}/{rule.specificity[1]}/{rule.specificity[2]}  {rule.source.file_id ?? ""} {rule.source.start ?? ""}+{rule.source.length ?? ""}"
+                                    value: f"{rule.layer ?? "components"}  {rule.tier ?? "inline"}  {rule.source != null ? f"{rule.source.file_id ?? ""} {rule.source.start ?? ""}+{rule.source.length ?? ""}" : ""}"
                                 }
                                 for token in (rule.tokens) key (token.id) {
                                     text {
