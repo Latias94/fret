@@ -46,6 +46,7 @@ extern readonly editor_grid_height: Int = "editor.grid_height"
 extern readonly editor_asset_path: List<studio::BreadcrumbItem> = "editor.asset_path"
 extern readonly editor_grid_zoom: Int = "editor.grid_zoom"
 extern readonly editor_grid_tiles: List<EditorGridTile> = "editor.grid_tiles"
+extern readonly editor_grid_selection: List<RowKey> = "editor.grid_selection"
 extern readonly editor_asset_kind: Int = "editor.asset_kind"
 extern readonly editor_devtools_open: Bool? = "editor.devtools_open"
 extern readonly editor_status_text: String = "editor.status"
@@ -255,6 +256,8 @@ template EditorWorkspace {
                             studio::CanvasEditors()
                             studio::AssetGrid &asset_browser(
                                 virtual: true,
+                                multiple: true,
+                                selection: editor_grid_selection,
                                 content_height: editor_grid_height,
                                 view_height: 122,
                                 label: t("editor-assets", fallback: "Assets"),

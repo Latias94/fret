@@ -610,12 +610,19 @@ impl Deck {
                     next.semantics.label = Some(card.toast.message.clone());
                 }
                 MESSAGE => {
-                    if let Some(card) = card
-                        && !matches!(tree.kind(node), Some(NodeKind::Text(text)) if *text == card.toast.message)
-                    {
-                        let _ = tree
-                            .node_mut(node)
-                            .and_then(|mut node| node.set_text(card.toast.message.clone()));
+                    if let Some(tone) = entry.and_then(|(_, entry)| entry.tone.as_ref()) {
+                        next.attr("data-tone", tone.as_str());
+                    }
+                    if let Some(card) = card {
+                        if card.toast.urgent {
+                            next.attr("data-urgent", "true");
+                        }
+                        if !matches!(tree.kind(node), Some(NodeKind::Text(text)) if *text == card.toast.message)
+                        {
+                            let _ = tree
+                                .node_mut(node)
+                                .and_then(|mut node| node.set_text(card.toast.message.clone()));
+                        }
                     }
                 }
                 TOAST_ACTION | TOAST_DISMISS => {

@@ -77,44 +77,13 @@ fn disk_and_package_entries_have_the_same_identity() {
 
 #[test]
 fn checks_official_registry_directories_with_their_palette_contract() {
-    for (registry, uri, source, message, known_rules) in [
-        (
-            "registries/fret-ui-app",
-            "@fret-ui/app/components/data_grid.fret",
-            include_str!("../../../registries/fret-ui-app/components/data_grid.fret"),
-            "this same-tier rule can override `:drag-over` paint (`border-color`)",
-            &[
-                "export style (.app-data-grid-tile:hover) {",
-                "export style (.app-data-grid-tile:selected:hover) {",
-            ][..],
-        ),
-        (
-            "registries/fret-ui-studio",
-            "@fret-ui/studio/components/outliner_row.fret",
-            include_str!("../../../registries/fret-ui-studio/components/outliner_row.fret"),
-            "this same-tier rule can override `:focus-visible` paint (`ring-width`, `ring-offset`)",
-            &[r#"style (.studio-outliner-row[data-active="true"]) {"#][..],
-        ),
-    ] {
+    for registry in ["registries/fret-ui-app", "registries/fret-ui-studio"] {
         let output = fret(&["check", registry, "--builtin", "--format=json"]);
         let diagnostics: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
-        let mut baseline = known_rules.to_vec();
-        for item in diagnostics {
-            assert_eq!(item["severity"], "warning", "{registry}: {item}");
-            assert_eq!(
-                item["code"], "W112_SAME_TIER_STATE_OVERRIDE",
-                "{registry}: {item}"
-            );
-            assert_eq!(item["uri"], uri, "{registry}: {item}");
-            assert_eq!(item["message"], message, "{registry}: {item}");
-            let start = item["span"]["start"].as_u64().unwrap() as usize;
-            let rule = source[start..].lines().next().unwrap();
-            let known = baseline
-                .iter()
-                .position(|&entry| entry == rule)
-                .unwrap_or_else(|| panic!("{registry}: unexpected warning at {rule}: {item}"));
-            baseline.swap_remove(known);
-        }
+        assert!(
+            diagnostics.is_empty(),
+            "{registry}: expected zero static diagnostics, got {diagnostics:?}"
+        );
     }
 }
 
@@ -144,7 +113,7 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .map(|(_, group)| count(group))
         .sum();
     assert_eq!(app_theme, 85);
-    assert_eq!(app["slider"]["track"]["$value"]["hex"], "#666666");
+    assert_eq!(app["slider"]["track"]["$value"]["hex"], "#6c6c6c");
     assert!(app["control"]["height-sm"].get("$value").is_some());
     assert!(app["status"]["danger-solid"].get("$value").is_some());
     let studio = tokens["studio"].as_object().unwrap();

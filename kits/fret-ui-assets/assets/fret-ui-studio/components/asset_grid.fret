@@ -113,7 +113,8 @@ export template AssetGrid {
     param sticky_headers: Bool = true
     param virtual: Bool = false
     param content_height: Int = 0
-    param inout selection: RowKey? = null
+    param multiple: Bool = false
+    param inout selection: Value? = null
     param empty: Bool = false
     param empty_label: String = "No assets"
     event context_menu()
@@ -138,6 +139,7 @@ export template AssetGrid {
                 class: "studio-asset-listbox"
                 width: 100%
                 labelled-by: "#title"
+                multiple: multiple
                 value <=>? selection
                 on change(key) => emit self::select(key)
                 scroll_view &assets_scroll {
