@@ -84,6 +84,93 @@ fn native_clipboard_precedes_keymap_and_does_not_commit_during_preedit() {
 }
 
 #[test]
+fn primary_selection_paste_commits_field_and_invalidates_validation_in_one_turn() {
+    use fret_base::BaseRuntime;
+    use fret_core::{ChangeSource, EditMode, EditPhase, UiAction, UiValue};
+    use fret_data::{DataStore, parse_blueprint};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let path = store.path("title");
+    assert!(store.set(path, UiValue::from("Draft")));
+    let mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"
+            @fret(1)
+            template Surface {
+                field &title {
+                    key: "title"
+                    value <=> title using enter
+                    text_input &editor @part(input) {
+                        key: "editor"
+                        width: 160px
+                        height: 28px
+                        middle-mouse-paste: true
+                    }
+                }
+            }
+        "#,
+            )
+            .unwrap(),
+            "Surface",
+            Default::default(),
+        )
+        .unwrap();
+    let root = mount.root();
+    let field_root = tree.find_by_key(root, "title").unwrap();
+    let field = controls.control(field_root).unwrap();
+    let editor = tree.find_by_key(root, "editor").unwrap();
+    let mut ui = HostedSurface::new(tree, store, controls, root);
+    let mut text = TextLayoutCache::new();
+    assert!(text.register_font_bytes(ttf_noto_sans::REGULAR) > 0);
+    ui.layout(
+        crate::session::SurfaceCoordinates::new([200, 60], 1.0, 1.0).surface(),
+        &mut text,
+    );
+    assert!(ui.tree.set_focus_in(root, editor));
+    assert!(ui.tree.set_text_selection_utf16(editor, [5, 5]));
+    let validation = ui
+        .controls
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    let caret = ui
+        .tree
+        .bounds_for_range_utf16(editor, Utf16Range::new(5, 5), &mut text)
+        .unwrap();
+    let response = surface_input(
+        &mut ui,
+        &InputEvent::PointerDown {
+            id: fret_core::PointerId::Mouse,
+            button: fret_core::PointerButton::Middle,
+            point: [caret.x, caret.y + caret.height / 2.0],
+        },
+        |_| None,
+    );
+    assert_eq!(response.primary_paste, Some(editor));
+    ui.apply_primary_paste(response.primary_paste.unwrap(), " title");
+
+    assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), "Draft title");
+    assert_eq!(ui.tree.state_attr(field_root, "data-dirty"), Some("true"));
+    assert!(
+        !ui.controls
+            .resolve_field_validation(&mut ui.tree, validation, Ok(()))
+    );
+    assert!(ui.tree.drain_actions().any(|action| {
+        matches!(action, UiAction::SetPath {
+            path: target,
+            phase: EditPhase::Commit,
+            source_kind: ChangeSource::Mouse,
+            mode: EditMode::Absolute(value),
+            ..
+        } if target == path && value.as_str() == Some("Draft title"))
+    }));
+}
+
+#[test]
 fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
     use fret_base::{BaseRuntime, PartId, WriteIssue};
     use fret_core::{
@@ -299,8 +386,7 @@ fn native_ime_disable_after_blur_preserves_selection_and_allows_a_new_compositio
 
     surface_input(&mut ui, &InputEvent::WindowFocus(false), |_| None);
     assert_eq!(ui.tree.marked_range_utf16(root), None);
-    let clear = ime_input(Ime::Disabled).unwrap();
-    surface_input(&mut ui, &clear, |_| None);
+    assert!(ime_input(Ime::Disabled).is_none());
     assert!(!surface_input(&mut ui, &preedit, |_| None).consumed);
     assert_eq!(
         ui.tree.selected_range_utf16(root),

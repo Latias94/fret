@@ -520,6 +520,52 @@ fn native_edits_open_and_refilter_editable_collections_in_the_published_tree() {
 }
 
 #[test]
+fn native_text_replacements_commit_and_invalidate_field_feedback() {
+    for (action, replacement, expected) in [
+        (Action::SetValue, "Updated", "Updated"),
+        (Action::ReplaceSelectedText, " title", "Draft title"),
+    ] {
+        let mut surface = HostedAccessibility::new(
+            r#"
+            field &title { key: "title"; value <=> title using enter
+                text_input &editor @part(input) { key: "editor"; width: 160px; height: 28px }
+            }
+            "#,
+        );
+        let path = surface.ui.store.path("title");
+        assert!(surface.ui.store.set(path, UiValue::from("Draft")));
+        surface.tick(0.0);
+        let field = surface.node("title");
+        let control = surface.ui.controls.control(field).unwrap();
+        let editor = surface.node("editor");
+        let validation = surface
+            .ui
+            .controls
+            .begin_field_validation(&mut surface.ui.tree, control)
+            .unwrap();
+        surface.publish();
+        assert!(surface.ui.tree.set_text_selection_utf16(editor, [5, 5]));
+
+        surface.send(editor, action, Some(ActionData::Value(replacement.into())));
+
+        assert_eq!(
+            surface.ui.tree.state_attr(field, "data-dirty"),
+            Some("true")
+        );
+        assert!(!surface.ui.controls.resolve_field_validation(
+            &mut surface.ui.tree,
+            validation,
+            Ok(()),
+        ));
+        let actions: Vec<_> = surface.ui.tree.drain_actions().collect();
+        assert!(actions.iter().any(|action| matches!(action,
+            UiAction::SetPath { path: target, phase: EditPhase::Commit, mode: EditMode::Absolute(value), .. }
+                if *target == path && value.as_str() == Some(expected)
+        )), "{actions:?}");
+    }
+}
+
+#[test]
 fn native_select_click_delivers_the_closing_trigger_and_option_actions_once() {
     let mut surface = HostedAccessibility::with_actions(
         "action toggle_options()\naction pick_two()",

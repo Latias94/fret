@@ -156,6 +156,55 @@ fn descriptions_compose_and_retire_independently_of_primary_semantics() {
 }
 
 #[test]
+fn validation_feedback_composes_with_the_focus_owners_semantics() {
+    use fret_core::{PseudoState, semantics::ControlSemantics};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let [editor, own_hint, field_hint, error] = [(); 4].map(|_| {
+        tree.spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap()
+    });
+    let mut projection = ControlSemantics {
+        role: R::ComboBox,
+        actions: A::ACTIVATE,
+        described_by: Some(own_hint),
+        ..Default::default()
+    };
+    tree.set_control_semantics(editor, Some(projection.clone()));
+    let mut feedback = ControlSemantics {
+        additional_descriptions: [field_hint, error].into_iter().collect(),
+        state: PseudoState::INVALID,
+        ..Default::default()
+    };
+    feedback.properties_mut().required = Some(true);
+    feedback.properties_mut().error_message = Some(error);
+    tree.set_control_semantic_feedback(editor, Some(feedback));
+
+    projection.label = Some("Filter".into());
+    tree.set_control_semantics(editor, Some(projection));
+    let semantic = tree.semantic_node(editor).unwrap();
+    assert_eq!(semantic.role, R::ComboBox);
+    assert!(semantic.actions.contains(A::ACTIVATE));
+    assert!(semantic.flags.contains(F::INVALID));
+    assert!(
+        semantic
+            .described_by_targets()
+            .eq([own_hint, field_hint, error])
+    );
+    assert_eq!(
+        semantic.properties.as_ref().unwrap().error_message,
+        Some(error)
+    );
+
+    tree.set_control_semantic_feedback(editor, None);
+    let semantic = tree.semantic_node(editor).unwrap();
+    assert!(!semantic.flags.contains(F::INVALID));
+    assert!(semantic.described_by_targets().eq([own_hint]));
+    assert!(semantic.properties.is_none());
+}
+
+#[test]
 fn public_snapshots_clear_validation_links_to_private_targets() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -265,6 +314,20 @@ fn multiline_role_comes_from_edit_config_and_secret_metadata_is_redacted() {
             node.source_span = Some(span);
         })
     );
+
+    let error = tree.spawn(NodeKind::Text("Required".into()), NodeStyle::default());
+    let mut authored = tree.authored_semantics(field).unwrap().clone();
+    authored.properties_mut().required = Some(true);
+    authored.properties_mut().error_message = Some(error);
+    tree.node_mut(field)
+        .unwrap()
+        .set_semantics(Some(authored))
+        .unwrap();
+    let redacted = tree.semantic_node(field).unwrap();
+    let properties = redacted.properties.unwrap();
+    assert_eq!(properties.required, Some(true));
+    assert_eq!(properties.error_message, Some(error));
+    assert_eq!(properties.valuetext, None);
 }
 
 #[test]

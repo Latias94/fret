@@ -1,7 +1,8 @@
 use fret_base::{BaseRuntime, ControlEvent, ControlId, ControlInput, WriteOutcome, WriteRejection};
 use fret_core::{
     ChangeSource, InputEvent, InputResponse, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton,
-    PointerId, PseudoState, SeatId, UiAction, UiTree,
+    PointerId, PseudoState, SeatId, UiAction, UiTree, Utf16Range,
+    input::ShortcutPlatform,
     layout::{LayoutPass, ViewportMetrics},
     semantics::{HasPopup, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
@@ -122,6 +123,361 @@ fn duplicate() -> WriteRejection {
         code: "duplicate".into(),
         message: "This title is already taken.".into(),
     }
+}
+
+#[test]
+fn direct_text_edits_update_dirty_validation_and_field_owned_commit() {
+    let source = FORM.replace(
+        "key: \"editor\";",
+        "key: \"editor\"; middle-mouse-paste: true;",
+    );
+    for source_kind in [ChangeSource::Programmatic, ChangeSource::Mouse] {
+        let mut ui = Harness::with_source(&source);
+        ui.layout();
+        let root = ui.mount.root();
+        let field_root = ui.node("title");
+        let field = ui.field();
+        let editor = ui.node("editor");
+        assert!(ui.tree.set_focus_in(root, editor));
+        let pending = ui
+            .runtime
+            .begin_field_validation(&mut ui.tree, field)
+            .unwrap();
+        assert!(match source_kind {
+            ChangeSource::Mouse => {
+                assert!(ui.tree.set_text_selection_utf16(editor, [0, 5]));
+                ui.tree.paste_primary_selection(root, editor, "Updated")
+            }
+            _ => ui
+                .tree
+                .edit_semantic_text_utf16(root, editor, Utf16Range::new(0, 5), "Updated"),
+        });
+        ui.runtime
+            .notify_text_edited(&mut ui.tree, &mut ui.store, root, editor, source_kind);
+        assert_eq!(ui.tree.state_attr(field_root, "data-dirty"), Some("true"));
+        assert_eq!(ui.tree.state_attr(field_root, "data-validating"), None);
+        assert!(
+            !ui.runtime
+                .resolve_field_validation(&mut ui.tree, pending, Err(duplicate()))
+        );
+        assert!(ui.store.drain_actions(&mut ui.tree).iter().any(|action| matches!(action,
+            UiAction::SetPath { source, source_kind: origin, phase: fret_core::EditPhase::Commit,
+                mode: fret_core::EditMode::Absolute(value), .. }
+                if *source == field_root && *origin == source_kind && value.as_str() == Some("Updated")
+        )));
+    }
+}
+
+#[test]
+fn only_canonical_field_value_replacement_retires_preedit() {
+    let mut ui = Harness::new();
+    ui.layout();
+    let editor = ui.node("editor");
+    let field = ui.field();
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    let path = ui.store.path("title");
+    for canonical in ["🦀", "界"] {
+        assert!(
+            ui.tree.set_text_selection_utf16(
+                editor,
+                [
+                    0,
+                    ui.tree
+                        .text_edit(editor)
+                        .unwrap()
+                        .draft()
+                        .encode_utf16()
+                        .count()
+                ]
+            )
+        );
+        assert!(
+            ui.dispatch(InputEvent::ImePreedit {
+                text: "界".into(),
+                selection_utf16: None
+            })
+            .consumed
+        );
+        let mark = ui.tree.marked_range_utf16(editor);
+        assert!(mark.is_some());
+        let validation = ui.runtime.begin_field_validation(&mut ui.tree, field);
+        assert!(validation.is_some());
+        assert_eq!(ui.tree.marked_range_utf16(editor), mark);
+        assert!(ui.store.set(path, UiValue::from(canonical)));
+        ui.runtime
+            .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+            .unwrap();
+        assert_eq!(ui.tree.marked_range_utf16(editor), None);
+        assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), canonical);
+        assert!(!ui.dispatch(InputEvent::TextCommit("stale".into())).consumed);
+        assert_eq!(ui.tree.text_edit(editor).unwrap().draft(), canonical);
+    }
+}
+
+#[test]
+fn primary_enter_submits_multiline_field_after_its_controlled_receipt() {
+    let source = FORM
+        .replace("text_input &editor", "text_area &editor")
+        .replace(
+            "key: \"editor\";",
+            "key: \"editor\"; primary-enter-submit: true;",
+        );
+    for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
+        let mut ui = Harness::with_source(&source);
+        ui.layout();
+        ui.tree.set_shortcut_platform(platform);
+        let field = ui.field();
+        let editor = ui.node("editor");
+        assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+        let enter = |modifiers| InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Enter, modifiers),
+            repeat: false,
+        };
+        assert!(ui.dispatch(enter(Default::default())).consumed);
+        assert!(ui.tree.text_edit(editor).unwrap().draft().contains('\n'));
+        assert_eq!(ui.submit_actions(), 0);
+        assert!(ui.dispatch(enter(platform.primary_modifiers())).consumed);
+        let state = ui.runtime.state(field).unwrap();
+        let edit = state.edit_key().unwrap();
+        let draft = state.draft_value().unwrap().clone();
+        assert_eq!(ui.submit_actions(), 0);
+        let path = ui.store.path("title");
+        assert!(ui.store.set(path, draft.clone()));
+        let revision = ui.store.revision(path).unwrap();
+        assert!(ui.runtime.acknowledge_write(
+            &mut ui.tree,
+            &mut ui.store,
+            edit,
+            WriteOutcome::Accepted {
+                canonical: draft,
+                revision
+            }
+        ));
+        assert_eq!(ui.submit_actions(), 1);
+    }
+}
+
+#[test]
+fn primary_enter_commits_a_blur_bound_editor_before_form_submit() {
+    let source = FORM.replace("value <=> title using enter", "").replace(
+        "text_input &editor @part(input) { key: \"editor\";",
+        "text_area &editor @part(input) { key: \"editor\"; primary-enter-submit: true;\n                value <=> title using blur",
+    );
+    let mut ui = Harness::with_source(&source);
+    ui.layout();
+    let editor = ui.node("editor");
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    assert!(
+        ui.dispatch(InputEvent::TextCommit(" changed".into()))
+            .consumed
+    );
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Enter,
+                ui.tree.shortcut_platform().primary_modifiers()
+            ),
+            repeat: false,
+        })
+        .consumed
+    );
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    assert!(
+        matches!(actions.as_slice(), [
+        UiAction::SetPath { source, phase: fret_core::EditPhase::Commit, .. },
+        UiAction::Trigger { .. },
+    ] if *source == editor),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn generic_feedback_projects_to_native_editors_and_control_focus_parts() {
+    let source = FORM.replace("value <=> title using enter", "required: true\n                described-by: \"#outer_hint\"")
+        .replace("text_input &editor @part(input) { key: \"editor\";\n                height: 32px\n            }", r##"
+            text &outer_hint { key: "outer_hint"; value: "Outer hint" }
+            text &inner_hint { key: "inner_hint"; value: "Inner hint" }
+            box @part(input) { @EDITOR@ }
+        "##);
+    let editor = r##"key: "editor"; described-by: "#inner_hint"; width: 100px; height: 32px"##;
+    for (content, role) in [
+        (
+            format!("text_input {{ {editor} }}"),
+            SemanticsRole::TextInput,
+        ),
+        (
+            format!("text_area {{ {editor} }}"),
+            SemanticsRole::MultilineTextInput,
+        ),
+        (
+            format!(
+                r#"scroll_area {{ scroll_view @part(viewport) {{ focusable: true; text_area {{ {editor} }} }} }}"#
+            ),
+            SemanticsRole::MultilineTextInput,
+        ),
+        (
+            format!("switch {{ box @part(trigger) {{ {editor} }} }}"),
+            SemanticsRole::Switch,
+        ),
+        (
+            format!("checkbox {{ box @part(trigger) {{ {editor} }} }}"),
+            SemanticsRole::CheckBox,
+        ),
+        (
+            format!("toggle {{ box @part(trigger) {{ {editor} }} }}"),
+            SemanticsRole::Button,
+        ),
+        (
+            format!("drag_number {{ default-value: 24; text @part(input) {{ {editor} }} }}"),
+            SemanticsRole::SpinButton,
+        ),
+        (
+            format!(
+                "slider {{ default-value: 24; box @part(track) {{ box @part(thumb) {{ {editor} }} }} }}"
+            ),
+            SemanticsRole::Slider,
+        ),
+    ] {
+        let mut ui = Harness::with_source(&source.replace("@EDITOR@", &content));
+        let editor = ui.node("editor");
+        let field = ui.field();
+        let validation = ui
+            .runtime
+            .begin_field_validation(&mut ui.tree, field)
+            .unwrap();
+        assert!(
+            ui.runtime
+                .resolve_field_validation(&mut ui.tree, validation, Err(duplicate()))
+        );
+        let semantics = ui.tree.semantic_node(editor).unwrap();
+        assert_eq!(semantics.role, role, "{content}");
+        assert!(
+            semantics.flags.contains(SemanticsFlags::INVALID),
+            "{content}"
+        );
+        assert_eq!(semantics.properties.as_ref().unwrap().required, Some(true));
+        assert_eq!(
+            semantics.properties.as_ref().unwrap().error_message,
+            Some(ui.node("feedback"))
+        );
+        assert!(
+            semantics.described_by_targets().eq([
+                ui.node("inner_hint"),
+                ui.node("outer_hint"),
+                ui.node("feedback")
+            ]),
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn invalid_roving_field_focuses_checked_or_first_enabled_item() {
+    let source = FORM.replace("value <=> title using enter", "required: true").replace(
+        "text_input &editor @part(input) { key: \"editor\";\n                height: 32px\n            }",
+        r#"box @part(input) { @GROUP@ {
+            default-value: @VALUE@
+            box @part(item) { key: "disabled"; item-key: "disabled"; disabled: true; height: 32px }
+            box @part(item) { key: "first"; item-key: "first"; height: 32px }
+            box @part(item) { key: "checked"; item-key: "checked"; height: 32px }
+        } }"#,
+    );
+    for (group, value, owner) in [
+        ("radio_group", "null", "first"),
+        ("radio_group", "\"checked\"", "checked"),
+        ("toggle_group", "[\"checked\"]", "checked"),
+    ] {
+        let mut ui =
+            Harness::with_source(&source.replace("@GROUP@", group).replace("@VALUE@", value));
+        ui.layout();
+        let field = ui.field();
+        let validation = ui
+            .runtime
+            .begin_field_validation(&mut ui.tree, field)
+            .unwrap();
+        assert!(
+            ui.runtime
+                .resolve_field_validation(&mut ui.tree, validation, Err(duplicate()))
+        );
+        let owner = ui.node(owner);
+        assert!(
+            ui.tree
+                .semantic_flags(owner)
+                .contains(SemanticsFlags::INVALID)
+        );
+        let target = ui.node("save");
+        ui.runtime.handle(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.mount.root(),
+            ControlInput {
+                target,
+                seat: SeatId::PRIMARY,
+                source: ChangeSource::Programmatic,
+                event: ControlEvent::Activate,
+            },
+        );
+        assert_eq!(ui.tree.focused(), Some(owner), "{group} {value}");
+        assert_eq!(ui.submit_actions(), 0);
+    }
+}
+
+#[test]
+fn nested_select_fields_combine_feedback_without_losing_the_inner_field() {
+    let mut ui = Harness::with_source(
+        r##"
+        @fret(1)
+        template Editor {
+            field &outer { key: "title"; required: true; described-by: "#outer_hint"
+                box @part(input) {
+                    field &inner { key: "inner"; described-by: "#inner_hint"
+                        box @part(input) {
+                            select {
+                                default-value: "selected"
+                                box @part(trigger) { key: "editor"; described-by: "#local_hint" }
+                                box @part(content) {
+                                    text @part(option) { item-key: "selected"; value: "Selected" }
+                                }
+                            }
+                        }
+                        text &local_hint { key: "local_hint"; value: "Local hint" }
+                        text &inner_hint { key: "inner_hint"; value: "Inner hint" }
+                    }
+                }
+                text &outer_hint { key: "outer_hint"; value: "Outer hint" }
+                text @part(error) { key: "feedback"; value: "" }
+            }
+        }
+    "##,
+    );
+    let field = ui.field();
+    let editor = ui.node("editor");
+    let pending = ui
+        .runtime
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    assert!(
+        ui.runtime
+            .resolve_field_validation(&mut ui.tree, pending, Err(duplicate()))
+    );
+    let semantics = ui.tree.semantic_node(editor).unwrap();
+    assert_eq!(semantics.role, SemanticsRole::ComboBox);
+    assert_eq!(
+        semantics.properties.as_ref().unwrap().valuetext.as_deref(),
+        Some("Selected")
+    );
+    assert_eq!(semantics.properties.as_ref().unwrap().required, Some(true));
+    assert_eq!(
+        semantics.properties.as_ref().unwrap().error_message,
+        Some(ui.node("feedback"))
+    );
+    assert!(semantics.described_by_targets().eq([
+        ui.node("local_hint"),
+        ui.node("inner_hint"),
+        ui.node("outer_hint"),
+        ui.node("feedback")
+    ]));
 }
 
 #[test]

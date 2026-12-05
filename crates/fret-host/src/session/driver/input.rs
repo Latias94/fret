@@ -30,7 +30,7 @@ use winit::window::WindowId;
 use super::super::docking::DOCK_SURFACE;
 use super::super::input::{
     cancel_intercepted_key_chord, mouse_button, native_ime_consumes_terminating_key,
-    surface_input_with_origin,
+    native_ime_process_key, surface_input_after_intercept, surface_input_with_origin,
 };
 use super::super::key::input_modifiers;
 use super::super::window::live_window;
@@ -1774,7 +1774,6 @@ impl<A: HostApp> Driver<A> {
             window.window.request_redraw();
         }
         response.accepts_text &= response.target == ui.tree.focused();
-        window.update_ime(ui, &mut host.text);
         self.commands(event_loop, commands);
         response
     }
@@ -1820,7 +1819,7 @@ impl<A: HostApp> Driver<A> {
                 },
             )
         } else {
-            self.dispatch_to(event_loop, id, None, sample)
+            self.dispatch_to(event_loop, id, None, sample, false)
         }
     }
 
@@ -1836,7 +1835,7 @@ impl<A: HostApp> Driver<A> {
                 sample.event,
                 InputEvent::PointerUp { .. } | InputEvent::PointerCancel { .. }
             );
-        let response = self.dispatch_to(event_loop, id, Some(surface), sample);
+        let response = self.dispatch_to(event_loop, id, Some(surface), sample, false);
         if end_touch
             && id == HostWindowId::PRIMARY
             && self.session.dock.is_some()
@@ -1854,6 +1853,7 @@ impl<A: HostApp> Driver<A> {
                 id,
                 Some(surface),
                 InputEvent::WindowFocus(false).into(),
+                false,
             );
         }
         response
@@ -1865,6 +1865,7 @@ impl<A: HostApp> Driver<A> {
         id: HostWindowId,
         target: Option<SurfaceId>,
         InputSample { event, origin }: InputSample,
+        native_ime: bool,
     ) -> InputResponse {
         if !passes_modal_lock(&event) && self.session.modal_blocks_window(id) {
             return InputResponse {
@@ -1895,6 +1896,9 @@ impl<A: HostApp> Driver<A> {
         let Some((ui, _)) = host.surfaces.get_mut(&surface) else {
             return InputResponse::default();
         };
+        if matches!(event, InputEvent::PointerDown { .. }) {
+            window.clear_ime_escape_handoff();
+        }
         let caret_changed = !window.occluded
             && window.window.is_minimized() != Some(true)
             && window.caret_clock.tick(ui, now);
@@ -1930,6 +1934,13 @@ impl<A: HostApp> Driver<A> {
             }
             return InputResponse::default();
         }
+        if native_ime && !window.matches_ime_target(surface, ui) {
+            window.window.request_redraw();
+            return InputResponse {
+                suppressed: true,
+                ..Default::default()
+            };
+        }
         let application_input =
             origin != InputOrigin::TouchEmulated && !ui.tree.ime_owns_input(ui.root, &event);
         let intercepted = application_input && self.app.intercept_input(surface, ui, &event);
@@ -1947,11 +1958,20 @@ impl<A: HostApp> Driver<A> {
                         self.app.on_error(id, &error.to_string());
                         true
                     });
-        if intercepted {
+        if native_ime && application_input && !window.matches_ime_target(surface, ui) {
+            window.window.request_redraw();
+            return InputResponse {
+                suppressed: true,
+                ..Default::default()
+            };
+        }
+        let Some(response) =
+            surface_input_after_intercept(ui, &event, origin, intercepted, |write| match write {
+                Some(text) => host.clipboard.set_text(text).ok().map(|()| String::new()),
+                None => host.clipboard.get_text().ok(),
+            })
+        else {
             cancel_intercepted_key_chord(ui, &event);
-            if window.active == Some(surface) {
-                window.update_ime(ui, &mut host.text);
-            }
             if let Some(lock) = ui.tree.take_pointer_lock_request() {
                 return self.actions(
                     event_loop,
@@ -1972,18 +1992,14 @@ impl<A: HostApp> Driver<A> {
                 consumed: true,
                 ..Default::default()
             };
-        }
-        let response = surface_input_with_origin(ui, &event, origin, |write| match write {
-            Some(text) => host.clipboard.set_text(text).ok().map(|()| String::new()),
-            None => host.clipboard.get_text().ok(),
-        });
+        };
         if response.suppressed {
             return response;
         }
         if let Some(editor) = response.primary_paste
             && let Ok(text) = host.clipboard.get_primary_text()
         {
-            let _ = ui.tree.paste_primary_selection(ui.root, editor, &text);
+            ui.apply_primary_paste(editor, &text);
         }
         if target.is_some() && window.active != Some(surface) {
             let mut response = response;
@@ -2030,7 +2046,7 @@ impl<A: HostApp> Driver<A> {
 
     pub(super) fn sync_window_input(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
         let dragging = self.session.drag.attached_to(id);
-        let Some((window, _, ui, text)) = self.session.active_mut(id) else {
+        let Some((window, _, ui, _)) = self.session.active_mut(id) else {
             return;
         };
         let focused = window.window.has_focus();
@@ -2044,8 +2060,6 @@ impl<A: HostApp> Driver<A> {
         }
         if focused != ui.tree.window_has_focus(ui.root) {
             self.focus_changed(event_loop, id, focused);
-        } else {
-            window.update_ime(ui, text);
         }
     }
 
@@ -2203,6 +2217,7 @@ impl<A: HostApp> Driver<A> {
         if focused {
             window.focused_at = Some(Instant::now());
         }
+        window.window.request_redraw();
         if !focused {
             window.dock_escape = false;
             window.set_modifiers(NativeModifiers::default(), &mut self.session.surfaces);
@@ -2211,7 +2226,7 @@ impl<A: HostApp> Driver<A> {
             window.trackpad.reset();
             window.files.leave();
             window.set_lock(LockOwner::None);
-            window.disable_ime();
+            window.invalidate_ime_session();
         } else {
             let surface = window.active;
             if !dragging && let Some((_, ui)) = window.active_surface(&mut self.session.surfaces) {
@@ -2223,9 +2238,6 @@ impl<A: HostApp> Driver<A> {
             }
         }
         self.dispatch(event_loop, id, InputEvent::WindowFocus(focused));
-        if focused && let Some((window, _, ui, text)) = self.session.active_mut(id) {
-            window.update_ime(ui, text);
-        }
         if id == HostWindowId::PRIMARY {
             self.report_dock_focus();
         }
@@ -2835,16 +2847,17 @@ impl<A: HostApp> Driver<A> {
                 self.route_key(event_loop, id, key);
             }
             WindowEvent::Ime(ime) => {
-                let active = window.active;
                 let consumes_key = native_ime_consumes_terminating_key(std::env::consts::OS, &ime);
-                if let Some((ui, _)) =
-                    active.and_then(|surface| self.session.surfaces.get(&surface))
-                    && let Some(event) = window.ime_event(ui, ime)
+                if let Some(surface) = window.active
+                    && let Some((ui, _)) = self.session.surfaces.get_mut(&surface)
+                    && let Some(event) = window.ime_event(surface, ui, ime)
                 {
-                    self.dispatch(event_loop, id, event);
+                    let response = self.dispatch_to(event_loop, id, None, event.into(), true);
                     if consumes_key
-                        && let Some((ui, _)) =
-                            active.and_then(|surface| self.session.surfaces.get_mut(&surface))
+                        && !response.suppressed
+                        && let Some((window, active, ui, _)) = self.session.active_mut(id)
+                        && active == surface
+                        && window.matches_ime_target(surface, ui)
                     {
                         ui.tree.finish_ime_key_sequence(ui.root);
                     }
@@ -2860,6 +2873,9 @@ impl<A: HostApp> Driver<A> {
         id: HostWindowId,
         key: NativeKey<'_>,
     ) {
+        if native_ime_process_key(key.key) {
+            return;
+        }
         let cancels_drag = key.cancels_drag();
         key.dispatch(|event| {
             let consumed = InputResponse {
@@ -2881,20 +2897,30 @@ impl<A: HostApp> Driver<A> {
                     _ => {}
                 }
             }
-            if cancels_drag && matches!(event, InputEvent::KeyDown { .. }) {
-                if self.cancel_dock_pointer(event_loop, id) {
-                    if let Some(window) = self.session.windows.get_mut(&id) {
-                        window.dock_escape = true;
-                    }
-                    return consumed;
+            let escape_pressed = cancels_drag && matches!(event, InputEvent::KeyDown { .. });
+            if escape_pressed && self.cancel_dock_pointer(event_loop, id) {
+                if let Some(window) = self.session.windows.get_mut(&id) {
+                    window.dock_escape = true;
                 }
-                if self
+                return consumed;
+            }
+            if self
+                .session
+                .active_mut(id)
+                .is_some_and(|(window, surface, ui, _)| window.ime_owns_key(surface, ui, &event))
+            {
+                return InputResponse {
+                    ime_owned: true,
+                    ..consumed
+                };
+            }
+            if escape_pressed
+                && self
                     .session
                     .active_mut(id)
                     .is_none_or(|(_, _, ui, _)| !ui.tree.ime_owns_input(ui.root, &event))
-                {
-                    self.cancel_drag(event_loop);
-                }
+            {
+                self.cancel_drag(event_loop);
             }
             self.dispatch(event_loop, id, event)
         });
