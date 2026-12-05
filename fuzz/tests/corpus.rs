@@ -54,8 +54,8 @@ fn asset_uri_corpus() {
 
     let package = include_bytes!("../corpus/asset_uri/package.txt");
     let package = asset_uri(package).unwrap().unwrap();
-    assert_eq!(package.package_id(), Some("@sample"));
-    assert_eq!(package.rel_path(), "ui/icon.png");
+    assert_eq!(package.package_id(), Some("@sample/ui"));
+    assert_eq!(package.rel_path(), "icon.png");
 
     let scheme = include_bytes!("../corpus/asset_uri/scheme.txt");
     let scheme = asset_uri(scheme).unwrap().unwrap();
