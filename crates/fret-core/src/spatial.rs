@@ -426,7 +426,7 @@ impl UiTree {
                 world = world.compose(local);
             }
             if !except(node) {
-                if let Some(authored) = self.styles.clip_paths.get(node) {
+                if let Some(authored) = self.styles.box_clip_path(node) {
                     let polygon = authored.resolve(bounds)?;
                     let contour = polygon.contour();
                     clip = clip.intersection(world.contour_bounds(contour)?)?;

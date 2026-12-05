@@ -1245,10 +1245,17 @@ fn project_links(
     };
     let mut relation = |targets: &mut dyn Iterator<Item = NodeId>| {
         let mut ids = Vec::new();
+        let mut seen = None;
         for target in targets {
             if flags(target).is_some() {
                 let external = access_id(target);
-                if !ids.contains(&external) {
+                if seen.is_none() && ids.len() >= 5 {
+                    seen = Some(ids.iter().copied().collect::<HashSet<_>>());
+                }
+                if seen
+                    .as_mut()
+                    .map_or_else(|| !ids.contains(&external), |seen| seen.insert(external))
+                {
                     ids.push(external);
                 }
             }

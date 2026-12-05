@@ -222,6 +222,12 @@ macro_rules! style_columns {
         }
 
         impl StyleColumns {
+            pub(crate) fn box_clip_path(&self, id: NodeId) -> Option<&ClipPath> {
+                (self.flags[id].display != Display::Contents)
+                    .then(|| self.clip_paths.get(id))
+                    .flatten()
+            }
+
             pub(super) fn insert(&mut self, id: NodeId, style: NodeStyle) {
                 $(self.$column.insert(id, $row { $($bits: NodeBits::empty(),)? $($field: style.$field,)+ });)+
                 self.write_bits(id, &style);

@@ -33,9 +33,10 @@ pub use input::{
     InputResponse, InputSample, KeyBinding, KeyChord, KeyCode, KeyRoutePolicy, KeyStroke, Keymap,
     LockOwner, Modifiers, NavDirection, PendingKeyChord, PhysicalKey, PointerButton, PointerId,
     Ray3, RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry,
-    ScrollCandidate, ScrollDecision, ScrollPhase, SeatId, ShortcutPlatform, ShortcutStroke,
-    SurfaceOrigin, TransactionId, UiAction, UiCue, UndoPolicy, ValueEdit, WorldPointerRouter,
-    WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel, WorldUiQuad, WriteBinding,
+    RoutingTraceSubscription, ScrollCandidate, ScrollDecision, ScrollPhase, SeatId,
+    ShortcutPlatform, ShortcutStroke, SkippedHit, SurfaceOrigin, TransactionId, UiAction, UiCue,
+    UndoPolicy, ValueEdit, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit,
+    WorldUiPanel, WorldUiQuad, WriteBinding,
 };
 pub use removals::{RemovalCursor, RemovalLagged};
 pub use resource::{MaterialPaintLease, ResourceStatus, TextureResolution, TextureResource};

@@ -159,7 +159,7 @@ impl UiTree {
         if seat == SeatId::PRIMARY {
             self.focus.seats.primary.gamepad_glyphs = None;
             if self.active_input_device() == ActiveInputDevice::Gamepad {
-                self.set_seat_device(seat, ActiveInputDevice::default());
+                self.set_seat_device(seat, ActiveInputDevice::default(), false);
             }
         } else if self.focus.seats.get(seat).is_some() {
             self.clear_focus_for_seat(seat);

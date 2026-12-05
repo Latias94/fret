@@ -1047,6 +1047,60 @@ fn modal_scope_blocks_stale_background_requests_and_keeps_its_descendant_overlay
 }
 
 #[test]
+fn large_label_and_description_relations_preserve_order_and_filter_ineligible_targets() {
+    let mut tree = UiTree::new();
+    let root = box_node(&mut tree, None);
+    let source = box_node(&mut tree, Some(root));
+    let targets: Vec<_> = (0..256).map(|_| box_node(&mut tree, Some(root))).collect();
+    let secret = targets[0];
+    tree.node_mut(secret)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::new(R::Text).with(|sem| {
+            sem.flags.insert(F::SECRET);
+        })))
+        .unwrap();
+    let hidden = targets[42];
+    tree.set_control_hidden(hidden, true);
+    let removed = targets[85];
+    assert!(tree.remove_subtree(removed));
+    let mut semantic = SemanticsNode::new(R::Button);
+    semantic.set_labelled_by_targets(
+        targets
+            .iter()
+            .rev()
+            .copied()
+            .chain([source])
+            .chain(targets.iter().copied()),
+    );
+    semantic.set_described_by_targets(
+        targets
+            .iter()
+            .copied()
+            .chain([source])
+            .chain(targets.iter().rev().copied()),
+    );
+    tree.node_mut(source)
+        .unwrap()
+        .set_semantics(Some(semantic))
+        .unwrap();
+    let update = Projection::new(TreeId::ROOT).update(&mut tree, root);
+    let projected = node(&update, access_id(source));
+    let expected: Vec<_> = targets
+        .into_iter()
+        .filter(|id| ![secret, hidden, removed].contains(id))
+        .map(access_id)
+        .collect();
+    assert_eq!(projected.described_by(), expected);
+    assert!(
+        projected
+            .labelled_by()
+            .iter()
+            .copied()
+            .eq(expected.iter().rev().copied())
+    );
+}
+
+#[test]
 fn reverse_links_follow_scope_visibility_privacy_and_removal_without_touching_siblings() {
     let mut tree = UiTree::new();
     let root = box_node(&mut tree, None);

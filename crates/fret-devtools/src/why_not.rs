@@ -1,8 +1,8 @@
 use std::{collections::VecDeque, iter::successors, num::NonZeroUsize};
 
 use fret_core::{
-    NodeId, PointerFilter, RoutingEvent, RoutingReason, RoutingTraceEntry, ScrollCandidate,
-    ScrollDecision, UiTree,
+    NodeId, PointerFilter, RoutingEvent, RoutingReason, RoutingTraceEntry,
+    RoutingTraceSubscription, ScrollCandidate, ScrollDecision, UiTree,
     behaviors::LayerKind,
     layout::{Display, FlexDirection, Length, Overflow, Position},
 };
@@ -65,6 +65,16 @@ impl<'a> InputDiagnostic<'a> {
                 list(route.scroll_candidates.iter().map(scroll_model)),
             ),
             ("final_target", node_value(route.final_target)),
+            ("gesture_owner", node_value(route.gesture_owner)),
+            (
+                "skipped_hits",
+                list(route.skipped_hits.iter().map(|hit| {
+                    object([
+                        ("node", node_value(Some(hit.node))),
+                        ("reason", enum_name(hit.reason)),
+                    ])
+                })),
+            ),
             ("outcome", enum_name(route.outcome)),
             ("blocked_by", node_value(route.blocked_by)),
             ("reason", enum_name(route.reason)),
@@ -97,6 +107,7 @@ fn explain_route(route: &RoutingTraceEntry) -> &'static str {
         R::NoScrollDelta => "The input supplied no usable scroll delta.",
         R::Scrolled => "A scroll container consumed the delta.",
         R::Contained => "Overscroll containment stopped the remaining delta from chaining.",
+        R::LockedScrollBoundary => "The locked gesture target reached its scroll boundary.",
         R::Chained => "The scroll candidate passed the delta along the route.",
         R::WheelHandler => "A wheel handler consumed the input.",
         R::OverlayBoundary
@@ -162,15 +173,8 @@ pub(crate) struct InputTrace {
 }
 
 impl InputTrace {
-    pub fn collect(&mut self, tree: &mut UiTree, surface: NodeId, capacity: NonZeroUsize) {
-        let Some(trace) = tree.take_routing_trace() else {
-            return;
-        };
-        for entry in trace
-            .into_entries()
-            .into_iter()
-            .filter(|entry| entry.surface == surface)
-        {
+    pub fn collect(&mut self, subscription: &RoutingTraceSubscription, capacity: NonZeroUsize) {
+        for entry in subscription.drain() {
             if self.entries.len() == capacity.get() {
                 self.entries.pop_front();
             }
@@ -349,6 +353,9 @@ impl LayoutBlame {
             if let Some(world) = tree.world_homography(node) {
                 let local = Rect::new(0.0, 0.0, bounds.width, bounds.height);
                 for (by, clip_style) in ancestors {
+                    if clip_style.display == Display::Contents {
+                        continue;
+                    }
                     let clip_axes = if by == node {
                         [false; 2]
                     } else {

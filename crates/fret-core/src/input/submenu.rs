@@ -124,7 +124,7 @@ impl UiTree {
             let parent = self.layers.layer(layer.parent_layer?)?;
             (self.layers.menu_group(parent.root) == Some(group)
                 && self.layer_surface(parent.root) == Some(surface)
-                && self.eligibility(parent.root).is_focus_eligible())
+                && self.eligibility(parent.root).is_interaction_branch())
             .then_some(parent)
         })
         .filter(|layer| layer.occlude && (layer.safe_corridor || layer.parent_layer.is_some()))

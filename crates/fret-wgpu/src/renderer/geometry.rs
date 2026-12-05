@@ -2,17 +2,47 @@
 
 use std::sync::{Arc, PoisonError};
 
-use fret_render::{Color, DrawCmd, DrawList, FontSource, Homography2d, Rect, TextureId, UvRect};
+use fret_render::{
+    Color, DrawCmd, DrawList, FontSource, GlyphRunSource, Homography2d, Icon, PositionedGlyph,
+    Rect, TextureId, UvRect,
+};
 
 use super::instances::{
     GlyphInstance, ImageInstance, MaterialInstance, QuadInstance, unit_opacity,
 };
-use super::snap::{glyph_raster, material_scissor, screen_snap, visible_projected_bounds};
+use super::snap::{
+    glyph_raster, icon_raster_bounds, material_scissor, screen_snap, visible_projected_bounds,
+};
 use super::{
     BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, GpuAdmissionResource,
     IDENTITY, LayerState, Matrix, Pipeline, PreparedPass, RenderError, RenderSlotEntry,
     ResourceRevisions, WgpuUiRenderer, affine_xy, mul, quad_style, transformed_bounds,
 };
+
+enum GlyphSource<'a> {
+    Text(&'a [PositionedGlyph]),
+    Icon(&'a Icon, Rect),
+}
+
+fn resolve_glyph_run(
+    list: &DrawList,
+    source: GlyphRunSource,
+) -> Result<GlyphSource<'_>, RenderError> {
+    match source {
+        GlyphRunSource::Text { start, count } => {
+            let start = start as usize;
+            let end = start
+                .checked_add(count as usize)
+                .ok_or(RenderError::InvalidGlyphRange)?;
+            list.glyphs().get(start..end).map(GlyphSource::Text)
+        }
+        GlyphRunSource::Icon { index, bounds } => list
+            .icons()
+            .get(index as usize)
+            .map(|icon| GlyphSource::Icon(icon, bounds)),
+    }
+    .ok_or(RenderError::InvalidGlyphRange)
+}
 
 impl WgpuUiRenderer {
     pub(super) fn collect<'a>(
@@ -69,6 +99,7 @@ impl WgpuUiRenderer {
                         | DrawCmd::PushTransform(_)
                         | DrawCmd::PopTransform
                         | DrawCmd::RenderSlot { .. }
+                        | DrawCmd::GlyphRun { .. }
                 )
             {
                 continue;
@@ -171,8 +202,14 @@ impl WgpuUiRenderer {
                         if let Some(snap) = snap {
                             bounds = snap.rect(bounds);
                         }
-                        let clip =
-                            geometry.texture_clip(clip, bounds, corners, transform, screen_scale);
+                        let clip = geometry.texture_clip(
+                            clip,
+                            bounds,
+                            corners,
+                            transform,
+                            screen_scale,
+                            limits.max_clip_paths,
+                        )?;
                         if let Some(visible) =
                             geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
                         {
@@ -229,8 +266,14 @@ impl WgpuUiRenderer {
                         })
                         .transpose()?
                         .unwrap_or_default();
-                    let clip =
-                        geometry.texture_clip(clip, bounds, paint.corners, transform, screen_scale);
+                    let clip = geometry.texture_clip(
+                        clip,
+                        bounds,
+                        paint.corners,
+                        transform,
+                        screen_scale,
+                        limits.max_clip_paths,
+                    )?;
                     let pipeline = if sprite {
                         Pipeline::Sprite(texture.0)
                     } else {
@@ -262,15 +305,20 @@ impl WgpuUiRenderer {
                     stroke_width,
                     tint_color_glyphs,
                 } => {
+                    let source = resolve_glyph_run(list, source)?;
+                    if hidden || clip.rect.is_empty() || matches!(source, GlyphSource::Text([])) {
+                        continue;
+                    }
                     let Some(pins) = pins.as_deref_mut() else {
                         // A glyph might overhang its pen. Its visible bounds cannot
                         // exceed the current clip, regardless of the font resolver.
-                        if !clip.rect.is_empty() && geometry.layers.scope() != 0 {
+                        if geometry.layers.scope() != 0 {
                             geometry.emit_pending_layer_composites();
                             geometry.layers.include(clip.rect);
                         }
                         continue;
                     };
+                    pass.consulted_atlas = true;
                     let color = color.to_array();
                     let clipped_bounds = |geometry: &Geometry, bounds| {
                         geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
@@ -305,16 +353,7 @@ impl WgpuUiRenderer {
                         }
                     };
                     match source {
-                        fret_render::GlyphRunSource::Text { start, count } => {
-                            let start = start as usize;
-                            let glyphs = list
-                                .glyphs()
-                                .get(start..start.saturating_add(count as usize))
-                                .ok_or(RenderError::InvalidGlyphRange)?;
-                            pass.consulted_atlas |= !glyphs.is_empty();
-                            if clip.rect.is_empty() {
-                                continue;
-                            }
+                        GlyphSource::Text(glyphs) => {
                             for &glyph in glyphs {
                                 let glyph = fret_render::PositionedGlyph {
                                     x: glyph.x + offset[0],
@@ -336,27 +375,14 @@ impl WgpuUiRenderer {
                                 emit(geometry, tile, clipped);
                             }
                         }
-                        fret_render::GlyphRunSource::Icon { index, mut bounds } => {
-                            let icon = list
-                                .icons()
-                                .get(index as usize)
-                                .ok_or(RenderError::InvalidGlyphRange)?;
-                            bounds = icon.fit_rect(bounds);
-                            let density =
-                                snap.map_or([raster.scale * raster.zoom; 2], |snap| snap.density());
-                            if let Some(snap) = snap {
-                                bounds = snap.rect(bounds);
-                            }
-                            pass.consulted_atlas = true;
-                            if clip.rect.is_empty() {
-                                continue;
-                            }
+                        GlyphSource::Icon(icon, bounds) => {
+                            let icon_bounds =
+                                icon_raster_bounds(icon.fit_rect(bounds), snap, raster);
                             let mut clipped = None;
                             let tile = self.atlas.icon_tile(
                                 &self.device,
                                 icon,
-                                bounds,
-                                density,
+                                icon_bounds,
                                 pins,
                                 |bounds| {
                                     clipped = clipped_bounds(geometry, bounds);
@@ -447,9 +473,13 @@ impl WgpuUiRenderer {
                         let contour = list
                             .resolve_clip(shape, snap)
                             .ok_or(RenderError::InvalidDrawPayload)?;
-                        clip = geometry.clip_shape(clip, contour, transform, screen_scale);
-                        GpuAdmissionResource::ClipPaths
-                            .check(u64::from(clip.path_depth), limits.max_clip_paths)?;
+                        clip = geometry.clip_shape(
+                            clip,
+                            contour,
+                            transform,
+                            screen_scale,
+                            limits.max_clip_paths,
+                        )?;
                     }
                     stats.clip_changes += 1;
                 }

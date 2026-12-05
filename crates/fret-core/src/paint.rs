@@ -496,7 +496,7 @@ fn extract(
             [false; 2]
         };
         let clips = clip_axes != [false; 2];
-        let path = has_clip_paths.then(|| styles.clip_paths.get(id)).flatten();
+        let path = has_clip_paths.then(|| styles.box_clip_path(id)).flatten();
         let layout_origin = Some([bounds.x, bounds.y]);
         let color_matrix = has_color_matrices.then(|| tree.color_matrix(id)).flatten();
         if plain_geometry

@@ -434,10 +434,9 @@ impl WgpuUiRenderer {
         if geometry.layers.active_count == 0 {
             state.layers = None;
         } else {
-            state
-                .layers
-                .get_or_insert_with(Box::default)
-                .resize(geometry.layers.count());
+            let layers = state.layers.get_or_insert_with(Box::default);
+            layers.resize(geometry.layers.count());
+            layers.retire_replaced(&geometry.layers.draws);
         }
         state.pipeline_pins = [Some(target), layer_target]
             .map(|key| key.map(|key| Arc::clone(self.pipeline_owners.entry(key).or_default())));
@@ -452,13 +451,15 @@ impl WgpuUiRenderer {
         list: &DrawList,
         pass: &mut PreparedPass,
     ) -> Result<Option<FrameStats>, RenderError> {
-        if !list.commands().iter().any(|cmd| {
-            matches!(
-                cmd,
-                fret_render::DrawCmd::PushLayer { .. }
-                    | fret_render::DrawCmd::BackdropBlur { .. }
-                    | fret_render::DrawCmd::PushClip(_)
-            )
+        if !list.commands().iter().any(|cmd| match *cmd {
+            fret_render::DrawCmd::PushLayer { .. }
+            | fret_render::DrawCmd::BackdropBlur { .. }
+            | fret_render::DrawCmd::PushClip(_) => true,
+            fret_render::DrawCmd::Sprite { paint, .. }
+            | fret_render::DrawCmd::ExternalTexture { paint, .. } => paint
+                .and_then(|id| list.texture_paint(id))
+                .is_some_and(|paint| paint.corners != Default::default()),
+            _ => false,
         }) {
             return Ok(None);
         }

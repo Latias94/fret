@@ -10,6 +10,7 @@ use crate::tree::style::NodeFlags;
 use crate::{
     ActionId, ActiveInputDevice, FocusMode, NodeId, PseudoState, SeatId, UiTree,
     input::{ChangeSource, CueTrigger},
+    layout::Display,
     semantics::SemanticsRole,
     spatial::TransformSpace,
     tree::{accessors, records},
@@ -509,7 +510,12 @@ impl UiTree {
         }
     }
 
-    pub(crate) fn set_seat_device(&mut self, seat: SeatId, device: ActiveInputDevice) -> bool {
+    pub(crate) fn set_seat_device(
+        &mut self,
+        seat: SeatId,
+        device: ActiveInputDevice,
+        preserve_focus_visible: bool,
+    ) -> bool {
         let editor = self
             .focused_for_seat(seat)
             .is_some_and(|id| self.is_text_input(id));
@@ -518,7 +524,11 @@ impl UiTree {
             return false;
         }
         let was_visible = focus.visible;
-        let visible = editor || device.focus_visible();
+        let visible = if preserve_focus_visible {
+            was_visible
+        } else {
+            editor || device.focus_visible()
+        };
         focus.visible = visible;
         focus.engaged = false;
         focus.manifold = None;
@@ -558,7 +568,7 @@ impl UiTree {
         cause: FocusCause,
         forward: bool,
     ) -> bool {
-        if self.routing_trace().is_some() {
+        if self.is_routing_trace_enabled(root) {
             let accepted = self.apply_focus_in(root, seat, id, cause, forward);
             let block = (!accepted)
                 .then(|| {
@@ -621,7 +631,13 @@ impl UiTree {
         focus.surface = live_root.then_some(root);
         focus.cause = cause;
         let was_visible = focus.visible;
-        let visible = editor || cause != FocusCause::Pointer && focus.device.focus_visible();
+        let visible = id.is_some()
+            && (editor
+                || match cause {
+                    FocusCause::Pointer => false,
+                    FocusCause::Programmatic if old.is_some() => was_visible,
+                    _ => focus.device.focus_visible(),
+                });
         focus.visible = visible;
         let source = if matches!(cause, FocusCause::Pointer | FocusCause::Navigated) {
             focus.device.source()
@@ -775,6 +791,7 @@ impl UiTree {
         fn can_interact_in_scope(&self, root: NodeId, id: NodeId, intent: Interaction, scope: Option<NodeId>) -> bool = {
             let (mut reachable, mut scoped) = (false, scope.is_none());
             (intent != Interaction::Edit || !self.eligibility(root).is_read_only())
+                && (!matches!(intent, Interaction::Focus | Interaction::Restore) || self.eligibility(id).is_focus_eligible())
                 && self.is_available(root) && self.interaction_mount_live(id) && self.ancestors(id).all(|node| {
                 reachable |= node == root || self.layers.surface(node) == Some(root);
                 scoped |= scope == Some(node);
@@ -838,7 +855,7 @@ impl UiTree {
                 .map(|(id, _)| id).or(layer)
         };
         fn available_style(&self, id: NodeId) -> Option<&NodeFlags> =
-            self.styles.flags.get(id).filter(|_| self.eligibility(id).is_focus_eligible());
+            self.styles.flags.get(id).filter(|_| self.eligibility(id).is_interaction_branch());
         fn is_focusable(&self, id: NodeId, scope: NodeId, surface: NodeId, seat: SeatId) -> bool = self.can_focus(id)
             && self.is_within(id, scope) && self.can_interact_for_seat(surface, seat, id, Interaction::Focus);
         pub(super) fn focused_in(&self, root: NodeId, seat: SeatId) -> Option<NodeId> = self.focused_for_seat(seat).filter(|&id| self.is_within(id, root));
@@ -1260,7 +1277,7 @@ impl UiTree {
         let mut transform = TransformSpace::IDENTITY;
         let margin = self.styles.scroll_margins.get(id).map(|&edges| {
             let bounds = self.bounds(id).unwrap_or(local_rect);
-            self.resolve_hit_slop(id, edges, bounds)
+            self.resolve_signed_insets(id, edges, bounds)
         });
         while let Some(parent) = self.route_parent(node).filter(|_| node != boundary) {
             if let Some(local) = self
@@ -1350,8 +1367,9 @@ impl UiTree {
         fn can_focus(&self, id: NodeId) -> bool = self.focus_mode(id) == FocusMode::All
             && self.styles.tab_indices.get(id).is_none_or(|&index| index >= 0);
         pub(crate) fn accepts_pointer_focus(&self, id: NodeId) -> bool = self.accepts_focus_cause(id, FocusCause::Pointer);
-        pub(crate) fn accepts_accessibility_focus(&self, id: NodeId) -> bool = matches!(self.focus_mode(id), FocusMode::All | FocusMode::Accessibility)
-            || self.control_focus_when_disabled(id) || self.is_modal_container(id);
+        pub(crate) fn accepts_accessibility_focus(&self, id: NodeId) -> bool = self.styles.flags.get(id).is_some_and(|style| style.display != Display::Contents)
+            && (matches!(self.focus_mode(id), FocusMode::All | FocusMode::Accessibility)
+                || self.control_focus_when_disabled(id) || self.is_modal_container(id));
         fn accepts_focus_cause(&self, id: NodeId, cause: FocusCause) -> bool = self.is_modal_container(id) || match cause {
             FocusCause::Navigated => self.can_focus(id),
             FocusCause::Pointer => matches!(self.focus_mode(id), FocusMode::All | FocusMode::Click),

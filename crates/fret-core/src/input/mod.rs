@@ -36,8 +36,8 @@ pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
 pub use pointer::FocusOnPointer;
 pub use submenu::SafeCorridor;
 pub use trace::{
-    RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry, ScrollCandidate,
-    ScrollDecision,
+    RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry,
+    RoutingTraceSubscription, ScrollCandidate, ScrollDecision, SkippedHit,
 };
 pub use world::{
     Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
@@ -664,6 +664,8 @@ records! {
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
         shortcut_availability: Option<CommandAvailability>,
         routing_trace: Option<RoutingTrace>,
+        trace_subscribers: Vec<trace::TraceSubscriber>,
+        trace_dispatch: trace::TraceDispatch,
         edits: edits::Edits, handlers: edits::Handlers,
         action_origin: Option<(SeatId, NodeId, Option<TransactionId>)>,
         cue_origin: Option<(ChangeSource, SeatId)>,
@@ -1154,6 +1156,15 @@ impl UiTree {
     }
 
     fn switch_device(&mut self, seat: SeatId, device: ActiveInputDevice) {
+        self.switch_device_with_focus(seat, device, false);
+    }
+
+    fn switch_device_with_focus(
+        &mut self,
+        seat: SeatId,
+        device: ActiveInputDevice,
+        preserve_focus_visible: bool,
+    ) {
         if let Some((_, surface, _)) = self.input.action_origin
             && self.kind(surface).is_some()
             && let Some(entry) = self.input.device_projections.entry(surface)
@@ -1169,7 +1180,7 @@ impl UiTree {
             self.input.activity = crate::tree::next_identity();
             self.input.mouse_drift = [0.0; 2];
         }
-        if self.set_seat_device(seat, device) && seat == SeatId::PRIMARY {
+        if self.set_seat_device(seat, device, preserve_focus_visible) && seat == SeatId::PRIMARY {
             self.clear_pointer_hovers();
         }
     }
@@ -1255,7 +1266,7 @@ impl UiTree {
         self.reap_mount_interaction_scopes();
         self.reap_portals();
         self.with_input_origin(root, event.seat(), |tree| {
-            if tree.input.routing_trace.is_some()
+            if tree.is_routing_trace_enabled(root)
                 && let Some(kind) = RoutingEvent::of(&event)
             {
                 return tree.trace_dispatch(root, kind, event.seat(), |tree| {
