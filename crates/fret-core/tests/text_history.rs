@@ -233,6 +233,7 @@ fn escape_cancels_ime_then_requests_modal_dismissal_without_ending_a_change_edit
     assert_eq!(tree.focused(), Some(input));
     assert!(tree.is_text_editing(input));
     assert!(tree.pending_actions().is_empty());
+    press(&mut tree, root, KeyCode::Character("!".into()));
     commit(&mut tree, root, "!");
     assert_eq!(draft(&tree, input), "base!");
     assert_eq!(tree.drain_actions().count(), 1);
@@ -375,6 +376,7 @@ fn undo_and_ime_cancel_restore_visual_affinity_at_a_soft_wrap() {
     preedit(&mut tree, id, "中");
     press(&mut tree, id, KeyCode::Escape);
     assert_eq!(caret(&tree, &mut text), before);
+    press(&mut tree, id, KeyCode::Character("x".into()));
     commit(&mut tree, id, "x");
     let after = caret(&tree, &mut text);
     undo(&mut tree, id);

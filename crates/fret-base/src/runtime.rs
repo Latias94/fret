@@ -50,7 +50,7 @@ use smol_str::SmolStr;
 
 use crate::{
     CONTROL_TAGS, ControlId, ControlProjector, ControlReadView, ControlSpec, DraftPhase, EditKey,
-    PartBinding, PartDelta, PartId, PartOwner, PortDelta, ValuePort, WriteIssue,
+    PartBinding, PartDelta, PartId, PartOwner, PortDelta, RowKey, ValuePort, WriteIssue,
     controls::Behavior,
     mounted_parts::{boundary, mounted_spec},
     registry::{self, INPUT},
@@ -149,7 +149,10 @@ impl ControlState {
         &self.parts
     }
     pub fn part_key(&self, node: NodeId) -> Option<&str> {
-        self.keys.get(&node).map(SmolStr::as_str)
+        match &self.behavior {
+            Behavior::Tabs(tabs) => tabs.keys.get(&node)?.as_str(),
+            _ => self.keys.get(&node).map(SmolStr::as_str),
+        }
     }
     pub fn part(&self, part: PartId) -> Option<NodeId> {
         self.parts
@@ -180,6 +183,17 @@ impl ControlState {
     pub(crate) fn writable(&self) -> bool {
         !self.secret && self.port.writable()
     }
+
+    fn accepts_value(&self, value: &UiValue) -> bool {
+        if matches!(self.behavior, Behavior::Tabs(_)) {
+            matches!(
+                value,
+                UiValue::Null | UiValue::Str(_) | UiValue::I64(_) | UiValue::U64(_)
+            )
+        } else {
+            self.behavior.accepts(value)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -208,6 +222,7 @@ pub struct BaseRuntime {
     timed: timers::TimedControls,
     indicators: FxHashSet<ControlId>,
     anchored_overlays: FxHashSet<ControlId>,
+    tabs_count: usize,
     tabs_lifecycle: FxHashSet<ControlId>,
     tab_close_presses: FxHashMap<PointerId, (ControlId, NodeId, u64)>,
     radials: FxHashMap<PointerId, ControlId>,
@@ -481,7 +496,7 @@ impl BaseRuntime {
         self.delta.part_nodes_visited = 0;
     }
 
-    /// Applies an initial or incremental mount delta. Only structural candidates visit ancestry.
+    /// Applies an initial or incremental mount delta to the affected controllers.
     pub fn reconcile(
         &mut self,
         tree: &mut UiTree,
@@ -727,7 +742,8 @@ impl BaseRuntime {
                 .behavior
                 .configure(|prop| mount.active_prop(store, root, prop).unwrap_or_default());
             if let Behavior::Tabs(tabs) = &mut control.behavior {
-                tabs.sync_parts(tree, root, mount, store, &control.parts, &control.keys);
+                tabs.sync_parts(tree, root, mount, store, &control.parts);
+                tabs.prepare_headers(tree);
             }
             match control.behavior {
                 Behavior::Menus(ref mut menu) => {
@@ -765,6 +781,7 @@ impl BaseRuntime {
             self.queue_value_output(id);
             self.project(tree, id);
         }
+        self.sync_changed_tab_panels(tree, delta);
         self.sync_tree_view_themes(tree, store, mount);
     }
 
@@ -784,6 +801,9 @@ impl BaseRuntime {
 
     fn ensure_control(&mut self, root: NodeId, spec: &'static ControlSpec) -> ControlId {
         *self.roots.entry(root).or_insert_with(|| {
+            if spec.kind == crate::ControlKind::Tabs {
+                self.tabs_count += 1;
+            }
             self.controls.insert_with_key(|id| ControlState {
                 root,
                 spec,
@@ -817,6 +837,10 @@ impl BaseRuntime {
         let control = &mut self.controls[owner.control];
         control.parts.retain(|binding| binding.node != node);
         control.keys.remove(&node);
+        if let Behavior::Tabs(tabs) = &mut control.behavior {
+            tabs.keys.remove(&node);
+            crate::controls::tabs::clear_part_focus(tree, node, owner.part);
+        }
         self.owners.remove(&node);
         if let Some(projector) = &self.projector {
             projector.clear(tree, node);
@@ -848,6 +872,7 @@ impl BaseRuntime {
             self.radials.retain(|_, owner| *owner != id);
         }
         if matches!(self.controls[id].behavior, Behavior::Tabs(_)) {
+            self.tabs_count -= 1;
             self.tab_close_presses
                 .retain(|_, &mut (owner, _, _)| owner != id);
         }
@@ -876,6 +901,9 @@ impl BaseRuntime {
         }
         for binding in control.parts {
             self.owners.remove(&binding.node);
+            if matches!(control.behavior, Behavior::Tabs(_)) {
+                crate::controls::tabs::clear_part_focus(tree, binding.node, binding.owner.part);
+            }
             if let Some(projector) = &self.projector {
                 projector.clear(tree, binding.node);
             }
@@ -921,9 +949,25 @@ impl BaseRuntime {
         node: NodeId,
         owner: PartOwner,
     ) -> bool {
-        let keys = &mut self.controls[owner.control].keys;
-        let key = mount
-            .active_prop(store, node, "item-key")
+        let control = &mut self.controls[owner.control];
+        let value = mount.active_prop(store, node, "item-key");
+        if let Behavior::Tabs(tabs) = &mut control.behavior {
+            let key = value
+                .as_ref()
+                .and_then(RowKey::from_value)
+                .or_else(|| tree.key(node).map(RowKey::from));
+            if tabs.keys.get(&node) == key.as_ref() {
+                return false;
+            }
+            if let Some(key) = key {
+                tabs.keys.insert(node, key);
+            } else {
+                tabs.keys.remove(&node);
+            }
+            return true;
+        }
+        let keys = &mut control.keys;
+        let key = value
             .as_ref()
             .and_then(|value| value.as_str().map(SmolStr::new))
             .or_else(|| tree.key(node).map(SmolStr::new));

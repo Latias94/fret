@@ -10,6 +10,7 @@ use fret_core::{
 use fret_data::frame::SurfaceFrameInput;
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, Ime, MouseButton, Touch, TouchPhase, WindowEvent};
+use winit::keyboard::{Key, NamedKey};
 use winit::window::CursorIcon as WinitCursor;
 
 #[cfg(test)]
@@ -53,13 +54,16 @@ accessors! {
             InputEvent::ImePreedit { text: text.into(), selection_utf16 }
         }
         Ime::Commit(text) => InputEvent::TextCommit(text.into()),
-        Ime::Disabled => InputEvent::ImePreedit { text: Default::default(), selection_utf16: None },
-        Ime::Enabled => return None,
+        Ime::Enabled | Ime::Disabled => return None,
     });
 }
 
 pub(super) fn native_ime_consumes_terminating_key(os: &str, change: &Ime) -> bool {
     os == "macos" && matches!(change, Ime::Commit(_) | Ime::Disabled)
+}
+
+pub(super) fn native_ime_process_key(key: &Key) -> bool {
+    matches!(key, Key::Named(NamedKey::Process))
 }
 
 const MOMENTUM_HANDOFF_WINDOW: Duration = Duration::from_millis(120);
@@ -673,6 +677,17 @@ impl TouchPositions {
 }
 
 impl HostedSurface {
+    pub(super) fn apply_primary_paste(&mut self, editor: fret_core::NodeId, text: &str) {
+        if let Some(revision) = self
+            .tree
+            .text_edit(editor)
+            .map(|edit| edit.content_revision())
+            && self.tree.paste_primary_selection(self.root, editor, text)
+        {
+            self.notify_text_change(editor, revision, fret_core::ChangeSource::Mouse);
+        }
+    }
+
     /// Flushes mounts and updates hit-test geometry for input that uses the current layout.
     pub fn prepare_input_layout(
         &mut self,
@@ -837,6 +852,21 @@ pub(super) fn surface_input_with_origin(
         &mut response,
     );
     response
+}
+
+pub(super) fn surface_input_after_intercept(
+    ui: &mut HostedSurface,
+    event: &InputEvent,
+    origin: InputOrigin,
+    intercepted: bool,
+    clipboard: impl FnOnce(Option<&str>) -> Option<String>,
+) -> Option<InputResponse> {
+    if intercepted && !matches!(event, InputEvent::WindowFocus(_)) {
+        return None;
+    }
+    let mut response = surface_input_with_origin(ui, event, origin, clipboard);
+    response.consumed |= intercepted;
+    Some(response)
 }
 
 pub(super) fn cancel_intercepted_key_chord(ui: &mut HostedSurface, event: &InputEvent) {

@@ -361,7 +361,7 @@ records! {
         selectable: bool, selection_gesture: Option<SelectionGesture>,
         affinity: [Affinity; 2], preferred_x: Option<f32>,
         composition: Option<Composition>, published: bool, viewport: EditViewport,
-        history: history::EditHistory, pending_ime_commit: bool,
+        history: history::EditHistory, ime_commit: ime::ImeCommitState, ime_epoch: u64,
         content_revision: u64, secret_baseline: Option<SecretBaseline>,
     }
 }

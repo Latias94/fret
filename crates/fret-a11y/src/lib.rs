@@ -316,6 +316,8 @@ impl ProjectionWork {
 pub enum ActionResult {
     Ignored,
     Handled,
+    /// A native replacement was applied. Notify a controller that owns the edited node.
+    TextEdited(NodeId),
     /// Dispatch a validated request to the application's widget controllers.
     Widget(SemanticActionRequest),
 }
@@ -1019,7 +1021,7 @@ impl Accessibility {
     }
 
     /// Applies a native request or returns a validated action for the caller's controller.
-    /// Editable combo boxes return an `EDIT_TEXT` notification after applying a text edit.
+    /// Text replacements report the editor. Editable combo boxes report an `EDIT_TEXT` widget action.
     #[must_use]
     pub fn action(&self, tree: &mut UiTree, request: ActionRequest) -> ActionResult {
         self.route_action(tree, request)
@@ -1123,16 +1125,19 @@ impl Accessibility {
                 if applied && semantic.role == SemanticsRole::ComboBox {
                     return widget(A::EDIT_TEXT, None);
                 }
-                applied
+                return applied.then_some(ActionResult::TextEdited(id));
             }
-            (Action::SetValue | Action::Increment | Action::Decrement, data) => {
-                let absolute = match data {
-                    None => None,
-                    Some(ActionData::NumericValue(value)) => Some(value),
-                    _ => return None,
-                };
-                let value = semantic.numeric?.action_value(capability, absolute)?;
+            (Action::SetValue, Some(ActionData::NumericValue(value))) => {
+                let value = semantic.numeric?.action_value(capability, Some(value))?;
                 return widget(capability, Some(value));
+            }
+            (Action::Increment | Action::Decrement, None) => {
+                let value = match semantic.numeric {
+                    Some(numeric) => Some(numeric.action_value(capability, None)?),
+                    None if semantic.role == SemanticsRole::SpinButton => None,
+                    None => return None,
+                };
+                return widget(capability, value);
             }
             (Action::Expand | Action::Collapse, None) => return widget(capability, None),
             (Action::ShowContextMenu, None) if tree.has_control_semantic_action(id, capability) => {
@@ -1670,7 +1675,10 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
         if !caps.contains(cap) || action == Action::SetTextSelection {
             continue;
         }
-        if cap.intersects(A::INCREMENT | A::DECREMENT) && !numeric.is_some_and(|n| n.step > 0.0) {
+        if cap.intersects(A::INCREMENT | A::DECREMENT)
+            && !numeric.is_some_and(|n| n.step > 0.0)
+            && !(role == Role::SpinButton && semantic.numeric.is_none())
+        {
             continue;
         }
         node.add_action(action);

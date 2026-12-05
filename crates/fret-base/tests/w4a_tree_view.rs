@@ -1,0 +1,478 @@
+use std::time::Duration;
+
+use fret_base::{
+    BaseRuntime, ControlId, RowKey, TreeRow, TreeView, TreeViewSkin, UiSurfaceRuntime,
+};
+use fret_core::{
+    InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerId, SeatId, UiAction,
+    UiTree,
+    input::{DragKindId, DropZone, PointerButton},
+    layout::{LayoutPass, Length, ViewportMetrics},
+    paint::PaintCache,
+    text::TextLayoutCache,
+};
+use fret_data::{
+    DataStore, UiValue,
+    frame::{SurfaceFrame, SurfaceFrameInput},
+    parse_blueprint,
+    patch::MountedBlueprint,
+};
+use fret_render::DrawList;
+
+const SCENE: &str = r#"
+@fret(1)
+action renamed(Object)
+template Main {
+    tree_view &outline {
+        key: "outline"
+        row-height: 20
+        selection-mode: "multiple"
+        width: 200px
+        height: 100%
+        on rename(request) => emit renamed(request)
+        scroll_view &viewport {
+            key: "viewport"
+            width: 200px
+            height: 100%
+            scroll-axis: "vertical"
+            host_slot @part(content) { key: "content" }
+        }
+    }
+}
+"#;
+
+const ROW: &str = r#"
+@fret(1)
+template Row {
+    state row_key: RowKey = ""
+    state label: String = ""
+    box @part(item) {
+        width: 200px
+        height: 20px
+        box {
+            width: 150px
+            height: 20px
+            text { text: label }
+            text_input @part(input) { width: 80px; height: 20px }
+        }
+    }
+}
+"#;
+
+struct Scene {
+    tree: UiTree,
+    store: DataStore,
+    runtime: BaseRuntime,
+    mount: MountedBlueprint,
+    id: ControlId,
+    outline: NodeId,
+    viewport: NodeId,
+    height: f32,
+}
+
+impl Scene {
+    fn new(
+        height: f32,
+        capacity: usize,
+        drag: Option<DragKindId>,
+        rows: impl IntoIterator<Item = TreeRow<RowKey>>,
+    ) -> Self {
+        Self::with_template(ROW, height, Some(capacity), drag, rows)
+    }
+
+    fn with_template(
+        template: &str,
+        height: f32,
+        capacity: Option<usize>,
+        drag: Option<DragKindId>,
+        rows: impl IntoIterator<Item = TreeRow<RowKey>>,
+    ) -> Self {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut runtime = BaseRuntime::default();
+        let mut source = SCENE.replace("height: 100%", &format!("height: {height}px"));
+        if capacity.is_none() {
+            source = source.replace(
+                "row-height: 20",
+                "row-height: 20; row-template: \"Row\"; row-overscan: 0",
+            );
+            source.push_str(template.trim_start().strip_prefix("@fret(1)").unwrap());
+        }
+        let mount = runtime
+            .mount(
+                &mut tree,
+                &mut store,
+                parse_blueprint(&source).unwrap(),
+                "Main",
+                Default::default(),
+            )
+            .unwrap();
+        let outline = tree.find_by_key(mount.root(), "outline").unwrap();
+        let viewport = tree.find_by_key(mount.root(), "viewport").unwrap();
+        let id = runtime.control(outline).unwrap();
+        let mut scene = Self {
+            tree,
+            store,
+            runtime,
+            mount,
+            id,
+            outline,
+            viewport,
+            height,
+        };
+        scene.layout();
+        scene
+            .runtime
+            .set_tree_view_rows_by_key(&mut scene.tree, &mut scene.store, id, rows)
+            .unwrap();
+        if let Some(capacity) = capacity {
+            let module = parse_blueprint(template).unwrap().compile(&[]).unwrap();
+            let mut skin = TreeViewSkin::new(module, "Row", capacity).with_overscan(0);
+            if let Some(kind) = drag {
+                skin = skin.with_drag_kind(kind);
+            }
+            scene
+                .runtime
+                .set_tree_view_skin(&mut scene.tree, &mut scene.store, &scene.mount, id, skin)
+                .unwrap();
+        }
+        scene.layout();
+        scene.refresh();
+        scene
+    }
+
+    fn layout(&mut self) {
+        self.tree
+            .layout(LayoutPass::new(ViewportMetrics::new([200.0, self.height])));
+    }
+
+    fn refresh(&mut self) {
+        self.runtime
+            .refresh_tree_view(&mut self.tree, &mut self.store, self.id)
+            .unwrap();
+    }
+
+    fn frame(&mut self, elapsed: Duration) -> bool {
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: &mut self.tree,
+                store: &mut self.store,
+                text: &mut TextLayoutCache::new(),
+                paint_cache: &mut PaintCache::default(),
+                draw_list: &mut DrawList::default(),
+            },
+            &mut self.runtime,
+        )
+        .step(
+            SurfaceFrameInput::new(
+                self.mount.root(),
+                ViewportMetrics::new([200.0, self.height]),
+                1.0,
+                elapsed.as_secs_f32(),
+            ),
+            [&mut self.mount],
+        )
+        .unwrap()
+        .motion_busy
+    }
+
+    fn view(&self) -> &TreeView {
+        self.runtime.tree_view(self.id).unwrap()
+    }
+
+    fn dispatch(&mut self, event: InputEvent) -> bool {
+        self.runtime
+            .dispatch(
+                &mut self.tree,
+                &mut self.store,
+                self.mount.root(),
+                event,
+                Default::default(),
+            )
+            .consumed
+    }
+
+    fn key(&mut self, key: KeyCode, shift: bool) {
+        assert!(self.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke {
+                key,
+                modifiers: Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                physical_key: None,
+            },
+            repeat: false,
+        }));
+    }
+
+    fn focus(&mut self) {
+        assert!(self.tree.set_focus_in(self.mount.root(), self.outline));
+    }
+
+    fn center(&self, node: NodeId) -> [f32; 2] {
+        let bounds = self.tree.bounds(node).unwrap();
+        [bounds.x + 110.0, bounds.y + bounds.height * 0.5]
+    }
+
+    fn click(&mut self, node: NodeId) {
+        let point = self.center(node);
+        self.dispatch(InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        });
+        self.dispatch(InputEvent::PointerUp {
+            id: PointerId::Mouse,
+            button: PointerButton::Primary,
+            point,
+        });
+    }
+
+    fn selection(&self) -> &[UiValue] {
+        self.runtime
+            .state(self.id)
+            .unwrap()
+            .accepted_value()
+            .as_list()
+            .unwrap()
+    }
+}
+
+#[test]
+fn shift_arrows_extend_and_shrink_from_the_active_anchor() {
+    let mut disabled = TreeRow::new_typed("disabled", "Disabled");
+    disabled.disabled = true;
+    let mut scene = Scene::new(
+        100.0,
+        5,
+        None,
+        [
+            TreeRow::new_typed("first", "First"),
+            TreeRow::new_typed("anchor", "Anchor"),
+            disabled,
+            TreeRow::new_typed("next", "Next"),
+            TreeRow::new_typed("last", "Last"),
+        ],
+    );
+    let first = scene.view().row_node("first").unwrap();
+    scene.click(first);
+    scene.key(KeyCode::Arrow(NavDirection::Down), false);
+    scene.key(KeyCode::Arrow(NavDirection::Down), true);
+    assert_eq!(
+        scene.selection(),
+        [UiValue::from("anchor"), UiValue::from("next")]
+    );
+    scene.key(KeyCode::Arrow(NavDirection::Down), true);
+    assert_eq!(
+        scene.selection(),
+        [
+            UiValue::from("anchor"),
+            UiValue::from("next"),
+            UiValue::from("last")
+        ],
+    );
+    scene.key(KeyCode::Arrow(NavDirection::Up), true);
+    scene.key(KeyCode::Arrow(NavDirection::Up), true);
+    assert_eq!(scene.selection(), [UiValue::from("anchor")]);
+}
+
+#[test]
+fn shift_enter_extends_from_the_anchor_after_shift_end_reveals_an_offscreen_row() {
+    let mut scene = Scene::new(
+        60.0,
+        3,
+        None,
+        (0..10).map(|index| TreeRow::new_typed(index.to_string(), "Row")),
+    );
+    scene.focus();
+    scene.key(KeyCode::Home, false);
+    scene.key(KeyCode::Enter, false);
+    assert_eq!(scene.selection(), [UiValue::from("0")]);
+    assert!(scene.view().row_node("9").is_none());
+
+    scene.key(KeyCode::End, true);
+    scene.key(KeyCode::Enter, true);
+
+    let expected: Vec<_> = (0..10)
+        .map(|index| UiValue::from(index.to_string()))
+        .collect();
+    assert_eq!(scene.selection(), expected);
+}
+
+#[test]
+fn viewport_and_offscreen_editor_can_exceed_thirty_two_slots() {
+    let mut scene = Scene::with_template(
+        ROW,
+        640.0,
+        None,
+        None,
+        (0..140).map(|index| TreeRow::new_typed(index.to_string(), "Row")),
+    );
+    assert_eq!(scene.view().mounted_rows().count(), 32);
+    scene.focus();
+    scene.key(KeyCode::Function(2), false);
+    let editor = scene.tree.focused().unwrap();
+    assert_ne!(editor, scene.outline);
+    let token = scene.view().slot_token(&"0".into()).unwrap();
+    let _ = scene.tree.set_scroll_offset(scene.viewport, [0.0, 800.0]);
+    scene.refresh();
+    assert_eq!(scene.view().mounted_rows().count(), 33);
+    assert!(scene.view().accepts_slot_token(token));
+    assert!(scene.view().row_node("71").is_some());
+    assert_eq!(scene.tree.focused(), Some(editor));
+    scene.height = 800.0;
+    for node in [scene.outline, scene.viewport] {
+        scene
+            .tree
+            .node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.height = Length::Px(scene.height))
+            .unwrap();
+    }
+    scene.layout();
+    scene.refresh();
+    assert_eq!(scene.view().mounted_rows().count(), 41);
+    assert!(scene.view().row_node("79").is_some());
+    assert!(scene.view().accepts_slot_token(token));
+    scene.key(KeyCode::Escape, false);
+    scene.refresh();
+    assert_eq!(scene.view().mounted_rows().count(), 40);
+    assert!(scene.view().row_node("0").is_none());
+    let _ = scene.frame(Duration::ZERO);
+    let _ = scene.tree.take_anim_frame_request();
+    assert!(!scene.frame(Duration::from_millis(16)));
+    assert!(!scene.tree.has_anim_frame_request());
+}
+
+#[test]
+fn only_a_collapsed_branch_arms_the_drag_hover_clock() {
+    let mut expanded = TreeRow::new_typed("expanded", "Expanded");
+    expanded.expanded = true;
+    let mut expanded_child = TreeRow::new_typed("expanded-child", "Expanded child");
+    expanded_child.parent = Some("expanded".into());
+    let mut collapsed_child = TreeRow::new_typed("collapsed-child", "Collapsed child");
+    collapsed_child.parent = Some("collapsed".into());
+    let mut scene = Scene::new(
+        180.0,
+        9,
+        Some(DragKindId(23)),
+        [
+            TreeRow::new_typed("source", "Source"),
+            TreeRow::new_typed("leaf", "Leaf"),
+            expanded,
+            expanded_child,
+            TreeRow::new_typed("collapsed", "Collapsed"),
+            collapsed_child,
+        ],
+    );
+    let source = scene.center(scene.view().row_node("source").unwrap());
+    scene.dispatch(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: source,
+    });
+    let hover = |scene: &mut Scene, key| {
+        let target = scene.view().row_node(key).unwrap();
+        scene.dispatch(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: scene.center(target),
+            delta: [0.0, 20.0],
+        });
+        assert_eq!(scene.tree.drag_over(), Some((target, DropZone::Inside)));
+    };
+    for key in ["leaf", "expanded"] {
+        hover(&mut scene, key);
+        let _ = scene.frame(Duration::from_millis(16));
+        let _ = scene.tree.take_anim_frame_request();
+        assert!(!scene.frame(Duration::from_millis(16)), "{key}");
+        assert!(!scene.tree.has_anim_frame_request(), "{key}");
+    }
+    hover(&mut scene, "collapsed");
+    assert!(scene.frame(Duration::from_millis(16)));
+    scene.runtime.advance(
+        &mut scene.tree,
+        &mut scene.store,
+        100,
+        Duration::from_millis(500),
+    );
+    assert!(scene.view().row_node("collapsed-child").is_some());
+    let _ = scene.frame(Duration::from_millis(16));
+    let _ = scene.tree.take_anim_frame_request();
+    assert!(!scene.frame(Duration::from_millis(16)));
+    assert!(!scene.tree.has_anim_frame_request());
+}
+
+#[test]
+fn signed_unsigned_and_string_rows_select_and_rename_without_aliasing() {
+    let keys = [RowKey::Int(1), RowKey::Uint(1), RowKey::from("1")];
+    let mut scene = Scene::new(
+        100.0,
+        5,
+        None,
+        keys.iter()
+            .cloned()
+            .map(|key| TreeRow::new_typed(key, "Old name")),
+    );
+    for key in keys {
+        let node = scene.view().row_node_by_key(&key).unwrap();
+        assert_eq!(scene.view().row_typed_key(node), Some(&key));
+        let path = scene.view().row_path_by_key(&key, "row_key").unwrap();
+        assert_eq!(scene.store.get(path), Some(&key.to_value()));
+        assert!(scene.runtime.focus_tree_item_by_key(
+            &mut scene.tree,
+            scene.mount.root(),
+            scene.id,
+            &key,
+            SeatId::PRIMARY,
+        ));
+        scene.layout();
+        scene.refresh();
+        scene.key(KeyCode::Enter, false);
+        assert_eq!(scene.selection(), [key.to_value()]);
+        assert!(scene.runtime.rename_tree_row_by_key(
+            &mut scene.tree,
+            &mut scene.store,
+            scene.mount.root(),
+            scene.id,
+            &key,
+            SeatId::PRIMARY,
+        ));
+        scene.dispatch(InputEvent::TextCommit("New name".into()));
+        scene.key(KeyCode::Enter, false);
+        let actions = scene.store.drain_actions(&mut scene.tree);
+        assert!(actions.iter().any(|action| {
+            matches!(action, UiAction::Trigger { payload: Some(value), .. }
+                if value.as_object().is_some_and(|fields|
+                    fields["key"] == key.to_value() && fields["label"].as_str() == Some("New name")))
+        }));
+    }
+}
+
+#[test]
+fn legacy_string_row_template_only_changes_the_key_presentation() {
+    let template = ROW.replace("row_key: RowKey", "row_key: String");
+    let numeric = RowKey::Int(1);
+    let text = RowKey::from("1");
+    let mut scene = Scene::with_template(
+        &template,
+        100.0,
+        Some(5),
+        None,
+        [
+            TreeRow::new_typed(numeric.clone(), "Number"),
+            TreeRow::new_typed(text.clone(), "Text"),
+        ],
+    );
+    let numeric_node = scene.view().row_node_by_key(&numeric).unwrap();
+    let text_node = scene.view().row_node_by_key(&text).unwrap();
+    assert_ne!(numeric_node, text_node);
+    assert_eq!(scene.view().row_node("1"), Some(text_node));
+    let path = scene.view().row_path_by_key(&numeric, "row_key").unwrap();
+    assert_eq!(
+        scene.store.get(path),
+        Some(&UiValue::from(numeric.focus_key()))
+    );
+    scene.click(numeric_node);
+    assert_eq!(scene.selection(), [numeric.to_value()]);
+}

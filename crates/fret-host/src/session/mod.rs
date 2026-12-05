@@ -210,13 +210,51 @@ impl HostedSurface {
         /// Routes a native request through the published tree, host, and built-in controls.
         #[must_use]
         pub fn accessibility_action(&mut self, surface: SurfaceId, app: &mut impl HostApp,
-            bridge: &Accessibility, request: accesskit::ActionRequest) -> bool = match bridge.action(&mut self.tree, request) {
-            ActionResult::Ignored => false,
-            ActionResult::Handled => true,
-            ActionResult::Widget(request) => app.handle_semantic_action(surface, self, request)
-                || self.run_semantic_action(request),
-            _ => false,
+            bridge: &Accessibility, request: accesskit::ActionRequest) -> bool = {
+            let editor = matches!((request.action, request.data.as_ref()), (
+                accesskit::Action::SetValue | accesskit::Action::ReplaceSelectedText,
+                Some(accesskit::ActionData::Value(_)),
+            ))
+                .then(|| self.tree.node_for_semantics_id(request.target_node.0))
+                .flatten()
+                .and_then(|node| Some((node, self.tree.text_edit(node)?.content_revision())));
+            let notify = |ui: &mut Self, target| {
+                if let Some((node, revision)) = editor.filter(|&(node, _)| node == target) {
+                    ui.notify_text_change(node, revision, ChangeSource::Programmatic);
+                }
+            };
+            match bridge.action(&mut self.tree, request) {
+                ActionResult::Ignored => false,
+                ActionResult::Handled => true,
+                ActionResult::TextEdited(target) => {
+                    notify(self, target);
+                    true
+                }
+                ActionResult::Widget(request) => {
+                    if request.action == SemanticsActions::EDIT_TEXT {
+                        notify(self, request.target);
+                    }
+                    app.handle_semantic_action(surface, self, request) || self.run_semantic_action(request)
+                }
+                _ => false,
+            }
         };
+    }
+
+    fn notify_text_change(&mut self, editor: NodeId, revision: u64, source: ChangeSource) {
+        if self
+            .tree
+            .text_edit(editor)
+            .is_some_and(|edit| edit.content_revision() != revision)
+        {
+            self.controls.notify_text_edited(
+                &mut self.tree,
+                &mut self.store,
+                self.root,
+                editor,
+                source,
+            );
+        }
     }
 
     fn run_semantic_action(&mut self, mut request: SemanticActionRequest) -> bool {

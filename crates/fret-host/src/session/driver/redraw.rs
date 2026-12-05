@@ -343,10 +343,23 @@ impl<A: HostApp> Driver<A> {
             return Ok(());
         }
         #[cfg(feature = "backend-cpu")]
-        if software {
-            return self.redraw_cpu(event_loop, id);
+        let result = if software {
+            self.redraw_cpu(event_loop, id)
+        } else {
+            self.redraw_gpu(event_loop, id)
+        };
+        #[cfg(not(feature = "backend-cpu"))]
+        let result = self.redraw_gpu(event_loop, id);
+        let host = &mut self.session;
+        if result.is_ok()
+            && let Some(window) = live_window(&mut host.windows, id)
+        {
+            let ui = window
+                .active
+                .and_then(|surface| host.surfaces.get(&surface).map(|(ui, _)| ui.as_ref()));
+            window.settle_ime(ui, &mut host.text);
         }
-        self.redraw_gpu(event_loop, id)
+        result
     }
 
     fn redraw_gpu(
@@ -1052,9 +1065,6 @@ impl<A: HostApp> Driver<A> {
             self.actions(event_loop, id, None, InputResponse::default());
         }
         self.sync_popups(event_loop, id);
-        if let Some((window, _, ui, text)) = self.session.active_mut(id) {
-            window.update_ime(ui, text);
-        }
         let mut commands = match presentation {
             PresentedFrame::Wgpu(stats) => self.app.presented(surface, id, stats),
             #[cfg(feature = "backend-cpu")]
@@ -1181,21 +1191,20 @@ impl<A: HostApp> Driver<A> {
         }
         self.drain_transferred_drag_events(event_loop);
         let host = &mut self.session;
-        for (&id, window) in host
-            .windows
-            .iter_mut()
-            .filter(|(_, window)| !window.retiring)
-        {
-            if id == HostWindowId::PRIMARY && host.dock.is_some() {
-                continue;
+        for (&id, window) in &mut host.windows {
+            if !(window.retiring || id == HostWindowId::PRIMARY && host.dock.is_some()) {
+                flush_window_semantics(
+                    id,
+                    window,
+                    &mut host.surfaces,
+                    &mut self.app,
+                    &mut host.text,
+                );
             }
-            flush_window_semantics(
-                id,
-                window,
-                &mut host.surfaces,
-                &mut self.app,
-                &mut host.text,
-            );
+            let ui = window
+                .active
+                .and_then(|surface| host.surfaces.get(&surface).map(|(ui, _)| ui.as_ref()));
+            window.settle_inactive_ime(ui);
         }
         if let Some(gpu) = self
             .session

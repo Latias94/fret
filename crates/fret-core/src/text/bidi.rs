@@ -158,6 +158,32 @@ fn is_paragraph_break(ch: char) -> bool {
     )
 }
 
+pub(super) fn paragraph_direction_at(
+    text: &str,
+    caret: usize,
+    direction: TextDirection,
+) -> BaseDirection {
+    match direction {
+        TextDirection::Rtl => BaseDirection::Rtl,
+        TextDirection::Ltr => BaseDirection::Ltr,
+        _ if text.is_ascii() => BaseDirection::Ltr,
+        _ => {
+            let before_break = text[..caret]
+                .rsplit(is_paragraph_break)
+                .next()
+                .unwrap_or_default()
+                .len();
+            let after_break = text[caret..]
+                .split(is_paragraph_break)
+                .next()
+                .unwrap_or_default()
+                .len();
+            first_strong_direction(&text[caret - before_break..caret + after_break])
+                .unwrap_or(BaseDirection::Ltr)
+        }
+    }
+}
+
 /// UAX #9 closes unmatched isolate initiators at the paragraph boundary.
 fn outside_isolates(paragraph: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     let mut depth = 0usize;

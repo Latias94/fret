@@ -8,6 +8,7 @@ mod overlay;
 mod port;
 mod projector;
 mod registry;
+mod row_key;
 mod runtime;
 mod spec;
 mod step;
@@ -27,6 +28,7 @@ pub use registry::{
     CONTROL_SPECS, CONTROL_TAGS, ControlId, PartBinding, PartDelta, PartOwner,
     builtin_descriptor_catalog,
 };
+pub use row_key::RowKey;
 pub use runtime::collection::{Collection, CollectionItem, CommandMatch};
 pub use runtime::form::{FieldValidationState, ValidationKey};
 pub use runtime::toasts::{Toast, ToastId, ToastPresentation, ToastTimer};
