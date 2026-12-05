@@ -207,7 +207,7 @@ fn node_footprint(
         footprint.clipped,
         overlay_bounds(overlay, id, bounds).and_then(|rect| world.bounds(rect)),
     );
-    if let Some(path) = tree.styles.clip_paths.get(id) {
+    if let Some(path) = tree.styles.box_clip_path(id) {
         let Some(polygon) = path.resolve(bounds) else {
             return Footprint::default();
         };

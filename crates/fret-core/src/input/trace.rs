@@ -1,12 +1,70 @@
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
+
 use super::{InputEvent, InputResponse, PointerPhase, ScrollPhase};
 use crate::{NodeId, SeatId, UiTree, behaviors::FocusCause, layout::OverscrollBehavior};
+
+pub(super) const TRACE_CAPACITY: usize = 512;
 
 /// Input diagnostics collected in dispatch order. Entries contain identities and routing
 /// decisions, never key text, IME content, action payloads, or timestamps.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct RoutingTrace {
     entries: Vec<RoutingTraceEntry>,
-    active_input: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct RoutingTraceSubscription(Arc<Mutex<VecDeque<RoutingTraceEntry>>>);
+
+impl RoutingTraceSubscription {
+    /// Returns this subscription's unread entries in dispatch order.
+    pub fn drain(&self) -> Vec<RoutingTraceEntry> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct TraceSubscriber {
+    surface: NodeId,
+    visible_node: NodeId,
+    queue: Weak<Mutex<VecDeque<RoutingTraceEntry>>>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct TraceDispatch {
+    entries: VecDeque<RoutingTraceEntry>,
+    next: usize,
+    active: Option<usize>,
+}
+
+impl TraceDispatch {
+    fn push(&mut self, entry: RoutingTraceEntry) -> usize {
+        let index = self.next;
+        self.next = index.wrapping_add(1);
+        push_bounded(&mut self.entries, entry);
+        index
+    }
+
+    fn entry(&mut self, index: usize) -> Option<&mut RoutingTraceEntry> {
+        let offset = self
+            .entries
+            .len()
+            .checked_sub(self.next.wrapping_sub(index))?;
+        self.entries.get_mut(offset)
+    }
+}
+
+fn push_bounded(entries: &mut VecDeque<RoutingTraceEntry>, entry: RoutingTraceEntry) {
+    if entries.len() == TRACE_CAPACITY {
+        entries.pop_front();
+    }
+    entries.push_back(entry);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +91,7 @@ pub enum RoutingReason {
     NoScrollDelta,
     Scrolled,
     Contained,
+    LockedScrollBoundary,
     Chained,
     WheelHandler,
     OverlayBoundary,
@@ -55,6 +114,13 @@ pub enum ScrollDecision {
     Overscrolled,
     Eligible,
     EdgeFallback,
+    LockedBoundary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkippedHit {
+    pub node: NodeId,
+    pub reason: RoutingReason,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +141,10 @@ pub struct RoutingTraceEntry {
     pub hit_target: Option<NodeId>,
     /// From the hit target toward its surface or overlay boundary.
     pub hit_path: Vec<NodeId>,
+    /// Rejected geometric candidates, separate from the node that decided the route.
+    pub skipped_hits: Vec<SkippedHit>,
+    /// Owner of a latched gesture, even when the pointer is over another node.
+    pub gesture_owner: Option<NodeId>,
     pub scroll_candidates: Vec<ScrollCandidate>,
     pub final_target: Option<NodeId>,
     pub outcome: RoutingOutcome,
@@ -100,6 +170,8 @@ impl RoutingTraceEntry {
             seat,
             hit_target: None,
             hit_path: Vec::new(),
+            skipped_hits: Vec::new(),
+            gesture_owner: None,
             scroll_candidates: Vec::new(),
             final_target: None,
             outcome: RoutingOutcome::Passed,
@@ -133,7 +205,7 @@ impl RoutingEvent {
 }
 
 impl UiTree {
-    /// Enables diagnostic recording. Disabling it also discards the buffered entries.
+    /// Enables the host's diagnostic recorder. Disabling it discards only the host's entries.
     pub fn enable_routing_trace(&mut self, enabled: bool) {
         if enabled {
             self.input
@@ -153,6 +225,68 @@ impl UiTree {
         self.input.routing_trace.as_mut().map(std::mem::take)
     }
 
+    /// Records only this surface while `visible_node` and its ancestors are available.
+    /// Dropping the subscription stops recording and discards its unread entries.
+    pub fn subscribe_routing_trace(
+        &mut self,
+        surface: NodeId,
+        visible_node: NodeId,
+    ) -> RoutingTraceSubscription {
+        let queue = Arc::default();
+        self.input
+            .trace_subscribers
+            .retain(|subscriber| subscriber.queue.strong_count() != 0);
+        self.input.trace_subscribers.push(TraceSubscriber {
+            surface,
+            visible_node,
+            queue: Arc::downgrade(&queue),
+        });
+        RoutingTraceSubscription(queue)
+    }
+
+    /// Whether this surface currently has any active recording consumer.
+    pub fn is_routing_trace_enabled(&self, surface: NodeId) -> bool {
+        self.input.routing_trace.is_some()
+            || self.input.trace_subscribers.iter().any(|subscriber| {
+                subscriber.surface == surface
+                    && subscriber.queue.strong_count() != 0
+                    && self.is_available(subscriber.visible_node)
+            })
+    }
+
+    fn publish_trace(&mut self, entry: RoutingTraceEntry) {
+        let surface = entry.surface;
+        let record_host = self.input.routing_trace.is_some();
+        let mut queues = self
+            .input
+            .trace_subscribers
+            .iter()
+            .filter_map(|subscriber| {
+                if subscriber.surface != surface {
+                    return None;
+                }
+                subscriber
+                    .queue
+                    .upgrade()
+                    .filter(|_| self.is_available(subscriber.visible_node))
+            })
+            .peekable();
+        while let Some(queue) = queues.next() {
+            let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if !record_host && queues.peek().is_none() {
+                push_bounded(&mut queue, entry);
+                return;
+            }
+            push_bounded(&mut queue, entry.clone());
+        }
+        if let Some(trace) = &mut self.input.routing_trace {
+            if trace.entries.len() == TRACE_CAPACITY {
+                trace.entries.remove(0);
+            }
+            trace.entries.push(entry);
+        }
+    }
+
     pub(super) fn trace_dispatch(
         &mut self,
         root: NodeId,
@@ -160,44 +294,62 @@ impl UiTree {
         seat: SeatId,
         route: impl FnOnce(&mut Self) -> InputResponse,
     ) -> InputResponse {
-        let Some(trace) = &mut self.input.routing_trace else {
-            return route(self);
-        };
-        let index = trace.entries.len();
-        let previous = trace.active_input.replace(index);
-        trace.entries.push(RoutingTraceEntry::new(kind, root, seat));
+        let dispatch = &mut self.input.trace_dispatch;
+        let index = dispatch.push(RoutingTraceEntry::new(kind, root, seat));
+        let previous = dispatch.active.replace(index);
         let response = route(self);
-        if let Some(trace) = &mut self.input.routing_trace {
-            trace.active_input = previous;
-            if let Some(entry) = trace.entries.get_mut(index) {
-                entry.final_target = entry.final_target.or(response.target);
-                entry.outcome = if response.consumed
-                    && entry.blocked_by.is_some()
-                    && !matches!(
-                        entry.reason,
-                        RoutingReason::WheelHandler | RoutingReason::Scrolled
-                    ) {
-                    RoutingOutcome::Blocked
-                } else if response.consumed {
-                    RoutingOutcome::Handled
+        let dispatch = &mut self.input.trace_dispatch;
+        dispatch.active = previous;
+        if let Some(entry) = dispatch.entry(index) {
+            entry.final_target = entry.final_target.or(response.target);
+            entry.outcome = if response.consumed
+                && entry.blocked_by.is_some()
+                && !matches!(
+                    entry.reason,
+                    RoutingReason::WheelHandler | RoutingReason::Scrolled
+                ) {
+                RoutingOutcome::Blocked
+            } else if response.consumed {
+                RoutingOutcome::Handled
+            } else {
+                RoutingOutcome::Passed
+            };
+            if entry.reason == RoutingReason::NoTarget && entry.final_target.is_some() {
+                entry.reason = if response.consumed {
+                    RoutingReason::Routed
                 } else {
-                    RoutingOutcome::Passed
+                    RoutingReason::NoHandler
                 };
-                if entry.reason == RoutingReason::NoTarget && entry.final_target.is_some() {
-                    entry.reason = if response.consumed {
-                        RoutingReason::Routed
-                    } else {
-                        RoutingReason::NoHandler
-                    };
-                }
             }
+        }
+        if previous.is_none() {
+            let mut entries = std::mem::take(&mut self.input.trace_dispatch.entries);
+            while let Some(entry) = entries.pop_front() {
+                self.publish_trace(entry);
+            }
+            self.input.trace_dispatch.entries = entries;
         }
         response
     }
 
     fn active_routing_entry(&mut self) -> Option<&mut RoutingTraceEntry> {
-        let trace = self.input.routing_trace.as_mut()?;
-        trace.entries.get_mut(trace.active_input?)
+        let dispatch = &mut self.input.trace_dispatch;
+        dispatch.entry(dispatch.active?)
+    }
+
+    pub(super) fn trace_skipped_hits(&mut self, hits: impl IntoIterator<Item = SkippedHit>) {
+        if let Some(entry) = self.active_routing_entry() {
+            entry.skipped_hits.extend(
+                hits.into_iter()
+                    .take(TRACE_CAPACITY - entry.skipped_hits.len()),
+            );
+        }
+    }
+
+    pub(super) fn trace_gesture_owner(&mut self, owner: NodeId) {
+        if let Some(entry) = self.active_routing_entry() {
+            entry.gesture_owner = Some(owner);
+        }
     }
 
     pub(super) fn trace_hit_path(&mut self, surface: NodeId, hit: Option<NodeId>) {
@@ -277,19 +429,48 @@ impl UiTree {
         block: Option<(RoutingReason, NodeId)>,
     ) {
         let final_target = self.focused_for_seat(seat);
-        if let Some(trace) = &mut self.input.routing_trace {
-            let mut entry = RoutingTraceEntry::new(RoutingEvent::Focus(cause), surface, seat);
-            entry.hit_target = requested;
-            entry.final_target = final_target;
-            if let Some((reason, id)) = block {
-                entry.reason = reason;
-                entry.blocked_by = Some(id);
-                entry.outcome = RoutingOutcome::Blocked;
-            } else {
-                entry.reason = RoutingReason::Routed;
-                entry.outcome = RoutingOutcome::Handled;
-            }
-            trace.entries.push(entry);
+        let mut entry = RoutingTraceEntry::new(RoutingEvent::Focus(cause), surface, seat);
+        entry.hit_target = requested;
+        entry.final_target = final_target;
+        if let Some((reason, id)) = block {
+            entry.reason = reason;
+            entry.blocked_by = Some(id);
+            entry.outcome = RoutingOutcome::Blocked;
+        } else {
+            entry.reason = RoutingReason::Routed;
+            entry.outcome = RoutingOutcome::Handled;
         }
+        if self.input.trace_dispatch.active.is_some() {
+            self.input.trace_dispatch.push(entry);
+        } else {
+            self.publish_trace(entry);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{NodeKind, NodeStyle};
+
+    use super::*;
+
+    #[test]
+    fn both_trace_queues_keep_only_the_latest_bounded_history() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let subscription = tree.subscribe_routing_trace(root, root);
+        tree.enable_routing_trace(true);
+        for index in 0..TRACE_CAPACITY + 40 {
+            let seat = SeatId(index as u32);
+            tree.trace_dispatch(root, RoutingEvent::Key, seat, |_| InputResponse::default());
+        }
+        let trace = tree.take_routing_trace().unwrap().into_entries();
+        assert_eq!(trace.len(), TRACE_CAPACITY);
+        assert_eq!(trace[0].seat, SeatId(40));
+        assert_eq!(
+            trace[TRACE_CAPACITY - 1].seat,
+            SeatId((TRACE_CAPACITY + 39) as u32)
+        );
+        assert_eq!(subscription.drain(), trace);
     }
 }

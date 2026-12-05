@@ -98,7 +98,7 @@ struct Lexer<'a> {
     delimiters: Vec<K>,
     delimiter_depth: usize,
 }
-fn forbidden_control(c: char) -> Option<(D, &'static str)> {
+pub(crate) fn forbidden_control(c: char) -> Option<(D, &'static str)> {
     Some(match c {
         '\u{061c}'
         | '\u{200e}'..='\u{200f}'

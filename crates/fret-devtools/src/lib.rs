@@ -121,7 +121,7 @@ pub enum DevToolsError {
     AlreadyOpen,
     #[error("devtools is closed")]
     Closed,
-    #[error("devtools is already observing this tree")]
+    #[error("devtools is already observing this surface")]
     ObserverInUse,
     #[error("devtools belongs to a different tree or store")]
     ForeignOwner,
@@ -199,7 +199,7 @@ impl DevTools {
             return Err(DevToolsError::AlreadyOpen);
         }
         tree.kind(surface).ok_or(TreeError::MissingNode)?;
-        let slot = ObserverSlot::reserve(tree.id()).ok_or(DevToolsError::ObserverInUse)?;
+        let slot = ObserverSlot::reserve(tree.id(), surface).ok_or(DevToolsError::ObserverInUse)?;
         let (panel, rows) = mount_skin(tree, store, panel_parent, skin)?;
         let origin = SurfaceOrigin {
             tree: tree.id(),
@@ -221,7 +221,6 @@ impl DevTools {
             overlays: Overlays::default(),
             events: EventTap::new(origin, store.id(), self.event_capacity),
             input_trace: InputTrace::default(),
-            tracing_input: false,
             event_filter: EventFilter::All,
             perf: PerfHistory::new(self.timing_capacity),
             store_view: StoreView::default(),
@@ -256,6 +255,8 @@ impl DevTools {
         session.panel = panel;
         session.rows = rows;
         session.store_view = StoreView::default();
+        session.events.routing_trace = None;
+        session.update_input_trace(tree);
         Ok(())
     }
 
@@ -272,10 +273,7 @@ impl DevTools {
         };
         session.check_owner(tree, store)?;
         session.clear_preview(tree, store, mounts)?;
-        if session.tracing_input {
-            tree.enable_routing_trace(false);
-            session.tracing_input = false;
-        }
+        session.events.routing_trace = None;
         session.sample = None;
         session.observer.restore(tree);
         session.rows.unmount(tree, store)?;
@@ -430,7 +428,11 @@ impl DevTools {
     ) -> impl DoubleEndedIterator<Item = InputDiagnostic<'a>> {
         self.session
             .as_ref()
-            .filter(|session| session.input_view_visible() && session.tree == tree.id())
+            .filter(|session| {
+                session.input_view_visible()
+                    && session.tree == tree.id()
+                    && tree.is_available(session.panel.mount.root())
+            })
             .into_iter()
             .flat_map(|session| session.input_trace.diagnostics(tree))
     }
@@ -641,7 +643,11 @@ impl DevTools {
             DevToolsView::Store => session.project_store(store, tree),
             DevToolsView::Events => {
                 session.update_input_trace(tree);
-                session.collect_input_trace(tree, self.event_capacity);
+                if let Some(subscription) = &session.events.routing_trace {
+                    session
+                        .input_trace
+                        .collect(subscription, self.event_capacity);
+                }
                 views::events(session, tree, store)
             }
             DevToolsView::Perf => views::perf(
@@ -808,7 +814,6 @@ struct Session {
     overlays: Overlays,
     events: EventTap,
     input_trace: InputTrace,
-    tracing_input: bool,
     event_filter: EventFilter,
     perf: PerfHistory,
     store_view: StoreView,
@@ -833,15 +838,11 @@ impl Session {
 
     fn update_input_trace(&mut self, tree: &mut UiTree) {
         let enabled = self.input_view_visible() && !self.events.is_paused();
-        if self.tracing_input != enabled {
-            tree.enable_routing_trace(enabled);
-            self.tracing_input = enabled;
-        }
-    }
-
-    fn collect_input_trace(&mut self, tree: &mut UiTree, capacity: NonZeroUsize) {
-        if self.tracing_input {
-            self.input_trace.collect(tree, self.surface, capacity);
+        if !enabled {
+            self.events.routing_trace = None;
+        } else if self.events.routing_trace.is_none() {
+            self.events.routing_trace =
+                Some(tree.subscribe_routing_trace(self.surface, self.panel.mount.root()));
         }
     }
 

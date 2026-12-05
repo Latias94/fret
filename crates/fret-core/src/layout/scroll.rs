@@ -105,6 +105,10 @@ impl WheelGesture {
         self.idle_left = sequence.timeout();
         self.last_input = now;
     }
+
+    fn expired(&self, now: f64) -> bool {
+        now - self.last_input >= f64::from(self.sequence.timeout())
+    }
 }
 
 impl ScrollTrack {
@@ -425,8 +429,10 @@ impl UiTree {
                     ScrollDecision::Scrolled
                 } else if visual[axis] != visual_before[axis] {
                     ScrollDecision::Overscrolled
-                } else {
+                } else if contained[axis] {
                     ScrollDecision::Contained
+                } else {
+                    ScrollDecision::LockedBoundary
                 })
             });
             if latched {
@@ -439,7 +445,7 @@ impl UiTree {
             } else if visual != visual_before || offset != before {
                 self.trace_decision(RoutingReason::Scrolled, None, Some(id));
             } else {
-                self.trace_decision(RoutingReason::Contained, Some(id), Some(id));
+                self.trace_decision(RoutingReason::LockedScrollBoundary, Some(id), Some(id));
             }
         } else {
             self.apply_smooth_wheel(root, pointer, id, delta);
@@ -454,7 +460,7 @@ impl UiTree {
     ) -> Option<WheelRoute> {
         let owner = (root, pointer);
         let gesture = self.scroll_motion.wheel_gestures.get(&owner)?;
-        if self.input_time() - gesture.last_input >= f64::from(gesture.sequence.timeout()) {
+        if gesture.expired(self.input_time()) {
             self.finish_smooth_wheel(root, pointer, false);
             return None;
         }
@@ -473,7 +479,8 @@ impl UiTree {
             self.stop_owned_scroll_motion(owner, id);
             return None;
         }
-        if self.scroll_limit(id)[axis] == 0.0 {
+        let limit = self.scroll_limit(id);
+        if !(0..2).any(|axis| axes[axis] && delta[axis] != 0.0 && limit[axis] != 0.0) {
             self.scroll_motion.wheel_gestures.get_mut(&owner)?.lock = WheelLock::Unlocked;
             self.stop_owned_scroll_motion(owner, id);
             return Some(WheelRoute::Exhausted(id));
@@ -497,6 +504,16 @@ impl UiTree {
                 sequence => sequence,
             };
             gesture.refresh(sequence, now);
+        }
+    }
+
+    pub(crate) fn refresh_overlay_wheel_boundary(&mut self, root: NodeId, pointer: PointerId) {
+        let now = self.input_time();
+        if let Some(gesture) = self.scroll_motion.wheel_gestures.get(&(root, pointer))
+            && gesture.boundary.is_some()
+            && !gesture.expired(now)
+        {
+            self.refresh_smooth_wheel(root, pointer);
         }
     }
 
@@ -538,13 +555,14 @@ impl UiTree {
     }
 
     pub(crate) fn wheel_tombstone(&self, root: NodeId, pointer: PointerId) -> Option<NodeId> {
-        match self
-            .scroll_motion
-            .wheel_gestures
-            .get(&(root, pointer))?
-            .lock
-        {
-            WheelLock::SwallowingUntilEnded(id) => Some(id),
+        let gesture = self.scroll_motion.wheel_gestures.get(&(root, pointer))?;
+        match gesture.lock {
+            WheelLock::SwallowingUntilEnded(id)
+                if gesture.sequence == WheelSequence::Phased
+                    || !gesture.expired(self.input_time()) =>
+            {
+                Some(id)
+            }
             _ => None,
         }
     }
@@ -572,9 +590,7 @@ impl UiTree {
             .scroll_motion
             .wheel_gestures
             .get(&owner)
-            .is_some_and(|gesture| {
-                self.input_time() - gesture.last_input >= f64::from(gesture.sequence.timeout())
-            })
+            .is_some_and(|gesture| gesture.expired(self.input_time()))
         {
             self.finish_smooth_wheel(root, pointer, false);
         }
@@ -598,7 +614,9 @@ impl UiTree {
         };
         let Some((id, _)) = gesture.lock.target() else {
             if retain_for_handoff && gesture.boundary.is_some() {
-                gesture.refresh(WheelSequence::Handoff, self.input_time());
+                if gesture.sequence != WheelSequence::Handoff {
+                    gesture.refresh(WheelSequence::Handoff, self.input_time());
+                }
                 self.scroll_motion.wheel_gestures.insert(owner, gesture);
             }
             return false;
@@ -831,7 +849,9 @@ impl UiTree {
             self.refresh_sticky_offsets();
         }
         self.scroll_motion.wheel_gestures.retain(|_, gesture| {
-            matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_)) || gesture.idle_left > 0.0
+            (matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_))
+                && gesture.sequence == WheelSequence::Phased)
+                || gesture.idle_left > 0.0
         });
         changed || self.scroll_motion.running()
     }

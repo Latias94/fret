@@ -2,7 +2,7 @@ use std::{collections::VecDeque, num::NonZeroUsize};
 
 use fret_core::{
     ActionId, ChangeSource, CueTrigger, EditPhase, HapticKind, InputEvent, InputResponse, NodeId,
-    PathId, SeatId, SurfaceOrigin, TransactionId, UiAction, UiCue,
+    PathId, RoutingTraceSubscription, SeatId, SurfaceOrigin, TransactionId, UiAction, UiCue,
 };
 use fret_data::{DataStore, store::StoreId};
 
@@ -199,6 +199,7 @@ pub struct EventTap {
     sequence: u64,
     dropped: u64,
     paused: bool,
+    pub(crate) routing_trace: Option<RoutingTraceSubscription>,
 }
 
 impl EventTap {
@@ -211,6 +212,7 @@ impl EventTap {
             sequence: 0,
             dropped: 0,
             paused: false,
+            routing_trace: None,
         }
     }
 
@@ -249,6 +251,9 @@ impl EventTap {
 
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        if paused {
+            self.routing_trace = None;
+        }
     }
 
     pub fn is_paused(&self) -> bool {

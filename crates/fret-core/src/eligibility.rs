@@ -15,6 +15,7 @@ pub struct NodeEligibility {
     exiting: bool,
     tooltip: bool,
     focus_when_disabled: bool,
+    boxless: bool,
 }
 
 impl NodeEligibility {
@@ -24,6 +25,10 @@ impl NodeEligibility {
     }
 
     pub fn is_focus_eligible(self) -> bool {
+        !self.boxless && self.is_interaction_branch()
+    }
+
+    pub(crate) fn is_interaction_branch(self) -> bool {
         self.is_painted()
             && !self.exiting
             && !self.tooltip
@@ -75,7 +80,7 @@ impl NodeEligibility {
     }
 
     pub(crate) fn allows(self, intent: Interaction) -> bool {
-        self.is_focus_eligible()
+        self.is_interaction_branch()
             && match intent {
                 Interaction::Pointer => self.is_pointer_branch() && !self.is_disabled(),
                 Interaction::Edit => !self.is_read_only() && !self.is_disabled(),
@@ -122,6 +127,7 @@ impl UiTree {
             pointer_filter: style.map_or(PointerFilter::IgnoreTree, |style| style.pointer_filter),
             exiting: state.contains(PseudoState::EXITING) || self.control_inert(id),
             focus_when_disabled: self.control_focus_when_disabled(id),
+            boxless: style.is_some_and(|style| style.display == Display::Contents),
             tooltip: self.layers.is_layer_root(id)
                 && self
                     .layers

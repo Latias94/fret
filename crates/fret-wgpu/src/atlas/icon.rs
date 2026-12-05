@@ -6,24 +6,25 @@ use super::{GlyphAtlas, GlyphMaskKind, PADDING, Tile};
 use crate::renderer::RenderError;
 
 impl GlyphAtlas {
-    /// `bounds` is the fitted view box, after any screen snapping.
     pub(crate) fn icon_tile(
         &mut self,
         device: &wgpu::Device,
         icon: &Icon,
-        bounds: Rect,
-        density: [f32; 2],
+        (raster_bounds, placement, density): (Rect, Rect, [f32; 2]),
         pins: &mut Vec<Arc<()>>,
         visible: impl FnOnce(Rect) -> bool,
     ) -> Result<Option<Tile>, RenderError> {
         let mask_kind = GlyphMaskKind::LinearIcon;
         let extent = self.page_extent(device, mask_kind);
-        let Some(size) =
-            IconRasterSize::new(icon, bounds, density, extent.saturating_sub(2 * PADDING))
-        else {
+        let Some(size) = IconRasterSize::new(
+            icon,
+            raster_bounds,
+            density,
+            extent.saturating_sub(2 * PADDING),
+        ) else {
             return Ok(None);
         };
-        let bounds = size.paint_bounds(bounds);
+        let bounds = size.paint_bounds(placement);
         if !visible(bounds) {
             return Ok(None);
         }

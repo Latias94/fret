@@ -147,8 +147,13 @@ impl UiTree {
     }
 
     pub(super) fn scroll_key(&mut self, path: &InputPath, stroke: &KeyStroke) -> bool {
-        use KeyCode::{End, Home, PageDown, PageUp};
-        if !matches!(stroke.key, Home | End | PageDown | PageUp) || stroke.modifiers.shortcut() {
+        use KeyCode::{Arrow, End, Home, PageDown, PageUp, Space};
+        use NavDirection::{Down, Left, Right, Up};
+        if !matches!(
+            stroke.key,
+            Home | End | PageDown | PageUp | Space | Arrow(_)
+        ) || stroke.modifiers.shortcut()
+        {
             return false;
         }
         for &id in path {
@@ -159,15 +164,17 @@ impl UiTree {
                 .get(id)
                 .copied()
                 .map_or([false; 2], crate::tree::style::NodeFlags::scroll_axes);
-            let axis = usize::from(
-                !stroke.modifiers.shift && (scrolls_y && (limit[1] != 0.0 || !scrolls_x)),
-            );
+            let axis = match stroke.key {
+                Arrow(Left | Right) => 0,
+                Arrow(Up | Down) => 1,
+                _ => usize::from(
+                    (stroke.key == Space || !stroke.modifiers.shift)
+                        && (scrolls_y && (limit[1] != 0.0 || !scrolls_x)),
+                ),
+            };
             let contains = [scrolls_x, scrolls_y][axis]
                 && self.styles.flags[id].overscroll_behavior == OverscrollBehavior::Contain;
             if limit[axis] == 0.0 {
-                if contains {
-                    return true;
-                }
                 continue;
             }
             let Some(bounds) = self.scroll_viewport_rect(id) else {
@@ -175,15 +182,29 @@ impl UiTree {
             };
             let mut offset = self.scroll_offset(id);
             let extent = [bounds.width, bounds.height][axis];
-            let Some(next) = stroke.key.scroll_page_offset(
-                f64::from(offset[axis]),
-                f64::from(limit[axis]),
-                f64::from(extent),
-                false,
-            ) else {
-                continue;
+            let next = match stroke.key {
+                Arrow(direction) => {
+                    // Arrow keys move by one small logical-pixel step along the physical axis.
+                    let delta = if matches!(direction, Left | Up) {
+                        -40.0
+                    } else {
+                        40.0
+                    };
+                    (offset[axis] + delta).clamp(limit[axis].min(0.0), limit[axis].max(0.0))
+                }
+                _ => {
+                    let Some(next) = stroke.key.scroll_page_offset(
+                        f64::from(offset[axis]),
+                        f64::from(limit[axis]),
+                        f64::from(extent),
+                        stroke.modifiers.shift,
+                    ) else {
+                        continue;
+                    };
+                    next as f32
+                }
             };
-            offset[axis] = next as f32;
+            offset[axis] = next;
             if self.set_scroll_offset(id, offset) || contains {
                 return true;
             }

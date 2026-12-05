@@ -1,6 +1,6 @@
 //! Screen-space snapping, transform bounds, and glyph raster coordinates.
 
-use fret_render::{Affine2d, Homography2d, PixelSnap};
+use fret_render::{Affine2d, Homography2d, PixelSnap, Rect};
 
 use crate::atlas::{GlyphRaster, MAX_GLYPH_Q4};
 
@@ -132,16 +132,76 @@ pub(super) fn glyph_raster(scale: f32, transform: Matrix, world_space: bool) -> 
     if affine_xy(transform) {
         let [x, y, ..] = transform;
         let zoom = x[0].hypot(x[1]).max(y[0].hypot(y[1]));
-        if zoom.is_finite() && zoom != 1.0 {
-            let octave = zoom.clamp(0.25, f32::from(MAX_GLYPH_Q4)).log2();
-            raster.zoom = ((octave * 4.0).round() * 0.25).exp2();
-        }
+        raster.zoom = zoom_bucket(zoom);
     }
     if let Some(offset) = translation_xy(transform).filter(|_| !world_space && raster.zoom == 1.0) {
         raster.offset = offset.map(|v| v * scale);
         raster.snap = true;
     }
     raster
+}
+
+fn zoom_bucket(zoom: f32) -> f32 {
+    if !zoom.is_finite() || zoom == 1.0 {
+        return 1.0;
+    }
+    let octave = zoom.clamp(0.25, f32::from(MAX_GLYPH_Q4)).log2();
+    ((octave * 4.0).round() * 0.25).exp2()
+}
+
+pub(super) fn icon_raster_bounds(
+    fitted: Rect,
+    snap: Option<PixelSnap>,
+    raster: GlyphRaster,
+) -> (Rect, Rect, [f32; 2]) {
+    let Some(snap) = snap else {
+        return (fitted, fitted, [raster.scale * raster.zoom; 2]);
+    };
+    let placement = snap.rect(fitted);
+    let density = snap.density();
+    if density == [raster.scale; 2] {
+        (placement, placement, density)
+    } else {
+        (
+            fitted,
+            placement,
+            density.map(|axis| raster.scale * zoom_bucket(axis / raster.scale)),
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn icon_zoom_buckets_do_not_change_final_screen_snapping_or_resting_dpr() {
+    use std::collections::BTreeSet;
+
+    use fret_render::{Icon, IconPath, IconStyle, raster::IconRasterSize};
+
+    let icon = Icon::new([IconPath::new("M2 2H22V22H2Z", IconStyle::Fill)]);
+    let fitted = Rect::new(3.2, 8.4, 128.0, 128.0);
+    for dpr in [1.0, 1.25, 1.5, 2.0] {
+        let mut sizes = BTreeSet::new();
+        for frame in 0..=120 {
+            let zoom = 1.0 + frame as f32 / 120.0;
+            let mut transform = IDENTITY;
+            transform[0][0] = zoom;
+            transform[1][1] = zoom;
+            let snap = screen_snap(dpr, transform).unwrap();
+            let (raster, placement, density) =
+                icon_raster_bounds(fitted, Some(snap), glyph_raster(dpr, transform, false));
+            assert_eq!(placement, snap.rect(fitted));
+            let size = IconRasterSize::new(&icon, raster, density, 2048)
+                .unwrap()
+                .pixels();
+            sizes.insert(size);
+            if frame == 0 {
+                assert_eq!(density, [dpr; 2]);
+                assert_eq!(raster, placement);
+                assert_eq!(size, [(128.0 * dpr) as u32; 2]);
+            }
+        }
+        assert_eq!(sizes.len(), 5, "DPR {dpr}: {sizes:?}");
+    }
 }
 
 pub(super) fn material_scissor(

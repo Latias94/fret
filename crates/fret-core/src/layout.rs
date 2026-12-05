@@ -439,6 +439,16 @@ impl UiTree {
     }
 
     pub(crate) fn resolve_hit_slop(&self, id: NodeId, slop: EdgeInsets, size: Rect) -> Edges<f32> {
+        self.resolve_signed_insets(id, slop, size)
+            .map(|edge| edge.max(0.0))
+    }
+
+    pub(crate) fn resolve_signed_insets(
+        &self,
+        id: NodeId,
+        insets: EdgeInsets,
+        size: Rect,
+    ) -> Edges<f32> {
         let direction = self.styles.layout[id]
             .direction
             .resolve(self.layout.direction(id));
@@ -448,7 +458,7 @@ impl UiTree {
         let units = Cell::default();
         let resolve = |edge: Length, extent| {
             self.resolve_length(id, edge, viewport, direction, &units, extent)
-                .filter(|value| value.is_finite() && *value > 0.0)
+                .filter(|value| value.is_finite())
                 .unwrap_or(0.0)
         };
         let Edges {
@@ -456,7 +466,7 @@ impl UiTree {
             right,
             top,
             bottom,
-        } = slop.physical(direction, InlineEdgePrecedence::default());
+        } = insets.physical(direction, InlineEdgePrecedence::default());
         Edges {
             left: resolve(left, size.width),
             right: resolve(right, size.width),

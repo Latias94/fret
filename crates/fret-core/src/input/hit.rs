@@ -1,4 +1,4 @@
-use super::RoutingReason;
+use super::{RoutingReason, SkippedHit, trace::TRACE_CAPACITY};
 use crate::{
     NodeId, PointerFilter, UiTree, semantics::SemanticsFlags, spatial::TransformSpace,
     tree::accessors,
@@ -39,22 +39,21 @@ impl UiTree {
         filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, Option<NodeId>) {
         if TRACE {
-            let block = std::cell::Cell::new(None);
+            let skipped = std::cell::RefCell::new(SmallVec::<[SkippedHit; 4]>::new());
             let picked = self.layer_hit_with_menu_filter::<false, true>(
                 root,
                 point,
                 filter,
                 None,
                 &|id, reason| {
-                    if block.get().is_none() {
-                        block.set(Some((id, reason)));
+                    let mut skipped = skipped.borrow_mut();
+                    if skipped.len() < TRACE_CAPACITY {
+                        skipped.push(SkippedHit { node: id, reason });
                     }
                 },
             );
             self.trace_hit_path(root, picked.0);
-            if let Some((id, reason)) = block.get() {
-                self.trace_decision(reason, Some(id), None);
-            }
+            self.trace_skipped_hits(skipped.into_inner());
             picked
         } else {
             self.layer_hit::<false>(root, point, filter)
@@ -85,7 +84,7 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
         skipped_menu: Option<NodeId>,
-        blocked: &impl Fn(NodeId, RoutingReason),
+        skipped: &impl Fn(NodeId, RoutingReason),
     ) -> (Option<NodeId>, Option<NodeId>) {
         if !point.into_iter().all(f32::is_finite)
             || self.surface_mapping(root).is_some_and(|mapping| {
@@ -105,7 +104,7 @@ impl UiTree {
                 })
             })
         };
-        let hit = |id| self.hit_branch_in::<INSPECT, TRACE>(id, point, filter, scope, blocked);
+        let hit = |id| self.hit_branch_in::<INSPECT, TRACE>(id, point, filter, scope, skipped);
         let modal = if INSPECT {
             None
         } else {
@@ -141,7 +140,7 @@ impl UiTree {
             }
             if !INSPECT
                 && (!layer.occlude
-                    || !self.eligibility(layer.root).is_focus_eligible()
+                    || !self.eligibility(layer.root).is_interaction_branch()
                     || skipped_menu
                         .is_some_and(|menu| self.layers().menu_group(layer.root) == Some(menu))
                     || menu_group
@@ -228,7 +227,7 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
         scope: Option<NodeId>,
-        blocked: &impl Fn(NodeId, RoutingReason),
+        skipped: &impl Fn(NodeId, RoutingReason),
     ) -> Option<NodeId> {
         enum Visit {
             Branch(NodeId, Rect, TransformSpace),
@@ -284,7 +283,7 @@ impl UiTree {
                         local,
                         local_bounds,
                         filter,
-                        blocked,
+                        skipped,
                     ) {
                         Some(Hit::Body) => {
                             // Ordinary hits preserve paint order. For overlapping expanded
@@ -322,7 +321,7 @@ impl UiTree {
                         .unproject(point)
                         .is_some_and(|[x, y]| bounds.contains(x, y))
                 {
-                    blocked(id, RoutingReason::PointerFilter);
+                    skipped(id, RoutingReason::PointerFilter);
                 }
                 continue;
             }
@@ -331,14 +330,14 @@ impl UiTree {
                 continue;
             }
             if has_clip_paths
-                && let Some(path) = self.styles.clip_paths.get(id)
+                && let Some(path) = self.styles.box_clip_path(id)
                 && !layout_point.is_some_and(|point| {
                     path.resolve(bounds)
                         .is_some_and(|polygon| polygon.contour().contains(point))
                 })
             {
                 if TRACE && layout_point.is_some_and(|[x, y]| bounds.contains(x, y)) {
-                    blocked(id, RoutingReason::Clip);
+                    skipped(id, RoutingReason::Clip);
                 }
                 continue;
             }
@@ -347,7 +346,7 @@ impl UiTree {
                 && self.styles.flags[id].pointer_filter == PointerFilter::IgnoreSelf
                 && layout_point.is_some_and(|[x, y]| bounds.contains(x, y))
             {
-                blocked(id, RoutingReason::PointerFilter);
+                skipped(id, RoutingReason::PointerFilter);
             }
             if scope_path.is_empty()
                 && (INSPECT || eligibility.is_pointer_hittable())
@@ -362,7 +361,7 @@ impl UiTree {
                 })
             }) {
                 if TRACE && !self.children(id).is_empty() {
-                    blocked(id, RoutingReason::Clip);
+                    skipped(id, RoutingReason::Clip);
                 }
                 continue;
             }
@@ -396,7 +395,7 @@ impl UiTree {
         local: [f32; 2],
         bounds: Rect,
         filter: Option<&HitFilter<'_>>,
-        blocked: &impl Fn(NodeId, RoutingReason),
+        skipped: &impl Fn(NodeId, RoutingReason),
     ) -> Option<Hit> {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             return None;
@@ -428,7 +427,7 @@ impl UiTree {
         }
         let accepted = filter.is_none_or(|filter| filter(id, local));
         if TRACE && !accepted {
-            blocked(id, RoutingReason::PointerFilter);
+            skipped(id, RoutingReason::PointerFilter);
         }
         accepted.then_some(if body { Hit::Body } else { Hit::Slop })
     }

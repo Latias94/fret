@@ -250,14 +250,15 @@ fn routing_trace_runs_only_in_the_open_events_view() {
         let _ = scene.tree.dispatch(surface, input, Default::default());
     };
     dispatch(&mut scene);
-    assert!(scene.tree.routing_trace().is_none());
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
     scene.open();
     dispatch(&mut scene);
-    assert!(scene.tree.routing_trace().is_none());
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
 
     scene.click("show_events");
     dispatch(&mut scene);
-    assert_eq!(scene.tree.routing_trace().unwrap().entries().len(), 1);
+    assert!(scene.tree.is_routing_trace_enabled(surface));
+    assert!(scene.tree.routing_trace().is_none());
     scene.sync();
     let trace = get(scene.model("events"), "input_trace").as_list().unwrap();
     let [record] = trace else {
@@ -268,21 +269,171 @@ fn routing_trace_runs_only_in_the_open_events_view() {
     assert!(get(record, "explanation").as_str().is_some());
     scene.click("pause");
     dispatch(&mut scene);
-    assert!(scene.tree.routing_trace().is_none());
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
     scene.click("pause");
     scene.action(actions::PICK, UiValue::Null);
-    assert!(scene.tree.routing_trace().is_none());
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
     scene.action(actions::PICK, UiValue::Null);
-    assert!(scene.tree.routing_trace().is_some());
+    assert!(scene.tree.is_routing_trace_enabled(surface));
     scene.click("show_perf");
     dispatch(&mut scene);
-    assert!(scene.tree.routing_trace().is_none());
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
 
     scene.click("show_events");
     dispatch(&mut scene);
     assert!(scene.close());
     dispatch(&mut scene);
-    assert!(scene.tree.routing_trace().is_none());
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+}
+
+#[test]
+fn ancestor_hiding_public_pause_and_drop_stop_routing_before_the_next_sync() {
+    use fret_core::{Modifiers, PointerId, input::PointerPhase};
+
+    let mut scene = Scene::new();
+    scene.open();
+    scene.click("show_events");
+    let surface = scene.subject.root();
+    let ancestor = scene.subject.host_slot("tools").unwrap();
+    let wheel =
+        PointerPhase::Wheel([0.0, 4.0], Modifiers::default()).at(PointerId::Mouse, [10.0, 10.0]);
+    let _ = scene
+        .tree
+        .dispatch(surface, wheel.clone(), Default::default());
+    scene.sync();
+    assert_eq!(scene.tools.input_diagnostics(&scene.tree).count(), 1);
+
+    scene.tree.set_control_hidden(ancestor, true);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    let _ = scene
+        .tree
+        .dispatch(surface, wheel.clone(), Default::default());
+    scene.sync();
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    scene.tree.set_control_hidden(ancestor, false);
+    scene.sync();
+    assert_eq!(scene.tools.input_diagnostics(&scene.tree).count(), 1);
+
+    scene.tools.event_tap().unwrap().set_paused(true);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    let _ = scene
+        .tree
+        .dispatch(surface, wheel.clone(), Default::default());
+    scene.tools.event_tap().unwrap().set_paused(false);
+    scene.sync();
+    assert_eq!(scene.tools.input_diagnostics(&scene.tree).count(), 1);
+    assert!(scene.tree.is_routing_trace_enabled(surface));
+
+    drop(scene.tools);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    let _ = scene.tree.dispatch(surface, wheel, Default::default());
+    assert!(scene.tree.take_routing_trace().is_none());
+}
+
+#[test]
+fn two_panels_and_the_host_drain_independent_traces_from_one_tree() {
+    use fret_core::{Modifiers, PointerId, input::PointerPhase};
+
+    let mut scene = Scene::new();
+    scene.open();
+    scene.click("show_events");
+    let first = scene.subject.root();
+    let mut other_subject = mount_blueprint(
+        &mut scene.tree,
+        &mut scene.store,
+        parse_blueprint(SUBJECT).unwrap(),
+        "Subject",
+        None,
+    )
+    .unwrap();
+    let second = other_subject.root();
+    let mut other = DevTools::default();
+    other
+        .open(
+            &mut scene.tree,
+            &mut scene.store,
+            second,
+            other_subject.host_slot("tools").unwrap(),
+            &skin(SKIN),
+        )
+        .unwrap();
+    let tab = scene
+        .tree
+        .find_by_key(other.root().unwrap(), "show_events")
+        .unwrap();
+    assert!(
+        scene
+            .tree
+            .trigger(tab, &EventKind::Click, ChangeSource::Mouse)
+    );
+    let [action] = scene
+        .store
+        .drain_actions(&mut scene.tree)
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        other
+            .handle_action(
+                &mut scene.tree,
+                &mut scene.store,
+                &mut [&mut other_subject],
+                &action
+            )
+            .unwrap(),
+        DevToolsAction::Handled
+    );
+    scene.tree.enable_routing_trace(true);
+    let wheel =
+        PointerPhase::Wheel([0.0, 4.0], Modifiers::default()).at(PointerId::Mouse, [10.0, 10.0]);
+    let _ = scene
+        .tree
+        .dispatch(first, wheel.clone(), Default::default());
+    let _ = scene
+        .tree
+        .dispatch(second, wheel.clone(), Default::default());
+    scene.sync();
+    assert_eq!(
+        scene
+            .tools
+            .input_diagnostics(&scene.tree)
+            .map(|diagnostic| diagnostic.route.surface)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+    assert!(scene.close());
+    other
+        .sync(&mut scene.tree, &mut scene.store, &mut [&mut other_subject])
+        .unwrap();
+    assert_eq!(
+        other
+            .input_diagnostics(&scene.tree)
+            .map(|diagnostic| diagnostic.route.surface)
+            .collect::<Vec<_>>(),
+        [second]
+    );
+    let host = scene.tree.take_routing_trace().unwrap();
+    assert_eq!(
+        host.entries()
+            .iter()
+            .map(|route| route.surface)
+            .collect::<Vec<_>>(),
+        [first, second]
+    );
+
+    scene.tree.enable_routing_trace(false);
+    assert!(!scene.tree.is_routing_trace_enabled(first));
+    assert!(scene.tree.is_routing_trace_enabled(second));
+    let _ = scene.tree.dispatch(second, wheel, Default::default());
+    other
+        .sync(&mut scene.tree, &mut scene.store, &mut [&mut other_subject])
+        .unwrap();
+    assert_eq!(other.input_diagnostics(&scene.tree).count(), 2);
+    assert!(
+        other
+            .close(&mut scene.tree, &mut scene.store, &mut [&mut other_subject])
+            .unwrap()
+    );
+    assert!(scene.tree.observer().is_none());
 }
 
 #[test]

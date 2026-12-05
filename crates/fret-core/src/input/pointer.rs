@@ -700,6 +700,12 @@ impl UiTree {
             }
             InputResponse::routed(None, shield.is_some() || boundary.is_some())
         };
+        if response.consumed
+            && matches!(scroll_phase, ScrollPhase::Started | ScrollPhase::Moved)
+            && !control_wheel(phase)
+        {
+            self.refresh_overlay_wheel_boundary(root, id);
+        }
         match scroll_phase {
             ScrollPhase::Ended => settled |= self.finish_smooth_wheel(root, id, true),
             ScrollPhase::Cancelled => settled |= self.cancel_smooth_wheel(root, id),
@@ -833,7 +839,10 @@ impl UiTree {
             }
             let (WheelRoute::Locked(target) | WheelRoute::Exhausted(target)) = route;
             if TRACE {
-                self.trace_hit_path(root, Some(target));
+                if corridor_hit.is_none() {
+                    self.dispatch_hit::<TRACE>(root, point, filters.hit);
+                }
+                self.trace_gesture_owner(target);
             }
             self.route(root, target, path);
             if let Some(intercepted) =
@@ -1544,7 +1553,7 @@ impl UiTree {
                 }
                 let [dx, dy] = self.input.mouse_drift;
                 if dx * dx + dy * dy > 16.0 {
-                    self.switch_device(SeatId::PRIMARY, id.device());
+                    self.switch_device_with_focus(SeatId::PRIMARY, id.device(), true);
                 }
             }
             Move(_) if matches!(id, PointerId::Touch(_)) => {}
@@ -1554,7 +1563,7 @@ impl UiTree {
                         .into_iter()
                         .any(|value| value.is_finite() && value != 0.0) =>
             {
-                self.switch_device(SeatId::PRIMARY, id.device());
+                self.switch_device_with_focus(SeatId::PRIMARY, id.device(), true);
             }
             _ => {}
         }

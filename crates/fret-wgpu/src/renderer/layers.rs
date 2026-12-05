@@ -297,12 +297,15 @@ mod geometry_tests {
         let mut geometry = Geometry::default();
         geometry.transforms.push(IDENTITY);
         let root = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, 100.0, 100.0)));
-        let clip = geometry.clip_shape(
-            root,
-            ClipBox::rect(Rect::new(20.0, 5.0, 40.0, 20.0)).resolve(None),
-            0,
-            Some(1.0),
-        );
+        let clip = geometry
+            .clip_shape(
+                root,
+                ClipBox::rect(Rect::new(20.0, 5.0, 40.0, 20.0)).resolve(None),
+                0,
+                Some(1.0),
+                u32::MAX,
+            )
+            .unwrap();
         geometry.push_layer(
             0.0,
             BlendMode::DstIn,
@@ -558,6 +561,7 @@ pub(super) struct LayerTexture {
     pub(super) binding: wgpu::BindGroup,
     pub(super) coverage: Option<LayerCoverage>,
     pub(super) scene_mask_binding: Option<wgpu::BindGroup>,
+    scene_mask_parent: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -571,7 +575,6 @@ pub(super) struct LayerCoverage {
 pub(super) struct LayerState {
     pub(super) textures: Vec<Option<LayerTexture>>,
     pub(super) ready: bool,
-    reallocated: Vec<bool>,
 }
 
 impl LayerState {
@@ -580,11 +583,33 @@ impl LayerState {
         self.ready = false;
     }
 
-    fn texture_updates(&mut self) -> (&mut [Option<LayerTexture>], &mut [bool]) {
-        self.reallocated.clear();
-        self.reallocated.resize(self.textures.len(), false);
-        (&mut self.textures, &mut self.reallocated)
+    pub(super) fn retire_replaced(&mut self, draws: &[LayerDraw]) {
+        for (slot, layer) in self.textures.iter_mut().zip(draws) {
+            if slot.as_ref().is_some_and(|old| {
+                layer.backing != Some(old.view.texture().size())
+                    || old.coverage.is_some() != layer.uses_parent_scene()
+            }) {
+                *slot = None;
+            }
+        }
+        for (index, layer) in draws.iter().enumerate() {
+            let parent = scene_mask_parent(layer, draws);
+            let parent_retired = parent.is_some_and(|parent| self.textures[parent].is_none());
+            if let Some(slot) = &mut self.textures[index]
+                && (slot.scene_mask_parent != parent || parent_retired)
+            {
+                slot.scene_mask_binding = None;
+                slot.scene_mask_parent = None;
+            }
+        }
     }
+}
+
+fn scene_mask_parent(layer: &LayerDraw, draws: &[LayerDraw]) -> Option<usize> {
+    (layer.blend_mode == BlendMode::DstIn)
+        .then(|| layer.parent.checked_sub(1).map(|parent| parent as usize))
+        .flatten()
+        .filter(|&parent| draws[parent].uses_parent_scene())
 }
 
 impl WgpuUiRenderer {
@@ -678,7 +703,7 @@ impl WgpuUiRenderer {
         layers: &mut LayerState,
         layer_target: Option<PassTargetKey>,
     ) -> Result<(), RenderError> {
-        let (textures, reallocated) = layers.texture_updates();
+        let textures = &mut layers.textures;
         for (index, layer) in draws.iter().enumerate() {
             if layer.pixels.is_none() {
                 textures[index] = None;
@@ -686,11 +711,7 @@ impl WgpuUiRenderer {
             }
             let layer_target = layer_target.ok_or(RenderError::UnsupportedLayerTarget)?;
             let extent = layer.backing.expect("visible layer backing");
-            let needs_alloc = textures[index].as_ref().is_none_or(|old| {
-                old.view.texture().size() != extent
-                    || old.coverage.is_some() != layer.uses_parent_scene()
-            });
-            if needs_alloc {
+            if textures[index].is_none() {
                 let texture = attachment_texture(
                     self,
                     "Fret isolated layer",
@@ -739,44 +760,30 @@ impl WgpuUiRenderer {
                     binding,
                     coverage,
                     scene_mask_binding: None,
+                    scene_mask_parent: None,
                 });
-                reallocated[index] = true;
             }
-            let scene_parent = (layer.blend_mode == BlendMode::DstIn)
-                .then(|| layer.parent.checked_sub(1).map(|parent| parent as usize))
-                .flatten()
-                .filter(|&parent| draws[parent].uses_parent_scene());
-            if let Some(parent) = scene_parent {
-                let needs_binding = reallocated[index]
-                    || reallocated[parent]
-                    || textures[index]
+            if let Some(parent) = scene_mask_parent(layer, draws)
+                && textures[index]
+                    .as_ref()
+                    .expect("allocated mask layer")
+                    .scene_mask_binding
+                    .is_none()
+            {
+                let binding = {
+                    let mask_view = &textures[index].as_ref().expect("allocated mask layer").view;
+                    let parent_seed = &textures[parent]
                         .as_ref()
-                        .expect("allocated mask layer")
-                        .scene_mask_binding
-                        .is_none();
-                if needs_binding {
-                    let binding = {
-                        let mask_view =
-                            &textures[index].as_ref().expect("allocated mask layer").view;
-                        let parent_seed = &textures[parent]
-                            .as_ref()
-                            .expect("allocated scene parent layer")
-                            .coverage
-                            .as_ref()
-                            .expect("scene parent coverage")
-                            .seed;
-                        self.scene_mask_binding(mask_view, parent_seed)
-                    };
-                    textures[index]
-                        .as_mut()
-                        .expect("allocated mask layer")
-                        .scene_mask_binding = Some(binding);
-                }
-            } else {
-                textures[index]
-                    .as_mut()
-                    .expect("allocated isolated layer")
-                    .scene_mask_binding = None;
+                        .expect("allocated scene parent layer")
+                        .coverage
+                        .as_ref()
+                        .expect("scene parent coverage")
+                        .seed;
+                    self.scene_mask_binding(mask_view, parent_seed)
+                };
+                let slot = textures[index].as_mut().expect("allocated mask layer");
+                slot.scene_mask_binding = Some(binding);
+                slot.scene_mask_parent = Some(parent);
             }
         }
         Ok(())
@@ -1024,10 +1031,13 @@ impl LayerPass {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod prepass_tests {
-    use fret_render::{DrawCmd, GlyphKey, PositionedGlyph, UiSurface};
+    use fret_render::{
+        AlphaMode, ClipShape, ColorTransfer, Corners, DrawCmd, GlyphKey, GlyphRunSource,
+        PositionedGlyph, TextureId, TexturePaint, UiSurface, UvRect,
+    };
 
     use super::*;
-    use crate::{GpuAdmissionLimits, GpuAdmissionResource};
+    use crate::{ExternalTextureDesc, GpuAdmissionLimits, GpuAdmissionResource};
 
     const SIZE: [u32; 2] = [128; 2];
 
@@ -1230,6 +1240,153 @@ mod prepass_tests {
             assert_eq!(layers.textures[0].as_ref().unwrap().view, texture);
         }
         submit(&renderer, &mut state, &queue);
+    }
+    #[test]
+    fn implicit_texture_clips_share_admission_with_explicit_clips() {
+        let (mut renderer, queue, target) = renderer_for_layers();
+        let mut state = renderer.create_pass_state();
+        let texture = attachment_texture(
+            &renderer,
+            "Texture clip regression",
+            target.color_format(),
+            attachment_extent([32; 2]),
+            Usage::TEXTURE_BINDING,
+        );
+        let id = TextureId(9);
+        renderer
+            .register_external_texture(
+                id,
+                ExternalTextureDesc::from_texture(
+                    texture,
+                    ColorTransfer::Linear,
+                    AlphaMode::Straight,
+                    TextureSamplerDesc::LINEAR,
+                ),
+            )
+            .unwrap();
+        let mut list = DrawList::new();
+        let bounds = Rect::new(0.0, 0.0, 32.0, 32.0);
+        let corners = Corners::all(4.0);
+        list.push_sprite(
+            bounds,
+            id,
+            UvRect::FULL,
+            UiColor::WHITE,
+            TexturePaint::default(),
+        );
+        let admitted = renderer
+            .prepare(&mut state, &queue, &list, target, surface(64.0))
+            .unwrap();
+        for (max_clip_paths, nested) in [(0, false), (1, true)] {
+            renderer.set_gpu_admission_limits(GpuAdmissionLimits {
+                max_clip_paths,
+                ..Default::default()
+            });
+            list.clear();
+            if nested {
+                list.push(DrawCmd::PushClip(ClipShape::new(bounds, corners)));
+                list.push_external_texture(bounds, id, UvRect::FULL, UiColor::WHITE, corners);
+                list.push(DrawCmd::PopClip);
+            } else {
+                list.push_sprite(
+                    bounds,
+                    id,
+                    UvRect::FULL,
+                    UiColor::WHITE,
+                    TexturePaint {
+                        corners,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(matches!(
+                renderer.prepare(&mut state, &queue, &list, target, surface(64.0)),
+                Err(RenderError::GpuAdmissionExceeded { resource: GpuAdmissionResource::ClipPaths, requested, limit })
+                    if limit == u64::from(max_clip_paths) && requested == limit + 1
+            ));
+            assert_eq!(state.last_stats(), admitted);
+        }
+    }
+
+    #[test]
+    fn reusable_empty_payload_validates_glyph_ranges_and_skips_empty_runs() {
+        let (mut renderer, queue, target) = renderer_for_layers();
+        let mut state = renderer.create_pass_state();
+        let mut list = DrawList::new();
+        let bounds = Rect::new(0.0, 0.0, 32.0, 32.0);
+        list.push(DrawCmd::PushClip(ClipShape::rect(bounds)));
+        list.push_glyph_pass(
+            GlyphRunSource::Text { start: 0, count: 1 },
+            UiColor::WHITE,
+            [0.0; 2],
+            0.0,
+        );
+        list.push(DrawCmd::PopClip);
+        assert!(matches!(
+            renderer.prepare(&mut state, &queue, &list, target, surface(64.0)),
+            Err(RenderError::InvalidGlyphRange)
+        ));
+
+        list.clear();
+        list.push(DrawCmd::PushLayer {
+            opacity: 0.75,
+            blend_mode: BlendMode::SrcOver,
+            bounds,
+            color_matrix: None,
+        });
+        list.push_glyph_pass(
+            GlyphRunSource::Text { start: 0, count: 0 },
+            UiColor::WHITE,
+            [0.0; 2],
+            0.0,
+        );
+        list.push(DrawCmd::PopLayer);
+        let stats = renderer
+            .prepare(&mut state, &queue, &list, target, surface(64.0))
+            .unwrap();
+        assert_eq!(stats.glyph_instances, 0);
+        assert_eq!(state.layer_count(), 0);
+        assert_eq!(renderer.glyph_atlas_page_count(), 0);
+    }
+
+    #[test]
+    fn admitted_layer_replacement_retires_old_backing_before_allocating() {
+        let (mut renderer, queue, target) = renderer_for_layers();
+        renderer.set_gpu_admission_limits(GpuAdmissionLimits {
+            max_offscreen_megapixels: 5,
+            ..Default::default()
+        });
+        let mut state = renderer.create_pass_state();
+        let mut list = DrawList::new();
+        layer(&mut list, 1024.0, |_| {});
+        layer(&mut list, 32.0, |_| {});
+        renderer
+            .prepare(&mut state, &queue, &list, target, surface(2048.0))
+            .unwrap();
+        submit(&renderer, &mut state, &queue);
+        let slots = &state.layers.as_ref().unwrap().textures;
+        assert_eq!(slots[0].as_ref().unwrap().view.texture().width(), 1024);
+        let unchanged = slots[1].as_ref().unwrap().view.clone();
+
+        list.clear();
+        layer(&mut list, 2048.0, |_| {});
+        layer(&mut list, 32.0, |_| {});
+        renderer
+            .prepare(&mut state, &queue, &list, target, surface(2048.0))
+            .unwrap();
+        let slots = &state.layers.as_ref().unwrap().textures;
+        assert!(slots[0].is_none());
+        assert_eq!(slots[1].as_ref().unwrap().view, unchanged);
+        submit(&renderer, &mut state, &queue);
+        assert_eq!(
+            state.layers.as_ref().unwrap().textures[0]
+                .as_ref()
+                .unwrap()
+                .view
+                .texture()
+                .width(),
+            2048
+        );
     }
 }
 

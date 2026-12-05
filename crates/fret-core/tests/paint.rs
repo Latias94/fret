@@ -27,6 +27,59 @@ fn quad_shadows(list: &DrawList, paint: QuadPaintId) -> &[BoxShadow] {
         .map_or(&[], |decoration| decoration.shadows)
 }
 
+#[test]
+fn boxless_contents_clip_does_not_clip_its_child_in_paint_or_hit_testing() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let wrapper = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.display = Display::Contents;
+                style.clip_path = fret_core::ClipPath::polygon(&[
+                    [Length::Percent(0.0), Length::Percent(0.0)],
+                    [Length::Percent(100.0), Length::Percent(0.0)],
+                    [Length::Percent(0.0), Length::Percent(100.0)],
+                ]);
+            }),
+        )
+        .unwrap();
+    let child = tree
+        .spawn_child(
+            wrapper,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(40.0);
+                style.height = Length::Px(30.0);
+                style.background = Color::WHITE;
+            }),
+        )
+        .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 60.0])));
+    let bounds = tree.bounds(child).unwrap();
+    assert_eq!(
+        tree.hit_test(root, [bounds.x + 5.0, bounds.y + 5.0]),
+        Some(child)
+    );
+    let mut list = DrawList::new();
+    extract_draw_list(
+        &tree,
+        root,
+        &mut TextLayoutCache::new(),
+        &mut PaintCache::default(),
+        1.0,
+        &mut list,
+    );
+    assert!(matches!(
+        list.commands(),
+        [DrawCmd::SdfQuad {
+            fill: Color::WHITE,
+            ..
+        }]
+    ));
+}
+
 fn ahem() -> TextLayoutCache {
     let mut cache = TextLayoutCache::new();
     let fonts = cache.font_collection_mut();

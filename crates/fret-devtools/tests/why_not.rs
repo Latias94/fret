@@ -1,7 +1,7 @@
 use fret_core::{
     ClipPath, DispatchOptions, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NodeId,
     NodeKind, NodeStyle, PointerFilter, PointerId, RoutingEvent, RoutingOutcome, RoutingReason,
-    ScrollCandidate, ScrollDecision, ScrollPhase, UiTree,
+    ScrollCandidate, ScrollDecision, ScrollPhase, SkippedHit, UiTree,
     behaviors::{Layer, LayerKind},
     input::PointerPhase,
     layout::{
@@ -240,7 +240,38 @@ fn retired_gesture_owner_remains_the_blocker_through_the_terminal_phase() {
 }
 
 #[test]
-fn hit_filters_clips_modal_focus_and_ime_have_their_own_blocker_ids() {
+fn why_not_explains_a_locked_edge_without_claiming_overscroll_containment() {
+    let mut scene = Scene::new();
+    let root = scene.root;
+    let viewport = scene.child(
+        root,
+        size(80.0, 50.0).with(|style| style.overflow_y = Overflow::Scroll),
+    );
+    scene.child(viewport, size(80.0, 80.0));
+    scene.layout();
+    scene.tree.set_reduced_motion(true);
+    for (phase, delta, point) in [
+        (ScrollPhase::Started, 30.0, [20.0, 20.0]),
+        (ScrollPhase::Moved, 8.0, [110.0, 20.0]),
+    ] {
+        let event = PointerPhase::TrackpadScroll([0.0, delta], Modifiers::default(), phase)
+            .at(PointerId::Mouse, point);
+        assert!(
+            scene
+                .tree
+                .dispatch(root, event, Default::default())
+                .consumed
+        );
+    }
+    let input = scene.latest();
+    assert_eq!(input.route.hit_target, Some(root));
+    assert_eq!(input.route.gesture_owner, Some(viewport));
+    assert_eq!(input.route.reason, RoutingReason::LockedScrollBoundary);
+    assert!(input.explanation.contains("reached its scroll boundary"));
+}
+
+#[test]
+fn why_not_separates_skipped_hits_from_modal_and_ime_blockers() {
     let mut scene = Scene::new();
     let root = scene.root;
     let underlay = scene.child(
@@ -267,8 +298,14 @@ fn hit_filters_clips_modal_focus_and_ime_have_their_own_blocker_ids() {
     );
     let input = scene.latest();
     assert_eq!(input.route.hit_path, [underlay, root]);
-    assert_eq!(input.route.blocked_by, Some(front));
-    assert_eq!(input.route.reason, RoutingReason::PointerFilter);
+    assert_eq!(input.route.blocked_by, None);
+    assert_eq!(
+        input.route.skipped_hits,
+        [SkippedHit {
+            node: front,
+            reason: RoutingReason::PointerFilter
+        }]
+    );
 
     let clip = ClipPath::polygon(&[
         [Length::Px(0.0), Length::Px(0.0)],
@@ -284,9 +321,14 @@ fn hit_filters_clips_modal_focus_and_ime_have_their_own_blocker_ids() {
         .unwrap();
     let _ = scene.tree.dispatch(root, probe, Default::default());
     let input = scene.latest();
-    assert_eq!(input.route.blocked_by, Some(front));
-    assert_eq!(input.route.reason, RoutingReason::Clip);
-    assert!(input.explanation.contains("outside"));
+    assert_eq!(input.route.blocked_by, None);
+    assert_eq!(
+        input.route.skipped_hits,
+        [SkippedHit {
+            node: front,
+            reason: RoutingReason::Clip
+        }]
+    );
     assert!(
         LayoutBlame::inspect(&scene.tree, front)
             .unwrap()

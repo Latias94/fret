@@ -38,6 +38,8 @@ records! {
         /// Preserves anchor hover while the pointer travels toward this anchored layer.
         pub safe_corridor: bool,
         pub scrim_color: Color, pub backdrop_blur: f32,
+        /// Multiplier for the animated modal scrim presence.
+        pub scrim_opacity: f32,
         pub dismiss_on_escape: bool, pub dismiss_on_backdrop: bool, pub dismiss_on_blur: bool,
         pub outside_press: OutsidePressPolicy, pub dismiss_on_wheel: bool,
         /// Waits for a dismissal receipt before closing a non-modal overlay.
@@ -140,6 +142,7 @@ impl Layer {
             occlude: kind != LayerKind::Tooltip,
             safe_corridor: false,
             scrim_color: Color::TRANSPARENT,
+            scrim_opacity: 1.0,
             backdrop_blur: 0.0,
             dismiss_on_escape: false,
             dismiss_on_backdrop: false,
@@ -342,7 +345,7 @@ impl UiTree {
         };
         pub(crate) fn interactive_layers(&self, surface: NodeId) -> impl DoubleEndedIterator<Item = Layer> + '_ = {
             let available = self.is_available(surface);
-            self.layers.paint_order_in(surface).filter(move |layer| available && self.eligibility(layer.root).is_focus_eligible()
+            self.layers.paint_order_in(surface).filter(move |layer| available && self.eligibility(layer.root).is_interaction_branch()
                 && self.interaction_mount_live(layer.root) && self.portal_is_live(layer.root))
         };
         pub(crate) fn top_interactive_overlay_for(&self, surface: NodeId, target: Option<NodeId>) -> Option<Layer> =
@@ -352,7 +355,7 @@ impl UiTree {
             let available = self.is_available(surface);
             self.layers.paint_order_in(surface).filter(move |layer| {
                 let eligibility = self.eligibility(layer.root);
-                available && self.interaction_mount_live(layer.root) && self.portal_is_live(layer.root) && (eligibility.is_focus_eligible()
+                available && self.interaction_mount_live(layer.root) && self.portal_is_live(layer.root) && (eligibility.is_interaction_branch()
                     || layer.kind == LayerKind::Tooltip && layer.managed_dismissal
                         && eligibility.is_painted() && !eligibility.is_disabled()
                         && !self.pseudo_state(layer.root).contains(PseudoState::EXITING))
