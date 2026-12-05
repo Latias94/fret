@@ -20,12 +20,10 @@ export template Story {
         gap: 12px
         bg: $(surface.base)
         Input(label: "Project name", value <=> name)
-        InputGroup {
-            text("Workspace")
-        }
+        InputGroup(prefix_text: "Workspace")
         Autocomplete(items: choices, value <=> name, label: "Workspace")
         CheckboxGroup(items: choices, selected <=> checked)
-        RangeSlider(value: [0.25, 0.75])
+        RangeSlider(value: [25, 75])
         Stepper(steps: [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }], current: "atlas")
         Toggle(checked <=> enabled, label: "Show guides")
         ToggleGroup(items: choices, selected <=> selected)

@@ -22,15 +22,30 @@ style (.app-text-area-frame) {
     clip-children: true
     @transition(border-color, 80.0ms, "ease-out")
 }
-style (.app-text-area-frame.invalid) {
-    border-color: $(status.danger)
-}
-style (.app-text-area-frame:hover:not(.invalid)) {
+style (.app-text-area-frame:hover:not(:disabled)) {
     border-color: $(border.strong)
+}
+style (.app-text-area-frame:focus-within:not(:disabled)) {
+    border-color: $(border.focus)
+    box-shadow: "none"
+    ring-width: $(env.high-contrast) == true ? 2 : 3
+    ring-offset: 0
+    ring-color: $(env.high-contrast) == true ? $(border.focus) : alpha($(border.focus), 0.24)
+    @transition(border-color, 0.0ms, "linear")
+}
+style (.app-text-area-frame:is(.invalid, :invalid, [data-visual-invalid])) {
+    border-color: $(status.danger)
+    box-shadow: "none"
+    @transition(border-color, 0.0ms, "linear")
+}
+style (.app-text-area-frame:is(.invalid, :invalid, [data-visual-invalid]):focus-within:not(:disabled)) {
+    ring-color: $(env.high-contrast) == true ? $(status.danger) : alpha($(status.danger), 0.24)
+}
+style (.app-text-area-frame.read-only) {
+    bg: mix($(surface.input), $(surface.hover), 0.65)
 }
 style (.app-text-area-frame:disabled) {
     bg: $(surface.raised)
-    border-color: $(border.default)
 }
 style (.app-text-area-editor) {
     width: 100%
@@ -40,24 +55,28 @@ style (.app-text-area-editor) {
     padding: $(space.sm)
     padding-end: $(space.lg)
     color: $(text.primary)
+    caret-color: $(text.caret)
+    selection-color: $(text.selection)
+    placeholder-color: $(text.placeholder)
     font-family: $(font.ui)
     font-size: $(font.size-md)
     line-height: 20px
     vertical-align: "top"
     cursor: "text"
 }
-style (.app-text-area-editor:focus-visible) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
-}
 style (.app-text-area-editor:read-only) {
     color: $(text.secondary)
 }
 style (.app-text-area-editor:disabled) {
     color: $(text.disabled)
+    placeholder-color: $(text.disabled)
     cursor: "auto"
 }
 style (.app-text-area-hint) {
+    width: 100%
+    min-width: 0px
+    flex-shrink: 0
+    overflow-wrap: "anywhere"
     color: $(text.secondary)
     font-family: $(font.ui)
     font-size: $(font.size-sm)
@@ -86,7 +105,7 @@ export template TextArea {
             class: "app-text-area-label"
             value: label
         }
-        col &text_area_frame export @part(frame) @part(frame) @class(invalid, invalid || error != "") {
+        col &text_area_frame export @part(frame) @part(frame) @visual-from(&text_area, invalid) @class(invalid, invalid || error != "") @class(read-only, read_only) {
             key: "text_area_frame"
             class: "app-text-area-frame"
             height: height
@@ -104,11 +123,19 @@ export template TextArea {
                 }
             }
         }
-        if (description != "" || error != "") {
-            text &text_area_hint @part(description) @class(error, error != "") {
+        if (error != "") {
+            text &text_area_error @part(description) {
+                key: "text_area_hint"
+                class: "app-text-area-hint error"
+                value: error
+                selectable: true
+                role: "alert"
+            }
+        } else if (description != "") {
+            text &text_area_hint @part(description) {
                 key: "text_area_hint"
                 class: "app-text-area-hint"
-                value: error == "" ? description : error
+                value: description
             }
         }
     }

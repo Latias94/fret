@@ -52,6 +52,17 @@ style (.app-stepper-number) {
 style (.app-stepper-number:disabled) {
     color: $(text.disabled)
 }
+style (.app-stepper-label) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    wrap: false
+    text-overflow: "ellipsis"
+}
+style (.app-stepper-label:disabled) {
+    color: $(text.disabled)
+}
 export template Stepper {
     param steps: List<StepItem> = []
     param current: RowKey? = null
@@ -78,7 +89,7 @@ export template Stepper {
                         width: 14px
                         height: 14px
                         stroke-width: 1.5
-                        color: $(text.secondary)
+                        color: step.disabled == true ? $(text.disabled) : $(text.secondary)
                         pointer-filter: "ignore-tree"
                     }
                 } else {
@@ -88,10 +99,8 @@ export template Stepper {
                         pointer-filter: "ignore-tree"
                     }
                 }
-                text {
-                    min-width: 0px
-                    wrap: false
-                    text-overflow: "ellipsis"
+                text &step_label {
+                    class: "app-stepper-label"
                     value: step.label
                     pointer-filter: "ignore-tree"
                 }
