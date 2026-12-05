@@ -6,6 +6,10 @@ use fret_core::{
     behaviors::Interaction,
     input::{ControlKeys, PointerCapture},
     layout::Length,
+    semantics::{
+        ControlSemantics, Orientation, SemanticActionRequest, SemanticsActions as A,
+        SemanticsNumeric, SemanticsRole,
+    },
 };
 use fret_data::{
     DataStore, PathId, PathOrigin, UiValue, ValueKind,
@@ -258,7 +262,8 @@ impl ColorPickerParts {
     fn keys(&self, tree: &mut UiTree, enabled: bool) {
         for &(track, node) in &self.tracks {
             let keys = if enabled {
-                let mut keys = ControlKeys::HORIZONTAL | ControlKeys::EDGES;
+                let mut keys =
+                    ControlKeys::HORIZONTAL | ControlKeys::EDGES | ControlKeys::KEYBOARD_ONLY;
                 if track == Track::Plane {
                     keys |= ControlKeys::VERTICAL;
                 }
@@ -384,7 +389,7 @@ impl ColorPickerController {
             invalid: None,
             events: Vec::new(),
         };
-        controller.publish(store)?;
+        controller.publish(tree, store)?;
         controller.publish_swatches(store)?;
         controller.parts.keys(tree, true);
         Ok(controller)
@@ -406,6 +411,7 @@ impl ColorPickerController {
     pub fn detach(mut self, tree: &mut UiTree) -> ColorPicker {
         self.retire_input(tree);
         self.parts.keys(tree, false);
+        self.clear_slider_semantics(tree);
         self.picker
     }
 
@@ -452,6 +458,8 @@ impl ColorPickerController {
                 });
         if changed {
             self.rebind(tree, store, mount, self.parts.root())?;
+        } else {
+            self.sync_semantics(tree);
         }
         Ok(())
     }
@@ -470,8 +478,9 @@ impl ColorPickerController {
         let parts = ColorPickerParts::resolve(tree, store, mount, root)?;
         self.retire_input(tree);
         self.parts.keys(tree, false);
+        self.clear_slider_semantics(tree);
         self.parts = parts;
-        self.publish(store)?;
+        self.publish(tree, store)?;
         self.publish_swatches(store)?;
         self.parts.keys(tree, self.open);
         Ok(())
@@ -488,7 +497,7 @@ impl ColorPickerController {
         validate_color(color)?;
         self.retire_input(tree);
         self.picker.replace_color(color)?;
-        self.publish(store)
+        self.publish(tree, store)
     }
 
     /// Replaces the caller's palette while the skin is mounted.
@@ -509,7 +518,7 @@ impl ColorPickerController {
             self.action_floor = TransactionId::allocate().0;
             self.open = true;
             self.parts.keys(tree, true);
-            self.publish(store)?;
+            self.publish(tree, store)?;
         }
         Ok(())
     }
@@ -526,13 +535,15 @@ impl ColorPickerController {
             self.open = false;
             self.parts.keys(tree, false);
             self.events.push(ColorPickerEvent::Closed);
-            self.publish(store)?;
+            self.publish(tree, store)?;
         }
         Ok(())
     }
 
     /// Consumes a pending host reply once. A successful sample replaces RGB and keeps opacity.
     /// A `None` sample reports cancellation. Stale replies leave the current request intact.
+    /// Sync the track semantics with [`Self::sync_semantics`] before publishing accessibility
+    /// if the host does not run [`Self::reconcile`] after flushing the mount.
     pub fn resolve_eyedropper(
         &mut self,
         tree: &UiTree,
@@ -554,8 +565,84 @@ impl ColorPickerController {
         } else {
             self.cancel_sample();
         }
-        self.publish(store)?;
+        self.publish_view(store)?;
         Ok(true)
+    }
+
+    /// Routes a validated numeric accessibility request to an owned slider track.
+    pub fn dispatch_semantic(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        request: SemanticActionRequest,
+    ) -> Result<bool, ColorSkinError> {
+        if !self.open
+            || !self.parts.live(tree, store)
+            || self.gesture.is_some()
+            || surface != tree.interaction_root(self.parts.root)
+            || request.semantics_id != tree.semantics_id(request.target)
+            || !matches!(request.action, A::INCREMENT | A::DECREMENT | A::SET_VALUE)
+        {
+            return Ok(false);
+        }
+        let Some((field, numeric)) = self
+            .parts
+            .tracks
+            .iter()
+            .find(|&&(_, node)| node == request.target)
+            .and_then(|&(track, _)| track.slider_numeric(&self.picker))
+        else {
+            return Ok(false);
+        };
+        if !tree.semantic_action_allowed(surface, request.target, request.action) {
+            return Ok(false);
+        }
+        let action = if request.numeric.is_some() {
+            A::SET_VALUE
+        } else {
+            request.action
+        };
+        let Some(value) = numeric.action_value(action, request.numeric) else {
+            return Ok(false);
+        };
+        let before = self.picker.linear();
+        self.picker.set_number(field, value)?;
+        self.finish_track_edit(tree, store, before)?;
+        Ok(true)
+    }
+
+    /// Refreshes slider metadata after a host change that did not borrow a mutable tree.
+    pub fn sync_semantics(&self, tree: &mut UiTree) {
+        if self.parts.tree != tree.id() {
+            return;
+        }
+        if !self.open {
+            self.clear_slider_semantics(tree);
+            return;
+        }
+        for &(track, node) in &self.parts.tracks {
+            if let Some((_, numeric)) = track.slider_numeric(&self.picker) {
+                tree.set_control_semantics(
+                    node,
+                    Some(ControlSemantics {
+                        role: SemanticsRole::Slider,
+                        actions: A::INCREMENT | A::DECREMENT | A::SET_VALUE,
+                        orientation: Some(Orientation::Horizontal),
+                        numeric: Some(numeric),
+                        ..Default::default()
+                    }),
+                );
+            }
+        }
+    }
+
+    fn clear_slider_semantics(&self, tree: &mut UiTree) {
+        for &(track, node) in &self.parts.tracks {
+            if track != Track::Plane {
+                tree.set_control_semantics(node, None);
+            }
+        }
     }
 
     /// Routes part actions before `DataStore::route_action`. Returns whether this picker owns
@@ -596,7 +683,7 @@ impl ColorPickerController {
                     if *phase == EditPhase::Cancel {
                         if self.invalid == Some(port) {
                             self.invalid = None;
-                            self.publish(store)?;
+                            self.publish(tree, store)?;
                         }
                     } else if *phase == EditPhase::Commit
                         && self.gesture.is_none()
@@ -625,7 +712,7 @@ impl ColorPickerController {
                                 self.commit(store, ColorEditKind::OneShot, *tx, before)?;
                             }
                         }
-                        self.publish(store)?;
+                        self.publish(tree, store)?;
                     }
                 }
             }
@@ -717,13 +804,13 @@ impl ColorPickerController {
                     )?;
                 }
                 response.consumed = true;
-                return self.publish(store);
+                return self.publish(tree, store);
             }
             if !captured || escape || matches!(event, InputEvent::WindowFocus(false)) {
                 self.cancel_gesture(tree);
                 response.consumed |= escape
                     || matches!(event, InputEvent::PointerCancel { id } if *id == gesture.pointer);
-                return self.publish(store);
+                return self.publish(tree, store);
             }
             if let InputEvent::PointerMove { id, point, .. } = *event
                 && id == gesture.pointer
@@ -745,9 +832,9 @@ impl ColorPickerController {
             && !tree.is_text_editing(invalid.node)
         {
             self.invalid = None;
-            self.publish(store)?;
+            self.publish(tree, store)?;
         } else if was_sampling != self.sample.is_some() {
-            self.publish(store)?;
+            self.publish(tree, store)?;
         }
         if let InputEvent::PointerDown {
             id,
@@ -798,20 +885,32 @@ impl ColorPickerController {
             && tree.can_interact_in(surface, node, Interaction::Edit)
         {
             let before = self.picker.linear();
-            if track.apply_key(&mut self.picker, &stroke.key).is_ok() {
-                self.cancel_sample();
-                if self.picker.linear() != before {
-                    self.commit(
-                        store,
-                        ColorEditKind::OneShot,
-                        TransactionId::allocate(),
-                        before,
-                    )?;
-                }
-                self.publish(store)?;
+            if track
+                .apply_key(&mut self.picker, &stroke.key, stroke.modifiers.shift)
+                .is_ok()
+            {
+                self.finish_track_edit(tree, store, before)?;
             }
         }
         Ok(())
+    }
+
+    fn finish_track_edit(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        before: Color,
+    ) -> Result<(), ColorSkinError> {
+        self.cancel_sample();
+        if self.picker.linear() != before {
+            self.commit(
+                store,
+                ColorEditKind::OneShot,
+                TransactionId::allocate(),
+                before,
+            )?;
+        }
+        self.publish(tree, store)
     }
 
     fn command(
@@ -866,7 +965,7 @@ impl ColorPickerController {
                 }
             }
         }
-        self.publish(store)
+        self.publish(tree, store)
     }
 
     fn require_live(&self, tree: &UiTree, store: &DataStore) -> Result<(), ColorSkinError> {
@@ -878,7 +977,7 @@ impl ColorPickerController {
 
     fn preview(
         &mut self,
-        tree: &UiTree,
+        tree: &mut UiTree,
         store: &mut DataStore,
         gesture: Gesture,
         point: [f32; 2],
@@ -895,7 +994,7 @@ impl ColorPickerController {
                 gesture.before.linear,
             );
         }
-        self.publish(store)
+        self.publish(tree, store)
     }
 
     fn edit(&mut self, kind: ColorEditKind, phase: EditPhase, tx: TransactionId, before: Color) {
@@ -954,7 +1053,13 @@ impl ColorPickerController {
         self.action_floor = TransactionId::allocate().0;
     }
 
-    fn publish(&self, store: &mut DataStore) -> Result<(), ColorSkinError> {
+    fn publish(&self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), ColorSkinError> {
+        self.publish_view(store)?;
+        self.sync_semantics(tree);
+        Ok(())
+    }
+
+    fn publish_view(&self, store: &mut DataStore) -> Result<(), ColorSkinError> {
         let picker = &self.picker;
         let [hue, saturation, tone] = picker.coordinates();
         let [r, g, b] = picker.exposure().base_rgb().map(|channel| channel as f32);
@@ -1131,16 +1236,44 @@ impl Track {
         }
     }
 
-    fn apply_key(self, picker: &mut ColorPicker, key: &KeyCode) -> Result<(), ColorValueError> {
-        let (field, [min, max], step) = match self {
-            Self::Plane if matches!(key, KeyCode::Arrow(NavDirection::Up | NavDirection::Down)) => {
-                (ColorNumber::Tone, [0.0, 1.0], 0.01)
-            }
-            Self::Plane => (ColorNumber::Saturation, [0.0, 1.0], 0.01),
+    fn slider_range(self) -> Option<(ColorNumber, [f64; 2], f64)> {
+        Some(match self {
+            Self::Plane => return None,
             Self::Hue => (ColorNumber::Hue, [0.0, 360.0], 1.0),
             Self::Alpha => (ColorNumber::Alpha, [0.0, 1.0], 0.01),
             Self::Exposure => (ColorNumber::Exposure, EV_SOFT_RANGE, EV_STEP),
-        };
+        })
+    }
+
+    fn slider_numeric(self, picker: &ColorPicker) -> Option<(ColorNumber, SemanticsNumeric)> {
+        let (field, [min, max], step) = self.slider_range()?;
+        let value = picker.number(field).clamp(min, max);
+        Some((
+            field,
+            SemanticsNumeric {
+                value,
+                min,
+                max,
+                step,
+            },
+        ))
+    }
+
+    fn apply_key(
+        self,
+        picker: &mut ColorPicker,
+        key: &KeyCode,
+        fine: bool,
+    ) -> Result<(), ColorValueError> {
+        let (field, [min, max], step) = self.slider_range().unwrap_or_else(|| {
+            let field = if matches!(key, KeyCode::Arrow(NavDirection::Up | NavDirection::Down)) {
+                ColorNumber::Tone
+            } else {
+                ColorNumber::Saturation
+            };
+            (field, [0.0, 1.0], 0.01)
+        });
+        let step = if fine { step * 0.1 } else { step };
         let value = picker.number(field);
         let next = match key {
             KeyCode::Home => min,

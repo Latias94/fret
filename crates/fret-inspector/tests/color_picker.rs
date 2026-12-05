@@ -1,9 +1,10 @@
 use fret_core::{
-    EditPhase, InputEvent, InputResponse, KeyCode, KeyStroke, NavDirection, NodeId, PointerButton,
-    PointerId, PseudoState, UiAction, UiTree, UiValue,
+    EditPhase, InputEvent, InputResponse, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
+    PointerButton, PointerId, PseudoState, UiAction, UiTree, UiValue,
     input::PointerPhase,
     layout::{Display, LayoutPass, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
+    semantics::{SemanticActionRequest, SemanticsActions as A, SemanticsRole},
     text::TextLayoutCache,
 };
 use fret_data::{
@@ -37,11 +38,15 @@ struct Skin {
 
 impl Skin {
     fn new() -> Self {
+        Self::with_source(SKIN)
+    }
+
+    fn with_source(source: &str) -> Self {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();
         let material = store.path("ink_material");
         assert!(store.set(material, 119.into()));
-        let mount = parse_blueprint(SKIN)
+        let mount = parse_blueprint(source)
             .unwrap()
             .compile(TAGS)
             .unwrap()
@@ -320,6 +325,103 @@ fn independent_skin_preserves_hdr_on_tab_switch_hex_preview_and_close() {
     skin.flush();
     assert_eq!(skin.value("hex").as_str(), Some(shown.as_str()));
     assert!(!skin.tree.pseudo_state(hex).contains(PseudoState::INVALID));
+}
+
+#[test]
+fn color_tracks_publish_slider_state_and_route_fine_steps_and_semantic_edits() {
+    let mut skin = Skin::new();
+    let root = skin.mount.root();
+    let actions = A::INCREMENT | A::DECREMENT | A::SET_VALUE;
+    for (key, number, [min, max], step) in [
+        ("spectrum", ColorNumber::Hue, [0.0, 360.0], 1.0),
+        ("opacity", ColorNumber::Alpha, [0.0, 1.0], 0.01),
+        ("light_power", ColorNumber::Exposure, EV_SOFT_RANGE, EV_STEP),
+    ] {
+        let track = skin.node(key);
+        let sem = skin.tree.semantic_node(track).unwrap();
+        assert_eq!(sem.role, SemanticsRole::Slider);
+        assert!(sem.actions.contains(actions));
+        let numeric = sem.numeric.unwrap();
+        assert_eq!([numeric.min, numeric.max, numeric.step], [min, max, step]);
+        assert_eq!(numeric.value, skin.picker.picker().number(number));
+        assert!(skin.tree.set_focus_in(root, track));
+        let response = skin.send(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Arrow(NavDirection::Right),
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        });
+        assert!(response.consumed);
+        let updated = skin.tree.semantic_node(track).unwrap().numeric.unwrap();
+        close_to(updated.value, numeric.value + step * 0.1, 2e-6);
+    }
+
+    let alpha = skin.node("opacity");
+    let _ = skin.events();
+    for (action, value, expected) in [
+        (A::SET_VALUE, Some(0.6), 0.6),
+        (A::INCREMENT, None, 0.61),
+        (A::DECREMENT, Some(0.6), 0.6),
+    ] {
+        let request = SemanticActionRequest::new(&skin.tree, alpha, action, value);
+        assert!(
+            skin.picker
+                .dispatch_semantic(&mut skin.tree, &mut skin.store, root, request)
+                .unwrap()
+        );
+        let current = skin.tree.semantic_node(alpha).unwrap().numeric.unwrap();
+        close_to(current.value, expected, 1e-7);
+        assert!(matches!(
+            skin.events().as_slice(),
+            [ColorPickerEvent::Edit(ColorEdit {
+                phase: EditPhase::Commit,
+                ..
+            })]
+        ));
+    }
+    let mut stale = SemanticActionRequest::new(&skin.tree, alpha, A::SET_VALUE, Some(0.9));
+    stale.semantics_id = stale.semantics_id.wrapping_add(1);
+    assert!(
+        !skin
+            .picker
+            .dispatch_semantic(&mut skin.tree, &mut skin.store, root, stale)
+            .unwrap()
+    );
+    skin.picker.close(&mut skin.tree, &mut skin.store).unwrap();
+    assert!(
+        !skin
+            .tree
+            .semantic_node(alpha)
+            .is_some_and(|sem| sem.role == SemanticsRole::Slider)
+    );
+}
+
+#[test]
+fn interactive_viewport_plane_claims_focused_arrow_keys_in_both_color_spaces() {
+    let source = SKIN.replace(
+        "box &sheet @part(plane) {",
+        "viewport &sheet @part(plane) {\n interactive: true",
+    );
+    let mut skin = Skin::with_source(&source);
+    let root = skin.mount.root();
+    let plane = skin.node("sheet");
+    for mode in ["cone", "perceptual"] {
+        skin.click(mode);
+        assert!(skin.tree.set_focus_in(root, plane));
+        let [_, saturation, tone] = skin.picker.picker().coordinates();
+        skin.key(KeyCode::Arrow(NavDirection::Left));
+        assert_eq!(skin.tree.input_control_key(), Some(plane));
+        let [_, new_saturation, _] = skin.picker.picker().coordinates();
+        close_to(new_saturation, saturation - 0.01, 1e-5);
+        skin.key(KeyCode::Arrow(NavDirection::Down));
+        assert_eq!(skin.tree.input_control_key(), Some(plane));
+        let [_, _, new_tone] = skin.picker.picker().coordinates();
+        close_to(new_tone, tone - 0.01, 1e-5);
+    }
 }
 
 #[test]

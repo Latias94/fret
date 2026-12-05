@@ -8,7 +8,10 @@ use winit::event::Modifiers as NativeModifiers;
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
 
 use super::super::{HostApp, HostSession, HostedSurface, LockOwner, Surfaces};
-use super::super::{key::input_modifiers, window::native_drop_target};
+use super::super::{
+    key::input_modifiers,
+    window::{PointerCaptureFallback, native_drop_target},
+};
 use super::Driver;
 use crate::{HostWindowId, SurfaceId, records};
 
@@ -267,29 +270,31 @@ impl<A: HostApp> Driver<A> {
         hit: Option<(HostWindowId, PhysicalPosition<f64>)>,
     ) {
         // The press window can still receive events while another native window is under the cursor.
-        let hit = hit.and_then(|(id, cursor)| {
-            let host = &self.session;
-            let local = host.drag.active.as_ref().is_some_and(|active| {
-                active.window == id
-                    && matches!(active.state, Drag::Attached { .. })
-                    && host.surfaces.get(&active.surface).is_some_and(|(ui, _)| {
-                        ui.tree
-                            .drag_session()
-                            .is_some_and(|drag| drag.origin().tree == ui.tree.id())
-                    })
+        let hit = hit
+            .filter(|(id, _)| !self.session.modal_blocks_target(*id, None))
+            .and_then(|(id, cursor)| {
+                let host = &self.session;
+                let local = host.drag.active.as_ref().is_some_and(|active| {
+                    active.window == id
+                        && matches!(active.state, Drag::Attached { .. })
+                        && host.surfaces.get(&active.surface).is_some_and(|(ui, _)| {
+                            ui.tree
+                                .drag_session()
+                                .is_some_and(|drag| drag.origin().tree == ui.tree.id())
+                        })
+                });
+                let point = if local {
+                    let window = host.windows.get(&id)?;
+                    Some(
+                        window
+                            .input_mapping()
+                            .logical_point([cursor.x as f32, cursor.y as f32]),
+                    )
+                } else {
+                    self.drag_destination(id, cursor)
+                }?;
+                Some((id, cursor, point))
             });
-            let point = if local {
-                let window = host.windows.get(&id)?;
-                Some(
-                    window
-                        .input_mapping()
-                        .logical_point([cursor.x as f32, cursor.y as f32]),
-                )
-            } else {
-                self.drag_destination(id, cursor)
-            }?;
-            Some((id, cursor, point))
-        });
         if let Some(ActiveDrag {
             window: owner,
             state: Drag::Attached { .. },
@@ -302,6 +307,9 @@ impl<A: HostApp> Driver<A> {
         let Some((id, cursor, point)) = hit else {
             return;
         };
+        if self.session.modal_blocks_target(id, None) {
+            return;
+        }
         let host = &mut self.session;
         let Some(window) = host.windows.get_mut(&id) else {
             return;
@@ -403,7 +411,7 @@ impl HostSession {
                     window.set_modifiers(window.modifiers, &mut self.surfaces);
                 }
                 if response.as_ref().is_some_and(|response| response.pointer_lock == Some(false)) {
-                    window.pointer_lock(false, true);
+                    window.pointer_lock(false, true, PointerCaptureFallback::Cancel);
                 }
                 window.extracted = None;
                 window.window.request_redraw();

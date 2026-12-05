@@ -1170,6 +1170,13 @@ impl BaseRuntime {
         (key.seat == seat && key.tx == tx.0).then_some(key)
     }
 
+    /// Returns the original edit mode for a controller request awaiting its receipt.
+    pub fn submitted_edit_mode(&self, action: &UiAction) -> Option<&EditMode> {
+        let key = self.edit_key_for_action(action)?;
+        let draft = self.controls.get(key.control)?.draft.as_ref()?;
+        (draft.phase != DraftPhase::Editing).then_some(&draft.mode)
+    }
+
     /// Applies a single host receipt. Stale generations, retired nodes, and duplicate keys are ignored.
     /// The host owns the store value for external paths and may publish its readback separately.
     pub fn acknowledge_write(

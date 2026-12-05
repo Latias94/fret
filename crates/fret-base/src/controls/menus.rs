@@ -242,6 +242,7 @@ pub(crate) struct Menus {
     detached: bool,
     layer: Option<NodeId>,
     completion: Option<(EditKey, MenuClose)>,
+    delegated_tab: Option<DelegatedMenuTab>,
     presentation: u64,
     closing: bool,
     opening: Option<MenuOpening>,
@@ -279,6 +280,7 @@ impl Menus {
             detached: false,
             layer: None,
             completion: None,
+            delegated_tab: None,
             presentation: 0,
             closing: false,
             opening: None,
@@ -663,6 +665,25 @@ impl BaseRuntime {
         let retiring = menu.popup()
             && (menu.open.requested_open && !should_open
                 || menu.layer.is_some() && menu.layer != content);
+        let accepted_close = control.accepted == UiValue::Bool(false);
+        let delegated_tab = if retiring || !should_open {
+            let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
+                return;
+            };
+            menu.delegated_tab.take().and_then(|pending| {
+                let panel = menu.layer.filter(|panel| Some(*panel) == content)?;
+                let surface = tree.layer_surface(panel)?;
+                let revision = tree.focus_revision_for_seat(pending.seat);
+                (accepted_close
+                    && menu.open.presented
+                    && tree.layer_open_generation(panel) == Some(pending.generation)
+                    && !tree.pseudo_state(panel).contains(P::EXITING)
+                    && revision == pending.tab.focus_revision)
+                    .then_some((surface, pending))
+            })
+        } else {
+            None
+        };
         if previous_parent != owner {
             self.unlink_menu_child(previous_parent, id);
             if let Some(owner) = owner
@@ -902,6 +923,15 @@ impl BaseRuntime {
             && (from_bar || owner.is_none())
         {
             self.capture_menu_panel(tree, owner, id, content, surface, &held);
+        }
+        if let Some((surface, pending)) = delegated_tab {
+            self.continue_menu_tab(
+                tree,
+                surface,
+                pending.seat,
+                pending.tab,
+                pending.tab.focus_revision,
+            );
         }
         if let Some(projector) = &self.projector {
             let control = &self.controls[id];
@@ -1533,7 +1563,7 @@ impl BaseRuntime {
                     .map(|parent| (parent.id, parent.presentation)),
             });
         }
-        if matches!(close.after, Some(MenuAfter::Tab(_))) {
+        if let Some(MenuAfter::Tab(tab)) = close.after {
             let delegated: SmallVec<[_; 4]> = close
                 .steps
                 .iter()
@@ -1545,7 +1575,17 @@ impl BaseRuntime {
                 .collect();
             if !delegated.is_empty() {
                 for root in delegated {
-                    let _ = ControlledOverlay::delegate(tree, root, close.seat, close.source, None);
+                    if ControlledOverlay::delegate(tree, root, close.seat, close.source, None)
+                        && root == branch_root
+                        && let Some(generation) = tree.layer_open_generation(root)
+                        && let Behavior::Menus(menu) = &mut self.controls[id].behavior
+                    {
+                        menu.delegated_tab = Some(DelegatedMenuTab {
+                            seat: close.seat,
+                            generation,
+                            tab,
+                        });
+                    }
                 }
                 return None;
             }
@@ -2027,10 +2067,12 @@ impl BaseRuntime {
             let _ = tree.resolve_dismiss_attempt(attempt, false);
             return false;
         }
-        if ControlledOverlay::can_delegate(&self.controls[id], store, tree, attempt.root) {
+        if let Some(panel) = self.controls[id].part(CONTENT)
+            && ControlledOverlay::can_delegate(&self.controls[id], store, tree, panel)
+        {
             let _ = ControlledOverlay::delegate(
                 tree,
-                attempt.root,
+                panel,
                 attempt.seat,
                 attempt.source,
                 Some(attempt),
@@ -2811,6 +2853,13 @@ impl BaseRuntime {
             && let Some(owner) = self.part_owner(panel).filter(|owner| owner.part == CONTENT)
             && let Some(top) = self.top_menu(input.tree, owner.control)
         {
+            let trigger = self.controls[top].part(CONTENT).and_then(|panel| {
+                input
+                    .tree
+                    .surface_layers(input.surface)
+                    .find(|layer| layer.root == panel)
+                    .and_then(|layer| layer.anchor)
+            });
             self.close_menu(
                 input.tree,
                 input.store,
@@ -2821,9 +2870,7 @@ impl BaseRuntime {
                     source,
                     reason: ChangeReason::Blur,
                     after: Some(MenuAfter::Tab(MenuTab {
-                        trigger: self.controls[top]
-                            .part(TRIGGER)
-                            .map(|node| (node, input.tree.semantics_id(node))),
+                        trigger: trigger.map(|node| (node, input.tree.semantics_id(node))),
                         bar: self.menu_bar_for(input.tree, top),
                         backwards: stroke.modifiers.shift,
                         focus_revision: input.tree.focus_revision_for_seat(seat),
@@ -4252,6 +4299,13 @@ struct MenuTab {
     intent_revision: u64,
 }
 
+#[derive(Debug)]
+struct DelegatedMenuTab {
+    seat: SeatId,
+    generation: u64,
+    tab: MenuTab,
+}
+
 impl MenuTab {
     fn live_trigger(self, tree: &UiTree) -> Option<NodeId> {
         let (node, identity) = self.trigger?;
@@ -4259,9 +4313,8 @@ impl MenuTab {
             && tree.semantics_id(node) == identity
             && !tree
                 .semantic_flags(node)
-                .intersects(F::DISABLED | F::HIDDEN)
-            && tree.focus_mode(node) != FocusMode::None)
-            .then_some(node)
+                .intersects(F::DISABLED | F::HIDDEN))
+        .then_some(node)
     }
 }
 

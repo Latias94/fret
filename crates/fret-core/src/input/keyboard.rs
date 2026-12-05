@@ -501,6 +501,9 @@ impl UiTree {
             KeyDown { .. } | KeyUp { .. } | Confirm { .. } | Navigate { .. } if composing => true,
             _ if path.is_empty() => false,
             Confirm { device, .. } => {
+                if let Some(id) = target {
+                    self.dismiss_tooltip_on_activation(root, id);
+                }
                 let consumed = activate(self);
                 if consumed && device == ActiveInputDevice::Gamepad {
                     self.set_gamepad_engaged_for_seat(seat, true);

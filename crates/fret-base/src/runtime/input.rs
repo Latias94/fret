@@ -846,6 +846,9 @@ impl BaseRuntime {
                 ..Default::default()
             };
         }
+        if request.action == SemanticsActions::ACTIVATE {
+            tree.dismiss_tooltip_on_activation(surface, target);
+        }
         if let Some((id, owner)) = self.target(tree, target) {
             match (request.action, self.controls[id].spec.kind) {
                 (SemanticsActions::ACTIVATE, ControlKind::HoldButton) => {
@@ -1504,11 +1507,11 @@ impl BaseRuntime {
         {
             return None;
         }
-        let event = drag_number::Event::Wheel {
+        let wheel = drag_number::Event::Wheel {
             steps: -f64::from(vertical.signum()),
             modifiers,
         };
-        let proposal = drag_number::step(number, event, control.read_view()).proposal?;
+        let proposal = drag_number::step(number, wheel, control.read_view()).proposal?;
         self.handle_with_reason(
             tree,
             store,
@@ -1521,6 +1524,7 @@ impl BaseRuntime {
             },
             proposal.reason,
         )?;
+        tree.track_consumed_wheel(surface, event, target);
         Some(InputResponse {
             target: Some(raw_target),
             consumed: true,

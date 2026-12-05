@@ -887,6 +887,7 @@ impl<A: HostApp> Driver<A> {
 
     fn commit_dock_focus(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
         let id = HostWindowId::PRIMARY;
+        let modal_pane = self.session.dock_modal_pane();
         let host = &mut self.session;
         let dock = host.dock.as_mut().ok_or(HostError::Dock)?;
         let request = dock.host.pane_focus_request(DOCK_SURFACE)?;
@@ -903,7 +904,9 @@ impl<A: HostApp> Driver<A> {
             dock.workspace_focus = true;
         }
         let available = |surface| dock.placement(surface).is_some();
-        let active = if dock.workspace_focus && !requested_pane.is_some_and(available) {
+        let active = if modal_pane.is_some() {
+            modal_pane
+        } else if dock.workspace_focus && !requested_pane.is_some_and(available) {
             None
         } else {
             requested_pane
@@ -919,7 +922,7 @@ impl<A: HostApp> Driver<A> {
                         .map(|pane| dock.surface(pane.item))
                 })
         };
-        let observed = requested == Some(DockspaceFocusTarget::Workspace)
+        let observed = requested == Some(DockspaceFocusTarget::Workspace) && active.is_none()
             || requested_pane.is_some_and(|surface| Some(surface) == active && available(surface));
         self.change_dock_focus(event_loop, active);
         if let Some(request) = request {
@@ -968,6 +971,9 @@ impl<A: HostApp> Driver<A> {
         let previous = window.show(target, &mut host.surfaces, Instant::now());
         window.pane_placement = placement;
         if let Some(previous) = previous {
+            if let Some(target) = target {
+                window.trackpad.pane_switched(previous, target);
+            }
             self.blur_dock_pane(event_loop, previous);
             self.settle_surface_drag(event_loop, previous);
         }
@@ -1248,6 +1254,7 @@ impl<A: HostApp> Driver<A> {
             .chain(gpu_retry)
             .chain(self.session.shutdown_deadline)
             .min();
+        let modal = self.session.modal_input_lock();
         let host = &mut self.session;
         let mut expired_shortcuts = Vec::new();
         for (&id, window) in host
@@ -1255,16 +1262,21 @@ impl<A: HostApp> Driver<A> {
             .iter_mut()
             .filter(|(_, window)| !window.retiring)
         {
-            let Some((_, ui)) = window.active_surface(&mut host.surfaces) else {
+            let Some((surface, ui)) = window.active_surface(&mut host.surfaces) else {
                 continue;
             };
-            if ui.shortcut_deadline().is_some_and(|due| due <= now) {
-                expired_shortcuts.push(id);
-            } else {
-                if ui.advance_shortcut_clock(now) {
-                    window.window.request_redraw();
+            if modal.is_none_or(|lock| {
+                !lock.blocks_window(id, window.popup_owner())
+                    && !lock.blocks_pane(id, Some(surface))
+            }) {
+                if ui.shortcut_deadline().is_some_and(|due| due <= now) {
+                    expired_shortcuts.push(id);
+                } else {
+                    if ui.advance_shortcut_clock(now) {
+                        window.window.request_redraw();
+                    }
+                    deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
                 }
-                deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
             }
             if window.occluded
                 || window.coordinates.pixels.contains(&0)
@@ -1280,7 +1292,9 @@ impl<A: HostApp> Driver<A> {
         }
         for id in expired_shortcuts {
             self.advance_window_shortcut_clock(event_loop, id, now);
-            if let Some((_, _, ui, _)) = self.session.active_mut(id) {
+            if !self.session.modal_blocks_target(id, None)
+                && let Some((_, _, ui, _)) = self.session.active_mut(id)
+            {
                 deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
             }
         }

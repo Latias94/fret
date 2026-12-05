@@ -134,20 +134,23 @@ impl UiTree {
         editing: bool,
     ) -> bool {
         let platform = self.shortcut_platform();
-        self.input.control_key = path
-            .iter()
-            .copied()
-            .take_while(|&id| !self.interactive_viewport(id))
-            .find(|&id| {
-                self.input.nodes.get(id).is_some_and(|node| {
-                    (keyboard || !node.control_keys.contains(ControlKeys::KEYBOARD_ONLY))
-                        && (!editing || node.control_keys.contains(ControlKeys::EDITING))
-                        && !(stroke.modifiers.shift
-                            && node.control_keys.contains(ControlKeys::PRESERVE_SHIFT))
-                        && node.control_keys.matches(stroke, platform)
-                })
-            });
-        self.input.control_key.is_some()
+        self.input.control_key = None;
+        for &id in path {
+            if self.input.nodes.get(id).is_some_and(|node| {
+                (keyboard || !node.control_keys.contains(ControlKeys::KEYBOARD_ONLY))
+                    && (!editing || node.control_keys.contains(ControlKeys::EDITING))
+                    && !(stroke.modifiers.shift
+                        && node.control_keys.contains(ControlKeys::PRESERVE_SHIFT))
+                    && node.control_keys.matches(stroke, platform)
+            }) {
+                self.input.control_key = Some(id);
+                return true;
+            }
+            if self.interactive_viewport(id) {
+                break;
+            }
+        }
+        false
     }
 
     pub(super) fn scroll_key(&mut self, path: &InputPath, stroke: &KeyStroke) -> bool {

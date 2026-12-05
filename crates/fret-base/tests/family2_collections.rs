@@ -2,7 +2,7 @@ use fret_base::{
     BaseRuntime, Collection, CollectionItem, ControlId, WriteOutcome, WriteRejection, fuzzy_match,
 };
 use fret_core::{
-    ActionId, ChangeSource, CommandDescriptor, InputEvent, KeyCode, KeyStroke, NodeId,
+    ActionId, ChangeSource, CommandDescriptor, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind,
     PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
     behaviors::{Interaction, PlacementTarget},
     input::ActiveInputDevice,
@@ -666,6 +666,87 @@ template Row { text { value: "Row"; height: 24px } }"#,
         fixture.runtime.state(id).unwrap().accepted_value(),
         &UiValue::from("last")
     );
+}
+
+#[test]
+fn combobox_enter_submits_the_form_if_the_active_option_cannot_write() {
+    let source = r#"
+        form &form {
+            on submit => emit select("form")
+            field &field {
+                box @part(input) {
+                    combobox &collection {
+                        key: "collection"
+                        @VALUE@
+                        text_input @part(input) { key: "editor"; width: 160px; height: 24px }
+                        box @part(content) {
+                            text @part(option) { item-key: "cypress"; value: "Cypress"; height: 24px }
+                        }
+                    }
+                }
+            }
+        }
+    "#;
+    for (port, writable) in [("value: null", false), ("default-value: null", true)] {
+        let mut fixture = Fixture::new(&source.replace("@VALUE@", port));
+        fixture.focus("editor");
+        fixture.event(InputEvent::TextCommit("Cyp".into()));
+        assert!(fixture.collection().open_state(&fixture.tree).presented);
+        assert_eq!(fixture.collection().highlighted_key(), Some("cypress"));
+        fixture.key(KeyCode::Enter);
+        let actions = fixture.store.drain_actions(&mut fixture.tree);
+        let accepted = fixture
+            .runtime
+            .state(fixture.id())
+            .unwrap()
+            .accepted_value();
+        if writable {
+            assert_eq!(accepted.as_str(), Some("cypress"));
+            assert!(actions.is_empty());
+        } else {
+            assert_eq!(accepted, &UiValue::Null);
+            assert!(
+                matches!(actions.as_slice(), [UiAction::Trigger { payload: Some(payload), .. }]
+                    if payload.as_str() == Some("form"))
+            );
+        }
+    }
+}
+
+#[test]
+fn autocomplete_replaces_the_query_with_the_selected_numeric_option_label() {
+    let mut fixture = Fixture::new(
+        r#"
+            autocomplete &collection {
+                key: "collection"
+                text_input @part(input) { key: "editor"; width: 160px; height: 24px }
+                box @part(content) {
+                    text @part(option) { item-key: 42; value: "Cypress"; height: 24px }
+                }
+            }
+        "#,
+    );
+    fixture.focus("editor");
+    fixture.event(InputEvent::TextCommit("Cyp".into()));
+    assert_eq!(fixture.collection().inline_input_value(), "Cyp");
+    fixture.key(KeyCode::Arrow(fret_core::NavDirection::Down));
+    assert_eq!(
+        fixture.collection().highlighted_value(),
+        Some(&UiValue::I64(42))
+    );
+    fixture.key(KeyCode::Enter);
+    assert_eq!(
+        fixture
+            .runtime
+            .state(fixture.id())
+            .unwrap()
+            .accepted_value(),
+        &UiValue::I64(42)
+    );
+    assert!(!fixture.collection().open_state(&fixture.tree).presented);
+    assert_eq!(fixture.collection().inline_input_value(), "Cypress");
+    let editor = fixture.node("editor");
+    assert!(matches!(fixture.tree.kind(editor), Some(NodeKind::Text(text)) if text == "Cypress"));
 }
 
 #[test]

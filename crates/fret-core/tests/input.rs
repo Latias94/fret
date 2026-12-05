@@ -2041,9 +2041,13 @@ fn active_popover_editor_wants_keys_above_an_unavailable_modal_and_keeps_its_tra
             ..Default::default()
         }),
     );
-    for (id, kind) in [(modal, LayerKind::Modal), (popover, LayerKind::Popover)] {
-        tree.open_layer(root, Layer::new(id, kind)).unwrap();
-    }
+    tree.open_layer(root, Layer::new(modal, LayerKind::Modal))
+        .unwrap();
+    tree.open_layer(
+        root,
+        Layer::new(popover, LayerKind::Popover).with(|layer| layer.anchor = Some(behind)),
+    )
+    .unwrap();
     assert!(!tree.wants_keyboard(root));
     assert!(tree.set_focus_in(root, editor));
     assert!(tree.is_text_editing(editor) && tree.wants_keyboard(root));

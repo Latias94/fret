@@ -537,6 +537,67 @@ fn numeric_modifiers_match_across_keys_wheel_and_scrub() {
 }
 
 #[test]
+fn closing_a_wheel_adjusted_overlay_blocks_momentum_on_the_background_number() {
+    use fret_core::{
+        ScrollPhase,
+        behaviors::{Layer, LayerKind},
+        layout::{Length, Position},
+    };
+
+    let source = FORM.replace("scrub-input: true", "scrub-input: true; wheel-adjust: true");
+    let mut ui = Ui::new(&source);
+    let point = ui.center("grip");
+    let popup = ui.tree.spawn(
+        fret_core::NodeKind::Box,
+        fret_core::NodeStyle::default().with(|style| {
+            style.position = Position::Absolute;
+            style.width = Length::Px(100.0);
+            style.height = Length::Px(60.0);
+            style.inset.start = Length::Px(point[0] - 15.0);
+            style.inset.top = Length::Px(point[1] - 15.0);
+        }),
+    );
+    let number = ui.node("number");
+    let grip = ui.node("grip");
+    let control = ui.base.control(number).unwrap();
+    let root = ui.mount.root();
+    let original_parent = ui.tree.parent(number).unwrap();
+    ui.tree.append_child(popup, number).unwrap();
+    ui.tree
+        .open_layer(
+            root,
+            Layer::new(popup, LayerKind::Popover).with(|layer| {
+                layer.dismiss_on_escape = true;
+            }),
+        )
+        .unwrap();
+    ui.layout();
+    let rect = ui.tree.visual_bounds(grip).unwrap();
+    let popup_point = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
+    ui.pointer(
+        PointerPhase::TrackpadScroll([0.0, -1.0], Modifiers::default(), ScrollPhase::Started),
+        PointerId::Mouse,
+        popup_point,
+    );
+    assert_eq!(
+        ui.base.state(control).unwrap().accepted_value().as_f64(),
+        Some(21.0)
+    );
+    // The same retained number is now in the main surface again.
+    ui.modified_key(KeyCode::Escape, Modifiers::default());
+    assert!(!ui.tree.layers().contains(popup));
+    ui.tree.append_child(original_parent, number).unwrap();
+    ui.layout();
+    assert!(ui.tree.has_retired_wheel_gesture(root, PointerId::Mouse));
+    ui.pointer(
+        PointerPhase::TrackpadScroll([0.0, -1.0], Modifiers::default(), ScrollPhase::Moved),
+        PointerId::Mouse,
+        ui.center("grip"),
+    );
+    assert_eq!(ui.state("number").accepted_value().as_f64(), Some(21.0));
+}
+
+#[test]
 fn releasing_snap_reanchors_linear_and_logarithmic_curves() {
     for logarithmic in [false, true] {
         let source = FORM

@@ -169,6 +169,8 @@ pub(super) struct TrackpadHandoff {
     state: TrackpadState,
     device: Option<DeviceId>,
     interrupted: bool,
+    cursor_displaced: bool,
+    pane_handoff_target: Option<crate::SurfaceId>,
 }
 
 impl TrackpadHandoff {
@@ -180,6 +182,8 @@ impl TrackpadHandoff {
             _ => TrackpadState::Idle,
         };
         self.interrupted = false;
+        self.cursor_displaced = false;
+        self.pane_handoff_target = None;
     }
 
     pub(super) fn interrupt(&mut self) {
@@ -196,7 +200,26 @@ impl TrackpadHandoff {
         if let TrackpadState::Ended(ended) | TrackpadState::AwaitingDirection(ended) = self.state
             && !ended.near(mapping.logical_point([position.x as f32, position.y as f32]))
         {
-            self.reset();
+            self.cursor_displaced = true;
+        }
+    }
+
+    pub(super) fn pane_switched(&mut self, previous: crate::SurfaceId, target: crate::SurfaceId) {
+        if let TrackpadState::Ended(ended) | TrackpadState::AwaitingDirection(ended) = self.state
+            && ended.surface == Some(previous)
+        {
+            self.pane_handoff_target = Some(target);
+        }
+    }
+
+    fn begin_fingers(&mut self, direction: Option<WheelDirection>) -> TrackpadOutcome {
+        self.state = TrackpadState::Fingers(direction);
+        self.interrupted = false;
+        self.cursor_displaced = false;
+        self.pane_handoff_target = None;
+        TrackpadOutcome {
+            phase: ScrollPhase::Started,
+            swallow: false,
         }
     }
 
@@ -219,6 +242,8 @@ impl TrackpadHandoff {
         {
             self.state = Restart;
             self.interrupted = false;
+            self.cursor_displaced = false;
+            self.pane_handoff_target = None;
         }
         let direction = WheelDirection::from_delta(delta);
         match (phase, self.state) {
@@ -246,26 +271,25 @@ impl TrackpadHandoff {
                 ScrollPhase::Started | ScrollPhase::Moved,
                 Ended(ended) | AwaitingDirection(ended),
             ) if now.saturating_duration_since(ended.at) < MOMENTUM_HANDOFF_WINDOW
-                && ended.near(point)
                 && direction.is_none_or(|direction| direction == ended.direction) =>
             {
                 let retired_owner = ended.surface.or(surface);
                 let retired = retired_overlay(retired_owner);
-                if self.interrupted && !retired {
-                    self.state = Fingers(direction);
-                    self.interrupted = false;
-                    return TrackpadOutcome {
-                        phase: ScrollPhase::Started,
-                        swallow: false,
-                    };
-                }
                 let cross_surface = retired && ended.surface.is_some() && ended.surface != surface;
-                self.state = if cross_surface {
-                    SwallowingRetired
-                } else if direction.is_some() {
-                    Momentum
-                } else {
+                let switched_pane = cross_surface
+                    && self.pane_handoff_target.is_some()
+                    && self.pane_handoff_target == surface;
+                if !(switched_pane || !self.cursor_displaced && ended.near(point))
+                    || self.interrupted && !retired
+                {
+                    return self.begin_fingers(direction);
+                }
+                self.state = if direction.is_none() {
                     AwaitingDirection(ended)
+                } else if cross_surface {
+                    SwallowingRetired
+                } else {
+                    Momentum
                 };
                 TrackpadOutcome {
                     phase: ScrollPhase::Moved,
@@ -274,12 +298,7 @@ impl TrackpadHandoff {
             }
             (ScrollPhase::Started, _)
             | (ScrollPhase::Moved, Ended(_) | AwaitingDirection(_) | Restart) => {
-                self.state = Fingers(direction);
-                self.interrupted = false;
-                TrackpadOutcome {
-                    phase: ScrollPhase::Started,
-                    swallow: false,
-                }
+                self.begin_fingers(direction)
             }
             (ScrollPhase::Moved, Idle | Fingers(_)) => {
                 if direction.is_some() {
@@ -295,6 +314,8 @@ impl TrackpadHandoff {
                 swallow: false,
             },
             (ScrollPhase::Ended, Fingers(last)) => {
+                self.cursor_displaced = false;
+                self.pane_handoff_target = None;
                 self.state = direction.or(last).map_or(Restart, |direction| {
                     Ended(EndedWheel {
                         at: now,

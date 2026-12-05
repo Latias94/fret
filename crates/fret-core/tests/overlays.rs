@@ -2261,8 +2261,14 @@ fn tooltip_waits_through_jitter_transfers_warm_and_cancels_without_stealing_hove
 fn nonmodal_popover_tabs_back_to_its_parent_modal() {
     let mut tree = UiTree::new();
     let root = boxed(&mut tree, None, Rect::new(0.0, 0.0, 240.0, 180.0));
+    let underlay = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 80.0, 60.0));
+    let unrelated_item = boxed(&mut tree, Some(underlay), Rect::new(0.0, 0.0, 40.0, 24.0));
+    tree.set_event_actions(unrelated_item, &[(EventKind::Click, ActionId(20))]);
+    tree.open_layer(root, layer(underlay, LayerKind::Popover))
+        .unwrap();
     let modal = boxed(&mut tree, None, Rect::new(0.0, 0.0, 200.0, 160.0));
     let opener = boxed(&mut tree, Some(modal), Rect::new(0.0, 0.0, 40.0, 24.0));
+    tree.set_event_actions(opener, &[(EventKind::Click, ActionId(21))]);
     let next = boxed(&mut tree, Some(modal), Rect::new(50.0, 0.0, 40.0, 24.0));
     let popup = boxed(&mut tree, Some(modal), Rect::new(0.0, 24.0, 100.0, 80.0));
     let item = boxed(&mut tree, Some(popup), Rect::new(0.0, 24.0, 40.0, 24.0));
@@ -2273,6 +2279,20 @@ fn nonmodal_popover_tabs_back_to_its_parent_modal() {
     tree.open_layer(root, layer(modal, LayerKind::Modal))
         .unwrap();
     assert!(tree.set_focus_in(root, opener));
+    assert!(tree.layers().contains(underlay));
+    assert!(!tree.set_focus_in(root, unrelated_item));
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Enter, Modifiers::default()),
+                repeat: false,
+            },
+            Default::default(),
+        )
+        .consumed
+    );
+    assert_eq!(actions(&mut tree), [ActionId(21)]);
     tree.open_layer(
         root,
         layer(popup, LayerKind::Popover).with(|layer| {
@@ -2282,9 +2302,26 @@ fn nonmodal_popover_tabs_back_to_its_parent_modal() {
     )
     .unwrap();
     for (backwards, expected) in [(false, item), (true, opener), (false, item), (false, next)] {
-        assert!(tree.tab_focus(root, backwards));
+        assert!(
+            tree.dispatch(
+                root,
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(
+                        KeyCode::Tab,
+                        Modifiers {
+                            shift: backwards,
+                            ..Default::default()
+                        }
+                    ),
+                    repeat: false,
+                },
+                Default::default(),
+            )
+            .consumed
+        );
         assert_eq!(tree.focused(), Some(expected));
         assert!(tree.layers().contains(popup));
+        assert!(!tree.set_focus_in(root, unrelated_item));
     }
 }
 

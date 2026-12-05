@@ -403,9 +403,12 @@ impl UiTree {
         surface: NodeId,
         target: Option<NodeId>,
     ) -> (Option<Layer>, Option<Layer>) {
+        let modal = target
+            .and_then(|node| self.active_modal_for(surface, node))
+            .or_else(|| self.active_modal(surface));
         let mut layers = self.dismissal_layers(surface).rev().filter(|layer| {
             self.layer_matches_mount(*layer, target)
-                && self.layer_applies_with_global_scope(surface, *layer)
+                && modal.is_none_or(|modal| self.layer_contains_hit(modal, layer.root))
                 && (layer.kind.paint_rank() == 0
                     || layer.kind == LayerKind::Tooltip
                         && layer.managed_dismissal

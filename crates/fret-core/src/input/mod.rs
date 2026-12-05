@@ -1393,7 +1393,7 @@ impl UiTree {
             self.reconcile_active_pointer_hover();
         }
         if window_refocused {
-            self.cancel_tooltip(root);
+            self.suppress_restored_tooltips(root);
         } else if cancel_tooltip && !response.ime_owned {
             let new_focus = self
                 .focused_for_seat(seat)

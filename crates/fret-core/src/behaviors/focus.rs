@@ -929,7 +929,9 @@ impl UiTree {
             let layer = self.layers.layer(self.routed_root(target))?;
             (layer.kind.is_popover() && !layer.block_shortcuts
                 && self.layers.surface(layer.root) == Some(root)
-                && self.layer_applies_with_global_scope(root, layer)
+                && self.layer_input_scope_for(root, Some(target)).is_none_or(|scope| {
+                    self.layers.layer(scope).is_some_and(|blocking| self.layer_contains_hit(blocking, layer.root))
+                })
                 && !self.pseudo_state(layer.root).contains(PseudoState::EXITING)).then_some(layer.root)
         };
         fn keyboard_layer(&self, root: NodeId, target: Option<NodeId>) -> Option<NodeId> = {
@@ -943,9 +945,13 @@ impl UiTree {
             }
             let layers = || self.interactive_layers(root).filter(|layer| !closing.contains(&layer.root)
                 && self.layer_matches_mount(*layer, Some(target)));
-            let scope = layers().rfind(|layer| layer.block_shortcuts || layer.kind.traps_focus()).map(|blocking| {
-                layers().rfind(|layer| layer.kind.traps_focus() || layer.kind.is_popover())
-                    .filter(|layer| layer.kind.is_popover() && !layer.block_shortcuts && self.is_within(target, layer.root))
+            let blocking = || layers().filter(|layer| layer.block_shortcuts || layer.kind.traps_focus());
+            let global = blocking().rfind(|layer| self.layer_local_extent(layer.root).is_none());
+            let scope = blocking().rfind(|layer| self.layer_local_extent(layer.root).is_some()
+                && global.is_none_or(|global| self.layer_contains_hit(global, layer.root)))
+                .or(global).map(|blocking| {
+                layers().rfind(|layer| layer.kind.is_popover() && !layer.block_shortcuts
+                    && self.is_within(target, layer.root) && self.layer_contains_hit(blocking, layer.root))
                     .map_or(blocking.root, |layer| layer.root)
             });
             self.can_interact_in_scope(root, target, Interaction::Restore, scope)
@@ -953,7 +959,9 @@ impl UiTree {
         fn focus_trap_in(&self, root: NodeId, layer: Option<NodeId>, seat: SeatId, target: Option<NodeId>) -> Option<NodeId> = {
             if !self.is_available(root) { return None; }
             self.focused_for_seat(seat).filter(|&id| self.is_within(id, root) || self.layers.surface(self.routed_root(id)) == Some(root))
-                .filter(|&id| layer.is_none_or(|scope| self.is_within(id, scope)) || self.top_popover(root, Some(id)).is_some())
+                .filter(|&id| layer.is_none_or(|scope| self.is_within(id, scope)
+                    || self.top_popover(root, Some(id)).is_some_and(|popup|
+                        self.layers.layer(scope).is_some_and(|blocking| self.layer_contains_hit(blocking, popup)))))
                 .filter(|&id| self.ancestors(id).all(|node| self.available_style(node).is_some()))
                 .and_then(|id| self.scopes(id).find(|&(scope, rule)| rule.trap
                     && self.layers.layer(self.routed_root(scope)).is_none_or(|owner| {

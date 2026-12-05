@@ -476,4 +476,60 @@ fn rotated_local_modal_scrim_and_input_follow_the_panel_clip() {
     assert!((bounds.width - panel_bounds.width).abs() < 0.001);
     assert!((bounds.height - panel_bounds.height).abs() < 0.001);
     assert_eq!(*fill, scrim);
+
+    assert!(tree.close_layer(modal));
+    let backdrop = rect(&mut tree, [60.0, 40.0]);
+    let mut lower = Layer::new(backdrop, LayerKind::Modal).with(|layer| {
+        layer.scrim_color = scrim;
+    });
+    tree.open_layer(surface, lower).unwrap();
+    tree.open_portal(host, layer, None, None, SeatId::PRIMARY)
+        .unwrap();
+    tree.set_backdrop_saturation(modal, 0.2).unwrap();
+    layout(&mut tree, surface, &mut text);
+    for lower_presence in [1.0_f32, 0.75, 0.25, 0.0] {
+        lower.scrim_opacity = lower_presence;
+        tree.update_open_layer(surface, lower).unwrap();
+        extract_draw_list(
+            &tree,
+            surface,
+            &mut text,
+            &mut PaintCache::default(),
+            1.0,
+            &mut draw,
+        );
+        let remaining = 1.0 - lower_presence;
+        let blur: Vec<_> = draw
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                DrawCmd::BackdropBlur {
+                    radius, saturation, ..
+                } => Some((*radius, *saturation)),
+                _ => None,
+            })
+            .collect();
+        if remaining == 0.0 {
+            assert!(blur.is_empty());
+        } else {
+            let [(radius, saturation)] = blur[..] else {
+                panic!("expected shaped scrim blur")
+            };
+            assert!((radius - 4.0 * remaining).abs() < 1e-6);
+            assert!((saturation - (1.0 - 0.8 * remaining)).abs() < 1e-6);
+        }
+        let transmission = draw
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                DrawCmd::SdfQuad { fill, .. }
+                    if fill.r == scrim.r && fill.g == scrim.g && fill.b == scrim.b =>
+                {
+                    Some(1.0 - fill.a)
+                }
+                _ => None,
+            })
+            .product::<f32>();
+        assert!(1.0 - transmission <= scrim.a + 1e-6);
+    }
 }

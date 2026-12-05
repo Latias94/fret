@@ -1,7 +1,7 @@
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, RowKey, WriteOutcome, WriteRejection};
 use fret_core::{
     ChangeSource, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
-    PseudoState, SeatId, UiAction, UiTree,
+    PseudoState, SeatId, ShortcutPlatform, UiAction, UiTree,
 };
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
@@ -64,29 +64,36 @@ impl TestUi {
     }
 
     fn key(&mut self, key: KeyCode, shift: bool) {
-        let stroke = KeyStroke {
+        self.stroke(
             key,
-            modifiers: Modifiers {
+            Modifiers {
                 shift,
                 ..Default::default()
             },
-            physical_key: None,
-        };
-        for event in [
+            false,
+        );
+    }
+
+    fn stroke(&mut self, key: KeyCode, modifiers: Modifiers, repeat: bool) -> bool {
+        let stroke = KeyStroke::logical(key, modifiers);
+        let response = self.base.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
             InputEvent::KeyDown {
                 stroke: stroke.clone(),
-                repeat: false,
+                repeat,
             },
+            Default::default(),
+        );
+        self.base.dispatch(
+            &mut self.tree,
+            &mut self.store,
+            self.mount.root(),
             InputEvent::KeyUp { stroke },
-        ] {
-            self.base.dispatch(
-                &mut self.tree,
-                &mut self.store,
-                self.mount.root(),
-                event,
-                Default::default(),
-            );
-        }
+            Default::default(),
+        );
+        response.consumed
     }
 
     fn actions(&mut self) -> Vec<UiAction> {
@@ -263,6 +270,73 @@ fn panel_tab_stop_tracks_descendant_focus_eligibility() {
     ui.assert_focus("inside");
     ui.set("disabled", true);
     assert_eq!(ui.tree.focus_mode(panel), FocusMode::All);
+}
+
+#[test]
+fn primary_w_closes_the_focused_header_or_active_panel_only_when_closable() {
+    let source = r#"
+@fret(1)
+state selected: String = "a"
+action close(RowKey) = "close"
+template Main {
+    tabs &tabs {
+        key: "tabs"
+        value: selected
+        on close(entry) => emit close(entry.key)
+        box @part(tab) { key: "a"; closable: true }
+        box @part(tab) { key: "b"; closable: false }
+        box @part(panel) { key: "panel-a"; item-key: "a"; text("Static panel") }
+        box @part(panel) {
+            item-key: "b"
+            button { key: "inside-b"; value: "Inside B" }
+        }
+    }
+}
+"#;
+    for (platform, other) in [
+        (ShortcutPlatform::MacOs, ShortcutPlatform::Control),
+        (ShortcutPlatform::Control, ShortcutPlatform::MacOs),
+    ] {
+        let mut ui = TestUi::new(source);
+        ui.tree.set_shortcut_platform(platform);
+        let primary = platform.primary_modifiers();
+        let close = KeyCode::Character("w".into());
+        for target in ["a", "panel-a"] {
+            ui.focus(target);
+            assert!(ui.stroke(close.clone(), primary, false));
+            assert!(
+                matches!(ui.actions().as_slice(), [UiAction::Trigger { payload: Some(value), .. }]
+                    if value.as_str() == Some("a"))
+            );
+        }
+        for (modifiers, repeat) in [
+            (other.primary_modifiers(), false),
+            (
+                Modifiers {
+                    shift: true,
+                    ..primary
+                },
+                false,
+            ),
+            (
+                Modifiers {
+                    alt: true,
+                    ..primary
+                },
+                false,
+            ),
+            (primary, true),
+        ] {
+            assert!(!ui.stroke(close.clone(), modifiers, repeat));
+            assert!(ui.actions().is_empty());
+        }
+        ui.focus("b");
+        assert!(!ui.stroke(close.clone(), primary, false));
+        ui.set("selected", "b");
+        ui.focus("inside-b");
+        assert!(!ui.stroke(close, primary, false));
+        assert!(ui.actions().is_empty());
+    }
 }
 
 #[test]

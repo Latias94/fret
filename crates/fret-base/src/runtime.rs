@@ -221,6 +221,7 @@ pub struct BaseRuntime {
     active_edits: FxHashSet<ControlId>,
     scrubs: FxHashMap<PointerId, ControlId>,
     timed: timers::TimedControls,
+    paused_toasts: FxHashSet<ControlId>,
     indicators: FxHashSet<ControlId>,
     anchored_overlays: FxHashSet<ControlId>,
     tabs_count: usize,

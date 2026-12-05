@@ -589,6 +589,14 @@ impl Layers {
                     .is_some_and(|node| node.role == Role::AlertDialog)
     }
 
+    fn dismisses_on_backdrop(&self, alert: bool) -> bool {
+        if alert {
+            self.allow_alert_backdrop
+        } else {
+            self.dismiss_backdrop
+        }
+    }
+
     fn at_edge(&self) -> bool {
         matches!(self.kind, ControlKind::Sheet | ControlKind::Drawer)
     }
@@ -696,11 +704,7 @@ impl Layers {
             }
             layer.hide_when_detached = !self.modal() && anchor.is_some();
             layer.dismiss_on_escape = self.dismiss_escape;
-            layer.dismiss_on_backdrop = if alert {
-                self.allow_alert_backdrop
-            } else {
-                self.dismiss_backdrop
-            };
+            layer.dismiss_on_backdrop = self.dismisses_on_backdrop(alert);
             layer.dismiss_on_blur = self.dismiss_blur;
             layer.dismiss_on_wheel = !alert && self.dismiss_wheel;
             if self.sloppy_outside_press {
@@ -1002,10 +1006,12 @@ impl BaseRuntime {
         }
         let has_exit = !layers.modal()
             || writable
-            || ControlledOverlay::has_delegate(tree, content) && layers.dismiss_escape
+            || ControlledOverlay::has_delegate(tree, content)
+                && (layers.dismiss_escape
+                    || layers.dismisses_on_backdrop(layers.alert(tree, content)))
             || control.parts.iter().any(|binding| {
                 matches!(binding.owner.part, CLOSE | SAFE_ACTION)
-                    && tree.has_node_event(binding.node, &EventKind::Click)
+                    && interactive_modal_close(tree, binding.node, content)
             });
         if requested
             && has_exit
@@ -1550,11 +1556,7 @@ impl BaseRuntime {
                 );
                 if result.changed {
                     consumed |= result.consumed;
-                    if let Some(mut release) = result.release {
-                        if let Some(extent) = layers.swipe_extent(input.tree, content) {
-                            let limit = extent * 0.8;
-                            release.offset = release.offset.clamp(-limit, limit);
-                        }
+                    if let Some(release) = result.release {
                         layers.release = Some(release);
                     } else if layers.swipe.is_none() {
                         layers.recover_swipe(input.tree, previous);
@@ -1679,7 +1681,9 @@ impl BaseRuntime {
                     !in_layer_branch(input.tree, input.surface, after, trigger, content)
                 })
             {
-                if layers.delegate_dismiss {
+                if layers.delegate_dismiss
+                    || ControlledOverlay::can_delegate(control, input.store, input.tree, content)
+                {
                     consumed |= ControlledOverlay::delegate(
                         input.tree,
                         content,
@@ -1961,6 +1965,16 @@ impl BaseRuntime {
 
 fn layer_live(tree: &UiTree, node: NodeId) -> bool {
     tree.layers().contains(node) && !tree.pseudo_state(node).contains(P::EXITING)
+}
+
+fn interactive_modal_close(tree: &UiTree, node: NodeId, content: NodeId) -> bool {
+    tree.has_node_event(node, &EventKind::Click)
+        && tree.eligibility(node).is_focus_eligible()
+        && std::iter::successors(Some(node), |&node| tree.parent(node)).find(|&node| {
+            node == content
+                || !tree.eligibility(node).is_painted()
+                || tree.pseudo_state(node).intersects(P::DISABLED | P::EXITING)
+        }) == Some(content)
 }
 
 fn top_modal(tree: &UiTree, surface: NodeId, target: NodeId) -> Option<NodeId> {

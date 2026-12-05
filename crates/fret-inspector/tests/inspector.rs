@@ -15,8 +15,9 @@ use fret_data::{
 };
 use fret_inspector::{
     Consensus, DocumentEdit, DocumentId, EditHistory, FieldKindId, FieldWidget, FieldWidgetKind,
-    GroupId, InspectorAction, InspectorController, InspectorParts, InspectorPin, InspectorTargets,
-    KeyframeMark, OverrideState, ReflectedSink, SchemaId, TargetId, TargetRef, TransactionSink,
+    GroupId, InspectorAction, InspectorController, InspectorModel, InspectorParts, InspectorPin,
+    InspectorTargets, KeyframeMark, ModelInspectorParts, OverrideState, ReflectedSink, SchemaId,
+    TargetId, TargetRef, TransactionSink,
 };
 use fret_render::Color;
 
@@ -768,6 +769,184 @@ fn view_field(ui: &Harness, path: &str) -> fret_inspector::FieldView {
         .flat_map(|section| section.fields)
         .find(|field| field.meta.path == path)
         .unwrap()
+}
+
+#[test]
+fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
+    use fret_base::{BaseRuntime, CONTROL_TAGS, WriteOutcome};
+    use fret_core::{PointerButton, PointerId, input::PointerPhase};
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let selection = store.path("selection");
+    assert!(
+        store.set(
+            selection,
+            InspectorModel {
+                document: DOCUMENT,
+                targets: vec![A, B],
+            }
+            .to_value(),
+        )
+    );
+    let mut entries = Entries(BTreeMap::from([
+        (target(A), Entry::new()),
+        (target(B), Entry::new()),
+    ]));
+    entries
+        .0
+        .get_mut(&target(B))
+        .unwrap()
+        .values
+        .insert("position", UiValue::Vec3([4.0, 8.0, 9.0]));
+    let source = model::SKIN.replace(
+        "button(\"Edit\") {",
+        r#"drag_number {
+            value: match (channel.value) { Same(n) => n, _ => null }
+            allow-empty: true
+            drag-speed: 1
+            on change(value) => emit edit({ channel: channel.id, value: value })
+            box @part(handle) {
+                test-id: f"{row.label}/{idx}/scrub"
+                width: 60px
+                height: 20px
+            }
+            text_input @part(input) {
+                test-id: f"{row.label}/{idx}/entry"
+                width: 60px
+                height: 20px
+            }
+        }
+        button("Edit") {"#,
+    );
+    let mut tags = CONTROL_TAGS.to_vec();
+    tags.push(ModelInspectorParts::TAG_SPEC);
+    let mut mount = parse_blueprint(&source)
+        .unwrap()
+        .compile(&tags)
+        .unwrap()
+        .mount(
+            &mut tree,
+            &mut store,
+            "Main",
+            fret_data::patch::MountOptions {
+                track_changes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let root = tree.find_by_key(mount.root(), "panel").unwrap();
+    let mut parts = ModelInspectorParts::attach(&tree, &store, &mount, root).unwrap();
+    let mut controller = InspectorController::default();
+    parts
+        .publish(&mut controller, &entries, &mut tree, &mut store, &mut mount)
+        .unwrap();
+    let mut base = BaseRuntime::default();
+    base.attach(&mut tree, &mut store, &mount).unwrap();
+    let mut edit = |test_id, scrub, entries: &mut Entries| {
+        let surface = mount.root();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([600.0, 800.0])));
+        let node = mount
+            .live_nodes()
+            .find(|&node| {
+                tree.semantic_node(node)
+                    .is_some_and(|sem| sem.test_id.as_deref() == Some(test_id))
+            })
+            .unwrap();
+        if scrub {
+            let bounds = tree.visual_bounds(node).unwrap();
+            let start = [bounds.x + 10.0, bounds.y + 8.0];
+            let distance = tree.gesture_slop(PointerId::Mouse) + 3.0;
+            let end = [start[0] + distance, start[1]];
+            for (phase, point) in [
+                (PointerPhase::Down(PointerButton::Primary), start),
+                (PointerPhase::Move([distance, 0.0]), end),
+                (PointerPhase::Move([2.0, 0.0]), [end[0] + 2.0, end[1]]),
+                (
+                    PointerPhase::Up(PointerButton::Primary),
+                    [end[0] + 2.0, end[1]],
+                ),
+            ] {
+                let _ = base.dispatch(
+                    &mut tree,
+                    &mut store,
+                    surface,
+                    phase.at(PointerId::Mouse, point),
+                    Default::default(),
+                );
+            }
+        } else {
+            assert!(tree.set_focus_in(surface, node));
+            tree.set_text_editing(node, true);
+            let len = tree.text_edit(node).unwrap().draft().encode_utf16().count();
+            assert!(tree.set_text_selection_utf16(node, [0, len]));
+            for event in [
+                InputEvent::TextCommit("12".into()),
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+                    repeat: false,
+                },
+            ] {
+                let _ = base.dispatch(&mut tree, &mut store, surface, event, Default::default());
+            }
+        }
+        let [request]: [_; 1] = store.drain_actions(&mut tree).try_into().unwrap();
+        let mode = base.submitted_edit_mode(&request);
+        let delta = if scrub {
+            let Some(EditMode::RelativeDelta(delta)) = mode else {
+                panic!("expected the actual drag delta")
+            };
+            assert!(*delta > 0.0);
+            *delta
+        } else {
+            assert_eq!(mode, Some(&EditMode::Absolute(UiValue::F64(12.0))));
+            0.0
+        };
+        let result = parts.handle_action_with_mode(
+            &mut controller,
+            &tree,
+            &store,
+            &mount,
+            &request,
+            mode,
+            &mut ReflectedSink(entries),
+        );
+        let InspectorAction::Applied(receipt) = result else {
+            panic!("expected an applied edit, got {result:?}");
+        };
+        assert_eq!(receipt.applied.changes.len(), 2);
+        if let Some(key) = base.edit_key_for_action(&request) {
+            let state = base.state(key.control).unwrap();
+            let outcome = WriteOutcome::Accepted {
+                canonical: UiValue::Null,
+                revision: state.revision(),
+            };
+            assert!(base.acknowledge_write(&mut tree, &mut store, key, outcome));
+        }
+        delta
+    };
+    let mut expected = [2.0_f32, 8.0];
+    for _ in 0..2 {
+        let delta = edit("Position/1/scrub", true, &mut entries);
+        expected = expected.map(|before| (f64::from(before) + delta) as f32);
+        assert_eq!(
+            entries.0[&target(A)].values["position"],
+            UiValue::Vec3([1.0, expected[0], 3.0])
+        );
+        assert_eq!(
+            entries.0[&target(B)].values["position"],
+            UiValue::Vec3([4.0, expected[1], 9.0])
+        );
+    }
+    edit("Position/1/entry", false, &mut entries);
+    assert_eq!(
+        entries.0[&target(A)].values["position"],
+        UiValue::Vec3([1.0, 12.0, 3.0])
+    );
+    assert_eq!(
+        entries.0[&target(B)].values["position"],
+        UiValue::Vec3([4.0, 12.0, 9.0])
+    );
 }
 
 #[test]

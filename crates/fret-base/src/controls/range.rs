@@ -1154,7 +1154,14 @@ impl Range {
             }
             Model::Area(axes) => {
                 if let Some(viewport) = control.part(VIEWPORT) {
-                    self.project_viewport(projector, tree, control, viewport, combined_edges(axes));
+                    let overflow = combined_edges(axes);
+                    let focus = if overflow.contains(&true) {
+                        FocusMode::All
+                    } else {
+                        FocusMode::None
+                    };
+                    tree.set_control_focus_mode(viewport, Some(focus));
+                    self.project_viewport(projector, tree, control, viewport, overflow);
                 }
                 for (index, &axis) in AXES.iter().enumerate() {
                     self.project_bar(

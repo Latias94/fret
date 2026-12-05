@@ -4,7 +4,7 @@ use fret_base::{BaseRuntime, ControlEvent, ControlInput, EditKey, PortDelta, Wri
 use fret_core::{
     ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers,
     NavDirection, NodeId, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
-    behaviors::{FocusScope, Interaction, LayerKind, PlacementTarget},
+    behaviors::{DismissReason, FocusScope, Interaction, LayerKind, PlacementTarget},
     layout::{LayoutPass, ViewportMetrics},
     semantics::{HasPopup, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
@@ -849,6 +849,141 @@ fn read_only_context_menu_delegates_tab_and_shift_tab() {
         assert!(
             matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == ui.node("context_panel"))
         );
+    }
+}
+
+#[test]
+fn a_submenu_outside_press_delegates_to_the_top_level_context_panel() {
+    let mut ui = Ui::new(
+        r#"
+        @fret(1)
+        extern shown: Bool = "first_open"
+        action dismiss() = "dismiss"
+        template Main {
+            box {
+                width: 760px; height: 510px
+                context_menu {
+                    open: shown
+                    box @part(trigger) { width: 100px; height: 30px }
+                    box @part(content) {
+                        key: "context_panel"; width: 130px; height: 30px
+                        on dismiss => emit dismiss()
+                        menu @part(entry) {
+                            box @part(trigger) { key: "child_trigger"; width: 130px; height: 30px }
+                            box @part(content) { key: "child_panel"; width: 100px; height: 30px }
+                        }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    ui.set("first_open", true);
+    ui.pump(0);
+    assert!(ui.open("context_panel"));
+    ui.activate("child_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    assert!(ui.open("child_panel"));
+    let root = ui.root();
+    let panel = ui.node("context_panel");
+    let child = ui.node("child_panel");
+    let point = [600.0, 400.0];
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    ui.dispatch(InputEvent::PointerDown { id, button, point });
+    let event = InputEvent::PointerUp { id, button, point };
+    let snapshot = ui.base.capture_input(&ui.tree, &event);
+    let mut response = ui.tree.dispatch(root, event.clone(), Default::default());
+    ui.base.route_host_input(
+        &mut ui.tree,
+        &mut ui.store,
+        root,
+        &event,
+        snapshot,
+        &mut response,
+    );
+    let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
+    let [attempt] = attempts.as_slice() else {
+        panic!("expected one dismissal receipt, got {attempts:?}");
+    };
+    assert_eq!(attempt.root, child);
+    assert_eq!(attempt.reason, DismissReason::Backdrop);
+    assert!(
+        ui.base
+            .dismiss_attempt(&mut ui.tree, &mut ui.store, *attempt)
+    );
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    assert!(matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == panel));
+    ui.pump(0);
+    assert!(ui.open("context_panel") && ui.open("child_panel"));
+    ui.set("first_open", false);
+    ui.pump(0);
+    assert!(!ui.open("context_panel") && !ui.open("child_panel"));
+}
+
+#[test]
+fn delegated_tab_resumes_from_the_invoker_only_if_focus_is_unchanged() {
+    let source = r#"
+        @fret(1)
+        extern shown: Bool = "first_open"
+        action dismiss() = "dismiss"
+        template Main {
+            box {
+                width: 760px; height: 510px; flex-direction: "column"
+                button { key: "before"; value: "Before"; width: 80px; height: 32px }
+                context_menu {
+                    open: shown
+                    box @part(trigger) {
+                        key: "invoker"; focusable: true; width: 100px; height: 32px
+                    }
+                    box @part(content) {
+                        key: "panel"; width: 130px; height: 80px; flex-direction: "column"
+                        on dismiss => emit dismiss()
+                        button { key: "inside_a"; value: "One"; height: 32px }
+                        button { key: "inside_b"; value: "Two"; height: 32px }
+                    }
+                }
+                button { key: "after"; value: "After"; width: 80px; height: 32px }
+            }
+        }
+    "#;
+    for (backwards, override_focus, initial, expected) in [
+        (false, false, "before", "after"),
+        (true, false, "after", "before"),
+        (false, true, "before", "before"),
+    ] {
+        let mut ui = Ui::new(source);
+        let root = ui.root();
+        assert!(ui.tree.set_focus_in(root, ui.node(initial)));
+        ui.set("first_open", true);
+        ui.pump(0);
+        assert!(ui.open("panel"));
+        let inside = ui.node("inside_a");
+        assert!(ui.tree.set_focus_in(root, inside));
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Tab,
+                Modifiers {
+                    shift: backwards,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        });
+        assert_eq!(ui.tree.focused(), Some(inside));
+        assert!(ui.open("panel"));
+        let actions = ui.store.drain_actions(&mut ui.tree);
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == ui.node("panel"))
+        );
+        if override_focus {
+            assert!(ui.tree.set_focus_in(root, ui.node("inside_b")));
+            assert!(ui.tree.set_focus_in(root, inside));
+        }
+        ui.set("first_open", false);
+        ui.pump(0);
+        assert!(!ui.open("panel"));
+        assert_eq!(ui.tree.focused(), Some(ui.node(expected)));
     }
 }
 

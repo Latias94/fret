@@ -269,6 +269,11 @@ impl UiTree {
         })
     }
 
+    /// Returns the panel-local modal shielding a point, including empty backdrop space.
+    pub fn pointer_modal_shield_at(&self, surface: NodeId, point: [f32; 2]) -> Option<Layer> {
+        self.portal_modal_at(surface, point)
+    }
+
     pub(crate) fn layer_applies_with_global_scope(&self, surface: NodeId, layer: Layer) -> bool {
         self.layer_local_extent(layer.root).is_none()
             || self

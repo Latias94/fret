@@ -6,8 +6,9 @@
 //! supplies the current reflected value and inventory to [`AssetPicker::refresh`] and calls
 //! [`AssetPicker::refresh_layout`] after layout or programmatic scrolling.
 //!
-//! Route input through [`AssetPicker::dispatch`] and drain the normal [`fret_data::DataStore`]
-//! action queue. [`AssetPicker::request`] recognizes this instance's pick, clear, and drop intents.
+//! Route input through [`AssetPicker::dispatch`] and accessibility requests through
+//! [`AssetPicker::dispatch_semantic`]. Drain the normal [`fret_data::DataStore`] action queue.
+//! [`AssetPicker::request`] recognizes this instance's pick, clear, and drop intents.
 //! Call [`AssetCatalog::resolve_assignment`] against each live destination field, then let the
 //! document apply and record the edit. Resolve a quick-pick draft with
 //! [`AssetPickerRequest::acknowledge`] and publish the committed value with `refresh`. The catalog

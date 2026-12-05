@@ -278,7 +278,7 @@ impl UiTree {
         let consumed = editing.is_some()
             | (self.drag_surface() == Some(root) && self.cancel_drag())
             | self.clear_pointers(root, false)
-            | self.cancel_surface_scroll(root)
+            | self.blur_surface_scroll(root)
             | self.leave_external_files(root).consumed
             | (!transferring && self.dismiss_blurred_layers(root, source));
         self.retire_tooltip_surface(root);

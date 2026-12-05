@@ -243,6 +243,14 @@ impl WorkbenchInspector {
     }
 
     pub fn semantic(&mut self, ui: &mut HostedSurface, mut request: SemanticActionRequest) -> bool {
+        if let Some(color) = &mut self.color
+            && color
+                .controller
+                .dispatch_semantic(&mut ui.tree, &mut ui.store, ui.root, request)
+                .unwrap_or(false)
+        {
+            return true;
+        }
         // AccessKit supplies the proposed absolute value. BaseRuntime resolves relative steps
         // from the accepted value itself and expects no absolute argument for those actions.
         if matches!(
