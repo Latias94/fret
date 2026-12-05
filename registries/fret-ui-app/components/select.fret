@@ -22,7 +22,7 @@ style (.app-select-trigger) {
 style (.app-select-trigger:hover:not(:disabled)) {
     bg: $(surface.hover)
 }
-style (.app-select-trigger[data-open="true"]) {
+style (.app-select-trigger[data-open="true"]:not(.invalid):not(:invalid):not(:disabled)) {
     border-color: $(border.focus)
 }
 style (.app-select-trigger:active:not(:disabled)) {
@@ -35,10 +35,6 @@ style (.app-select-trigger:disabled) {
     bg: $(surface.input)
     border-color: $(border.default)
     cursor: "auto"
-}
-// The pinned scrollbar sits on the physical right edge in both directions.
-style (.app-select-trigger:rtl) {
-    padding-start: $(space.lg)
 }
 style (.app-select-caption) {
     width: 0px
@@ -90,10 +86,6 @@ style (.app-select-rows) {
     flex-shrink: 0
     padding-start: $(space.xs)
     padding-end: $(space.lg)
-}
-style (.app-select-rows:rtl) {
-    padding-start: $(space.lg)
-    padding-end: $(space.xs)
 }
 style (.app-select-option) {
     width: 100%

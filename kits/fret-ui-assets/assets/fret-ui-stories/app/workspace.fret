@@ -230,6 +230,7 @@ export template WorkspacePage {
                         ) {
                             on open => emit gallery_export()
                             on close => emit gallery_export_cancel()
+                            on dismiss => emit gallery_export_cancel()
                             on confirm => emit gallery_export_confirm()
                         }
                     }

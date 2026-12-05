@@ -56,3 +56,8 @@ export style (.app-overlay-motion[data-state="closed"]) {
     scale-x: 0.97
     scale-y: 0.97
 }
+export style (.app-overlay-motion[data-instant="group"]) {
+    @transition(opacity, 0ms, "linear")
+    @transition(scale-x, 0ms, "linear")
+    @transition(scale-y, 0ms, "linear")
+}
