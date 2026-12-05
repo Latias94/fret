@@ -80,12 +80,12 @@
     export radius.pill: Int = 999
     export font.ui: String = "Inter Variable, Inter, Noto Sans, system-ui, sans-serif"
     export font.mono: String = "JetBrains Mono, ui-monospace, monospace"
-    export font.size-2xs: Int = 11
-    export font.size-xs: Int = 12
-    export font.size-sm: Int = 13
-    export font.size-md: Int = 14
-    export font.size-lg: Int = 16
-    export font.size-xl: Int = 18
-    export font.size-2xl: Int = 20
-    export font.size-3xl: Int = 24
+    export font.size-2xs: Length = 0.6875rem
+    export font.size-xs: Length = 0.75rem
+    export font.size-sm: Length = 0.8125rem
+    export font.size-md: Length = 0.875rem
+    export font.size-lg: Length = 1rem
+    export font.size-xl: Length = 1.125rem
+    export font.size-2xl: Length = 1.25rem
+    export font.size-3xl: Length = 1.5rem
 }
