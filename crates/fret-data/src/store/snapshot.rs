@@ -94,7 +94,7 @@ impl DataStore {
     }
 
     fn snapshot_origin(&self, path: PathId, slot: &PathState) -> Option<SnapshotOrigin> {
-        if slot.secret.is_some()
+        if self.is_diagnostic_redacted(path)
             || slot.computed.is_some()
             || self.state.projection_parent(path).is_some()
         {

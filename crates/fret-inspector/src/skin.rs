@@ -4,7 +4,7 @@ use fret_core::{EditMode, EditPhase, NodeId, TreeId, UiAction, UiTree, value::Ve
 use fret_data::{
     BlueprintError, DataStore, FieldKind, PathId, PathOrigin, UiValue, ValueKey,
     patch::{CustomTagSpec, MountedBlueprint},
-    schema::PartSpec,
+    schema::{FieldDescriptor, PartSpec, TagDescriptor, TypeDescriptor},
     store::StoreId,
 };
 use smol_str::{SmolStr, format_smolstr};
@@ -16,11 +16,69 @@ use crate::{
     WriteRejection, collections::payload_kind, inspector::EditOrigin,
 };
 
-const TAG: &str = "reflection_inspector";
+pub(crate) const TAG: &str = "reflection_inspector";
 const PARTS: &[PartSpec] = &[
     PartSpec::required("filter").with_max_count(1),
     PartSpec::required("sections").with_max_count(1),
 ];
+const TAG_SPEC: CustomTagSpec = CustomTagSpec::new(TAG, &[])
+    .with_parts(PARTS)
+    .with_authoring_descriptor(descriptor);
+
+fn descriptor() -> TagDescriptor {
+    let mut descriptor =
+        TAG_SPEC.descriptor("fret-inspector", 1, "fret-inspector.reflection_inspector");
+    let required = [("id", "RowKey"), ("role", "String"), ("label", "String")];
+    let optional = [
+        ("kind", "String"),
+        ("path", "String"),
+        ("depth", "Int"),
+        ("state", "String"),
+        ("value", "Value"),
+        ("color_value", "Color"),
+        ("vec2_value", "Vec2"),
+        ("vec3_value", "Vec3"),
+        ("vec4_value", "Vec4"),
+        ("count", "Int"),
+        ("editor", "String"),
+        ("optional", "Bool"),
+        ("present", "Bool"),
+        ("presence_state", "String"),
+        ("keyframe", "String"),
+        ("override", "String"),
+        ("read_only", "Bool"),
+        ("driven", "Bool"),
+        ("read_only_reason", "String"),
+        ("reason", "String"),
+        ("error_code", "String"),
+        ("error", "String"),
+        ("list_item", "Bool"),
+        ("widget", "String"),
+        ("options", "List<String>"),
+        ("unit", "String"),
+        ("tooltip", "String"),
+        ("precision", "Int"),
+        ("step", "Number"),
+        ("expanded", "Bool"),
+    ];
+    descriptor.types.push(TypeDescriptor {
+        id: "InspectorFieldRow".into(),
+        codec: "record".into(),
+        fields: required
+            .into_iter()
+            .map(|field| (field, true))
+            .chain(optional.into_iter().map(|field| (field, false)))
+            .map(|((key, kind), required)| FieldDescriptor {
+                key: key.into(),
+                kind: kind.into(),
+                nullable: !required,
+                required,
+                writable: matches!(key, "value" | "editor"),
+            })
+            .collect(),
+    });
+    descriptor
+}
 
 /// The authored attachment and the mount-local `query` and `rows` ports. A skin supplies its
 /// own template, field controls, layout, and labels. See the crate README for the row schema.
@@ -41,7 +99,7 @@ pub struct InspectorParts {
 pub enum InspectorSkinError {
     #[error("the inspector attachment belongs to a different mount, tree, or data store")]
     ForeignMount,
-    #[error("the inspector skin must expose a writable local `{0}` port")]
+    #[error("the inspector skin must expose a valid `{0}` port")]
     Port(&'static str),
     #[error("the inspector skin must expose a `{0}` part")]
     Part(&'static str),
@@ -75,8 +133,8 @@ struct RowRoute {
 }
 
 impl InspectorParts {
-    /// Register with the `.fret` compiler alongside any controls used in the skin.
-    pub const TAG_SPEC: CustomTagSpec = CustomTagSpec::new(TAG, &[]).with_parts(PARTS);
+    /// Registers the inspector's editable `InspectorFieldRow` model and required parts.
+    pub const TAG_SPEC: CustomTagSpec = TAG_SPEC;
 
     pub fn attach(
         tree: &UiTree,
@@ -87,6 +145,7 @@ impl InspectorParts {
         if mount.tree_id() != tree.id()
             || !mount.is_live_node(root)
             || mount.tag(root) != Some(TAG)
+            || mount.has_controller_output(root, "rows")
             || tree.kind(root).is_none()
         {
             return Err(InspectorSkinError::ForeignMount);
@@ -359,6 +418,7 @@ impl InspectorParts {
             || mount.tree_id() != tree.id()
             || !mount.is_live_node(self.root)
             || mount.tag(self.root) != Some(TAG)
+            || mount.has_controller_output(self.root, "rows")
         {
             return false;
         }
@@ -413,11 +473,11 @@ impl InspectorParts {
     }
 }
 
-fn within(tree: &UiTree, root: NodeId, node: NodeId) -> bool {
+pub(crate) fn within(tree: &UiTree, root: NodeId, node: NodeId) -> bool {
     std::iter::successors(Some(node), |node| tree.parent(*node)).any(|node| node == root)
 }
 
-fn find_part(
+pub(crate) fn find_part(
     tree: &UiTree,
     mount: &MountedBlueprint,
     root: NodeId,
@@ -467,12 +527,12 @@ struct Projection<'a> {
 }
 
 impl Projection<'_> {
-    fn row<const N: usize>(
+    fn row(
         &mut self,
         id: SmolStr,
         path: &str,
         row: RowAddress,
-        data: [(&str, UiValue); N],
+        data: impl IntoIterator<Item = (&'static str, UiValue)>,
     ) {
         let generation = self.controller.row_generation(path);
         let id = format_smolstr!("{}/{}/{id}", generation.0, generation.1);
@@ -514,6 +574,18 @@ impl Projection<'_> {
             field.draft.as_ref()
         };
         let value = display_value(&field.value, draft);
+        let count = match &value {
+            UiValue::List(items) => i64::try_from(items.len()).ok(),
+            UiValue::Object(items) => i64::try_from(items.len()).ok(),
+            _ => None,
+        };
+        let typed_value = match value {
+            UiValue::Color(_) => Some(("color_value", value.clone())),
+            UiValue::Vec2(_) => Some(("vec2_value", value.clone())),
+            UiValue::Vec3(_) => Some(("vec3_value", value.clone())),
+            UiValue::Vec4(_) => Some(("vec4_value", value.clone())),
+            _ => None,
+        };
         let (code, message) = issue(field.draft.as_ref().and_then(|draft| draft.issue.as_ref()));
         self.row(
             format_smolstr!("field/{path}"),
@@ -530,7 +602,14 @@ impl Projection<'_> {
                 ("label", label.into()),
                 ("depth", depth.into()),
                 ("state", state(&field.value, |_| "same").into()),
-                ("value", value.clone()),
+                (
+                    "value",
+                    if is_wire_value(&value) {
+                        value.clone()
+                    } else {
+                        UiValue::Null
+                    },
+                ),
                 ("editor", display_text(&value)),
                 ("optional", field.presence.is_some().into()),
                 (
@@ -586,10 +665,20 @@ impl Projection<'_> {
                         .map_or(UiValue::Null, |n| i64::from(n).into()),
                 ),
                 ("step", field.meta.step.map_or(UiValue::Null, Into::into)),
-            ],
+            ]
+            .into_iter()
+            .chain(typed_value)
+            .chain(count.map(|count| ("count", UiValue::I64(count)))),
         );
         for channel in &field.channels {
-            let value = display_value(&channel.value, channel.draft.as_ref());
+            // An absent optional vector has no editable components.
+            let consensus = match (&channel.value, &field.presence) {
+                (Consensus::Unavailable(_), _) | (_, None | Some(Consensus::Same(true))) => {
+                    &channel.value
+                }
+                _ => &Consensus::Unavailable(crate::ReasonId("channel.unavailable".into())),
+            };
+            let value = display_value(consensus, channel.draft.as_ref());
             let (code, message) = issue(
                 channel
                     .draft
@@ -609,10 +698,10 @@ impl Projection<'_> {
                     ("path", path.into()),
                     ("label", channel.label.into()),
                     ("depth", (depth + 1).into()),
-                    ("state", state(&channel.value, |_| "same").into()),
+                    ("state", state(consensus, |_| "same").into()),
                     ("value", value.clone()),
                     ("editor", display_text(&value)),
-                    ("reason", reason(&channel.value)),
+                    ("reason", reason(consensus)),
                     ("read_only", field.read_only.into()),
                     ("error_code", code),
                     ("error", message),
@@ -679,6 +768,7 @@ fn reason<T>(value: &Consensus<T>) -> UiValue {
 fn state<T>(value: &Consensus<T>, same: impl FnOnce(&T) -> &'static str) -> &'static str {
     match value {
         Consensus::Same(value) => same(value),
+        Consensus::SameNull => "same",
         Consensus::Mixed => "mixed",
         Consensus::Unavailable(_) => "unavailable",
     }
@@ -692,6 +782,20 @@ fn display_value(value: &Consensus<UiValue>, draft: Option<&FieldDraft>) -> UiVa
         }
         (Consensus::Same(value), None) => value.clone(),
         _ => UiValue::Null,
+    }
+}
+
+fn is_wire_value(value: &UiValue) -> bool {
+    match value {
+        UiValue::Null | UiValue::Bool(_) | UiValue::I64(_) | UiValue::U64(_) | UiValue::Str(_) => {
+            true
+        }
+        UiValue::F64(value) => value.is_finite(),
+        UiValue::List(items) => items.iter().all(is_wire_value),
+        UiValue::Object(items) => items
+            .iter()
+            .all(|(key, value)| key != "$u64" && is_wire_value(value)),
+        _ => false,
     }
 }
 

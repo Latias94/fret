@@ -8,6 +8,7 @@ mod overlays;
 mod perf;
 mod skin;
 mod views;
+mod why_not;
 
 use std::{
     fmt,
@@ -36,12 +37,14 @@ pub use observe::{FrameCounters, Invalidation};
 pub use overlays::{BatchTrace, OverlayDescriptor, OverlayKind, OverlayToggles};
 pub use perf::{FrameTiming, PerfHistory, StageTiming, TimingDevice, TimingSeries, TimingStage};
 pub use skin::{DevToolsParts, DevToolsSkin};
+pub use why_not::{InputDiagnostic, LayoutBlame, LayoutIssue};
 
 use elements::{ElementRows, Elements, is_subject};
 use observe::{Observed, Observer, ObserverSlot};
 use overlays::Overlays;
 use skin::Panel;
 use views::StoreView;
+use why_not::InputTrace;
 
 /// Built-in neutral action names for authored controls in the diagnostic skin.
 pub mod actions {
@@ -71,6 +74,7 @@ pub enum DevToolsView {
     Elements,
     Cascade,
     Store,
+    /// Host event history and the core input Why-Not inspector.
     Events,
     Perf,
 }
@@ -117,7 +121,7 @@ pub enum DevToolsError {
     AlreadyOpen,
     #[error("devtools is closed")]
     Closed,
-    #[error("devtools is already observing this tree")]
+    #[error("devtools is already observing this surface")]
     ObserverInUse,
     #[error("devtools belongs to a different tree or store")]
     ForeignOwner,
@@ -195,7 +199,7 @@ impl DevTools {
             return Err(DevToolsError::AlreadyOpen);
         }
         tree.kind(surface).ok_or(TreeError::MissingNode)?;
-        let slot = ObserverSlot::reserve(tree.id()).ok_or(DevToolsError::ObserverInUse)?;
+        let slot = ObserverSlot::reserve(tree.id(), surface).ok_or(DevToolsError::ObserverInUse)?;
         let (panel, rows) = mount_skin(tree, store, panel_parent, skin)?;
         let origin = SurfaceOrigin {
             tree: tree.id(),
@@ -216,6 +220,7 @@ impl DevTools {
             elements: Elements::default(),
             overlays: Overlays::default(),
             events: EventTap::new(origin, store.id(), self.event_capacity),
+            input_trace: InputTrace::default(),
             event_filter: EventFilter::All,
             perf: PerfHistory::new(self.timing_capacity),
             store_view: StoreView::default(),
@@ -250,6 +255,8 @@ impl DevTools {
         session.panel = panel;
         session.rows = rows;
         session.store_view = StoreView::default();
+        session.events.routing_trace = None;
+        session.update_input_trace(tree);
         Ok(())
     }
 
@@ -266,6 +273,7 @@ impl DevTools {
         };
         session.check_owner(tree, store)?;
         session.clear_preview(tree, store, mounts)?;
+        session.events.routing_trace = None;
         session.sample = None;
         session.observer.restore(tree);
         session.rows.unmount(tree, store)?;
@@ -360,7 +368,9 @@ impl DevTools {
                     .inspect_hit_test(surface, point)
                     .filter(|&node| is_subject(tree, surface, node));
                 session.select(tree, store, mounts, hit)?;
-                session.set_view(tree, store, DevToolsView::Elements);
+                if session.view != DevToolsView::Events {
+                    session.set_view(tree, store, DevToolsView::Elements);
+                }
                 session.set_picking(tree, store, false)?;
                 self.picked_pointers
                     .push((tree.surface_origin(surface), store.id(), id));
@@ -409,6 +419,27 @@ impl DevTools {
 
     pub fn event_log(&self) -> Option<&EventTap> {
         Some(&self.session.as_ref()?.events)
+    }
+
+    /// Returns the inspected surface's routing history in dispatch order after [`Self::sync`].
+    pub fn input_diagnostics<'a>(
+        &'a self,
+        tree: &'a UiTree,
+    ) -> impl DoubleEndedIterator<Item = InputDiagnostic<'a>> {
+        self.session
+            .as_ref()
+            .filter(|session| {
+                session.input_view_visible()
+                    && session.tree == tree.id()
+                    && tree.is_available(session.panel.mount.root())
+            })
+            .into_iter()
+            .flat_map(|session| session.input_trace.diagnostics(tree))
+    }
+
+    /// Reads layout blame for the currently picked node on the inspected surface.
+    pub fn layout_blame(&self, tree: &UiTree) -> Option<LayoutBlame> {
+        self.session.as_ref()?.layout_blame(tree)
     }
 
     pub fn perf_tap(&mut self) -> Option<&mut PerfHistory> {
@@ -610,7 +641,15 @@ impl DevTools {
             DevToolsView::Elements => session.project_elements(tree, store, mounts)?,
             DevToolsView::Cascade => session.project_cascade(tree, store, mounts),
             DevToolsView::Store => session.project_store(store, tree),
-            DevToolsView::Events => views::events(&session.events, session.event_filter, store),
+            DevToolsView::Events => {
+                session.update_input_trace(tree);
+                if let Some(subscription) = &session.events.routing_trace {
+                    session
+                        .input_trace
+                        .collect(subscription, self.event_capacity);
+                }
+                views::events(session, tree, store)
+            }
             DevToolsView::Perf => views::perf(
                 &session.perf,
                 session.observed().and_then(|observed| observed.counters),
@@ -742,7 +781,10 @@ impl DevTools {
             Some(actions::APPLY_DRAFT) if session.view == DevToolsView::Store => {
                 session.apply_draft(store, payload.as_ref())
             }
-            Some(actions::PAUSE_EVENTS) => session.events.set_paused(!session.events.is_paused()),
+            Some(actions::PAUSE_EVENTS) => {
+                session.events.set_paused(!session.events.is_paused());
+                session.update_input_trace(tree);
+            }
             Some(actions::FILTER_EVENTS) => {
                 if let Some(filter) = EventFilter::named(text) {
                     session.event_filter = filter;
@@ -771,6 +813,7 @@ struct Session {
     elements: Elements,
     overlays: Overlays,
     events: EventTap,
+    input_trace: InputTrace,
     event_filter: EventFilter,
     perf: PerfHistory,
     store_view: StoreView,
@@ -789,6 +832,28 @@ struct Preview {
 }
 
 impl Session {
+    fn input_view_visible(&self) -> bool {
+        self.view == DevToolsView::Events && !self.picking
+    }
+
+    fn update_input_trace(&mut self, tree: &mut UiTree) {
+        let enabled = self.input_view_visible() && !self.events.is_paused();
+        if !enabled {
+            self.events.routing_trace = None;
+        } else if self.events.routing_trace.is_none() {
+            self.events.routing_trace =
+                Some(tree.subscribe_routing_trace(self.surface, self.panel.mount.root()));
+        }
+    }
+
+    fn layout_blame(&self, tree: &UiTree) -> Option<LayoutBlame> {
+        let selected = self.selected?;
+        if self.tree != tree.id() || !is_subject(tree, self.surface, selected) {
+            return None;
+        }
+        LayoutBlame::inspect(tree, selected)
+    }
+
     fn observed(&self) -> Option<MutexGuard<'_, Observed>> {
         Some(
             self.sample
@@ -851,6 +916,7 @@ impl Session {
             return Ok(());
         }
         self.picking = picking;
+        self.update_input_trace(tree);
         if let Some(mut observed) = self.observed() {
             observed.paused = picking;
             if picking {
@@ -872,6 +938,10 @@ impl Session {
     fn set_view(&mut self, tree: &mut UiTree, store: &mut DataStore, view: DevToolsView) {
         if self.view != view {
             self.view = view;
+            self.update_input_trace(tree);
+            if view != DevToolsView::Events {
+                self.input_trace = InputTrace::default();
+            }
             self.panel.set_view(tree, store, view);
         }
     }
@@ -1030,36 +1100,52 @@ mod tests {
     #[test]
     fn numeric_details_churn_does_not_invalidate_the_inspected_hierarchy() {
         let source = r#"
+            @fret(1)
+
             template Panel {
-                state view "elements"
-                state elements #null type=any
-                state element_query ""
-                state cascade #null type=any
-                state store_model #null type=any
-                state store_query ""
-                state store_draft ""
-                state events #null type=any
-                state perf #null type=any
+                state view: String = "elements"
+                state elements: Value = null
+                state element_query: String = ""
+                state cascade: Value = null
+                state store_model: Value = null
+                state store_query: String = ""
+                state store_draft: String = ""
+                state events: Value = null
+                state perf: Value = null
                 devtools_panel {
-                    box part=elements {
-                        host_slot id=rows part=element-rows scroll-axis=vertical width=180 height=80
-                        box part=accessibility-details {
-                            if "{elements.accessibility.numeric != null}" { box id=numeric; }
+                    box @part(elements) {
+                        host_slot &rows @part(element-rows) {
+                            key: "rows"
+                            scroll-axis: "vertical"
+                            width: 180px
+                            height: 80px
+                        }
+                        box @part(accessibility-details) {
+                            if (elements.accessibility.numeric != null) {
+                                box &numeric { key: "numeric" }
+                            }
                         }
                     }
-                    box part=cascade
-                    box part=store
-                    box part=events
-                    box part=perf { box part=perf-plot; }
+                    box @part(cascade)
+                    box @part(store)
+                    box @part(events)
+                    box @part(perf) {
+                        box @part(perf-plot)
+                    }
                 }
             }
             template Row {
-                state label ""
-                state depth 0
-                state branch #false
-                state expanded #false
-                state selected #false
-                devtools_element height=20 { text "{label}" part=item; }
+                state label: String = ""
+                state depth: Int = 0
+                state branch: Bool = false
+                state expanded: Bool = false
+                state selected: Bool = false
+                devtools_element {
+                    height: 20px
+                    text @part(item) {
+                        value: label
+                    }
+                }
             }
         "#;
         let module = parse_blueprint(source)

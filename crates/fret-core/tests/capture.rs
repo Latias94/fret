@@ -30,6 +30,46 @@ fn actions(tree: &mut UiTree) -> Vec<(NodeId, ActionId)> {
 }
 
 #[test]
+fn window_blur_releases_pointer_lock_and_capture_and_clears_modifiers() {
+    use fret_core::input::PointerCapture;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let owner = child(&mut tree, root, Rect::new(0.0, 0.0, 40.0, 40.0));
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    tree.set_click_action(owner, Some(ActionId(22)));
+    tree.set_input_modifiers(Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Default::default()
+    });
+    assert!(tree.capture_pointer(PointerCapture {
+        id: pointer,
+        button,
+        target: owner,
+        pointer_lock: true,
+        cancel_on_escape: true,
+    }));
+    let response = tree.dispatch(root, InputEvent::WindowFocus(false), Default::default());
+    assert_eq!(response.pointer_lock, Some(false));
+    assert!(tree.pointer_capture(pointer).is_none());
+    assert_eq!(tree.input_modifiers(), Modifiers::default());
+    assert!(!tree.window_has_focus(root));
+    let _ = tree.dispatch(root, InputEvent::WindowFocus(true), Default::default());
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Up(button).at(pointer, [10.0, 10.0]),
+        Default::default(),
+    );
+    assert!(tree.pending_actions().is_empty());
+    for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
+        let _ = tree.dispatch(root, phase.at(pointer, [10.0, 10.0]), Default::default());
+    }
+    assert_eq!(actions(&mut tree), [(owner, ActionId(22))]);
+}
+
+#[test]
 fn capture_runs_outer_first_then_intercepts_pointer_key_and_wheel_before_the_target() {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -359,6 +399,45 @@ fn one_pixel_divider_has_a_six_pixel_hit_band_with_identical_layout_and_paint() 
     );
     assert_eq!(tree.bounds(divider), Some(bounds));
     assert_eq!(list.commands(), original);
+}
+
+#[test]
+fn overlapping_hit_slop_uses_nearest_bounds_and_breaks_ties_in_paint_order() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 60.0, 20.0))
+        .unwrap();
+    let left = child(&mut tree, root, Rect::new(10.0, 0.0, 10.0, 20.0));
+    let right = child(&mut tree, root, Rect::new(30.0, 0.0, 10.0, 20.0));
+    for node in [left, right] {
+        tree.node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.hit_slop = EdgeInsets::all(Length::Px(14.0)))
+            .unwrap();
+    }
+    for (x, winner) in [(18.0, left), (23.0, left), (25.0, right), (28.0, right)] {
+        assert_eq!(tree.hit_test(root, [x, 10.0]), Some(winner));
+    }
+    assert_eq!(
+        tree.hit_test_with(root, [23.0, 10.0], Some(&|id, _| id != left)),
+        Some(right)
+    );
+
+    tree.set_click_action(left, Some(ActionId(12)));
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        let response = tree.dispatch(
+            root,
+            phase.at(PointerId::Mouse, [23.0, 10.0]),
+            Default::default(),
+        );
+        assert_eq!(response.target, Some(left));
+    }
+    assert_eq!(actions(&mut tree), [(left, ActionId(12))]);
 }
 
 #[test]

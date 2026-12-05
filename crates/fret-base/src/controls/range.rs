@@ -1884,8 +1884,12 @@ impl BaseRuntime {
             .as_ref()
             .is_some_and(|overlay| overlay.fading(tree.reduced_motion()))
         {
-            self.timed.insert(id);
-            tree.request_anim_frame(control.root);
+            if self.timed.insert(tree, id, control.root) {
+                tree.request_anim_frame(control.root);
+            } else if let Some(overlay) = &mut range.overlay {
+                overlay.idle.fill(SCROLL_HIDDEN);
+                range.sync(tree, control.root, &control.parts, value);
+            }
         } else {
             self.timed.remove(&id);
         }

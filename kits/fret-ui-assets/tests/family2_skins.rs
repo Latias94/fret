@@ -68,11 +68,11 @@ enum Kind {
 impl Kind {
     fn parts(self, official: bool) -> (&'static str, &'static str) {
         match (self, official) {
-            (Self::Listbox, _) => ("custom-list", "custom-list"),
-            (Self::Select, true) => ("select-trigger", "select-trigger"),
-            (Self::Combobox, true) => ("combobox-trigger", "combobox-search"),
-            (Self::Autocomplete, true) => ("autocomplete-input", "autocomplete-input"),
-            (Self::Palette, true) => ("command-palette-trigger", "command-palette-search"),
+            (Self::Listbox, _) => ("custom_list", "custom_list"),
+            (Self::Select, true) => ("select_trigger", "select_trigger"),
+            (Self::Combobox, true) => ("combobox_trigger", "combobox_search"),
+            (Self::Autocomplete, true) => ("autocomplete_input", "autocomplete_input"),
+            (Self::Palette, true) => ("command_palette_trigger", "command_palette_search"),
             (Self::StudioPalette, true) => ("palette-open", "palette-query"),
             (Self::Select, false) => ("launcher", "launcher"),
             (Self::Palette | Self::StudioPalette, false) => ("launcher", "search"),
@@ -82,80 +82,198 @@ impl Kind {
 
     fn source(self, official: bool) -> String {
         if official && !matches!(self, Self::Listbox) {
-            let (package, template, params) = match self {
-                Self::Select => ("app", "Select", "items=\"{options}\" value=\"{selected}\""),
+            let (package, module, template, params) = match self {
+                Self::Select => (
+                    "app",
+                    "select",
+                    "Select",
+                    "options: options, value <=> selected",
+                ),
                 Self::Combobox => (
                     "app",
+                    "combobox",
                     "Combobox",
-                    "items=\"{options}\" value=\"{selected}\"",
+                    "items: options, value <=> selected",
                 ),
                 Self::Autocomplete => (
                     "app",
+                    "combobox",
                     "Autocomplete",
-                    "items=\"{options}\" value=\"{selected}\"",
+                    "items: options, value <=> selected",
                 ),
-                Self::Palette => ("app", "CommandPalette", ""),
+                Self::Palette => ("app", "command_palette", "CommandPalette", ""),
                 Self::StudioPalette => (
                     "studio",
+                    "command_palette",
                     "CommandPalette",
-                    "open=#false query=\"{query}\" commands=#null on_open=#null on_close=#null on_select=#null on_submit=#null",
+                    "open: false, query <=> query",
                 ),
                 Self::Listbox => unreachable!(),
             };
+            let options = if matches!(self, Self::Select) {
+                r#"extern options: List<ChoiceItem> = "options""#
+            } else if matches!(self, Self::Combobox | Self::Autocomplete) {
+                r#"import "@fret-ui/app/components/select.fret"
+                extern options: List<ChoiceItem> = "options""#
+            } else {
+                ""
+            };
             return format!(
                 r#"
-                import "@fret-ui/{package}/index.fret" as=official
+                @fret(1)
+
+                import "@fret-ui/{package}/components/{module}.fret"
                 import "@fret-ui/{package}/themes/dark.fret"
+                {options}
                 template Main {{
-                    state selected: string = ""
-                    state query: string = ""
-                    box flex-direction=column width="100%" height="100%" {{
-                        use official::{template} id=widget {params}
-                        button "After" id=after height=24;
+                    state selected: String = ""
+                    state query: String = ""
+                    box {{
+                        flex-direction: "column"
+                        width: 100%
+                        height: 100%
+                        {template} &widget({params})
+                        button &after {{
+                            key: "after"
+                            value: "After"
+                            height: 24px
+                        }}
                     }}
                 }}
-            "#
+                "#
             );
         }
         let rows = r#"
-            text "Aster" id=first part=option height=24;
-            text "Birch" id=blocked part=option disabled=#true height=24;
-            text "Cedar" id=last part=option height=24;
+        text &first @part(option) {
+            key: "first"
+            value: "Aster"
+            height: 24px
+        }
+        text &blocked @part(option) {
+            key: "blocked"
+            value: "Birch"
+            disabled: true
+            height: 24px
+        }
+        text &last @part(option) {
+            key: "last"
+            value: "Cedar"
+            height: 24px
+        }
         "#;
-        let input = r#"text_input id=search part=input height=24 width=140;"#;
-        let trigger = r#"box id=launcher part=trigger height=24 width=140;"#;
+        let input = r#"
+        text_input &search @part(input) {
+            key: "search"
+            height: 24px
+            width: 140px
+        }
+        "#;
+        let trigger = r#"
+        box &launcher @part(trigger) {
+            key: "launcher"
+            height: 24px
+            width: 140px
+        }
+        "#;
         let control = match self {
             Self::Listbox if official => format!(
-                "listbox id=custom-list {{ box part=content flex-direction=column {{ {rows} }} }}"
+                r#"
+                listbox &custom_list {{
+                    key: "custom_list"
+                    box @part(content) {{
+                        flex-direction: "column"
+                        {rows}
+                    }}
+                }}
+                "#
             ),
-            Self::Listbox => format!("listbox id=custom-list flex-direction=column {{ {rows} }}"),
+            Self::Listbox => format!(
+                r#"
+            listbox &custom_list {{
+                key: "custom_list"
+                flex-direction: "column"
+                {rows}
+            }}
+            "#
+            ),
             Self::Select => format!(
-                "select {{ {trigger} box part=content flex-direction=column {{ {rows} }} }}"
+                r#"
+                select {{
+                    {trigger}
+                    box @part(content) {{
+                        flex-direction: "column"
+                        {rows}
+                    }}
+                }}
+                "#
             ),
             Self::Combobox => format!(
-                "combobox {{ {input} box part=content flex-direction=column {{ {rows} }} }}"
+                r#"
+                combobox {{
+                    {input}
+                    box @part(content) {{
+                        flex-direction: "column"
+                        {rows}
+                    }}
+                }}
+                "#
             ),
             Self::Autocomplete => format!(
-                "autocomplete {{ {input} box part=content flex-direction=column {{ {rows} }} }}"
+                r#"
+                autocomplete {{
+                    {input}
+                    box @part(content) {{
+                        flex-direction: "column"
+                        {rows}
+                    }}
+                }}
+                "#
             ),
             Self::Palette | Self::StudioPalette => format!(
                 r#"
-                command_palette {{ {trigger} box part=content flex-direction=column {{
-                    {input}
-                    box part=results flex-direction=column {{
-                        text "" part=option height=24;
-                        text "" part=option height=24;
-                        text "" part=option height=24;
+                command_palette {{
+                    {trigger}
+                    box @part(content) {{
+                        flex-direction: "column"
+                        {input}
+                        box @part(results) {{
+                            flex-direction: "column"
+                            text @part(option) {{
+                                value: ""
+                                height: 24px
+                            }}
+                            text @part(option) {{
+                                value: ""
+                                height: 24px
+                            }}
+                            text @part(option) {{
+                                value: ""
+                                height: 24px
+                            }}
+                        }}
                     }}
-                }} }}
-            "#
+                }}
+                "#
             ),
         };
         format!(
-            r#"template Main {{ box width="100%" height="100%" flex-direction=column {{
-            {control}
-            button "After" id=after height=24;
-        }} }}"#
+            r#"
+            @fret(1)
+
+            template Main {{
+                box {{
+                    width: 100%
+                    height: 100%
+                    flex-direction: "column"
+                    {control}
+                    button &after {{
+                        key: "after"
+                        value: "After"
+                        height: 24px
+                    }}
+                }}
+            }}
+            "#
         )
     }
 }
@@ -319,7 +437,10 @@ fn replay(
                 .as_deref(),
             Some("Aster")
         );
-        assert!(ui.take_output().actions.is_empty());
+        assert!(
+            ui.take_output().actions.is_empty(),
+            "opening emitted a host action for {kind:?} official={official}"
+        );
     }
     for operation in operations {
         match operation {

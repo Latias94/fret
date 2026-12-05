@@ -250,7 +250,12 @@ impl UiTree {
     ) -> Option<TransformSpace> {
         let mut path: SmallVec<[NodeId; 16]> = self.ancestors(id).collect();
         let mut parent = None;
-        let mut world = TransformSpace::IDENTITY;
+        let mut world = path
+            .last()
+            .and_then(|&root| self.portal_parent(root))
+            .map_or(Some(TransformSpace::IDENTITY), |panel| {
+                self.world_space(panel)
+            })?;
         while let Some(node) = path.pop() {
             if let Some(parent) = parent {
                 world = self.child_space(parent, world);
@@ -398,6 +403,20 @@ impl UiTree {
         }
         let mut origin = None;
         let mut world = TransformSpace::IDENTITY;
+        if let Some(&root) = path.last()
+            && let Some((space, panel)) = self.portal_space(root)
+        {
+            let surface = self.layer_surface(root)?;
+            clip = clip.intersection(self.placement_viewport(surface)?)?;
+            if let Some(panel) = panel {
+                let contour = panel.resolve(self.space_snap(root, space));
+                clip = clip.intersection(space.contour_bounds(contour)?)?;
+                if !intersects(contour, space) {
+                    return None;
+                }
+            }
+            world = space;
+        }
         while let Some(node) = path.pop() {
             let bounds = match origin {
                 Some(origin) => self.local_bounds(node)?.translated(origin),
@@ -407,7 +426,7 @@ impl UiTree {
                 world = world.compose(local);
             }
             if !except(node) {
-                if let Some(authored) = self.styles.clip_paths.get(node) {
+                if let Some(authored) = self.styles.box_clip_path(node) {
                     let polygon = authored.resolve(bounds)?;
                     let contour = polygon.contour();
                     clip = clip.intersection(world.contour_bounds(contour)?)?;

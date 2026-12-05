@@ -1,49 +1,80 @@
-layer "studio-components" {
-    style ".studio-status-bar" {
-        width "100%"
-        height $density.status
-        flex-shrink 0
-        align-items center
-        gap $space.lg
-        padding-start $space.lg
-        padding-end $space.lg
-        border-top-width 1
-        border-color $border.subtle
-        bg $surface.frame
+@fret(1)
+
+layer components {
+    style (.studio-status-bar) {
+        width: 100%
+        height: $(density.status)
+        flex-shrink: 0
+        align-items: "center"
+        gap: $(space.lg)
+        padding-start: $(space.lg)
+        padding-end: $(space.lg)
+        border-top-width: 1
+        border-color: $(border.subtle)
+        bg: $(surface.frame)
     }
-    style ".studio-status-label" {
-        width 0
-        min-width 0
-        flex-grow 1
-        font-family $font.ui
-        font-size $font.size-sm
-        color $text.secondary
-        text-box-trim "cap-alphabetic"
-        wrap #false
-        text-overflow ellipsis
+    style (.studio-status-indicator) {
+        bg: $(text.muted)
+        [tone=success] { bg: $(status.success) }
+        [tone=warning] { bg: $(status.warning) }
+        [tone=danger] { bg: $(status.danger) }
+        [tone=info] { bg: $(status.info) }
     }
-    style ".studio-status-metric" {
-        flex-shrink 0
-        font-family $font.mono
-        font-size $font.size-sm
-        color $text.muted
-        text-box-trim "cap-alphabetic"
-        font-variant-numeric tabular
-        text-direction ltr
-        wrap #false
+    style (.studio-status-label) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        color: $(text.secondary)
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+        text-overflow: "ellipsis"
+    }
+    style (.studio-status-metric) {
+        flex-shrink: 0
+        font-family: $(font.mono)
+        font-size: $(font.size-sm)
+        color: $(text.muted)
+        text-box-trim: "cap-alphabetic"
+        font-variant-numeric: "tabular"
+        text-direction: "ltr"
+        wrap: false
     }
 }
+export enum StatusTone { neutral, info, success, warning, danger }
 
-export template "StatusBar" {
-    param label "Ready"
-    param metric ""
-    param tone "neutral"
+@style-facts {
+    tone: StatusTone
+}
 
-    box id=status-bar part=status class=studio-status-bar role=status aria-label="{label}" ...rest {
-        box id=indicator part=indicator width=6 height=6 flex-shrink=0 radius=$radius.pill pointer-filter=ignore-tree \
-            bg="{tone == 'success' ? $status.success : tone == 'warning' ? $status.warning : tone == 'danger' ? $status.danger : tone == 'info' ? $status.info : $text.muted}"
-        text id=label part=label class=studio-status-label value="{label}"
-        text id=metric part=metric class=studio-status-metric value="{metric}"
-        slot trailing id=slot-trailing
+export template StatusBar {
+    param label: String = "Ready"
+    param metric: String = ""
+    param tone: StatusTone = neutral
+    forward root: Props<Layout, Paint, A11y>
+    row &status_bar @part(status) ...root {
+        class: "studio-status-bar"
+        role: "status"
+        aria-label: label
+        box &indicator export @part(indicator) @fact(tone, tone) {
+            key: "indicator"
+            class: "studio-status-indicator"
+            width: 6px
+            height: 6px
+            flex-shrink: 0
+            radius: $(radius.pill)
+            pointer-filter: "ignore-tree"
+            }
+        text &label export @part(label) {
+            key: "label"
+            class: "studio-status-label"
+            value: label
+        }
+        text &metric export @part(metric) {
+            class: "studio-status-metric"
+            value: metric
+        }
+        slot trailing
     }
 }

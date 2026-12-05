@@ -1,5 +1,5 @@
 use fret_core::{
-    AttrChannel, FocusMode, NodeId, PseudoState, TreeId, UiTree,
+    AttrChannel, FocusMode, FocusOnPointer, NodeId, PseudoState, TreeId, UiTree,
     input::ControlKeys,
     semantics::{ControlSemantics, Orientation, SemanticsActions},
 };
@@ -129,16 +129,44 @@ impl ControlProjector {
         true
     }
 
+    /// Sets the pointer-only focus policy for an owned control root or part.
+    pub fn configure_focus_on_pointer(
+        &self,
+        tree: &mut UiTree,
+        parts: &MountedParts,
+        node: NodeId,
+        policy: FocusOnPointer,
+    ) -> bool {
+        if self.tree != tree.id() || !parts.owns(tree, node) {
+            return false;
+        }
+        tree.set_focus_on_pointer(node, policy);
+        true
+    }
+
+    pub(crate) fn project_description(
+        &self,
+        tree: &mut UiTree,
+        description: NodeId,
+        anchor: Option<NodeId>,
+    ) {
+        if self.tree == tree.id() {
+            tree.set_control_description_anchor(description, anchor);
+        }
+    }
+
     pub(crate) fn clear(&self, tree: &mut UiTree, node: NodeId) {
         if self.tree != tree.id() {
             return;
         }
+        tree.set_control_description_anchor(node, None);
         tree.set_control_semantics(node, None);
         tree.set_control_hidden(node, false);
         tree.clear_state_attr_channel(node, self.channel);
         tree.set_control_activation(node, false);
         tree.set_control_keys(node, ControlKeys::empty());
         tree.set_control_focus_mode(node, None);
+        tree.set_focus_on_pointer(node, FocusOnPointer::Default);
     }
 }
 

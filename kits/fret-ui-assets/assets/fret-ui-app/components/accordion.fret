@@ -1,98 +1,179 @@
-style ".app-accordion" { width "100%"; min-width 0; flex-direction column; }
+@fret(1)
 
-style ".app-accordion-section" {
-    flex-direction column
-    border-bottom-width 1
-    border-color $border.subtle
+export struct AccordionItem {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+    content: String = ""
 }
 
-style ".app-accordion-toggle" {
-    width "100%"
-    min-height $control.height
-    min-width 0
-    padding-start $space.sm
-    padding-end $space.sm
-    align-items center
-    justify-content space-between
-    gap $space.md
-    radius $radius.sm
-    cursor pointer
-    transition bg "80ms" ease-out
+style (.app-accordion) {
+    width: 100%
+    min-width: 0px
+    flex-direction: "column"
 }
-style ".app-accordion-toggle:hover:not(:disabled)" { bg $surface.hover; }
-style ".app-accordion-toggle:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
-style ".app-accordion-toggle:focus-visible" { ring-color $border.focus; ring-width 2; ring-offset 1; }
-style ".app-accordion-toggle:disabled" { cursor auto; }
-
-style ".app-accordion-title" {
-    min-width 0
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-    font-weight 500
-    text-box-trim "cap-alphabetic"
-    text-overflow ellipsis
-    wrap #false
+style (.app-accordion-section) {
+    flex-direction: "column"
+    border-bottom-width: 1
+    border-color: $(border.subtle)
 }
-style ".app-accordion-title:disabled" { color $text.disabled; }
-style ".app-accordion-icon" {
-    width 16
-    height 16
-    flex-shrink 0
-    color $text.muted
-    pointer-filter ignore-tree
-    transition rotation "120ms" ease-in-out
+style (.app-accordion-toggle) {
+    width: 100%
+    min-height: $(control.height)
+    min-width: 0px
+    padding-start: $(space.sm)
+    padding-end: $(space.sm)
+    align-items: "center"
+    justify-content: "space-between"
+    gap: $(space.md)
+    radius: $(radius.sm)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease-out")
 }
-style ".app-accordion-icon:disabled" { color $text.disabled; }
-style ".app-accordion-icon[data-visual-open]" { rotation 3.1415927; }
-style ".app-accordion-body" { flex-direction column; gap $space.xs; padding $space.sm; }
-style ".app-accordion-copy" { color $text.secondary; font-family $font.ui; font-size $font.size-md; }
-
+style (.app-accordion-toggle:hover:not(:disabled)) {
+    bg: $(surface.hover)
+}
+style (.app-accordion-toggle:active:not(:disabled)) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-accordion-toggle:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.app-accordion-toggle:disabled) {
+    cursor: "auto"
+}
+style (.app-accordion-title) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    font-weight: 500
+    text-box-trim: "cap-alphabetic"
+    text-overflow: "ellipsis"
+    wrap: false
+}
+style (.app-accordion-title:disabled) {
+    color: $(text.disabled)
+}
+style (.app-accordion-icon) {
+    width: 16px
+    height: 16px
+    flex-shrink: 0
+    color: $(text.muted)
+    pointer-filter: "ignore-tree"
+}
+style (.app-accordion-icon:disabled) {
+    color: $(text.disabled)
+}
+style (.app-accordion-expanded) {
+    opacity: 0
+}
+style (.app-accordion-expanded[data-visual-open]) {
+    opacity: 1
+}
+style (.app-accordion-collapsed[data-visual-open]) {
+    opacity: 0
+}
+style (.app-accordion-body) {
+    flex-direction: "column"
+    gap: $(space.xs)
+    padding: $(space.sm)
+}
+style (.app-accordion-copy) {
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+}
 template AppAccordionFrame {
-    param expanded
-    param on_toggle
-    param reveal_duration
-    param heading_level
-
-    if "{expanded != false || on_toggle != null}" id=controlled-accordion {
-        accordion id=accordion-sections part=root class=app-accordion value="{expanded == false ? null : expanded}" on-change="{on_toggle}" \
-            heading-level="{heading_level}" reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" ...rest {
-            slot default id=slot-frame
-        }
-    }
-    else id=local-accordion {
-        accordion id=accordion-sections part=root class=app-accordion \
-            heading-level="{heading_level}" reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" ...rest {
-            slot default id=slot-frame
-        }
+    param expanded: Value
+    event toggle(Value?)
+    param reveal_duration: Int
+    param multiple: Bool
+    param collapsible: Bool
+    param heading_level: Int
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    accordion &accordion_sections @part(root) ...root {
+        key: "accordion_sections"
+        class: "app-accordion"
+        value: expanded == false ? null : expanded
+        on change(selection) => emit self::toggle(selection)
+        heading-level: heading_level
+        multiple: multiple
+        collapsible: collapsible
+        reveal-duration: ($(env.reduced-motion) == true) ? 0 : reveal_duration
+        slot default
     }
 }
-
-// Use default-value for local selection, bind:value for two-way selection, or
-// pass expanded and handle on_toggle with the proposed selection value.
+// The toggle event reports a key in single mode and a list of keys in multiple mode.
 export template Accordion {
-    param items
-    param expanded #false
-    param on_toggle #null
-    param reveal_duration 160
-    param heading_level 3
-
-    if "{has_slot('sections') || (len(items) ?? 0) > 0}" id=with-sections {
-        use AppAccordionFrame expanded="{expanded}" on_toggle="{on_toggle}" reveal_duration="{reveal_duration}" heading_level="{heading_level}" ...rest {
-            slot default id=slot-accordion {
-                slot sections id=slot-sections {
-                    for item=section in="{items}" key=id id=sections {
-                        box id=accordion-section part=section class=app-accordion-section {
-                            box id=accordion-heading part=heading {
-                                box id=accordion-toggle part=trigger class=app-accordion-toggle item-key="{section.id}" \
-                                    labelled-by="#accordion-title" disabled="{section.disabled == true}" {
-                                    text id=accordion-title part=title class=app-accordion-title value="{section.label}" pointer-filter=ignore-tree
-                                    icon "m6 9 6 6 6-6" id=accordion-mark part=indicator stroke-width=2 class=app-accordion-icon visual-from="#accordion-toggle open"
+    param items: List<AccordionItem>
+    param expanded: Value = false
+    event toggle(Value?)
+    param reveal_duration: Int = 160
+    param multiple: Bool = false
+    param collapsible: Bool = true
+    param heading_level: Int = 3
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    if (has_slot("sections") ||(len(items) ?? 0) > 0) {
+        AppAccordionFrame(
+            expanded: expanded,
+            multiple: multiple,
+            collapsible: collapsible,
+            reveal_duration: reveal_duration,
+            heading_level: heading_level,
+        ) ...root {
+            on toggle(selection) => emit self::toggle(selection)
+            slot default {
+                slot sections {
+                    for section in (items) key (section.id) {
+                        box &accordion_section @part(section) {
+                            class: "app-accordion-section"
+                            box &accordion_heading @part(heading) {
+                                box &accordion_toggle @part(trigger) {
+                                    key: "accordion_toggle"
+                                    class: "app-accordion-toggle"
+                                    item-key: section.id
+                                    labelled-by: "#accordion_title"
+                                    disabled: section.disabled == true
+                                    text &accordion_title @part(title) {
+                                        key: "accordion_title"
+                                        class: "app-accordion-title"
+                                        value: section.label
+                                        pointer-filter: "ignore-tree"
+                                    }
+                                    box &accordion_mark @part(indicator) {
+                                        key: "accordion_mark"
+                                        width: 16px
+                                        height: 16px
+                                        flex-shrink: 0
+                                        pointer-filter: "ignore-tree"
+                                        icon &accordion_glyph @visual-from(&accordion_toggle, open) {
+                                            key: "accordion_glyph"
+                                            path: "m6 9 6 6 6-6"
+                                            stroke-width: 2
+                                            class: "app-accordion-icon app-accordion-collapsed"
+                                        }
+                                        icon @visual-from(&accordion_toggle, open) {
+                                            position: "absolute"
+                                            inset-start: 0px
+                                            inset-top: 0px
+                                            path: "m6 15 6-6 6 6"
+                                            stroke-width: 2
+                                            class: "app-accordion-icon app-accordion-expanded"
+                                        }
+                                    }
                                 }
                             }
-                            box id=accordion-body part=content item-key="{section.id}" class=app-accordion-body {
-                                slot content id=slot-content section="{section}" {
-                                    text id=accordion-content class=app-accordion-copy value="{section.content}"
+                            box &accordion_body @part(content) {
+                                item-key: section.id
+                                class: "app-accordion-body"
+                                slot content(section: section) {
+                                    text &accordion_content {
+                                        class: "app-accordion-copy"
+                                        value: section.content
+                                    }
                                 }
                             }
                         }
@@ -100,24 +181,60 @@ export template Accordion {
                 }
             }
         }
+    } else {
+        box ...root {
+            display: "none"
+        }
     }
 }
-
 export template Collapsible {
-    param label "Details"
-    param open required=#true
-    param reveal_duration 160
-
-    collapsible id=collapsible part=root class=app-accordion bind:open="{open}" \
-        reveal-duration="{$env.reduced-motion ? 0 : reveal_duration}" ...rest {
-        slot trigger id=slot-trigger merge-props=#true part=trigger class=app-accordion-toggle aria-label="{label}" {
-            box id=collapsible-toggle part=trigger class=app-accordion-toggle aria-label="{label}" {
-                text id=collapsible-title class=app-accordion-title value="{label}" pointer-filter=ignore-tree
-                icon "m6 9 6 6 6-6" id=collapsible-mark stroke-width=2 class=app-accordion-icon visual-from="#collapsible-toggle open"
+    param label: String = "Details"
+    param inout open: Bool
+    param reveal_duration: Int = 160
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    collapsible &collapsible @part(root) ...root {
+        class: "app-accordion"
+        open <=>? open
+        reveal-duration: ($(env.reduced-motion) == true) ? 0 : reveal_duration
+        box &trigger_anchor_1 @part(trigger) {
+            key: "collapsible_toggle"
+            class: "app-accordion-toggle"
+            aria-label: label
+            slot trigger {
+                box &collapsible_toggle {
+                    class: "app-accordion-toggle"
+                    aria-label: label
+                    text &collapsible_title {
+                        class: "app-accordion-title"
+                        value: label
+                        pointer-filter: "ignore-tree"
+                    }
+                    box &collapsible_mark {
+                        width: 16px
+                        height: 16px
+                        flex-shrink: 0
+                        pointer-filter: "ignore-tree"
+                        icon @visual-from(&trigger_anchor_1, open) {
+                            path: "m6 9 6 6 6-6"
+                            stroke-width: 2
+                            class: "app-accordion-icon app-accordion-collapsed"
+                        }
+                        icon @visual-from(&trigger_anchor_1, open) {
+                            position: "absolute"
+                            inset-start: 0px
+                            inset-top: 0px
+                            path: "m6 15 6-6 6 6"
+                            stroke-width: 2
+                            class: "app-accordion-icon app-accordion-expanded"
+                        }
+                    }
+                }
             }
         }
-        box id=collapsible-body part=content class=app-accordion-body {
-            slot default id=slot-content
+        box &collapsible_body @part(content) {
+            key: "collapsible_body"
+            class: "app-accordion-body"
+            slot default
         }
     }
 }

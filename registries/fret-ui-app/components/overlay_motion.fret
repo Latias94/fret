@@ -1,45 +1,58 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "components" {
-    export style ".app-overlay-surface" {
-        flex-direction column
-        gap $space.md
-        bg $surface.overlay
-        background-clip $surface.clip
-        border-width 1
-        border-color $border.default
-        radius $radius.lg
-        box-shadow $shadow.overlay-recipe
-    }
-
-    export style ".app-overlay-title" {
-        min-width 0
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-xl
-        font-weight 600
-        overflow-wrap anywhere
-    }
-
-    export style ".app-overlay-description" {
-        min-width 0
-        color $text.secondary
-        font-family $font.ui
-        font-size $font.size-md
-        overflow-wrap anywhere
-    }
-
-    export style ".app-overlay-motion" {
-        opacity 1
-        scale-x 1
-        scale-y 1
-        transition opacity "120ms" ease-in-out
-        transition scale-x "120ms" ease-in-out
-        transition scale-y "120ms" ease-in-out
-    }
-
-    export style ".app-overlay-motion:starting" { opacity 0; scale-x 0.97; scale-y 0.97; }
-    export style ".app-overlay-motion:ending" { opacity 0; scale-x 0.97; scale-y 0.97; }
-    // Base retains closed content. Its projected state supplies the next entrance's start values.
-    export style ".app-overlay-motion[data-state='closed']" { opacity 0; scale-x 0.97; scale-y 0.97; }
+// An attached overlay borrows its trigger's geometry and needs no in-flow box.
+export style (.app-attached-overlay) {
+    position: "absolute"
+    width: 0px
+    height: 0px
+    pointer-filter: "ignore-self"
+}
+export style (.app-overlay-surface) {
+    flex-direction: "column"
+    gap: $(space.md)
+    bg: $(surface.overlay)
+    background-clip: $(surface.clip)
+    border-width: 1
+    border-color: $(border.default)
+    radius: $(radius.lg)
+    box-shadow: $(shadow.overlay-recipe)
+}
+export style (.app-overlay-title) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-xl)
+    font-weight: 600
+    overflow-wrap: "anywhere"
+}
+export style (.app-overlay-description) {
+    min-width: 0px
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    overflow-wrap: "anywhere"
+}
+export style (.app-overlay-motion) {
+    opacity: 1
+    scale-x: 1
+    scale-y: 1
+    @transition(opacity, 120.0ms, "ease-in-out")
+    @transition(scale-x, 120.0ms, "ease-in-out")
+    @transition(scale-y, 120.0ms, "ease-in-out")
+}
+export style (.app-overlay-motion:starting) {
+    opacity: 0
+    scale-x: 0.97
+    scale-y: 0.97
+}
+export style (.app-overlay-motion:ending) {
+    opacity: 0
+    scale-x: 0.97
+    scale-y: 0.97
+}
+// Base retains closed content. Its projected state supplies the next entrance's start values.
+export style (.app-overlay-motion[data-state="closed"]) {
+    opacity: 0
+    scale-x: 0.97
+    scale-y: 0.97
 }

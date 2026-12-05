@@ -1,85 +1,232 @@
-import "property_row.fret"
+@fret(1)
 
-layer studio-asset-reference {
-    style ".studio-reference-panel" {
-        width 280; max-width "{--available-width ?? 280}"; padding $space.sm; gap $space.sm;
-        flex-direction column; bg $surface.overlay; border-width 1; border-color $border.control; radius $radius.lg;
-        shadow-color $shadow.overlay; shadow-blur 12; shadow-offset-y 5;
+action editor_preview_asset_dismissed() = "editor.preview_asset_dismissed"
+action editor_preview_asset_open() = "editor.preview_asset_open"
+action fret_asset_clear() = "fret.asset.clear"
+action fret_asset_pick() = "fret.asset.pick"
+import "property_row.fret"
+layer components {
+    style (.studio-reference-panel) {
+        width: 280px
+        max-width: --available - width ?? 280
+        padding: $(space.sm)
+        gap: $(space.sm)
+        flex-direction: "column"
+        bg: $(surface.overlay)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.lg)
+        shadow-color: $(shadow.overlay)
+        shadow-blur: 12
+        shadow-offset-y: 5
     }
-    style ".studio-reference-line" { width "100%"; min-width 0; align-items center; gap $space.sm; }
-    style ".studio-reference-options" {
-        width 244; max-width "{--available-width ?? 244}"; min-width 0; flex-direction column;
-        bg $surface.overlay; border-width 1; border-color $border.control; radius $radius.sm;
+    style (.studio-reference-line) {
+        width: 100%
+        min-width: 0px
+        align-items: "center"
+        gap: $(space.sm)
     }
-    style ".studio-reference-result" {
-        width "100%"; min-width 0; height $density.row; flex-shrink 0; padding-x $space.sm; align-items center;
-        color $text.primary; font-family $font.ui; font-size $font.size-sm; text-box-trim "cap-alphabetic";
-        vertical-align center; text-overflow ellipsis; wrap #false;
+    style (.studio-reference-options) {
+        width: 244px
+        max-width: --available - width ?? 244
+        min-width: 0px
+        flex-direction: "column"
+        bg: $(surface.overlay)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
     }
-    style ".studio-reference-result:hover" { bg $surface.hover; }
-    style ".studio-reference-result:selected" { bg $accent.subtle; }
-    style ".studio-reference-result[data-active='true']" { ring-width 1; ring-offset -1; ring-color $border.focus; }
-    style ".studio-reference-message" { padding $space.sm; color $text.muted; font-family $font.ui; font-size $font.size-sm; }
-    style ".studio-reference-error" { padding $space.sm; color $status.danger; font-family $font.ui; font-size $font.size-sm; }
+    style (.studio-reference-result) {
+        width: 100%
+        min-width: 0px
+        height: $(density.row)
+        flex-shrink: 0
+        padding-x: $(space.sm)
+        align-items: "center"
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        vertical-align: "center"
+        text-overflow: "ellipsis"
+        wrap: false
+    }
+    style (.studio-reference-result:hover) {
+        bg: $(surface.hover)
+    }
+    style (.studio-reference-result:selected) {
+        bg: $(accent.subtle)
+    }
+    style (.studio-reference-result[data-active="true"]) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    style (.studio-reference-message) {
+        min-width: 0px
+        wrap: false
+        text-overflow: "ellipsis"
+        padding: $(space.sm)
+        color: $(text.muted)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+    }
+    style (.studio-reference-error) {
+        padding: $(space.sm)
+        color: $(status.danger)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+    }
+}
+export struct PreviewAsset {
+    id: RowKey
+    name: String
+    asset_type: String
+    reference: String
+    label: String
+}
+
+export struct PreviewInventory {
+    reference: String
+    label: String
+    status: "empty" | "resolved" | "missing" | "incompatible"
+    can_clear: Bool
+    options: List<PreviewAsset>
 }
 
 export template PreviewInspector {
-    state inventory #null
-    state open #false
-    state feedback ""
-
-    asset_picker id=preview-inspector model="{inventory}" width="100%" min-width=0 flex-direction=column {
-        use PropertyRow label="Preview Mesh" {
+    state inventory: PreviewInventory? = null
+    state open: Bool = false
+    state feedback: String = ""
+    asset_picker &preview_inspector {
+        key: "preview-inspector"
+        model: inventory
+        width: 100%
+        min-width: 0px
+        flex-direction: "column"
+        PropertyRow(label: "Preview Mesh") {
             slot control {
-                box width="100%" min-width=0 {
-                    button id=asset-field part=drop-target class=studio-property-picker class:empty="{inventory.status == 'empty'}" \
-                        aria-label="Preview Mesh" aria-expanded="{open}" on-click=editor.preview_asset_open {
-                        text id=reference class=studio-property-choice value="{inventory.status == 'empty' ? 'Choose mesh…' : inventory.label}" pointer-filter=ignore-tree
+                box {
+                    width: 100%
+                    min-width: 0px
+                    button &asset_field @part(drop-target) @class(
+                        empty,
+                        inventory.status == "empty"
+                    ) {
+                        class: "studio-property-picker"
+                        aria-label: "Preview Mesh"
+                        aria-expanded: open
+                        on click => emit editor_preview_asset_open()
+                        text &reference {
+                            class: "studio-property-choice"
+                            value: inventory.status == "empty" ? "Choose mesh…" : inventory.label
+                            pointer-filter: "ignore-tree"
+                        }
                     }
-                    box id=asset-picker-panel class=studio-reference-panel role=dialog aria-label="Choose a mesh" \
-                        layer=popover anchor="#asset-field" placement=below-start placement-size="fit-available-main fit-available-cross" \
-                        bind:open="{open}" dismiss-on-escape=#true dismiss-on-backdrop=#true on-dismiss=editor.preview_asset_dismissed {
-                        box class=studio-reference-line {
-                            combobox id=asset-picker-combobox part=search value="" on-change=fret.asset.pick width=0 min-width=0 flex-grow=1 {
-                                text_input id=asset-picker-search part=input class=studio-inspector-input width="100%" min-width=0 \
-                                    aria-label="Search meshes" placeholder="Search meshes…" autofocus=#true
-                                box id=asset-picker-suggestions part=content class=studio-reference-options {
-                                    for item=asset in="{inventory.options}" key=id {
-                                        text part=option class=studio-reference-result item-key="{asset.id}" aria-label="{asset.label}" value="{asset.name}"
+                    box &asset_picker_panel @anchor-to(&asset_field) {
+                        key: "asset-picker-panel"
+                        class: "studio-reference-panel"
+                        role: "dialog"
+                        aria-label: "Choose a mesh"
+                        layer: "popover"
+                        placement: "below-start"
+                        placement-size: "fit-available-main fit-available-cross"
+                        open: open
+                        dismiss-on-escape: true
+                        dismiss-on-backdrop: true
+                        on dismiss => emit editor_preview_asset_dismissed()
+                        box {
+                            class: "studio-reference-line"
+                            combobox &asset_picker_combobox @part(search) {
+                                value: ""
+                                on change => emit fret_asset_pick()
+                                width: 0px
+                                min-width: 0px
+                                flex-grow: 1
+                                text_input &asset_picker_search @part(input) {
+                                    class: "studio-inspector-input"
+                                    width: 100%
+                                    min-width: 0px
+                                    aria-label: "Search meshes"
+                                    placeholder: "Search meshes…"
+                                    autofocus: true
+                                }
+                                box &asset_picker_suggestions @part(content) {
+                                    class: "studio-reference-options"
+                                    for asset in (inventory.options) key (asset.id) {
+                                        text @part(option) {
+                                            class: "studio-reference-result"
+                                            item-key: asset.id
+                                            aria-label: asset.label
+                                            value: asset.name
+                                        }
                                     }
                                 }
                             }
-                            button id=asset-picker-clear part=clear class=studio-property-action label="×" aria-label="Clear mesh" \
-                                tooltip="Clear mesh" disabled="{!inventory.can_clear}" on-click=fret.asset.clear
+                            button &asset_picker_clear @part(clear) {
+                                class: "studio-property-action"
+                                label: "×"
+                                aria-label: "Clear mesh"
+                                tooltip: "Clear mesh"
+                                disabled: !(inventory.can_clear ?? false)
+                                on click => emit fret_asset_clear()
+                            }
                         }
-                        if "{len(inventory.options) == 0}" id=no-meshes {
-                            text "No matching meshes" class=studio-reference-message
+                        if (len(inventory.options) == 0) {
+                            text {
+                                value: "No matching meshes"
+                                class: "studio-reference-message"
+                            }
                         }
-                        tree_view id=asset-picker-results part=results width="100%" height=88 row-height=$density.row aria-label="Matching meshes" {
-                            scroll_view id=asset-picker-viewport width="100%" height="100%" min-height=0 focusable=#false scroll-axis=vertical overscroll-behavior=contain {
-                                host_slot id=asset-picker-rows part=content width="100%" flex-direction=column
+                        tree_view &asset_picker_results @part(results) {
+                            key: "asset_picker_results"
+                            width: 100%
+                            height: 88px
+                            row-height: $(density.row)
+                            aria-label: "Matching meshes"
+                            scroll_view &asset_picker_viewport {
+                                width: 100%
+                                height: 100%
+                                min-height: 0px
+                                focusable: false
+                                scroll-axis: "vertical"
+                                overscroll-behavior: "contain"
+                                host_slot &asset_picker_rows @part(content) {
+                                    key: "asset-picker-rows"
+                                    width: 100%
+                                    flex-direction: "column"
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        use PropertyRow label="Source Mesh" read_only=#true {
+        PropertyRow(label: "Source Mesh", read_only: true) {
             slot control {
-                text "Built-in" id=preview-source-mesh class=studio-property-readonly color=$text.disabled
+                text &preview_source_mesh {
+                    value: "Built-in"
+                    class: "studio-property-readonly"
+                    color: $(text.disabled)
+                }
             }
         }
-        if "{feedback != ''}" id=asset-error {
-            text id=asset-picker-feedback class=studio-reference-error value="{feedback}"
+        if (feedback != "") {
+            text &asset_picker_feedback {
+                class: "studio-reference-error"
+                value: feedback
+            }
         }
     }
 }
-
 export template PreviewAssetRow {
-    state row_key ""
-    state label ""
-
-    box id=asset-picker-row part=item class=studio-reference-result {
-        text class=studio-property-readonly value="{label}" pointer-filter=ignore-tree
+    state row_key: String = ""
+    state label: String = ""
+    box &asset_picker_row @part(item) {
+        class: "studio-reference-result"
+        text {
+            class: "studio-property-readonly"
+            value: label
+            pointer-filter: "ignore-tree"
+        }
     }
 }

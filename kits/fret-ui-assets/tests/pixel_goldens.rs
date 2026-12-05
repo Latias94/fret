@@ -75,16 +75,46 @@ fn bounds(ui: &FretTester, key: &str) -> Rect {
 #[test]
 fn cpu_rtl_grid() {
     let mut ui = fixture(
-        r##"
+        r#"
+        @fret(1)
+
         template Scene {
-            box width=172 height=90 bg="#1b1f36" padding=6 direction=rtl display=grid gap=4 grid-template-columns="36px 1fr 28px" grid-template-rows="24px 1fr" {
-                box id=first grid-column=1 grid-row=1 bg="#73b8ff"
-                box id=last grid-column=3 grid-row=1 bg="#ffb759"
-                box id=span grid-column="1 / span 2" grid-row=2 bg="#60c393"
-                box grid-column=3 grid-row=2 bg="#de7c91"
+            box {
+                width: 172px
+                height: 90px
+                bg: #1b1f36
+                padding: 6px
+                direction: "rtl"
+                display: "grid"
+                gap: 4px
+                grid-template-columns: "36px 1fr 28px"
+                grid-template-rows: "24px 1fr"
+                box &first {
+                    key: "first"
+                    grid-column: 1
+                    grid-row: 1
+                    bg: #73b8ff
+                }
+                box &last {
+                    key: "last"
+                    grid-column: 3
+                    grid-row: 1
+                    bg: #ffb759
+                }
+                box &span {
+                    key: "span"
+                    grid-column: "1 / span 2"
+                    grid-row: 2
+                    bg: #60c393
+                }
+                box {
+                    grid-column: 3
+                    grid-row: 2
+                    bg: #de7c91
+                }
             }
         }
-    "##,
+        "#,
         [172, 90],
         1.0,
         "ar",
@@ -98,17 +128,40 @@ fn cpu_rtl_grid() {
 #[test]
 fn cpu_nested_percentages_and_intrinsic_text() {
     let mut ui = fixture(
-        r##"
+        r#"
+        @fret(1)
+
         template Scene {
-            box width=192 height=106 bg="#151c2f" align-items=start padding=8 {
-                box id=outer width="75%" padding=8 bg="#28516b" align-items=start {
-                    box id=inner width="60%" padding=4 bg="#539fa2" align-items=start {
-                        text id=title text="{heading}" font-family="Inter" font-size=14 color="#111b2b"
+            box {
+                width: 192px
+                height: 106px
+                bg: #151c2f
+                align-items: "start"
+                padding: 8px
+                box &outer {
+                    key: "outer"
+                    width: 75%
+                    padding: 8px
+                    bg: #28516b
+                    align-items: "start"
+                    box &inner {
+                        key: "inner"
+                        width: 60%
+                        padding: 4px
+                        bg: #539fa2
+                        align-items: "start"
+                        text &title {
+                            key: "title"
+                            text: heading
+                            font-family: "Inter"
+                            font-size: 14px
+                            color: #111b2b
+                        }
                     }
                 }
             }
         }
-    "##,
+        "#,
         [192, 106],
         1.25,
         "en-US",
@@ -124,15 +177,44 @@ fn cpu_nested_percentages_and_intrinsic_text() {
 #[test]
 fn cpu_mixed_font_baselines() {
     let mut ui = fixture(
-        r##"
+        r#"
+        @fret(1)
+
         template Scene {
-            box width=176 height=72 bg="#1b1e2b" flex-direction=row align-items=baseline gap=7 padding=8 {
-                text "Aa" id=sans font-family="Inter" font-size=32 color="#f7af80" bg="#34243c"
-                text "001" id=mono font-family="JetBrains Mono" font-size=18 color="#94dfb8" bg="#16434d"
-                text "Hz" font-family="Inter" font-size=12 color="#c2ddfa" bg="#32456c"
+            box {
+                width: 176px
+                height: 72px
+                bg: #1b1e2b
+                flex-direction: "row"
+                align-items: "baseline"
+                gap: 7px
+                padding: 8px
+                text &sans {
+                    key: "sans"
+                    value: "Aa"
+                    font-family: "Inter"
+                    font-size: 32px
+                    color: #f7af80
+                    bg: #34243c
+                }
+                text &mono {
+                    key: "mono"
+                    value: "001"
+                    font-family: "JetBrains Mono"
+                    font-size: 18px
+                    color: #94dfb8
+                    bg: #16434d
+                }
+                text {
+                    value: "Hz"
+                    font-family: "Inter"
+                    font-size: 12px
+                    color: #c2ddfa
+                    bg: #32456c
+                }
             }
         }
-    "##,
+        "#,
         [176, 72],
         1.0,
         "en-US",
@@ -164,13 +246,28 @@ fn cpu_chinese_and_vietnamese_line_breaks() {
         ),
     ] {
         let source = format!(
-            r##"
+            r#"
+            @fret(1)
+
             template Scene {{
-                box width=142 height=106 gap=6 padding=8 bg="#1b2c3e" align-items=start {{
-                    text "{text}" id=paragraph width=94 font-family="{family}" font-size=17 bg="#354b61" color="#fff2ce"
+                box {{
+                    width: 142px
+                    height: 106px
+                    gap: 6px
+                    padding: 8px
+                    bg: #1b2c3e
+                    align-items: "start"
+                    text &paragraph {{
+                        value: "{text}"
+                        width: 94px
+                        font-family: "{family}"
+                        font-size: 17px
+                        bg: #354b61
+                        color: #fff2ce
+                    }}
                 }}
             }}
-        "##
+            "#
         );
         let mut ui = fixture(&source, [142, 106], 1.0, locale, Direction::Ltr);
         golden(name, &mut ui);
@@ -190,25 +287,43 @@ fn cpu_chinese_and_vietnamese_line_breaks() {
 #[test]
 fn cpu_theme_and_surface_presentation() {
     let mut ui = fixture(
-        r##"
-        tokens {
-            canvas "#e8edf1"
-            panel "#feffff"
-            ink "#132842"
+        r#"
+        @fret(1)
+
+        @tokens {
+            canvas: #e8edf1
+            panel: #feffff
+            ink: #132842
         }
         theme dark {
-            canvas "#152338"
-            panel "#253e55"
-            ink "#f4e8cc"
+            @tokens {
+                canvas: #152338
+                panel: #253e55
+                ink: #f4e8cc
+            }
         }
         template Scene {
-            box width=148 height=84 padding=8 bg=$canvas {
-                box width=132 height=58 padding=8 radius=8 bg=$panel {
-                    text "Surface" font-family="Inter" font-size=18 color=$ink
+            box {
+                width: 148px
+                height: 84px
+                padding: 8px
+                bg: $(canvas)
+                box {
+                    width: 132px
+                    height: 58px
+                    padding: 8px
+                    radius: 8
+                    bg: $(panel)
+                    text {
+                        value: "Surface"
+                        font-family: "Inter"
+                        font-size: 18px
+                        color: $(ink)
+                    }
                 }
             }
         }
-    "##,
+        "#,
         [148, 84],
         1.25,
         "en-US",

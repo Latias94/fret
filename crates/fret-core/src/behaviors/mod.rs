@@ -11,7 +11,10 @@ pub use focus::{
     Interaction, NavNeighbors, NavTarget, NavTrap, RovingFocus, SpatialNav,
 };
 pub use focus::{LogicalFocusRestore, LogicalFocusRow};
-pub use layers::{DismissAttempt, DismissReason, Layer, LayerKind, LayerStack, OutsidePressPolicy};
+pub use layers::{
+    DismissAttempt, DismissReason, DomainHit, DomainHitRegistration, Layer, LayerKind, LayerStack,
+    MountTimer, OutsidePressPolicy, PortalClip, PortalHost, PortalModal,
+};
 pub use motion::{
     Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
     KeyframeError, KeyframeTrack, MarkerEvent, MaterialParam, MotionProperty, SpringState,

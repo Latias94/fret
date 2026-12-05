@@ -1,43 +1,100 @@
+@fret(1)
+
 import "cue_profiles.fret"
 
-style ".hud-hotbar" { flex-wrap wrap; gap 4; pointer-filter ignore-self; }
-style ".hud-hotbar-slot" {
-    min-width 64
-    min-height 44
-    padding 8
-    gap 4
-    flex-direction column
-    justify-content center
-    bg "#171c24"
-    border-width 1
-    border-color "#68798a"
-    cursor pointer
+@layer(components)
+
+style (.hud-hotbar) {
+    flex-wrap: "wrap"
+    gap: 4px
+    pointer-filter: "ignore-self"
 }
-style ".hud-hotbar-slot:selected" { bg "#273741"; border-color "#ade8d9"; }
-style ".hud-hotbar-slot:hover" { border-color "#f3f6fa"; }
-style ".hud-hotbar-slot:focus-visible" { ring-color "#ade8d9"; ring-width 2; ring-offset 1; }
-style ".hud-hotbar-slot:disabled" { opacity 0.65; cursor auto; }
-style ".hud-hotbar-label" { font-size 13; color "#f3f6fa"; }
-style ".hud-hotbar-track" { height 3; bg "#394857"; }
-style ".hud-hotbar-cooldown" { width "100%"; height 3; origin-x 0; bg "#ade8d9"; }
+style (.hud-hotbar-slot) {
+    min-width: 64px
+    min-height: 44px
+    padding: 8px
+    gap: 4px
+    flex-direction: "column"
+    justify-content: "center"
+    bg: #171c24
+    border-width: 1
+    border-color: #68798a
+    cursor: "pointer"
+}
+style (.hud-hotbar-slot:selected) {
+    bg: #273741
+    border-color: #ade8d9
+}
+style (.hud-hotbar-slot:hover) {
+    border-color: #f3f6fa
+}
+style (.hud-hotbar-slot:focus-visible) {
+    ring-color: #ade8d9
+    ring-width: 2
+    ring-offset: 1
+}
+style (.hud-hotbar-slot:disabled) {
+    opacity: 0.65
+    cursor: "auto"
+}
+style (.hud-hotbar-label) {
+    font-size: 13px
+    color: #f3f6fa
+}
+style (.hud-hotbar-track) {
+    height: 3px
+    bg: #394857
+}
+style (.hud-hotbar-cooldown) {
+    width: 100%
+    height: 3px
+    origin-x: 0
+    bg: #ade8d9
+}
+
+export struct HotbarSlot {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+    cooldown: Number = 0
+}
 
 export template Hotbar {
-    param slots #null
-    param current #null
-    param label "Hotbar"
-    param on_activate #null
-    param cue #null
-
-    box id=hotbar part=root class=hud-hotbar role=group aria-label="{label}" ...rest {
-        for item=item in="{slots}" key=id id=slots {
-            button id=hotbar-slot part=slot class="hud-hotbar-slot {cue ?? ''}" aria-label="{item.label}" selected="{item.id == current}" \
-                disabled="{item.disabled == true}" on-click="{on_activate}" arg="{item.id}" {
-                slot content id=slot-content item="{item}" {
-                    text id=hotbar-label class=hud-hotbar-label value="{item.label}" pointer-filter=ignore-tree
+    param slots: List<HotbarSlot> = []
+    param current: RowKey? = null
+    param label: String = "Hotbar"
+    param cue: String? = null
+    event activate(RowKey)
+    forward root: Props<Layout, Paint, A11y>
+    row &hotbar ...root export @part(root) {
+        class: "hud-hotbar"
+        role: "group"
+        aria-label: label
+        for item in (slots) key (item.id) {
+            let cooldown = clamp(item.cooldown ?? 0, 0, 1)
+            button &hotbar_slot {
+                class: f"hud-hotbar-slot {cue ?? ""}"
+                aria-label: item.label
+                selected: item.id == current
+                disabled: item.disabled
+                on click => emit self::activate(item.id)
+                slot content(item: item) {
+                    text &hotbar_label {
+                        class: "hud-hotbar-label"
+                        value: item.label
+                        pointer-filter: "ignore-tree"
+                    }
                 }
-                box id=cooldown-track part=cooldown class=hud-hotbar-track role=progressbar aria-label="Cooldown" \
-                    aria-valuenow="{clamp(item.cooldown ?? 0, 0, 1) * 100}" pointer-filter=ignore-tree {
-                    box id=cooldown-fill class=hud-hotbar-cooldown scale-x="{clamp(item.cooldown ?? 0, 0, 1)}"
+                box &cooldown_track {
+                    class: "hud-hotbar-track"
+                    role: "progressbar"
+                    aria-label: "Cooldown"
+                    aria-valuenow: cooldown * 100
+                    pointer-filter: "ignore-tree"
+                    box &cooldown_fill {
+                        class: "hud-hotbar-cooldown"
+                        scale-x: cooldown
+                    }
                 }
             }
         }

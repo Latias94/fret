@@ -1,32 +1,54 @@
-style ".app-separator" {
-    width "100%"
-    flex-shrink 0
-    align-items center
-    gap $space.sm
-    pointer-filter ignore-tree
-}
-style ".app-separator.vertical" { width auto; align-self stretch; flex-direction column; }
-style ".app-separator-line" { height 1; flex-grow 1; bg $border.subtle; }
-style ".app-separator-line.vertical" { width 1; height 0; }
-style ".app-separator-label" {
-    flex-shrink 0
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
-    line-height 20
-}
+@fret(1)
 
+style (.app-separator) {
+    width: 100%
+    flex-shrink: 0
+    align-items: "center"
+    gap: $(space.sm)
+    pointer-filter: "ignore-tree"
+}
+style (.app-separator.vertical) {
+    width: "auto"
+    align-self: "stretch"
+    flex-direction: "column"
+}
+style (.app-separator-line) {
+    height: 1px
+    flex-grow: 1
+    bg: $(border.subtle)
+}
+style (.app-separator-line.vertical) {
+    width: 1px
+    height: 0px
+}
+style (.app-separator-label) {
+    flex-shrink: 0
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 500
+    line-height: 20px
+}
 export template Separator {
-    param orientation: string = "horizontal"
-    param label: string = ""
-
-    box id=separator part=root class=app-separator class:vertical="{orientation == 'vertical'}" \
-        role=separator aria-label="{label == '' ? null : label}" ...rest {
-        box id=separator-start part=line class=app-separator-line class:vertical="{orientation == 'vertical'}"
-        if "{label != ''}" id=label-visible {
-            text id=separator-label part=label class=app-separator-label value="{label}"
-            box id=separator-end part=line class=app-separator-line class:vertical="{orientation == 'vertical'}"
+    param orientation: String = "horizontal"
+    param label: String = ""
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &separator export @part(root) @class(vertical, orientation == "vertical") ...root {
+        key: "separator"
+        class: "app-separator"
+        role: "separator"
+        aria-label: label == "" ? null : label
+        box &separator_start @part(line) @class(vertical, orientation == "vertical") {
+            class: "app-separator-line"
+        }
+        if (label != "") {
+            text &separator_label @part(label) {
+                class: "app-separator-label"
+                value: label
+            }
+            box &separator_end @part(line) @class(vertical, orientation == "vertical") {
+                class: "app-separator-line"
+            }
         }
     }
 }

@@ -23,16 +23,21 @@ fn dropping_the_blueprint_handle_retires_shortcuts_before_tree_cleanup() {
     }
     let unregistered = store.action_interner_mut().intern("editor.unregistered");
     let source = r#"
-        action editor.rename
-        action editor.rename_many
-        action editor.unregistered
-        key-context Outliner {
-            bind "F2" editor.rename
-            bind "F2 F3 F4" editor.rename_many
-            bind "F6" editor.unregistered args=demo
+        @fret(1)
+
+        action editor_rename() = "editor.rename"
+        action editor_rename_many() = "editor.rename_many"
+        action editor_unregistered() = "editor.unregistered"
+        keymap Outliner {
+            @shortcut("F2", editor_rename)
+            @shortcut("F2 F3 F4", editor_rename_many)
+            @shortcut("F6", editor_unregistered)
         }
         template Main {
-            box id=outliner key-context=Outliner focusable=#true
+            box &outliner {
+                key-context: "Outliner"
+                focusable: true
+            }
         }
     "#;
     let mount = mount_blueprint(
@@ -82,8 +87,8 @@ fn dropping_the_blueprint_handle_retires_shortcuts_before_tree_cleanup() {
     assert!(press(&mut tree, 6));
     assert!(
         matches!(tree.drain_actions().next(), Some(fret_core::UiAction::Trigger {
-        action, payload: Some(arg), command_context: Some(_), ..
-    }) if action == unregistered && arg.as_str() == Some("demo"))
+        action, payload: None, command_context: Some(_), ..
+    }) if action == unregistered)
     );
     assert!(tree.commands_mut().remove(unregistered).is_some());
     assert!(!press(&mut tree, 6));
@@ -119,10 +124,25 @@ fn authored_slots_bind_hot_reload_and_retire_with_their_mount() {
     tree.commands_mut()
         .register(CommandDescriptor::new(action, "Inspect"));
     let source = r#"
-        keymap { bind "F2" inspect context=Pane route="hover-then-focus"; }
+        @fret(1)
+
+        action inspect() = "inspect"
+        keymap {
+            @shortcut("F2", inspect, route: "hover-then-focus")
+        }
         template Main {
-            box id=hovered key-context=Pane context-slot:document=#null context-slot:target="{current_target}"
-            box id=focused key-context=Pane focusable=#true context-slot:target=99
+            box &hovered {
+                key-context: "Pane"
+                command-context {
+                    mask document
+                    target: current_target
+                }
+            }
+            box &focused {
+                key-context: "Pane"
+                focusable: true
+                command-context { target: 99 }
+            }
         }
     "#;
     let mut mount = mount_blueprint(
@@ -197,7 +217,7 @@ fn authored_slots_bind_hot_reload_and_retire_with_their_mount() {
         ContextLookup::Found(19)
     );
 
-    let updated = source.replace("context-slot:document=#null ", "");
+    let updated = source.replace("mask document", "");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -223,16 +243,29 @@ fn authored_context_menu_inherits_the_hit_row_over_the_event_anchor() {
     let mut store = DataStore::new();
     let open = store.path("menu_open");
     assert!(store.set(open, UiValue::Bool(false)));
-    let source = r##"
+    let source = r#"
+        @fret(1)
+
+        action show()
         template Main {
-            box id=pane context-slot:document=doc-a on-context-menu=show {
-                box id=row context-slot:target=42
+            box &pane {
+                command-context { document: "doc-a" }
+                on context-menu => emit show()
+                box &row {
+                    command-context { target: 42 }
+                }
             }
-            box id=menu layer=menu open="{menu_open}" anchor="#pane" placement="context-menu" {
-                box id=item context-slot:field=color focusable=#true
+            box &menu @anchor-to(&pane) {
+                layer: "menu"
+                open: menu_open
+                placement: "context-menu"
+                box &item {
+                    command-context { field: "color" }
+                    focusable: true
+                }
             }
         }
-    "##;
+    "#;
     let mut mount = mount_blueprint(
         &mut tree,
         &mut store,
@@ -262,9 +295,11 @@ fn authored_context_menu_inherits_the_hit_row_over_the_event_anchor() {
         )
         .consumed
     );
-    assert!(tree.pending_actions().iter().any(|action| matches!(action,
-        UiAction::Trigger { source, command_context: Some(context), .. }
+    let actions = store.drain_actions(&mut tree);
+    assert!(actions.iter().any(|action| matches!(action,
+        UiAction::Trigger { source, action, command_context: Some(context), .. }
         if *source == pane && context.target() == row
+            && store.action_interner().resolve(*action) == Some("show")
     )));
     assert!(store.set(open, UiValue::Bool(true)));
     mount.flush(&mut tree, &mut store).unwrap();

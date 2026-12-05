@@ -1,2 +1,13 @@
-template Card { param label: string = ""; text "{label}"; }
-template Main { if "false" { use Card lable="typo"; }; }
+@fret(1)
+
+template Card {
+    param label: String = ""
+    text {
+        value: label
+    }
+}
+template Main {
+    if (false) {
+        Card(lable: "typo")
+    }
+}

@@ -157,18 +157,7 @@ impl Story<'_> {
     }
 
     fn catalog_symbol(&self, symbol: &str) -> Option<&str> {
-        let (namespace, local) = symbol_parts(symbol);
-        let story_namespace = self
-            .uri
-            .rel_path()
-            .split_once('/')
-            .map(|(prefix, _)| prefix);
-        self.header.symbols.iter().find_map(|candidate| {
-            let (declared, name) = symbol_parts(candidate);
-            (namespace.is_none_or(|namespace| Some(namespace) == declared.or(story_namespace))
-                && normalized_symbol(name).eq(normalized_symbol(local)))
-            .then_some(candidate.as_str())
-        })
+        catalog_symbol(&self.uri, &self.header, symbol)
     }
 }
 
@@ -178,6 +167,17 @@ pub struct StoryCatalog<'source> {
 }
 
 impl<'source> StoryCatalog<'source> {
+    /// Load only the stories whose catalog headers advertise the requested symbol.
+    pub fn discover_symbol(
+        sources: impl IntoIterator<Item = (AssetUri, &'source str)>,
+        symbol: &str,
+    ) -> Result<Self, StoryCatalogError> {
+        Self::discover(sources.into_iter().filter(|(uri, source)| {
+            parse_story_header(source)
+                .is_ok_and(|header| catalog_symbol(uri, &header, symbol).is_some())
+        }))
+    }
+
     pub fn discover(
         sources: impl IntoIterator<Item = (AssetUri, &'source str)>,
     ) -> Result<Self, StoryCatalogError> {
@@ -222,6 +222,17 @@ impl<'source> StoryCatalog<'source> {
         self.iter()
             .filter(move |story| story.catalog_symbol(symbol).is_some())
     }
+}
+
+fn catalog_symbol<'a>(uri: &AssetUri, header: &'a StoryHeader, symbol: &str) -> Option<&'a str> {
+    let (namespace, local) = symbol_parts(symbol);
+    let story_namespace = uri.rel_path().split_once('/').map(|(prefix, _)| prefix);
+    header.symbols.iter().find_map(|candidate| {
+        let (declared, name) = symbol_parts(candidate);
+        (namespace.is_none_or(|namespace| Some(namespace) == declared.or(story_namespace))
+            && normalized_symbol(name).eq(normalized_symbol(local)))
+        .then_some(candidate.as_str())
+    })
 }
 
 fn symbol_parts(symbol: &str) -> (Option<&str>, &str) {

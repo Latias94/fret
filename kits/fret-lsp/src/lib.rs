@@ -1,9 +1,12 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod assist;
 mod files;
+mod index;
 mod positions;
 mod project;
+mod syntax;
 mod workspace;
 
 use std::{
@@ -15,7 +18,10 @@ use std::{
 };
 
 use fret_tooling::{
-    ByteSpan, format_source, registry_lock::FRET_LOCK_FILE, semantic::CompletionKind,
+    ByteSpan,
+    format::format_edits,
+    registry_lock::FRET_LOCK_FILE,
+    semantic::{CompletionKind, complete, hover_projection},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tower_lsp_server::{
@@ -25,7 +31,8 @@ use tower_lsp_server::{
 };
 
 use crate::{
-    positions::range,
+    assist::{Assist, Candidate, completion_kind},
+    positions::{range, text_edit},
     workspace::{EditCapabilities, Publication, Workspace, lsp_location},
 };
 
@@ -94,6 +101,15 @@ impl Backend {
 impl LanguageServer for Backend {
     #[allow(deprecated)]
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        let manifest = params
+            .initialization_options
+            .as_ref()
+            .and_then(|options| options.get("engineSchemaManifest"))
+            .map(|manifest| {
+                fret_data::schema::EngineSchemaManifest::from_json(&manifest.to_string())
+            })
+            .transpose()
+            .map_err(|error| Error::invalid_params(error.to_string()))?;
         let workspace = params.capabilities.workspace.unwrap_or_default();
         self.watch_files.store(
             workspace
@@ -131,7 +147,7 @@ impl LanguageServer for Backend {
             },
             |folders| folders.into_iter().map(|folder| folder.uri).collect(),
         );
-        self.work(move |workspace| workspace.configure(folders, edit_capabilities))
+        self.work(move |workspace| workspace.configure(folders, edit_capabilities, manifest))
             .await?;
         Ok(InitializeResult {
             offset_encoding: None,
@@ -157,10 +173,13 @@ impl LanguageServer for Backend {
                     file_operations: None,
                 }),
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(["=", "$", "{", ":", "."].map(str::to_owned).into()),
+                    trigger_characters: Some(
+                        ["@", "&", "(", ":", ".", "["].map(str::to_owned).into(),
+                    ),
                     ..CompletionOptions::default()
                 }),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
+                document_symbol_provider: Some(OneOf::Left(true)),
                 definition_provider: Some(OneOf::Left(true)),
                 references_provider: Some(OneOf::Left(true)),
                 rename_provider: Some(OneOf::Right(RenameOptions {
@@ -271,35 +290,54 @@ impl LanguageServer for Backend {
         self.work(move |workspace| {
             let position = &params.text_document_position;
             let (project, uri, source, byte) = workspace.at(position)?;
-            let items = project
-                .index
-                .completions(&uri, byte, &workspace.tags)
+            let index = project.index.semantic(&uri)?;
+            let scope = project.index.scope(&uri, &workspace.catalog);
+            let assist = Assist {
+                index: &project.index,
+                uri: &uri,
+                document: index,
+                catalog: &workspace.catalog,
+                scope: &scope,
+                linked: project.linked(&uri),
+            };
+            let replace = completion_span(source.text(), byte);
+            let (replace, mut candidates) = if let Some(context) = assist.completions(byte, replace)
+            {
+                context
+            } else {
+                let mut candidates =
+                    complete(index, &workspace.catalog, &scope, index.position(byte)?)
+                        .into_iter()
+                        .map(|item| {
+                            let label = if item.kind == CompletionKind::Directive
+                                && source.text()[replace.start..byte].starts_with('@')
+                            {
+                                format!("@{}", item.label)
+                            } else {
+                                item.label
+                            };
+                            Candidate::new(label, completion_kind(item.kind), item.detail)
+                        })
+                        .collect::<Vec<_>>();
+                candidates.extend(assist.general_completions(byte, replace));
+                (replace, candidates)
+            };
+            candidates.sort_by(|left, right| left.label.cmp(&right.label));
+            candidates.dedup_by(|left, right| left.label == right.label);
+            let range = range(source, replace)?;
+            let prefix = &source.text()[replace.start..byte];
+            let items = candidates
                 .into_iter()
-                .filter_map(|item| {
-                    let range = range(source, item.replace)?;
-                    if range.start.line != range.end.line
-                        || position.position < range.start
-                        || position.position > range.end
-                    {
-                        return None;
-                    }
-                    let kind = match item.kind {
-                        CompletionKind::Tag => CompletionItemKind::KEYWORD,
-                        CompletionKind::Property => CompletionItemKind::PROPERTY,
-                        CompletionKind::Value => CompletionItemKind::VALUE,
-                        CompletionKind::Template => CompletionItemKind::CLASS,
-                        CompletionKind::Variable => CompletionItemKind::VARIABLE,
-                        CompletionKind::Slot => CompletionItemKind::FIELD,
-                    };
-                    Some(CompletionItem {
-                        label: item.label.clone(),
-                        kind: Some(kind),
-                        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-                            range,
-                            new_text: item.label,
-                        })),
-                        ..CompletionItem::default()
-                    })
+                .filter(|item| item.label.starts_with(prefix))
+                .map(|item| CompletionItem {
+                    label: item.label.clone(),
+                    kind: Some(item.kind),
+                    detail: Some(item.detail),
+                    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                        range,
+                        new_text: format!("{}{}", item.label, item.suffix),
+                    })),
+                    ..CompletionItem::default()
                 })
                 .collect();
             Some(CompletionResponse::Array(items))
@@ -311,16 +349,56 @@ impl LanguageServer for Backend {
         self.work(move |workspace| {
             let (project, uri, source, byte) =
                 workspace.at(&params.text_document_position_params)?;
-            let hover = project
-                .index
-                .hover(&uri, byte, &workspace.schema, &workspace.tags)?;
+            let index = project.index.semantic(&uri)?;
+            let projection = project.index.projection(&uri)?;
+            let scope = project.index.scope(&uri, &workspace.catalog);
+            let assist = Assist {
+                index: &project.index,
+                uri: &uri,
+                document: index,
+                catalog: &workspace.catalog,
+                scope: &scope,
+                linked: project.linked(&uri),
+            };
+            let (span, contents) = if let Some(hover) = assist.hover(byte) {
+                hover
+            } else {
+                let documents = project
+                    .index
+                    .dependencies(&uri)
+                    .iter()
+                    .filter_map(|uri| project.index.projection(uri))
+                    .collect::<Vec<_>>();
+                let hover = hover_projection(
+                    &projection,
+                    &documents,
+                    &workspace.catalog,
+                    &scope,
+                    index.position(byte)?,
+                )?;
+                (hover.span.bytes, hover.contents)
+            };
             Some(Hover {
                 contents: HoverContents::Markup(MarkupContent {
                     kind: MarkupKind::PlainText,
-                    value: hover.text,
+                    value: contents,
                 }),
-                range: range(source, hover.span),
+                range: range(source, span),
             })
+        })
+        .await
+    }
+
+    async fn document_symbol(
+        &self,
+        params: DocumentSymbolParams,
+    ) -> Result<Option<DocumentSymbolResponse>> {
+        self.work(move |workspace| {
+            let (project, uri, source) = workspace.document(&params.text_document.uri)?;
+            let index = project.index.document(&uri)?;
+            Some(DocumentSymbolResponse::Nested(syntax::outline(
+                index, source,
+            )))
         })
         .await
     }
@@ -377,21 +455,31 @@ impl LanguageServer for Backend {
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         self.work(move |workspace| {
             let (_, _, source) = workspace.document(&params.text_document.uri)?;
-            let formatted = format_source(source.text()).ok()?;
-            if formatted == source.text() {
-                return Some(Vec::new());
-            }
-            Some(vec![TextEdit {
-                range: range(
-                    source,
-                    ByteSpan {
-                        start: 0,
-                        end: source.text().len(),
-                    },
-                )?,
-                new_text: formatted,
-            }])
+            format_edits(source.text())
+                .ok()?
+                .iter()
+                .map(|edit| text_edit(source, edit))
+                .collect()
         })
         .await
     }
+}
+
+fn completion_span(source: &str, byte: usize) -> ByteSpan {
+    let name =
+        |character: char| character.is_ascii_alphanumeric() || matches!(character, '_' | '-');
+    let mut start = source[..byte].trim_end_matches(name).len();
+    while let Some(qualified) = source[..start].strip_suffix("::") {
+        start = qualified.trim_end_matches(name).len();
+    }
+    let start = if source[..start].ends_with('@') {
+        start - 1
+    } else {
+        start
+    };
+    let mut end = source.len() - source[byte..].trim_start_matches(name).len();
+    while let Some(qualified) = source[end..].strip_prefix("::") {
+        end = source.len() - qualified.trim_start_matches(name).len();
+    }
+    ByteSpan { start, end }
 }

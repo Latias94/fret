@@ -62,13 +62,13 @@ impl Skin {
     fn source(self, kind: &str, properties: &str) -> String {
         let opener = match kind {
             "select" | "command_palette" => format!(
-                "box id={} part=trigger width=100 height=30 aria-label=Open;",
+                r#"box &{0} @part(trigger) {{ key: "{0}"; width: 100px; height: 30px; aria-label: "Open" }}"#,
                 self.opener
             ),
             _ => String::new(),
         };
         let editor = format!(
-            "text_input id={} part=input height=36 width=130 aria-label=Find;",
+            r#"text_input &{0} @part(input) {{ key: "{0}"; height: 36px; width: 130px; aria-label: "Find" }}"#,
             self.editor
         );
         let outside = if matches!(kind, "combobox" | "autocomplete") {
@@ -87,24 +87,30 @@ impl Skin {
         .enumerate()
         {
             let node = self.rows[index];
-            let disabled = if key == "birch" { "disabled=#true" } else { "" };
+            let disabled = key == "birch";
             let row = if kind == "command_palette" {
                 format!(
-                    r#"box id={node} part=option height=32 {{
-                        text "" part=option-label;
-                        text "" part=shortcut;
-                        text "" part=disabled-reason;
+                    r#"box &{node} @part(option) {{
+                        key: "{node}"
+                        height: 32px
+                        text("") @part(option-label)
+                        text("") @part(shortcut)
+                        text("") @part(disabled-reason)
                     }}"#
                 )
             } else if self.nested {
                 format!(
-                    r#"box id={node} part=option item-key={key} {disabled} height=32 {{
-                        box {{ text "{label}" part=option-label; }}
+                    r#"box &{node} @part(option) {{
+                        key: "{node}"
+                        item-key: "{key}"
+                        disabled: {disabled}
+                        height: 32px
+                        box {{ text("{label}") @part(option-label) }}
                     }}"#
                 )
             } else {
                 format!(
-                    r#"text "{label}" id={node} part=option item-key={key} {disabled} height=32;"#
+                    r#"text &{node}("{label}") @part(option) {{ key: "{node}"; item-key: "{key}"; disabled: {disabled}; height: 32px }}"#
                 )
             };
             rows.push_str(&row);
@@ -112,23 +118,24 @@ impl Skin {
         }
         if kind == "command_palette" {
             rows = format!(
-                "{editor} box id={} part=results flex-direction=column {{ {rows} }}",
+                r#"{editor}
+                box &{0} @part(results) {{ key: "{0}"; flex-direction: "column"; {rows} }}"#,
                 self.results
             );
         } else {
             rows = format!(
-                "box id={} part=group aria-label=Plants flex-direction=column {{ {rows} }}",
+                r#"box &{0} @part(group) {{ key: "{0}"; aria-label: "Plants"; flex-direction: "column"; {rows} }}"#,
                 self.group
             );
         }
         let content = format!(
-            "box id={} part=content flex-direction=column width=150 {{ {rows} }}",
+            r#"box &{0} @part(content) {{ key: "{0}"; flex-direction: "column"; width: 150px; {rows} }}"#,
             self.content
         );
         let body = if self.nested {
-            format!("box flex-direction=column {{ {outside} box {{ {content} }} }}")
+            format!("box {{ flex-direction: \"column\"; {outside}\nbox {{ {content} }} }}")
         } else {
-            format!("{outside} {content}")
+            format!("{outside}\n{content}")
         };
         let Self {
             template,
@@ -138,14 +145,30 @@ impl Skin {
             ..
         } = self;
         format!(
-            "template {template} {{
-                box width=440 height=360 flex-direction=column {{
-                    box id={prior} focusable=#true height=26;
-                    {kind} id={control} class={class} {properties} width=180 flex-direction=column {{
-                        {body}
-                    }}
-                }}
-            }}"
+            r#"
+@fret(1)
+
+template {template} {{
+    box {{
+        width: 440px
+        height: 360px
+        flex-direction: "column"
+        box &{prior} {{
+            key: "{prior}"
+            focusable: true
+            height: 26px
+        }}
+        {kind} &{control} {{
+            key: "{control}"
+            class: "{class}"
+            {properties}
+            width: 180px
+            flex-direction: "column"
+            {body}
+        }}
+    }}
+}}
+"#
         )
     }
 }
@@ -262,7 +285,7 @@ impl Harness {
 #[test]
 fn listbox_groups_skip_disabled_and_multiselect_with_typeahead() {
     for skin in SKINS {
-        let mut ui = Harness::skin(skin, "listbox", "multiple=#true");
+        let mut ui = Harness::skin(skin, "listbox", "multiple: true");
         let owner = ui.node(skin.control);
         let [aster, birch, cedar, cypress] = skin.rows.map(|key| ui.node(key));
         let list = ui.tree.semantic_node(owner).unwrap();
@@ -328,7 +351,7 @@ fn listbox_groups_skip_disabled_and_multiselect_with_typeahead() {
 #[test]
 fn select_keeps_focus_and_popup_until_write_acceptance() {
     for skin in SKINS {
-        let mut ui = Harness::skin(skin, "select", r#"bind:value="{selection}""#);
+        let mut ui = Harness::skin(skin, "select", "value <=> selection");
         let opener = ui.node(skin.opener);
         let popup = ui.node(skin.content);
         let [aster, _, cedar, _] = skin.rows.map(|key| ui.node(key));
@@ -410,7 +433,7 @@ fn select_keeps_focus_and_popup_until_write_acceptance() {
 #[test]
 fn multiple_select_stays_open_and_an_anchor_click_toggles_it() {
     for skin in SKINS {
-        let mut ui = Harness::skin(skin, "select", "multiple=#true");
+        let mut ui = Harness::skin(skin, "select", "multiple: true");
         let opener = ui.node(skin.opener);
         let popup = ui.node(skin.content);
         assert!(ui.pointer(opener, true).consumed);
@@ -430,6 +453,35 @@ fn multiple_select_stays_open_and_an_anchor_click_toggles_it() {
         assert!(!ui.collection(skin).open_state(&ui.tree).presented);
         assert!(ui.tree.drain_dismiss_attempts().next().is_none());
         assert_eq!(ui.tree.focused(), Some(opener));
+    }
+}
+
+#[test]
+fn clicking_open_combobox_search_keeps_focus_and_filters() {
+    for skin in SKINS {
+        for id in [PointerId::Mouse, PointerId::Touch(1), PointerId::Pen(1)] {
+            let mut ui = Harness::skin(skin, "combobox", "");
+            let input = ui.node(skin.editor);
+            ui.focus(skin.editor);
+            assert!(ui.dispatch(InputEvent::TextCommit("C".into())).consumed);
+            ui.layout();
+            assert!(ui.collection(skin).open_state(&ui.tree).presented);
+            assert!(ui.active(input).is_some());
+
+            let bounds = ui.tree.visual_bounds(input).unwrap();
+            let point = [bounds.x + 4.0, bounds.y + 4.0];
+            let button = PointerButton::Primary;
+            ui.dispatch(InputEvent::PointerDown { id, point, button });
+            ui.dispatch(InputEvent::PointerUp { id, point, button });
+            assert!(ui.collection(skin).open_state(&ui.tree).presented, "{id:?}");
+            assert_eq!(ui.tree.focused(), Some(input), "{id:?}");
+            assert!(ui.state(skin).accepted_value().as_str().is_none());
+
+            assert!(ui.tree.set_text_selection_utf16(input, [0, 1]));
+            assert!(ui.dispatch(InputEvent::TextCommit("Cyp".into())).consumed);
+            assert_eq!(ui.collection(skin).filter_query(), "Cyp");
+            assert_eq!(ui.active(input), Some(ui.node(skin.rows[3])));
+        }
     }
 }
 
@@ -657,7 +709,7 @@ fn palette_close_freezes_rendered_query_and_results_until_reopen() {
 #[test]
 fn missing_content_is_reported_for_the_authored_skin() {
     for skin in SKINS {
-        let source = skin.source("select", "").replace("part=content", "");
+        let source = skin.source("select", "").replace(" @part(content)", "");
         let mut runtime = BaseRuntime::default();
         let error = runtime
             .mount(
@@ -700,14 +752,21 @@ fn virtual_listbox_reuses_mounts_and_retires_stale_actions_across_ten_thousand_r
     const ROWS: usize = 10_000;
     const SLOTS: usize = 32;
     let mut ui = Harness::new(
-        "template Spool { listbox id=spool { box part=content; } }",
+        r#"@fret(1)
+template Spool { listbox &spool { key: "spool"; box @part(content) } }"#,
         "Spool",
     );
     let module = parse_blueprint(
         r#"
+        @fret(1)
+
         template Spindle {
-            state title ""
-            text "{title}" height=20 flex-shrink=0;
+            state title: String = ""
+            text {
+                value: title
+                height: 20px
+                flex-shrink: 0
+            }
         }
     "#,
     )

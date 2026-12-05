@@ -21,45 +21,149 @@ use fret_test::{FretTester, ddmin};
 use fret_ui_assets::BuiltinAssetProvider;
 
 const APP: &str = r#"
-import "@fret-ui/app/components/menu.fret" as=skin
-import "@fret-ui/app/components/toolbar.fret" as=skin
+@fret(1)
+action choose(RowKey) = "choose"
+
+action move() = "move"
+action zoom() = "zoom"
+extern items: List<skin::MenuItem>
+extern orientation: String
+extern show_move: Bool
+import "@fret-ui/app/components/menu.fret" as skin
+import "@fret-ui/app/components/toolbar.fret" as tools_skin
 import "@fret-ui/app/themes/dark.fret"
 template Main {
-    box width="100%" height="100%" flex-direction=column gap=10 padding=24 {
-        menu_bar id=bar aria-label=Commands {
-            use skin::Menu id=commands part=entry trigger_label=Actions items="{items}" on_select=choose
+    box {
+        width: 100%
+        height: 100%
+        flex-direction: "column"
+        gap: 10px
+        padding: 24px
+        menu_bar &bar {
+            key: "bar"
+            aria-label: "Commands"
+            skin::Menu &commands(part: "entry", trigger_label: "Actions", items: items) {
+                on select(item) => emit choose(item)
+            }
         }
-        use skin::ContextMenu id=context label=Scene items="{items}" on_select=choose
-        button "Before tools" id=before-tools
-        use skin::Toolbar label=Tools orientation="{orientation}" {
-            if "{show_move}" { button "Move" id=move part=item width=74 height=30 on-click=move; }
-            button "Zoom" id=zoom part=item width=74 height=30 on-click=zoom
+        skin::ContextMenu &context(label: "Scene", items: items) {
+            on select(item) => emit choose(item)
         }
-        button "After tools" id=after
-        radial_menu id=dial aria-label=Dial height=112 width=174 {
-            box id=east part=item aria-label=East item-key=east width=60 height=28
-            box id=west part=item aria-label=West item-key=west width=60 height=28
+        button &before_tools {
+            key: "before_tools"
+            value: "Before tools"
+        }
+        tools_skin::Toolbar(label: "Tools", orientation: orientation) {
+            if (show_move) {
+                button &move @part(item) {
+                    value: "Move"
+                    width: 74px
+                    height: 30px
+                    on click => emit move()
+                }
+            }
+            button &zoom @part(item) {
+                value: "Zoom"
+                width: 74px
+                height: 30px
+                on click => emit zoom()
+            }
+        }
+        button &after {
+            key: "after"
+            value: "After tools"
+        }
+        radial_menu &dial {
+            key: "dial"
+            aria-label: "Dial"
+            height: 112px
+            width: 174px
+            box &east @part(item) {
+                key: "east"
+                aria-label: "East"
+                item-key: "east"
+                width: 60px
+                height: 28px
+            }
+            box &west @part(item) {
+                key: "west"
+                aria-label: "West"
+                item-key: "west"
+                width: 60px
+                height: 28px
+            }
         }
     }
 }
 "#;
 
 const STUDIO: &str = r#"
-import "@fret-ui/studio/index.fret" as=skin
+@fret(1)
+action choose(RowKey) = "choose"
+
+import "@fret-ui/studio/components/menu_bar.fret"
+import "@fret-ui/studio/components/context_menu.fret"
+import "@fret-ui/studio/components/tool_strip.fret" as tools_skin
 import "@fret-ui/studio/themes/dark.fret"
+extern items: List<MenuEntry>
+extern menus: List<MenuItem>
+extern tools: List<tools_skin::ToolItem>
+extern orientation: "horizontal" | "vertical"
+action tool(RowKey)
 template Main {
-    box width="100%" height="100%" flex-direction=column gap=12 padding=22 {
-        use skin::MenuBar id=bar label=Commands menus="{menus}" on_select=choose
-        use skin::ContextMenu id=context label=Scene items="{items}" on_select=choose {
-            slot target { button "Target" width=88 height=30; }
+    box {
+        width: 100%
+        height: 100%
+        flex-direction: "column"
+        gap: 12px
+        padding: 22px
+        MenuBar &bar(label: "Commands", menus: menus) {
+            on select(item) => emit choose(item)
         }
-        button "Before tools" id=before-tools
-        use skin::ToolStrip label=Tools tools="{tools}" orientation="{orientation}" on_activate=tool
-        button "After tools" id=after
-        radial_menu id=dial aria-label=Dial height=112 width=174 {
-            box flex-direction=column {
-                text "East" id=east part=item aria-label=East item-key=east width=60 height=28
-                text "West" id=west part=item aria-label=West item-key=west width=60 height=28
+        ContextMenu &context(label: "Scene", items: items) {
+            on select(item) => emit choose(item)
+            slot target {
+                button {
+                    value: "Target"
+                    width: 88px
+                    height: 30px
+                }
+            }
+        }
+        button &before_tools {
+            key: "before_tools"
+            value: "Before tools"
+        }
+        tools_skin::ToolStrip(label: "Tools", tools: tools, orientation: orientation) {
+            on activate(item) => emit tool(item)
+        }
+        button &after {
+            key: "after"
+            value: "After tools"
+        }
+        radial_menu &dial {
+            key: "dial"
+            aria-label: "Dial"
+            height: 112px
+            width: 174px
+            box {
+                flex-direction: "column"
+                text &east @part(item) {
+                    key: "east"
+                    value: "East"
+                    aria-label: "East"
+                    item-key: "east"
+                    width: 60px
+                    height: 28px
+                }
+                text &west @part(item) {
+                    key: "west"
+                    value: "West"
+                    aria-label: "West"
+                    item-key: "west"
+                    width: 60px
+                    height: 28px
+                }
             }
         }
     }
@@ -67,27 +171,82 @@ template Main {
 "#;
 
 const INDEPENDENT: &str = r#"
+@fret(1)
+action choose(RowKey) = "choose"
+extern orientation: String
+extern show_move: Bool
+
 template Main {
-    box width="100%" height="100%" flex-direction=column gap=12 padding=22 {
-        menu_bar aria-label=Commands {
-            menu part=entry {
-                button "Actions" part=trigger width=100 height=32
-                box part=content aria-label=Actions width=135 flex-direction=column {
-                    box flex-direction=column {
-                        menu_item part=entry aria-label=Copy height=28 on-select=choose arg=copy
-                        menu_item_checkbox part=entry aria-label=Snap height=28 on-click=choose arg=snap {
-                            box part=indicator width=10 height=10
+    box {
+        width: 100%
+        height: 100%
+        flex-direction: "column"
+        gap: 12px
+        padding: 22px
+        menu_bar {
+            aria-label: "Commands"
+            menu @part(entry) {
+                button @part(trigger) {
+                    value: "Actions"
+                    width: 100px
+                    height: 32px
+                }
+                box @part(content) {
+                    aria-label: "Actions"
+                    width: 135px
+                    flex-direction: "column"
+                    box {
+                        flex-direction: "column"
+                        menu_item @part(entry) {
+                            aria-label: "Copy"
+                            height: 28px
+                            on select => emit choose("copy")
                         }
-                        menu_item_radio part=entry group=scale aria-label=Linear height=28 default-value=#true on-click=choose arg=linear {
-                            box part=indicator width=10 height=10
+                        menu_item_checkbox @part(entry) {
+                            aria-label: "Snap"
+                            height: 28px
+                            on click => emit choose("snap")
+                            box @part(indicator) {
+                                width: 10px
+                                height: 10px
+                            }
                         }
-                        menu_item_radio part=entry group=scale aria-label=Log height=28 on-click=choose arg=log {
-                            box part=indicator width=10 height=10
+                        menu_item_radio @part(entry) {
+                            group: "scale"
+                            aria-label: "Linear"
+                            height: 28px
+                            default-value: true
+                            on click => emit choose("linear")
+                            box @part(indicator) {
+                                width: 10px
+                                height: 10px
+                            }
                         }
-                        menu part=entry {
-                            text "More" part=trigger aria-label=More height=28
-                            box part=content aria-label=More width=100 {
-                                box part=item aria-label=Nested width=100 height=28 on-select=choose arg=nested
+                        menu_item_radio @part(entry) {
+                            group: "scale"
+                            aria-label: "Log"
+                            height: 28px
+                            on click => emit choose("log")
+                            box @part(indicator) {
+                                width: 10px
+                                height: 10px
+                            }
+                        }
+                        menu @part(entry) {
+                            text @part(trigger) {
+                                value: "More"
+                                aria-label: "More"
+                                height: 28px
+                            }
+                            box @part(content) {
+                                aria-label: "More"
+                                width: 100px
+                                box @part(item) {
+                                    aria-label: "Nested"
+                                    width: 100px
+                                    height: 28px
+                                    on select => emit choose("nested")
+                                }
                             }
                         }
                     }
@@ -95,20 +254,65 @@ template Main {
             }
         }
         context_menu {
-            button "Scene" part=trigger width=88 height=30
-            box part=content aria-label=Scene width=110 { box part=item aria-label=Inspect height=28; }
-        }
-        button "Before tools" id=before-tools
-        toolbar orientation="{orientation}" aria-label=Tools {
-            box flex-direction="{orientation == 'vertical' ? 'column' : 'row'}" {
-                if "{show_move}" { button "Move" part=item width=74 height=30; }
-                button "Zoom" part=item width=74 height=30
+            button @part(trigger) {
+                value: "Scene"
+                width: 88px
+                height: 30px
+            }
+            box @part(content) {
+                aria-label: "Scene"
+                width: 110px
+                box @part(item) {
+                    aria-label: "Inspect"
+                    height: 28px
+                }
             }
         }
-        button "After tools" id=after
-        radial_menu aria-label=Dial height=112 width=174 {
-            box id=east part=item aria-label=East item-key=east width=60 height=28
-            box id=west part=item aria-label=West item-key=west width=60 height=28
+        button &before_tools {
+            key: "before_tools"
+            value: "Before tools"
+        }
+        toolbar {
+            orientation: orientation
+            aria-label: "Tools"
+            box {
+                flex-direction: orientation == "vertical" ? "column" : "row"
+                if (show_move) {
+                    button @part(item) {
+                        value: "Move"
+                        width: 74px
+                        height: 30px
+                    }
+                }
+                button @part(item) {
+                    value: "Zoom"
+                    width: 74px
+                    height: 30px
+                }
+            }
+        }
+        button &after {
+            key: "after"
+            value: "After tools"
+        }
+        radial_menu {
+            aria-label: "Dial"
+            height: 112px
+            width: 174px
+            box &east @part(item) {
+                key: "east"
+                aria-label: "East"
+                item-key: "east"
+                width: 60px
+                height: 28px
+            }
+            box &west @part(item) {
+                key: "west"
+                aria-label: "West"
+                item-key: "west"
+                width: 60px
+                height: 28px
+            }
         }
     }
 }
@@ -167,6 +371,7 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
         );
     }
     let mut store = fret_data::DataStore::new();
+    let command = if source == STUDIO { "command" } else { "item" };
     let record = |id: &str, label: &str, kind: &str, checked: bool| {
         UiValue::Object(Arc::new(
             [
@@ -175,7 +380,7 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
                 ("kind".into(), kind.into()),
                 (
                     "checked".into(),
-                    if kind.is_empty() {
+                    if kind == command {
                         UiValue::Null
                     } else {
                         checked.into()
@@ -192,7 +397,7 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
             ("label".into(), "More".into()),
             (
                 "items".into(),
-                UiValue::List(vec![record("nested", "Nested", "", false)].into()),
+                UiValue::List(vec![record("nested", "Nested", command, false)].into()),
             ),
         ]
         .into_iter()
@@ -200,7 +405,7 @@ fn mount(source: &'static str, orientation: &str) -> FretTester {
     ));
     let items = UiValue::List(
         vec![
-            record("copy", "Copy", "", false),
+            record("copy", "Copy", command, false),
             record("snap", "Snap", "checkbox", false),
             record("linear", "Linear", "radio", true),
             record("log", "Log", "radio", false),
@@ -397,15 +602,30 @@ fn official_menubar_drag_selects_checkables_and_emits_one_authored_callback() {
 #[test]
 fn app_context_menu_preserves_one_custom_button_tab_stop() {
     const CUSTOM: &str = r#"
-    import "@fret-ui/app/components/menu.fret" as=skin
+    @fret(1)
+
+    import "@fret-ui/app/components/menu.fret" as skin
     import "@fret-ui/app/themes/dark.fret"
+    extern items: List<skin::MenuItem>
     template Main {
-        box flex-direction=column {
-            button "Before" id=before
-            use skin::ContextMenu label=Scene items="{items}" {
-                button "Custom" id=custom width=110 height=32
+        box {
+            flex-direction: "column"
+            button &before {
+                key: "before"
+                value: "Before"
             }
-            button "After" id=after
+            skin::ContextMenu(label: "Scene", items: items) {
+                button &custom {
+                    key: "custom"
+                    value: "Custom"
+                    width: 110px
+                    height: 32px
+                }
+            }
+            button &after {
+                key: "after"
+                value: "After"
+            }
         }
     }
     "#;
@@ -629,7 +849,7 @@ fn replay(source: &'static str, orientation: &str, ops: &[UiOp]) -> Result<(), &
                 if !ui.tree.set_focus_in(
                     root,
                     ui.tree
-                        .find_by_key(root, "before-tools")
+                        .find_by_key(root, "before_tools")
                         .ok_or("missing sentinel before toolbar")?,
                 ) {
                     return Err("could not focus before toolbar");

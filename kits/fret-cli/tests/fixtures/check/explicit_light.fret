@@ -1,8 +1,28 @@
-theme dark color-scheme=dark { dark-only "#222222"; }
-theme light color-scheme=light { light-only "#dddddd"; }
-style ".swatch" { border-color $dark-only; }
-template Child { box class=swatch bg=$dark-only; }
+@fret(1)
+
+theme dark @theme(palette: "dark") {
+    @tokens {
+        dark-only: #222222
+    }
+}
+theme light @theme(palette: "light") {
+    @tokens {
+        light-only: #dddddd
+    }
+}
+style (.swatch) {
+    border-color: $(dark-only)
+}
+template Child {
+    box {
+        class: "swatch"
+        bg: $(dark-only)
+    }
+}
 template Main {
-    use Child theme=dark
-    box theme=light color=$light-only { use Child; }
+    Child() @theme(apply: "dark")
+    box @theme(apply: "light") {
+        color: $(light-only)
+        Child()
+    }
 }

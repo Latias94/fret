@@ -6,7 +6,9 @@ use std::{
 };
 
 use bitflags::bitflags;
+use rustc_hash::FxHashSet;
 use slotmap::Key;
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
@@ -95,7 +97,15 @@ records! {
         pub role: SemanticsRole, pub label: Option<SmolStr>, pub value: Option<SmolStr>,
         pub description: Option<SmolStr>, pub test_id: Option<SmolStr>, pub flags: SemanticsFlags,
         pub actions: SemanticsActions, pub numeric: Option<SemanticsNumeric>, pub pressed: Option<bool>,
-        pub labelled_by: Option<NodeId>, pub described_by: Option<NodeId>, pub source_span: Option<SourceSpan>,
+        /// First label target, also exposed for singular consumers.
+        pub labelled_by: Option<NodeId>,
+        /// First description target, also exposed for singular consumers.
+        pub described_by: Option<NodeId>,
+        #[doc(hidden)]
+        pub additional_labels: SmallVec<[NodeId; 4]>,
+        #[doc(hidden)]
+        pub additional_descriptions: SmallVec<[NodeId; 4]>,
+        pub source_span: Option<SourceSpan>,
         pub live: Option<LiveRegion>,
         pub active_descendant: Option<NodeId>,
         /// Zero-based hierarchy depth, independent of retained ancestry.
@@ -121,6 +131,10 @@ records! {
         pub active_descendant: Option<NodeId>, pub has_popup: Option<HasPopup>,
         pub level: Option<usize>, pub position_in_set: Option<usize>, pub size_of_set: Option<usize>,
         pub labelled_by: Option<NodeId>, pub described_by: Option<NodeId>,
+        /// Appends distinct label targets after the authored links.
+        pub additional_labels: SmallVec<[NodeId; 4]>,
+        /// Appends distinct description targets after the authored links.
+        pub additional_descriptions: SmallVec<[NodeId; 4]>,
         pub label: Option<SmolStr>, pub description: Option<SmolStr>,
         pub live: Option<LiveRegion>,
         pub multiselectable: bool,
@@ -331,6 +345,43 @@ impl SemanticsNode {
         Arc::make_mut(self.properties.get_or_insert_default())
     }
 
+    /// Label targets in naming order.
+    pub fn labelled_by_targets(&self) -> impl Iterator<Item = NodeId> + '_ {
+        relation_targets(self.labelled_by, &self.additional_labels)
+    }
+
+    /// Description targets in announcement order.
+    pub fn described_by_targets(&self) -> impl Iterator<Item = NodeId> + '_ {
+        relation_targets(self.described_by, &self.additional_descriptions)
+    }
+
+    /// Replaces the ordered label targets, keeping only the first occurrence of each target.
+    pub fn set_labelled_by_targets(&mut self, targets: impl IntoIterator<Item = NodeId>) -> bool {
+        set_relation(&mut self.labelled_by, &mut self.additional_labels, targets)
+    }
+
+    /// Replaces the ordered description targets, keeping only the first occurrence of each target.
+    pub fn set_described_by_targets(&mut self, targets: impl IntoIterator<Item = NodeId>) -> bool {
+        set_relation(
+            &mut self.described_by,
+            &mut self.additional_descriptions,
+            targets,
+        )
+    }
+
+    pub(crate) fn retain_relation_targets(&mut self, valid: impl Fn(NodeId) -> bool) {
+        for (first, rest) in [
+            (&mut self.labelled_by, &mut self.additional_labels),
+            (&mut self.described_by, &mut self.additional_descriptions),
+        ] {
+            rest.retain(|target| valid(*target));
+            *first = first.filter(|&target| valid(target));
+            if first.is_none() && !rest.is_empty() {
+                *first = Some(rest.remove(0));
+            }
+        }
+    }
+
     accessors! {
         pub(crate) fn hash(&self, hash: &mut impl Hasher) -> () = (
             (self.role, self.flags, self.actions, self.pressed, self.labelled_by, self.described_by, self.source_span),
@@ -340,9 +391,108 @@ impl SemanticsNode {
                 self.live, self.active_descendant, self.level, self.position_in_set, self.size_of_set,
                 self.orientation, self.has_popup, self.multiselectable,
             ),
-            (&self.controls, &self.owns, &self.properties),
+            (&self.controls, &self.owns, &self.properties, &self.additional_labels, &self.additional_descriptions),
         ).hash(hash);
     }
+}
+
+fn relation_targets(first: Option<NodeId>, rest: &[NodeId]) -> impl Iterator<Item = NodeId> + '_ {
+    first.into_iter().chain(
+        rest.iter()
+            .copied()
+            .filter(move |&target| Some(target) != first),
+    )
+}
+
+fn set_relation(
+    first: &mut Option<NodeId>,
+    rest: &mut SmallVec<[NodeId; 4]>,
+    targets: impl IntoIterator<Item = NodeId>,
+) -> bool {
+    let mut new_first = None;
+    let mut new_rest = SmallVec::new();
+    append_relation(&mut new_first, &mut new_rest, targets);
+    let changed = (*first, rest.as_slice()) != (new_first, new_rest.as_slice());
+    if changed {
+        *first = new_first;
+        *rest = new_rest;
+    }
+    changed
+}
+
+fn append_relation(
+    first: &mut Option<NodeId>,
+    rest: &mut SmallVec<[NodeId; 4]>,
+    targets: impl IntoIterator<Item = NodeId>,
+) {
+    let mut seen = None;
+    for target in targets {
+        if first.is_none() {
+            *first = Some(target);
+            continue;
+        }
+        if seen.is_none() && rest.len() >= rest.inline_size() {
+            seen = Some(
+                first
+                    .iter()
+                    .copied()
+                    .chain(rest.iter().copied())
+                    .collect::<FxHashSet<_>>(),
+            );
+        }
+        if seen.as_mut().map_or_else(
+            || Some(target) != *first && !rest.contains(&target),
+            |seen| seen.insert(target),
+        ) {
+            rest.push(target);
+        }
+    }
+}
+
+fn overlay_relation(
+    first: &mut Option<NodeId>,
+    rest: &mut SmallVec<[NodeId; 4]>,
+    preferred: Option<NodeId>,
+    additional: &[NodeId],
+) {
+    if let Some(preferred) = preferred.filter(|target| Some(*target) != *first) {
+        rest.retain(|&mut target| target != preferred);
+        if let Some(previous) = first.replace(preferred) {
+            rest.insert(0, previous);
+        }
+    }
+    append_relation(first, rest, additional.iter().copied());
+}
+
+#[cfg(test)]
+#[test]
+fn long_relations_preserve_the_first_occurrence_for_authored_and_overlay_targets() {
+    let mut nodes = slotmap::SlotMap::<NodeId, ()>::with_key();
+    let ids: Vec<_> = (0..512).map(|_| nodes.insert(())).collect();
+    let mut semantic = SemanticsNode::new(R::Button);
+    let duplicates = || ids.iter().rev().copied().chain(ids.iter().copied());
+    assert!(semantic.set_labelled_by_targets(duplicates()));
+    assert!(semantic.set_described_by_targets(duplicates()));
+    assert!(!semantic.set_labelled_by_targets(duplicates()));
+    assert!(
+        semantic
+            .described_by_targets()
+            .eq(ids.iter().rev().copied())
+    );
+
+    let extra = nodes.insert(());
+    let preferred = ids[17];
+    overlay_relation(
+        &mut semantic.labelled_by,
+        &mut semantic.additional_labels,
+        Some(preferred),
+        &[ids[0], extra, ids[256], extra],
+    );
+    assert!(
+        semantic.labelled_by_targets().eq(std::iter::once(preferred)
+            .chain(ids.iter().rev().copied().filter(|&id| id != preferred))
+            .chain(std::iter::once(extra)))
+    );
 }
 
 impl ControlSemantics {
@@ -377,6 +527,48 @@ impl NodeId {
 }
 
 impl UiTree {
+    /// Associates a controller-owned description (such as a tooltip) with its anchor.
+    /// Changing or removing this edge leaves authored and primary-controller links intact.
+    pub fn set_control_description_anchor(&mut self, description: NodeId, anchor: Option<NodeId>) {
+        let anchor = anchor.filter(|&anchor| {
+            anchor != description && self.kind(anchor).is_some() && self.kind(description).is_some()
+        });
+        let links = &mut self.a11y_changes;
+        if links.description_anchors.get(&description).copied() == anchor {
+            return;
+        }
+        if let Some(previous) = links.description_anchors.remove(&description) {
+            let descriptions = links
+                .descriptions
+                .get_mut(&previous)
+                .expect("description anchor");
+            descriptions.retain(|&mut target| target != description);
+            if descriptions.is_empty() {
+                links.descriptions.remove(&previous);
+            }
+            links.record(previous, A11yChange::Full);
+        }
+        if let Some(anchor) = anchor {
+            links.description_anchors.insert(description, anchor);
+            links
+                .descriptions
+                .entry(anchor)
+                .or_default()
+                .push(description);
+            links.record(anchor, A11yChange::Full);
+        }
+    }
+
+    pub(crate) fn retire_control_descriptions(&mut self, id: NodeId) {
+        self.set_control_description_anchor(id, None);
+        let links = &mut self.a11y_changes;
+        if let Some(descriptions) = links.descriptions.remove(&id) {
+            for description in descriptions {
+                links.description_anchors.remove(&description);
+            }
+        }
+    }
+
     /// Publishes semantic fields and selector bits using the same controller state.
     pub fn set_control_semantics(&mut self, id: NodeId, next: Option<ControlSemantics>) {
         if self.kind(id).is_none() || self.control_semantics.get(id) == next.as_ref() {
@@ -593,7 +785,7 @@ impl UiTree {
             if owned.contains(PseudoState::OPEN) { flags.set(F::COLLAPSED, !state.contains(PseudoState::OPEN)); }
             if flags.contains(F::COLLAPSED) { flags.remove(F::EXPANDED); }
             if self.control_semantics.get(id).is_some_and(|control| control.aria_disabled) { flags.insert(F::DISABLED); }
-            let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay(root))
+            let modal = self.layers().surface(id).and_then(|root| self.top_interactive_overlay_for(root, Some(id)))
                 .is_some_and(|l| l.root == id && l.kind == LayerKind::Modal);
             flags.set(F::FOCUSABLE, self.accepts_accessibility_focus(id));
             if modal { flags.insert(F::MODAL); }
@@ -802,8 +994,18 @@ impl UiTree {
             node.level = control.level.or(node.level);
             node.position_in_set = control.position_in_set.or(node.position_in_set);
             node.size_of_set = control.size_of_set.or(node.size_of_set);
-            node.labelled_by = control.labelled_by.or(node.labelled_by);
-            node.described_by = control.described_by.or(node.described_by);
+            overlay_relation(
+                &mut node.labelled_by,
+                &mut node.additional_labels,
+                control.labelled_by,
+                &control.additional_labels,
+            );
+            overlay_relation(
+                &mut node.described_by,
+                &mut node.additional_descriptions,
+                control.described_by,
+                &control.additional_descriptions,
+            );
             node.label = control.label.clone().or(node.label);
             node.description = control.description.clone().or(node.description);
             node.live = control.live.or(node.live);
@@ -815,6 +1017,13 @@ impl UiTree {
                     node.properties = Some(Arc::clone(properties));
                 }
             }
+        }
+        if let Some(descriptions) = self.a11y_changes.descriptions.get(&id) {
+            append_relation(
+                &mut node.described_by,
+                &mut node.additional_descriptions,
+                descriptions.iter().copied(),
+            );
         }
         let click = self.has_node_event(id, &EventKind::Click);
         let config = self.text_edit(id).and_then(TextEditState::config);
@@ -874,21 +1083,23 @@ impl UiTree {
             node.actions.remove(A::EDIT_TEXT | NUMERIC_ACTIONS);
         }
         if node.flags.contains(F::SECRET) {
-            let public = |&target: &NodeId| {
+            node.retain_relation_targets(|target| {
                 if target == id || self.kind(target).is_none() {
                     return false;
                 }
                 let flags = self.semantic_flags(target);
                 crate::NodeEligibility::projects_semantics(flags)
                     && !flags.intersects(F::SECRET | F::AGENT_HIDDEN)
-            };
+            });
             return Some(SemanticsNode {
                 actions: node.actions,
                 role: node.role,
                 flags: node.flags,
                 source_span: node.source_span,
-                labelled_by: node.labelled_by.filter(public),
-                described_by: node.described_by.filter(public),
+                labelled_by: node.labelled_by,
+                described_by: node.described_by,
+                additional_labels: node.additional_labels,
+                additional_descriptions: node.additional_descriptions,
                 ..Default::default()
             });
         }
@@ -912,14 +1123,29 @@ impl UiTree {
             }
         }
         if let Some(text) = kind.text_content() {
+            let rich_text = matches!(text, crate::text::TextContent::Rich(_));
             let text = || match text {
                 crate::text::TextContent::Plain(text) => SmolStr::new(text),
-                crate::text::TextContent::Rich(rich) => rich.text.clone(),
+                crate::text::TextContent::Rich(rich) => {
+                    self.inline_text_alt.get(id).cloned().unwrap_or_else(|| {
+                        if rich.text.contains('\u{fffc}') {
+                            rich.text.replace('\u{fffc}', "").into()
+                        } else {
+                            rich.text.clone()
+                        }
+                    })
+                }
             };
             if input {
                 node.value = Some(text());
             } else {
                 node.label.get_or_insert_with(text);
+                if rich_text
+                    && let Some(label) = &mut node.label
+                    && label.contains('\u{fffc}')
+                {
+                    *label = label.replace('\u{fffc}', "").into();
+                }
             }
         }
         Some(node)

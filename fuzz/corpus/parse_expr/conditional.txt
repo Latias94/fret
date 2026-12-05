@@ -1,1 +1,1 @@
-{ ui.ready ? 'Prêt' : 'En attente' }
+ui.ready ? "Prêt" : "En attente"

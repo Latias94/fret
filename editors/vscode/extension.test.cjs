@@ -11,9 +11,15 @@ const stdio = Symbol("stdio");
 function extension(isTrusted, settings) {
     const starts = [];
     const disposals = [];
+    const subscriptions = [];
     let clientImports = 0;
+    let grantTrust;
     const workspace = {
         isTrusted,
+        onDidGrantWorkspaceTrust(listener) {
+            grantTrust = listener;
+            return { dispose() { grantTrust = undefined; } };
+        },
         getConfiguration(section) {
             assert.equal(section, "fret.lsp");
             return { get: (key, fallback) => settings[key] ?? fallback };
@@ -41,7 +47,15 @@ function extension(isTrusted, settings) {
         clientImports += 1;
         return { LanguageClient, TransportKind: { stdio } };
     }, module);
-    return { ...module.exports, starts, disposals, clientImports: () => clientImports };
+    return {
+        activate: () => module.exports.activate({ subscriptions }),
+        deactivate: module.exports.deactivate,
+        async grantTrust() {
+            workspace.isTrusted = true;
+            await grantTrust?.();
+        },
+        starts, disposals, clientImports: () => clientImports,
+    };
 }
 
 test("trusted enabled workspaces start the configured stdio client and dispose it", async () => {
@@ -70,5 +84,64 @@ test("untrusted and disabled workspaces leave the language client unloaded", asy
         assert.equal(client.clientImports(), 0);
         assert.deepEqual(client.starts, []);
         assert.deepEqual(client.disposals, []);
+    }
+});
+
+test("granting workspace trust starts an enabled server once", async () => {
+    const client = extension(false, { enabled: true });
+    await client.activate();
+    assert.equal(client.clientImports(), 0);
+    await client.grantTrust();
+    await client.activate();
+    assert.equal(client.starts.length, 1);
+    assert.equal(client.clientImports(), 1);
+    await client.deactivate();
+    await client.deactivate();
+    assert.deepEqual(client.disposals, ["fret-lsp"]);
+});
+
+const grammar = require("./syntaxes/fret.tmLanguage.json");
+const code = grammar.repository.code.patterns.filter((pattern) => pattern.match);
+
+function firstMatch(text) {
+    const matches = code.flatMap((pattern) => {
+        const result = new RegExp(pattern.match).exec(text);
+        return result ? [{ pattern, result }] : [];
+    });
+    return matches.sort((a, b) => a.result.index - b.result.index)[0];
+}
+
+test("the grammar scopes revision headers and finalized Fret constructs", () => {
+    for (const revision of ["0", "1", "18446744073709551616"]) {
+        const { pattern, result } = firstMatch(`@fret(${revision}) // header`);
+        assert.equal(pattern.captures[3].name, "constant.numeric.version.fret");
+        assert.equal(result[3], revision);
+    }
+    for (const [line, scope, lexeme] of [
+        ["export enum Status { Idle, Failed(String) }", "keyword.declaration.fret", "export enum"],
+        ["export struct Update { value: u64 }", "keyword.declaration.fret", "export struct"],
+        ['export import "types.fret" as types', "keyword.declaration.fret", "export import"],
+        ["@style-facts { editing: Bool }", "storage.modifier.directive.fret", "@style-facts"],
+        ["@fact(editing, true)", "storage.modifier.directive.fret", "@fact"],
+        ["choreography changes(status) {", "keyword.declaration.fret", "choreography"],
+        ["from Idle -> Active {", "keyword.control.fret", "from"],
+        ["-> Active", "keyword.operator.fret", "->"],
+        ["handoff: wait-exit", "keyword.control.fret", "handoff"],
+        ["recover 0", "keyword.operator.fret", "recover"],
+        ["out valid: Bool = true", "keyword.declaration.fret", "out"],
+        ["let previous = current", "keyword.declaration.fret", "let"],
+        ["on", "keyword.control.fret", "on"],
+        ["=> emit self::click()", "keyword.operator.fret", "=>"],
+        ["<=>? content", "keyword.operator.fret", "<=>?"],
+        ["inout! content", "storage.modifier.fret", "inout!"],
+        ["forward root: Props<Layout>", "keyword.declaration.fret", "forward root"],
+        ["root { opacity: 1 }", "keyword.declaration.fret", "root"],
+        ["::part(footer)", "meta.selector.part.fret", "::part(footer)"],
+        ["&ref::part(footer)", "meta.selector.part.fret", "&ref::part(footer)"],
+        ...["row", "col", "grid", "spacer"].map((tag) => [`${tag} {}`, "support.class.fret", tag]),
+    ]) {
+        const { pattern, result } = firstMatch(line);
+        assert.equal(pattern.name, scope, line);
+        assert.equal(result[0], lexeme, line);
     }
 });

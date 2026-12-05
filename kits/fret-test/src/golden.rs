@@ -375,7 +375,7 @@ impl Capture {
     ) -> Result<(), GoldenError> {
         let metadata = self.metadata();
         let flat_delta = tolerance.max_channel_delta.min(SOLID_CHANNEL_DELTA);
-        eprintln!("{scene} · {metadata} · edge {tolerance:?} · flat delta ≤ {flat_delta}");
+        eprintln!("{scene} | {metadata} | edge {tolerance:?} | flat delta ≤ {flat_delta}");
         compare_golden(
             Path::new(scene),
             &cpu.image,
@@ -394,7 +394,7 @@ impl Capture {
         tolerance: GoldenTolerance,
     ) -> Result<(), GoldenError> {
         let metadata = self.metadata();
-        eprintln!("{scene} · {metadata} · {tolerance:?}");
+        eprintln!("{scene} | {metadata} | {tolerance:?}");
         compare_golden(
             Path::new(scene),
             expected,
@@ -430,7 +430,7 @@ impl Capture {
     fn metadata(&self) -> String {
         let adapter = &self.adapter;
         format!(
-            "wgpu {:?} · {} ({:?})",
+            "wgpu {:?} | {} ({:?})",
             adapter.backend, adapter.name, adapter.device_type
         )
     }
@@ -692,7 +692,7 @@ fn match_fixture(
     tolerance: GoldenTolerance,
     metadata: &str,
 ) -> Result<(), GoldenError> {
-    eprintln!("{} · {metadata} · {tolerance:?}", path.display());
+    eprintln!("{} | {metadata} | {tolerance:?}", path.display());
     if env::var_os("FRET_UPDATE_GOLDENS").as_deref() == Some(OsStr::new("1")) {
         replace_fixture(path, actual)
     } else {
@@ -712,7 +712,7 @@ fn compare_fixture(
         Err(source) => {
             let diagnostics = write_artifacts(
                 path,
-                &format!("{metadata} · Could not load baseline. {source}"),
+                &format!("{metadata} | Could not load baseline. {source}"),
                 &[("Actual", "actual.png", actual)],
                 artifact_root,
             )?;
@@ -836,12 +836,12 @@ fn compare_golden(
         }
     }
     let mut summary = format!(
-        "{metadata} · {pixels} differing or missing pixels · channel delta ≤ {} · pixel budget {}",
+        "{metadata} | {pixels} differing or missing pixels | channel delta ≤ {} | pixel budget {}",
         tolerance.max_channel_delta, tolerance.max_differing_pixels,
     );
     if let Some(limit) = solid_delta {
         summary.push_str(&format!(
-            " (edges only) · {solid_outliers} solid interior outliers · solid channel delta ≤ {limit} · edge gradient > {EDGE_GRADIENT}"
+            " (edges only) | {solid_outliers} solid interior outliers | solid channel delta ≤ {limit} | edge gradient > {EDGE_GRADIENT}"
         ));
     }
     let diagnostics = write_artifacts(
@@ -916,7 +916,7 @@ fn write_artifacts(
         fs::write(diagnostics.join(filename), &png)?;
         writeln!(
             report,
-            "<figure><figcaption>{label} · {}×{}</figcaption><img alt=\"{label}\" src=\"data:image/png;base64,{}\"></figure>",
+            "<figure><figcaption>{label} | {}×{}</figcaption><img alt=\"{label}\" src=\"data:image/png;base64,{}\"></figure>",
             image.size[0],
             image.size[1],
             STANDARD.encode(png)

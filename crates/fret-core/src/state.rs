@@ -530,7 +530,9 @@ impl UiTree {
     }
 
     pub(crate) fn state_parent(&self, id: NodeId) -> Option<NodeId> {
-        self.layers.surface(id).or_else(|| self.route_parent(id))
+        self.portal_parent(id)
+            .or_else(|| self.layers.surface(id))
+            .or_else(|| self.route_parent(id))
     }
 
     pub(crate) fn state_parent_changed(&mut self, id: NodeId, previous: Option<NodeId>) {

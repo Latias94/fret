@@ -447,7 +447,7 @@ mod tests {
     #[should_panic(expected = "AccessKit keyboard focus differs from Fret's focus")]
     fn consumer_rejects_stale_but_live_focus_after_an_omitted_update() {
         let mut ui = FretTester::mount(
-            parse_blueprint("template Main { box { text_input id=old; text_input id=new; }; }")
+            parse_blueprint("@fret(1)\n\ntemplate Main {\n    box {\n        text_input { key: \"old\" }\n        text_input { key: \"new\" }\n    }\n}\n")
                 .unwrap(),
             "Main",
             (60.0, 60.0),
@@ -485,7 +485,10 @@ mod tests {
     #[should_panic(expected = "outside its mount root")]
     fn mount_rejects_a_detached_authored_node() {
         let mut ui = FretTester::mount(
-            parse_blueprint("template Main { box { box id=child; }; }").unwrap(),
+            parse_blueprint(
+                "@fret(1)\n\ntemplate Main {\n    box {\n        box { key: \"child\" }\n    }\n}\n",
+            )
+            .unwrap(),
             "Main",
             (40.0, 40.0),
             &[],

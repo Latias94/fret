@@ -1,17 +1,20 @@
 use crate::{
-    Diagnostic, DiagnosticCode as D, GreenElement, GreenNode, GreenToken, ParseLimits,
-    SyntaxKind as K, TextRange,
+    Diagnostic, DiagnosticCode as D, DirectiveOwner as Owner, GreenElement, GreenNode, GreenToken,
+    ParseLimits, SyntaxKind as K, TextRange,
     lexer::{self, LexToken},
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 mod directive;
 mod expr;
 mod items;
+mod motion;
+mod tree;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Entry {
     Module,
+    TokenTree,
     Expr,
     Selector,
     Path,
@@ -23,10 +26,10 @@ pub(crate) enum Entry {
 }
 impl Entry {
     pub(crate) fn root_kind(self) -> K {
-        if self == Self::Module {
-            K::Module
-        } else {
-            K::Fragment
+        match self {
+            Self::Module => K::Module,
+            Self::TokenTree => K::TokenTree,
+            _ => K::Fragment,
         }
     }
 }
@@ -39,10 +42,11 @@ pub(crate) struct Parser<'a> {
     soft: bool,
     depth: usize,
     previous: u32,
-    balanced: HashSet<u32>,
+    balanced: HashMap<u32, u32>,
     angles: HashSet<u32>,
     inferred: bool,
     eof: u32,
+    frame_end: u32,
     parser_errors: usize,
 }
 impl<'a> Parser<'a> {
@@ -51,6 +55,7 @@ impl<'a> Parser<'a> {
         mut lexed: lexer::Lexed,
         limits: ParseLimits,
         entry: Entry,
+        header: Option<crate::revision::Header>,
     ) -> (Arc<GreenNode>, Vec<Diagnostic>) {
         let end = source.len() as u32;
         let eof = lexed.truncation.unwrap_or(end);
@@ -72,22 +77,24 @@ impl<'a> Parser<'a> {
             angles,
             inferred: false,
             eof,
+            frame_end: eof,
             parser_errors: 0,
         };
         match entry {
-            Entry::Module => p.module(),
+            Entry::Module => p.module(header.expect("selected grammar has a header").end),
+            Entry::TokenTree => p.index_trees(),
             Entry::Expr => p.expr(1),
             Entry::Selector => p.selector(false),
             Entry::Path => p.path(),
             Entry::Type => p.type_expr(),
-            Entry::Body => p.body_item("body"),
+            Entry::Body => p.body_item(Owner::Body),
             Entry::Top => p.top(),
             Entry::Interpolation => p.mode(true, |p| {
                 let braced = p.kind() == K::InterpOpen;
                 p.interpolation(braced);
             }),
             Entry::Directive(owner, standalone) => {
-                p.typed_directive(owner, standalone);
+                p.directive(owner, standalone);
             }
         }
         p.newlines();
@@ -122,9 +129,7 @@ impl<'a> Parser<'a> {
         &self.source[t.range.start as usize..t.range.end as usize]
     }
     fn hard(&self, t: LexToken) -> bool {
-        t.kind == K::Newline
-            || t.kind == K::BareCr
-            || (t.kind == K::BlockComment && self.text(t).contains('\n'))
+        t.kind == K::Newline || (t.kind == K::BlockComment && self.text(t).contains('\n'))
     }
     fn visible(&self, t: LexToken) -> bool {
         !t.kind.is_trivia() || (!self.soft && self.hard(t))
@@ -135,18 +140,21 @@ impl<'a> Parser<'a> {
     fn peek(&self, n: usize) -> LexToken {
         debug_assert!(n <= 1);
         let offset = if self.exhausted() {
-            self.tokens.front().map_or(self.eof, |t| t.range.start)
+            self.tokens
+                .front()
+                .map_or(self.frame_end, |t| t.range.start.min(self.frame_end))
         } else {
             if let Some(token) = self
                 .tokens
                 .iter()
                 .copied()
+                .take_while(|token| token.range.start < self.frame_end)
                 .filter(|&t| self.visible(t))
                 .nth(n)
             {
                 return token;
             }
-            self.eof
+            self.frame_end
         };
         LexToken {
             kind: K::Eof,
@@ -286,7 +294,12 @@ impl<'a> Parser<'a> {
         }
     }
     fn mark(&mut self) -> usize {
-        while !self.exhausted() && self.tokens.front().is_some_and(|&t| !self.visible(t)) {
+        while !self.exhausted()
+            && self
+                .tokens
+                .front()
+                .is_some_and(|&t| t.range.start < self.frame_end && !self.visible(t))
+        {
             let t = self.tokens.pop_front().unwrap();
             self.push(t);
         }
@@ -314,6 +327,9 @@ impl<'a> Parser<'a> {
     }
     fn node(&mut self, kind: K, f: impl FnOnce(&mut Self)) {
         let m = self.mark();
+        self.node_from(m, kind, f);
+    }
+    fn node_from(&mut self, m: usize, kind: K, f: impl FnOnce(&mut Self)) {
         if self.depth >= self.limits.depth() {
             self.missing(D::DepthLimitExceeded, "syntax depth limit exceeded");
             if !matches!(
@@ -340,7 +356,11 @@ impl<'a> Parser<'a> {
         while self.eat(K::Newline) {}
     }
     fn declaration_boundary(&self) -> bool {
-        let mut tokens = self.tokens.iter().copied();
+        let mut tokens = self
+            .tokens
+            .iter()
+            .copied()
+            .take_while(|token| token.range.start < self.frame_end);
         let mut hard = false;
         let Some(head) = tokens.find(|&token| {
             hard |= self.hard(token);
@@ -361,13 +381,14 @@ impl<'a> Parser<'a> {
             (K::Ident, "export", Some(K::Ident)) => next.is_some_and(|token| {
                 matches!(
                     self.text(token),
-                    "template" | "theme" | "style" | "recipe" | "keyframes"
+                    "import" | "enum" | "struct" | "template" | "theme" | "style" | "keyframes"
                 )
             }),
             (
                 K::Ident,
-                "template" | "theme" | "recipe" | "keyframes" | "extern" | "param" | "state"
-                | "computed" | "action" | "layer",
+                "enum" | "struct" | "template" | "theme" | "keyframes" | "extern" | "param"
+                | "state" | "computed" | "action" | "layer" | "event" | "forward" | "out" | "let"
+                | "choreography",
                 Some(K::Ident),
             ) => true,
             _ => false,
@@ -387,14 +408,27 @@ impl<'a> Parser<'a> {
     }
     fn recover_line(&mut self) {
         let m = self.mark();
-        while !matches!(self.kind(), K::Newline | K::Semicolon | K::RBrace | K::Eof) {
-            self.bump();
+        while !matches!(self.kind(), K::Newline | K::Semicolon | K::Eof) && !self.kind().is_closer()
+        {
+            self.skip_recovery_token();
         }
         if self.children.len() > m {
             self.finish(m, K::ErrorNode);
         }
         if !self.eat(K::Semicolon) {
             self.eat(K::Newline);
+        }
+    }
+    // A paired group can be skipped as a unit during recovery. Its internal
+    // newlines and semicolons cannot terminate the containing item.
+    fn skip_recovery_token(&mut self) {
+        let token = self.peek(0);
+        let end = self.balanced.get(&token.range.start).copied();
+        self.bump();
+        if let Some(end) = end.filter(|&end| end <= self.frame_end) {
+            while self.kind() != K::Eof && self.peek(0).range.start < end {
+                self.bump();
+            }
         }
     }
     fn progress(&mut self, before: usize) {
@@ -434,9 +468,22 @@ impl<'a> Parser<'a> {
                     p.inferred_closer(K::Gt);
                     return;
                 }
-                if !p.eat(K::Comma) || matches!(p.kind(), K::Gt | K::Eof) {
+                if !p.eat(K::Comma) || matches!(p.kind(), K::Gt | K::Ge | K::Eof) {
                     break;
                 }
+            }
+            if p.kind() == K::Ge {
+                p.mark();
+                let token = p.tokens.pop_front().expect("visible generic closer");
+                let middle = token.range.start + 1;
+                p.tokens.push_front(LexToken {
+                    kind: K::Eq,
+                    range: TextRange::new(middle, token.range.end),
+                });
+                p.tokens.push_front(LexToken {
+                    kind: K::Gt,
+                    range: TextRange::new(token.range.start, middle),
+                });
             }
             p.expect(K::Gt);
         });
@@ -447,7 +494,7 @@ impl<'a> Parser<'a> {
             // An unclosed group can recover at a physical declaration boundary.
             // Closed groups retain their normal soft-line grammar.
             let inferred = self.inferred;
-            let recover = !self.balanced.contains(&offset);
+            let recover = !self.balanced.contains_key(&offset);
             self.inferred |= recover;
             self.mode(!recover, |p| {
                 f(p);
@@ -512,7 +559,7 @@ impl<'a> Parser<'a> {
         });
     }
     fn key(&mut self) -> &'a str {
-        let mut start = self.peek(0).range.start;
+        let start = self.peek(0).range.start;
         let m = self.mark();
         if self.kind() != K::Ident {
             self.missing(D::InvalidIdentifier, "expected surface key");
@@ -527,23 +574,8 @@ impl<'a> Parser<'a> {
                 self.missing(D::InvalidIdentifier, "expected adjacent key segment");
                 break;
             }
-            if t.kind == K::NumCandidate
-                && let Some(i) = self.text(t).find(['.', '-'])
-            {
-                self.tokens.pop_front();
-                let split = t.range.start + i as u32;
-                let tail = &self.source[split as usize..t.range.end as usize];
-                let lexed = lexer::lex(tail, self.limits);
-                for part in lexed.tokens.into_iter().rev().filter(|t| t.kind != K::Eof) {
-                    self.tokens.push_front(LexToken {
-                        kind: part.kind,
-                        range: TextRange::new(split + part.range.start, split + part.range.end),
-                    });
-                }
-                self.tokens.push_front(LexToken {
-                    kind: K::NumCandidate,
-                    range: TextRange::new(t.range.start, split),
-                });
+            if t.kind == K::NumCandidate {
+                self.split_key_candidate(t);
             }
             let t = self.bump();
             if !segment(self.text(t)) {
@@ -551,9 +583,30 @@ impl<'a> Parser<'a> {
             }
         }
         let end = self.previous;
-        start = start.min(end);
         self.finish(m, K::SurfaceKey);
-        &self.source[start as usize..end as usize]
+        &self.source[start.min(end) as usize..end as usize]
+    }
+    fn split_key_candidate(&mut self, token: LexToken) {
+        let text = self.text(token);
+        let width = text
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count();
+        if width == text.len() {
+            return;
+        }
+        // The digit-led span is still raw at this point. Consume one key
+        // segment, then restore ordinary tokenization of its unused suffix.
+        let middle = token.range.start + width as u32;
+        self.tokens.pop_front();
+        let remainder = lexer::lex_candidate_tail(&text[width..], middle);
+        for part in remainder.into_iter().rev() {
+            self.tokens.push_front(part);
+        }
+        self.tokens.push_front(LexToken {
+            kind: K::NumCandidate,
+            range: TextRange::new(token.range.start, middle),
+        });
     }
     fn string(&mut self) -> &'a str {
         if matches!(self.kind(), K::String | K::Raw) {
@@ -571,33 +624,11 @@ impl<'a> Parser<'a> {
         }
         let t = self.bump();
         let s = self.text(t);
-        let n = lexer::number_prefix(s);
-        let suffix = &s[n..];
-        let uint = |s: &str| {
-            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
-        };
-        let unit = matches!(
-            suffix,
-            "px" | "rem"
-                | "vw"
-                | "vh"
-                | "vmin"
-                | "vmax"
-                | "%"
-                | "fr"
-                | "ms"
-                | "s"
-                | "deg"
-                | "rad"
-                | "turn"
-                | "x"
-                | "u64"
-        ) && (suffix != "u64" || uint(&s[..n]));
+        let kind = lexer::number_kind(s);
         let valid = match mode {
-            Num::Uint => uint(s),
-            Num::Number => n == s.len(),
-            Num::Unit => unit,
-            Num::Any => unit || n == s.len(),
+            Num::Uint => kind == Some(lexer::NumberKind::Uint),
+            Num::Unit => kind == Some(lexer::NumberKind::Unit),
+            Num::Any => kind.is_some(),
         };
         if !valid {
             self.error_at(D::InvalidNumberSuffix, t.range, "invalid numeric spelling");
@@ -607,36 +638,43 @@ impl<'a> Parser<'a> {
     fn reference(&mut self) {
         self.node(K::Ref, |p| {
             p.expect(K::Amp);
-            p.ident(value);
+            p.ident(bindable);
         });
     }
     fn path(&mut self) {
         self.node(K::TokenPath, |p| {
             p.key();
-            loop {
-                if p.eat(K::Dot) {
-                    p.key();
-                } else if p.kind() == K::LBracket {
-                    p.delimited(K::LBracket, K::RBracket, |p| {
-                        p.string();
-                    });
-                } else {
-                    break;
-                }
-            }
+            p.path_tail();
         });
+    }
+    fn path_tail(&mut self) {
+        loop {
+            if self.eat(K::Dot) {
+                self.key();
+            } else if self.kind() == K::LBracket {
+                self.delimited(K::LBracket, K::RBracket, |p| {
+                    p.string();
+                });
+            } else {
+                break;
+            }
+        }
     }
 }
 #[derive(Clone, Copy)]
 enum Num {
     Any,
     Uint,
-    Number,
     Unit,
 }
+const BINDINGS: &[K] = &[K::Colon, K::Bind, K::BindForward];
+const LAYERS: &[&str] = &["reset", "base", "components", "overrides"];
 fn value(s: &str) -> bool {
     let mut parts = s.split('_');
     parts.next().is_some_and(key_head) && parts.all(segment)
+}
+fn bindable(s: &str) -> bool {
+    value(s) && !matches!(s, "true" | "false" | "null" | "match")
 }
 fn type_name(s: &str) -> bool {
     s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
@@ -653,13 +691,17 @@ fn segment(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
+fn surface_key(s: &str) -> bool {
+    let mut parts = s.split('-');
+    parts.next().is_some_and(key_head) && parts.all(segment)
+}
 
 // Delimiter pairing is a single forward pass. A mismatched closer abandons
 // intervening frames, allowing an enclosing declaration block to recover.
-fn balanced_openers(tokens: &[LexToken], depth: usize) -> (HashSet<u32>, HashSet<u32>) {
+fn balanced_openers(tokens: &[LexToken], depth: usize) -> (HashMap<u32, u32>, HashSet<u32>) {
     let mut stack = Vec::with_capacity(depth);
     let mut angle_stack = VecDeque::with_capacity(depth);
-    let mut balanced = HashSet::new();
+    let mut balanced = HashMap::new();
     let mut angles = HashSet::new();
     for token in tokens {
         if let Some(close) = token.kind.closer() {
@@ -667,7 +709,7 @@ fn balanced_openers(tokens: &[LexToken], depth: usize) -> (HashSet<u32>, HashSet
         } else if token.kind.is_closer() {
             while let Some((close, offset)) = stack.pop() {
                 if close == token.kind {
-                    balanced.insert(offset);
+                    balanced.insert(offset, token.range.end);
                     break;
                 }
             }
@@ -679,12 +721,12 @@ fn balanced_openers(tokens: &[LexToken], depth: usize) -> (HashSet<u32>, HashSet
                 }
                 angle_stack.push_back(token.range.start);
             }
-            K::Gt => {
+            K::Gt | K::Ge => {
                 if let Some(offset) = angle_stack.pop_back() {
                     angles.insert(offset);
                 }
             }
-            K::Ident | K::String | K::Raw | K::Comma | K::ColonColon | K::Question => {}
+            K::Ident | K::String | K::Raw | K::Comma | K::ColonColon | K::Question | K::Pipe => {}
             kind if kind.is_trivia() => {}
             _ => angle_stack.clear(),
         }

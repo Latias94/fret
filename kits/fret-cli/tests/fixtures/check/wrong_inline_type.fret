@@ -1,1 +1,7 @@
-template Main { box width=#true; }
+@fret(1)
+
+template Main {
+    box {
+        width: true
+    }
+}

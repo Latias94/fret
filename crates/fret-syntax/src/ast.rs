@@ -17,6 +17,36 @@ views!(
     Module,
     FretHeader,
     Import,
+    Enum,
+    EnumCase,
+    Struct,
+    Field,
+    Event,
+    Forward,
+    Out,
+    Let,
+    RootBlock,
+    RootSpread,
+    ExportPart,
+    NestedStyle,
+    Choreo,
+    Edge,
+    Handoff,
+    MotionCue,
+    MotionTarget,
+    Track,
+    TrackField,
+    EventKey,
+    Case,
+    PredRun,
+    TokenTree,
+    TokenTreeGroup,
+    FormatTree,
+    TokenDefinition,
+    TokenExport,
+    TokenOverride,
+    StyleFact,
+    FocusEntry,
     Template,
     Param,
     Extern,
@@ -28,9 +58,6 @@ views!(
     LayerBlock,
     SharedStyle,
     InlineStyle,
-    Recipe,
-    RecipeAxis,
-    RecipeCase,
     Frame,
     Keyframes,
     Keymap,
@@ -38,12 +65,9 @@ views!(
     Ref,
     Actuals,
     Actual,
-    PackSpread,
     RecordField,
     Pattern,
     ValueArm,
-    AxisTest,
-    Pack,
     Property,
     Binding,
     IfNode,
@@ -187,6 +211,15 @@ impl AstNode for Item {
         matches!(
             node.kind(),
             SyntaxKind::Import
+                | SyntaxKind::Enum
+                | SyntaxKind::Struct
+                | SyntaxKind::Event
+                | SyntaxKind::Forward
+                | SyntaxKind::Out
+                | SyntaxKind::Let
+                | SyntaxKind::RootBlock
+                | SyntaxKind::NestedStyle
+                | SyntaxKind::Choreo
                 | SyntaxKind::Template
                 | SyntaxKind::Param
                 | SyntaxKind::Extern
@@ -197,7 +230,6 @@ impl AstNode for Item {
                 | SyntaxKind::LayerBlock
                 | SyntaxKind::SharedStyle
                 | SyntaxKind::InlineStyle
-                | SyntaxKind::Recipe
                 | SyntaxKind::Keyframes
                 | SyntaxKind::Keymap
                 | SyntaxKind::Node
@@ -210,7 +242,6 @@ impl AstNode for Item {
                 | SyntaxKind::Consume
                 | SyntaxKind::CommandContext
                 | SyntaxKind::On
-                | SyntaxKind::PackSpread
                 | SyntaxKind::StandaloneBlock
                 | SyntaxKind::StandaloneLeaf
                 | SyntaxKind::ErrorNode
@@ -248,7 +279,7 @@ accessors!(PostfixField, receiver -> Expr);
 accessors!(NodeArm, pattern -> Pattern);
 accessors!(RecordField, value -> Expr);
 accessors!(ValueArm, pattern -> Pattern, value -> Expr);
-accessors!(On, event -> SurfaceKey, handler -> Handler, emission -> EmitOp, set -> SetOp);
+accessors!(On, event -> EventKey, handler -> Handler, emission -> EmitOp, set -> SetOp);
 accessors!(SetOp, target -> Writable, value -> Expr);
 accessors!(EmitOp, action -> Name);
 accessors!(PartTail, key -> SurfaceKey);
@@ -261,13 +292,11 @@ accessors!(StandaloneLeaf, key -> SurfaceKey, payload -> DirectivePayload);
 accessors!(StandaloneBlock, key -> SurfaceKey, payload -> DirectivePayload, opaque -> OpaqueTree);
 iterators!(Module, items -> Item);
 iterators!(Template, items -> Item, directives -> DirectiveAttachment);
-iterators!(Node, items -> Item, directives -> DirectiveAttachment, packs -> Pack);
+iterators!(Node, items -> Item, directives -> DirectiveAttachment);
 iterators!(Theme, items -> Item, directives -> DirectiveAttachment);
 iterators!(LayerBlock, items -> Item);
 iterators!(InlineStyle, selectors -> Selector, properties -> Property, items -> Item);
 iterators!(SharedStyle, selectors -> Selector, properties -> Property, items -> Item);
-iterators!(Recipe, axes -> RecipeAxis, cases -> RecipeCase);
-iterators!(RecipeCase, styles -> SharedStyle);
 iterators!(Keyframes, frames -> Frame);
 iterators!(Slot, items -> Item);
 iterators!(SlotArgs, arguments -> SlotHeadArg);
@@ -291,8 +320,8 @@ iterators!(DirectivePayload, expressions -> Expr, keys -> SurfaceKey, references
 iterators!(DirectivePayload, fields -> DirectiveField);
 accessors!(DirectiveField, expression -> Expr, key -> SurfaceKey, record -> RecordExpr);
 impl DirectiveField {
-    pub fn name(&self) -> Option<SyntaxToken> {
-        token(self.syntax(), SyntaxKind::Ident)
+    pub fn name(&self) -> Option<SurfaceKey> {
+        child(self.syntax())
     }
     pub fn string(&self) -> Option<SyntaxToken> {
         token(self.syntax(), SyntaxKind::String).or_else(|| token(self.syntax(), SyntaxKind::Raw))
@@ -312,3 +341,25 @@ impl DirectiveField {
         })
     }
 }
+
+accessors!(Enum, name -> Name);
+accessors!(Struct, name -> Name);
+accessors!(EnumCase, payload_type -> TypeExpr);
+accessors!(Field, type_expr -> TypeExpr, default_value -> Expr);
+accessors!(Event, payload_type -> TypeExpr);
+accessors!(Out, type_expr -> TypeExpr, expression -> Expr);
+accessors!(Let, type_expr -> TypeExpr, expression -> Expr);
+accessors!(StyleFact, key -> SurfaceKey, type_expr -> TypeExpr);
+accessors!(Choreo, expression -> Expr);
+accessors!(MotionTarget, reference -> Ref);
+accessors!(TrackField, expression -> Expr);
+accessors!(NestedStyle, predicates -> PredRun);
+iterators!(Enum, cases -> EnumCase);
+iterators!(Struct, fields -> Field);
+iterators!(Node, exported_parts -> ExportPart, root_blocks -> RootBlock);
+iterators!(RootBlock, properties -> Property);
+iterators!(NestedStyle, items -> Item);
+iterators!(Pattern, cases -> Case);
+iterators!(Choreo, edges -> Edge);
+iterators!(MotionTarget, tracks -> Track);
+iterators!(Track, fields -> TrackField);

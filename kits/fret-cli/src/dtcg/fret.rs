@@ -3,52 +3,73 @@ use std::{
     fmt::Write,
 };
 
-use fret_data::{
-    BlueprintEntry, BlueprintNode, PropExpr, UiBlueprint, UiValue, parse_blueprint,
-    schema::{PropSchema, PropType},
-};
+use fret_data::{BlueprintEntry, BlueprintNode, PropExpr, UiBlueprint, UiValue, parse_blueprint};
+use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
 
 use super::reference::{Reference, ResolvedToken};
 use super::value::{self, Kind, Projection};
 use super::{Document, Error, Object, Token, invalid, validate_path};
 
-const GROUPS: &str = "dtcg-groups";
-const TYPE: &str = "dtcg-type";
-const META: &str = "dtcg-meta";
-const ORIGINAL: &str = "dtcg-original";
-const PREVIEW: &str = "dtcg-preview";
-const REF_PROPERTY: &str = "dtcg-ref-property";
-const JSON: &str = "dtcg-json";
-const TEXT: &str = "string";
-const ESCAPED_NAME: &str = "_dtcg_";
+const METADATA: &str = "dtcg-metadata";
+const ESCAPED_NAME: &str = "dtcg-x";
+const ESCAPED_THEME: &str = "dtcg_theme_";
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlockMetadata {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    groups: BTreeMap<String, Object>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tokens: BTreeMap<String, TokenMetadata>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenMetadata {
+    #[serde(default, skip_serializing_if = "Object::is_empty")]
+    properties: Object,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pointer_property: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    json: bool,
+}
 
 pub(super) fn write(
     document: &Document,
     resolved: &BTreeMap<&str, ResolvedToken<'_>>,
     theme: Option<&str>,
 ) -> Result<String, Error> {
-    let mut output = String::new();
+    let mut output = String::from("@fret(1)\n\n");
     let mut indent = "";
     if let Some(theme) = theme {
         if theme.trim().is_empty() {
             return Err(invalid("", "expected a nonempty theme name"));
         }
         output.push_str("theme ");
-        quote(&mut output, theme);
+        output.push_str(&theme_name(theme));
         output.push_str(" {\n");
-        indent = "  ";
+        indent = "    ";
     }
-    output.push_str(indent);
-    output.push_str("tokens");
-    if !document.groups.is_empty() {
-        property(&mut output, GROUPS, &encoded_json(&document.groups)?);
-    }
-    output.push_str(" {\n");
+    writeln!(output, "{indent}@tokens {{").ok();
+    let mut metadata = BlockMetadata {
+        groups: document.groups.clone(),
+        ..BlockMetadata::default()
+    };
     for (path, token) in &document.tokens {
-        output.push_str(indent);
-        output.push_str("  ");
-        write_token(&mut output, path, token, &resolved[path.as_str()])?;
+        write!(output, "{indent}    ").ok();
+        if let Some(entry) = write_token(&mut output, path, token, &resolved[path.as_str()])? {
+            metadata.tokens.insert(encode_path(path), entry);
+        }
+        output.push('\n');
+    }
+    if !metadata.groups.is_empty() || !metadata.tokens.is_empty() {
+        write!(output, "{indent}    {METADATA}: ").ok();
+        quote(&mut output, &serde_json::to_string(&metadata)?);
         output.push('\n');
     }
     output.push_str(indent);
@@ -65,82 +86,53 @@ fn write_token(
     path: &str,
     token: &Token,
     resolved: &ResolvedToken<'_>,
-) -> Result<(), Error> {
-    let name = encode_path(path);
-    if name.starts_with(|ch: char| ch.is_ascii_digit())
-        || matches!(
-            name.as_str(),
-            "tokens"
-                | "export"
-                | "param"
-                | "state"
-                | "style"
-                | "import"
-                | "true"
-                | "false"
-                | "null"
-                | "inf"
-                | "nan"
-        )
-        || PropSchema::lookup("", &name).kind == PropType::Asset
-    {
-        // A leading `$` also keeps node names that look like KDL literals unambiguous.
-        output.push('$');
-    }
-    output.push_str(&name);
-    output.push(' ');
+) -> Result<Option<TokenMetadata>, Error> {
+    write!(output, "{}: ", encode_path(path)).ok();
     let kind = resolved.kind;
     let reference = Reference::read(&token.value, path)?;
-    let mut keep_preview = false;
-    let keep_original = if let Some(target) = resolved.alias {
-        output.push('$');
-        output.push_str(&encode_path(target));
-        matches!(reference, Some(Reference::Pointer(_)))
+    let mut metadata = TokenMetadata {
+        properties: token.properties.clone(),
+        pointer_property: token.pointer_property,
+        ..TokenMetadata::default()
+    };
+    if let Some(target) = resolved.alias {
+        write!(output, "$({})", encode_path(target)).ok();
+        if matches!(reference, Some(Reference::Pointer(_))) {
+            metadata.original = Some(token.value.clone());
+        }
     } else {
-        let projection = value::project(kind, &resolved.value, path)?;
-        let uses_json = projection == Projection::Json;
-        match projection {
+        match value::project(kind, &resolved.value, path)? {
             Projection::Number(number) => output.push_str(&number.to_string()),
             Projection::Text(text)
-                if matches!(kind, Kind::String | Kind::FontFamily) && needs_encoding(&text) =>
+                if matches!(kind, Kind::Color | Kind::Dimension | Kind::Duration) =>
             {
-                write!(output, "({TEXT})").ok();
-                quote(output, &text);
+                output.push_str(&text);
             }
             Projection::Text(text) => quote(output, &text),
             Projection::Json => {
-                write!(output, "({JSON})").ok();
-                quote(output, &encoded_json(&token.value)?);
+                metadata.json = true;
+                quote(output, &serde_json::to_string(&token.value)?);
             }
         }
-        keep_preview = !uses_json
-            && (reference.is_some()
-                || kind == Kind::Color && value::rgba(&token.value, path).is_err());
-        !uses_json
-            && (keep_preview
+        if !metadata.json {
+            let keep_preview = reference.is_some()
+                || kind == Kind::Color && value::rgba(&token.value, path).is_err();
+            if keep_preview {
+                metadata.preview = Some(resolved.value.as_ref().clone());
+            }
+            if keep_preview
                 || kind == Kind::Color
-                || matches!(kind, Kind::FontFamily | Kind::FontWeight) && !token.value.is_number())
-    };
-    let mut metadata = token.properties.clone();
-    if let Some(kind) = metadata
-        .remove("$type")
-        .and_then(|kind| kind.as_str().map(str::to_owned))
-    {
-        property(output, TYPE, &kind);
+                || matches!(kind, Kind::FontFamily | Kind::FontWeight) && !token.value.is_number()
+            {
+                metadata.original = Some(token.value.clone());
+            }
+        }
     }
-    if !metadata.is_empty() {
-        property(output, META, &encoded_json(&metadata)?);
-    }
-    if keep_original {
-        property(output, ORIGINAL, &encoded_json(&token.value)?);
-    }
-    if keep_preview {
-        property(output, PREVIEW, &encoded_json(resolved.value.as_ref())?);
-    }
-    if token.pointer_property {
-        write!(output, " {REF_PROPERTY}=#true").ok();
-    }
-    Ok(())
+    Ok((!metadata.properties.is_empty()
+        || metadata.original.is_some()
+        || metadata.pointer_property
+        || metadata.json)
+        .then_some(metadata))
 }
 
 pub(super) fn read(
@@ -167,7 +159,10 @@ pub(super) fn read(
             layer
                 .arg(0)
                 .and_then(BlueprintEntry::as_str)
-                .is_some_and(|name| blueprint.canonical_name(layer.span.file_id, name) == theme)
+                .is_some_and(|name| {
+                    let name = blueprint.canonical_name(layer.span.file_id, name);
+                    name == theme || name == theme_name(theme)
+                })
         }) {
             found = true;
             for node in &layer.children {
@@ -217,7 +212,18 @@ pub(super) fn read(
             .transpose()?
             .flatten();
         let merged_kind = document.inherited_kind(path)?;
-        let token = read_token(blueprint, text, &names, path, node, kind, merged_kind)?;
+        let token = read_token(
+            blueprint,
+            text,
+            &names,
+            path,
+            node,
+            TokenRead {
+                inherited: kind,
+                merged_kind,
+                metadata: layer.metadata.get(&(file, node.tag.as_str())),
+            },
+        )?;
         document.tokens.insert((*path).clone(), token);
     }
     Ok(document)
@@ -246,16 +252,26 @@ struct Layer<'a> {
     groups: BTreeMap<String, Object>,
     file_groups: BTreeMap<u32, BTreeMap<String, Object>>,
     tokens: BTreeMap<String, (String, &'a BlueprintNode)>,
+    metadata: BTreeMap<(u32, &'a str), TokenMetadata>,
 }
 
 impl<'a> Layer<'a> {
     fn block(&mut self, blueprint: &UiBlueprint, block: &'a BlueprintNode) -> Result<(), Error> {
-        if let Some(metadata) = optional_text(block, GROUPS, "")? {
-            let groups: BTreeMap<String, Object> = decode_json(metadata, "", GROUPS)?;
+        if let Some(metadata) = block
+            .children
+            .iter()
+            .find(|node| node.tag.trim_start_matches('$') == METADATA)
+        {
+            let raw = metadata
+                .arg(0)
+                .and_then(BlueprintEntry::as_str)
+                .ok_or_else(|| invalid(METADATA, "expected a metadata string"))?;
+            let metadata: BlockMetadata = serde_json::from_str(raw)
+                .map_err(|error| invalid(METADATA, format!("invalid metadata JSON: {error}")))?;
             let file = block.span.file_id;
             let scope = blueprint.namespace(file).replace("::", ".");
             let declaring = self.file_groups.entry(file).or_default();
-            for (path, properties) in groups {
+            for (path, properties) in metadata.groups {
                 validate_path(&path, true)?;
                 let path = qualify(&scope, &path);
                 declaring
@@ -264,9 +280,17 @@ impl<'a> Layer<'a> {
                     .extend(properties.clone());
                 self.groups.entry(path).or_default().extend(properties);
             }
+            for token in &block.children {
+                if let Some(entry) = metadata.tokens.get(token.tag.trim_start_matches('$')) {
+                    self.metadata
+                        .insert((file, token.tag.as_str()), entry.clone());
+                }
+            }
         }
         for token in &block.children {
-            self.token(blueprint, token)?;
+            if token.tag.trim_start_matches('$') != METADATA {
+                self.token(blueprint, token)?;
+            }
         }
         Ok(())
     }
@@ -284,32 +308,29 @@ impl<'a> Layer<'a> {
     }
 }
 
+struct TokenRead<'a> {
+    inherited: Option<Kind>,
+    merged_kind: Option<Kind>,
+    metadata: Option<&'a TokenMetadata>,
+}
+
 fn read_token(
     blueprint: &UiBlueprint,
     source: Option<&str>,
     names: &BTreeSet<&str>,
     path: &str,
     node: &BlueprintNode,
-    inherited: Option<Kind>,
-    merged_kind: Option<Kind>,
+    context: TokenRead<'_>,
 ) -> Result<Token, Error> {
     let entry = node
         .arg(0)
         .filter(|_| node.arg(1).is_none() && node.children.is_empty())
         .ok_or_else(|| invalid(path, "expected exactly one token value"))?;
-    let mut properties: Object = optional_text(node, META, path)?
-        .map(|text| decode_json(text, path, META))
-        .transpose()?
-        .unwrap_or_default();
-    if let Some(kind) = optional_text(node, TYPE, path)? {
-        properties.insert("$type".into(), json!(kind));
-    }
-    let original: Option<Value> = optional_text(node, ORIGINAL, path)?
-        .map(|text| decode_json(text, path, ORIGINAL))
-        .transpose()?;
-    let preview: Option<Value> = optional_text(node, PREVIEW, path)?
-        .map(|text| decode_json(text, path, PREVIEW))
-        .transpose()?;
+    let default = TokenMetadata::default();
+    let metadata = context.metadata.unwrap_or(&default);
+    let mut properties = metadata.properties.clone();
+    let original = metadata.original.as_ref();
+    let preview = metadata.preview.as_ref();
     let namespace = blueprint.namespace(entry.span.file_id);
     let value = if let PropExpr::Token(target) = &entry.value {
         let canonical = blueprint.canonical_token(entry.span.file_id, target);
@@ -322,7 +343,7 @@ fn read_token(
             return Err(invalid(path, format!("unknown token {canonical:?}")));
         };
         let target = decode_symbol(symbol)?;
-        if let Some(original) = &original
+        if let Some(original) = original
             && let Some(Reference::Pointer(pointer)) = Reference::read(original, path)?
             && let Some(previous) = pointer.token_path()
         {
@@ -335,11 +356,24 @@ fn read_token(
             json!(format!("{{{target}}}"))
         }
     } else {
-        let expected = Kind::declared(&properties, path)?.or(inherited);
-        let original = original.as_ref();
-        let preview = preview.as_ref();
-        let (kind, mut value) = read_literal(source, entry, expected, original, preview, path)?;
-        if expected.is_none() || merged_kind != Some(kind) && !properties.contains_key("$type") {
+        let expected = Kind::declared(&properties, path)?.or(context.inherited);
+        let (kind, mut value) = if metadata.json {
+            let kind =
+                expected.ok_or_else(|| invalid(path, "a JSON token requires a DTCG type"))?;
+            let raw = entry
+                .as_str()
+                .ok_or_else(|| invalid(path, "expected a quoted JSON payload"))?;
+            (
+                kind,
+                serde_json::from_str(raw)
+                    .map_err(|error| invalid(path, format!("invalid token JSON: {error}")))?,
+            )
+        } else {
+            read_literal(source, entry, expected, original, preview, path)?
+        };
+        if expected.is_none()
+            || context.merged_kind != Some(kind) && !properties.contains_key("$type")
+        {
             properties.insert("$type".into(), json!(kind));
         }
         if let (Some(original), Some(preview)) = (original, preview)
@@ -357,10 +391,7 @@ fn read_token(
         }
         value
     };
-    let pointer_property = node
-        .prop(REF_PROPERTY)
-        .is_some_and(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true))))
-        && value.get("$ref").is_some();
+    let pointer_property = metadata.pointer_property && value.get("$ref").is_some();
     Ok(Token {
         properties,
         value,
@@ -401,14 +432,6 @@ fn read_literal(
     path: &str,
 ) -> Result<(Kind, Value), Error> {
     use Kind::*;
-    let annotation = entry.annotation.as_deref();
-    if annotation == Some(JSON) {
-        let kind = expected.ok_or_else(|| invalid(path, "a JSON token requires a dtcg-type"))?;
-        let text = entry
-            .as_str()
-            .ok_or_else(|| invalid(path, "expected a quoted JSON payload"))?;
-        return Ok((kind, decode_json(text, path, JSON)?));
-    }
     let (kind, value) = match &entry.value {
         PropExpr::Literal(UiValue::Color(color)) => {
             let [r, g, b, a] = color.to_array().map(f64::from);
@@ -425,40 +448,26 @@ fn read_literal(
             };
             (Color, color)
         }
-        PropExpr::Literal(UiValue::Length(length)) => {
-            let value = if let Some(unit @ ("px" | "rem")) = annotation {
-                // `Length` is exposed through `UiValue` but its type lives in fret-core.
-                let serialized: Value = serde_json::from_str(&serde_json::to_string(length)?)?;
-                let tag = if unit == "px" { "Px" } else { "Rem" };
-                json!({ "value": serialized[tag], "unit": unit })
-            } else {
-                quoted_unit(source, entry, &["px", "rem"], path)?
-                    .ok_or_else(|| invalid(path, "dimension unit must be px or rem"))?
-            };
+        PropExpr::Literal(UiValue::Length(_)) => {
+            let value = literal_unit(source, entry, &["px", "rem"])?
+                .ok_or_else(|| invalid(path, "dimension unit must be px or rem"))?;
             (Dimension, value)
         }
         PropExpr::Literal(UiValue::I64(number)) => {
-            native_number((*number).into(), expected, original)
+            number_token((*number).into(), expected, original)
         }
         PropExpr::Literal(UiValue::U64(number)) => {
-            native_number((*number).into(), expected, original)
+            number_token((*number).into(), expected, original)
         }
         PropExpr::Literal(UiValue::F64(number)) => {
-            if let Some(unit @ ("ms" | "s")) = annotation {
-                let number = if unit == "s" {
-                    number / 1000.0
-                } else {
-                    *number
-                };
-                (Duration, json!({ "value": number, "unit": unit }))
-            } else if let Some(quantity) = quoted_unit(source, entry, &["ms", "s"], path)? {
+            if let Some(quantity) = literal_unit(source, entry, &["ms", "s"])? {
                 (Duration, quantity)
             } else {
                 let number = entry_source(source, entry)
                     .and_then(|source| source.parse::<serde_json::Number>().ok())
                     .or_else(|| serde_json::Number::from_f64(*number))
                     .ok_or_else(|| invalid(path, "expected a finite number"))?;
-                native_number(number, expected, original)
+                number_token(number, expected, original)
             }
         }
         _ => {
@@ -486,7 +495,7 @@ fn read_literal(
     Ok((kind, value))
 }
 
-fn native_number(number: Number, kind: Option<Kind>, original: Option<&Value>) -> (Kind, Value) {
+fn number_token(number: Number, kind: Option<Kind>, original: Option<&Value>) -> (Kind, Value) {
     match kind {
         Some(Kind::Dimension) => (Kind::Dimension, json!({ "value": number, "unit": "px" })),
         Some(Kind::Duration) => (Kind::Duration, json!({ "value": number, "unit": "ms" })),
@@ -503,28 +512,16 @@ fn native_number(number: Number, kind: Option<Kind>, original: Option<&Value>) -
     }
 }
 
-fn quoted_unit(
+fn literal_unit(
     source: Option<&str>,
     entry: &BlueprintEntry,
     units: &[&str],
-    path: &str,
 ) -> Result<Option<Value>, Error> {
     let Some(raw) = entry_source(source, entry) else {
         return Ok(None);
     };
-    if !raw.starts_with(['"', '#']) {
-        return Ok(None);
-    }
-    // A name is decoded as text by the shared parser, without unit coercion.
-    let blueprint = parse_blueprint(&format!("theme {raw} {{}}\n"))?;
-    let text = blueprint
-        .declarations("theme")
-        .next()
-        .and_then(|node| node.arg(0))
-        .and_then(BlueprintEntry::as_str)
-        .ok_or_else(|| invalid(path, "expected a quoted unit"))?;
     for &unit in units {
-        if let Some(number) = text.strip_suffix(unit) {
+        if let Some(number) = raw.strip_suffix(unit) {
             let numeric = serde_json::from_str::<Number>(number)
                 .ok()
                 .or_else(|| number.parse::<f64>().ok().and_then(Number::from_f64));
@@ -539,27 +536,6 @@ fn quoted_unit(
 fn entry_source<'a>(source: Option<&'a str>, entry: &BlueprintEntry) -> Option<&'a str> {
     let start = entry.span.start;
     source?.get(start..start.checked_add(entry.span.len)?)
-}
-
-fn optional_text<'a>(
-    node: &'a BlueprintNode,
-    property: &str,
-    path: &str,
-) -> Result<Option<&'a str>, Error> {
-    node.prop(property)
-        .map(|entry| {
-            entry
-                .as_str()
-                .ok_or_else(|| invalid(path, format!("{property} must be a literal string")))
-        })
-        .transpose()
-}
-
-fn property(output: &mut String, name: &str, value: &str) {
-    output.push(' ');
-    output.push_str(name);
-    output.push('=');
-    quote(output, value);
 }
 
 fn quote(output: &mut String, text: &str) {
@@ -582,58 +558,41 @@ fn quote(output: &mut String, text: &str) {
     output.push('"');
 }
 
-fn needs_encoding(text: &str) -> bool {
-    text.contains(['{', '}']) || text.starts_with('#') || text.starts_with("safe-") || {
-        let split = text.find(|ch: char| !matches!(ch, '0'..='9' | '+' | '-' | '.' | 'e' | 'E'));
-        split.is_some_and(|split| {
-            let (number, unit) = text.split_at(split);
-            matches!(
-                unit,
-                "px" | "rem" | "ms" | "s" | "%" | "vw" | "vh" | "vmin" | "vmax"
-            ) && number.bytes().any(|byte| byte.is_ascii_digit())
+fn valid_token_segment(name: &str) -> bool {
+    name.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && name.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
         })
-    }
-}
-
-fn escape_payload(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('{', "%7B")
-        .replace('}', "%7D")
-}
-
-fn unescape_payload(text: &str) -> String {
-    text.replace("%7B", "{")
-        .replace("%7D", "}")
-        .replace("%25", "%")
-}
-
-fn encoded_json(value: &impl serde::Serialize) -> Result<String, Error> {
-    Ok(escape_payload(&serde_json::to_string(value)?))
-}
-
-fn decode_json<T: serde::de::DeserializeOwned>(
-    text: &str,
-    path: &str,
-    field: &str,
-) -> Result<T, Error> {
-    serde_json::from_str(&unescape_payload(text))
-        .map_err(|error| invalid(path, format!("invalid {field} JSON: {error}")))
-}
-
-fn native_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
 }
 
 fn encoded_segment(name: &str, reserved_root: bool) -> bool {
-    !native_name(name)
-        || !name.split('-').all(|part| {
-            part.starts_with(|ch: char| ch == '_' || ch.is_alphabetic() || ch.is_ascii_digit())
-        })
+    !valid_token_segment(name)
         || name.starts_with(ESCAPED_NAME)
+        || name == METADATA
         || reserved_root && matches!(name, "env" | "locale")
+}
+
+fn theme_name(name: &str) -> String {
+    if name.starts_with(|ch: char| ch.is_ascii_lowercase())
+        && name.split('_').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        })
+        && !name.starts_with(ESCAPED_THEME)
+        && !matches!(name, "true" | "false" | "null")
+    {
+        return name.to_owned();
+    }
+    let mut encoded = ESCAPED_THEME.to_owned();
+    for byte in name.bytes() {
+        write!(encoded, "{byte:02x}").ok();
+    }
+    encoded
 }
 
 fn encode_path(path: &str) -> String {

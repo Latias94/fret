@@ -139,7 +139,7 @@ fn removing_bindings_repairs_pending_work_and_reverse_indices() {
     let path = store.path("label");
     let nodes = [(); 3].map(|_| tree.spawn(NodeKind::Text("".into()), NodeStyle::default()));
     let [first, kept, last] = nodes;
-    let selected = Arc::new(CompiledExpr::compile_expr("label == 'three'", |_| path).unwrap());
+    let selected = Arc::new(CompiledExpr::compile_expr(r#"label == "three""#, |_| path).unwrap());
     let binding = || {
         vec![
             ("value".into(), Arc::new(CompiledExpr::Direct(path)), None),
@@ -530,10 +530,15 @@ fn relative_local_edits_use_one_baseline_and_respect_an_external_write() {
 #[test]
 fn retiring_a_local_channel_cancels_only_its_saved_edit() {
     let source = r#"
-        state position: vec3 = "{initial}"
+        @fret(1)
+
+        state position: Vec3 = initial
         template Main {
-            if "{visible}" {
-                text_input id=editor bind:value="{position.y}"
+            if (visible) {
+                text_input &editor {
+                    key: "editor";
+                    value <=> position.y
+                }
             }
         }
     "#;
@@ -854,10 +859,18 @@ fn retiring_mounts_reclaims_names_without_aliasing_existing_readers() {
     let document = || {
         parse_blueprint(
             r#"
-state count 4
-computed total "count + host_value"
-tokens { base 2; }
-template Main { text "{total} {$base} {$missing}"; }
+@fret(1)
+
+state count: Int = 4
+computed total: Value = count + host_value
+@tokens {
+    base: 2
+}
+template Main {
+    text {
+        value: f"{total} {$(base)} {$(missing)}"
+    }
+}
 "#,
         )
         .unwrap()
@@ -897,8 +910,9 @@ template Main { text "{total} {$base} {$missing}"; }
     }
     assert_ne!(count, replacement);
     assert_eq!(store.get(replacement), Some(&UiValue::I64(4)));
+    assert!(store.set(replacement, 17_i64.into()));
     store.flush(&mut peer);
-    assert_eq!(peer.kind(label), Some(&NodeKind::Text("".into())));
+    assert_eq!(peer.kind(label), Some(&NodeKind::Text("5".into())));
     assert_eq!(store.get_typed(mirror), None);
 
     let fresh_id = fresh.tree_id();
@@ -916,7 +930,13 @@ template Main { text "{total} {$base} {$missing}"; }
 fn dropped_anonymous_mounts_do_not_hide_later_paths_from_inspection() {
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
-    let document = || parse_blueprint("state local 4\ntemplate Main { box; }").unwrap();
+    let document = || {
+        parse_blueprint(
+            r#"@fret(1)
+state local: Int = 4; template Main { box }"#,
+        )
+        .unwrap()
+    };
     for _ in 0..80 {
         let mount = mount_blueprint(&mut tree, &mut store, document(), "Main", None).unwrap();
         let name = mount.namespace().qualify("local");
@@ -944,7 +964,11 @@ fn dropped_anonymous_mounts_do_not_hide_later_paths_from_inspection() {
 fn rejected_mount_transaction_restores_live_names_and_recycles_only_its_paths() {
     let mut store = DataStore::new();
     let mut tree = UiTree::new();
-    let baseline = parse_blueprint("state count 4\ntemplate Main { text \"{count}\"; }").unwrap();
+    let baseline = parse_blueprint(
+        r#"@fret(1)
+state count: Int = 4; template Main { text { value: count } }"#,
+    )
+    .unwrap();
     let mut mount = mount_blueprint(&mut tree, &mut store, baseline, "Main", None).unwrap();
     let new_name = mount.namespace().qualify("extra");
     let old_name = mount.namespace().qualify("count");
@@ -953,10 +977,16 @@ fn rejected_mount_transaction_restores_live_names_and_recycles_only_its_paths() 
 
     let invalid = parse_blueprint(
         r#"
-state count 5
-state extra 9
-computed loop "loop + 1"
-template Main { text "{extra}"; }
+@fret(1)
+
+state count: Int = 5
+state extra: Int = 9
+computed loop: Value = loop + 1
+template Main {
+    text {
+        value: extra
+    }
+}
 "#,
     )
     .unwrap();
@@ -1132,9 +1162,15 @@ fn inspection_writes_use_live_extern_contracts() {
     let mut store = DataStore::new();
     let blueprint = parse_blueprint(
         r#"
-        extern count i64
-        extern locked bool read-only=#true
-        template Main { text "{count} {locked}"; }
+        @fret(1)
+
+        extern count: Int = "count"
+        extern readonly locked: Bool = "locked"
+        template Main {
+            text {
+                value: f"{count} {locked ? "true" : "false"}"
+            }
+        }
         "#,
     )
     .unwrap();
@@ -1174,8 +1210,15 @@ fn inspection_redacts_vector_aliases_and_transitive_computed_paths_before_flush(
     assert!(store.set(initial, UiValue::Vec3([1.0, 2.0, 3.0])));
     let blueprint = parse_blueprint(
         r#"
-        state position: vec3 = "{initial}"
-        template Main { text_input id=editor bind:value="{position.y}"; }
+        @fret(1)
+
+        state position: Vec3 = initial
+        template Main {
+            text_input &editor {
+                key: "editor";
+                value <=> position.y
+            }
+        }
         "#,
     )
     .unwrap();
@@ -1281,7 +1324,7 @@ fn localizer_replacement_and_revision_both_invalidate() {
     let mut peer = UiTree::new();
     let mut store = DataStore::new();
     let title = store.path("title");
-    let expr = CompiledExpr::compile_expr("t('title')", |path| store.path(path)).unwrap();
+    let expr = CompiledExpr::compile_expr(r#"t("title")"#, |path| store.path(path)).unwrap();
     store.replace_computed([(title, Some(expr))]).unwrap();
     let revision = Arc::new(AtomicU64::new(0));
     store.set_localizer(Some(Box::new(Locale(

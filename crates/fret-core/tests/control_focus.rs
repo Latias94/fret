@@ -32,6 +32,391 @@ fn key(tree: &mut UiTree, root: NodeId, key: KeyCode, modifiers: Modifiers) -> b
 }
 
 #[test]
+fn pointer_focus_is_visible_on_text_editors_but_not_buttons() {
+    use fret_core::{PseudoState, input::PointerPhase, text::TextEditConfig};
+
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let button = node(&mut tree, Some(root), true);
+    let editors = [false, true].map(|multiline| {
+        let editor = tree.spawn(
+            NodeKind::Text("edit me".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        );
+        tree.append_child(root, editor).unwrap();
+        let mut config = TextEditConfig::default();
+        config.multiline = multiline;
+        tree.set_text_input(editor, Some(config));
+        editor
+    });
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 150.0, 50.0))
+        .unwrap();
+    for (index, id) in [editors[0], editors[1], button].into_iter().enumerate() {
+        let x = 50.0 * index as f32;
+        tree.node_mut(id)
+            .unwrap()
+            .set_bounds(Rect::new(x, 0.0, 45.0, 40.0))
+            .unwrap();
+        let point = [x + 10.0, 10.0];
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            let _ = tree.dispatch(root, phase.at(PointerId::Mouse, point), Default::default());
+        }
+        assert_eq!(tree.focused(), Some(id));
+        assert_eq!(tree.focus_visible(), id != button);
+        assert_eq!(
+            tree.pseudo_state(id).contains(PseudoState::FOCUS_VISIBLE),
+            id != button
+        );
+    }
+}
+
+#[test]
+fn focus_visible_follows_programmatic_handoff_and_survives_mouse_motion() {
+    use fret_core::{PseudoState, input::PointerPhase};
+
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let editor = tree
+        .spawn_child(
+            root,
+            NodeKind::Text("editor".into()),
+            NodeStyle::default().with(|style| style.focus_mode = fret_core::FocusMode::All),
+        )
+        .unwrap();
+    let button = node(&mut tree, Some(root), true);
+    tree.set_text_input(editor, Some(Default::default()));
+    for (id, bounds) in [
+        (root, Rect::new(0.0, 0.0, 100.0, 40.0)),
+        (editor, Rect::new(0.0, 0.0, 50.0, 40.0)),
+        (button, Rect::new(50.0, 0.0, 50.0, 40.0)),
+    ] {
+        tree.node_mut(id).unwrap().set_bounds(bounds).unwrap();
+    }
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        let _ = tree.dispatch(
+            root,
+            phase.at(PointerId::Mouse, [10.0, 10.0]),
+            Default::default(),
+        );
+    }
+    assert_eq!(tree.focused(), Some(editor));
+    assert!(tree.focus_visible());
+    assert!(tree.set_focus_in(root, button));
+    assert!(
+        tree.pseudo_state(button)
+            .contains(PseudoState::FOCUS_VISIBLE)
+    );
+    assert!(key(
+        &mut tree,
+        root,
+        KeyCode::Tab,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        }
+    ));
+    assert_eq!(tree.focused(), Some(editor));
+    assert!(key(&mut tree, root, KeyCode::Tab, Modifiers::default()));
+    assert_eq!(tree.focused(), Some(button));
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Move([15.0, 0.0]).at(PointerId::Mouse, [25.0, 10.0]),
+        Default::default(),
+    );
+    assert_eq!(tree.active_input_device(), ActiveInputDevice::Mouse);
+    assert_eq!(tree.focused(), Some(button));
+    assert!(
+        tree.pseudo_state(button)
+            .contains(PseudoState::FOCUS_VISIBLE)
+    );
+}
+
+#[test]
+fn contents_cannot_take_native_focus_but_its_child_remains_focusable() {
+    use fret_core::{FocusMode, layout::Display};
+
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let wrapper = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.display = Display::Contents;
+            }),
+        )
+        .unwrap();
+    let child = node(&mut tree, Some(wrapper), true);
+    tree.set_control_focus_mode(wrapper, Some(FocusMode::All));
+    assert!(!tree.eligibility(wrapper).is_focus_eligible());
+    assert!(!tree.set_focus_in(root, wrapper));
+    assert!(!tree.set_accessibility_focus(root, wrapper));
+    assert!(tree.tab_focus(root, false));
+    assert_eq!(tree.focused(), Some(child));
+    assert!(tree.set_focus_in(root, child));
+    for display in [Display::Flex, Display::Contents] {
+        tree.node_mut(wrapper)
+            .unwrap()
+            .edit_style(|style| style.display = display)
+            .unwrap();
+        if display == Display::Flex {
+            assert!(tree.set_focus_in(root, wrapper));
+        } else {
+            assert_ne!(tree.focused(), Some(wrapper));
+        }
+    }
+}
+
+#[test]
+fn keep_prior_preserves_text_focus_and_preedit_while_pointer_activation_runs() {
+    use fret_core::{FocusMode, FocusOnPointer, input::PointerPhase};
+
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let editor = tree.spawn(
+        NodeKind::Text("draft".into()),
+        NodeStyle::default().with(|style| style.focus_mode = FocusMode::All),
+    );
+    tree.append_child(root, editor).unwrap();
+    tree.set_text_input(editor, Some(Default::default()));
+    let tool = node(&mut tree, Some(root), true);
+    let icon = node(&mut tree, Some(tool), false);
+    for (id, bounds) in [
+        (root, Rect::new(0.0, 0.0, 140.0, 40.0)),
+        (editor, Rect::new(0.0, 0.0, 70.0, 40.0)),
+        (tool, Rect::new(80.0, 0.0, 60.0, 40.0)),
+        (icon, Rect::new(90.0, 0.0, 20.0, 20.0)),
+    ] {
+        tree.node_mut(id).unwrap().set_bounds(bounds).unwrap();
+    }
+    assert!(tree.set_focus_in(root, editor));
+    let _ = tree.dispatch(
+        root,
+        InputEvent::ImePreedit {
+            text: "test".into(),
+            selection_utf16: None,
+        },
+        Default::default(),
+    );
+    let marked = tree.marked_range_utf16(editor);
+    assert!(marked.is_some());
+    tree.set_focus_on_pointer(tool, FocusOnPointer::KeepPrior);
+    tree.set_click_action(tool, Some(ActionId(45)));
+    let click = |tree: &mut UiTree| {
+        for phase in [
+            PointerPhase::Down(PointerButton::Primary),
+            PointerPhase::Up(PointerButton::Primary),
+        ] {
+            let response = tree.dispatch(
+                root,
+                phase.at(PointerId::Mouse, [100.0, 10.0]),
+                Default::default(),
+            );
+            assert_eq!(response.target, Some(icon));
+        }
+    };
+    click(&mut tree);
+    assert_eq!(tree.focused(), Some(editor));
+    assert_eq!(tree.marked_range_utf16(editor), marked);
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(45),
+            ..
+        }]
+    ));
+
+    assert!(tree.set_focus_in(root, tool));
+    assert_eq!(tree.focused(), Some(tool));
+    assert!(tree.set_focus_in(root, editor));
+    tree.set_focus_on_pointer(tool, FocusOnPointer::Default);
+    click(&mut tree);
+    assert_eq!(tree.focused(), Some(tool));
+}
+
+#[test]
+fn routing_trace_reports_pointer_filters_clips_modal_focus_and_ime_ownership() {
+    use fret_core::{
+        ClipPath, DispatchOptions, RoutingEvent, RoutingOutcome, RoutingReason, input::PointerPhase,
+    };
+
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let underlay = node(&mut tree, Some(root), true);
+    let front = node(&mut tree, Some(root), true);
+    for id in [root, underlay, front] {
+        tree.node_mut(id)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 80.0, 40.0))
+            .unwrap();
+    }
+    tree.enable_routing_trace(true);
+    let probe = PointerPhase::Move([0.0; 2]).at(PointerId::Mouse, [30.0, 15.0]);
+    let _ = tree.dispatch(
+        root,
+        probe.clone(),
+        DispatchOptions {
+            hit_filter: Some(&|id, _| id != front),
+            ..Default::default()
+        },
+    );
+    let trace = tree.take_routing_trace().unwrap();
+    let entry = &trace.entries()[0];
+    assert_eq!(entry.event, RoutingEvent::Pointer);
+    assert_eq!(entry.hit_target, Some(underlay));
+    assert_eq!(entry.final_target, Some(underlay));
+    assert_eq!(entry.blocked_by, None);
+    assert_eq!(
+        entry.skipped_hits,
+        [fret_core::SkippedHit {
+            node: front,
+            reason: RoutingReason::PointerFilter
+        }]
+    );
+
+    let clip = ClipPath::polygon(&[
+        [Length::Px(0.0), Length::Px(0.0)],
+        [Length::Px(10.0), Length::Px(0.0)],
+        [Length::Px(0.0), Length::Px(10.0)],
+    ])
+    .unwrap();
+    tree.node_mut(front)
+        .unwrap()
+        .edit_style(|style| style.clip_path = Some(clip))
+        .unwrap();
+    let _ = tree.dispatch(root, probe, Default::default());
+    let trace = tree.take_routing_trace().unwrap();
+    assert_eq!(trace.entries()[0].blocked_by, None);
+    assert_eq!(
+        trace.entries()[0].skipped_hits,
+        [fret_core::SkippedHit {
+            node: front,
+            reason: RoutingReason::Clip
+        }]
+    );
+
+    let editor = tree.spawn(
+        NodeKind::Text("editor".into()),
+        NodeStyle::default().with(|style| {
+            style.focus_mode = fret_core::FocusMode::All;
+        }),
+    );
+    tree.append_child(front, editor).unwrap();
+    tree.set_text_input(editor, Some(Default::default()));
+    tree.open_layer(root, Layer::new(front, LayerKind::Modal))
+        .unwrap();
+    assert!(tree.set_focus_in(root, editor));
+    let _ = tree.take_routing_trace();
+    assert!(!tree.set_focus_in(root, underlay));
+    let trace = tree.take_routing_trace().unwrap();
+    let record = trace
+        .entries()
+        .iter()
+        .find(|record| matches!(record.event, RoutingEvent::Focus(_)))
+        .unwrap();
+    assert_eq!(record.hit_target, Some(underlay));
+    assert_eq!(record.final_target, Some(editor));
+    assert_eq!(record.outcome, RoutingOutcome::Blocked);
+    assert_eq!(record.reason, RoutingReason::ModalTrap);
+    assert_eq!(record.blocked_by, Some(front));
+
+    let _ = tree.dispatch(
+        root,
+        InputEvent::ImePreedit {
+            text: "編".into(),
+            selection_utf16: None,
+        },
+        Default::default(),
+    );
+    assert!(key(&mut tree, root, KeyCode::Enter, Modifiers::default()));
+    let trace = tree.take_routing_trace().unwrap();
+    let [record] = trace.entries() else {
+        panic!("expected one key route");
+    };
+    assert_eq!(record.event, RoutingEvent::Key);
+    assert_eq!(record.hit_target, Some(editor));
+    assert_eq!(record.final_target, Some(editor));
+    assert_eq!(record.reason, RoutingReason::ImePreedit);
+    assert_eq!(record.blocked_by, Some(editor));
+}
+
+#[test]
+fn handled_clicks_do_not_attribute_skipped_hit_candidates_as_blockers() {
+    use fret_core::{
+        ClipPath, EventKind, PointerFilter, RoutingEvent, RoutingOutcome, RoutingReason,
+        input::PointerPhase,
+    };
+
+    let mut tree = UiTree::new();
+    let root = node(&mut tree, None, false);
+    let parent = node(&mut tree, Some(root), false);
+    let button = node(&mut tree, Some(parent), false);
+    let sibling = node(&mut tree, Some(root), false);
+    for id in [root, parent, button, sibling] {
+        tree.node_mut(id)
+            .unwrap()
+            .set_bounds(Rect::new(0.0, 0.0, 80.0, 40.0))
+            .unwrap();
+    }
+    tree.node_mut(parent)
+        .unwrap()
+        .edit_style(|style| style.pointer_filter = PointerFilter::IgnoreSelf)
+        .unwrap();
+    tree.node_mut(sibling)
+        .unwrap()
+        .edit_style(|style| {
+            style.clip_path = ClipPath::polygon(&[
+                [Length::Px(0.0), Length::Px(0.0)],
+                [Length::Px(10.0), Length::Px(0.0)],
+                [Length::Px(0.0), Length::Px(10.0)],
+            ]);
+        })
+        .unwrap();
+    tree.set_event_actions(button, &[(EventKind::PointerUp, ActionId(1))]);
+    tree.set_click_action(button, Some(ActionId(2)));
+    tree.enable_routing_trace(true);
+    let mut send = |phase: PointerPhase| {
+        tree.dispatch(
+            root,
+            phase.at(PointerId::Mouse, [30.0, 15.0]),
+            Default::default(),
+        )
+    };
+    send(PointerPhase::Down(PointerButton::Primary));
+    assert!(send(PointerPhase::Up(PointerButton::Primary)).consumed);
+    let trace = tree.take_routing_trace().unwrap();
+    let route = trace
+        .entries()
+        .iter()
+        .rfind(|route| route.event == RoutingEvent::Pointer)
+        .unwrap();
+    assert_eq!(route.outcome, RoutingOutcome::Handled);
+    assert_eq!(route.final_target, Some(button));
+    assert_eq!(route.blocked_by, None);
+    assert_eq!(
+        route.skipped_hits,
+        [
+            fret_core::SkippedHit {
+                node: sibling,
+                reason: RoutingReason::Clip
+            },
+            fret_core::SkippedHit {
+                node: parent,
+                reason: RoutingReason::PointerFilter
+            },
+        ]
+    );
+}
+
+#[test]
 fn roving_scope_uses_one_tab_stop_and_remembers_the_last_interacted_member() {
     let mut tree = UiTree::new();
     let root = node(&mut tree, None, false);

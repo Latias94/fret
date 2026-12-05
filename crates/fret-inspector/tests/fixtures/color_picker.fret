@@ -1,69 +1,266 @@
-tokens {
-    face "#232b39"
-    track "#48546a"
-    checker_a "#c6cbd3"
-    checker_b "#747e92"
-}
+@fret(1)
 
-style ".ink-face" {
-    bg $face
-    flex-direction column
-    align-items start
-    gap 4
-}
-style ".ink-track" { bg $track; }
+extern ink_material: Material
 
+action ink_bytes() = "ink.bytes"
+action ink_cone() = "ink.cone"
+action ink_dismiss() = "ink.dismiss"
+action ink_encoded() = "ink.encoded"
+action ink_keep() = "ink.keep"
+action ink_other() = "ink.other"
+action ink_perceptual() = "ink.perceptual"
+action ink_raw() = "ink.raw"
+action ink_recent(Color) = "ink.recent"
+action ink_sample() = "ink.sample"
+action ink_saved(Color) = "ink.saved"
+action ink_stop() = "ink.stop"
+@tokens {
+    face: #232b39
+    track: #48546a
+    checker-a: #c6cbd3
+    checker-b: #747e92
+}
+style (.ink-face) {
+    bg: $(face)
+    flex-direction: "column"
+    align-items: "start"
+    gap: 4px
+}
+style (.ink-track) {
+    bg: $(track)
+}
+struct PickerView {
+    open: Bool
+    linear: Color
+    base_rgba: Vec4
+    hue: Number
+    saturation: Number
+    tone: Number
+    alpha: Number
+    ev: Number
+    ev_min: Number
+    ev_max: Number
+    ev_step: Number
+    plane_x: Length
+    plane_y: Length
+    hue_x: Length
+    alpha_x: Length
+    ev_x: Length
+    plane_mode: Number
+    readout: String
+    hex: String
+    hex_sdr_preview: Bool
+    invalid_part: String
+    sampling: Bool
+}
+struct Swatch {
+    id: String
+    color: Color
+    display: Color
+    label: String
+}
+struct PickerSwatches {
+    saved: List<Swatch>
+    recent: List<Swatch>
+}
 template InkPanel {
-    state sample_view #null
-    state palettes #null
-    state stops: string = ""
-    state red_text: string = ""
-    state hex_text: string = ""
-
-    ink_console id=workbench class=ink-face picker-view="{sample_view}" picker-swatches="{palettes}" {
-        box id=sheet part=plane class=ink-track width=100 height=100 focusable=#true aria-label="Color plane" {
-            custom material="{ink_material}" width="100%" height="100%" pointer-filter=ignore-tree \
-                material-param.float.0="{sample_view.plane_mode}" material-param.float.4="{sample_view.hue}" \
-                material-param.vec4.16="{sample_view.base_rgba}"
-        }
-        box gap=4 {
-            box id=spectrum part=hue-track class=ink-track width=100 height=20 focusable=#true aria-label="Hue"
-            box id=opacity part=alpha-track class=ink-track width=100 height=20 focusable=#true aria-label="Opacity" {
-                box width=50 height=20 bg=$checker_a pointer-filter=ignore-tree
-                box width=50 height=20 bg=$checker_b pointer-filter=ignore-tree
-                custom material="{ink_material}" position=absolute width="100%" height="100%" pointer-filter=ignore-tree \
-                    material-param.float.0=2 material-param.vec4.16="{sample_view.base_rgba}"
-            }
-            box id=light-power part=exposure-track class=ink-track width=100 height=20 focusable=#true aria-label="Exposure"
-        }
-        box gap=4 {
-            button "SV" id=cone part=sv-tab on-click=ink.cone width=50 height=24
-            button "OKHSL" id=perceptual part=okhsl-tab on-click=ink.perceptual width=66 height=24
-            button "Linear" id=raw part=linear-tab on-click=ink.raw width=60 height=24
-            button "sRGB" id=encoded part=srgb-tab on-click=ink.encoded width=60 height=24
-            button "Hex" id=bytes part=hex-tab on-click=ink.bytes width=50 height=24
-        }
-        box gap=4 {
-            text_input id=amp part=exposure-number bind:value="{stops}" commit=enter width=68 height=24 aria-label="Exposure in stops"
-            text_input id=red part=red-number bind:value="{red_text}" commit=enter width=80 height=24 aria-label="Red channel"
-            text_input id=notation part=hex bind:value="{hex_text}" commit=enter width=120 height=24 aria-label="Hex" \
-                aria-invalid="{sample_view.invalid_part == 'hex'}"
-            text id=warning "SDR preview" display="{sample_view.hex_sdr_preview ? 'flex' : 'none'}"
-        }
-        box id=samples group=swatches gap=4 {
-            button "Save" id=keep part=save-swatch on-click=ink.keep width=56 height=24
-            for item=ink in="{palettes.saved}" key=id {
-                button "Saved" id=saved part=saved-swatch on-click=ink.saved arg="{ink.color}" bg="{ink.color}" width=56 height=24
-            }
-            for item=ink in="{palettes.recent}" key=id {
-                button "Recent" id=recent part=recent-swatch on-click=ink.recent arg="{ink.color}" bg="{ink.color}" width=56 height=24
+    state sample_view: PickerView? = null
+    state palettes: PickerSwatches = {saved: [], recent: []}
+    state stops: String = ""
+    state red_text: String = ""
+    state hex_text: String = ""
+    ink_console &workbench {
+        key: "workbench"
+        class: "ink-face"
+        picker-view: sample_view
+        picker-swatches: palettes
+        box &sheet @part(plane) {
+            key: "sheet"
+            class: "ink-track"
+            width: 100px
+            height: 100px
+            focusable: true
+            aria-label: "Color plane"
+            custom {
+                @material(ink_material, params: {float_0: sample_view.plane_mode, float_4: sample_view.hue, vec4_16: sample_view.base_rgba})
+                width: 100%
+                height: 100%
+                pointer-filter: "ignore-tree"
             }
         }
-        box gap=4 {
-            button "Sample" id=sample part=eyedropper on-click=ink.sample width=66 height=24
-            button "Stop" id=stop part=cancel-eyedropper on-click=ink.stop width=56 height=24
-            button "Dismiss" id=dismiss part=close on-click=ink.dismiss width=70 height=24
-            button "Other" id=other on-click=ink.other width=56 height=24
+        box {
+            gap: 4px
+            box &spectrum @part(hue-track) {
+                key: "spectrum"
+                class: "ink-track"
+                width: 100px
+                height: 20px
+                focusable: true
+                aria-label: "Hue"
+            }
+            box &opacity @part(alpha-track) {
+                key: "opacity"
+                class: "ink-track"
+                width: 100px
+                height: 20px
+                focusable: true
+                aria-label: "Opacity"
+                box {
+                    width: 50px
+                    height: 20px
+                    bg: $(checker-a)
+                    pointer-filter: "ignore-tree"
+                }
+                box {
+                    width: 50px
+                    height: 20px
+                    bg: $(checker-b)
+                    pointer-filter: "ignore-tree"
+                }
+                custom {
+                    @material(ink_material, params: {float_0: 2, vec4_16: sample_view.base_rgba})
+                    position: "absolute"
+                    width: 100%
+                    height: 100%
+                    pointer-filter: "ignore-tree"
+                }
+            }
+            box &light_power @part(exposure-track) {
+                key: "light_power"
+                class: "ink-track"
+                width: 100px
+                height: 20px
+                focusable: true
+                aria-label: "Exposure"
+            }
+        }
+        box {
+            gap: 4px
+            button &cone @part(sv-tab) {
+                key: "cone"
+                value: "SV"
+                on click => emit ink_cone()
+                width: 50px
+                height: 24px
+            }
+            button &perceptual @part(okhsl-tab) {
+                key: "perceptual"
+                value: "OKHSL"
+                on click => emit ink_perceptual()
+                width: 66px
+                height: 24px
+            }
+            button &raw @part(linear-tab) {
+                key: "raw"
+                value: "Linear"
+                on click => emit ink_raw()
+                width: 60px
+                height: 24px
+            }
+            button &encoded @part(srgb-tab) {
+                key: "encoded"
+                value: "sRGB"
+                on click => emit ink_encoded()
+                width: 60px
+                height: 24px
+            }
+            button &bytes @part(hex-tab) {
+                key: "bytes"
+                value: "Hex"
+                on click => emit ink_bytes()
+                width: 50px
+                height: 24px
+            }
+        }
+        box {
+            gap: 4px
+            text_input &amp @part(exposure-number) {
+                key: "amp"
+                value <=> stops using enter
+                width: 68px
+                height: 24px
+                aria-label: "Exposure in stops"
+            }
+            text_input &red @part(red-number) {
+                key: "red"
+                value <=> red_text using enter
+                width: 80px
+                height: 24px
+                aria-label: "Red channel"
+            }
+            text_input &notation @part(hex) {
+                key: "notation"
+                value <=> hex_text using enter
+                width: 120px
+                height: 24px
+                aria-label: "Hex"
+                aria-invalid: sample_view.invalid_part == "hex"
+            }
+            text &warning {
+                key: "warning"
+                value: "SDR preview"
+                display: sample_view.hex_sdr_preview ? "flex" : "none"
+            }
+        }
+        box &samples {
+            group: "swatches"
+            gap: 4px
+            button &keep @part(save-swatch) {
+                key: "keep"
+                value: "Save"
+                on click => emit ink_keep()
+                width: 56px
+                height: 24px
+            }
+            for ink in (palettes.saved) key (ink.id) {
+                button &saved @part(saved-swatch) {
+                    value: "Saved"
+                    on click => emit ink_saved(ink.color)
+                    bg: ink.color
+                    width: 56px
+                    height: 24px
+                }
+            }
+            for ink in (palettes.recent) key (ink.id) {
+                button &recent @part(recent-swatch) {
+                    value: "Recent"
+                    on click => emit ink_recent(ink.color)
+                    bg: ink.color
+                    width: 56px
+                    height: 24px
+                }
+            }
+        }
+        box {
+            gap: 4px
+            button &sample @part(eyedropper) {
+                key: "sample"
+                value: "Sample"
+                on click => emit ink_sample()
+                width: 66px
+                height: 24px
+            }
+            button &stop @part(cancel-eyedropper) {
+                key: "stop"
+                value: "Stop"
+                on click => emit ink_stop()
+                width: 56px
+                height: 24px
+            }
+            button &dismiss @part(close) {
+                key: "dismiss"
+                value: "Dismiss"
+                on click => emit ink_dismiss()
+                width: 70px
+                height: 24px
+            }
+            button &other {
+                key: "other"
+                value: "Other"
+                on click => emit ink_other()
+                width: 56px
+                height: 24px
+            }
         }
     }
 }

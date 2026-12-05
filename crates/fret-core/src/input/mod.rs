@@ -16,6 +16,7 @@ mod keymap;
 mod keys;
 mod pointer;
 mod submenu;
+mod trace;
 mod world;
 
 pub use capture::{CaptureIntercept, CaptureRule};
@@ -32,7 +33,12 @@ pub use hit::HitFilter;
 pub use hover::CursorResolver;
 pub use keymap::{KeyBinding, KeyChord, KeyRoutePolicy, Keymap, PendingKeyChord, ShortcutStroke};
 pub use keys::{KeyCode, PhysicalKey, ShortcutPlatform};
+pub use pointer::FocusOnPointer;
 pub use submenu::SafeCorridor;
+pub use trace::{
+    RoutingEvent, RoutingOutcome, RoutingReason, RoutingTrace, RoutingTraceEntry,
+    RoutingTraceSubscription, ScrollCandidate, ScrollDecision, SkippedHit,
+};
 pub use world::{
     Ray3, WorldPointerRouter, WorldPointerTarget, WorldUiFace, WorldUiHit, WorldUiPanel,
     WorldUiQuad,
@@ -55,7 +61,7 @@ use crate::{
 
 mod edits;
 pub use edits::{AuthoredEvent, CompletionStamps};
-pub use edits::{AuthoredInputRoute, InputRoleBinding};
+pub use edits::{AuthoredEventInput, AuthoredInputRoute, InputRoleBinding};
 
 records! {
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq, Hash, Default)]
@@ -647,7 +653,7 @@ records! {
         buttons: SmallVec<[ButtonPress; 4]>, ancestor_path: InputPath,
         outside_presses: SmallVec<[pointer::OutsidePress; 2]>,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
-        control_pointer_focus: SparseSecondaryMap<NodeId, NodeId>,
+        control_pointer_focus: SparseSecondaryMap<NodeId, FocusOnPointer>,
         pub(crate) control_focus_modes: SparseSecondaryMap<NodeId, crate::FocusMode>,
         drag_sources: FxHashMap<NodeId, drag::DragSource>,
         drop_targets: FxHashMap<NodeId, drag::DropRegistration>,
@@ -657,6 +663,9 @@ records! {
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
         shortcut_availability: Option<CommandAvailability>,
+        routing_trace: Option<RoutingTrace>,
+        trace_subscribers: Vec<trace::TraceSubscriber>,
+        trace_dispatch: trace::TraceDispatch,
         edits: edits::Edits, handlers: edits::Handlers,
         action_origin: Option<(SeatId, NodeId, Option<TransactionId>)>,
         cue_origin: Option<(ChangeSource, SeatId)>,
@@ -1147,6 +1156,15 @@ impl UiTree {
     }
 
     fn switch_device(&mut self, seat: SeatId, device: ActiveInputDevice) {
+        self.switch_device_with_focus(seat, device, false);
+    }
+
+    fn switch_device_with_focus(
+        &mut self,
+        seat: SeatId,
+        device: ActiveInputDevice,
+        preserve_focus_visible: bool,
+    ) {
         if let Some((_, surface, _)) = self.input.action_origin
             && self.kind(surface).is_some()
             && let Some(entry) = self.input.device_projections.entry(surface)
@@ -1162,7 +1180,7 @@ impl UiTree {
             self.input.activity = crate::tree::next_identity();
             self.input.mouse_drift = [0.0; 2];
         }
-        if self.set_seat_device(seat, device) && seat == SeatId::PRIMARY {
+        if self.set_seat_device(seat, device, preserve_focus_visible) && seat == SeatId::PRIMARY {
             self.clear_pointer_hovers();
         }
     }
@@ -1245,12 +1263,21 @@ impl UiTree {
         options: DispatchOptions<'_>,
         hover: HoverTracking,
     ) -> InputResponse {
+        self.reap_mount_interaction_scopes();
+        self.reap_portals();
         self.with_input_origin(root, event.seat(), |tree| {
-            tree.route_input(root, event, options, hover)
+            if tree.is_routing_trace_enabled(root)
+                && let Some(kind) = RoutingEvent::of(&event)
+            {
+                return tree.trace_dispatch(root, kind, event.seat(), |tree| {
+                    tree.route_input::<true>(root, event, options, hover)
+                });
+            }
+            tree.route_input::<false>(root, event, options, hover)
         })
     }
 
-    fn route_input(
+    fn route_input<const TRACE: bool>(
         &mut self,
         root: NodeId,
         event: InputEvent,
@@ -1291,7 +1318,7 @@ impl UiTree {
                     | InputEvent::Cancel { .. }
             );
         let mut response = if let Some(pointer) = pointer {
-            self.pointer(root, pointer, &mut path, filters)
+            self.pointer::<TRACE>(root, pointer, &mut path, filters)
         } else {
             match event {
                 InputEvent::PointerCancel { id } => {
@@ -1345,7 +1372,7 @@ impl UiTree {
                 InputEvent::GamepadAxis { seat, axis, value } => {
                     self.route_gamepad_axis(root, seat, axis, value)
                 }
-                event => self.dispatch_keys(root, event, &mut path, filters.hit),
+                event => self.dispatch_keys::<TRACE>(root, event, &mut path, filters.hit),
             }
         };
         self.input.ancestor_path = path;
@@ -1358,7 +1385,7 @@ impl UiTree {
             let new_focus = self
                 .focused_for_seat(seat)
                 .filter(|&id| keyboard && Some(id) != previous_focus);
-            self.cancel_tooltip_except_focus(root, new_focus);
+            self.cancel_tooltip_for_target(root, response.target.or(previous_focus), new_focus);
             if new_focus.is_some() {
                 let _ = self.tick_tooltips(root, 0.0);
             }

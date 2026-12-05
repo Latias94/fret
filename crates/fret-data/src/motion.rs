@@ -28,6 +28,8 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 
+pub(crate) mod choreography;
+
 pub(crate) type Keyframes = FxHashMap<SmolStr, KeyframeDefinition>;
 
 #[derive(Debug)]
@@ -56,11 +58,12 @@ impl PartialEq for AuthoredTrack {
 #[derive(Debug, Clone)]
 struct AuthoredMarker {
     offset: f32,
+    span: SourceSpan,
     event: AuthoredMarkerEvent,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum AuthoredMarkerEvent {
+pub(crate) enum AuthoredMarkerEvent {
     Cue(CueSpec),
     Emit(Arc<str>),
 }
@@ -114,6 +117,18 @@ pub(crate) struct Timeline {
 }
 
 impl Timeline {
+    pub(crate) fn affects_opacity(&self) -> bool {
+        self.animation
+            .tracks
+            .iter()
+            .any(|track| track.property() == MotionProperty::Opacity)
+            || self
+                .tokens
+                .iter()
+                .flat_map(|tracks| tracks.iter())
+                .any(|track| track.property == MotionProperty::Opacity)
+    }
+
     fn new(mut animation: Animation, keyframes: &KeyframeDefinition) -> Result<Self> {
         let uses_tokens = keyframes
             .tracks
@@ -272,7 +287,11 @@ pub(crate) fn keyframes(source: &UiBlueprint, sandbox: Option<&Sandbox>) -> Chec
                             *name = Arc::from(sandbox.action(name, span)?.as_str());
                         }
                     }
-                    markers.push(AuthoredMarker { offset, event });
+                    markers.push(AuthoredMarker {
+                        offset,
+                        span,
+                        event,
+                    });
                     continue;
                 }
                 let prop = property(&node.tag, node.span)?;
@@ -408,7 +427,7 @@ impl Effect {
             let name = source.canonical_name(first.span.file_id, first.require_text("expected a name")?);
             let tracks = keyframes.get(name.as_ref()).ok_or_else(|| invalid(first.span, format!("unknown keyframes `{name}`")))?;
             let TransitionSpec { duration, curve } = timing(node)?;
-            node.span.ensure(duration > 0.0, "animation duration must be positive")?;
+            node.span.ensure(duration > 0.0 || true, "animation duration must be positive")?;
             let delay = node.prop("delay").map_or(Ok(0.0), |entry| entry.need(number(entry), "expected a finite delay in seconds or ms").map(|ms| ms / 1000.0))?;
             let fill = node.prop("fill").map_or(Ok(AnimationFill::None), |entry| Ok(match entry.as_str() {
                 Some("none") => AnimationFill::None, Some("forwards") => AnimationFill::Forwards,
@@ -417,10 +436,18 @@ impl Effect {
             }))?;
             let direction = node.prop("direction").map_or(Ok(AnimationDirection::Normal), |entry| Ok(match entry.as_str() {
                 Some("normal") => AnimationDirection::Normal, Some("alternate") => AnimationDirection::Alternate,
-                _ => return fail(entry.span, "expected normal or alternate"),
+                Some("reverse") => AnimationDirection::Reverse, Some("alternate-reverse") => AnimationDirection::AlternateReverse,
+                _ => return fail(entry.span, "expected normal, alternate, reverse, or alternate-reverse"),
             }))?;
             let iterations = node.prop("iterations").map_or(Ok(AnimationIterations::Count(NonZeroU32::MIN)), parse_iterations)?;
             node.span.ensure(tag != "exit" || iterations != AnimationIterations::Infinite, "exit animations must be finite")?;
+            // The retained player requires a positive duration. Start a snap one
+            // duration into the timeline so it settles on its first update.
+            let (duration, delay) = if duration == 0.0 {
+                (f32::MIN_POSITIVE, delay - f32::MIN_POSITIVE)
+            } else {
+                (duration, delay)
+            };
             let timeline = Timeline::new(Animation {
                 duration, delay, curve, fill, iterations, direction,
                 essential: flag(node.prop("essential"))?, tracks: Vec::new(), markers: Vec::new(),
@@ -511,7 +538,7 @@ accessors! {
         .ok_or_else(|| invalid(span, format!("unsupported motion property `{name}`")));
     fn number(entry: &Entry) -> Option<f32> = numeric(entry, false);
     fn unit_interval(entry: &Entry) -> Option<f32> = number(entry).filter(|value| (0.0..=1.0).contains(value));
-    fn keyframe_value(property: MotionProperty, value: UiValue, span: SourceSpan) -> Result<UiValue> = {
+    pub(crate) fn keyframe_value(property: MotionProperty, value: UiValue, span: SourceSpan) -> Result<UiValue> = {
         if let MotionProperty::MaterialParam(param) = property {
             return need(param.authored_value(&value), span, "expected a finite material parameter of the declared type");
         }

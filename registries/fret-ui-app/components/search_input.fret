@@ -1,74 +1,130 @@
+@fret(1)
+
 import "field.fret"
-import "@fret-ui/icons/index.fret" as=icons
-
-style ".app-search-input" { transition border-color "80ms" ease-out; }
-style ".app-search-input:hover" { border-color $border.strong; }
-style ".app-search-input:disabled" { border-color $border.default; bg $surface.raised; }
-style ".app-search-editor" {
-    width 0
-    min-width 0
-    height "100%"
-    flex-grow 1
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-    vertical-align center
-    text-box-trim "cap-alphabetic"
-    caret-color $text.caret
-    selection-color $text.selection
-    placeholder-color $text.placeholder
-    wrap #false
-    clip-children #true
-    cursor text
+import "@fret-ui/icons/index.fret" as icons
+style (.app-search-input) {
+    @transition(border-color, 80.0ms, "ease-out")
 }
-style ".app-search-editor:disabled" { color $text.disabled; placeholder-color $text.disabled; cursor auto; }
-style ".app-search-count" {
-    padding-start $space.sm
-    padding-end $space.sm
-    bg $surface.elevated
-    color $text.secondary
-    radius $radius.pill
-    font-family $font.ui
-    font-size $font.size-sm
-    font-variant-numeric tabular
-    line-height 20
-    wrap #false
+style (.app-search-input:hover) {
+    border-color: $(border.strong)
 }
-style ".app-search-clear" {
-    width 24
-    height 24
-    flex-shrink 0
-    align-items center
-    justify-content center
-    radius $radius.sm
-    cursor pointer
-    transition bg "80ms" ease-out
+style (.app-search-input:disabled) {
+    border-color: $(border.default)
+    bg: $(surface.raised)
 }
-style ".app-search-clear:hover" { bg $surface.elevated; }
-style ".app-search-clear:active" { bg $accent.subtle; transition bg "0ms" linear; }
-style ".app-search-clear:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".app-search-clear:disabled" { bg "{alpha($surface.raised, 0)}"; cursor auto; }
-
+style (.app-search-editor) {
+    width: 0px
+    min-width: 0px
+    height: 100%
+    flex-grow: 1
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    vertical-align: "center"
+    text-box-trim: "cap-alphabetic"
+    caret-color: $(text.caret)
+    selection-color: $(text.selection)
+    placeholder-color: $(text.placeholder)
+    wrap: false
+    clip-children: true
+    cursor: "text"
+}
+style (.app-search-editor:disabled) {
+    color: $(text.disabled)
+    placeholder-color: $(text.disabled)
+    cursor: "auto"
+}
+style (.app-search-count) {
+    padding-start: $(space.sm)
+    padding-end: $(space.sm)
+    bg: $(surface.elevated)
+    color: $(text.secondary)
+    radius: $(radius.pill)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-variant-numeric: "tabular"
+    line-height: 20px
+    wrap: false
+}
+style (.app-search-clear) {
+    width: 24px
+    height: 24px
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+    radius: $(radius.sm)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease-out")
+}
+style (.app-search-clear:hover) {
+    bg: $(surface.elevated)
+}
+style (.app-search-clear:active) {
+    bg: $(accent.subtle)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-search-clear:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.app-search-clear:disabled) {
+    bg: alpha($(surface.raised), 0)
+    cursor: "auto"
+}
 export template SearchInput {
-    param query
-    param label: string = "Search"
-    param placeholder: string = "Search…"
-    param match_count #null
-    param clear_label: string = "Clear search"
-    param disabled: bool = #false
-    param autofocus: bool = #false
-
-    box id=search-input-frame part=frame class="app-input-group app-search-input" disabled="{disabled}" ...rest {
-        use icons::Icon id=search-icon path=$icons::icon.search color="{disabled ? $text.disabled : $text.muted}" pointer-filter=ignore-tree
-        text_input id=search-input part=input class=app-search-editor aria-label="{label}" placeholder="{placeholder}" \
-            bind:value="{query}" commit=change autofocus="{autofocus}" clear-on-escape=#true
-        if "{match_count != null}" id=search-count-visible {
-            text id=search-match-count part=count class=app-search-count value="{match_count}" \
-                aria-label="{match_count} {match_count == 1 ? 'match' : 'matches'}" role=status aria-live=polite
+    param inout query: String
+    param label: String = "Search"
+    param placeholder: String = "Search…"
+    param match_count: Int? = null
+    param clear_label: String = "Clear search"
+    param disabled: Bool = false
+    param autofocus: Bool = false
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &search_input_frame @part(frame) ...root {
+        class: "app-input-group app-search-input"
+        forward-focus: &search_input
+        disabled: disabled
+        icons::Icon &search_icon(
+            path: $(icons::icon.search),
+            color: disabled ? $(text.disabled) : $(text.muted),
+        ) {
+            root {
+                pointer-filter: "ignore-tree"
+            }
         }
-        if "{(query ?? '') != ''}" id=search-clear-visible {
-            button id=search-clear part=clear class=app-search-clear aria-label="{clear_label}" clear-text="#search-input" {
-                use icons::Icon id=clear-icon path=$icons::icon.close color="{disabled ? $text.disabled : $text.secondary}" pointer-filter=ignore-tree
+        text_input &search_input @part(input) {
+            key: "search_input"
+            class: "app-search-editor"
+            aria-label: label
+            placeholder: placeholder
+            value <=>? query using change
+            autofocus: autofocus
+            clear-on-escape: true
+        }
+        if (match_count != null) {
+            text &search_match_count @part(count) {
+                key: "search_match_count"
+                class: "app-search-count"
+                value: match_count
+                aria-label: f"{match_count ?? 0} {match_count == 1 ? "match" : "matches"}"
+                role: "status"
+                aria-live: "polite"
+            }
+        }
+        if ((query ?? "") != "") {
+            button &search_clear @part(clear) {
+                key: "search_clear"
+                class: "app-search-clear"
+                aria-label: clear_label
+                clear-text: "#search_input"
+                icons::Icon &clear_icon(
+                    path: $(icons::icon.close),
+                    color: disabled ? $(text.disabled) : $(text.secondary),
+                ) {
+                    root {
+                        pointer-filter: "ignore-tree"
+                    }
+                }
             }
         }
     }

@@ -25,16 +25,17 @@ use super::{Result, set_value};
 const SOURCE: &str = "editor-devtools.fret";
 const OPEN_PATH: &str = "editor.devtools_open";
 const SKIN: &[u8] = br#"
-    import "@fret-ui/studio/components/devtools.fret" as=studio
-    import "@fret-ui/studio/themes/dark.fret" as=studio
-    theme dark color-scheme=dark {
-        import "@fret-ui/studio/themes/dark.fret" as=studio
+    @fret(1)
+    import "@fret-ui/studio/components/devtools.fret" as studio
+    import "@fret-ui/studio/themes/dark.fret"
+    theme dark @theme(palette: "dark") {
+        import "@fret-ui/studio/themes/dark.fret"
     }
-    theme light color-scheme=light {
-        import "@fret-ui/studio/themes/light.fret" as=studio
+    theme light @theme(palette: "light") {
+        import "@fret-ui/studio/themes/light.fret"
     }
-    theme high-contrast high-contrast=#true {
-        import "@fret-ui/studio/themes/high-contrast.fret" as=studio
+    theme high_contrast @theme(contrast: true) {
+        import "@fret-ui/studio/themes/high-contrast.fret"
     }
 "#;
 
@@ -330,11 +331,27 @@ mod tests {
                 &mut store,
                 parse_blueprint(
                     r#"
+                    @fret(1)
+
+                    extern readonly devtools_open: Bool? = "editor.devtools_open"
+                    action fixture_activate() = "fixture.activate"
                     template DiagnosticScene {
-                        box width=560 height=360 flex-direction=column {
-                            button id=subject width=112 height=24 label="Subject" on-click=fixture.activate
-                            host_slot id=devtools-slot width="100%" \
-                                display="{editor.devtools_open == true ? 'flex' : 'none'}"
+                        box {
+                            width: 560px
+                            height: 360px
+                            flex-direction: "column"
+                            button &subject {
+                                key: "subject"
+                                width: 112px
+                                height: 24px
+                                label: "Subject"
+                                on click => emit fixture_activate()
+                            }
+                            host_slot &devtools_slot {
+                                key: "devtools_slot"
+                                width: 100%
+                                display: devtools_open == true ? "flex" : "none"
+                            }
                         }
                     }
                     "#,
@@ -347,7 +364,7 @@ mod tests {
             let root = subject.root();
             let ui = HostedSurface::new(tree, store, fret_base::BaseRuntime::default(), root);
             let diagnostics =
-                Diagnostics::new(subject.host_slot("devtools-slot").unwrap()).unwrap();
+                Diagnostics::new(subject.host_slot("devtools_slot").unwrap()).unwrap();
             let mut scene = Self {
                 ui,
                 subject,
@@ -390,7 +407,7 @@ mod tests {
             self.ui
                 .tree
                 .find_by_key(self.diagnostics.tools.root().unwrap(), key)
-                .unwrap()
+                .unwrap_or_else(|| panic!("missing Studio DevTools control `{key}`"))
         }
 
         fn click(&mut self, key: &str) {
@@ -516,9 +533,9 @@ mod tests {
             EventTrace::Route(RouteTrace { target: Some(route), kind: RouteKind::PointerCapture, .. }),
             EventTrace::Action { kind: ActionKind::Trigger(_), source: Some(source), .. },
         ] if *target == subject && *route == subject && *source == subject));
-        assert_eq!(scene.rendered_event_count(), "3 events · 0 dropped");
+        assert_eq!(scene.rendered_event_count(), "3 events \u{b7} 0 dropped");
         scene.click("devtools-filter-routing");
-        assert_eq!(scene.rendered_event_count(), "1 events · 0 dropped");
+        assert_eq!(scene.rendered_event_count(), "1 events \u{b7} 0 dropped");
 
         scene.click("devtools-pause");
         scene.diagnostics.record_action(&scene.ui.store, &action);

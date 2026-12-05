@@ -1,8 +1,10 @@
-//! Strict KDL v2 parsing and source provenance for declarative `.fret` assets.
+//! Lowered blueprints and source provenance for declarative `.fret` assets.
 
 mod diagnostics;
 mod source;
-mod syntax;
+pub use crate::lowering::{
+    parse_blueprint, parse_blueprint_document, parse_blueprint_with_file_id,
+};
 
 pub use diagnostics::{BlueprintError, Diagnostic};
 pub use source::{SourceSnapshot, SourceStore};
@@ -10,12 +12,12 @@ pub use source::{SourceSnapshot, SourceStore};
 use crate::{
     asset::{AssetDependency, AssetRef, AssetUri, PackageRoots},
     expr::{
-        CompiledExpr as Expr, NativeExprOptions, NativeLocalization, NativeValueType, PathAccess,
+        CompiledExpr as Expr, ExprOptions, ExprType, LocalizationProfile, PathAccess,
         PathAccessError, VectorChannel,
     },
     macros::{accessors, data_records},
     patch::extract_manifest,
-    schema::{PropSchema, PropType, edge_group, edges, property_kind},
+    schema::PropSchema,
     value::{PathId, PathOrigin, UiValue, is_asset_path, is_system_token, token_path},
 };
 use PropExpr::*;
@@ -28,10 +30,8 @@ use fret_core::{
 use fret_render::Color;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{borrow::Cow, sync::Arc};
-use syntax::{RawEntry, RawKind, RawNode};
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "SourceSpan")]
@@ -57,10 +57,8 @@ data_records! {
         pub source_snapshots: Vec<Arc<SourceSnapshot>>,
         /// Package boundaries used when resolving assets in this source.
         pub package_roots: PackageRoots,
-        /// Selects native compilation and validation for this document and its edits.
-        pub native: bool,
         /// Host-supplied localization profiles indexed by the declaring file's projection ID.
-        pub native_localization: FxHashMap<u32, Arc<NativeLocalization>>,
+        pub localization: FxHashMap<u32, Arc<LocalizationProfile>>,
     }
     [Clone, PartialEq, Eq] pub struct ManifestEntry {
         pub name: SmolStr, pub span: SourceSpan,
@@ -76,8 +74,7 @@ data_records! {
         pub templates: Vec<ManifestEntry>, pub assets: Vec<ManifestEntry>,
     }
     [Clone, PartialEq, Serialize, Deserialize] pub enum PropExpr {
-        Literal(UiValue), Expression(SmolStr), Binding(SmolStr), Token(SmolStr), Localize(SmolStr), Asset(AssetRef),
-        NativeExpression(SmolStr),
+        Literal(UiValue), WriteTarget(SmolStr), Token(SmolStr), Asset(AssetRef), Expression(SmolStr),
     }
 }
 pub(crate) trait SpanCheck {
@@ -103,15 +100,16 @@ impl BlueprintEntry {
         pub(crate) fn require_text(&self, message: &'static str) -> Parsed<&str> = self.need(self.as_str(), message);
         pub(crate) fn need<T>(&self, value: Option<T>, message: &'static str) -> Parsed<T> = need(value, self.span, message);
     }
-    pub(crate) fn compile_with_native_options(
+    pub(crate) fn compile_with_options(
         &self,
         mut resolve: impl FnMut(&str) -> Result<PathAccess<PathId>, PathAccessError>,
-        declared_type: impl FnMut(&str) -> Option<NativeValueType>,
-        options: NativeExprOptions<'_>,
+        declared_type: impl FnMut(&str) -> Option<ExprType>,
+        options: ExprOptions<'_>,
+        match_domain: impl FnMut(&fret_syntax::SyntaxNode) -> Option<crate::expr::MatchDomain>,
     ) -> Parsed<Option<Expr>> {
         let expr = match &self.value {
             Literal(_) | Asset(_) => return Ok(None),
-            Expression(code) if self.field().starts_with("bind:") => {
+            WriteTarget(code) => {
                 if crate::expr::SelfMetric::parse(code.trim().trim_matches(['{', '}']).trim())
                     .is_some()
                 {
@@ -122,21 +120,22 @@ impl BlueprintEntry {
                     .map(Some)
                     .map_err(|error| invalid(self.span, error.to_string()));
             }
-            Expression(code) => Expr::compile_expr_with_access(code, resolve),
-            NativeExpression(code) => {
-                Expr::compile_native_document_expr(code, resolve, declared_type, options)
-            }
-            Binding(code) => Expr::compile_template_with_access(code, resolve),
+            Expression(code) => Expr::compile_expr_with_match_domains(
+                code,
+                resolve,
+                declared_type,
+                options,
+                match_domain,
+            ),
             Token(token) => {
                 return resolve(token)
                     .map(Expr::from_path_access)
                     .map(Some)
                     .map_err(|error| invalid(self.span, error.to_string()));
             }
-            Localize(key) => Ok(Expr::localize_literal(key.clone())),
         };
         expr.map(Some).map_err(|error| {
-            let span = if matches!(self.value, NativeExpression(_)) {
+            let span = if matches!(self.value, Expression(_)) {
                 source_span(
                     self.span.file_id,
                     self.span.start + error.offset.min(self.span.len),
@@ -151,7 +150,7 @@ impl BlueprintEntry {
 }
 accessors! {
     pub(crate) fn use_argument(entry: &BlueprintEntry) -> Option<&str> = entry.name.as_deref()
-        .filter(|name| !name.starts_with('@') && !matches!(*name, "id" | "key" | "theme" | "fallback" | "when" | "merge-props"));
+        .filter(|name| !name.starts_with('@') && !matches!(*name, "id" | "key" | "theme" | "fallback" | "when"));
 }
 
 pub(crate) fn parameter_name(argument: &str) -> &str {
@@ -166,8 +165,8 @@ impl BlueprintNode {
         pub(crate) fn args(&self) -> impl Iterator<Item = &BlueprintEntry> =
             self.entries.iter().filter(|entry| entry.name.is_none());
         pub(crate) fn text(&self, name: &str) -> Option<&str> = self.prop(name)?.as_str();
-        pub(crate) fn authored_id(&self) -> Option<&str> = (self.tag != "render-slot").then(|| self.text("id")).flatten();
-        pub(crate) fn key(&self) -> Option<&str> = self.authored_id().or_else(|| self.text("key").filter(|_| self.tag != "for"));
+        pub(crate) fn authored_id(&self) -> Option<&str> = self.text("@handle").or_else(|| (self.tag != "render-slot").then(|| self.text("id")).flatten());
+        pub(crate) fn key(&self) -> Option<&str> = self.text("@site-key").or_else(|| self.text("key").filter(|_| self.tag != "for")).or_else(|| self.authored_id());
         pub(crate) fn require_arg(&self, index: usize) -> Parsed<&BlueprintEntry> = self.arg(index)
             .ok_or_else(|| invalid(self.span, format!("missing argument {}", index + 1)));
         pub(crate) fn name(&self) -> Parsed<&str> = match self.arg(0) {
@@ -183,16 +182,16 @@ impl BlueprintNode {
         };
         pub(crate) fn loop_inputs(&self) -> Parsed<(&BlueprintEntry, &str, &str)> = {
             let inputs = || Some((self.prop("in")?, self.text("item")?, self.text("key")?));
-            need(inputs(), self.span, LOOP_INPUTS)
+            need(inputs(), self.span, "`for` requires an item, key and source")
         };
         pub(crate) fn validate_host_slot(&self) -> Parsed<()> = self.span.ensure(
-            self.tag != "host_slot" || self.text("id").is_some_and(|id| !id.is_empty()), "`host_slot` requires a literal `id`");
+            self.tag != "host_slot" || self.text("key").or_else(|| self.text("id")).is_some_and(|id| !id.is_empty()), "`host_slot` requires a literal key");
     }
 }
 impl UiBlueprint {
-    /// Supplies Native localization options for a source file or one of its projections.
-    pub fn with_native_localization(mut self, file_id: u32, profile: NativeLocalization) -> Self {
-        self.native_localization.insert(file_id, Arc::new(profile));
+    /// Supplies localization options for a source file or one of its projections.
+    pub fn with_localization(mut self, file_id: u32, profile: LocalizationProfile) -> Self {
+        self.localization.insert(file_id, Arc::new(profile));
         self
     }
 
@@ -240,8 +239,8 @@ impl UiBlueprint {
     }
 
     fn private_local_name(&self, file: u32, name: &str) -> Option<Cow<'static, str>> {
-        let source = self.source(file).filter(|_| self.native && file != 0)?;
-        let projection = source.native.as_ref()?;
+        let source = self.source(file).filter(|_| file != 0)?;
+        let projection = &source.projection;
         let activation = projection.activation.and_then(|span| {
             self.declarations
                 .iter()
@@ -310,454 +309,6 @@ accessors! {
     pub(crate) fn need<T>(value: Option<T>, span: SourceSpan, message: &'static str) -> Parsed<T> =
         value.ok_or_else(|| invalid(span, message));
     pub(crate) fn source_span(file_id: u32, start: usize, len: usize) -> SourceSpan = SourceSpan { file_id, start, len };
-    pub fn parse_blueprint(source: &str) -> Parsed<UiBlueprint> = parse_blueprint_with_file_id(source, 0);
-    pub fn parse_blueprint_with_file_id(source: &str, file_id: u32) -> Parsed<UiBlueprint> = parse_blueprint_document(source, file_id, None);
-}
-
-pub(crate) fn parse_blueprint_document(
-    source: &str,
-    file_id: u32,
-    snapshot: Option<&Arc<SourceSnapshot>>,
-) -> Parsed<UiBlueprint> {
-    let (nodes, errors) = syntax::parse(source);
-    let mut context = ParseContext {
-        file_id,
-        source,
-        snapshot: snapshot.cloned(),
-        diagnostics: Vec::new(),
-    };
-    for error in errors {
-        context.report(invalid(context.span(&error.span), error.message), None);
-    }
-    let declarations = context.nodes(&nodes, File, "");
-    if context.diagnostics.is_empty() {
-        Ok(UiBlueprint {
-            declarations,
-            ..UiBlueprint::default()
-        })
-    } else {
-        context
-            .diagnostics
-            .sort_by_key(|diagnostic| diagnostic.span.start);
-        let first = &context.diagnostics[0];
-        Err(BlueprintError {
-            span: first.span,
-            message: first.message.clone(),
-            diagnostics: context.diagnostics,
-            control: None,
-        })
-    }
-}
-
-const DECLARATIONS: &[&str] = &[
-    "action",
-    "computed",
-    "extern",
-    "export",
-    "import",
-    "key-context",
-    "keyframes",
-    "keymap",
-    "layer",
-    "state",
-    "style",
-    "template",
-    "theme",
-    "tokens",
-];
-
-struct ParseContext<'a> {
-    file_id: u32,
-    source: &'a str,
-    snapshot: Option<Arc<SourceSnapshot>>,
-    diagnostics: Vec<Diagnostic>,
-}
-
-impl ParseContext<'_> {
-    fn span(&self, range: &std::ops::Range<usize>) -> SourceSpan {
-        source_span(self.file_id, range.start, range.len())
-    }
-
-    fn nodes(
-        &mut self,
-        nodes: &[RawNode<'_>],
-        scope: Scope,
-        style_target: &str,
-    ) -> Vec<BlueprintNode> {
-        nodes
-            .iter()
-            .filter_map(|node| match parse_node(self, node, scope, style_target) {
-                Ok(node) => Some(node),
-                Err(error) => {
-                    let suggestion = (scope == File && syntax(scope, &node.name).is_none())
-                        .then(|| closest_declaration(&node.name))
-                        .flatten();
-                    self.report(error, suggestion);
-                    None
-                }
-            })
-            .collect()
-    }
-
-    fn report(&mut self, error: BlueprintError, suggestion: Option<SmolStr>) {
-        if self.diagnostics.len() == 32 {
-            return;
-        }
-        let snapshot = self
-            .snapshot
-            .get_or_insert_with(|| Arc::new(SourceSnapshot::anonymous(self.source)));
-        self.diagnostics.push(Diagnostic::new(
-            Arc::clone(snapshot),
-            error.span,
-            error.message,
-            suggestion,
-        ));
-    }
-}
-
-fn closest_declaration(name: &str) -> Option<SmolStr> {
-    if !name.is_ascii() || name.len() > 16 {
-        return None;
-    }
-    DECLARATIONS
-        .iter()
-        .filter_map(|&word| {
-            let mut row = [0; "key-context".len() + 1];
-            for (index, cost) in row.iter_mut().enumerate() {
-                *cost = index;
-            }
-            for (left_index, left) in name.bytes().enumerate() {
-                let mut diagonal = row[0];
-                row[0] = left_index + 1;
-                for (right_index, right) in word.bytes().enumerate() {
-                    let index = right_index + 1;
-                    let previous = row[index];
-                    row[index] = (row[index - 1] + 1)
-                        .min(previous + 1)
-                        .min(diagonal + usize::from(left != right));
-                    diagonal = previous;
-                }
-            }
-            let distance = row[word.len()];
-            (distance <= 2).then_some((distance, word))
-        })
-        .min()
-        .map(|(_, word)| word.into())
-}
-macro_rules! grammar_options {
-    ($($name:ident { $($option:ident),+ }),+ $(,)?) => {
-        $(#[derive(Clone, Copy, PartialEq, Eq)] enum $name { $($option),+ } use $name::*;)+
-    };
-}
-grammar_options! {
-    Scope { File, Theme, Layer, Template, Tokens, Style, Handler, Keys },
-    Input { Name, Uri, Code, Value },
-}
-
-const LOOP_INPUTS: &str = "`for` requires `item`, `key` and `in`";
-fn syntax(scope: Scope, tag: &str) -> Option<(&'static [Input], Option<Scope>)> {
-    Some(match (scope, tag) {
-        (File, "extern") => (&[Name, Name], None),
-        (File | Theme, "import") => (&[Uri], None),
-        (File, "theme") => (&[Name], Some(Theme)),
-        (File | Theme, "layer") => (&[Name], None),
-        (File, "template") => (&[Name], Some(Template)),
-        (File | Theme | Layer, "style") | (File, "keyframes") => (&[Name], Some(Style)),
-        (File | Theme | Template, "tokens") => (&[], Some(Tokens)),
-        (File | Template, "state") => (&[Name, Value], None),
-        (File | Template, "computed") | (Template, "provide") => (&[Name, Code], None),
-        (Template, "consume") => (&[Name], None),
-        (File, "keymap" | "key-context") | (Keys, "keymap" | "key-context") => (&[], Some(Keys)),
-        (Template, "on") => (&[Name], Some(Handler)),
-        (Handler, "set") => (&[Name, Code], None),
-        (Handler, "emit") => (&[Value], None),
-        (Handler, _) => return None,
-        (Template, "if" | "else-if") => (&[Code], Some(Template)),
-        (Template, "for" | "else") => (&[], Some(Template)),
-        (Template, "param") => (&[Name], None),
-        (File, "action") | (Template, "use" | "slot") => (&[Name], None),
-        (File | Layer, _) => return None,
-        (Tokens | Theme, _) => (&[Value], None),
-        _ => (&[], None),
-    })
-}
-fn parse_node(
-    context: &mut ParseContext<'_>,
-    raw: &RawNode<'_>,
-    scope: Scope,
-    style_target: &str,
-) -> Parsed<BlueprintNode> {
-    let span = context.span(&raw.span);
-    let exported = raw.name == "export";
-    let (tag, raw_entries) = if exported {
-        let Some((
-            RawEntry {
-                name: None,
-                annotation: None,
-                value,
-                ..
-            },
-            rest,
-        )) = raw.entries.split_first()
-        else {
-            return fail(span, "expected `export style` or `export template`");
-        };
-        match (&value.kind, scope) {
-            (RawKind::String(tag), File | Theme | Layer) if tag == "style" => (tag.as_ref(), rest),
-            (RawKind::String(tag), File) if tag == "template" => (tag.as_ref(), rest),
-            _ => return fail(span, "expected `export style` or `export template`"),
-        }
-    } else {
-        (raw.name.as_ref(), raw.entries.as_slice())
-    };
-    let (signature, block) =
-        syntax(scope, tag).ok_or_else(|| invalid(span, format!("unknown declaration `{tag}`")))?;
-    let is_loop = scope == Template && tag == "for";
-    let event_shorthand = scope == Template
-        && tag == "on"
-        && raw.children.is_none()
-        && raw_entries.iter().all(|entry| entry.name.is_some());
-    let property_tag = match scope {
-        Template if !matches!(tag, "use" | "slot") => tag,
-        Style => style_target,
-        _ => "",
-    };
-    let motion = scope == Style
-        && matches!(
-            tag,
-            "transition" | "animation" | "exit" | "layout-transition"
-        );
-    let has_named_duration = motion
-        && raw
-            .entries
-            .iter()
-            .any(|entry| entry.name.as_deref() == Some("duration"));
-    let mut position = 0;
-    let mut entries = SmallVec::<[BlueprintEntry; 6]>::new();
-    let declared_kind =
-        raw_entries
-            .iter()
-            .find_map(|entry| match (&entry.name, &entry.value.kind) {
-                (Some(name), RawKind::String(kind)) if name == "type" => Some(kind.as_ref()),
-                _ => None,
-            });
-    for entry in raw_entries {
-        let span = context.span(&entry.span);
-        let name = entry.name.as_deref();
-        let role = match name {
-            None if tag == "layer" && matches!(scope, File | Theme) => Name,
-            None => signature.get(position).copied().unwrap_or(Value),
-            Some("as") if tag == "import" && matches!(scope, File | Theme) => Name,
-            Some("item" | "key") if is_loop => Name,
-            Some("in") if is_loop => Code,
-            Some("when") if scope == Template => Code,
-            Some(name) if name.starts_with("bind:") => Code,
-            _ => Value,
-        };
-        let field = name.unwrap_or(tag);
-        let duration_position = usize::from(tag != "layout-transition");
-        let duration = matches!(name, Some("duration" | "delay"))
-            || name.is_none() && !has_named_duration && position == duration_position
-            || scope == Template
-                && name == Some("layout-transition")
-                && !matches!(entry.value.kind, RawKind::Null);
-        if (motion || scope == Template && name == Some("layout-transition")) && duration {
-            span.ensure(
-                duration_has_unit(entry),
-                "motion durations require a quoted unit or (ms)/(s)",
-            )?;
-        }
-        position += usize::from(name.is_none());
-        let coerce = match (scope, edge_group(field)) {
-            (_, _)
-                if matches!(tag, "param" | "state")
-                    && name.is_none()
-                    && declared_kind.is_some() =>
-            {
-                declared_kind == Some("color")
-            }
-            (Template, _) => tag != "use" && name.is_some_and(typed_property),
-            (File, _) if tag == "state" => false,
-            (Style, Some(_)) => edges(field).is_some() || typed_property(field),
-            _ => {
-                PropSchema::lookup(tag, field).kind != PropType::Text
-                    || signature == [Value] && name.is_none()
-            }
-        };
-        let asset = matches!(scope, Template | Style)
-            && property_kind(property_tag, field, &[]) == Some(PropType::Asset);
-        let value = parse_value(entry, field, role, coerce, asset, span)?;
-        if matches!(
-            (tag, name),
-            ("extern", Some("read-only"))
-                | ("slot", Some("merge-props"))
-                | ("param", Some("required"))
-                | ("provide", Some("writable"))
-        ) {
-            span.ensure(matches!(value, Literal(V::Bool(_))), "expected a boolean")?;
-        }
-        if scope == Template && name == Some("commit") && !matches!(value, Binding(_)) {
-            let valid = matches!(&value, Literal(V::Str(text)) if commit_policy(text).is_some());
-            span.ensure(valid, "expected change, blur, or enter")?;
-        }
-        entries.push(BlueprintEntry {
-            name: name.map(Into::into),
-            value,
-            annotation: entry.annotation.as_deref().map(Into::into),
-            span,
-        });
-    }
-    if scope == Template && tag == "icon" && position > 1 {
-        combine_icon_path_arguments(&mut entries)?;
-    }
-    if matches!(scope, File | Theme) && tag == "layer" && raw.children.is_some() {
-        span.ensure(position == 1, "a layer block requires one name")?;
-    }
-    if event_shorthand {
-        return shorthand_event(entries, span);
-    }
-    if let Some(missing) = signature.get(position).filter(|_| tag != "slot") {
-        let message = match missing {
-            Value if tag == "state" => "requires an initial value",
-            Value => "requires a token value",
-            Code => "requires an expression",
-            _ => "requires a name",
-        };
-        return fail(span, message);
-    }
-    span.ensure(
-        block.is_none() || raw.children.is_some(),
-        "requires a child block",
-    )?;
-    let child_scope = block.unwrap_or(match (scope, tag) {
-        (File | Theme, "layer") => Layer,
-        (Template, _) => Template,
-        _ => Style,
-    });
-    let child_style_target = if matches!(scope, File | Theme | Layer) && tag == "style" {
-        entries
-            .iter()
-            .find(|entry| entry.name.is_none())
-            .and_then(BlueprintEntry::as_str)
-            .map(str::trim)
-            .and_then(|selector| selector.split(['.', '#', ':', '[']).next())
-            .filter(|&target| target != "*")
-            .unwrap_or_default()
-    } else {
-        style_target
-    };
-    let has_block = raw.children.is_some();
-    let children = raw.children.as_deref().map_or_else(Vec::new, |nodes| {
-        context.nodes(nodes, child_scope, child_style_target)
-    });
-    let node = BlueprintNode {
-        tag: tag.into(),
-        entries: entries.into_iter().collect(),
-        children,
-        span,
-        exported,
-        has_block,
-    };
-    if is_loop {
-        node.loop_inputs()?;
-    }
-    if scope == Template {
-        node.validate_host_slot()?;
-    }
-    if matches!(tag, "provide" | "consume") {
-        span.ensure(
-            token_name(node.name()?)
-                && !has_block
-                && node.args().count() == signature.len()
-                && node
-                    .entries
-                    .iter()
-                    .all(|entry| match (tag, entry.name.as_deref()) {
-                        (_, None) | ("provide", Some("writable")) => true,
-                        ("consume", Some("as")) => entry.as_str().is_some_and(namespace_segment),
-                        _ => false,
-                    }),
-            "invalid lexical context declaration",
-        )?;
-    }
-    Ok(node)
-}
-
-fn shorthand_event(
-    entries: SmallVec<[BlueprintEntry; 6]>,
-    span: SourceSpan,
-) -> Parsed<BlueprintNode> {
-    let mut args = Vec::new();
-    let mut event = None;
-    for mut entry in entries {
-        if entry.field() == "arg" {
-            args.push(entry);
-        } else if let Some(name) = entry.name.take().filter(|_| event.is_none()) {
-            event = Some(BlueprintEntry {
-                name: None,
-                value: Literal(V::Str(name.into())),
-                annotation: None,
-                span: entry.span,
-            });
-            args.insert(0, entry);
-        } else {
-            return fail(entry.span, "expected one event action and optional `arg`");
-        }
-    }
-    let name = need(event, span, "expected an event action")?;
-    Ok(BlueprintNode {
-        tag: "on".into(),
-        entries: Arc::from([name]),
-        children: vec![BlueprintNode {
-            tag: "emit".into(),
-            entries: args.into(),
-            children: Vec::new(),
-            span,
-            exported: false,
-            has_block: false,
-        }],
-        span,
-        exported: false,
-        has_block: true,
-    })
-}
-
-fn combine_icon_path_arguments(entries: &mut SmallVec<[BlueprintEntry; 6]>) -> Parsed<()> {
-    let is_path =
-        |entry: &BlueprintEntry| entry.name.is_none() && entry.as_str() != Some("...rest");
-    if entries
-        .iter()
-        .filter(|entry| is_path(entry))
-        .take(2)
-        .count()
-        < 2
-    {
-        return Ok(());
-    }
-    let mut last = 0;
-    let paths = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| is_path(entry))
-        .map(|(index, entry)| {
-            last = index;
-            match &entry.value {
-                Literal(V::Str(path)) => Ok(V::Str(path.clone())),
-                _ => fail(
-                    entry.span,
-                    "multiple icon path arguments require literal SVG paths",
-                ),
-            }
-        })
-        .collect::<Parsed<Vec<_>>>()?;
-    entries[last].value = Literal(V::from(paths));
-    let mut index = 0;
-    entries.retain(|entry| {
-        let keep = index == last || !is_path(entry);
-        index += 1;
-        keep
-    });
-    Ok(())
 }
 
 accessors! {
@@ -766,69 +317,6 @@ accessors! {
         "blur" => Some(CommitPolicy::Blur),
         "enter" => Some(CommitPolicy::Enter),
         _ => None,
-    };
-    fn duration_has_unit(entry: &RawEntry<'_>) -> bool = matches!(entry.annotation.as_deref(), Some("ms" | "s"))
-        || entry.value.quoted && matches!(&entry.value.kind, RawKind::String(text) if text.ends_with('s'));
-    fn parse_asset(text: &str, span: SourceSpan) -> Parsed<PropExpr> =
-        AssetRef::new(text).map(Asset).map_err(|error| invalid(span, error.to_string()));
-    fn token_name(text: &str) -> bool = text.split("::").flat_map(|part| part.split('.')).all(namespace_segment);
-    fn parse_value(entry: &RawEntry<'_>, field: &str, role: Input, typed: bool, asset: bool, span: SourceSpan) -> Parsed<PropExpr> = {
-        let raw = &entry.value.kind;
-        let string = match raw { RawKind::String(text) => Some(text.as_ref()), _ => None };
-        let is_quoted = entry.value.quoted;
-        let unit = match entry.annotation.as_deref().unwrap_or_default() {
-            "string" => {
-                let text = string.filter(|_| is_quoted && role == Value);
-                return need(text, span, "expected a quoted string").map(|text| Literal(V::Str(text.into())));
-            }
-            "t" => {
-                let key = string.filter(|key| matches!(role, Code | Value) && !key.trim().is_empty());
-                return need(key, span, "expected a translation key").map(|key| Localize(key.into()));
-            }
-            "color" => {
-                let color = string
-                    .filter(|_| is_quoted && role == Value)
-                    .and_then(hex_color);
-                return need(color.map(V::Color), span, "expected a quoted hex color").map(Literal);
-            }
-            "pct" => "%",
-            unit => unit,
-        };
-        let number = || match raw { RawKind::Integer(value) => Some(*value as f64), RawKind::Float(value) => Some(*value), _ => None };
-        if unit == "x" {
-            let multiplier = number().filter(|v| role == Value && *v >= 0.0 && (*v as f32).is_finite());
-            return need(multiplier, span, "invalid multiplier").map(|v| Literal(V::Str(format!("{v}x").into())));
-        }
-        if let Some(value) = unit_value(unit, number) {
-            return need(value.filter(|_| role == Value), span, "invalid unit number").map(Literal);
-        }
-        Ok(Literal(match (role, raw) {
-            (Name, RawKind::String(name)) if field == "as" && !namespace_segment(name) => {
-                return fail(span, "invalid import alias");
-            }
-            (Name, RawKind::String(name)) if !name.trim().is_empty() => V::Str(name.as_ref().into()),
-            (Name, _) => return fail(span, "expected a name"),
-            (Code, _) => return need(string, span, "expected an expression").map(|text| Expression(text.into())),
-            (Uri, _) => return parse_asset(need(string, span, "expected an asset URI")?, span),
-            (Value, RawKind::Integer(int)) => i64::try_from(*int).map(V::I64).or_else(|_| u64::try_from(*int).map(V::U64)).map_err(|_| invalid(span, "integer outside supported range"))?,
-            (Value, RawKind::Float(value)) => V::F64(*value),
-            (Value, RawKind::Bool(value)) => V::Bool(*value),
-            (Value, RawKind::Null) => V::Null,
-            (Value, RawKind::String(text)) if !is_quoted && text.starts_with('$') => {
-                if crate::expr::SelfMetric::parse(text).is_some() {
-                    return Ok(Expression(text.as_ref().into()));
-                }
-                span.ensure(token_name(&text[1..]), "invalid token reference")?;
-                return Ok(Token(text.as_ref().into()));
-            }
-            (Value, RawKind::String(text)) if text.contains(['{', '}']) => return Ok(Binding(text.as_ref().into())),
-            (Value, RawKind::String(text)) if asset => return parse_asset(text, span),
-            (Value, RawKind::String(text)) => match typed.then(|| literal_string(text)).flatten() {
-                Some(Some(value)) if is_quoted => value,
-                Some(_) => return fail(span, "expected a quoted hex color or unit"),
-                None => V::Str(text.as_ref().into()),
-            },
-        }))
     };
 }
 accessors! {
@@ -891,7 +379,15 @@ accessors! {
 impl UiBlueprint {
     /// Describes the whole document, treating `Main` as an independent entry point.
     pub fn extract_manifest(&self) -> Parsed<BlueprintManifest> {
-        extract_manifest(self)
+        self.extract_manifest_with_tags(&[])
+    }
+
+    /// Describes the whole document using the types and event contracts from the supplied tags.
+    pub fn extract_manifest_with_tags(
+        &self,
+        tags: &[crate::patch::CustomTagSpec],
+    ) -> Parsed<BlueprintManifest> {
+        extract_manifest(self, tags).map_err(|error| self.attach_error_source(error))
     }
 }
 accessors! {

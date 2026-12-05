@@ -528,17 +528,7 @@ mod tests {
     use fret_host::{CloseDecision, CloseReason, session::HostSession};
     use fret_inspector::TargetId;
 
-    fn with_workbench_stack(test: fn() -> Result<()>) -> Result<()> {
-        // Debug builds of the nested workbench blueprints can exhaust libtest's 2 MiB stack.
-        let thread = std::thread::Builder::new()
-            .name("editor-workbench".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(move || test().map_err(|error| error.to_string()))?;
-        match thread.join() {
-            Ok(result) => Ok(result?),
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
+    use super::super::with_workbench_stack;
 
     fn primary() -> Modifiers {
         Modifiers {
@@ -942,10 +932,7 @@ mod tests {
             KeyCode::Function(2),
             Default::default(),
         )?;
-        assert_eq!(
-            scene.tree.focused().and_then(|node| scene.tree.key(node)),
-            Some("outline-rename")
-        );
+        assert_eq!(scene.tree.focused(), Some(labelled(scene, "Object name")?));
         enter(editor, SCENE, scene, "Hero sector")?;
         assert_eq!(
             editor.app.workspace.document.targets.objects[0].name,
@@ -1101,7 +1088,7 @@ mod tests {
             .ok_or("Asset drag did not start")?;
         assert_eq!(session.payload().handles.as_slice(), [STAGE.0]);
         editor.frame(PREVIEW, preview, [432, 400], Duration::ZERO)?;
-        let asset_target = find(preview, "asset-field")?;
+        let asset_target = editor.app.preview.trigger;
         let p = center(preview, asset_target);
         assert!(
             preview
@@ -1768,13 +1755,37 @@ mod tests {
             &mut store,
             parse_blueprint(
                 r#"
+                @fret(1)
+
                 template Picker {
-                    box width=320 height=240 {
-                        select id=picker width=180 {
-                            box id=opener part=trigger width=100 height=30 aria-label=Pick
-                            box id=popup part=content width=100 flex-direction=column {
-                                text "One" id=one part=option item-key=one height=24
-                                text "Two" id=two part=option item-key=two height=24
+                    box {
+                        width: 320px
+                        height: 240px
+                        select &picker {
+                            key: "picker"
+                            width: 180px
+                            box &opener @part(trigger) {
+                                key: "opener"
+                                width: 100px
+                                height: 30px
+                                aria-label: "Pick"
+                            }
+                            box &popup @part(content) {
+                                key: "popup"
+                                width: 100px
+                                flex-direction: "column"
+                                text &one @part(option) {
+                                    key: "one"
+                                    value: "One"
+                                    item-key: "one"
+                                    height: 24px
+                                }
+                                text &two @part(option) {
+                                    key: "two"
+                                    value: "Two"
+                                    item-key: "two"
+                                    height: 24px
+                                }
                             }
                         }
                     }
@@ -1971,6 +1982,7 @@ mod tests {
                 if name == "editor-inspector-narrow-280" {
                     assert_eq!(size, NARROW_SIZE);
                     check_narrow_inspector(scene)?;
+                    check_workbench_chrome(scene)?;
                     narrow = true;
                 }
                 Ok(())
@@ -1978,6 +1990,49 @@ mod tests {
             assert!(narrow);
             Ok(())
         })
+    }
+
+    fn check_workbench_chrome(scene: &HostedSurface) -> Result<()> {
+        let tree = &scene.tree;
+        let caption = |label: &str| {
+            let mut nodes = vec![scene.root];
+            while let Some(node) = nodes.pop() {
+                if tree.eligibility(node).is_painted()
+                    && matches!(tree.kind(node), Some(fret_core::NodeKind::Text(text)) if text == label)
+                {
+                    return Ok(node);
+                }
+                nodes.extend(tree.children(node));
+            }
+            Err(format!("Missing workbench caption {label}"))
+        };
+        let mut previous_right = 0.0;
+        for label in [
+            "File",
+            "Edit",
+            "View",
+            "Help",
+            "Undo",
+            "Inspect UI",
+            "Assets",
+            "Stage",
+        ] {
+            let node = caption(label)?;
+            let color = tree.style(node).ok_or("Missing caption style")?.text_color;
+            assert!(
+                color.r > 0.1 && color.g > 0.1 && color.b > 0.1,
+                "{label}: {color:?}"
+            );
+            if matches!(label, "File" | "Edit" | "View" | "Help") {
+                let bounds = tree.bounds(node).ok_or("Missing menu caption bounds")?;
+                assert!(
+                    bounds.x >= previous_right + 2.0,
+                    "Menu spacing before {label}"
+                );
+                previous_right = bounds.x + bounds.width;
+            }
+        }
+        Ok(())
     }
 
     fn check_narrow_inspector(scene: &HostedSurface) -> Result<()> {

@@ -9,7 +9,7 @@ use std::{
 use fret_data::{
     PathId, PropExpr, SourceSpan, UiBlueprint,
     asset::{AssetUri, LoadOutcome, load_blueprint},
-    expr::CompiledExpr,
+    expr::{CompiledExpr, PathAccess},
 };
 
 use self::catalog::{Catalog, PatternKey};
@@ -114,30 +114,17 @@ fn collect_calls(
     while let Some(node) = nodes.pop() {
         nodes.extend(node.children.iter().rev());
         for entry in node.entries.iter() {
-            let expr = match &entry.value {
-                PropExpr::Expression(_)
-                    if entry
-                        .name
-                        .as_deref()
-                        .is_some_and(|name| name.starts_with("bind:")) =>
-                {
-                    continue;
-                }
-                PropExpr::Expression(code) => {
-                    CompiledExpr::compile_expr(code, |_| PathId::LOCALE_REV)
-                }
-                PropExpr::Binding(code) => {
-                    CompiledExpr::compile_template(code, |_| PathId::LOCALE_REV)
-                }
-                PropExpr::Localize(key) => Ok(CompiledExpr::localize_literal(key.clone())),
-                _ => continue,
-            }
+            let PropExpr::Expression(code) = &entry.value else {
+                continue;
+            };
+            // Extraction only visits localization calls. Runtime reads, including
+            // linked outputs and capability probes, all use an untyped placeholder.
+            let expr = CompiledExpr::compile_expr_with_access(code, |_| {
+                Ok(PathAccess::whole(PathId::LOCALE_REV))
+            })
             .map_err(|error| format!("{}: {error}", source_location(blueprint, uri, entry.span)))?;
             expr.visit_localizations(|usage| {
-                let mut parameters: BTreeSet<_> =
-                    usage.names.iter().map(ToString::to_string).collect();
-                parameters.extend(usage.has_context.then(|| "context".to_owned()));
-                parameters.extend(usage.has_plural.then(|| "count".to_owned()));
+                let parameters: BTreeSet<_> = usage.names.iter().map(ToString::to_string).collect();
                 calls
                     .entry(usage.domain.map(str::to_owned))
                     .or_default()

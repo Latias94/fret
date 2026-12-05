@@ -21,6 +21,10 @@ fn cli_output_matches_generated_fixture() {
             "bindings",
             "--path-type",
             "player.level=crate::Level",
+            "--path-type",
+            "player.score=::core::primitive::i32",
+            "--path-type",
+            "hud.zoom=::core::primitive::f32",
             "--action-name",
             "hud.cast=cast_spell",
         ])
@@ -55,7 +59,7 @@ fn cli_bindgen_output_keeps_the_existing_mtime_when_bytes_match() {
         );
         assert!(result.stdout.is_empty());
     };
-    let document = "template Feature { button width=100 on-click=save; }";
+    let document = "@fret(1)\n\naction save() = \"save\"\ntemplate Feature {\n    button {\n        width: 100px\n        on click => emit save()\n    }\n}\n";
     fs::write(&source, document).unwrap();
     run("-o");
     let original = fs::read(&output).unwrap();
@@ -66,11 +70,11 @@ fn cli_bindgen_output_keeps_the_existing_mtime_when_bytes_match() {
         .unwrap()
         .set_modified(time)
         .unwrap();
-    fs::write(&source, document.replace("width=100", "width=120")).unwrap();
+    fs::write(&source, document.replace("width: 100px", "width: 120px")).unwrap();
     run("--output");
     assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), time);
     assert_eq!(fs::read(&output).unwrap(), original);
-    fs::write(&source, document.replace("on-click=save", "on-click=apply")).unwrap();
+    fs::write(&source, document.replace("= \"save\"", "= \"apply\"")).unwrap();
     run("-o");
     assert_ne!(fs::read(&output).unwrap(), original);
     assert_ne!(fs::metadata(&output).unwrap().modified().unwrap(), time);
@@ -80,7 +84,7 @@ fn cli_bindgen_output_keeps_the_existing_mtime_when_bytes_match() {
 fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
     let fixtures = Path::new(FIXTURES);
     let root = fixtures.join("project");
-    let mut package = std::ffi::OsString::from("@kit=");
+    let mut package = std::ffi::OsString::from("@kit/assets=");
     package.push(fixtures);
     let run = |entry: &str, map_package: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fret"));
@@ -110,9 +114,9 @@ fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
         "hud_tools",
         "footer",
         "host.message",
-        "@kit/project/shared.fret",
-        "@kit/hud.fret",
-        "@kit/fx/glow.wgsl",
+        "@kit/assets/project/shared.fret",
+        "@kit/assets/hud.fret",
+        "@kit/assets/fx/glow.wgsl",
     ] {
         assert!(
             code.contains(&format!("{source_name:?}")),
@@ -135,7 +139,7 @@ fn cli_maps_root_and_packages_and_generates_only_the_selected_entry() {
     assert!(!missing.status.success());
     assert!(
         String::from_utf8_lossy(&missing.stderr)
-            .contains("no directory mapped for package \"@kit\"")
+            .contains("no directory mapped for package \"@kit/assets\"")
     );
     let unknown = run("Missing", true);
     assert!(!unknown.status.success());

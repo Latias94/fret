@@ -343,16 +343,29 @@ fn diamonds() -> Report {
 
 fn reload_source(fill: &str) -> String {
     let mut source = format!(
-        r#"state field "saved"
-style ".changed" {{ background "{fill}"; }}
+        r#"@fret(1)
+
+state field: String = "saved"
+style (.changed) {{ bg: {fill} }}
 template Main {{
-    scroll_view id=list width=960 height=768 flex-direction=column {{
+    scroll_view {{
+        key: "list"
+        width: 960px
+        height: 768px
+        flex-direction: "column"
 "#
     );
     for index in 0..499 {
-        let class = if index == 0 { " class=changed" } else { "" };
-        writeln!(source, r#"text_input id="row{index}"{class} height=24 flex-shrink=0 bind:value="{{field}}" commit="enter""#)
-            .expect("write reload source");
+        let class = if index == 0 {
+            "class: \"changed\"; "
+        } else {
+            ""
+        };
+        writeln!(
+            source,
+            r#"        text_input {{ key: "row{index}"; {class}height: 24px; flex-shrink: 0; value <=> field using enter }}"#
+        )
+        .expect("write reload source");
     }
     source.push_str("    }\n}\n");
     source
@@ -361,7 +374,7 @@ template Main {{
 fn reload() -> Report {
     sample(
         "B7",
-        "KDL parse and in-place blueprint patch of one color rule across 500 keyed authored nodes",
+        "Parse and patch one color rule in place across 500 keyed authored nodes",
         reload_frame(),
     )
 }

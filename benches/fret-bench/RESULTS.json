@@ -126,7 +126,7 @@
           "p99_ms": 0.902458,
           "rss_bytes": 19152896,
           "samples": 128,
-          "scope": "KDL parse and in-place blueprint patch of one color rule across 500 keyed authored nodes"
+          "scope": "Parse and patch one color rule in place across 500 keyed authored nodes"
         }
       ]
     },

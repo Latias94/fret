@@ -53,16 +53,16 @@ pub(crate) fn skin_contracts(
                 })
             {
                 let example = if part == "input" {
-                    "text_input part=input"
+                    "text_input @part(input)"
                 } else {
-                    "button part=close"
+                    "button @part(close)"
                 };
                 diagnostics.push(Diagnostic::warning(
                     blueprint,
                     entry.span,
                     uri,
                     "W102_ACTION_WITHOUT_PART",
-                    format!("`{port}` on `{}` has no `part={part}`", control.tag),
+                    format!("`{port}` on `{}` has no `@part({part})`", control.tag),
                     format!("add `{example}` to the {} skin", control.tag),
                 ));
             }
@@ -98,10 +98,10 @@ pub(crate) fn skin_contracts(
                     uri,
                     "W103_CONTROL_PART_AFFORDANCE",
                     format!(
-                        "`{}` supplies `{}`'s editable `part=input` with a non-text node",
+                        "`{}` supplies `{}`'s editable `@part(input)` with a non-text node",
                         part.tag, control.tag
                     ),
-                    "use `text_input part=input`".to_owned(),
+                    "use `text_input @part(input)`".to_owned(),
                 ));
             }
             if row
@@ -120,7 +120,7 @@ pub(crate) fn skin_contracts(
                     uri,
                     "W103_CONTROL_PART_AFFORDANCE",
                     "`tree_view` owns the rename editor's value".to_owned(),
-                    "remove `bind:value` from the row's `part=input`".to_owned(),
+                    "remove `bind:value` from the row's `@part(input)`".to_owned(),
                 ));
             }
             for &(style, siblings) in &styles {
@@ -137,7 +137,7 @@ pub(crate) fn skin_contracts(
                     && !has_projection_rule(siblings, style, part, &replacement)
                 {
                     diagnostics.push(Diagnostic::warning(blueprint, style.span, uri, "W101_UNSTYLED_CONTROL_STATE",
-                        "`select` keeps focus on `part=trigger` and projects active options with `data-active`".to_owned(),
+                        "`select` keeps focus on `@part(trigger)` and projects active options with `data-active`".to_owned(),
                         format!("use `{replacement}`")));
                 }
                 if editable
@@ -160,7 +160,7 @@ pub(crate) fn skin_contracts(
                         "W103_CONTROL_PART_AFFORDANCE",
                         "the indeterminate editor has no placeholder or null display fallback"
                             .to_owned(),
-                        "set `placeholder=\"—\"` on `part=input`".to_owned(),
+                        "set `placeholder=\"—\"` on `@part(input)`".to_owned(),
                     ));
                 }
             }
@@ -209,7 +209,7 @@ fn same_recipe(left: &[BlueprintNode], right: &[BlueprintNode]) -> bool {
 fn has_null_display(node: &BlueprintNode) -> bool {
     ["value", "text", "when"].into_iter().any(|name| {
         match node.prop(name).map(|entry| &entry.value) {
-            Some(PropExpr::Binding(expr) | PropExpr::Expression(expr)) => {
+            Some(PropExpr::Expression(expr)) => {
                 expr.contains("null") && (expr.contains('?') || name == "when")
             }
             _ => false,

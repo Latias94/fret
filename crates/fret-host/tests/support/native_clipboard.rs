@@ -97,14 +97,42 @@ fn native_clipboard_updates_a_typing_drag_numbers_live_edit_and_validation() {
     let mut controls = BaseRuntime::default();
     let path = store.path("amount");
     assert!(store.set(path, 10_i64.into()));
-    let mount = controls.mount(&mut tree, &mut store, parse_blueprint(r#"
+    let mount = controls
+        .mount(
+            &mut tree,
+            &mut store,
+            parse_blueprint(
+                r#"
+    @fret(1)
+
+    extern amount: Number = "amount"
     template Surface {
-        drag_number id=number bind:value="{amount}" min=0 max=100 integer=#true width=120 height=30 {
-            text_input id=editor part=input width=100 height=30
-            box part=handle width=20 height=30
+        drag_number &number {
+            key: "number"
+            value <=> amount
+            min: 0
+            max: 100
+            integer: true
+            width: 120px
+            height: 30px
+            text_input &editor @part(input) {
+                key: "editor"
+                width: 100px
+                height: 30px
+            }
+            box @part(handle) {
+                width: 20px
+                height: 30px
+            }
         }
     }
-    "#).unwrap(), "Surface", Default::default()).unwrap();
+    "#,
+            )
+            .unwrap(),
+            "Surface",
+            Default::default(),
+        )
+        .unwrap();
     let root = mount.root();
     let control = controls
         .control(tree.find_by_key(root, "number").unwrap())

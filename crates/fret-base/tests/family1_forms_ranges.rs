@@ -11,64 +11,143 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const FORM: &str = r#"
-state off #false
-state locked #false
-state title "Origin"
-action save
+@fret(1)
+
+state off: Bool = false
+state locked: Bool = false
+state title: String = "Origin"
+action save() = "save"
 template Main {
-    form id=form flex-direction=column on-submit=save {
-        fieldset id=group flex-direction=column {
-            field id=field required=#true {
-                box part=input {
-                    text_input id=title bind:value="{title}" commit=blur width=160 height=32 select-all-on-focus=#true
+    form &form { key: "form";
+        flex-direction: "column"
+        on submit => emit save()
+        fieldset &group { key: "group";
+            flex-direction: "column"
+            field &field { key: "field";
+                required: true
+                box @part(input) {
+                    text_input &title { key: "title";
+                        value <=> title using blur
+                        width: 160px
+                        height: 32px
+                        select-all-on-focus: true
+                    }
                 }
             }
-            field id=number-field disabled="{off}" {
-                box part=input {
-                    drag_number id=number default-value=20 min=0 max=100 allow-empty=#true scrub-input=#true read-only="{locked}" {
-                        text_input id=entry part=input width=100 height=32 select-all-on-focus=#true
-                        box id=grip part=handle width=30 height=32
+            field {
+                id: "number-field"
+                disabled: off
+                box @part(input) {
+                    drag_number &number { key: "number";
+                        default-value: 20
+                        min: 0
+                        max: 100
+                        allow-empty: true
+                        scrub-input: true
+                        read-only: locked
+                        text_input &entry @part(input) { key: "entry";
+                            width: 100px
+                            height: 32px
+                            select-all-on-focus: true
+                        }
+                        box &grip @part(handle) { key: "grip";
+                            width: 30px
+                            height: 32px
+                        }
                     }
                 }
             }
         }
-        button "Save" id=save part=trigger width=100 height=32
+        button &save @part(trigger) { key: "save";
+            value: "Save"
+            width: 100px
+            height: 32px
+        }
     }
 }
 "#;
 
 const RANGES: &str = r#"
-state alternate #false
-state values #null
+@fret(1)
+
+state alternate: Bool = false
+state values: Value = null
 template Main {
-    box flex-direction=column gap=12 {
-        slider id=slider default-value="{values}" min=0 max=100 step=1 large-step=15 width=240 height=28 {
-            box id=track part=track width=240 height=24 {
-                box id=low part=thumb width=10 height=12 disabled=#true
-                box id=high part=thumb width=10 height=12
-            }
-        }
-        split_pane id=split default-value=0.6 width=220 height=28 {
-            box part=first
-            box id=divider part=handle width=8
-            box part=second
-        }
-        scroll_area id=area width=220 height=120 {
-            if "{!alternate}" id=old {
-                scroll_view id=old-view part=viewport scroll-axis=both width=220 height=120 {
-                    box width=520 height=360 flex-shrink=0
+    box {
+        flex-direction: "column"
+        gap: 12px
+        slider &slider { key: "slider";
+            default-value: values
+            min: 0
+            max: 100
+            step: 1
+            large-step: 15
+            width: 240px
+            height: 28px
+            box &track @part(track) { key: "track";
+                width: 240px
+                height: 24px
+                box &low @part(thumb) { key: "low";
+                    width: 10px
+                    height: 12px
+                    disabled: true
+                }
+                box &high @part(thumb) { key: "high";
+                    width: 10px
+                    height: 12px
                 }
             }
-            if "{alternate}" id=new {
-                scroll_view id=new-view part=viewport scroll-axis=both width=220 height=120 {
-                    box width=520 height=360 flex-shrink=0
+        }
+        split_pane &split { key: "split";
+            default-value: 0.6
+            width: 220px
+            height: 28px
+            box @part(first)
+            box &divider @part(handle) { key: "divider";
+                width: 8px
+            }
+            box @part(second)
+        }
+        scroll_area &area { key: "area";
+            width: 220px
+            height: 120px
+            if (!alternate) {
+                scroll_view @part(viewport) {
+                    id: "old-view"
+                    scroll-axis: "both"
+                    width: 220px
+                    height: 120px
+                    box {
+                        width: 520px
+                        height: 360px
+                        flex-shrink: 0
+                    }
                 }
             }
-            box id=horizontal part=horizontal-track height=10 {
-                box part=horizontal-thumb id=hthumb height=10
+            if (alternate) {
+                scroll_view @part(viewport) {
+                    id: "new-view"
+                    scroll-axis: "both"
+                    width: 220px
+                    height: 120px
+                    box {
+                        width: 520px
+                        height: 360px
+                        flex-shrink: 0
+                    }
+                }
             }
-            box id=vertical part=vertical-track width=12 {
-                box part=vertical-thumb id=vthumb width=12
+            box &horizontal @part(horizontal-track) { key: "horizontal";
+                height: 10px
+                box &hthumb @part(horizontal-thumb) { key: "hthumb";
+                    height: 10px
+                }
+            }
+            box &vertical @part(vertical-track) { key: "vertical";
+                width: 12px
+                box &vthumb @part(vertical-thumb) { key: "vthumb";
+                    width: 12px
+                }
             }
         }
     }
@@ -350,8 +429,11 @@ fn scrub_sequences_shrink_to_the_failing_operations() {
 #[test]
 fn number_press_blocks_steps_and_leaves_a_replacement_capture_intact() {
     let source = FORM
-        .replace("state locked", "state unit \"kg\"\nstate locked")
-        .replace("min=0 max=100", "min=0 max=100 unit=\"{unit}\"");
+        .replace("state locked", "state unit: String = \"kg\"\nstate locked")
+        .replace(
+            "min: 0\n                max: 100",
+            "min: 0\n                max: 100\n                unit: unit",
+        );
     let mut ui = Ui::new(&source);
     let pointer = PointerId::Mouse;
     let point = ui.center("grip");
@@ -466,8 +548,14 @@ fn blurred_invalid_number_blocks_submit_and_recovers_focus() {
 #[test]
 fn host_rejection_after_number_blur_blocks_submit_and_recovers_focus() {
     let source = FORM
-        .replace("action save", "action save\naction request")
-        .replace("default-value=20", "value=20 on-change=request");
+        .replace(
+            r#"action save() = "save""#,
+            r#"action save() = "save"; action request(Value) = "request""#,
+        )
+        .replace(
+            "default-value: 20",
+            "value: 20; on change(value) => emit request(value)",
+        );
     let mut ui = Ui::new(&source);
     ui.replace_text("entry", "24");
     ui.key(KeyCode::Tab, false);
@@ -497,16 +585,29 @@ fn host_rejection_after_number_blur_blocks_submit_and_recovers_focus() {
 #[test]
 fn wrapped_field_text_owns_its_port_and_rebaselines_a_pristine_read() {
     let source = r#"
-state title ""
-action save
+@fret(1)
+
+state title: String = ""
+action save() = "save"
 template Main {
-    form id=form flex-direction=column on-submit=save {
-        field id=field bind:value="{title}" commit=change required=#true {
-            box part=input {
-                text_input id=title width=160 height=32
+    form &form { key: "form";
+        flex-direction: "column"
+        on submit => emit save()
+        field &field { key: "field";
+            value <=> title using change
+            required: true
+            box @part(input) {
+                text_input &title { key: "title";
+                    width: 160px
+                    height: 32px
+                }
             }
         }
-        button "Save" id=save part=trigger width=100 height=32
+        button &save @part(trigger) { key: "save";
+            value: "Save"
+            width: 100px
+            height: 32px
+        }
     }
 }
 "#;
@@ -537,12 +638,20 @@ template Main {
 #[test]
 fn split_stays_collapsed_at_the_resized_minimum_and_restores_its_ratio() {
     let source = r#"
-state split_width 220
+@fret(1)
+
+state split_width: Int = 220
 template Main {
-    split_pane id=split width="{split_width}" height=28 min-first=44 default-value=0.6 {
-        box id=first part=first
-        box id=divider part=handle width=8
-        box part=second
+    split_pane &split { key: "split";
+        width: split_width
+        height: 28px
+        min-first: 44
+        default-value: 0.6
+        box &first @part(first) { key: "first" }
+        box &divider @part(handle) { key: "divider";
+            width: 8px
+        }
+        box @part(second)
     }
 }
 "#;
@@ -638,13 +747,31 @@ fn ranges_pick_editable_thumb_restore_split_and_retire_old_viewport() {
 #[test]
 fn slider_swap_keeps_focus_on_rejection_and_restores_it_on_drag_cancel() {
     let source = r#"
-state values #null
-action request
+@fret(1)
+
+state values: Value = null
+action request(Value) = "request"
 template Main {
-    slider id=slider value="{values}" on-change=request min=0 max=100 step=1 collision=swap width=240 height=28 {
-        box id=track part=track width=240 height=24 {
-            box id=low part=thumb width=10 height=12
-            box id=high part=thumb width=10 height=12
+    slider &slider { key: "slider";
+        value: values
+        on change(value) => emit request(value)
+        min: 0
+        max: 100
+        step: 1
+        collision: "swap"
+        width: 240px
+        height: 28px
+        box &track @part(track) { key: "track";
+            width: 240px
+            height: 24px
+            box &low @part(thumb) { key: "low";
+                width: 10px
+                height: 12px
+            }
+            box &high @part(thumb) { key: "high";
+                width: 10px
+                height: 12px
+            }
         }
     }
 }
@@ -687,8 +814,8 @@ template Main {
     assert_eq!(ui.tree.focused(), Some(ui.node("high")));
 
     let local = source.replace(
-        "value=\"{values}\" on-change=request",
-        "default-value=\"{values}\"",
+        "value: values\n        on change(value) => emit request(value)",
+        "default-value: values",
     );
     let mut ui = Ui::new(&local);
     ui.set("values", initial.clone());

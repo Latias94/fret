@@ -276,7 +276,7 @@ fn modal_scrim_owns_wheel_and_press_with_a_popover_above_two_dialogs() {
         if accept {
             assert!(tree.pseudo_state(upper).contains(PseudoState::EXITING));
             assert_eq!(tree.focused(), Some(restore));
-            assert_eq!(scrim(&tree), (vec![(viewport, 3.0)], vec![lower_scrim]));
+            assert_eq!(scrim(&tree), (vec![(viewport, 7.0)], vec![upper_scrim]));
             assert_eq!(actions(&mut tree), [ActionId(3)]);
         } else {
             assert_eq!(tree.focused(), Some(edit));
@@ -287,6 +287,7 @@ fn modal_scrim_owns_wheel_and_press_with_a_popover_above_two_dialogs() {
     assert_eq!(camera_events, 0);
     let _ = tree.tick_animations(1.1);
     assert!(!tree.layers().contains(upper));
+    assert_eq!(scrim(&tree), (vec![(viewport, 3.0)], vec![lower_scrim]));
     assert_eq!(tree.focused(), Some(restore));
     assert_eq!(
         tree.drain_cues()
@@ -1982,4 +1983,123 @@ fn tooltip_waits_through_jitter_transfers_warm_and_cancels_without_stealing_hove
         Default::default(),
     );
     assert!(!tree.layers().contains(popup_b));
+}
+
+#[test]
+fn modal_scrim_follows_entrance_exit_and_swipe_presence() {
+    use fret_core::UiValue;
+    use fret_core::behaviors::{KeyframeTrack, MotionProperty};
+
+    let viewport = Rect::new(0.0, 0.0, 240.0, 180.0);
+    let mut tree = UiTree::new();
+    let root = boxed(&mut tree, None, viewport);
+    let background = boxed(&mut tree, Some(root), Rect::new(0.0, 0.0, 30.0, 30.0));
+    let lower = boxed(&mut tree, None, Rect::new(40.0, 40.0, 160.0, 110.0));
+    let upper = boxed(&mut tree, None, Rect::new(70.0, 70.0, 100.0, 60.0));
+    let layer = |id, alpha, blur| {
+        Layer::new(id, LayerKind::Modal).with(|layer| {
+            layer.scrim_color = Color::from_linear(0.0, 0.0, 0.0, alpha);
+            layer.backdrop_blur = blur;
+        })
+    };
+    let lower_layer = layer(lower, 0.25, 4.0);
+    let mut upper_layer = layer(upper, 0.75, 12.0);
+    let animation = |from, to| Animation {
+        tracks: vec![
+            KeyframeTrack::new(
+                MotionProperty::Opacity,
+                vec![(0.0, UiValue::I64(from)), (1.0, UiValue::I64(to))],
+            )
+            .unwrap(),
+        ],
+        ..Animation::default()
+    };
+    let mut text = TextLayoutCache::new();
+    let mut cache = PaintCache::new();
+    let mut draw = DrawList::new();
+    let mut scrim = |tree: &UiTree, alpha: f32, blur: f32| {
+        extract_draw_list(tree, root, &mut text, &mut cache, 1.0, &mut draw);
+        let colors: Vec<_> = draw
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                DrawCmd::SdfQuad {
+                    bounds,
+                    fill,
+                    opacity,
+                    ..
+                } if *bounds == viewport => Some((*fill, *opacity)),
+                _ => None,
+            })
+            .collect();
+        let radii: Vec<_> = draw
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                DrawCmd::BackdropBlur {
+                    radius, opacity, ..
+                } => Some((*radius, *opacity)),
+                _ => None,
+            })
+            .collect();
+        if alpha > 0.0 {
+            assert_eq!(colors, [(Color::from_linear(0.0, 0.0, 0.0, alpha), 1.0)]);
+        } else {
+            assert!(colors.is_empty());
+        }
+        if blur > 0.0 {
+            assert_eq!(radii, [(blur, 1.0)]);
+        } else {
+            assert!(radii.is_empty());
+        }
+    };
+    assert!(tree.set_focus_in(root, background));
+    tree.open_layer(root, lower_layer).unwrap();
+    tree.set_animation(lower, Some(animation(0, 1)));
+    scrim(&tree, 0.0, 0.0);
+    let _ = tree.tick_animations(0.5);
+    scrim(&tree, 0.125, 2.0);
+    let _ = tree.tick_animations(0.5);
+    scrim(&tree, 0.25, 4.0);
+
+    tree.open_layer(root, upper_layer).unwrap();
+    tree.set_animation(upper, Some(animation(0, 1)));
+    scrim(&tree, 0.25, 4.0);
+    let _ = tree.tick_animations(0.5);
+    scrim(&tree, 0.5, 8.0);
+    let _ = tree.tick_animations(0.5);
+    scrim(&tree, 0.75, 12.0);
+    upper_layer.scrim_opacity = 0.5;
+    assert!(tree.update_open_layer(root, upper_layer).unwrap());
+    scrim(&tree, 0.5, 8.0);
+    upper_layer.scrim_opacity = 1.0;
+    assert!(tree.update_open_layer(root, upper_layer).unwrap());
+
+    tree.set_exit_animation(upper, Some(std::sync::Arc::new(animation(1, 0))));
+    assert!(tree.retire_layer(upper));
+    assert_eq!(tree.active_modal_for(root, background).unwrap().root, lower);
+    assert_eq!(tree.focused(), Some(lower));
+    assert_ne!(tree.hit_test(root, [80.0, 80.0]), Some(upper));
+    scrim(&tree, 0.75, 12.0);
+    let _ = tree.tick_animations(0.5);
+    scrim(&tree, 0.5, 8.0);
+    let _ = tree.tick_animations(0.5);
+    scrim(&tree, 0.25, 4.0);
+
+    tree.set_exit_animation(lower, Some(std::sync::Arc::new(animation(1, 0))));
+    assert!(tree.retire_layer(lower));
+    assert!(tree.active_modal_for(root, background).is_none());
+    assert_eq!(tree.focused(), Some(background));
+    assert_eq!(tree.hit_test(root, [10.0, 10.0]), Some(background));
+    let _ = tree.tick_animations(0.5);
+    scrim(&tree, 0.125, 2.0);
+    let _ = tree.tick_animations(0.5);
+    scrim(&tree, 0.0, 0.0);
+
+    tree.set_reduced_motion(true);
+    tree.open_layer(root, lower_layer).unwrap();
+    tree.set_animation(lower, Some(animation(0, 1)));
+    scrim(&tree, 0.25, 4.0);
+    assert!(tree.retire_layer(lower));
+    scrim(&tree, 0.0, 0.0);
 }

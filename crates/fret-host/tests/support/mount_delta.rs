@@ -26,9 +26,14 @@ const KIT_PANEL: TagSpec = TagSpec::new(
     }],
 );
 const SOURCE: &str = r#"
+    @fret(1)
+
     template Main {
-        if "{visible}" {
-            kit_panel id=panel width=80 panel-height="{height}"
+        if (visible) {
+            kit_panel &panel {
+                width: 80px
+                panel-height: height
+            }
         }
     }
 "#;
@@ -205,7 +210,7 @@ fn app_flush_dispatches_before_input_and_after_hot_reload() {
     assert_eq!(ui.tree.bounds(panel).unwrap().height, 12.0);
 
     let mut assets = MemoryAssetProvider::default();
-    let revised = SOURCE.replace("\"{height}\"", "36");
+    let revised = SOURCE.replace("panel-height: height", "panel-height: 36");
     assets
         .insert(
             uri.as_str(),
@@ -288,20 +293,39 @@ fn destroying_surface_delivers_final_mount_delta_while_owners_are_live() {
 #[test]
 fn removing_host_slot_retires_child_mount_and_flushes_later_sibling() {
     let parent_module = parse_blueprint(
-        r#"template Main {
-            if "{show_child}" { host_slot id=child; }
-            host_slot id=sibling
-        }"#,
+        r#"
+            @fret(1)
+
+            extern readonly show_child: Bool = "show_child"
+            template Main {
+                if (show_child) {
+                    host_slot &child { key: "child" }
+                }
+                host_slot &sibling { key: "sibling" }
+            }
+            "#,
     )
     .unwrap()
     .compile(&[])
     .unwrap();
     let toggle = *CONTROL_TAGS.iter().find(|tag| tag.tag == "toggle").unwrap();
     let panel_module = parse_blueprint(
-        r#"template Main {
-            kit_panel width=80 panel-height="{height}"
-            toggle width=80 height=8 { button part=trigger; }
-        }"#,
+        r#"
+            @fret(1)
+
+            extern readonly height: Int = "height"
+            template Main {
+                kit_panel {
+                    width: 80px
+                    panel-height: height
+                }
+                toggle {
+                    width: 80px
+                    height: 8px
+                    button @part(trigger)
+                }
+            }
+            "#,
     )
     .unwrap()
     .compile(&[KIT_PANEL, toggle])

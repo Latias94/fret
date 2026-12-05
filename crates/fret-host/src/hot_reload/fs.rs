@@ -490,7 +490,7 @@ fn refresh_snapshot(
 
 /// Synchronously serves assets from recursively watched directories.
 ///
-/// Legacy package URIs default to `@kit` directories under the root. An explicit package mount
+/// Package URIs default to `@org/pkg` directories under the root. An explicit package mount
 /// has its own root. Polling publishes a revision only when a cached asset's bytes or status
 /// change. Retriable reads preserve the last good snapshot until they succeed or exhaust retries.
 /// Fetching an evicted URI starts a newer revision so pinned source snapshots remain distinct.
@@ -566,7 +566,7 @@ impl FsAssetProvider {
         })
     }
 
-    /// Maps `@kit/...` or `@org/pkg/...` to an existing directory and watches it if necessary.
+    /// Maps `@org/pkg/...` to an existing directory and watches it if necessary.
     /// Previously fetched URIs in the package are refreshed and reported on the next poll.
     pub fn mount_package(
         &mut self,
@@ -618,7 +618,7 @@ impl FsAssetProvider {
     }
 
     fn invalidate_changed_boundaries(&mut self, roots: &PackageRoots) {
-        // An explicit scope can replace a legacy interpretation of the same spelling.
+        // Registering a scoped package can invalidate unresolved package names.
         // Notify consumers of the old URI so they reload against the new boundary.
         self.assets.retain(|uri, _| {
             if roots

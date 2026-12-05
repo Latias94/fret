@@ -186,7 +186,21 @@ impl ControlSpec {
             .with_control_behavior(self.control_metadata())
             .with_projected_contract("fret-base", 1);
         match self.kind {
-            ControlKind::TreeView => tag.with_value_events(&[("rename", "Object")]),
+            ControlKind::Tabs => tag
+                .with_value_events(&[("close", "TabCloseRequest")])
+                .with_record_types(tab_event_types),
+            ControlKind::Menu
+            | ControlKind::MenuBar
+            | ControlKind::ContextMenu
+            | ControlKind::MenuItem => tag.with_value_events(&[("select", "RowKey?")]),
+            ControlKind::TreeView => tag.with_value_events(&[
+                ("rename", "Object"),
+                ("select", "Value"),
+                ("activate", "RowKey"),
+                ("expand", "Object"),
+                ("delete", "List<RowKey>"),
+                ("drop", "Object"),
+            ]),
             _ => tag,
         }
     }
@@ -200,4 +214,18 @@ impl ControlSpec {
             })
             .copied()
     }
+}
+
+fn tab_event_types() -> Vec<fret_data::schema::TypeDescriptor> {
+    vec![fret_data::schema::TypeDescriptor {
+        id: "TabCloseRequest".into(),
+        codec: "record".into(),
+        fields: vec![fret_data::schema::FieldDescriptor {
+            key: "key".into(),
+            kind: "RowKey".into(),
+            nullable: false,
+            required: true,
+            writable: false,
+        }],
+    }]
 }

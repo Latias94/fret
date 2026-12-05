@@ -1,82 +1,165 @@
+@fret(1)
+
 import "button.fret"
 import "overlay_motion.fret"
-
-layer "components" {
-    style ".app-edge-panel" { padding $space.xl; }
-    style ".app-edge-panel[data-edge='right']" { origin-x 1; }
-    style ".app-edge-panel[data-edge='left']" { origin-x 0; }
-    style ".app-edge-panel[data-edge='bottom']" { origin-y 1; }
-    style ".app-edge-panel[data-edge='top']" { origin-y 0; }
-    style ".app-edge-body" { min-height 0; flex-direction column; gap $space.sm; overscroll-behavior contain; }
-    style ".app-edge-footer" { flex-shrink 0; justify-content end; }
-    style ".app-drawer-handle" { height $space.lg; flex-shrink 0; align-items center; justify-content center; }
-    style ".app-drawer-grip" { width $control.height; height 4; radius $radius.xs; bg $border.strong; }
+style (.app-edge-panel) {
+    padding: $(space.xl)
 }
-
+style (.app-edge-panel[data-edge="right"]) {
+    origin-x: 1
+}
+style (.app-edge-panel[data-edge="left"]) {
+    origin-x: 0
+}
+style (.app-edge-panel[data-edge="bottom"]) {
+    origin-y: 1
+}
+style (.app-edge-panel[data-edge="top"]) {
+    origin-y: 0
+}
+style (.app-edge-body) {
+    min-height: 0px
+    flex-direction: "column"
+    gap: $(space.sm)
+    overscroll-behavior: "contain"
+}
+style (.app-edge-footer) {
+    flex-shrink: 0
+    justify-content: "end"
+}
+style (.app-drawer-handle) {
+    height: $(space.lg)
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+}
+style (.app-drawer-grip) {
+    width: $(control.height)
+    height: 4px
+    radius: $(radius.xs)
+    bg: $(border.strong)
+}
 template EdgePanel {
-    param title
-    param description
-    param close_label
-    param drawer #false
-    param swipe #false
-
-    box id=edge-panel part=content class="app-edge-panel app-overlay-surface app-overlay-motion" \
-        width="{min(drawer ? 520 : 384, $env.vw - 2 * $space.lg)}" \
-        height="{drawer ? null : $env.vh}" max-height="{drawer ? $env.vh - 2 * $space.lg : $env.vh}" \
-        labelled-by="#edge-title" described-by="#edge-description" {
-        if "{drawer || swipe}" id=edge-drawer-handle {
-            box id=drawer-handle part=handle class=app-drawer-handle {
-                box id=drawer-grip class=app-drawer-grip pointer-filter=ignore-tree
+    param title: String
+    param description: String
+    param close_label: String
+    param drawer: Bool = false
+    param swipe: Bool = false
+    box &edge_panel @part(content) {
+        class: "app-edge-panel app-overlay-surface app-overlay-motion"
+        width: min(drawer ? 520 : 384, $(env.vw) - 2 * $(space.lg))
+        height: drawer ? null : $(env.vh)
+        max-height: drawer ? $(env.vh) - 2 * $(space.lg) : $(env.vh)
+        labelled-by: "#edge_title"
+        described-by: "#edge_description"
+        if (drawer || swipe) {
+            box &drawer_handle @part(handle) {
+                class: "app-drawer-handle"
+                box &drawer_grip {
+                    class: "app-drawer-grip"
+                    pointer-filter: "ignore-tree"
+                }
             }
         }
-        text id=edge-title part=title class=app-overlay-title value="{title}"
-        text id=edge-description part=description class=app-overlay-description value="{description}" when="{description != ''}"
-        scroll_view id=edge-body class=app-edge-body flex-grow="{drawer ? 0 : 1}" {
-            slot default id=edge-content
+        text &edge_title @part(title) {
+            key: "edge_title"
+            class: "app-overlay-title"
+            value: title
         }
-        box id=edge-footer class=app-edge-footer {
-            use Button part=close variant=outline label="{close_label}"
+        if (description != "") {
+            text &edge_description @part(description) {
+                key: "edge_description"
+                class: "app-overlay-description"
+                value: description
+            }
+        }
+        scroll_view &edge_body {
+            class: "app-edge-body"
+            flex-grow: drawer ? 0 : 1
+            slot default
+        }
+        box &edge_footer {
+            class: "app-edge-footer"
+            button &edge_close @part(close) {
+                class: "app-button app-button-text app-button-variant-outline app-button-size-md"
+                label: close_label
+            }
         }
     }
 }
-
 export template Sheet {
-    param open required=#true
-    param title "Details"
-    param description ""
-    param trigger_label "Open sheet"
-    param close_label "Close"
-    param on_open_change #null
-    param side "right"
-    param swipe #false
-
-    sheet id=sheet side="{side}" swipe="{swipe}" bind:open="{open}" on-open-change="{on_open_change}" \
-        scrim-color=$scrim.modal scrim-blur="{$env.reduced-transparency || $env.high-contrast ? 0 : $overlay.blur}" ...rest {
-        slot trigger id=sheet-trigger merge-props=#true part=trigger {
-            use Button part=trigger size=sm variant=outline label="{trigger_label}"
+    param inout open: Bool
+    param title: String = "Details"
+    param description: String = ""
+    param trigger_label: String = "Open sheet"
+    param close_label: String = "Close"
+    event open_change()
+    param side: String = "right"
+    param swipe: Bool = false
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    sheet &sheet ...root {
+        key: "sheet"
+        side: side
+        swipe: swipe
+        open <=>? open
+        on open-change => emit self::open_change()
+        scrim-color: $(scrim.modal)
+        scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
+        box &trigger_anchor_1 @part(trigger) {
+            aria-label: trigger_label
+            slot trigger {
+                button {
+                    class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                    label: trigger_label
+                }
+            }
         }
-        use EdgePanel id=sheet-panel title="{title}" description="{description}" close_label="{close_label}" swipe="{swipe}" {
-            slot default { slot default id=sheet-content; }
+        EdgePanel &sheet_panel(
+            title: title,
+            description: description,
+            close_label: close_label,
+            swipe: swipe,
+        ) {
+            slot default {
+                slot default
+            }
         }
     }
 }
-
 export template Drawer {
-    param open required=#true
-    param title "Details"
-    param description ""
-    param trigger_label "Open drawer"
-    param close_label "Close"
-    param on_open_change #null
-    param side "bottom"
-
-    drawer id=drawer side="{side}" bind:open="{open}" on-open-change="{on_open_change}" \
-        scrim-color=$scrim.modal scrim-blur="{$env.reduced-transparency || $env.high-contrast ? 0 : $overlay.blur}" ...rest {
-        slot trigger id=drawer-trigger merge-props=#true part=trigger {
-            use Button part=trigger size=sm variant=outline label="{trigger_label}"
+    param inout open: Bool
+    param title: String = "Details"
+    param description: String = ""
+    param trigger_label: String = "Open drawer"
+    param close_label: String = "Close"
+    event open_change()
+    param side: String = "bottom"
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    drawer &drawer ...root {
+        key: "drawer"
+        side: side
+        open <=>? open
+        on open-change => emit self::open_change()
+        scrim-color: $(scrim.modal)
+        scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
+        box &trigger_anchor_2 @part(trigger) {
+            aria-label: trigger_label
+            slot trigger {
+                button {
+                    class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                    label: trigger_label
+                }
+            }
         }
-        use EdgePanel id=drawer-panel title="{title}" description="{description}" close_label="{close_label}" drawer=#true {
-            slot default { slot default id=drawer-content; }
+        EdgePanel &drawer_panel(
+            title: title,
+            description: description,
+            close_label: close_label,
+            drawer: true,
+        ) {
+            slot default {
+                slot default
+            }
         }
     }
 }

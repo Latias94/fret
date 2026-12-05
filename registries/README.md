@@ -3,7 +3,7 @@
 These registries ship declarative templates and styles. The app pack uses clear focus rings,
 roomy spacing, and raised surfaces. The studio pack uses compact rows, hairline rules, and mono
 readouts. Every theme defines the 36 canonical
-[semantic tokens](../docs/fret-language-spec.md#6-the-36-canonical-semantic-tokens-adr-0009), plus
+[semantic tokens](../docs/plans/07-app-and-studio-design-systems.md), plus
 its registry's density and decoration tokens.
 
 Use `@fret-ui/app`, `@fret-ui/studio`, and `@fret-ui/icons` today through
@@ -16,17 +16,20 @@ theme and component imports in the same namespace. Import the `index.fret` catal
 Open third-party installation through `fret add` is specified in
 [Plan 11](../docs/plans/11-dx-lsp-ai-loop-open-registry-and-narrative.md).
 
-```kdl
+```fret
+@fret(1)
+
 import "@fret-ui/app/themes/light.fret"
-import "@fret-ui/app/index.fret"
-import "@fret-ui/icons/index.fret"
+import "@fret-ui/icons/index.fret" as icons
 
 template SearchMark {
-    use "Icon" path=$icon.search color=$text.primary
+    icons::Icon(path: $(icons::icon.search), color: $(text.primary))
 }
 ```
 
-```kdl
+```fret
+@fret(1)
+
 import "ui/themes/dark.fret"
 import "ui/components/button.fret"
 ```

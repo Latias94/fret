@@ -1,16 +1,21 @@
-// Import with the same alias as the Studio catalog and palette.
-theme compact {
-    density.row 20
-    density.input 18
-    density.section 22
-    density.chrome 24
-    density.status 20
-}
+// Import these layers with the same alias as the Studio palette.
+@fret(1)
 
-theme comfortable {
-    density.row 26
-    density.input 24
-    density.section 28
-    density.chrome 28
-    density.status 24
+export theme compact {
+    @tokens {
+        density.row: 20
+        density.input: 18
+        density.section: 22
+        density.chrome: 24
+        density.status: 20
+    }
+}
+export theme comfortable {
+    @tokens {
+        density.row: 26
+        density.input: 24
+        density.section: 28
+        density.chrome: 28
+        density.status: 24
+    }
 }

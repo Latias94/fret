@@ -6,7 +6,7 @@ use crate::{
 use ExprOp::*;
 use UiValue::{Bool, F64, I64, Null, Str, U64};
 use fret_core::layout::Length;
-use fret_render::Color;
+use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{mem::discriminant, slice, sync::Arc};
@@ -32,14 +32,32 @@ macro_rules! instructions {
         #[derive(Debug, Clone, PartialEq)]
         pub(super) enum ExprOp {
             Path(PathId), Metric(SelfMetric), Literal(UiValue), Nested(Arc<CompiledExpr>), Field(SmolStr), Channel(VectorChannel), Index,
-            LengthOr(bool), ClassList(usize), Coerce(ValueKind), Precision(u8), NativePrecision(u8), Truthy,
-            JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize),
-            Match(Arc<super::native::MatchTable>), RequireBool, NativeCall(super::native::Intrinsic),
+            LengthOr(bool), ClassList(usize), Coerce(ValueKind), FormatPrecision(u8),
+            JumpIfFalse(usize), JumpIfNotNull(usize), Jump(usize), Try(usize),
+            MatchPayload(usize, super::ExprType),
+            Match(Arc<super::compiler::MatchTable>), RequireBool, IntrinsicCall(super::compiler::Intrinsic),
             $($($binary,)+)+ $($call,)+ $($unary,)+
         }
         pub(super) static BINARY: &[(&str, ExprOp, usize)] = &[$($(($token, ExprOp::$binary, $power),)+)+];
-        pub(super) static PREFIX: &[(&str, ExprOp)] = &[$(($prefix, ExprOp::$unary)),+];
         impl ExprOp {
+            pub(super) fn portable_name(&self) -> Option<&'static str> {
+                match self {
+                    $($(Self::$binary => Some(stringify!($binary)),)+)+
+                    $(Self::$call => Some(stringify!($call)),)+
+                    $(Self::$unary => Some(stringify!($unary)),)+
+                    _ => None,
+                }
+            }
+
+            pub(super) fn portable_opcode(name: &str) -> Option<&'static Self> {
+                match name {
+                    $($(stringify!($binary) => Some(&Self::$binary),)+)+
+                    $(stringify!($call) => Some(&Self::$call),)+
+                    $(stringify!($unary) => Some(&Self::$unary),)+
+                    _ => None,
+                }
+            }
+
             pub(super) fn paths(&self) -> &[PathId] {
                 match self {
                     Path(path) => slice::from_ref(path),
@@ -53,7 +71,7 @@ macro_rules! instructions {
                 match name { $($name => Ok(&Self::$call),)+ _ => Err("unknown function") }
             }
             pub(super) fn arity(&self) -> usize {
-                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | Truthy | RequireBool | Match(_) => 1, NativeCall(call) => call.arity(), _ => 2 }
+                match self { $(Self::$call => $args,)+ $(Self::$unary => 1,)+ ClassList(count) => *count, Field(_) | Channel(_) | Coerce(_) | RequireBool | Match(_) => 1, IntrinsicCall(call) => call.arity(), _ => 2 }
             }
             pub(super) fn evaluate(&self, args: &[UiValue]) -> UiValue {
                 match (self, args) {
@@ -106,8 +124,7 @@ instructions!(
     (Channel(channel), [value]) => channel.project(value).unwrap_or(Null),
     (Index, [object, key]) => index(object, key).unwrap_or(Null),
     (Coerce(kind), [value]) => coerce(*kind, value),
-    (Not, [value]) => Bool(!truthy(value)),
-    (Truthy, [value]) => Bool(truthy(value)),
+    (Not, [Bool(value)]) => Bool(!value),
     (op @ (Eq | Ne | Lt | Le | Gt | Ge | Add | Sub | Mul | Div | Rem | Min | Max), [left, right]) if matches!(left, U64(_)) || matches!(right, U64(_)) => {
         unsigned_binary(op, left, right)
     },
@@ -193,8 +210,8 @@ impl ExprOp {
             {
                 Some(F64)
             }
-            (Eq | Ne | Lt | Le | Gt | Ge | Not | Truthy | RequireBool | Contains, _) => Some(Bool),
-            (NativeCall(call), _) => call.result_kind(operands),
+            (Eq | Ne | Lt | Le | Gt | Ge | Not | RequireBool | Contains, _) => Some(Bool),
+            (IntrinsicCall(call), _) => call.result_kind(operands),
             (Lower | Trim | ClassList(_), _) => Some(Str),
             (FilterContains, _) => Some(List),
             (Len, _) => Some(I64),
@@ -244,20 +261,6 @@ pub(super) fn number(value: &UiValue) -> Option<f64> {
 
 fn finite(value: f64) -> UiValue {
     if value.is_finite() { F64(value) } else { Null }
-}
-
-pub(super) fn truthy(value: &UiValue) -> bool {
-    match value {
-        Null => false,
-        Bool(value) => *value,
-        I64(value) => *value != 0,
-        U64(value) => *value != 0,
-        F64(value) => value.is_finite() && *value != 0.0,
-        Str(value) => !value.is_empty(),
-        UiValue::List(values) => !values.is_empty(),
-        UiValue::Object(fields) => !fields.is_empty(),
-        _ => true,
-    }
 }
 
 fn project(mut value: &UiValue, path: &str) -> UiValue {
@@ -430,28 +433,6 @@ fn linear_rgb(color: Color) -> [f64; 3] {
     [color.r, color.g, color.b].map(f64::from)
 }
 
-fn to_oklab([red, green, blue]: [f64; 3]) -> [f64; 3] {
-    let long = (0.4122214708 * red + 0.5363325363 * green + 0.0514459929 * blue).cbrt();
-    let medium = (0.2119034982 * red + 0.6806995451 * green + 0.1073969566 * blue).cbrt();
-    let short = (0.0883024619 * red + 0.2817188376 * green + 0.6299787005 * blue).cbrt();
-    [
-        0.2104542553 * long + 0.7936177850 * medium - 0.0040720468 * short,
-        1.9779984951 * long - 2.4285922050 * medium + 0.4505937099 * short,
-        0.0259040371 * long + 0.7827717662 * medium - 0.8086757660 * short,
-    ]
-}
-
-fn from_oklab([lightness, green_red, blue_yellow]: [f64; 3]) -> [f64; 3] {
-    let long = (lightness + 0.3963377774 * green_red + 0.2158037573 * blue_yellow).powi(3);
-    let medium = (lightness - 0.1055613458 * green_red - 0.0638541728 * blue_yellow).powi(3);
-    let short = (lightness - 0.0894841775 * green_red - 1.2914855480 * blue_yellow).powi(3);
-    [
-        4.0767416621 * long - 3.3077115913 * medium + 0.2309699292 * short,
-        -1.2684380046 * long + 2.6097574011 * medium - 0.3413193965 * short,
-        -0.0041960863 * long - 0.7034186147 * medium + 1.7076147010 * short,
-    ]
-}
-
 fn mix(from: &UiValue, to: &UiValue, amount: &UiValue) -> Option<Color> {
     let from = color(from)?;
     let to = color(to)?;
@@ -477,11 +458,11 @@ fn mix(from: &UiValue, to: &UiValue, amount: &UiValue) -> Option<Color> {
             ..from
         });
     }
-    let from = to_oklab(linear_rgb(from));
-    let to = to_oklab(linear_rgb(to));
+    let from = linear_srgb_to_oklab(linear_rgb(from));
+    let to = linear_srgb_to_oklab(linear_rgb(to));
     let lab =
         std::array::from_fn(|index| (from[index] * from_weight + to[index] * to_weight) / alpha);
-    let [red, green, blue] = from_oklab(lab).map(|channel| channel as f32);
+    let [red, green, blue] = oklab_to_linear_srgb(lab).map(|channel| channel as f32);
     [red, green, blue]
         .into_iter()
         .all(f32::is_finite)
@@ -497,7 +478,7 @@ fn adjust_lightness(base: &UiValue, amount: &UiValue, darken: bool) -> Option<Co
     }
     let peak = rgb.into_iter().fold(1.0, f64::max);
     let max_lightness = peak.cbrt();
-    let [lightness, green_red, blue_yellow] = to_oklab(rgb);
+    let [lightness, green_red, blue_yellow] = linear_srgb_to_oklab(rgb);
     let delta = if darken { -delta } else { delta };
     let lightness = (lightness + delta).clamp(0.0, max_lightness);
     let [red, green, blue] = gamut_map(
@@ -514,7 +495,8 @@ fn gamut_map(lightness: f64, green_red: f64, blue_yellow: f64) -> [f64; 3] {
     if lightness == 0.0 || lightness == 1.0 {
         return neutral;
     }
-    let rgb_at_chroma = |scale| from_oklab([lightness, green_red * scale, blue_yellow * scale]);
+    let rgb_at_chroma =
+        |scale| oklab_to_linear_srgb([lightness, green_red * scale, blue_yellow * scale]);
     let in_gamut = |rgb: [f64; 3]| {
         rgb.into_iter()
             .all(|channel| (0.0..=1.0).contains(&channel))

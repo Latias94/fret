@@ -4,6 +4,7 @@ use smol_str::SmolStr;
 
 use super::find_prop;
 use crate::UiValue;
+use crate::schema::material::UniformField;
 use UiValue::Null;
 
 #[derive(Clone, Copy)]
@@ -96,6 +97,12 @@ pub(super) fn refresh(
     next: &[(SmolStr, UiValue)],
     was_sprite: bool,
 ) {
+    if matches!(tree.kind(id), Some(NodeKind::Custom { .. })) {
+        let had_uniforms = previous
+            .iter()
+            .any(|(name, _)| UniformField::from_key(name).is_some());
+        refresh_uniforms(tree, id, next, None, had_uniforms);
+    }
     let is_sprite = matches!(tree.kind(id), Some(NodeKind::Sprite { .. }));
     let previous = |name: &str| find_prop(previous, name);
     let next = |name: &str| find_prop(next, name);
@@ -119,6 +126,25 @@ pub(super) fn patch_binding(
     name: &str,
     value: &UiValue,
 ) -> Option<bool> {
+    if UniformField::from_key(name).is_some() {
+        return Some(refresh_uniforms(
+            tree,
+            id,
+            props,
+            Some((name, value)),
+            false,
+        ));
+    }
+    if name == "material"
+        && props
+            .iter()
+            .any(|(name, _)| UniformField::from_key(name).is_some())
+    {
+        let changed = tree
+            .node_mut(id)
+            .is_ok_and(|mut node| node.apply_property(name, value));
+        return Some(refresh_uniforms(tree, id, props, None, false) || changed);
+    }
     let group = GROUPS
         .into_iter()
         .find(|group| group.names().contains(&name))?;
@@ -135,7 +161,34 @@ pub(super) fn patch_binding(
     Some(next.is_some_and(|style| style.apply(tree, id)))
 }
 
+fn refresh_uniforms(
+    tree: &mut UiTree,
+    id: NodeId,
+    props: &[(SmolStr, UiValue)],
+    replacement: Option<(&str, &UiValue)>,
+    clear_if_absent: bool,
+) -> bool {
+    let mut bytes = [0; 64];
+    let mut end = 0;
+    for (name, value) in props {
+        if let Some(field) = UniformField::from_key(name) {
+            let value = replacement
+                .filter(|(key, _)| key == name)
+                .map_or(value, |(_, value)| value);
+            end = end.max(field.pack(value, &mut bytes));
+        }
+    }
+    (end != 0 || clear_if_absent)
+        && tree.node_mut(id).is_ok_and(|mut node| {
+            node.set_material_parameters((end != 0).then_some(&bytes[..end]))
+                .is_ok()
+        })
+}
+
 pub(super) fn valid(name: &str, value: &UiValue) -> Option<bool> {
+    if let Some(field) = UniformField::from_key(name) {
+        return Some(field.accepts(value));
+    }
     Some(match name {
         "filter" => filter(value).is_some(),
         "backdrop-saturation" => saturation(value).is_some(),

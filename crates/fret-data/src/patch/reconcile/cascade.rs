@@ -4,16 +4,69 @@ use fret_core::behaviors::MotionProperty;
 use fret_core::semantics::SemanticsFlags;
 use fret_core::{NodeId, PseudoState, UiTree};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
 use super::MountedBlueprint;
-use crate::blueprint::{BlueprintEntry, SourceSpan};
+use crate::blueprint::{BlueprintEntry, SourceSpan, invalid};
 use crate::motion::Effect;
+use crate::patch::semantics::VisualLink;
 use crate::patch::style::{shorthand_overrides, valid_edge_length};
-use crate::patch::{MountedNode, Property, PropertyValue};
+use crate::patch::{CascadeTier, CompiledModule, Desired, MountedNode, Property, PropertyValue};
+use crate::sandbox::{Checked, SandboxLimit};
 use crate::schema::edge_targets;
 use crate::store::{BindingExpr, DataStore};
 use crate::value::{PathId, PathOrigin};
+
+/// Checks the expanded links of a restricted candidate before publication.
+pub(super) fn validate_visual_subscribers(
+    program: &CompiledModule,
+    roots: &[Desired],
+    source_name: fn(&VisualLink) -> &str,
+) -> Checked<()> {
+    if program.sandbox.is_none() {
+        return Ok(());
+    }
+
+    // LinkIndex resolves a name only when it has one member in the same scope.
+    let mut sources = FxHashMap::<_, Option<(&Desired, usize)>>::default();
+    let mut targets = Vec::new();
+    let mut levels = SmallVec::<[_; 16]>::new();
+    levels.push(roots.iter());
+    while let Some(level) = levels.last_mut() {
+        let Some(candidate) = level.next() else {
+            levels.pop();
+            continue;
+        };
+        if let Some(name) = candidate.node.style.selector_id.as_deref() {
+            sources
+                .entry((candidate.link_scope, name))
+                .and_modify(|source| *source = None)
+                .or_insert(Some((candidate, 0)));
+        }
+        if let Some(link) = &candidate.visual {
+            targets.push((candidate, source_name(link)));
+        }
+        if !candidate.children.is_empty() {
+            levels.push(candidate.children.iter());
+        }
+    }
+
+    for (target, name) in targets {
+        let Some(Some((source, count))) = sources.get_mut(&(target.link_scope, name)) else {
+            continue;
+        };
+        if std::ptr::eq(*source, target) {
+            continue;
+        }
+        let span = target.node.span;
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| invalid(span, "visual subscriber count overflow"))?;
+        program.check_limit(SandboxLimit::VisualSubscribers, *count, span)?;
+    }
+    Ok(())
+}
 
 /// One property or motion track, with candidate declarations in ascending cascade order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +86,8 @@ pub struct CascadeDeclarationTrace {
     /// Omitted for inline and transition values.
     pub selector: Option<SmolStr>,
     pub layer: Option<SmolStr>,
-    pub specificity: (usize, usize, usize),
+    /// The highest matching tier for a style rule.
+    pub tier: Option<CascadeTier>,
     pub source: Option<SourceSpan>,
     /// Whether the candidate matched the mounted node's last resolved selector state.
     pub matches: bool,
@@ -68,43 +122,25 @@ impl MountedBlueprint {
         {
             return Vec::new();
         }
-        let legacy = if self.program.source.native {
-            smallvec::SmallVec::new()
-        } else {
-            self.program.matching_style_rules(
-                &mounted.tag,
-                mounted.span.file_id,
-                &mounted.style,
-                &self.themes,
-            )
-        };
-        let stylesheet = legacy
-            .iter()
-            .flat_map(|(_, rule, _)| rule.properties.iter().map(move |_| Some(*rule)))
-            .chain(std::iter::repeat(None));
         let declarations = mounted
             .rules
             .props
             .iter()
-            .zip(stylesheet)
             .enumerate()
-            .map(|(index, (property, rule))| {
-                let (selector, layer) = mounted.rules.native_provenance(index);
-                let provenance = rule.map_or((selector, layer, (0, 0, 0)), |rule| {
-                    (
-                        Some(&rule.selector_text),
-                        rule.layer_name.as_ref(),
-                        rule.selector.specificity,
-                    )
-                });
-                (property, provenance, mounted.rules.applies(index))
+            .map(|(index, property)| {
+                (
+                    property,
+                    mounted.rules.provenance(index),
+                    mounted.rules.applies(index),
+                )
             })
             .chain(
                 mounted
                     .props
                     .iter()
                     .chain(&mounted.active)
-                    .map(|property| (property, (None, None, (0, 0, 0)), true)),
+                    .filter(|Property(name, ..)| !name.starts_with("@fact:"))
+                    .map(|property| (property, (None, None, None), true)),
             );
         let shorthands: BTreeSet<_> = declarations
             .clone()
@@ -120,7 +156,7 @@ impl MountedBlueprint {
                 .unwrap_or_default(),
         };
         let mut properties = BTreeMap::new();
-        for (property @ Property(name, value, source), (selector, layer, specificity), matches) in
+        for (property @ Property(name, value, source), (selector, layer, tier), matches) in
             declarations
         {
             let binding = match value {
@@ -131,7 +167,7 @@ impl MountedBlueprint {
                 property: name.clone(),
                 selector: selector.cloned(),
                 layer: layer.cloned(),
-                specificity,
+                tier,
                 source: *source,
                 matches,
                 token_dependencies: binding.map_or_else(Vec::new, |expr| tokens.dependencies(expr)),
@@ -207,6 +243,7 @@ fn private_selector_inputs(
     let explicit = node.props.iter().any(|Property(name, value, _)| {
         (matches!(name.as_str(), "class" | "@caller-class" | "part")
             || name.starts_with("class:")
+            || name.starts_with("@fact:")
             || mount.program.selector_attrs.contains(name)
             || name == "direction" && mount.program.rtl_rules)
             && reads_private(value)

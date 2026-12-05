@@ -355,3 +355,170 @@ fn general_fallback_order_respects_authored_faces_and_the_cjk_region() {
     cache.set_default_fallback_families(&[]);
     assert_eq!(cache.default_fallback_families().len(), 0);
 }
+
+#[test]
+fn single_line_editor_keeps_exact_vertical_geometry_across_font_fallback() {
+    use fret_core::{
+        ChangeSource, FocusMode, InputEvent, UiValue, Utf16Range,
+        layout::{LayoutPass, Length, ViewportMetrics},
+        paint::{PaintCache, extract_draw_list},
+        text::TextVerticalAlign,
+    };
+    use fret_render::{DrawList, UiSurface};
+
+    let mut cache = TextLayoutCache::new();
+    let (_, latin) = register(&mut cache, "Primary", ttf_noto_sans::REGULAR);
+    let (_, han) = register(&mut cache, "Regional", CJK);
+    let (emoji_family, emoji) = register(&mut cache, "Color Emoji", font_test_data::CBDT);
+    cache
+        .font_collection_mut()
+        .set_generic_families(GenericFamily::Emoji, [emoji_family].into_iter());
+    cache.set_fallback_families(CjkLocale::Ja, &["Regional"]);
+
+    for scale in [1.0, 1.5, 2.0] {
+        for (trim, align, line_height, fixed_height) in [
+            ("auto", TextVerticalAlign::Center, None, None),
+            ("none", TextVerticalAlign::Top, Some(36.5), None),
+            ("cap-baseline", TextVerticalAlign::Bottom, None, Some(48.0)),
+        ] {
+            let mut tree = UiTree::new();
+            tree.set_root_language(Direction::Ltr, Some("ja-JP".into()));
+            let field = tree.spawn(
+                NodeKind::Text("A".into()),
+                NodeStyle::default().with(|style| {
+                    style.width = Length::Px(160.0);
+                    if let Some(height) = fixed_height {
+                        style.height = Length::Px(height);
+                    }
+                    style.focus_mode = FocusMode::All;
+                }),
+            );
+            tree.set_text_input(field, Some(Default::default()));
+            let mut node = tree.node_mut(field).unwrap();
+            assert!(node.apply_property("font-family", &UiValue::Str("Primary".into())));
+            assert!(node.apply_property("font-size", &UiValue::I64(20)));
+            if trim != "auto" {
+                assert!(node.apply_property("text-box-trim", &UiValue::Str(trim.into())));
+            }
+            if let Some(line_height) = line_height {
+                assert!(node.apply_property("line-height", &UiValue::F64(line_height)));
+            }
+            assert!(node.apply_property("placeholder", &UiValue::Str("A一😀".into())));
+            assert!(tree.set_text_vertical_align(field, Some(align)));
+            assert!(tree.set_focus_in(field, field));
+
+            let mut list = DrawList::new();
+            let mut paint = PaintCache::new();
+            let mut snapshot = |tree: &mut UiTree, cache: &mut TextLayoutCache, ids: &[u64]| {
+                tree.layout(
+                    LayoutPass::new(ViewportMetrics::new([200.0, 100.0]))
+                        .with_text(cache, scale)
+                        .for_surface(UiSurface::ScreenOverlay {
+                            width: 200.0,
+                            height: 100.0,
+                            scale_factor: scale,
+                        }),
+                );
+                assert!(tree.set_text_selection_utf16(field, [0, 0]));
+                extract_draw_list(tree, field, cache, &mut paint, scale, &mut list);
+                let glyphs = list.glyphs();
+                let draft = tree.text_edit(field).unwrap().draft();
+                assert_eq!(
+                    glyphs
+                        .iter()
+                        .map(|glyph| {
+                            assert_ne!(glyph.key.glyph_id, 0);
+                            cache.font(glyph.key.font_id).unwrap().face.data.id()
+                        })
+                        .collect::<Vec<_>>(),
+                    ids,
+                    "incorrect fallback faces for {draft:?}"
+                );
+                let baseline = glyphs[0].y;
+                assert!(glyphs.iter().all(|glyph| glyph.y == baseline));
+                let caret = tree
+                    .bounds_for_range_utf16(field, Utf16Range::new(0, 0), cache)
+                    .unwrap();
+                let (_, line) = cache.semantic_lines(tree, field).next().unwrap();
+                let runs = cache.semantic_runs(tree, field).unwrap();
+                let content = runs[0].bounds;
+                assert!(runs.iter().all(|run| {
+                    [run.bounds.y, run.bounds.height] == [content.y, content.height]
+                }));
+                if !draft.is_empty() {
+                    let end = draft.chars().next().unwrap().len_utf16();
+                    let range = tree
+                        .bounds_for_range_utf16(field, Utf16Range::new(0, end), cache)
+                        .unwrap();
+                    assert_eq!([range.y, range.height], [caret.y, caret.height]);
+                    assert!(range.width > 0.0);
+                    let point = |fraction| [range.x + range.width * fraction, baseline - 1.0];
+                    assert_eq!(
+                        tree.char_index_for_point_utf16(field, point(0.25), cache),
+                        Some(0)
+                    );
+                    assert_eq!(
+                        tree.char_index_for_point_utf16(field, point(0.75), cache),
+                        Some(end)
+                    );
+                }
+                let ime = tree.ime_query(field, cache).unwrap();
+                if ime.marked_range_utf16.is_some() {
+                    assert!(ime.cursor_area.width > caret.width);
+                }
+                (
+                    tree.bounds(field).unwrap().height,
+                    baseline,
+                    [caret.y, caret.height],
+                    [line.y, line.height],
+                    [content.y, content.height],
+                    [ime.cursor_area.y, ime.cursor_area.height],
+                )
+            };
+
+            let initial = snapshot(&mut tree, &mut cache, &[latin]);
+            for (draft, faces) in [
+                ("A一", &[latin, han][..]),
+                ("A一😀", &[latin, han, emoji][..]),
+                ("😀", &[emoji][..]),
+                ("一", &[han][..]),
+                ("", &[latin, han, emoji][..]),
+                ("A", &[latin][..]),
+            ] {
+                let end = tree
+                    .text_edit(field)
+                    .unwrap()
+                    .draft()
+                    .encode_utf16()
+                    .count();
+                assert!(tree.replace_text_in_range_utf16(
+                    field,
+                    field,
+                    Utf16Range::new(0, end),
+                    draft,
+                    ChangeSource::Keyboard,
+                ));
+                assert_eq!(
+                    snapshot(&mut tree, &mut cache, faces),
+                    initial,
+                    "draft {draft:?}, scale {scale}, trim {trim}",
+                );
+            }
+
+            assert!(tree.set_text_selection_utf16(field, [1, 1]));
+            let _ = tree.dispatch(
+                field,
+                InputEvent::ImePreedit {
+                    text: "一😀".into(),
+                    selection_utf16: None,
+                },
+                Default::default(),
+            );
+            assert_eq!(tree.marked_range_utf16(field), Some(Utf16Range::new(1, 4)));
+            assert_eq!(
+                snapshot(&mut tree, &mut cache, &[latin, han, emoji]),
+                initial
+            );
+        }
+    }
+}

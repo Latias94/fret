@@ -123,7 +123,7 @@ impl Scene {
     }
 
     fn pending(&mut self) -> EditKey {
-        let actions: Vec<_> = self.tree.drain_actions().collect();
+        let actions = self.store.drain_actions(&mut self.tree);
         actions
             .iter()
             .find_map(|action| self.base.edit_key_for_action(action))
@@ -137,24 +137,126 @@ impl Scene {
 }
 
 const NESTED: &str = r#"
-extern parent_open bool
-extern child_open bool
-action request_parent
+@fret(1)
+
+extern parent_open: Bool = "parent_open"
+extern child_open: Bool = "child_open"
+action request_parent(Bool) = "request_parent"
 template Main {
-    box width=480 height=360 {
-        dialog id=parent open="{parent_open}" on-open-change=request_parent {
-            button "Parent" part=trigger
-            box id=parent-panel part=content width=210 height=130 {
-                button "Cancel" id=parent-cancel part=close autofocus=#true
-                dialog id=child open="{child_open}" {
-                    button "Child" part=trigger
-                    box id=child-panel part=content width=125 height=72 { button "Stay"; }
+    box {
+        width: 480px
+        height: 360px
+        dialog &parent {
+            key: "parent"
+            open: parent_open
+            on open-change(open) => emit request_parent(open)
+            button @part(trigger) {
+                value: "Parent"
+            }
+            box @part(content) {
+                key: "parent-panel"
+                width: 210px
+                height: 130px
+                button @part(close) {
+                    key: "parent-cancel"
+                    value: "Cancel"
+                    autofocus: true
+                }
+                dialog &child {
+                    key: "child"
+                    open: child_open
+                    button @part(trigger) {
+                        value: "Child"
+                    }
+                    box @part(content) {
+                        key: "child-panel"
+                        width: 125px
+                        height: 72px
+                        button {
+                            value: "Stay"
+                        }
+                    }
                 }
             }
         }
     }
 }
 "#;
+
+const DIALOG_WITH_POPOVER: &str = r#"
+@fret(1)
+
+template Main {
+    box {
+        width: 480px
+        height: 360px
+        dialog {
+            key: "dialog"
+            default-open: true
+            box @part(content) {
+                width: 240px
+                height: 160px
+                popover {
+                    key: "popover"
+                    dismiss-on-escape: false
+                    button @part(trigger) { key: "trigger"; value: "Options"; width: 100px; height: 30px }
+                    box @part(content) { width: 90px; height: 32px }
+                }
+            }
+        }
+    }
+}
+"#;
+
+#[test]
+fn escape_does_not_fall_through_a_protected_child_popover() {
+    let mut scene = Scene::new(DIALOG_WITH_POPOVER);
+    let dialog = scene.control("dialog");
+    let popover = scene.control("popover");
+    scene.hover("trigger");
+    let trigger = scene.node("trigger");
+    let bounds = scene.tree.visual_bounds(trigger).unwrap();
+    let point = [
+        bounds.x + bounds.width * 0.5,
+        bounds.y + bounds.height * 0.5,
+    ];
+    let (id, button) = (PointerId::Mouse, PointerButton::Primary);
+    scene.input(InputEvent::PointerDown { id, button, point });
+    scene.input(InputEvent::PointerUp { id, button, point });
+    scene.pump(0);
+    assert!(scene.presented(dialog));
+    assert!(scene.presented(popover));
+    scene.key(KeyCode::Escape);
+    assert!(scene.presented(dialog));
+    assert!(scene.presented(popover));
+}
+
+#[test]
+fn escape_dismisses_a_core_tooltip_before_its_base_dialog() {
+    let mut scene = Scene::new(DIALOG_WITH_POPOVER);
+    let dialog = scene.control("dialog");
+    let trigger = scene.node("trigger");
+    let surface = scene.mount.root();
+    scene
+        .tree
+        .set_tooltip_text(trigger, Some("Options tip"))
+        .unwrap();
+    scene.hover("trigger");
+    let _ = scene.tree.tick_tooltips(surface, 1.0);
+    let tooltip = scene
+        .tree
+        .surface_layers(surface)
+        .find(|layer| {
+            layer.kind == fret_core::behaviors::LayerKind::Tooltip && layer.anchor == Some(trigger)
+        })
+        .unwrap()
+        .root;
+    scene.key(KeyCode::Escape);
+    assert!(!scene.tree.layers().contains(tooltip));
+    assert!(scene.presented(dialog));
+    scene.key(KeyCode::Escape);
+    assert!(!scene.presented(dialog));
+}
 
 #[test]
 fn stale_parent_dismiss_cannot_close_the_current_child_branch() {
@@ -311,19 +413,41 @@ fn edge_overlays_hold_the_release_until_the_receipt() {
     for (tag, accept) in [("drawer", true), ("sheet", false)] {
         let mut scene = Scene::new(&format!(
             r#"
-            extern shown bool
-            action changes
-            style ".panel" {{ opacity 1; transition opacity "120ms" linear; }}
-            style ".panel:ending" {{ opacity 0; }}
-            template Main {{
-                box width=480 height=360 {{
-                    {tag} id=edge open="{{shown}}" on-open-change=changes swipe=#true side=bottom {{
-                        box id=panel part=content class=panel width=200 height=130 {{
-                            box id=handle part=handle width=180 height=30
-                        }}
-                    }}
+@fret(1)
+
+extern shown: Bool = "shown"
+action changes(Bool) = "changes"
+style (.panel) {{
+    opacity: 1
+    @transition(opacity, 120.0ms, "linear")
+}}
+style (.panel:ending) {{
+    opacity: 0
+}}
+template Main {{
+    box {{
+        width: 480px
+        height: 360px
+        {tag} &edge {{
+            key: "edge"
+            open: shown
+            on open-change(open) => emit changes(open)
+            swipe: true
+            side: "bottom"
+            box &panel @part(content) {{
+                key: "panel"
+                class: "panel"
+                width: 200px
+                height: 130px
+                box &handle @part(handle) {{
+                    key: "handle"
+                    width: 180px
+                    height: 30px
                 }}
             }}
+        }}
+    }}
+}}
         "#
         ));
         scene.set("shown", true);
@@ -374,13 +498,34 @@ fn edge_overlays_hold_the_release_until_the_receipt() {
 fn drawer_hands_off_touch_scroll_only_at_its_dismiss_edge() {
     let mut scene = Scene::new(
         r#"
+        @fret(1)
+
         template Main {
-            box width=480 height=360 {
-                drawer id=drawer default-open=#true side=bottom {
-                    box id=panel part=content width=220 height=170 {
-                        box part=handle width=180 height=20
-                        scroll_view id=scroll scroll-axis=vertical width=200 height=120 {
-                            box height=420 flex-shrink=0 width=200
+            box {
+                width: 480px
+                height: 360px
+                drawer &drawer {
+                    key: "drawer"
+                    default-open: true
+                    side: "bottom"
+                    box &panel @part(content) {
+                        key: "panel"
+                        width: 220px
+                        height: 170px
+                        box @part(handle) {
+                            width: 180px
+                            height: 20px
+                        }
+                        scroll_view &scroll {
+                            key: "scroll"
+                            scroll-axis: "vertical"
+                            width: 200px
+                            height: 120px
+                            box {
+                                height: 420px
+                                flex-shrink: 0
+                                width: 200px
+                            }
                         }
                     }
                 }
@@ -428,17 +573,28 @@ fn pointer_up_can_be_the_only_fling_sample() {
         let overlay = tag != "toast_viewport";
         let source = if overlay {
             format!(
-                r#"{tag} id=owner default-open=#true side=bottom swipe=#true {{
-                box part=content width=180 height=120 {{ box id=grab part=handle width=150 height=40; }}
+                r#"{tag} &owner {{
+                key: "owner";                 default-open: true; side: "bottom"; swipe: true;
+                box @part(content) {{ width: 180px; height: 120px; box &grab @part(handle) {{ key: "grab"; width: 150px; height: 40px }} }}
             }}"#
             )
         } else {
             String::from(
-                r#"toast_viewport id=owner { box id=grab part=item width=150 height=40; }"#,
+                r#"toast_viewport &owner { key: "owner"; box &grab @part(item) { key: "grab"; width: 150px; height: 40px } }"#,
             )
         };
         let mut scene = Scene::new(&format!(
-            "template Main {{ box width=480 height=360 {{ {source}; }}; }}"
+            r"
+@fret(1)
+
+template Main {{
+    box {{
+        width: 480px
+        height: 360px
+        {source}
+    }}
+}}
+"
         ));
         let owner = scene.control("owner");
         if !overlay {
@@ -467,23 +623,161 @@ fn pointer_up_can_be_the_only_fling_sample() {
 }
 
 #[test]
+fn attached_layers_observe_the_primary_and_route_only_secondary_activation() {
+    const STACK: &str = r#"
+        @fret(1)
+        action save() = "save"
+        template Main {
+            box {
+                width: 480px
+                height: 360px
+                box {
+                    key: "stack"
+                    display: "contents"
+                    base_button &save {
+                        on press => emit save()
+                        box @part(trigger) {
+                            key: "save-trigger"
+                            width: 90px
+                            height: 32px
+                        }
+                    }
+                    box { key: "sibling"; width: 40px; height: 14px; }
+                    tooltip @attach-to(&save) {
+                        key: "tip"
+                        delay-ms: 20
+                        text @part(content) { key: "tip-content"; value: "Save"; }
+                    }
+                    hover_card @attach-to(&save) {
+                        key: "card"
+                        delay-ms: 20
+                        box @part(content) { width: 90px; height: 30px; }
+                    }
+                    popover @attach-to(&save, route: context) {
+                        key: "context"
+                        box @part(content) { width: 90px; height: 30px; }
+                    }
+                }
+            }
+        }
+    "#;
+    let grid = STACK.replace(
+        "width: 480px",
+        "width: 480px\n                display: \"grid\"\n                grid-template-columns: \"160px 100px\"",
+    );
+    use fret_core::layout::Display;
+    for (source, layout) in [(STACK, Display::Flex), (grid.as_str(), Display::Grid)] {
+        let mut scene = Scene::new(source);
+        let stack = scene.node("stack");
+        assert_eq!(scene.tree.style(stack).unwrap().display, Display::Contents);
+        let parent = scene.tree.parent(stack).unwrap();
+        assert_eq!(scene.tree.style(parent).unwrap().display, layout);
+        let trigger = scene.node("save-trigger");
+        let tip = scene.control("tip");
+        let card = scene.control("card");
+        let context = scene.control("context");
+        assert_eq!(scene.base.part_decorators(trigger).len(), 3);
+        let bounds = scene.tree.visual_bounds(trigger).unwrap();
+        assert_eq!([bounds.width, bounds.height], [90.0, 32.0]);
+        let sibling = scene.tree.visual_bounds(scene.node("sibling")).unwrap();
+        assert_eq!(
+            sibling.x - bounds.x,
+            if layout == Display::Grid { 160.0 } else { 90.0 }
+        );
+
+        scene.hover("save-trigger");
+        scene.pump(20);
+        assert!(scene.presented(tip));
+        assert!(scene.presented(card));
+        assert!(!scene.presented(context));
+        let semantics = scene.tree.semantic_node(trigger).unwrap();
+        assert_eq!(semantics.role, fret_core::semantics::SemanticsRole::Button);
+        assert!(
+            semantics
+                .described_by_targets()
+                .eq([scene.node("tip-content")])
+        );
+
+        let point = [
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        ];
+        for button in [PointerButton::Primary, PointerButton::Secondary] {
+            scene.input(InputEvent::PointerDown {
+                id: PointerId::Mouse,
+                point,
+                button,
+            });
+            scene.input(InputEvent::PointerUp {
+                id: PointerId::Mouse,
+                point,
+                button,
+            });
+            scene.pump(0);
+            assert_eq!(scene.presented(context), button == PointerButton::Secondary);
+            let actions = scene.store.drain_actions(&mut scene.tree);
+            assert_eq!(actions.len(), usize::from(button == PointerButton::Primary));
+            if button == PointerButton::Primary {
+                let save = scene.store.action_interner_mut().intern("save");
+                assert!(
+                    matches!(actions.as_slice(), [fret_core::UiAction::Trigger { action, payload: None, .. }] if *action == save)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn nearest_tooltip_owns_dwell_and_does_not_warm_a_hover_card() {
     let mut scene = Scene::new(
         r#"
+        @fret(1)
+
         template Main {
-            box width=480 height=360 flex-direction=column gap=60 {
-                tooltip id=outer warm-group=help delay-ms=70 {
-                    box id=outer-trigger part=trigger width=160 height=50 {
-                        tooltip id=inner warm-group=help delay-ms=70 {
-                            box id=inner-trigger part=trigger width=90 height=32
-                            text "Inner help" part=content
+            box {
+                width: 480px
+                height: 360px
+                flex-direction: "column"
+                gap: 60px
+                tooltip &outer {
+                    key: "outer"
+                    warm-group: "help"
+                    delay-ms: 70
+                    box @part(trigger) {
+                        key: "outer-trigger"
+                        width: 160px
+                        height: 50px
+                        tooltip &inner {
+                            key: "inner"
+                            warm-group: "help"
+                            delay-ms: 70
+                            box @part(trigger) {
+                                key: "inner-trigger"
+                                width: 90px
+                                height: 32px
+                            }
+                            text @part(content) {
+                                value: "Inner help"
+                            }
                         }
                     }
-                    text "Outer help" part=content
+                    text @part(content) {
+                        value: "Outer help"
+                    }
                 }
-                hover_card id=card warm-group=help delay-ms=70 {
-                    box id=card-trigger part=trigger width=90 height=45
-                    box part=content width=160 height=80
+                hover_card &card {
+                    key: "card"
+                    warm-group: "help"
+                    delay-ms: 70
+                    box @part(trigger) {
+                        key: "card-trigger"
+                        width: 90px
+                        height: 45px
+                    }
+                    box @part(content) {
+                        width: 160px
+                        height: 80px
+                    }
                 }
             }
         }
@@ -503,19 +797,51 @@ fn nearest_tooltip_owns_dwell_and_does_not_warm_a_hover_card() {
 }
 
 const POPOVER: &str = r#"
-extern shown bool
-action request_open
+@fret(1)
+
+extern shown: Bool = "shown"
+action request_open(Bool) = "request_open"
 template Main {
-    box width=480 height=360 flex-direction=column {
-        scroll_view id=scroll width=180 height=68 {
-            box height=240 flex-shrink=0 flex-direction=column {
-                popover id=pop open="{shown}" on-open-change=request_open width=100 height=30 {
-                    button "Launch" id=anchor part=trigger width=90 height=28
-                    box id=panel part=content width=120 height=40 { button "Internal" autofocus=#true; }
+    box {
+        width: 480px
+        height: 360px
+        flex-direction: "column"
+        scroll_view &scroll {
+            key: "scroll"
+            width: 180px
+            height: 68px
+            box {
+                height: 240px
+                flex-shrink: 0
+                flex-direction: "column"
+                popover &pop {
+                    key: "pop"
+                    open: shown
+                    on open-change(open) => emit request_open(open)
+                    width: 100px
+                    height: 30px
+                    button &anchor @part(trigger) {
+                        key: "anchor"
+                        value: "Launch"
+                        width: 90px
+                        height: 28px
+                    }
+                    box &panel @part(content) {
+                        key: "panel"
+                        width: 120px
+                        height: 40px
+                        button {
+                            value: "Internal"
+                            autofocus: true
+                        }
+                    }
                 }
             }
         }
-        button "Outside" id=outside
+        button &outside {
+            key: "outside"
+            value: "Outside"
+        }
     }
 }
 "#;
@@ -532,12 +858,34 @@ fn anchor_clip_restores_but_recycling_retires_the_opening() {
 fn layout_only_viewport_resize_restores_an_open_popover_anchor() {
     let mut scene = Scene::new(
         r#"
+        @fret(1)
+
         template Main {
-            box width="100%" height="100%" flex-direction=column {
-                box height=130 flex-shrink=0
-                popover id=pop open=#true height=30 flex-shrink=0 {
-                    button "Launch" part=trigger width=80 height=28
-                    box part=content width=100 height=36 { text "Details"; }
+            box {
+                width: 100%
+                height: 100%
+                flex-direction: "column"
+                box {
+                    height: 130px
+                    flex-shrink: 0
+                }
+                popover &pop {
+                    key: "pop"
+                    open: true
+                    height: 30px
+                    flex-shrink: 0
+                    button @part(trigger) {
+                        value: "Launch"
+                        width: 80px
+                        height: 28px
+                    }
+                    box @part(content) {
+                        width: 100px
+                        height: 36px
+                        text {
+                            value: "Details"
+                        }
+                    }
                 }
             }
         }
@@ -556,6 +904,118 @@ fn layout_only_viewport_resize_restores_an_open_popover_anchor() {
             &UiValue::Bool(true)
         );
     }
+}
+
+#[test]
+fn an_anchored_callout_restores_to_a_reattached_anchor_with_the_same_identity() {
+    let mut scene = Scene::new(POPOVER);
+    scene.set("shown", true);
+    scene.pump(0);
+    let surface = scene.mount.root();
+    let popover = scene.control("pop");
+    let anchor = scene.node("anchor");
+    let parent = scene.tree.parent(anchor).unwrap();
+    assert!(scene.presented(popover));
+
+    scene.tree.detach_subtree(anchor).unwrap();
+    scene.base.sync_overlay_layout(&mut scene.tree, surface);
+    assert!(!scene.presented(popover));
+    assert_eq!(
+        scene
+            .tree
+            .state_attr(scene.node("panel"), "data-anchor-hidden"),
+        Some("true")
+    );
+
+    let other_surface = scene.tree.spawn(NodeKind::Box, Default::default());
+    scene.tree.append_child(other_surface, anchor).unwrap();
+    scene.base.sync_overlay_layout(&mut scene.tree, surface);
+    assert_eq!(scene.tree.interaction_root(anchor), other_surface);
+    assert!(!scene.presented(popover));
+
+    scene.tree.append_child(parent, anchor).unwrap();
+    scene.pump(0);
+    assert!(scene.presented(popover));
+
+    scene.tree.detach_subtree(anchor).unwrap();
+    scene.base.sync_overlay_layout(&mut scene.tree, surface);
+    scene.tree.rotate_semantic_ids(anchor);
+    scene.tree.append_child(parent, anchor).unwrap();
+    scene.pump(0);
+    assert!(!scene.presented(popover));
+    assert_eq!(
+        scene
+            .tree
+            .state_attr(scene.node("panel"), "data-anchor-hidden"),
+        None
+    );
+
+    scene.set("shown", false);
+    scene.pump(0);
+    scene.set("shown", true);
+    scene.pump(0);
+    assert!(scene.presented(popover));
+}
+
+#[test]
+fn a_callout_hides_when_its_anchor_scrolls_behind_the_scrollport_border() {
+    let mut scene = Scene::new(
+        r#"
+        @fret(1)
+
+        template Main {
+            scroll_view {
+                key: "scroll"
+                width: 160px
+                height: 100px
+                border-top-width: 40px
+                border-color: #000000
+                box {
+                    height: 240px
+                    flex-shrink: 0
+                    popover {
+                        key: "pop"
+                        open: true
+                        button @part(trigger) {
+                            key: "trigger"
+                            value: "Launch"
+                            width: 90px
+                            height: 28px
+                        }
+                        box @part(content) { key: "panel"; width: 120px; height: 40px }
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    let surface = scene.mount.root();
+    let scroll = scene.node("scroll");
+    let trigger = scene.node("trigger");
+    let popover = scene.control("pop");
+    let panel = scene.node("panel");
+    assert!(scene.presented(popover));
+
+    assert!(scene.tree.set_scroll_offset(scroll, [0.0, 40.0]));
+    assert!(
+        scene
+            .tree
+            .visual_bounds(trigger)
+            .unwrap()
+            .intersection(scene.tree.visual_bounds(scroll).unwrap())
+            .is_some()
+    );
+    scene.base.sync_overlay_layout(&mut scene.tree, surface);
+    assert!(!scene.presented(popover));
+    assert_eq!(
+        scene.tree.state_attr(panel, "data-anchor-hidden"),
+        Some("true")
+    );
+
+    assert!(scene.tree.set_scroll_offset(scroll, [0.0, 0.0]));
+    scene.base.sync_overlay_layout(&mut scene.tree, surface);
+    assert!(scene.presented(popover));
+    assert_eq!(scene.tree.state_attr(panel, "data-anchor-hidden"), None);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -675,7 +1135,7 @@ fn replacing_a_core_opening_retires_its_pending_close() {
 
 #[test]
 fn keyboard_blur_does_not_steal_the_new_focus() {
-    let mut scene = Scene::new(&POPOVER.replace("open=\"{shown}\"", "bind:open=\"{shown}\""));
+    let mut scene = Scene::new(&POPOVER.replace("open: shown", "open <=> shown"));
     scene.set("shown", true);
     scene.pump(0);
     let pop = scene.control("pop");
@@ -701,25 +1161,68 @@ fn keyboard_blur_does_not_steal_the_new_focus() {
 }
 
 const HOVER: &str = r#"
-extern shown bool
-action request_hover
+@fret(1)
+
+extern shown: Bool = "shown"
+action request_hover(Bool) = "request_hover"
 template Main {
-    box width=480 height=360 flex-direction=column {
-        hover_card id=hover open="{shown}" on-open-change=request_hover delay-ms=0 side=right {
-            box id=trigger part=trigger width=80 height=35
-            box id=panel part=content width=120 height=60 {
-                hover_card id=middle delay-ms=0 side=right {
-                    box id=middle-trigger part=trigger width=50 height=35
-                    box part=content width=110 height=65 {
-                        hover_card id=leaf delay-ms=0 side=right {
-                            box id=leaf-trigger part=trigger width=50 height=35
-                            box id=leaf-panel part=content width=100 height=70
+    box {
+        width: 480px
+        height: 360px
+        flex-direction: "column"
+        hover_card &hover {
+            key: "hover"
+            open: shown
+            on open-change(open) => emit request_hover(open)
+            delay-ms: 0
+            side: "right"
+            box &trigger @part(trigger) {
+                key: "trigger"
+                width: 80px
+                height: 35px
+            }
+            box &panel @part(content) {
+                key: "panel"
+                width: 120px
+                height: 60px
+                hover_card &middle {
+                    key: "middle"
+                    delay-ms: 0
+                    side: "right"
+                    box @part(trigger) {
+                        key: "middle-trigger"
+                        width: 50px
+                        height: 35px
+                    }
+                    box @part(content) {
+                        width: 110px
+                        height: 65px
+                        hover_card &leaf {
+                            key: "leaf"
+                            delay-ms: 0
+                            side: "right"
+                            box @part(trigger) {
+                                key: "leaf-trigger"
+                                width: 50px
+                                height: 35px
+                            }
+                            box @part(content) {
+                                key: "leaf-panel"
+                                width: 100px
+                                height: 70px
+                            }
                         }
                     }
                 }
             }
         }
-        box id=outside position=absolute inset-bottom=0 width=120 height=30
+        box &outside {
+            key: "outside"
+            position: "absolute"
+            inset-bottom: 0px
+            width: 120px
+            height: 30px
+        }
     }
 }
 "#;
@@ -834,7 +1337,7 @@ fn run_hover(ops: &[HoverOp]) -> Result<(), &'static str> {
             }
         }
         scene.pump(750);
-        let actions: Vec<_> = scene.tree.drain_actions().collect();
+        let actions = scene.store.drain_actions(&mut scene.tree);
         for key in actions
             .iter()
             .filter_map(|action| scene.base.edit_key_for_action(action))
@@ -888,13 +1391,34 @@ fn shrinkable_toast_sequences_preserve_order_and_retire_slot_identity() {
 fn run_toasts(ops: &[ToastOp]) -> Result<(), &'static str> {
     let mut scene = Scene::new(
         r#"
-        extern expanded bool
-        style ".card" { opacity 1; transition opacity "120ms" linear; }
-        style ".card:ending" { opacity 0; }
+        @fret(1)
+
+        extern expanded: Bool = "expanded"
+        style (.card) {
+            opacity: 1
+            @transition(opacity, 120.0ms, "linear")
+        }
+        style (.card:ending) {
+            opacity: 0
+        }
         template Main {
-            toast_viewport id=toast queue-capacity=4 expanded="{expanded}" flex-direction=column {
-                box part=item class=card { text "" part=message; }
-                box part=item class=card { text "" part=message; }
+            toast_viewport &toast {
+                key: "toast"
+                queue-capacity: 4
+                expanded: expanded
+                flex-direction: "column"
+                box @part(item) {
+                    class: "card"
+                    text @part(message) {
+                        value: ""
+                    }
+                }
+                box @part(item) {
+                    class: "card"
+                    text @part(message) {
+                        value: ""
+                    }
+                }
             }
         }
     "#,
@@ -988,16 +1512,38 @@ enum UiOp {
 fn run_presence(operations: &[UiOp]) -> Result<(), &'static str> {
     let mut scene = Scene::new(
         r#"
-        extern shown bool
-        extern payload string
-        action completed
-        keyframes leave { at 0 { opacity 1; }; at 1 { opacity 0; }; }
-        style ".panel" { exit leave "120ms"; }
+        @fret(1)
+
+        extern shown: Bool = "shown"
+        extern payload: String = "payload"
+        action completed() = "completed"
+        keyframes leave {
+            from {
+                opacity: 1
+            }
+            to {
+                opacity: 0
+            }
+        }
+        style (.panel) {
+            @animation(track: "leave", frames: "leave", duration: 120.0ms, curve: "linear", phase: "exit")
+        }
         template Main {
-            dialog id=dialog open="{shown}" {
-                box id=panel part=content class=panel width=120 height=40 {
-                    text id=message value="{payload}"
-                    on animation-end { emit completed; }
+            dialog &dialog {
+                key: "dialog"
+                open: shown
+                box &panel @part(content) {
+                    key: "panel"
+                    class: "panel"
+                    width: 120px
+                    height: 40px
+                    text &message {
+                        key: "message"
+                        value: payload
+                    }
+                    on animation-end => {
+                        emit completed()
+                    }
                 }
             }
         }
@@ -1134,10 +1680,18 @@ fn check_ops<Op: Copy + std::fmt::Debug>(
 fn reducing_capacity_never_evicts_accepted_toasts() {
     let mut scene = Scene::new(
         r#"
-        extern capacity int
+        @fret(1)
+
+        extern capacity: Int = "capacity"
         template Main {
-            toast_viewport id=deck queue-capacity="{capacity}" {
-                box part=item { text "" part=message; }
+            toast_viewport &deck {
+                key: "deck"
+                queue-capacity: capacity
+                box @part(item) {
+                    text @part(message) {
+                        value: ""
+                    }
+                }
             }
         }
     "#,
@@ -1181,4 +1735,24 @@ fn reducing_capacity_never_evicts_accepted_toasts() {
         scene.tree.state_attr(item, "data-toast-id"),
         Some(first.to_string().as_str())
     );
+}
+
+#[test]
+fn tooltip_duration_drives_hover_dwell() {
+    let mut scene = Scene::new(
+        r#"@fret(1)
+template Main {
+    tooltip { key: "tip"; delay: 250ms
+        box @part(trigger) { key: "trigger"; width: 100px; height: 32px; }
+        text("Help") @part(content)
+    }
+}
+"#,
+    );
+    let tip = scene.control("tip");
+    scene.hover("trigger");
+    scene.pump(249);
+    assert!(!scene.presented(tip));
+    scene.pump(1);
+    assert!(scene.presented(tip));
 }

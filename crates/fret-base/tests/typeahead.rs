@@ -7,53 +7,142 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const SOURCE: &str = r#"
-action clicked
-action picked
-action renamed
+@fret(1)
 
+action clicked() = "clicked"
+action picked() = "picked"
+action renamed(Object) = "renamed"
 template Row {
-    state row_key ""
-    state label ""
-    box part=item height=20 width=160 {
-        text id=row_label text="{label}" width=80
-        text_input part=input width=80 height=20
+    state row_key: String = ""
+    state label: String = ""
+    box @part(item) {
+        height: 20px
+        width: 160px
+        text &row_label { key: "row_label";
+            text: label
+            width: 80px
+        }
+        text_input @part(input) {
+            width: 80px
+            height: 20px
+        }
     }
 }
-
 template Controls {
-    box width=410 height=380 flex-direction=column {
-        listbox id=list width=160 {
-            box part=content flex-direction=column {
-                text "Other" part=option item-key=other height=20
-                text "Pine" part=option item-key=pine height=20
-                text "Pine Blocked" part=option item-key=blocked disabled=#true height=20
-                text "Pine Grove" part=option item-key=grove height=20
-                text "Plum" part=option item-key=plum height=20
-            }
-        }
-        select id=select multiple=#true {
-            text "Choose" id=select_trigger part=trigger width=100 height=20
-            box part=content width=160 height=60 flex-direction=column {
-                text "Other" part=option item-key=other height=20
-                text "Pine" part=option item-key=pine height=20
-                text "Pine Grove" part=option item-key=grove height=20
-            }
-        }
-        menu id=menu {
-            text "Open" id=trigger part=trigger width=100 height=20
-            box part=content width=160 height=100 flex-direction=column {
-                menu_item id=other part=entry aria-label=Other height=20
-                menu_item id=pine part=entry aria-label=Pine height=20
-                menu_item id=blocked part=entry aria-label="Pine Blocked" disabled=#true height=20
-                menu_item id=grove part=entry aria-label="Pine Grove" on-select=picked height=20 {
-                    on click { emit clicked; }
+    box {
+        width: 410px
+        height: 380px
+        flex-direction: "column"
+        listbox &list { key: "list";
+            width: 160px
+            box @part(content) {
+                flex-direction: "column"
+                text @part(option) {
+                    value: "Other"
+                    item-key: "other"
+                    height: 20px
                 }
-                menu_item id=plum part=entry aria-label=Plum height=20
+                text @part(option) {
+                    value: "Pine"
+                    item-key: "pine"
+                    height: 20px
+                }
+                text @part(option) {
+                    value: "Pine Blocked"
+                    item-key: "blocked"
+                    disabled: true
+                    height: 20px
+                }
+                text @part(option) {
+                    value: "Pine Grove"
+                    item-key: "grove"
+                    height: 20px
+                }
+                text @part(option) {
+                    value: "Plum"
+                    item-key: "plum"
+                    height: 20px
+                }
             }
         }
-        tree_view id=outline row-template=Row row-capacity=4 row-overscan=0 row-height=20 on-rename=renamed width=160 height=60 {
-            scroll_view width=160 height=60 scroll-axis=vertical {
-                host_slot id=rows part=content
+        select &select { key: "select";
+            multiple: true
+            text &select_trigger @part(trigger) { key: "select_trigger";
+                value: "Choose"
+                width: 100px
+                height: 20px
+            }
+            box @part(content) {
+                width: 160px
+                height: 60px
+                flex-direction: "column"
+                text @part(option) {
+                    value: "Other"
+                    item-key: "other"
+                    height: 20px
+                }
+                text @part(option) {
+                    value: "Pine"
+                    item-key: "pine"
+                    height: 20px
+                }
+                text @part(option) {
+                    value: "Pine Grove"
+                    item-key: "grove"
+                    height: 20px
+                }
+            }
+        }
+        menu &menu { key: "menu";
+            text &trigger @part(trigger) { key: "trigger";
+                value: "Open"
+                width: 100px
+                height: 20px
+            }
+            box @part(content) {
+                width: 160px
+                height: 100px
+                flex-direction: "column"
+                menu_item &other @part(entry) { key: "other";
+                    aria-label: "Other"
+                    height: 20px
+                }
+                menu_item &pine @part(entry) { key: "pine";
+                    aria-label: "Pine"
+                    height: 20px
+                }
+                menu_item &blocked @part(entry) { key: "blocked";
+                    aria-label: "Pine Blocked"
+                    disabled: true
+                    height: 20px
+                }
+                menu_item &grove @part(entry) { key: "grove";
+                    aria-label: "Pine Grove"
+                    on select => emit picked()
+                    height: 20px
+                    on click => {
+                        emit clicked()
+                    }
+                }
+                menu_item &plum @part(entry) { key: "plum";
+                    aria-label: "Plum"
+                    height: 20px
+                }
+            }
+        }
+        tree_view &outline { key: "outline";
+            row-template: "Row"
+            row-capacity: 4
+            row-overscan: 0
+            row-height: 20
+            on rename(request) => emit renamed(request)
+            width: 160px
+            height: 60px
+            scroll_view {
+                width: 160px
+                height: 60px
+                scroll-axis: "vertical"
+                host_slot &rows @part(content) { key: "rows" }
             }
         }
     }
@@ -202,8 +291,8 @@ impl Scene {
 #[test]
 fn disabled_ancestor_blocks_typeahead_and_enter_for_mounted_options() {
     let source = SOURCE.replace(
-        "text \"Pine\" part=option item-key=pine height=20",
-        "box disabled=\"{muted}\" { text \"Pine\" part=option item-key=pine height=20; }",
+        "text @part(option) {\n                    value: \"Pine\"\n                    item-key: \"pine\"\n                    height: 20px\n                }",
+        r#"box { disabled: muted; text("Pine") @part(option) { item-key: "pine"; height: 20px } }"#,
     );
     let mut scene = Scene::with_source(&source);
     let list = scene.node("list");
@@ -230,8 +319,10 @@ fn disabled_ancestor_blocks_typeahead_and_enter_for_mounted_options() {
 
 #[test]
 fn virtual_typeahead_cycles_from_the_pending_logical_match() {
-    let mut scene =
-        Scene::with_source("template Controls { listbox id=list width=160 { box part=content; } }");
+    let mut scene = Scene::with_source(
+        r#"@fret(1)
+template Controls { listbox &list { key: "list"; width: 160px; box @part(content) } }"#,
+    );
     let list = scene.node("list");
     let id = scene.runtime.control(list).unwrap();
     assert!(scene.runtime.set_collection_items(

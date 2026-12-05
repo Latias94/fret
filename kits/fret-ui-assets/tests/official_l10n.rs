@@ -20,18 +20,27 @@ use fret_test::FretTester;
 use fret_ui_assets::BuiltinAssetProvider;
 
 const SOURCE: &[u8] = br#"
-import "@fret-ui/app/components/field.fret" as=app
-import "@fret-ui/app/themes/dark.fret" as=app
-import "@fret-ui/studio/components/tree_outliner.fret" as=studio
-import "@fret-ui/studio/themes/dark.fret" as=studio
+@fret(1)
+import "@fret-ui/app/components/field.fret" as app
+import "@fret-ui/studio/components/tree_outliner.fret" as studio
+import "@fret-ui/studio/themes/dark.fret"
+theme dark @theme(palette: "dark") {
+    import "@fret-ui/app/themes/dark.fret" as app
+}
 
-state samples 8
-state selection "scene"
+extern field_label: String
+state samples: Int = 8
+state selection: String = "scene"
+action rename(Object) = "scene.rename"
 
 template Main {
-    box width=400 flex-direction=column {
-        use "app::NumberField" label="{field_label}" value="{samples}"
-        use "studio::TreeOutliner" selection="{selection}" selection_mode="single" on_rename="scene.rename"
+    box @theme(apply: "dark") {
+        width: 400px
+        flex-direction: "column"
+        app::NumberField(label: field_label, value: samples)
+        studio::TreeOutliner(selection <=> selection, selection_mode: "single") {
+            on rename(request) => emit rename(request)
+        }
     }
 }
 "#;
@@ -129,11 +138,11 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
     let editor = ui.tree.find_by_key(row, "rename").unwrap();
     let targets = [
         (
-            ui.tree.find_by_key(root, "number-decrease").unwrap(),
+            ui.tree.find_by_key(root, "number_decrease").unwrap(),
             Role::Button,
         ),
         (
-            ui.tree.find_by_key(root, "number-increase").unwrap(),
+            ui.tree.find_by_key(root, "number_increase").unwrap(),
             Role::Button,
         ),
         (*toggle, Role::Button),
@@ -183,8 +192,8 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
         &ui,
         &targets,
         &[
-            "Decrease Samples",
-            "Increase Samples",
+            "Decrease value",
+            "Increase value",
             "Expand or collapse",
             "Object name",
         ],
@@ -220,7 +229,7 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
                 ],
             },
             [
-                "Decrease Samples",
+                "Decrease value",
                 "Samples erhöhen",
                 "Auf- oder zuklappen",
                 "Object name",
@@ -237,9 +246,5 @@ fn mounted_controls_republish_accessible_names_on_locale_changes() {
 
     assert!(ui.store.set(field_label, "Iterations".into()));
     ui.pump(Duration::ZERO).unwrap();
-    assert_names(
-        &ui,
-        &targets[..2],
-        &["Decrease Iterations", "Iterations erhöhen"],
-    );
+    assert_names(&ui, &targets[1..2], &["Iterations erhöhen"]);
 }

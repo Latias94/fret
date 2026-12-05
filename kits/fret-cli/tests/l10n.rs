@@ -24,12 +24,32 @@ fn checks_imported_and_nested_calls_against_values_attributes_and_named_domains(
 }
 
 #[test]
+fn extracts_calls_from_branches_that_probe_template_ports() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("main.fret");
+    let catalog = dir.path().join("en.ftl");
+    std::fs::write(
+        &source,
+        "@fret(1)\ntemplate Entry {\n    param inout active: Bool = false\n    text(provided(active) ? t(\"active\") : t(\"idle\"))\n}\n",
+    )
+    .unwrap();
+    std::fs::write(&catalog, "active = Active\nidle = Idle\n").unwrap();
+    let output = run(&[source.to_str().unwrap(), catalog.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn reports_missing_unused_and_mismatched_parameters_with_source_locations() {
     let output = run(&["invalid/ui.fret", "invalid/en.ftl"]);
     assert!(!output.status.success());
     let diagnostics = String::from_utf8(output.stderr).unwrap();
     for expected in [
-        "ui.fret:2:10",
+        "ui.fret:5:16",
         "missing key `missing`",
         "missing key `menu.wrong`",
         "missing key `menu.label`",

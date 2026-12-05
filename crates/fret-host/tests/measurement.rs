@@ -56,11 +56,20 @@ fn hosted_frames_measure_new_and_resized_custom_leaves_before_extracting_paint()
     assert!(store.set_typed(visible, false));
     assert!(store.set_typed(width, 96));
     let source = parse_blueprint(
-        r#"template Main {
-            if "{chart_visible}" {
-                box material=9 width="{chart_width}" padding-left=8 padding-right=8
+        r#"
+            @fret(1)
+
+            template Main {
+                if (chart_visible) {
+                    box {
+                        @material(9)
+                        width: chart_width
+                        padding-left: 8px
+                        padding-right: 8px
+                    }
+                }
             }
-        }"#,
+            "#,
     )
     .unwrap();
     let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();

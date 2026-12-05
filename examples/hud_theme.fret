@@ -1,4 +1,8 @@
-theme "amber" {
-    accent "#ffdf90"
-    focus "#513b1f"
+@fret(1)
+
+export theme amber {
+    @tokens {
+        accent: #ffdf90
+        focus: #513b1f
+    }
 }

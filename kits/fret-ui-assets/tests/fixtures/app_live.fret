@@ -1,43 +1,67 @@
+@fret(1)
+
 import "@fret-ui/app/index.fret"
 import "@fret-ui/app/themes/light.fret"
-
-extern initial_range list
-state range_limits "{initial_range}"
-state selected_tool "draft"
-extern initial_exports list
-state selected_exports "{initial_exports}"
-state pinned #false
-state confirm_open #false
-state search_text ""
-state loading #true
-state carousel_page 1
-
-extern choices list
-
+extern initial_range: List<Number> = "initial_range"
+state range_limits: List<Number> = initial_range
+state selected_tool: String = "draft"
+extern initial_exports: List<RowKey> = "initial_exports"
+state selected_exports: List<RowKey> = initial_exports
+state pinned: Bool = false
+state confirm_open: Bool = false
+state search_text: String = ""
+state loading: Bool = true
+state carousel_page: Int = 1
+extern choices: List<ChoiceItem>
+extern slides: List<CarouselSlide>
+extern steps: List<StepItem>
+extern menu_items: List<MenuItem>
+action reload() = "fixture.reload"
+action navigate(RowKey) = "fixture.navigate"
+action dismiss() = "fixture.dismiss"
+action browse() = "fixture.browse"
 template Fixture {
-    box id=app-live width=720 height=640 padding=16 gap=8 flex-direction=column {
-        use RangeSlider value="{range_limits}" step=5
-        use ToggleGroup items="{choices}" selected="{selected_tool}"
-        use CheckboxGroup items="{choices}" selected="{selected_exports}" select_all_label="Select all"
-        use ButtonGroup {
-            use Toggle checked="{pinned}" label="Pin"
-            use Button label="Reload" action="fixture.reload"
+    box &app_live {
+        width: 720px
+        height: 640px
+        padding: 16px
+        gap: 8px
+        flex-direction: "column"
+        RangeSlider(value <=> range_limits, step: 5)
+        ToggleGroup(items: choices, selected <=> selected_tool)
+        CheckboxGroup(items: choices, selected <=> selected_exports, select_all_label: "Select all")
+        ButtonGroup() {
+            Toggle(checked <=> pinned, label: "Pin")
+            Button(label: "Reload") {
+                on activate => emit reload()
+            }
         }
-        use Breadcrumb items="{choices}" on_select="fixture.navigate"
-        box gap=8 {
-            use Avatar label="Ada Lovelace" initials="AL"
-            use Tag label="Draft"
+        Breadcrumb(items: choices, interactive: true) {
+            on select(item) => emit navigate(item)
         }
-        use Skeleton width=120 round=#true when="{loading}"
-        use Input label="Filter" value="{search_text}"
-        use Autocomplete label="Export" items="{choices}" value="{selected_tool}"
-        use Progress label="Processing" value=40
-        use Empty title="No archived exports"
-        use AlertDialog open="{confirm_open}"
-        use ContextMenu items="{choices}" label="Export actions"
-        use Toast open=#true message="Draft exported" on_dismiss="fixture.dismiss"
-        use Carousel slides="{choices}" page="{carousel_page}" label="Preview slides"
-        use FileDropzone label="Drop assets" on_browse="fixture.browse"
-        use Stepper steps="{choices}" current="{selected_tool}" label="Export steps"
+        box {
+            gap: 8px
+            Avatar(label: "Ada Lovelace", initials: "AL")
+            Tag(label: "Draft")
+        }
+        if (loading) {
+            Skeleton(round: true) {
+                root { width: 120px }
+            }
+        }
+        Input(label: "Filter", value: search_text)
+        Autocomplete(label: "Export", items: choices, value: selected_tool)
+        Progress(label: "Processing", value: 40)
+        Empty(title: "No archived exports")
+        AlertDialog(open: confirm_open)
+        ContextMenu(items: menu_items, label: "Export actions")
+        Toast(open: true, message: "Draft exported", show_dismiss: true) {
+            on dismiss => emit dismiss()
+        }
+        Carousel(slides: slides, page <=> carousel_page, label: "Preview slides")
+        FileDropzone(label: "Drop assets", show_browse: true) {
+            on browse => emit browse()
+        }
+        Stepper(steps: steps, current: selected_tool, label: "Export steps")
     }
 }

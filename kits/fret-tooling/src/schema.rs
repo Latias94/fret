@@ -6,7 +6,7 @@ use fret_data::{
     patch::CustomTagSpec,
     schema::{
         BUILTIN_TAGS, GENERAL_PROPS, PATTERNED_PROPS, PartPlacement, PropSpec, PropType,
-        canonical_property, property_aliases, selector_variants, tag_aliases,
+        canonical_property, property_aliases, selector_variants,
     },
 };
 use serde::Serialize;
@@ -83,13 +83,26 @@ impl ProjectSchema {
     pub fn new(custom: &[CustomTagSpec]) -> Self {
         let general_props = GENERAL_PROPS
             .iter()
+            .filter(|spec| {
+                crate::catalog::general_descriptor_properties()
+                    .iter()
+                    .any(|p| p.key == spec.name)
+            })
             .map(|spec| (spec.name, property("", *spec)))
             .collect::<BTreeMap<_, _>>()
             .into_values()
             .collect();
         let mut tags = BTreeMap::new();
-        for tag in custom.iter().chain(BUILTIN_TAGS) {
-            tags.entry(tag.tag).or_insert_with(|| {
+        for (tag, descriptor) in custom
+            .iter()
+            .filter(|tag| !tag.tag.contains('-'))
+            .map(|tag| (tag, crate::catalog::authoring_descriptor(tag)))
+            .chain(BUILTIN_TAGS.iter().filter_map(|tag| {
+                crate::catalog::builtin_authoring_descriptor(tag)
+                    .map(|descriptor| (tag, descriptor))
+            }))
+        {
+            tags.entry(descriptor.key.clone()).or_insert_with(|| {
                 let specialized = GENERAL_PROPS.iter().copied().filter(|spec| {
                     canonical_property(tag.tag, spec.name) == spec.name
                         && property_aliases(tag.tag, spec.name).ne(property_aliases("", spec.name))
@@ -100,10 +113,14 @@ impl ProjectSchema {
                     .map(|spec| (spec.name, spec))
                     .collect();
                 props.extend(tag.properties().map(|spec| (spec.name, spec)));
-                let properties: Vec<_> = props
-                    .into_values()
-                    .map(|spec| property(tag.tag, spec))
-                    .collect();
+                let properties: Vec<_> = descriptor.properties.iter().filter_map(|author| {
+                    if author.key == "arg" || author.key.starts_with("on-") { return None; }
+                    if let Some(spec) = props.get(author.key.as_str()) {
+                        return Some(property(tag.tag, *spec));
+                    }
+                    if GENERAL_PROPS.iter().any(|spec| spec.name == author.key) { return None; }
+                    Some(json!({"name": author.key, "kind": author.kind.to_ascii_lowercase(), "enum_values": [], "aliases": author.aliases, "required": author.required}))
+                }).collect();
                 let parts: Vec<_> = tag
                     .parts()
                     .iter()
@@ -145,7 +162,7 @@ impl ProjectSchema {
                     .collect();
                 let control = tag.control_metadata();
                 let keyed_parts: Vec<_> = control.keyed_parts.iter().map(|part| part.0).collect();
-                json!({"name": tag.tag, "aliases": tag_aliases(tag.tag), "properties": properties,
+                json!({"name": descriptor.key, "aliases": [], "properties": properties,
                     "parts": parts, "ports": ports, "projections": projections,
                     "focus_owner": control.focus_owner.map(|part| part.0),
                     "active_descendant_target": control.active_descendant_target.map(|part| part.0),
@@ -158,10 +175,11 @@ impl ProjectSchema {
             general_props,
             patterned_props: PATTERNED_PROPS
                 .iter()
+                .filter(|spec| spec.name != "on-*")
                 .map(|spec| property("", *spec))
                 .collect(),
             tags: tags.into_values().collect(),
-            expressions: crate::docs::expression_docs(),
+            expressions: crate::project_docs::expression_docs(),
             semantic_tokens: &crate::SEMANTIC_TOKENS,
             externs: BTreeMap::new(),
             templates: BTreeMap::new(),
@@ -181,7 +199,7 @@ impl ProjectSchema {
             let Some(name) = node.arg(0).and_then(BlueprintEntry::as_str) else {
                 continue;
             };
-            let Some(kind) = node.arg(1).and_then(BlueprintEntry::as_str) else {
+            let Some(kind) = node.prop("@type").and_then(BlueprintEntry::as_str) else {
                 continue;
             };
             let read = manifest
@@ -459,9 +477,8 @@ pub(crate) fn template_entry(
         .map(|param| {
             json!({
                 "name": param.arg(0).and_then(BlueprintEntry::as_str),
-                "type": param.prop("type").and_then(BlueprintEntry::as_str),
-                "default": param.arg(1).or_else(|| param.prop("default"))
-                    .map(|entry| entry_value(blueprint, entry)),
+                "type": param.prop("@type").and_then(BlueprintEntry::as_str),
+                "default": param.arg(1).map(|entry| entry_value(blueprint, entry)),
             })
         })
         .collect();
@@ -477,7 +494,7 @@ fn collect_slots<'a>(nodes: &'a [BlueprintNode], slots: &mut BTreeSet<&'a str>) 
     for node in nodes {
         if let Some(name) = match node.tag.as_str() {
             "slot" => node.arg(0),
-            "host_slot" => node.prop("id"),
+            "host_slot" => node.prop("key"),
             _ => None,
         }
         .and_then(BlueprintEntry::as_str)
@@ -530,16 +547,34 @@ pub(crate) fn entry_value(blueprint: &UiBlueprint, entry: &BlueprintEntry) -> Va
             };
             ("literal", value)
         }
-        PropExpr::Expression(value) | PropExpr::NativeExpression(value) => {
-            ("expression", json!(value.as_str()))
-        }
-        PropExpr::Binding(value) => ("binding", json!(value.as_str())),
+        PropExpr::Expression(value) => ("expression", json!(value.as_str())),
+        PropExpr::WriteTarget(value) => ("binding", json!(value.as_str())),
         PropExpr::Token(value) => (
             "token",
             json!(blueprint.canonical_token(entry.span.file_id, value)),
         ),
-        PropExpr::Localize(value) => ("localize", json!(value.as_str())),
         PropExpr::Asset(value) => ("asset", json!(value.as_str())),
     };
     json!({"kind": result.0, "value": result.1, "annotation": entry.annotation.as_deref()})
+}
+
+#[cfg(test)]
+mod authoring_schema_tests {
+    use super::*;
+
+    #[test]
+    fn schema_only_exposes_author_visible_tags_and_properties() {
+        let schema = ProjectSchema::new(&crate::standard_tags());
+        for name in ["scroll-view", "text-input", "text-area", "render-slot"] {
+            assert!(schema.tag(name).is_none(), "{name}");
+        }
+        assert!(schema.tag("render_slot").is_some());
+        for property in ["arg", "on-click", "on-*"] {
+            assert!(schema.property(property).is_none(), "{property}");
+            assert!(
+                schema.property(&format!("button.{property}")).is_none(),
+                "{property}"
+            );
+        }
+    }
 }

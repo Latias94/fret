@@ -1,8 +1,8 @@
 # Fret editor support
 
-Both editors recognize `.fret` and highlight KDL v2 and Fret syntax. The optional language server
-runs over stdio. Install `fret-lsp` separately and put it on the editor's `PATH`, or configure an
-absolute executable path in the editor's user settings.
+Both editors recognize `.fret` files, and VS Code highlights `@fret(1)` syntax. The optional language
+server runs over stdio. Install `fret-lsp` separately and put it on the editor's `PATH`, or configure
+an absolute executable path in the editor's user settings.
 
 Build and install it from this checkout with `cargo install --path kits/fret-lsp --locked`.
 Both editors launch the binary with an empty argument list by default. The server checks unsaved
@@ -35,12 +35,12 @@ settings, and run **Developer: Reload Window**. Omit `fret.lsp.path` to use `PAT
 ## Zed
 
 Install Rust with `rustup`. In Zed, run **zed: install dev extension** and select `editors/zed`.
-Zed builds the extension and the pinned Tree-sitter KDL grammar on first install. The grammar
-recognizes interpolation at the string-fragment level. [Zed extension prerequisites](https://zed.dev/docs/extensions/developing-extensions#developing-an-extension-locally)
+The extension registers `.fret` files with Zed and configures comments and bracket pairs.
+[Zed extension prerequisites](https://zed.dev/docs/extensions/developing-extensions#developing-an-extension-locally)
 
 To enable the server, add `fret-lsp` to Fret's `language_servers`. Omit `binary` to resolve the
 executable from `PATH`. On older Zed releases that auto-start the server, use
-`"language_servers": ["!fret-lsp"]` for highlighting alone.
+`"language_servers": ["!fret-lsp"]` to disable it.
 
 ```json
 {

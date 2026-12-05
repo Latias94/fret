@@ -110,17 +110,21 @@ pub(super) struct HoverCorridor {
 }
 
 impl UiTree {
-    fn corridor_layers(&self, surface: NodeId) -> impl Iterator<Item = Layer> + '_ {
-        let top = self
-            .interactive_layers(surface)
-            .rfind(|layer| layer.kind != LayerKind::Persistent);
+    fn corridor_layers(
+        &self,
+        surface: NodeId,
+        point: [f32; 2],
+    ) -> impl Iterator<Item = Layer> + '_ {
+        let top = self.interactive_layers(surface).rfind(|layer| {
+            layer.kind != LayerKind::Persistent && self.layer_applies_at(layer.root, point)
+        });
         let group = top.and_then(|layer| self.layers.menu_group(layer.root));
         std::iter::successors(top, move |layer| {
             let group = group?;
             let parent = self.layers.layer(layer.parent_layer?)?;
             (self.layers.menu_group(parent.root) == Some(group)
                 && self.layer_surface(parent.root) == Some(surface)
-                && self.eligibility(parent.root).is_focus_eligible())
+                && self.eligibility(parent.root).is_interaction_branch())
             .then_some(parent)
         })
         .filter(|layer| layer.occlude && (layer.safe_corridor || layer.parent_layer.is_some()))
@@ -172,7 +176,7 @@ impl UiTree {
         let position = self.input.pointer_positions[index];
         self.input.pointer_positions[index].corridor = None;
         let from = from?;
-        let (anchor, layer, geometry) = self.corridor_layers(root).find_map(|layer| {
+        let (anchor, layer, geometry) = self.corridor_layers(root, point).find_map(|layer| {
             let (anchor, bounds, side) = self.corridor_target(layer, hit)?;
             let mut geometry = position
                 .corridor
@@ -246,7 +250,7 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
-        if self.top_interactive_overlay(surface)?.root != menu
+        if self.top_interactive_overlay_for(surface, Some(menu))?.root != menu
             || !point.into_iter().all(f32::is_finite)
             || self.input.pointer_positions.iter().any(|p| {
                 p.root == surface
@@ -278,7 +282,7 @@ impl UiTree {
         for layer in self
             .interactive_layers(surface)
             .rev()
-            .filter(|layer| layer.occlude)
+            .filter(|layer| layer.occlude && self.layer_matches_mount(*layer, Some(menu)))
         {
             if layer.root == branch {
                 return hit(branch).filter(|&id| eligible(id));
@@ -293,7 +297,14 @@ impl UiTree {
                 return None;
             }
         }
-        (branch == surface).then(|| hit(branch).filter(|&id| eligible(id)))?
+        (branch == surface).then(|| {
+            hit(branch).filter(|&id| {
+                eligible(id)
+                    && self
+                        .layer_mount(menu)
+                        .is_none_or(|owner| self.mount_scope(id) == Some(owner))
+            })
+        })?
     }
 
     pub(super) fn reconcile_safe_corridor(
@@ -306,7 +317,7 @@ impl UiTree {
         };
         let anchor = (|| {
             let layer = self
-                .corridor_layers(position.root)
+                .corridor_layers(position.root, position.point)
                 .find(|layer| layer.root == hover.layer)?;
             let (anchor, bounds, side) = self.corridor_target(layer, hit)?;
             hover
@@ -383,7 +394,7 @@ impl UiTree {
             && self.capture(position.id).is_none()
             && self.drag_session().is_none()
             && self
-                .corridor_layers(position.root)
+                .corridor_layers(position.root, position.point)
                 .any(|layer| layer.root == hover.layer)
     }
 

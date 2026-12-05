@@ -1,8 +1,10 @@
 use std::fmt::Write;
 
+mod actions;
+
 use super::{
     ActionHandle, Name,
-    paths::{Handles, LocalHandle, PathHandle, PathScope, axis},
+    paths::{Handles, LocalHandle, PathHandle, PathScope, PathType, axis},
 };
 
 const DEAD_CODE: &str = "#[allow(dead_code)]\n";
@@ -13,14 +15,51 @@ pub(super) fn code(
     handles: &Handles,
     actions: &[ActionHandle],
     catalog: &[(&str, Vec<Name>)],
+    codecs: &str,
+    engine_digest: Option<&str>,
 ) -> String {
     let mut body = String::new();
+    if !codecs.is_empty() {
+        body.push_str(codecs.trim_start_matches('\n'));
+        body.push('\n');
+    }
+    if let Some(digest) = engine_digest {
+        let _ = writeln!(
+            body,
+            "{DEAD_CODE}pub const ENGINE_SCHEMA_DIGEST: &str = {digest:?};\n"
+        );
+    }
     let paths = &handles.paths;
+    for (used, definition) in [
+        (
+            paths
+                .iter()
+                .any(|path| path.writable && matches!(path.ty, Some(PathType::Schema(_)))),
+            SCHEMA_PATH,
+        ),
+        (
+            paths
+                .iter()
+                .any(|path| !path.writable && matches!(path.ty, Some(PathType::Schema(_)))),
+            READ_SCHEMA_PATH,
+        ),
+        (
+            handles
+                .locals
+                .iter()
+                .any(|path| matches!(path.ty, Some(PathType::Schema(_)))),
+            SCHEMA_LOCAL_PATH,
+        ),
+    ] {
+        if used {
+            body.push_str(definition);
+        }
+    }
     if paths.iter().any(|path| {
         !path.scope.is_scoped_token()
             && path.channel.is_none()
             && !path.writable
-            && path.ty.is_some()
+            && matches!(path.ty, Some(PathType::Stored(_)))
     }) {
         body.push_str(READ_KEY);
     }
@@ -35,7 +74,7 @@ pub(super) fn code(
     if !handles.locals.is_empty() {
         render_locals(&mut body, &handles.locals);
     }
-    render_actions(&mut body, actions);
+    self::actions::render(&mut body, actions);
     body.push_str(BINDINGS);
     for (group, names) in catalog {
         let _ = writeln!(body, "\n{DEAD_CODE}pub struct {group};");
@@ -65,13 +104,19 @@ fn render_paths(out: &mut String, paths: &[PathHandle]) {
     let _ = writeln!(out, "{DEAD_CODE}{COPY}pub struct Paths {{");
     for path in paths {
         let ident = &path.name.ident;
-        let ty = if path.scope.is_scoped_token() {
+        let ty = if let Some(PathType::Schema(codec)) = &path.ty {
+            format!("{}<{}>", schema_path(path.writable), codec.rust)
+        } else if path.scope.is_scoped_token() {
             path.ty.as_ref().map_or_else(
                 || "::fret_data::ReadScopedPath".to_owned(),
-                |ty| format!("::fret_data::ReadScopedPath<{ty}>"),
+                |ty| format!("::fret_data::ReadScopedPath<{}>", ty.rust()),
             )
         } else {
-            match (path.channel, &path.ty, path.writable) {
+            match (
+                path.channel,
+                path.ty.as_ref().map(PathType::rust),
+                path.writable,
+            ) {
                 (Some(_), Some(ty), _) => {
                     format!("::fret_data::{}<{ty}>", channel_handle(path.writable))
                 }
@@ -133,12 +178,17 @@ fn render_path_writer(out: &mut String, paths: &[PathHandle]) {
         let ident = &path.name.ident;
         let handle = format!("self.paths.{ident}");
         let (ty, get, set) = match (&path.ty, path.channel) {
-            (Some(ty), Some(_)) => (
+            (Some(PathType::Schema(codec)), _) => (
+                codec.rust.clone(),
+                format!("{handle}.get(self.store)"),
+                format!("{handle}.set(self.store, value)"),
+            ),
+            (Some(PathType::Stored(ty)), Some(_)) => (
                 ty.to_string(),
                 format!("{handle}.get(self.store)"),
                 format!("{handle}.set(self.store, value)"),
             ),
-            (Some(ty), None) => {
+            (Some(PathType::Stored(ty)), None) => {
                 let key = if path.writable {
                     handle.clone()
                 } else {
@@ -168,7 +218,10 @@ fn render_path_writer(out: &mut String, paths: &[PathHandle]) {
             "    pub fn get_{ident}(&self) -> ::core::option::Option<{ty}> {{\n        {get}\n    }}"
         );
         if path.writable {
-            let value = path.ty.as_deref().unwrap_or("::fret_data::UiValue");
+            let value = path
+                .ty
+                .as_ref()
+                .map_or("::fret_data::UiValue", PathType::rust);
             let _ = writeln!(
                 out,
                 "\n    #[must_use]\n    pub fn set_{ident}(&mut self, value: {value}) -> bool {{\n        {set}\n    }}"
@@ -178,6 +231,14 @@ fn render_path_writer(out: &mut String, paths: &[PathHandle]) {
     }
     out.pop();
     out.push_str("}\n");
+}
+
+fn schema_path(writable: bool) -> &'static str {
+    if writable {
+        "SchemaPath"
+    } else {
+        "ReadSchemaPath"
+    }
 }
 
 fn channel_handle(writable: bool) -> &'static str {
@@ -239,6 +300,27 @@ fn render_path_init(out: &mut String, path: &PathHandle) {
         );
         return;
     }
+    if let Some(PathType::Schema(codec)) = &path.ty {
+        let id = if matches!(path.scope, PathScope::MountLocal) {
+            format!(
+                "store.path_with_origin(&namespace.qualify(Self::{constant}), ::fret_data::PathOrigin::Local)"
+            )
+        } else {
+            format!("store.path(Self::{constant})")
+        };
+        let path_type = schema_path(path.writable);
+        let encode = if path.writable {
+            format!(", encode: {}", codec.encode())
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "            {ident}: {path_type} {{ id: {id}, decode: {}{encode} }},",
+            codec.decode()
+        );
+        return;
+    }
     let wrap = match (path.ty.is_some(), path.writable) {
         (_, true) => None,
         (true, false) => Some("ReadKey"),
@@ -279,13 +361,21 @@ fn render_locals(out: &mut String, locals: &[LocalHandle]) {
         let state = &local.state;
         let prefix = "::fret_data::patch";
         if let Some(channel) = local.channel {
-            let ty = local.ty.as_deref().expect("typed vector component");
+            let ty = local.ty.as_ref().expect("typed vector component").rust();
             let _ = writeln!(
                 out,
                 "    pub const {constant}: {prefix}::LocalChannelPath<{ty}> = {prefix}::LocalChannelPath::new({owner:?}, {state:?}, ::fret_data::expr::VectorChannel::{});",
                 axis(channel)
             );
-        } else if let Some(ty) = &local.ty {
+        } else if let Some(PathType::Schema(codec)) = &local.ty {
+            let _ = writeln!(
+                out,
+                "    pub const {constant}: SchemaLocalPath<{}> = SchemaLocalPath {{ path: {prefix}::UntypedLocalPath::new({owner:?}, {state:?}), decode: {}, encode: {} }};",
+                codec.rust,
+                codec.decode(),
+                codec.encode()
+            );
+        } else if let Some(PathType::Stored(ty)) = &local.ty {
             let _ = writeln!(
                 out,
                 "    pub const {constant}: {prefix}::LocalPath<{ty}> = {prefix}::LocalPath::new({owner:?}, {state:?});"
@@ -298,64 +388,6 @@ fn render_locals(out: &mut String, locals: &[LocalHandle]) {
         }
     }
     out.push_str("}\n");
-}
-
-fn render_actions(out: &mut String, actions: &[ActionHandle]) {
-    let _ = writeln!(
-        out,
-        "\n{DEAD_CODE}{COPY}#[derive(::core::cmp::PartialEq, ::core::cmp::Eq)]\npub enum Action {{"
-    );
-    for action in actions {
-        let _ = writeln!(out, "    {},", action.variant);
-    }
-    let _ = writeln!(out, "}}\n\n{DEAD_CODE}{COPY}pub struct Actions {{");
-    for action in actions {
-        let _ = writeln!(out, "    pub {}: ::fret_data::ActionId,", action.name.ident);
-    }
-    out.push_str("}\n");
-    begin_impl(out, "Actions", actions.iter().map(|action| &action.name));
-    let (store, id) = if actions.is_empty() {
-        ("_store", "_id")
-    } else {
-        ("store", "id")
-    };
-    let _ = writeln!(
-        out,
-        "    pub fn intern({store}: &mut ::fret_data::DataStore) -> Self {{"
-    );
-    if actions.is_empty() {
-        out.push_str("        Self {}\n");
-    } else {
-        out.push_str("        let interner = store.action_interner_mut();\n        Self {\n");
-        for action in actions {
-            let Name {
-                ident, constant, ..
-            } = &action.name;
-            let _ = writeln!(
-                out,
-                "            {ident}: interner.intern(Self::{constant}),"
-            );
-        }
-        out.push_str("        }\n");
-    }
-    let _ = writeln!(
-        out,
-        "    }}\n\n    pub fn decode(&self, {id}: ::fret_data::ActionId) -> ::core::option::Option<Action> {{"
-    );
-    if !actions.is_empty() {
-        out.push_str("        let action = match id {\n");
-        for action in actions {
-            let _ = writeln!(
-                out,
-                "            id if id == self.{} => Action::{},",
-                action.name.ident, action.variant
-            );
-        }
-        out.push_str("            _ => return ::core::option::Option::None,\n        };\n        ::core::option::Option::Some(action)\n");
-    } else {
-        out.push_str("        ::core::option::Option::None\n");
-    }
-    out.push_str("    }\n}\n");
 }
 
 fn begin_impl<'a>(out: &mut String, group: &str, names: impl ExactSizeIterator<Item = &'a Name>) {
@@ -392,9 +424,26 @@ impl Bindings {
 
     pub fn decode_action(&self, action: &::fret_data::UiAction) -> ::core::option::Option<Action> {
         match action {
-            ::fret_data::UiAction::Trigger { action, .. } => self.actions.decode(*action),
+            ::fret_data::UiAction::Trigger { action, payload, .. } => self.actions.decode_payload(*action, payload.as_ref()),
             _ => ::core::option::Option::None,
         }
+    }
+
+    pub fn action_envelope(
+        &self,
+        store: &::fret_data::DataStore,
+        action: &::fret_data::UiAction,
+    ) -> ::core::result::Result<::core::option::Option<::fret_data::ActionWireEnvelope>, ::fret_data::ActionWireError> {
+        let ::fret_data::UiAction::Trigger { action, payload, .. } = action else {
+            return Ok(::core::option::Option::None);
+        };
+        let ::core::option::Option::Some(name) = self.actions.name(*action) else {
+            return Ok(::core::option::Option::None);
+        };
+        if store.action_interner().resolve(*action) != ::core::option::Option::Some(name) {
+            return Err(::fret_data::ActionWireError::UnknownAction);
+        }
+        Action::decode(name, payload.as_ref())?.into_envelope().map(::core::option::Option::Some)
     }
 }
 "#;
@@ -436,6 +485,95 @@ impl ReadPath {
 
     pub fn get(self, store: &::fret_data::DataStore) -> ::core::option::Option<&::fret_data::UiValue> {
         store.get(self.0)
+    }
+}
+
+"#;
+
+const SCHEMA_PATH: &str = r#"
+#[allow(dead_code)]
+#[derive(::core::fmt::Debug)]
+pub struct SchemaPath<T> {
+    id: ::fret_data::PathId,
+    decode: fn(&::fret_data::UiValue) -> ::core::option::Option<T>,
+    encode: fn(T) -> ::core::option::Option<::fret_data::UiValue>,
+}
+
+impl<T> ::core::marker::Copy for SchemaPath<T> {}
+
+impl<T> ::core::clone::Clone for SchemaPath<T> {
+    fn clone(&self) -> Self { *self }
+}
+
+#[allow(dead_code)]
+impl<T> SchemaPath<T> {
+    pub fn id(self) -> ::fret_data::PathId { self.id }
+
+    pub fn get(self, store: &::fret_data::DataStore) -> ::core::option::Option<T> {
+        (self.decode)(store.get(self.id)?)
+    }
+
+    #[must_use]
+    pub fn set(self, store: &mut ::fret_data::DataStore, value: T) -> bool {
+        (self.encode)(value).is_some_and(|value| store.set(self.id, value))
+    }
+}
+
+"#;
+
+const READ_SCHEMA_PATH: &str = r#"
+#[allow(dead_code)]
+#[derive(::core::fmt::Debug)]
+pub struct ReadSchemaPath<T> {
+    id: ::fret_data::PathId,
+    decode: fn(&::fret_data::UiValue) -> ::core::option::Option<T>,
+}
+
+impl<T> ::core::marker::Copy for ReadSchemaPath<T> {}
+
+impl<T> ::core::clone::Clone for ReadSchemaPath<T> {
+    fn clone(&self) -> Self { *self }
+}
+
+#[allow(dead_code)]
+impl<T> ReadSchemaPath<T> {
+    pub fn id(self) -> ::fret_data::PathId { self.id }
+
+    pub fn get(self, store: &::fret_data::DataStore) -> ::core::option::Option<T> {
+        (self.decode)(store.get(self.id)?)
+    }
+}
+
+"#;
+
+const SCHEMA_LOCAL_PATH: &str = r#"
+#[allow(dead_code)]
+#[derive(::core::fmt::Debug)]
+pub struct SchemaLocalPath<T> {
+    path: ::fret_data::patch::UntypedLocalPath,
+    decode: fn(&::fret_data::UiValue) -> ::core::option::Option<T>,
+    encode: fn(T) -> ::core::option::Option<::fret_data::UiValue>,
+}
+
+impl<T> ::core::marker::Copy for SchemaLocalPath<T> {}
+
+impl<T> ::core::clone::Clone for SchemaLocalPath<T> {
+    fn clone(&self) -> Self { *self }
+}
+
+#[allow(dead_code)]
+impl<T> SchemaLocalPath<T> {
+    pub fn path(self, mounted: &::fret_data::patch::MountedBlueprint, instance: ::fret_data::patch::InstanceId) -> ::core::option::Option<::fret_data::PathId> {
+        self.path.path(mounted, instance)
+    }
+
+    pub fn get(self, mounted: &::fret_data::patch::MountedBlueprint, store: &::fret_data::DataStore, instance: ::fret_data::patch::InstanceId) -> ::core::option::Option<T> {
+        (self.decode)(self.path.get(mounted, store, instance)?)
+    }
+
+    #[must_use]
+    pub fn set(self, mounted: &::fret_data::patch::MountedBlueprint, store: &mut ::fret_data::DataStore, instance: ::fret_data::patch::InstanceId, value: T) -> bool {
+        (self.encode)(value).is_some_and(|value| self.path.set(mounted, store, instance, value))
     }
 }
 

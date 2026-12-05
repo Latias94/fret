@@ -1,3 +1,11 @@
-extern host.enabled bool
-style ".card" { opacity "{host.enabled}"; }
-template Main { box class=card; }
+@fret(1)
+
+extern host_enabled: Bool = "host.enabled"
+style (.card) {
+    opacity: host_enabled
+}
+template Main {
+    box {
+        class: "card"
+    }
+}

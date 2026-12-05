@@ -348,6 +348,7 @@ pub(super) struct EditGeometry {
     pub(super) text_x: [f32; 2],
     pub(super) block: TextBlock,
     pub(super) single_line: bool,
+    pub(super) editor_vertical: Option<[f32; 2]>,
 }
 
 pub(super) struct EditorView {
@@ -397,7 +398,12 @@ impl EditGeometry {
     }
 
     pub(super) fn rect(&self, bounds: BoundingBox) -> Rect {
-        logical_rect(&self.layout, Rect::default(), bounds)
+        let mut rect = logical_rect(&self.layout, Rect::default(), bounds);
+        if let Some([top, bottom]) = self.editor_vertical {
+            rect.y = top;
+            rect.height = bottom - top;
+        }
+        rect
     }
 
     pub(super) fn height(&self) -> f32 {

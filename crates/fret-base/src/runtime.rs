@@ -14,11 +14,13 @@ pub(crate) mod menus;
 #[path = "controls/range.rs"]
 pub(crate) mod range;
 mod tabs;
+mod timers;
 #[path = "controls/toasts.rs"]
 pub(crate) mod toasts;
 mod transaction;
 #[path = "controls/tree_view.rs"]
 pub(crate) mod tree_view;
+mod value_outputs;
 
 use std::{
     sync::{Arc, Weak},
@@ -26,8 +28,8 @@ use std::{
 };
 
 use fret_core::{
-    ActionId, ChangeReason, ChangeSource, EventKind, NodeId, PointerId, PseudoState, SeatId,
-    TransactionId, TreeId, UiAction, UiTree,
+    ChangeReason, ChangeSource, EventKind, NodeId, PointerId, PseudoState, SeatId, TransactionId,
+    TreeId, UiTree,
     behaviors::{FocusDirection, FocusStep, Interaction, RovingFocus},
     input::{ControlKeys, KeyCode, NavDirection},
     layout::{Direction, LayoutDirection},
@@ -77,7 +79,10 @@ pub struct ControlState {
     pub(crate) parts: SmallVec<[PartBinding; 6]>,
     behavior: Behavior,
     keys: FxHashMap<NodeId, SmolStr>,
-    actions: FxHashMap<(&'static str, NodeId), ActionId>,
+    decorator_anchor: Option<NodeId>,
+    decorator_route: Option<SmolStr>,
+    actions: FxHashMap<(&'static str, NodeId), fret_data::patch::EventRoute>,
+    output_mount: Option<InstanceId>,
 }
 
 impl std::ops::Deref for ControlState {
@@ -151,6 +156,11 @@ impl ControlState {
             .iter()
             .find(|binding| binding.owner.part == part)
             .map(|binding| binding.node)
+            .or_else(|| {
+                (part == crate::registry::TRIGGER)
+                    .then_some(self.decorator_anchor)
+                    .flatten()
+            })
     }
 
     pub fn displayed_value(&self) -> &UiValue {
@@ -176,6 +186,7 @@ impl ControlState {
 struct MountedControls {
     module: Weak<CompiledModule>,
     ids: FxHashSet<ControlId>,
+    attached: FxHashSet<ControlId>,
 }
 
 /// Retains controls for one tree and store. A presenter supplies input events and frame numbers.
@@ -186,13 +197,15 @@ pub struct BaseRuntime {
     controls: SlotMap<ControlId, ControlState>,
     roots: FxHashMap<NodeId, ControlId>,
     mount_controls: FxHashMap<InstanceId, MountedControls>,
+    pending_value_outputs: FxHashMap<InstanceId, FxHashSet<ControlId>>,
     owners: FxHashMap<NodeId, PartOwner>,
+    decorators: FxHashMap<NodeId, SmallVec<[ControlId; 2]>>,
     frame: u64,
     in_flight_writes: SmallVec<[InFlightWrite; 4]>,
     transactional_row_source: Option<PathId>,
     active_edits: FxHashSet<ControlId>,
     scrubs: FxHashMap<PointerId, ControlId>,
-    timed: FxHashSet<ControlId>,
+    timed: timers::TimedControls,
     indicators: FxHashSet<ControlId>,
     anchored_overlays: FxHashSet<ControlId>,
     tabs_lifecycle: FxHashSet<ControlId>,
@@ -234,7 +247,7 @@ impl BaseRuntime {
             return Err(error);
         }
         let _ = mounted.take_delta(store);
-        if let Err(error) = self.flush_tabs_mount(tree, store, &mut mounted) {
+        if let Err(error) = self.settle_mount_controls(tree, store, &mut mounted) {
             self.unmount(tree, store, &mut mounted);
             return Err(error);
         }
@@ -242,7 +255,8 @@ impl BaseRuntime {
     }
 
     /// Attaches an already validated, change-tracked mount using the control tag descriptors.
-    /// The mount's pending delta remains available to other consumers.
+    /// The mount's pending delta remains available to other consumers. The next Base flush
+    /// publishes the attached controllers' value outputs.
     pub fn attach(
         &mut self,
         tree: &mut UiTree,
@@ -301,7 +315,7 @@ impl BaseRuntime {
         patch_blueprint(tree, store, mount, blueprint)?;
         let delta = mount.take_delta(store);
         self.reconcile(tree, store, mount, &delta);
-        self.flush_tabs_mount(tree, store, mount)
+        self.settle_mount_controls(tree, store, mount)
     }
 
     /// Settles authored bindings and applies the resulting mount delta.
@@ -324,7 +338,7 @@ impl BaseRuntime {
         mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<(), BlueprintError> {
         self.check_owner(tree, store)?;
-        self.sync_tabs_mount(mount, store);
+        self.sync_mount_controls(mount, store);
         loop {
             let retired =
                 match mount.flush_with_presence(tree, store, |tree, store, mount, nodes| {
@@ -370,13 +384,16 @@ impl BaseRuntime {
             if was_retired {
                 break;
             }
-            if !self.sync_tabs_mount(mount, store) && !mount_root_missing(tree, mount) {
+            if !self.sync_mount_controls(mount, store) && !mount_root_missing(tree, mount) {
                 if tree.has_dirty_visuals() {
                     let _ = mount.flush(tree, store)?;
                     let follow = mount.take_delta(store);
                     if follow != MountDelta::default() {
                         self.reconcile(tree, store, mount, &follow);
                         receive(tree, store, mount, &follow);
+                        if self.sync_mount_controls(mount, store) {
+                            continue;
+                        }
                     }
                 }
                 break;
@@ -406,13 +423,19 @@ impl BaseRuntime {
         }
     }
 
-    fn flush_tabs_mount(
+    fn sync_mount_controls(&mut self, mount: &mut MountedBlueprint, store: &mut DataStore) -> bool {
+        let tabs_changed = self.sync_tabs_mount(mount, store);
+        let outputs_changed = self.publish_value_outputs(mount, store);
+        tabs_changed || outputs_changed
+    }
+
+    fn settle_mount_controls(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
         mount: &mut MountedBlueprint,
     ) -> Result<(), BlueprintError> {
-        while self.sync_tabs_mount(mount, store) {
+        while self.sync_mount_controls(mount, store) {
             mount.flush(tree, store)?;
             let delta = mount.take_delta(store);
             self.reconcile(tree, store, mount, &delta);
@@ -435,6 +458,11 @@ impl BaseRuntime {
     }
     pub fn state(&self, control: ControlId) -> Option<&ControlState> {
         self.controls.get(control)
+    }
+    pub fn part_decorators(&self, node: NodeId) -> &[ControlId] {
+        self.decorators
+            .get(&node)
+            .map_or(&[], |decorators| decorators.as_slice())
     }
     pub fn part_owner(&self, node: NodeId) -> Option<PartOwner> {
         self.owners.get(&node).copied()
@@ -482,6 +510,7 @@ impl BaseRuntime {
                 {
                     if let Some(controls) = self.mount_controls.get_mut(&instance) {
                         controls.ids.remove(&id);
+                        controls.attached.remove(&id);
                     }
                     self.retire(tree, store, id, &mut removed);
                     candidates.extend(tree.children(node));
@@ -530,6 +559,7 @@ impl BaseRuntime {
                     .or_insert_with(|| MountedControls {
                         module: Arc::downgrade(mount.module()),
                         ids: FxHashSet::default(),
+                        attached: FxHashSet::default(),
                     })
                     .ids
                     .insert(id);
@@ -609,6 +639,55 @@ impl BaseRuntime {
                 && control.port.writes_locally(store))
             .then_some(write.key.control)
         }));
+        if (!delta.props_changed.is_empty() || !delta.spawned.is_empty() || !parts_dirty.is_empty())
+            && self.mount_controls.get(&instance).is_some_and(|mounted| {
+                !mount.decorator_attachments().is_empty() || !mounted.attached.is_empty()
+            })
+        {
+            let edges = mount
+                .decorator_attachments()
+                .iter()
+                .filter_map(|edge| {
+                    let id = self.control(edge.decorator)?;
+                    let primary = self.state(self.control(edge.primary)?)?;
+                    let node = primary
+                        .part(crate::registry::TRIGGER)
+                        .unwrap_or(primary.root);
+                    Some((id, (node, edge.route.clone())))
+                })
+                .collect::<FxHashMap<_, _>>();
+            if let Some(mounted) = self.mount_controls.get_mut(&instance) {
+                let mut changed: SmallVec<[ControlId; 8]> = mounted.attached.drain().collect();
+                mounted.attached.extend(edges.keys().copied());
+                changed.extend(mounted.attached.iter().copied());
+                changed.sort_unstable();
+                changed.dedup();
+                for id in changed {
+                    let control = &mut self.controls[id];
+                    let next = edges.get(&id);
+                    let old = control.decorator_anchor;
+                    let anchor = next.map(|(node, _)| *node);
+                    let route = next.and_then(|(_, route)| route.as_ref());
+                    if old == anchor && control.decorator_route.as_ref() == route {
+                        continue;
+                    }
+                    if let Some(node) = old
+                        && let Some(decorators) = self.decorators.get_mut(&node)
+                    {
+                        decorators.retain(|decorator| *decorator != id);
+                        if decorators.is_empty() {
+                            self.decorators.remove(&node);
+                        }
+                    }
+                    if let Some(node) = anchor {
+                        self.decorators.entry(node).or_default().push(id);
+                    }
+                    control.decorator_anchor = anchor;
+                    control.decorator_route = route.cloned();
+                    affected.push(id);
+                }
+            }
+        }
         affected.extend(parts_dirty.iter().copied());
         affected.sort_unstable();
         affected.dedup();
@@ -617,6 +696,11 @@ impl BaseRuntime {
                 continue;
             };
             let root = control.root;
+            control.output_mount = control
+                .spec
+                .value_port()
+                .filter(|port| mount.has_controller_output(root, port.name))
+                .map(|_| instance);
             if parts_dirty.contains(&id) {
                 control
                     .parts
@@ -634,7 +718,7 @@ impl BaseRuntime {
                     std::iter::once(root)
                         .chain(control.parts.iter().map(|part| part.node))
                         .filter_map(|node| {
-                            Some(((port.name, node), mount.event_action(node, &event)?))
+                            Some(((port.name, node), mount.event_route(tree, node, &event)?))
                         }),
                 );
             }
@@ -666,8 +750,10 @@ impl BaseRuntime {
                 _ => {}
             }
             self.sync_port(tree, store, mount, id, delta.sessions_reset.contains(&root));
+            self.queue_value_output(id);
             self.project(tree, id);
         }
+        self.sync_tree_view_themes(tree, store, mount);
     }
 
     fn check_owner(&self, tree: &UiTree, store: &DataStore) -> Result<(), BlueprintError> {
@@ -693,7 +779,10 @@ impl BaseRuntime {
                 parts: SmallVec::new(),
                 behavior: Behavior::new(spec.kind),
                 keys: FxHashMap::default(),
+                decorator_anchor: None,
+                decorator_route: None,
                 actions: FxHashMap::default(),
+                output_mount: None,
             })
         })
     }
@@ -753,7 +842,23 @@ impl BaseRuntime {
         let Some(control) = self.controls.remove(id) else {
             return;
         };
+        if let Some(instance) = control.output_mount
+            && let Some(pending) = self.pending_value_outputs.get_mut(&instance)
+        {
+            pending.remove(&id);
+            if pending.is_empty() {
+                self.pending_value_outputs.remove(&instance);
+            }
+        }
         self.roots.remove(&control.root);
+        if let Some(node) = control.decorator_anchor
+            && let Some(decorators) = self.decorators.get_mut(&node)
+        {
+            decorators.retain(|decorator| *decorator != id);
+            if decorators.is_empty() {
+                self.decorators.remove(&node);
+            }
+        }
         if let Some(projector) = &self.projector {
             projector.clear(tree, control.root);
         }
@@ -871,7 +976,9 @@ impl BaseRuntime {
         let mut active: SmallVec<[_; 8]> = self.timed.iter().copied().collect();
         active.sort_unstable();
         for id in active {
-            let Some(control) = self.controls.get(id) else {
+            let Some(control) = self.controls.get(id).filter(|control| {
+                tree.kind(control.root).is_some() && tree.interaction_mount_live(control.root)
+            }) else {
                 self.timed.remove(&id);
                 continue;
             };
@@ -889,38 +996,56 @@ impl BaseRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn control_action_route(
+        &self,
+        id: ControlId,
+        target: NodeId,
+        action: &'static str,
+    ) -> Option<(NodeId, fret_data::patch::EventRoute)> {
+        let control = self.controls.get(id)?;
+        [target, control.root].into_iter().find_map(|owner| {
+            control
+                .actions
+                .get(&(action, owner))
+                .map(|route| (owner, *route))
+        })
+    }
+
     fn emit_control_action(
         &self,
         tree: &mut UiTree,
         id: ControlId,
-        target: NodeId,
-        surface: NodeId,
-        seat: SeatId,
-        source: ChangeSource,
+        crate::EditOrigin {
+            target,
+            surface,
+            seat,
+            source,
+        }: crate::EditOrigin,
         action: &'static str,
         payload: Option<UiValue>,
     ) -> Option<EditKey> {
         let control = self.controls.get(id)?;
-        let action = control
-            .actions
-            .get(&(action, target))
-            .or_else(|| control.actions.get(&(action, control.root)))
-            .copied()?;
+        let (owner, route) = self.control_action_route(id, target, action)?;
         let tx = TransactionId::allocate();
         let command_context = std::iter::successors(Some(target), |&node| tree.parent(node))
             .find_map(|node| tree.layer_command_context(node, seat).cloned());
-        tree.emit_action(UiAction::Trigger {
-            source: target,
-            action,
-            payload,
-            source_kind: source,
-            seat,
-            surface: tree.surface_origin(surface),
-            tx,
-            point: None,
-            command_context,
-        });
+        if !route.dispatch(
+            tree,
+            owner,
+            target,
+            &EventKind::named(action),
+            fret_core::input::AuthoredEventInput {
+                payload,
+                source_kind: source,
+                seat,
+                surface: tree.surface_origin(surface),
+                tx,
+                point: None,
+                command_context,
+            },
+        ) {
+            return None;
+        }
         Some(EditKey {
             control: id,
             generation: control.generation,

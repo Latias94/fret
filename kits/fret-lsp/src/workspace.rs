@@ -7,11 +7,12 @@ use std::{
 
 use fret_data::{
     asset::{AssetProvider, AssetUri},
-    patch::CustomTagSpec,
+    schema::{DescriptorCatalog, EngineSchemaManifest},
 };
 use fret_tooling::{
-    ByteSpan, Diagnostic as Issue, ProjectSchema, Severity, Source, apply_fixes,
-    semantic::Location as SymbolLocation, standard_tags,
+    ByteSpan, Diagnostic as Issue, Severity, Source, TextEdit, apply_fixes,
+    catalog::standard_descriptor_catalog,
+    semantic::{RenameDocument, RenameError, plan_rename_with_catalog},
 };
 use serde_json::json;
 use tower_lsp_server::{
@@ -27,8 +28,9 @@ use tower_lsp_server::{
 
 use crate::{
     files::{BuiltinSources, canonical_path, is_source, lock_path, raw_file_path},
+    index::Location as SymbolLocation,
     positions::{apply_changes, document_edit, offset, range, span},
-    project::{Overlays, Project, locate_file},
+    project::{Issue as ProjectIssue, Overlays, Project, locate_file},
 };
 
 #[derive(Debug)]
@@ -48,8 +50,8 @@ pub(crate) struct Workspace {
     open: BTreeMap<Uri, OpenDocument>,
     published: BTreeMap<Uri, Report>,
     builtin_sources: Arc<BuiltinSources>,
-    pub(crate) tags: Vec<CustomTagSpec>,
-    pub(crate) schema: ProjectSchema,
+    pub(crate) catalog: DescriptorCatalog,
+    engine_manifest: Option<EngineSchemaManifest>,
     generation: u64,
     capabilities: EditCapabilities,
 }
@@ -76,24 +78,28 @@ pub(crate) struct Publication {
 
 impl Workspace {
     pub(crate) fn new() -> Self {
-        let tags = standard_tags();
-        let schema = ProjectSchema::new(&tags);
         Self {
             folders: BTreeMap::new(),
             projects: BTreeMap::new(),
             open: BTreeMap::new(),
             published: BTreeMap::new(),
             builtin_sources: Arc::default(),
-            tags,
-            schema,
+            catalog: standard_descriptor_catalog(),
+            engine_manifest: None,
             generation: 0,
             capabilities: EditCapabilities::default(),
         }
     }
 
-    pub(crate) fn configure(&mut self, folders: Vec<Uri>, capabilities: EditCapabilities) {
+    pub(crate) fn configure(
+        &mut self,
+        folders: Vec<Uri>,
+        capabilities: EditCapabilities,
+        engine_manifest: Option<EngineSchemaManifest>,
+    ) {
         self.folders = folders.iter().filter_map(workspace_folder).collect();
         self.capabilities = capabilities;
+        self.engine_manifest = engine_manifest;
     }
 
     pub(crate) fn folders(&mut self, added: Vec<Uri>, removed: Vec<Uri>) -> Vec<Publication> {
@@ -236,6 +242,20 @@ impl Workspace {
                 let Some(uri) = project.files.logical(&open.path).filter(|_| !open.desynced) else {
                     continue;
                 };
+                if project
+                    .index
+                    .source(&uri)
+                    .is_some_and(|indexed| indexed.version() != open.source.version())
+                {
+                    if self.published.remove(client_uri).is_some() {
+                        results.push(Publication {
+                            uri: client_uri.clone(),
+                            version: Some(open.version),
+                            diagnostics: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
                 let traced = self
                     .published
                     .get(client_uri)
@@ -243,13 +263,19 @@ impl Workspace {
                 if !initial && !affected.contains(&uri) && !traced {
                     continue;
                 }
-                let (issues, dependencies) =
-                    project.inspect(&uri, &open.source, &overlays, &self.tags);
+                let (issues, dependencies) = project.inspect(
+                    &uri,
+                    &open.source,
+                    &overlays,
+                    &self.catalog,
+                    self.engine_manifest.as_ref(),
+                );
                 let mut diagnostics = Vec::new();
                 let mut fixes = Vec::new();
                 self.generation += 1;
-                for issue in issues {
-                    let mut diagnostic = convert_diagnostic(project, &uri, &open.source, &issue);
+                for report in issues {
+                    let mut diagnostic = convert_diagnostic(project, &uri, &open.source, &report);
+                    let issue = report.diagnostic;
                     if self.capabilities.diagnostic_data
                         && issue.uri == uri.as_str()
                         && !issue.edits.is_empty()
@@ -353,22 +379,29 @@ impl Workspace {
                     .projects
                     .get_mut(&root)
                     .expect("active document project");
-                let (issues, _) = project.inspect(&entry, &source, &overlays, &self.tags);
+                let (issues, _) = project.inspect(
+                    &entry,
+                    &source,
+                    &overlays,
+                    &self.catalog,
+                    self.engine_manifest.as_ref(),
+                );
                 issues
                     .into_iter()
-                    .filter_map(|issue| {
+                    .filter_map(|fresh_issue| {
+                        let issue = &fresh_issue.diagnostic;
                         if issue.uri != entry.as_str() || issue.edits.is_empty() {
                             return None;
                         }
                         let diagnostic = report
                             .fixes
                             .iter()
-                            .find(|(_, cached)| *cached == issue)
+                            .find(|(_, cached)| cached == issue)
                             .map_or_else(
-                                || convert_diagnostic(project, &entry, &source, &issue),
+                                || convert_diagnostic(project, &entry, &source, &fresh_issue),
                                 |(diagnostic, _)| diagnostic.clone(),
                             );
-                        Some((diagnostic, issue))
+                        Some((diagnostic, fresh_issue.diagnostic))
                     })
                     .collect::<Vec<_>>()
             });
@@ -422,20 +455,23 @@ impl Workspace {
 
     pub(crate) fn prepare(&self, params: &TextDocumentPositionParams) -> Option<Range> {
         let (project, uri, source, byte) = self.at(params)?;
-        let prepared = project.index.prepare_rename(&uri, byte)?;
+        if let Some((target, span)) = project.index.import_at(&uri, byte) {
+            self.validate_file_rename(project, target).ok()?;
+            for (importer, _) in project.index.import_sites(target) {
+                let (path, _, source) = writable(project, importer).ok()?;
+                self.validated_version(project, importer, &path, source)
+                    .ok()?;
+            }
+            return range(source, span);
+        }
+        let (name, prepared) = project.index.site(&uri, byte)?;
+        self.rename_plan(project, &uri, byte, name).ok()?;
         let refs = project.index.references(&uri, byte, true);
         let targets: BTreeSet<_> = refs.iter().map(|location| &location.uri).collect();
         for target in targets {
             let (path, _, snapshot) = writable(project, target).ok()?;
             self.validated_version(project, target, &path, snapshot)
                 .ok()?;
-        }
-        if !self.capabilities.rename_files
-            && refs
-                .iter()
-                .any(|location| location.span == ByteSpan::default())
-        {
-            return None;
         }
         range(source, prepared)
     }
@@ -455,58 +491,28 @@ impl Workspace {
         let (project, uri, _, byte) = self
             .at(params)
             .ok_or_else(|| Error::invalid_params("invalid document or position"))?;
-        let plan = project
-            .index
-            .rename(&uri, byte, name)
-            .map_err(|error| Error::invalid_params(error.to_string()))?;
+        if let Some((target, _)) = project.index.import_at(&uri, byte) {
+            return self.rename_file(project, target, name);
+        }
+        let plan = self.rename_plan(project, &uri, byte, name)?;
         let mut edits = Vec::new();
-        for (target, edits_for_file) in plan.edits {
+        for document in plan {
+            let target = project
+                .files
+                .package_roots()
+                .resolve(&document.document)
+                .map_err(|_| Error::content_modified())?;
             let (path, target_uri, source) = writable(project, &target)?;
+            if source.version() != document.revision {
+                return Err(Error::content_modified());
+            }
             let version = self.validated_version(project, &target, &path, source)?;
             edits.push(
-                document_edit(source, target_uri, version, &edits_for_file)
+                document_edit(source, target_uri, version, &document.edits)
                     .ok_or_else(Error::content_modified)?,
             );
         }
-        let changes = if let Some((from, to)) = plan.moved_file {
-            if !self.capabilities.rename_files {
-                return Err(Error::invalid_params(
-                    "this client does not support file renames",
-                ));
-            }
-            let (path, _, source) = writable(project, &from)?;
-            self.validated_version(project, &from, &path, source)?;
-            let destination = project
-                .files
-                .disk_path(&to)
-                .ok_or_else(|| Error::invalid_params("invalid rename destination"))?;
-            if !path.is_file()
-                || project.files.disk_path(&from).as_ref() != Some(&path)
-                || destination.symlink_metadata().is_ok()
-                || self.open.values().any(|open| open.path == destination)
-                || from.package_id().is_some()
-            {
-                return Err(Error::invalid_params(
-                    "cannot move this source to the requested filename",
-                ));
-            }
-            let old_uri = Uri::from_file_path(path).ok_or_else(Error::content_modified)?;
-            let new_uri = Uri::from_file_path(destination)
-                .ok_or_else(|| Error::invalid_params("invalid rename destination"))?;
-            let mut operations: Vec<_> = edits
-                .into_iter()
-                .map(DocumentChangeOperation::Edit)
-                .collect();
-            operations.push(DocumentChangeOperation::Op(ResourceOp::Rename(
-                RenameFile {
-                    old_uri,
-                    new_uri,
-                    options: None,
-                    annotation_id: None,
-                },
-            )));
-            DocumentChanges::Operations(operations)
-        } else if self.capabilities.document_changes {
+        let changes = if self.capabilities.document_changes {
             DocumentChanges::Edits(edits)
         } else {
             let mut changes = HashMap::<_, Vec<_>>::new();
@@ -526,6 +532,141 @@ impl Workspace {
         Ok(WorkspaceEdit {
             document_changes: Some(changes),
             ..WorkspaceEdit::default()
+        })
+    }
+
+    fn validate_file_rename(&self, project: &Project, target: &AssetUri) -> Result<PathBuf> {
+        if !self.capabilities.rename_files || target.package_id().is_some() {
+            return Err(Error::invalid_params(
+                "file rename is unavailable for this source",
+            ));
+        }
+        let (path, _, source) = writable(project, target)?;
+        self.validated_version(project, target, &path, source)?;
+        if !path.is_file() || project.files.disk_path(target).as_ref() != Some(&path) {
+            return Err(Error::invalid_params(
+                "rename requires a regular workspace file",
+            ));
+        }
+        Ok(path)
+    }
+
+    fn rename_file(
+        &self,
+        project: &Project,
+        target: &AssetUri,
+        name: &str,
+    ) -> Result<WorkspaceEdit> {
+        let path = self.validate_file_rename(project, target)?;
+        if name.contains(['/', '\\']) || !is_source(Path::new(name)) || AssetUri::new(name).is_err()
+        {
+            return Err(Error::invalid_params("expected a portable .fret filename"));
+        }
+        let destination = path.with_file_name(name);
+        if destination.symlink_metadata().is_ok()
+            || self.open.values().any(|open| open.path == destination)
+        {
+            return Err(Error::invalid_params("rename destination already exists"));
+        }
+        let edits = project.index.import_sites(target).try_fold(
+            BTreeMap::<_, Vec<_>>::new(),
+            |mut edits, (uri, span)| {
+                let source = project
+                    .index
+                    .source(uri)
+                    .ok_or_else(Error::content_modified)?;
+                let index = project
+                    .index
+                    .semantic(uri)
+                    .ok_or_else(Error::content_modified)?;
+                let import = index
+                    .imports()
+                    .iter()
+                    .find(|import| import.span.bytes == span)
+                    .ok_or_else(Error::content_modified)?;
+                let prefix = import
+                    .path
+                    .rsplit_once('/')
+                    .map_or(String::new(), |(dir, _)| format!("{dir}/"));
+                let authored = &source.text()[span.start..span.end];
+                let delimiter = authored.find('"').ok_or_else(Error::content_modified)?;
+                let end = authored
+                    .rfind('"')
+                    .filter(|end| *end > delimiter)
+                    .ok_or_else(Error::content_modified)?;
+                let replacement = format!("{prefix}{name}");
+                let replacement = if authored.starts_with('r') {
+                    if replacement.contains(&authored[end..]) {
+                        return Err(Error::invalid_params(
+                            "filename conflicts with raw string delimiter",
+                        ));
+                    }
+                    replacement
+                } else {
+                    serde_json::to_string(&replacement)
+                        .map_err(|_| Error::internal_error())?
+                        .trim_matches('"')
+                        .to_owned()
+                };
+                edits.entry(uri).or_default().push(TextEdit {
+                    start: span.start + delimiter + 1,
+                    end: span.start + end,
+                    replacement,
+                });
+                Ok(edits)
+            },
+        )?;
+        let mut operations = Vec::new();
+        for (target, edits) in edits {
+            let (path, uri, source) = writable(project, target)?;
+            let version = self.validated_version(project, target, &path, source)?;
+            operations.push(DocumentChangeOperation::Edit(
+                document_edit(source, uri, version, &edits).ok_or_else(Error::content_modified)?,
+            ));
+        }
+        operations.push(DocumentChangeOperation::Op(ResourceOp::Rename(
+            RenameFile {
+                old_uri: Uri::from_file_path(path).ok_or_else(Error::content_modified)?,
+                new_uri: Uri::from_file_path(destination).ok_or_else(Error::content_modified)?,
+                options: None,
+                annotation_id: None,
+            },
+        )));
+        Ok(WorkspaceEdit {
+            document_changes: Some(DocumentChanges::Operations(operations)),
+            ..WorkspaceEdit::default()
+        })
+    }
+
+    fn rename_plan(
+        &self,
+        project: &Project,
+        uri: &AssetUri,
+        byte: usize,
+        name: &str,
+    ) -> Result<Vec<RenameDocument>> {
+        let index = project
+            .index
+            .semantic(uri)
+            .ok_or_else(Error::content_modified)?;
+        let position = index.position(byte).ok_or_else(Error::content_modified)?;
+        let (scopes, projections): (Vec<_>, Vec<_>) = project
+            .index
+            .projections()
+            .map(|(uri, projection)| (project.index.scope(uri, &self.catalog), projection))
+            .unzip();
+        plan_rename_with_catalog(
+            &projections,
+            &self.catalog,
+            &scopes,
+            index.uri(),
+            index.revision(),
+            position,
+            name,
+        )
+        .map_err(|error| match error {
+            RenameError::Stale(_) => Error::content_modified(),
+            _ => Error::invalid_params(error.to_string()),
         })
     }
 
@@ -600,12 +741,13 @@ fn convert_diagnostic(
     project: &Project,
     uri: &AssetUri,
     source: &Source,
-    issue: &Issue,
+    report: &ProjectIssue,
 ) -> Diagnostic {
+    let issue = &report.diagnostic;
     let foreign = (issue.uri != uri.as_str())
         .then(|| project.files.package_roots().resolve(&issue.uri).ok())
         .flatten();
-    let related_information = foreign.as_ref().and_then(|uri| {
+    let primary = foreign.as_ref().and_then(|uri| {
         let location = lsp_location(
             project,
             SymbolLocation {
@@ -613,11 +755,30 @@ fn convert_diagnostic(
                 span: issue.span,
             },
         )?;
-        Some(vec![DiagnosticRelatedInformation {
+        Some(DiagnosticRelatedInformation {
             location,
             message: issue.message.clone(),
-        }])
+        })
     });
+    let related_information: Vec<_> = primary
+        .into_iter()
+        .chain(report.related.iter().filter_map(|related| {
+            let uri = project.files.package_roots().resolve(&related.uri).ok()?;
+            let source = project.index.source(&uri)?;
+            (source.version() == related.revision).then_some(())?;
+            let location = lsp_location(
+                project,
+                SymbolLocation {
+                    uri,
+                    span: related.span.bytes,
+                },
+            )?;
+            Some(DiagnosticRelatedInformation {
+                location,
+                message: "Related source".into(),
+            })
+        }))
+        .collect();
     let span = if let Some(foreign) = &foreign {
         project.index.import_span(uri, foreign).unwrap_or_default()
     } else {
@@ -651,7 +812,7 @@ fn convert_diagnostic(
         code: Some(NumberOrString::String(issue.code.to_owned())),
         source: Some("fret".to_owned()),
         message,
-        related_information,
+        related_information: (!related_information.is_empty()).then_some(related_information),
         ..Diagnostic::default()
     }
 }

@@ -1,0 +1,108 @@
+@fret(1)
+export struct TableColumn { id: RowKey; label: String; }
+export struct TableRow { id: RowKey; cells: List<TableColumn>; }
+
+style (.app-data-table) {
+    width: 100%; min-width: 0px; flex-direction: "column"; clip-children: true;
+    bg: $(surface.raised); border-width: 1px; border-color: $(border.subtle); radius: $(radius.lg);
+}
+style (.app-data-table.card) { border-width: 0px; radius: $(radius.md); }
+export style (.app-data-table-columns) {
+    width: 100%; align-items: "center"; border-bottom-width: 1px; border-color: $(border.subtle); bg: $(surface.elevated);
+}
+style (.app-data-table-viewport) {
+    width: 100%; flex-direction: "column"; flex-shrink: 0; clip-children: true;
+    overscroll-behavior: "contain"; bg: $(surface.base);
+}
+export style (.app-data-table-row) {
+    width: 100%; align-items: "center"; flex-shrink: 0; bg: $(surface.raised);
+    border-bottom-width: 1px; border-color: $(border.subtle); @transition(bg, 80ms, "ease");
+}
+export style (.app-data-table-row:hover) { bg: $(surface.elevated); }
+export style (.app-data-table-row:focus-visible) { ring-width: 2px; ring-offset: -2px; ring-color: $(border.focus); }
+export style (.app-data-table-row:selected) { bg: $(accent.subtle); }
+export style (.app-data-table-row:selected:hover) { bg: $(accent.subtle); }
+export style (.app-data-table-row.last-row) { border-bottom-width: 0px; }
+
+export style (.app-data-table-cell) {
+    width: 0px; min-width: 0px; flex-grow: 1; padding: $(space.xs); padding-start: $(space.md); padding-end: $(space.md);
+    color: $(text.primary); font-family: $(font.ui); font-size: $(font.size-md);
+    text-align: "start"; text-overflow: "ellipsis"; max-lines: 1; font-variant-numeric: "tabular";
+}
+export style (.app-data-table-cell.app-data-table-column) { color: $(text.secondary); font-size: $(font.size-sm); font-weight: 600; }
+export style (.app-data-table-cell:selected) { bg: $(accent.subtle); }
+export style (.app-data-table-cell:focus-visible) { ring-width: 2px; ring-offset: -2px; ring-color: $(border.focus); }
+style (.app-data-table-empty) {
+    width: 100%; padding: $(space.md); color: $(text.secondary); font-family: $(font.ui); font-size: $(font.size-sm);
+}
+
+// Supply column records or project sized cells with role="columnheader".
+// Virtual column IDs must match the host ColumnDef keys.
+// Supply preview rows, or project the row slot to replace the entire row collection.
+// To use TableWindow, omit rows and the row slot and register DATA_TABLE_TAG.
+// The kit reconciles its row pool; the host positions nodes from TableWindow and supplies the skin.
+// The cell slot receives row in each eager preview row.
+// Give the last logical row the last-row class when projecting the row slot.
+// Use variant="card" when a surrounding card supplies the outer border.
+export template DataTable {
+    param label: String = "Data table"
+    param variant: String = "default"
+    param row_height: Length = 30px
+    param viewport_height: Length = 96px
+    param columns: List<TableColumn>? = null
+    param rows: List<TableRow>? = null
+    param selected: RowKey? = null
+    param empty: Bool = false
+    param empty_label: String = "No rows"
+    forward root: Props<Layout, Paint, A11y>
+    box &data_table @part(root) @class(card, variant == "card") ...root { key: "data_table";
+        class: "app-data-table"; role: "table"; aria-label: label;
+        if (has_slot("header")) {
+            box &data_table_header @part(header) { key: "data_table_header";
+                align-items: "center"; padding: $(space.sm); padding-start: $(space.md); padding-end: $(space.md);
+                border-bottom-width: 1px; border-color: $(border.subtle);
+                slot header
+            }
+        }
+        if (has_slot("columns") || len(columns) > 0) {
+            box &data_table_columns @part(columns) { key: "data_table_columns";
+                class: "app-data-table-columns"; role: "row";
+                slot columns {
+                    if (rows == null) {
+                        for column in (columns) key (column.id) {
+                            text @part(column) {
+                                class: "app-data-table-cell app-data-table-column"; role: "columnheader"; value: column.label;
+                            }
+                        }
+                    } else {
+                        for column in (columns) key (column.id) {
+                            text &data_table_column @part(column) { key: "data_table_column";
+                                class: "app-data-table-cell app-data-table-column"; role: "columnheader"; value: column.label;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        data_table &data_table_viewport @part(viewport) @virtual(adapter: "data-table", when: rows == null && !has_slot("row")) { key: "data_table_viewport";
+            class: "app-data-table-viewport"; role: "box"; row-height: row_height; height: viewport_height;
+            if (empty || (rows != null && len(rows) == 0 && !has_slot("row"))) {
+                slot empty {
+                    text &data_table_empty @part(empty) { key: "data_table_empty";  class: "app-data-table-empty"; value: empty_label; }
+                }
+            }
+            slot row {
+                for row, idx in (rows) key (row.id) {
+                    box &data_table_row @part(row) @class(last-row, idx + 1 == len(rows)) { key: "data_table_row";
+                        class: "app-data-table-row"; role: "row"; height: row_height; selected: row.id == selected;
+                        slot cell(row: row) {
+                            for cell in (row.cells) key (cell.id) {
+                                text &data_table_cell @part(cell) { key: "data_table_cell";  class: "app-data-table-cell"; role: "cell"; value: cell.label; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

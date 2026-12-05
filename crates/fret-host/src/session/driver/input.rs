@@ -502,12 +502,26 @@ fn host_veto_leaves_modal_open_and_acceptance_settles_its_base_port() {
             &mut store,
             fret_data::parse_blueprint(
                 r#"
-            state shown #true
+            @fret(1)
+
+            state shown: Bool = true
             template Main {
-                dialog id=dialog bind:open="{shown}" {
-                    button "Open" id=trigger part=trigger;
-                    box id=panel part=content width=180 height=100 {
-                        text_input id=editor width=120 height=30 autofocus=#true;
+                dialog &dialog {
+                    key: "dialog"
+                    open <=> shown
+                    button &trigger @part(trigger) {
+                        value: "Open"
+                    }
+                    box &panel @part(content) {
+                        key: "panel"
+                        width: 180px
+                        height: 100px
+                        text_input &editor {
+                            key: "editor"
+                            width: 120px
+                            height: 30px
+                            autofocus: true
+                        }
                     }
                 }
             }
@@ -671,12 +685,28 @@ fn disabling_a_scrubber_during_the_action_flush_unlocks_in_the_same_input() {
     assert!(store.set(amount, UiValue::from(20.0)));
     let mount = parse_blueprint(
         r#"
+        @fret(1)
+
         template Scrubber {
-            box width=120 height=32 {
-                drag_number bind:value="{amount}" min=0 max=100 width=120 height=32 \
-                    disabled="{disabled}" hide-scrub-cursor=#true {
-                    box part=handle width=60 height=32
-                    text_input part=input width=60 height=32
+            box {
+                width: 120px
+                height: 32px
+                drag_number {
+                    value <=> amount
+                    min: 0
+                    max: 100
+                    width: 120px
+                    height: 32px
+                    disabled: disabled
+                    hide-scrub-cursor: true
+                    box @part(handle) {
+                        width: 60px
+                        height: 32px
+                    }
+                    text_input @part(input) {
+                        width: 60px
+                        height: 32px
+                    }
                 }
             }
         }

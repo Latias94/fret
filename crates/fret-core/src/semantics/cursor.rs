@@ -4,6 +4,7 @@ use std::{
 };
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::{NodeId, TreeId, UiTree};
 
@@ -31,6 +32,8 @@ pub(crate) struct A11yChanges {
     position: u64,
     pub(super) rebound_ids: ReboundIds,
     pub(super) active_descendants: FxHashMap<NodeId, smallvec::SmallVec<[NodeId; 1]>>,
+    pub(super) description_anchors: FxHashMap<NodeId, NodeId>,
+    pub(super) descriptions: FxHashMap<NodeId, SmallVec<[NodeId; 4]>>,
     pub(super) announcements: Announcements,
 }
 

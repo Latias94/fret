@@ -1,7 +1,14 @@
+@fret(1)
+
 template Main {
     box {
-        tokens { popup-parent-only "#123456"; }
-        box layer=popover anchor="#opener" bg=$popup-parent-only
+        @tokens {
+            popup-parent-only: #123456
+        }
+        box @anchor-to(&opener) {
+            layer: "popover"
+            bg: $(popup-parent-only)
+        }
     }
-    box id=opener
+    box &opener
 }

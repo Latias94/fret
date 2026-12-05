@@ -38,19 +38,61 @@ fn authored_links_resolve_duplicate_ids_inside_the_current_focus_scope() {
         &mut tree,
         &mut store,
         r##"
+        @fret(1)
+
         template Main {
-            box id=left focus-scope=#true forward-focus="#from" height=45 {
-                button id=from width=20 height=20 nav-right="#ok"
-                button id=nearest position=absolute inset-left=35 width=20 height=20
-                button id=ok position=absolute inset-left=80 width=20 height=20
-                box id=inner focus-scope="{split_nested}" position=absolute inset-left=125 {
-                    button id=ok width=20 height=20
+            box &left {
+                focus-scope: true
+                forward-focus: "#from"
+                height: 45px
+                button &from {
+                    width: 20px
+                    height: 20px
+                    nav-right: "#ok"
+                }
+                button &nearest {
+                    position: "absolute"
+                    inset-left: 35px
+                    width: 20px
+                    height: 20px
+                }
+                button &ok {
+                    position: "absolute"
+                    inset-left: 80px
+                    width: 20px
+                    height: 20px
+                }
+                box &inner {
+                    focus-scope: split_nested
+                    position: "absolute"
+                    inset-left: 125px
+                    button &ok {
+                        width: 20px
+                        height: 20px
+                    }
                 }
             }
-            box id=right focus-scope=#true forward-focus="#from" height=45 {
-                button id=from width=20 height=20 nav-right="#ok"
-                button id=nearest position=absolute inset-left=35 width=20 height=20
-                button id=ok position=absolute inset-left=80 width=20 height=20
+            box &right {
+                focus-scope: true
+                forward-focus: "#from"
+                height: 45px
+                button &from {
+                    width: 20px
+                    height: 20px
+                    nav-right: "#ok"
+                }
+                button &nearest {
+                    position: "absolute"
+                    inset-left: 35px
+                    width: 20px
+                    height: 20px
+                }
+                button &ok {
+                    position: "absolute"
+                    inset-left: 80px
+                    width: 20px
+                    height: 20px
+                }
             }
         }
         "##,
@@ -89,14 +131,33 @@ fn directional_links_stay_in_their_keyed_row_under_a_shared_focus_scope() {
         &mut tree,
         &mut store,
         r##"
+        @fret(1)
+
         template Main {
-            box focus-scope=#true flex-direction=column {
-                for id=rows item=row in="{rows}" key=self {
-                    box id=row height=45 {
-                        button id=start width=20 height=20 nav-right="#ok"
-                        button id=nearest position=absolute inset-left=35 width=20 height=20
-                        if "{row == 2}" {
-                            button id=ok position=absolute inset-left=80 width=20 height=20
+            box {
+                focus-scope: true
+                flex-direction: "column"
+                for row in (rows) key (row.self) @key("rows") {
+                    box &row {
+                        height: 45px
+                        button &start {
+                            width: 20px
+                            height: 20px
+                            nav-right: "#ok"
+                        }
+                        button &nearest {
+                            position: "absolute"
+                            inset-left: 35px
+                            width: 20px
+                            height: 20px
+                        }
+                        if (row == 2) {
+                            button &ok {
+                                position: "absolute"
+                                inset-left: 80px
+                                width: 20px
+                                height: 20px
+                            }
                         }
                     }
                 }
@@ -124,12 +185,39 @@ fn explicit_seat_focus_reaches_timeline_markers_without_an_intermediate_animatio
         &mut tree,
         &mut store,
         r#"
-        keyframes enter { at 0.125 { emit arrived; }; }
-        keyframes partial { at 0.125 { emit partial; }; }
-        style ".panel:focus-within" { animation enter "1s"; }
-        style ".target:focus" { animation partial "1s"; }
-        style ".target:focus:focus-visible" { animation enter "1s"; }
-        template Main { box class=panel { button class=target on-animation-cancel=cancelled; }; }
+        @fret(1)
+
+        action arrived() = "arrived"
+        action cancelled() = "cancelled"
+        action partial() = "partial"
+        keyframes enter {
+            12.5% {
+                emit arrived()
+            }
+        }
+        keyframes partial {
+            12.5% {
+                emit partial()
+            }
+        }
+        style (.panel:focus-within) {
+            @animation(track: "enter", frames: "enter", duration: 1000.0ms, curve: "linear")
+        }
+        style (.target:focus) {
+            @animation(track: "focus", frames: "partial", duration: 1000.0ms, curve: "linear")
+        }
+        style (.target:focus:focus-visible) {
+            @animation(track: "focus", frames: "enter", duration: 1000.0ms, curve: "linear")
+        }
+        template Main {
+            box {
+                class: "panel"
+                button {
+                    class: "target"
+                    on animation-cancel => emit cancelled()
+                }
+            }
+        }
         "#,
     );
     let root = mounted.root();
@@ -178,13 +266,29 @@ fn authored_tooltips_detach_after_anchor_recycling_unless_explicitly_pinned() {
     let mounted = mount(
         &mut tree,
         &mut store,
-        r##"
+        r#"
+        @fret(1)
+
         template Main {
-            button id=anchor width=40 height=20
-            box id=hint layer=tooltip anchor="#anchor" placement=below-start width=80 height=20
-            box id=pinned layer=tooltip anchor="#anchor" placement=right-start hide-when-detached=#false width=80 height=20
+            button &anchor {
+                width: 40px
+                height: 20px
+            }
+            box &hint @anchor-to(&anchor) {
+                layer: "tooltip"
+                placement: "below-start"
+                width: 80px
+                height: 20px
+            }
+            box &pinned @anchor-to(&anchor) {
+                layer: "tooltip"
+                placement: "right-start"
+                hide-when-detached: false
+                width: 80px
+                height: 20px
+            }
         }
-        "##,
+        "#,
     );
     let [anchor, hint, pinned]: [_; 3] = tree.children(mounted.root()).try_into().unwrap();
     assert!(tree.layers().contains(hint));

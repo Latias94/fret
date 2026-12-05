@@ -25,12 +25,46 @@ fn keyed(tree: &UiTree, root: NodeId, key: &str) -> Rect {
 fn authored_grid_supports_placement_and_implicit_tracks() {
     let (mut tree, _store, mounted) = mount(
         r#"
+        @fret(1)
+
         template Main {
-            box display=grid width=150 height=75 grid-template-columns="30px 40px 50px" grid-template-rows="15px" grid-auto-rows="20px 25px" grid-auto-columns="10px" grid-auto-flow="row dense" justify-items=end align-content=start {
-                box id=span grid-column="2 / span 2" grid-row=2 height=10
-                box id=range grid-column="1 / 2" grid-row="1 / 3" justify-self=start width=10
-                box id=implicit grid-column="4" grid-row="3" width=10 height=8
-                box id=auto grid-column="span 2" grid-row=auto height=5
+            box {
+                display: "grid"
+                width: 150px
+                height: 75px
+                grid-template-columns: "30px 40px 50px"
+                grid-template-rows: "15px"
+                grid-auto-rows: "20px 25px"
+                grid-auto-columns: "10px"
+                grid-auto-flow: "row dense"
+                justify-items: "end"
+                align-content: "start"
+                box &span {
+                    key: "span";
+                    grid-column: "2 / span 2"
+                    grid-row: 2
+                    height: 10px
+                }
+                box &range {
+                    key: "range";
+                    grid-column: "1 / 2"
+                    grid-row: "1 / 3"
+                    justify-self: "start"
+                    width: 10px
+                }
+                box &implicit {
+                    key: "implicit";
+                    grid-column: "4"
+                    grid-row: "3"
+                    width: 10px
+                    height: 8px
+                }
+                box &auto {
+                    key: "auto";
+                    grid-column: "span 2"
+                    grid-row: "auto"
+                    height: 5px
+                }
             }
         }
         "#,
@@ -48,11 +82,21 @@ fn authored_grid_supports_placement_and_implicit_tracks() {
 fn auto_fit_collapses_empty_tracks_while_auto_fill_keeps_them() {
     for (mode, expected) in [("auto-fit", 100.0), ("auto-fill", 25.0)] {
         let (mut tree, _store, mounted) = mount(&format!(
-            r#"template Main {{
-                box display=grid width=100 grid-template-columns="repeat({mode}, minmax(25px, 1fr))" {{
-                    box id=tile height=10
-                }}
-            }}"#
+            r#"
+@fret(1)
+
+template Main {{
+    box {{
+        display: "grid"
+        width: 100px
+        grid-template-columns: "repeat({mode}, minmax(25px, 1fr))"
+        box &tile {{
+            key: "tile";
+            height: 10px
+        }}
+    }}
+}}
+"#
         ));
         tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 100.0])));
         assert_eq!(keyed(&tree, mounted.root(), "tile").width, expected);
@@ -63,12 +107,35 @@ fn auto_fit_collapses_empty_tracks_while_auto_fill_keeps_them() {
 fn composite_lengths_use_the_parent_basis_and_live_viewport_units() {
     let (mut tree, _store, mounted) = mount(
         r#"
+        @fret(1)
+
         template Main {
-            box width=200 height=120 {
-                box id=basis flex-basis="clamp(30px, calc((25% + 1rem) * 2 / 2), 75px)" flex-shrink=0 height=10
-                box id=ratio width=64 aspect-ratio="16 / 9" align-self=start
-                box id=insets position=absolute inset-x="calc(max(2px, 2vw) + 1vmin)" inset-y="min(2vh, 1vmax)"
-                box id=bad width="max(10px, calc(1px / 0))" height=10
+            box {
+                width: 200px
+                height: 120px
+                box &basis {
+                    key: "basis";
+                    flex-basis: "clamp(30px, calc((25% + 1rem) * 2 / 2), 75px)"
+                    flex-shrink: 0
+                    height: 10px
+                }
+                box &ratio {
+                    key: "ratio";
+                    width: 64px
+                    aspect-ratio: "16 / 9"
+                    align-self: "start"
+                }
+                box &insets {
+                    key: "insets";
+                    position: "absolute"
+                    inset-x: "calc(max(2px, 2vw) + 1vmin)"
+                    inset-y: "min(2vh, 1vmax)"
+                }
+                box &bad {
+                    key: "bad";
+                    width: "max(10px, calc(1px / 0))"
+                    height: 10px
+                }
             }
         }
         "#,
@@ -98,13 +165,39 @@ fn composite_lengths_use_the_parent_basis_and_live_viewport_units() {
 fn self_metrics_are_local_and_react_once_per_independent_layout() {
     let (mut tree, mut store, mut mounted) = mount(
         r#"
+        @fret(1)
+
         template Main {
-            box id=root width=200 height=200 flex-direction=column {
-                box id=cycle width=50 height="{(requested ?? 100) - $self.height}" flex-shrink=0
-                box id=panel width=80 height=50 reveal-width=0.5 reveal-height=0.5 padding=2 {
-                    box id=panel-content width=76 height=46 flex-shrink=0
+            box &root {
+                width: 200px
+                height: 200px
+                flex-direction: "column"
+                box &cycle {
+                    key: "cycle";
+                    width: 50px
+                    height: (requested ?? 100) - $(self.height)
+                    flex-shrink: 0
                 }
-                text id=measured width=70 height=25 "{$self.width} x {$self.content-height}"
+                box &panel {
+                    key: "panel";
+                    width: 80px
+                    height: 50px
+                    reveal-width: 0.5
+                    reveal-height: 0.5
+                    padding: 2px
+                    box &panel_content {
+                        key: "panel_content";
+                        width: 76px
+                        height: 46px
+                        flex-shrink: 0
+                    }
+                }
+                text &measured {
+                    key: "measured";
+                    width: 70px
+                    height: 25px
+                    value: f"{$(self.width)} x {$(self.content-height)}"
+                }
             }
         }
     "#,
@@ -117,7 +210,7 @@ fn self_metrics_are_local_and_react_once_per_independent_layout() {
     tree.layout(pass());
     assert_eq!(keyed(&tree, root, "cycle").height, 100.0);
     assert_eq!(tree.layout_metrics(panel), [40.0, 25.0, 76.0, 46.0]);
-    assert_eq!(keyed(&tree, root, "panel-content").width, 76.0);
+    assert_eq!(keyed(&tree, root, "panel_content").width, 76.0);
     assert_eq!(
         mounted
             .flush(&mut tree, &mut store)
@@ -154,11 +247,32 @@ fn min_content_max_content_and_viewport_settings_are_authored() {
 
     let (mut tree, _store, mounted) = mount(
         r#"
+        @fret(1)
+
         template Main {
-            box id=scroller width=200 height=80 scroll-axis=vertical scroll-mode=reserve overflow-anchor=none {
-                box id=min width="min-content" height=12
-                box id=max width="max-content" height=12
-                viewport id=view width=100 height=50 stretch-shrink=2
+            box &scroller {
+                key: "scroller";
+                width: 200px
+                height: 80px
+                scroll-axis: "vertical"
+                scroll-mode: "reserve"
+                overflow-anchor: "none"
+                box &min {
+                    key: "min";
+                    width: "min-content"
+                    height: 12px
+                }
+                box &max {
+                    key: "max";
+                    width: "max-content"
+                    height: 12px
+                }
+                viewport &view {
+                    key: "view";
+                    width: 100px
+                    height: 50px
+                    stretch-shrink: 2
+                }
             }
         }
     "#,
@@ -187,7 +301,18 @@ fn min_content_max_content_and_viewport_settings_are_authored() {
 #[test]
 fn layout_feedback_reaches_bindings_that_read_later_metrics() {
     let (mut tree, mut store, mut mounted) = mount(
-        r#"template Main { text id=sample width=100 height="{$self.width}" "{$self.height}"; }"#,
+        r#"
+@fret(1)
+
+template Main {
+    text &sample {
+        key: "sample";
+        width: 100px
+        height: $(self.width)
+        value: $(self.height)
+    }
+}
+"#,
     );
     let node = tree.find_by_key(mounted.root(), "sample").unwrap();
     let pass = || LayoutPass::new(ViewportMetrics::new([200.0, 200.0]));
@@ -204,10 +329,16 @@ fn layout_feedback_reaches_bindings_that_read_later_metrics() {
 fn layout_bound_class_uses_settled_metrics_without_rearming_its_cycle() {
     let (mut tree, mut store, mut mounted) = mount(
         r#"
-        style ".wide" { width 40; }
+        @fret(1)
+
+        style (.wide) {
+            width: 40px
+        }
         template Main {
-            box width=100 flex-direction=column {
-                box id=sample class:wide="{$self.width > 50}"
+            box {
+                width: 100px
+                flex-direction: "column"
+                box &sample @class(wide, $(self.width) > 50) { key: "sample"; }
             }
         }
         "#,

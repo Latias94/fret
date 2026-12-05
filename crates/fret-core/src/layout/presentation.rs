@@ -3,7 +3,9 @@ use std::cell::Cell;
 use fret_render::Rect;
 use smallvec::SmallVec;
 
-use super::{Edges, LayoutScope, OverflowAnchor, Position, children_of, inset_rect};
+use super::{
+    Display, Edges, LayoutScope, OverflowAnchor, Position, flattened_children, inset_rect,
+};
 use crate::{NodeId, TreeError, UiTree, spatial::TransformSpace};
 
 pub(super) struct ScrollAnchor {
@@ -102,7 +104,9 @@ impl UiTree {
     }
 
     pub(crate) fn sync_sticky_node(&mut self, id: NodeId) {
-        if self.styles.layout[id].position == Position::Sticky {
+        if self.styles.flags[id].display != Display::Contents
+            && self.styles.layout[id].position == Position::Sticky
+        {
             self.layout
                 .sticky_nodes
                 .entry(id)
@@ -171,7 +175,7 @@ impl UiTree {
                 .parent_space(ancestor, current)?
                 .compose(parent_to_view);
         }
-        let containing = if let Some(parent) = parent {
+        let containing = if let Some(parent) = self.layout.box_parent(id) {
             let parent_bounds = self.local_bounds(parent)?;
             let padding = self.layout.nodes[parent].measured.padding;
             inset_rect(
@@ -308,9 +312,8 @@ impl UiTree {
                 };
                 viewport = clipped;
             }
-            let candidate = children_of(&self.layout.children, parent)
-                .iter()
-                .find_map(|&child| {
+            let candidate = flattened_children(&self.layout.children, &self.styles, parent)
+                .find_map(|child| {
                     if self.styles.layout[child].position != Position::Relative
                         || self.styles.overflow_anchors.get(child) == Some(&OverflowAnchor::None)
                         || !self.eligibility(child).is_painted()

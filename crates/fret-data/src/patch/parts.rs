@@ -39,7 +39,8 @@ struct Declaration {
     optional: bool,
     target: SmolStr,
     callee: Option<SmolStr>,
-    grants: Option<BTreeSet<String>>,
+    grants: BTreeSet<String>,
+    explicit_grants: Option<BTreeSet<String>>,
     tag: SmolStr,
     span: SourceSpan,
 }
@@ -83,37 +84,54 @@ impl PublicParts {
                     )
                     || node.prop("when").is_some();
                 for (name, target, entry) in exports(node) {
-                    let optional = entry.annotation.as_deref() == Some("optional");
-                    entry.span.ensure(
-                        optional || entry.annotation.as_deref() == Some("one"),
-                        "invalid exported part cardinality",
-                    )?;
-                    entry.span.ensure(
-                        !repeated && (!conditional || optional),
-                        "public endpoint cannot prove its cardinality",
-                    )?;
+                    entry
+                        .span
+                        .ensure(!repeated, "public endpoint cannot prove its cardinality")?;
                     let callee = if node.tag == "use" {
                         Some(program.template_name(node.span.file_id, node.name()?))
                     } else {
                         entry.span.ensure(
-                            node.text("part") == Some(target),
-                            "exported endpoint must refer to this node's private part",
+                            name == target,
+                            "direct public endpoint cannot forward a different name",
                         )?;
                         None
                     };
-                    let grants = owner.map(|tag| {
-                        descriptors
-                            .get(tag)
-                            .and_then(Option::as_ref)
-                            .map_or_else(BTreeSet::new, |descriptor| {
-                                style_grants(descriptor, name, target, callee.is_some())
-                            })
-                    });
+                    let mut grants: BTreeSet<_> = ["paint", "typography", "motion"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect();
+                    if let Some(owner) = owner {
+                        let attachment = if callee.is_some() {
+                            target
+                        } else {
+                            node.text("part").unwrap_or("root")
+                        };
+                        let permitted = descriptors.get(owner).and_then(Option::as_ref).and_then(
+                            |descriptor| {
+                                style_grants(descriptor, name, attachment, callee.is_some())
+                            },
+                        );
+                        if let Some(permitted) = permitted {
+                            grants.retain(|group| permitted.contains(group));
+                        }
+                    }
+                    let explicit_grants = entry
+                        .annotation
+                        .as_deref()
+                        .filter(|value| *value != "auto")
+                        .map(|value| {
+                            value
+                                .split(',')
+                                .filter(|group| !group.is_empty())
+                                .map(String::from)
+                                .collect()
+                        });
                     let declaration = Declaration {
-                        optional,
+                        optional: conditional,
                         target: target.into(),
                         callee,
                         grants,
+                        explicit_grants,
                         tag: node.tag.clone(),
                         span: entry.span,
                     };
@@ -155,14 +173,12 @@ impl PublicParts {
                     pending.push(next);
                     next = (callee.clone(), declaration.target.clone());
                 } else {
-                    let terminal = PublicPart {
+                    let mut terminal = PublicPart {
                         optional: declaration.optional,
-                        grants: declaration
-                            .grants
-                            .clone()
-                            .unwrap_or_else(|| [String::from("paint")].into()),
+                        grants: declaration.grants.clone(),
                         tag: declaration.tag.clone(),
                     };
+                    narrow_grants(&mut terminal.grants, declaration)?;
                     result
                         .names
                         .entry(next.0)
@@ -173,14 +189,8 @@ impl PublicParts {
             };
             for key in pending.into_iter().rev() {
                 let declaration = &declarations[&key];
-                declaration.span.ensure(
-                    declaration.optional || !resolved.optional,
-                    "optional callee endpoint cannot satisfy cardinality one",
-                )?;
-                if let Some(grants) = &declaration.grants {
-                    resolved.grants.retain(|group| grants.contains(group));
-                }
-                resolved.optional = declaration.optional;
+                narrow_grants(&mut resolved.grants, declaration)?;
+                resolved.optional |= declaration.optional;
                 result
                     .names
                     .entry(key.0)
@@ -253,28 +263,40 @@ impl PublicParts {
     }
 }
 
+fn narrow_grants(grants: &mut BTreeSet<String>, declaration: &Declaration) -> Parsed<()> {
+    grants.retain(|group| declaration.grants.contains(group));
+    if let Some(explicit) = &declaration.explicit_grants {
+        declaration.span.ensure(
+            explicit.is_subset(grants),
+            "public endpoint style groups exceed the available grants",
+        )?;
+        grants.retain(|group| explicit.contains(group));
+    }
+    Ok(())
+}
+
 fn style_grants(
     descriptor: &TagDescriptor,
     name: &str,
     target: &str,
     forwarding: bool,
-) -> BTreeSet<String> {
+) -> Option<BTreeSet<String>> {
     if let Some(exact) = descriptor
         .public_parts
         .iter()
         .find(|part| part.key == name && (forwarding || part.part == target))
     {
-        return exact.style_groups.clone();
+        return Some(exact.style_groups.clone());
     }
     let mut aliases = descriptor
         .public_parts
         .iter()
         .filter(|part| part.part == target);
-    let Some(first) = aliases.next() else {
-        return BTreeSet::new();
-    };
-    aliases.fold(first.style_groups.clone(), |mut grants, part| {
-        grants.retain(|group| part.style_groups.contains(group));
-        grants
-    })
+    let first = aliases.next()?;
+    Some(
+        aliases.fold(first.style_groups.clone(), |mut grants, part| {
+            grants.retain(|group| part.style_groups.contains(group));
+            grants
+        }),
+    )
 }

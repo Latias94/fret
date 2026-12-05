@@ -1,51 +1,103 @@
-style ".app-scroll-area" {
-    width "100%"
-    height "100%"
-    min-width 0
-    min-height 0
-    flex-direction column
-    pointer-filter ignore-self
-}
-style ".app-scroll-area-viewport" { width "100%"; height "100%"; min-width 0; min-height 0; }
-style ".app-scroll-area-viewport[data-padding='xs']" { padding $space.xs; }
-style ".app-scroll-area-viewport[data-padding='sm']" { padding $space.sm; }
-style ".app-scroll-area-viewport[data-padding='md']" { padding $space.md; }
-style ".app-scroll-area-track" { radius $radius.pill; }
-style ".app-scroll-area-track.vertical" { width 8; }
-style ".app-scroll-area-track.horizontal" { height 8; }
-style ".app-scroll-area-track:hover" { bg $border.subtle; }
-style ".app-scroll-area-thumb" {
-    bg $text.muted
-    radius $radius.pill
-    transition bg "80ms" ease-out
-}
-style ".app-scroll-area-thumb:hover" { bg $text.secondary; }
-style ".app-scroll-area-thumb:active" { bg $text.primary; transition bg "0ms" linear; }
-style ".app-scroll-area-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".app-scroll-area-viewport:focus-visible" { ring-width 2; ring-offset -2; ring-color $border.focus; }
+@fret(1)
 
+@style-facts { padding-size: String }
+
+style (.app-scroll-area) {
+    width: 100%
+    height: 100%
+    min-width: 0px
+    min-height: 0px
+    flex-direction: "column"
+    pointer-filter: "ignore-self"
+}
+style (.app-scroll-area-viewport) {
+    width: 100%
+    height: 100%
+    min-width: 0px
+    min-height: 0px
+}
+style (.app-scroll-area-viewport[padding-size="xs"]) {
+    padding: $(space.xs)
+}
+style (.app-scroll-area-viewport[padding-size="sm"]) {
+    padding: $(space.sm)
+}
+style (.app-scroll-area-viewport[padding-size="md"]) {
+    padding: $(space.md)
+}
+style (.app-scroll-area-track) {
+    radius: $(radius.pill)
+}
+style (.app-scroll-area-track.vertical) {
+    width: 8px
+}
+style (.app-scroll-area-track.horizontal) {
+    height: 8px
+}
+style (.app-scroll-area-track:hover) {
+    bg: $(border.subtle)
+}
+style (.app-scroll-area-thumb) {
+    hit-slop: 8px
+    bg: $(text.muted)
+    radius: $(radius.pill)
+    @transition(bg, 80.0ms, "ease-out")
+}
+style (.app-scroll-area-thumb:hover) {
+    bg: $(text.secondary)
+}
+style (.app-scroll-area-thumb:active) {
+    bg: $(text.primary)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-scroll-area-thumb:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.app-scroll-area-viewport:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
 export template ScrollArea {
-    param label "Scroll area"
-    param orientation "vertical"
-    param visibility "scrolling"
-    param reverse #false
-    param content_padding "none"
-    param overscroll "contain"
-
-    scroll_area id=scroll-area class=app-scroll-area min-thumb-length=18 visibility="{visibility}" ...rest {
-        scroll_view id=scroll-area-viewport part=viewport class=app-scroll-area-viewport focusable="{orientation == 'both'}" \
-            scroll-axis="{orientation}" data-padding="{content_padding}" overscroll-behavior="{overscroll}" aria-label="{label}" \
-            flex-direction="{orientation == 'horizontal' ? (reverse ? 'row-reverse' : 'row') : (reverse ? 'column-reverse' : 'column')}" {
-            slot default id=content
+    param label: String = "Scroll area"
+    param orientation: String = "vertical"
+    param visibility: String = "scrolling"
+    param reverse: Bool = false
+    param content_padding: String = "none"
+    param overscroll: String = "auto"
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    scroll_area &scroll_area ...root {
+        class: "app-scroll-area"
+        min-thumb-length: 18
+        visibility: visibility
+        scroll_view &scroll_area_viewport export @part(viewport) @part(viewport) @fact(padding-size, content_padding) {
+            key: "scroll_area_viewport"
+            class: "app-scroll-area-viewport"
+            focusable: orientation == "both"
+            scroll-axis: orientation
+            overscroll-behavior: overscroll
+            aria-label: label
+            flex-direction: orientation == "horizontal" ?(reverse ? "row-reverse" : "row") :(reverse ? "column-reverse" : "column")
+            slot default
         }
-        if "{orientation != 'horizontal'}" id=vertical-bar {
-            box id=scroll-area-track part=vertical-track class="app-scroll-area-track vertical" {
-                box id=scroll-area-thumb part=vertical-thumb class=app-scroll-area-thumb aria-label="{label}"
+        if (orientation != "horizontal") {
+            box &scroll_area_track export @part(vertical-track) @part(vertical-track) {
+                key: "scroll_area_track"
+                class: "app-scroll-area-track vertical"
+                box &scroll_area_thumb export @part(vertical-thumb) @part(vertical-thumb) {
+                    class: "app-scroll-area-thumb"
+                    aria-label: label
+                }
             }
         }
-        if "{orientation != 'vertical'}" id=horizontal-bar {
-            box id=scroll-area-horizontal-track part=horizontal-track class="app-scroll-area-track horizontal" {
-                box id=scroll-area-horizontal-thumb part=horizontal-thumb class=app-scroll-area-thumb aria-label="{label}"
+        if (orientation != "vertical") {
+            box &scroll_area_horizontal_track export @part(horizontal-track) @part(horizontal-track) {
+                key: "scroll_area_horizontal_track"
+                class: "app-scroll-area-track horizontal"
+                box &scroll_area_horizontal_thumb export @part(horizontal-thumb) @part(horizontal-thumb) {
+                    class: "app-scroll-area-thumb"
+                    aria-label: label
+                }
             }
         }
     }

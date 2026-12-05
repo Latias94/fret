@@ -1,0 +1,689 @@
+use std::{ops::Range, sync::Arc};
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::geometry::{GridGeometry, GridPlacement};
+use super::{VirtualAdapterError, stable_key};
+use crate::{UiValue, ValueKey};
+
+/// The provider lifetime and the immutable data/window revision within that lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualRevision {
+    pub generation: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualAxis {
+    Row,
+    Column,
+}
+
+/// A retained reading position in one axis, expressed in logical pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VirtualReadingAnchor {
+    pub key: ValueKey,
+    pub within_item_offset: f32,
+}
+
+/// A revisioned key index maintained by the provider. The provider verifies global key uniqueness
+/// at ingestion or mutation. Queries use that index and must serve the requested revision or fail.
+/// The mount verifies both directions for admitted occupants and explicit lookups.
+pub trait VirtualKeyOracle: std::fmt::Debug + Send + Sync {
+    fn revision(&self) -> VirtualRevision;
+
+    fn key_at(
+        &self,
+        revision: VirtualRevision,
+        axis: VirtualAxis,
+        index: usize,
+    ) -> Result<Option<ValueKey>, VirtualAdapterError>;
+
+    fn index_of(
+        &self,
+        revision: VirtualRevision,
+        axis: VirtualAxis,
+        key: &ValueKey,
+    ) -> Result<Option<usize>, VirtualAdapterError>;
+}
+
+/// A constant extent or a default with sparse measurements, in logical pixels.
+#[derive(Debug, Clone)]
+pub enum VirtualAxisSize {
+    Fixed(f32),
+    Estimated {
+        estimate: f32,
+        measured: FxHashMap<usize, f32>,
+    },
+}
+
+/// The provider's requested bands on one axis. Sticky and pinned indices are in ascending source
+/// order. The admitted window includes each required index once, even when bands overlap.
+#[derive(Debug, Clone)]
+pub struct VirtualAxisWindow {
+    pub count: usize,
+    pub visible: Range<usize>,
+    pub sticky: Vec<usize>,
+    pub pinned: Vec<usize>,
+    pub sizes: VirtualAxisSize,
+}
+
+impl VirtualAxisWindow {
+    fn validate(&self) -> Result<(), VirtualAdapterError> {
+        let valid = |extent: f32| extent.is_finite() && extent > 0.0;
+        let valid_band = |band: &[usize]| {
+            band.last().is_none_or(|&index| index < self.count)
+                && band.windows(2).all(|pair| pair[0] < pair[1])
+        };
+        let sizes = match &self.sizes {
+            VirtualAxisSize::Fixed(size) => valid(*size),
+            VirtualAxisSize::Estimated { estimate, measured } => {
+                valid(*estimate)
+                    && measured
+                        .iter()
+                        .all(|(&index, &size)| index < self.count && valid(size))
+            }
+        };
+        if self.visible.start > self.visible.end
+            || self.visible.end > self.count
+            || !valid_band(&self.sticky)
+            || !valid_band(&self.pinned)
+            || !sizes
+            || i64::try_from(self.count).is_err()
+        {
+            return Err(VirtualAdapterError::InvalidWindow);
+        }
+        Ok(())
+    }
+
+    pub fn size_at(&self, index: usize) -> Option<f32> {
+        (index < self.count).then(|| match &self.sizes {
+            VirtualAxisSize::Fixed(size) => *size,
+            VirtualAxisSize::Estimated { estimate, measured } => {
+                measured.get(&index).copied().unwrap_or(*estimate)
+            }
+        })
+    }
+
+    fn select(
+        &self,
+        capacity: usize,
+        frozen: usize,
+        overscan: usize,
+    ) -> Result<Vec<usize>, VirtualAdapterError> {
+        // Merge a constant number of sorted bands, stopping at the first excess occupant.
+        let mut bands = [
+            (0..frozen.min(self.count)).peekable(),
+            self.visible.clone().peekable(),
+        ];
+        let mut extra = [self.sticky.iter().peekable(), self.pinned.iter().peekable()];
+        let mut mandatory = Vec::new();
+        while let Some(index) = bands
+            .iter_mut()
+            .filter_map(|band| band.peek().copied())
+            .chain(extra.iter_mut().filter_map(|band| band.peek().map(|&&i| i)))
+            .min()
+        {
+            if mandatory.len() == capacity {
+                return Err(VirtualAdapterError::Capacity);
+            }
+            mandatory.push(index);
+            for band in &mut bands {
+                band.next_if_eq(&index);
+            }
+            for band in &mut extra {
+                band.next_if_eq(&&index);
+            }
+        }
+        if overscan == 0 || self.visible.is_empty() || mandatory.len() == capacity {
+            return Ok(mandatory);
+        }
+        let present: FxHashSet<_> = mandatory.iter().copied().collect();
+        let mut before = (self.visible.start.saturating_sub(overscan)..self.visible.start).rev();
+        let mut after = self.visible.end..self.visible.end.saturating_add(overscan).min(self.count);
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut remaining = capacity - mandatory.len();
+        while remaining > 0 {
+            let preceding = before.find(|index| !present.contains(index));
+            if let Some(index) = preceding {
+                left.push(index);
+                remaining -= 1;
+            }
+            if remaining == 0 {
+                break;
+            }
+            let following = after.find(|index| !present.contains(index));
+            if let Some(index) = following {
+                right.push(index);
+                remaining -= 1;
+            } else if preceding.is_none() {
+                break;
+            }
+        }
+        let mut overscan = left.into_iter().rev().chain(right).peekable();
+        let mut selected = Vec::with_capacity(capacity - remaining);
+        for index in mandatory {
+            while let Some(earlier) = overscan.next_if(|&earlier| earlier < index) {
+                selected.push(earlier);
+            }
+            selected.push(index);
+        }
+        selected.extend(overscan);
+        Ok(selected)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VirtualRegion {
+    Corner,
+    ColumnHeader,
+    RowHeader,
+    Body,
+}
+
+impl VirtualRegion {
+    pub(in crate::patch) fn for_axes(row_frozen: bool, column_frozen: bool) -> Self {
+        match (row_frozen, column_frozen) {
+            (true, true) => Self::Corner,
+            (true, false) => Self::ColumnHeader,
+            (false, true) => Self::RowHeader,
+            (false, false) => Self::Body,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Corner => "Corner",
+            Self::ColumnHeader => "ColumnHeader",
+            Self::RowHeader => "RowHeader",
+            Self::Body => "Body",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VirtualItemKey {
+    Row(ValueKey),
+    Cell { row: ValueKey, column: ValueKey },
+}
+
+/// The item binding for a two-dimensional window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualCell<T> {
+    pub row_key: ValueKey,
+    pub col_key: ValueKey,
+    pub row_index: i64,
+    pub col_index: i64,
+    pub region: VirtualRegion,
+    pub value: T,
+}
+
+/// Sparse row or cell values for a revision. Supply values for every required intersection and
+/// any requested overscan. A row has no column coordinate.
+#[derive(Debug, Clone)]
+pub struct VirtualWindowItem {
+    pub row: usize,
+    pub column: Option<usize>,
+    pub value: UiValue,
+    pub fields: Vec<super::VirtualFieldSource>,
+}
+
+#[derive(Debug)]
+struct WindowData {
+    rows: VirtualAxisWindow,
+    columns: Option<VirtualAxisWindow>,
+    items: FxHashMap<(usize, Option<usize>), VirtualWindowItem>,
+}
+
+/// A window-sized immutable data snapshot. Global dimensions are metadata. Off-window keys are
+/// resolved lazily by the provider's oracle and off-window values are unavailable.
+#[derive(Debug, Clone)]
+pub struct VirtualWindowSnapshot {
+    revision: VirtualRevision,
+    oracle: Arc<dyn VirtualKeyOracle>,
+    data: Arc<WindowData>,
+    geometry: Option<Arc<GridGeometry>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::patch) struct WindowBudget {
+    pub(in crate::patch) rows: usize,
+    pub(in crate::patch) columns: Option<usize>,
+    pub(in crate::patch) cells: usize,
+    pub(in crate::patch) frozen_rows: usize,
+    pub(in crate::patch) frozen_columns: usize,
+    pub(in crate::patch) overscan: usize,
+}
+
+pub(in crate::patch) struct AdmittedWindow {
+    pub(in crate::patch) rows: Vec<(usize, ValueKey)>,
+    pub(in crate::patch) columns: Option<Vec<(usize, ValueKey)>>,
+}
+
+impl VirtualWindowSnapshot {
+    pub fn new(
+        revision: VirtualRevision,
+        oracle: Arc<dyn VirtualKeyOracle>,
+        rows: VirtualAxisWindow,
+        columns: Option<VirtualAxisWindow>,
+        items: impl IntoIterator<Item = VirtualWindowItem>,
+    ) -> Result<Self, VirtualAdapterError> {
+        if revision.generation == 0 || oracle.revision() != revision {
+            return Err(VirtualAdapterError::StaleRevision);
+        }
+        rows.validate()?;
+        if let Some(columns) = &columns {
+            columns.validate()?;
+        }
+        let mut values = FxHashMap::default();
+        let mut targets = super::VirtualWriteTargets::default();
+        for mut item in items {
+            let coord = (item.row, item.column);
+            if item.row >= rows.count
+                || match (&columns, item.column) {
+                    (None, None) => false,
+                    (Some(axis), Some(index)) => index >= axis.count,
+                    _ => true,
+                }
+            {
+                return Err(VirtualAdapterError::InvalidWindow);
+            }
+            targets.admit(&item)?;
+            item.fields.sort_unstable_by(|a, b| a.field.cmp(&b.field));
+            if values.insert(coord, item).is_some() {
+                return Err(VirtualAdapterError::InvalidWindow);
+            }
+        }
+        Ok(Self {
+            revision,
+            oracle,
+            data: Arc::new(WindowData {
+                rows,
+                columns,
+                items: values,
+            }),
+            geometry: None,
+        })
+    }
+
+    /// Enables provider-positioned layout and clipping for a two-dimensional viewport.
+    /// `size` is the viewport's logical `[width, height]`. Provide each admitted non-frozen
+    /// track's start relative to the scrolling body's leading edge. Starts may be negative.
+    /// Frozen tracks start at the viewport's top and left and use this revision's axis sizes.
+    ///
+    /// Use one direct virtual loop in a matching, non-scrolling viewport. The adapter owns
+    /// root placement, size and clipping. Put independent transforms or clips on descendants.
+    /// Publish a new revision when scrolling, adjusting measurements, or resizing the viewport.
+    pub fn with_grid_geometry(
+        mut self,
+        size: [f32; 2],
+        row_offsets: impl IntoIterator<Item = (usize, f32)>,
+        column_offsets: impl IntoIterator<Item = (usize, f32)>,
+    ) -> Result<Self, VirtualAdapterError> {
+        let columns = self
+            .data
+            .columns
+            .as_ref()
+            .ok_or(VirtualAdapterError::Dimensions)?;
+        self.geometry = Some(Arc::new(GridGeometry::new(
+            [&self.data.rows, columns],
+            size,
+            row_offsets,
+            column_offsets,
+        )?));
+        Ok(self)
+    }
+
+    pub(in crate::patch) fn grid_placement(
+        &self,
+        admitted: &AdmittedWindow,
+        budget: WindowBudget,
+    ) -> Result<Option<GridPlacement>, VirtualAdapterError> {
+        self.geometry
+            .as_ref()
+            .zip(self.data.columns.as_ref())
+            .map(|(geometry, columns)| {
+                geometry.resolve([&self.data.rows, columns], admitted, budget)
+            })
+            .transpose()
+    }
+
+    pub fn revision(&self) -> VirtualRevision {
+        self.revision
+    }
+
+    pub fn axis(&self, axis: VirtualAxis) -> Option<&VirtualAxisWindow> {
+        match axis {
+            VirtualAxis::Row => Some(&self.data.rows),
+            VirtualAxis::Column => self.data.columns.as_ref(),
+        }
+    }
+
+    pub fn item(&self, row: usize, column: Option<usize>) -> Option<&VirtualWindowItem> {
+        self.data.items.get(&(row, column))
+    }
+
+    pub fn key_at(
+        &self,
+        axis: VirtualAxis,
+        index: usize,
+    ) -> Result<Option<ValueKey>, VirtualAdapterError> {
+        self.check_revision()?;
+        if self.axis(axis).is_none_or(|data| index >= data.count) {
+            return Ok(None);
+        }
+        let key = self.oracle.key_at(self.revision, axis, index)?;
+        self.check_revision()?;
+        let key = key
+            .filter(stable_key)
+            .ok_or(VirtualAdapterError::InvalidKey)?;
+        let reverse = self.oracle.index_of(self.revision, axis, &key)?;
+        self.check_revision()?;
+        if reverse != Some(index) {
+            return Err(VirtualAdapterError::InvalidKey);
+        }
+        Ok(Some(key))
+    }
+
+    pub fn index_of(
+        &self,
+        axis: VirtualAxis,
+        key: &ValueKey,
+    ) -> Result<Option<usize>, VirtualAdapterError> {
+        self.check_revision()?;
+        if self.axis(axis).is_none() {
+            return Ok(None);
+        }
+        if !stable_key(key) {
+            return Err(VirtualAdapterError::InvalidKey);
+        }
+        let index = self.oracle.index_of(self.revision, axis, key)?;
+        self.check_revision()?;
+        if let Some(index) = index
+            && self.key_at(axis, index)?.as_ref() != Some(key)
+        {
+            return Err(VirtualAdapterError::InvalidKey);
+        }
+        Ok(index)
+    }
+
+    /// Resolves a business key to `(row, column)` in this revision, including off-window items.
+    /// A row key belongs to a one-dimensional snapshot and resolves without a column.
+    pub fn item_indices(
+        &self,
+        key: &VirtualItemKey,
+    ) -> Result<Option<(usize, Option<usize>)>, VirtualAdapterError> {
+        let (row_key, column_key) = match key {
+            VirtualItemKey::Row(row) => (row, None),
+            VirtualItemKey::Cell { row, column } => (row, Some(column)),
+        };
+        if column_key.is_some() != self.data.columns.is_some() {
+            return Err(VirtualAdapterError::Dimensions);
+        }
+        let Some(row) = self.index_of(VirtualAxis::Row, row_key)? else {
+            return Ok(None);
+        };
+        let column = if let Some(key) = column_key {
+            let Some(column) = self.index_of(VirtualAxis::Column, key)? else {
+                return Ok(None);
+            };
+            Some(column)
+        } else {
+            None
+        };
+        Ok(Some((row, column)))
+    }
+
+    /// Restores an anchor using only the keys captured by the caller in the prior window.
+    /// Supply following neighbors nearest first, then preceding neighbors nearest first.
+    /// A surviving neighbor uses its leading edge as the new anchor.
+    pub fn resolve_reading_anchor(
+        &self,
+        axis: VirtualAxis,
+        anchor: &VirtualReadingAnchor,
+        neighbors: &[ValueKey],
+    ) -> Result<Option<(usize, VirtualReadingAnchor)>, VirtualAdapterError> {
+        if !anchor.within_item_offset.is_finite() || anchor.within_item_offset < 0.0 {
+            return Err(VirtualAdapterError::InvalidWindow);
+        }
+        for (key, offset) in std::iter::once((&anchor.key, anchor.within_item_offset))
+            .chain(neighbors.iter().map(|key| (key, 0.0)))
+        {
+            if let Some(index) = self.index_of(axis, key)? {
+                let extent = self.axis(axis).and_then(|axis| axis.size_at(index));
+                let extent = extent.ok_or(VirtualAdapterError::InvalidWindow)?;
+                return Ok(Some((
+                    index,
+                    VirtualReadingAnchor {
+                        key: key.clone(),
+                        within_item_offset: offset.min(extent),
+                    },
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(in crate::patch) fn check_revision(&self) -> Result<(), VirtualAdapterError> {
+        if self.oracle.revision() == self.revision {
+            Ok(())
+        } else {
+            Err(VirtualAdapterError::StaleRevision)
+        }
+    }
+
+    pub(in crate::patch) fn admit(
+        &self,
+        budget: WindowBudget,
+    ) -> Result<AdmittedWindow, VirtualAdapterError> {
+        self.check_revision()?;
+        let rows = self
+            .data
+            .rows
+            .select(budget.rows, budget.frozen_rows, budget.overscan)?;
+        let columns = match (&self.data.columns, budget.columns) {
+            (None, None) => None,
+            (Some(axis), Some(capacity)) => {
+                Some(axis.select(capacity, budget.frozen_columns, budget.overscan)?)
+            }
+            _ => return Err(VirtualAdapterError::Dimensions),
+        };
+        let count = rows.len().checked_mul(columns.as_ref().map_or(1, Vec::len));
+        if count.is_none_or(|count| count > budget.cells) {
+            return Err(VirtualAdapterError::Capacity);
+        }
+        let keys = |axis, indices: Vec<usize>| {
+            let mut seen = FxHashSet::default();
+            indices
+                .into_iter()
+                .map(|index| {
+                    let key = self
+                        .key_at(axis, index)?
+                        .ok_or(VirtualAdapterError::InvalidKey)?;
+                    if !seen.insert(key.clone()) {
+                        return Err(VirtualAdapterError::InvalidKey);
+                    }
+                    Ok((index, key))
+                })
+                .collect::<Result<_, _>>()
+        };
+        let rows: Vec<_> = keys(VirtualAxis::Row, rows)?;
+        let columns = columns
+            .map(|indices| keys(VirtualAxis::Column, indices))
+            .transpose()?;
+        for &(row, _) in &rows {
+            match &columns {
+                None if self.item(row, None).is_none() => {
+                    return Err(VirtualAdapterError::MissingItem);
+                }
+                Some(columns)
+                    if columns
+                        .iter()
+                        .any(|&(column, _)| self.item(row, Some(column)).is_none()) =>
+                {
+                    return Err(VirtualAdapterError::MissingItem);
+                }
+                _ => {}
+            }
+        }
+        self.check_revision()?;
+        Ok(AdmittedWindow { rows, columns })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct FormulaOracle {
+        revision: AtomicU64,
+        calls: AtomicUsize,
+    }
+
+    impl VirtualKeyOracle for FormulaOracle {
+        fn revision(&self) -> VirtualRevision {
+            VirtualRevision {
+                generation: 1,
+                revision: self.revision.load(Relaxed),
+            }
+        }
+
+        fn key_at(
+            &self,
+            _: VirtualRevision,
+            _: VirtualAxis,
+            index: usize,
+        ) -> Result<Option<ValueKey>, VirtualAdapterError> {
+            self.calls.fetch_add(1, Relaxed);
+            Ok(Some(ValueKey::U64(index as u64)))
+        }
+
+        fn index_of(
+            &self,
+            _: VirtualRevision,
+            _: VirtualAxis,
+            key: &ValueKey,
+        ) -> Result<Option<usize>, VirtualAdapterError> {
+            self.calls.fetch_add(1, Relaxed);
+            Ok(match key {
+                ValueKey::U64(index) if *index < 100_000_000 => usize::try_from(*index).ok(),
+                _ => None,
+            })
+        }
+    }
+
+    #[test]
+    fn admission_and_reveal_query_only_the_requested_keys() {
+        let oracle = Arc::new(FormulaOracle {
+            revision: 7.into(),
+            calls: 0.into(),
+        });
+        let axis = VirtualAxisWindow {
+            count: 100_000_000,
+            visible: 60..62,
+            sticky: vec![0, 60],
+            pinned: vec![500],
+            sizes: VirtualAxisSize::Estimated {
+                estimate: 18.0,
+                measured: [(60, 24.0)].into_iter().collect(),
+            },
+        };
+        let snapshot = VirtualWindowSnapshot::new(
+            oracle.revision(),
+            oracle.clone(),
+            axis,
+            None,
+            [0, 59, 60, 61, 500].map(|row| VirtualWindowItem {
+                row,
+                column: None,
+                value: UiValue::Null,
+                fields: vec![],
+            }),
+        )
+        .unwrap();
+        let budget = WindowBudget {
+            rows: 5,
+            columns: None,
+            cells: 5,
+            frozen_rows: 0,
+            frozen_columns: 0,
+            overscan: 20,
+        };
+        assert_eq!(oracle.calls.load(Relaxed), 0);
+        assert!(matches!(
+            snapshot.admit(WindowBudget { rows: 3, ..budget }),
+            Err(VirtualAdapterError::Capacity)
+        ));
+        assert_eq!(oracle.calls.load(Relaxed), 0);
+        let window = snapshot.admit(budget).unwrap();
+        assert_eq!(
+            window
+                .rows
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+            [0, 59, 60, 61, 500]
+        );
+        assert_eq!(oracle.calls.load(Relaxed), 10);
+        assert_eq!(
+            snapshot.axis(VirtualAxis::Row).unwrap().size_at(60),
+            Some(24.0)
+        );
+        assert_eq!(
+            snapshot.axis(VirtualAxis::Row).unwrap().size_at(999),
+            Some(18.0)
+        );
+        assert_eq!(
+            snapshot
+                .item_indices(&VirtualItemKey::Row(ValueKey::U64(90_000_000)))
+                .unwrap(),
+            Some((90_000_000, None))
+        );
+        assert_eq!(oracle.calls.load(Relaxed), 13);
+        let anchor = VirtualReadingAnchor {
+            key: ValueKey::U64(60),
+            within_item_offset: 21.0,
+        };
+        assert_eq!(
+            snapshot
+                .resolve_reading_anchor(VirtualAxis::Row, &anchor, &[])
+                .unwrap(),
+            Some((60, anchor.clone())),
+        );
+        let missing = VirtualReadingAnchor {
+            key: ValueKey::U64(100_000_000),
+            ..anchor
+        };
+        assert_eq!(
+            snapshot
+                .resolve_reading_anchor(
+                    VirtualAxis::Row,
+                    &missing,
+                    &[ValueKey::U64(61), ValueKey::U64(59)]
+                )
+                .unwrap(),
+            Some((
+                61,
+                VirtualReadingAnchor {
+                    key: ValueKey::U64(61),
+                    within_item_offset: 0.0
+                }
+            )),
+        );
+        let calls = oracle.calls.load(Relaxed);
+        oracle.revision.store(8, Relaxed);
+        assert!(matches!(
+            snapshot.key_at(VirtualAxis::Row, 60),
+            Err(VirtualAdapterError::StaleRevision)
+        ));
+        assert!(matches!(
+            snapshot.admit(budget),
+            Err(VirtualAdapterError::StaleRevision)
+        ));
+        assert_eq!(oracle.calls.load(Relaxed), calls);
+    }
+}

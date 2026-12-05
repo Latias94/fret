@@ -1,43 +1,64 @@
-import "@fret-ui/icons/index.fret" as=icons
+@fret(1)
 
-layer "studio-components" {
-    export style ".studio-icon-button" {
-        width $density.row
-        height $density.row
-        flex-shrink 0
-        align-items center
-        justify-content center
-        radius $radius.sm
-        border-width 1
-        border-color "{with_alpha($border.default, 0)}"
-        cursor pointer
-        transition bg "80ms" ease-out
-        transition border-color "80ms" ease-out
+import "@fret-ui/icons/index.fret" as icons
+layer components {
+    export style (.studio-icon-button) {
+        width: $(density.row)
+        height: $(density.row)
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
+        radius: $(radius.sm)
+        border-width: 1
+        border-color: with_alpha($(border.default), 0)
+        cursor: "pointer"
+        @transition(bg, 80.0ms, "ease-out")
+        @transition(border-color, 80.0ms, "ease-out")
     }
-    export style ".studio-icon-button:hover" { bg $surface.hover; border-color $border.strong; }
-    export style ".studio-icon-button:active" {
-        bg $surface.pressed
-        border-color $border.strong
-        transition bg "0ms" linear
-        transition border-color "0ms" linear
+    export style (.studio-icon-button:hover) {
+        bg: $(surface.hover)
+        border-color: $(border.strong)
     }
-    export style ".studio-icon-button:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    export style ".studio-icon-button:disabled" { bg $surface.panel; border-color "{with_alpha($border.default, 0)}"; cursor auto; }
+    export style (.studio-icon-button:active) {
+        bg: $(surface.pressed)
+        border-color: $(border.strong)
+        @transition(bg, 0.0ms, "linear")
+        @transition(border-color, 0.0ms, "linear")
+    }
+    export style (.studio-icon-button:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
+    }
+    export style (.studio-icon-button:disabled) {
+        bg: $(surface.panel)
+        border-color: with_alpha($(border.default), 0)
+        cursor: "auto"
+    }
 }
-
-export template "IconButton" {
-    param label
-    param icon
-    param on_click #null
-    param action_arg #null
-    param disabled: bool = #false
-    param part button
-
-    base_button id=icon-button-control part="{part}" {
-        box id=icon-button part=trigger class=studio-icon-button aria-label="{label}" tooltip="{label}" \
-            on-press="{on_click}" arg="{action_arg}" disabled="{disabled}" ...rest {
-            slot default id=slot-icon {
-                use "icons::Icon" path="{icon}" part=icon color="{disabled ? $text.disabled : $text.secondary}" pointer-filter=ignore-tree
+export template IconButton {
+    param label: String
+    param icon: String
+    event activate()
+    param disabled: Bool = false
+    param part: String = "button"
+    forward root: Props<Layout, Paint, A11y>
+    base_button &icon_button_control @part(name: part) {
+        key: "icon_button_control"
+        box &icon_button @part(trigger) export @part(trigger) ...root {
+            key: "icon_button"
+            class: "studio-icon-button"
+            aria-label: label
+            tooltip: label
+            on press => emit self::activate()
+            disabled: disabled
+            slot default {
+                icons::Icon(
+                    path: icon,
+                    color: disabled ? $(text.disabled) : $(text.secondary),
+                ) {
+                    root { pointer-filter: "ignore-tree" }
+                }
             }
         }
     }

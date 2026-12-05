@@ -20,10 +20,18 @@ use fret_test::{Finder, FretTester, check_a11y_invariants};
 use curve_editor::CurveEditor;
 use support::{DRAG_NUMBER_TAG, DragNumber, center, key, number_edits};
 
-const NUMBER_SOURCE: &str = r#"
+const NUMBER_SOURCE: &str = r#"@fret(1)
+
 template Main {
-    box id=panel width=120 height=72 flex-direction=column {
-        external_drag_number id="exposure" caption="Exposure" width=100 height=28
+    box &panel {
+        width: 120px
+        height: 72px
+        flex-direction: "column"
+        external_drag_number &exposure {
+            caption: "Exposure"
+            width: 100px
+            height: 28px
+        }
     }
 }
 "#;
@@ -320,9 +328,9 @@ fn keyed_custom_tag_reload_keeps_the_active_scrub_and_ime_draft() {
     let changed = NUMBER_SOURCE
         .replace(
             "        external_drag_number",
-            "        text \"Added\" height=16\n        external_drag_number",
+            "        text(\"Added\") { height: 16px }\n        external_drag_number",
         )
-        .replace("caption=\"Exposure\"", "caption=\"Gain\"");
+        .replace("caption: \"Exposure\"", "caption: \"Gain\"");
     ui.reload(parse_blueprint(&changed).unwrap()).unwrap();
     let delta = sync_number(&mut ui, &mut number);
     assert!(delta.props_changed.contains(&anchor));
@@ -402,7 +410,7 @@ fn keyed_custom_tag_reload_keeps_the_active_scrub_and_ime_draft() {
 
 #[test]
 fn ordinal_reuse_does_not_migrate_the_external_edit_session() {
-    let source = NUMBER_SOURCE.replace(" id=\"exposure\"", "");
+    let source = NUMBER_SOURCE.replace(" &exposure", "");
     let (mut ui, mut number, path) = number_fixture(&source);
     let field = number.field();
     let anchor = ui.tree.parent(field).unwrap();
@@ -445,14 +453,27 @@ fn ordinal_reuse_does_not_migrate_the_external_edit_session() {
 }
 
 fn curve_fixture(material: MaterialId) -> (FretTester, CurveEditor) {
-    let source = r#"
-        template Main {
-            box width=120 height=96 flex-direction=column {
-                host_slot id="curve" width=96 height=64
-                button id="peer" label="Peer" width=96 height=24
-            }
+    let source = r#"@fret(1)
+
+template Main {
+    box {
+        width: 120px
+        height: 96px
+        flex-direction: "column"
+        host_slot &curve {
+            key: "curve"
+            width: 96px
+            height: 64px
         }
-    "#;
+        button &peer {
+            key: "peer"
+            label: "Peer"
+            width: 96px
+            height: 24px
+        }
+    }
+}
+"#;
     let mut ui =
         FretTester::mount(parse_blueprint(source).unwrap(), "Main", (120.0, 96.0), &[]).unwrap();
     let slot = ui.mounted().unwrap().host_slot("curve").unwrap();

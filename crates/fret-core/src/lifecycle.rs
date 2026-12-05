@@ -111,7 +111,15 @@ impl UiTree {
                     self.retire_node_input(root);
                 } else if matches!(transition, Transition::ModalOpened { .. }) {
                     self.cancel_unavailable_input();
-                    if let Some(surface) = self.layers.surface(root) {
+                    if let Some(panel) = self.portal_modal_panel(root) {
+                        self.clear_hovers(Some(panel));
+                        self.break_click_sequence_in(panel);
+                        if let Some(surface) = self.layer_surface(root) {
+                            self.stop_blocked_scroll(surface);
+                        }
+                    } else if let Some(mount) = self.layer_mount(root) {
+                        self.break_click_sequence_in(mount);
+                    } else if let Some(surface) = self.layers.surface(root) {
                         self.break_click_sequence_in(surface);
                         self.stop_blocked_scroll(surface);
                         self.cancel_tooltip(surface);

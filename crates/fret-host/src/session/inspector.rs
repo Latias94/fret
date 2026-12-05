@@ -349,12 +349,29 @@ mod tests {
         assert!(store.set(path, 20.0.into()));
         let mount = parse_blueprint(
             r#"
-            extern amount f64
+            @fret(1)
+
+            extern amount: Number = "amount"
             template Scrubber {
-                box width=120 height=32 {
-                    drag_number id=number bind:value="{amount}" min=0 max=100 width=120 height=32 {
-                        box id=handle part=handle width=60 height=32
-                        text_input part=input width=60 height=32
+                box {
+                    width: 120px
+                    height: 32px
+                    drag_number &number {
+                        key: "number"
+                        value <=> amount
+                        min: 0
+                        max: 100
+                        width: 120px
+                        height: 32px
+                        box &handle @part(handle) {
+                            key: "handle"
+                            width: 60px
+                            height: 32px
+                        }
+                        text_input @part(input) {
+                            width: 60px
+                            height: 32px
+                        }
                     }
                 }
             }
@@ -454,7 +471,7 @@ mod tests {
             .unwrap();
         let reset = ui
             .tree
-            .find_by_key(ui.inspector.tools.root().unwrap(), "reset-state")
+            .find_by_key(ui.inspector.tools.root().unwrap(), "reset_state")
             .unwrap();
         assert_eq!(
             ui.controls.state(control).unwrap().edit_key().unwrap().tx,

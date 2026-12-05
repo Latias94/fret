@@ -4,7 +4,7 @@ use fret_core::{
 };
 use fret_data::{
     DataStore, UiValue, ValueKind,
-    patch::{CascadePropertyTrace, MountedBlueprint},
+    patch::{CascadePropertyTrace, CascadeTier, MountedBlueprint},
     store::{InspectedValue, InspectionWriteError, PathInspection},
 };
 use fret_render::{Color, TextureId};
@@ -12,7 +12,7 @@ use smol_str::SmolStr;
 use std::iter::successors;
 
 use crate::{
-    ActionKind, EventFilter, EventRecord, EventTap, EventTrace, FrameCounters, Invalidation,
+    ActionKind, EventRecord, EventTrace, FrameCounters, InputDiagnostic, Invalidation, LayoutBlame,
     PerfHistory, Session,
     elements::{ElementRow, node_label},
     skin::{count, list, object},
@@ -160,7 +160,6 @@ fn cascade_property(store: &DataStore, trace: CascadePropertyTrace) -> UiValue {
                     .into_iter()
                     .enumerate()
                     .map(|(index, declaration)| {
-                        let (ids, classes, tags) = declaration.specificity;
                         object([
                             ("id", count(index)),
                             ("property", declaration.property.into()),
@@ -173,8 +172,12 @@ fn cascade_property(store: &DataStore, trace: CascadePropertyTrace) -> UiValue {
                                 declaration.layer.map_or(UiValue::Null, UiValue::from),
                             ),
                             (
-                                "specificity",
-                                list([count(ids), count(classes), count(tags)]),
+                                "tier",
+                                match declaration.tier {
+                                    Some(CascadeTier::Base) => "base".into(),
+                                    Some(CascadeTier::Refined) => "refined".into(),
+                                    None => UiValue::Null,
+                                },
                             ),
                             (
                                 "source",
@@ -204,7 +207,9 @@ fn cascade_property(store: &DataStore, trace: CascadePropertyTrace) -> UiValue {
     ])
 }
 
-pub(crate) fn events(tap: &EventTap, filter: EventFilter, store: &DataStore) -> UiValue {
+pub(crate) fn events(session: &Session, tree: &UiTree, store: &DataStore) -> UiValue {
+    let tap = &session.events;
+    let filter = session.event_filter;
     object([
         (
             "rows",
@@ -213,6 +218,21 @@ pub(crate) fn events(tap: &EventTap, filter: EventFilter, store: &DataStore) -> 
         ("paused", tap.is_paused().into()),
         ("filter", filter.name().into()),
         ("dropped", count(tap.dropped())),
+        (
+            "input_trace",
+            list(
+                session
+                    .input_trace
+                    .diagnostics(tree)
+                    .map(InputDiagnostic::model),
+            ),
+        ),
+        (
+            "layout_blame",
+            session
+                .layout_blame(tree)
+                .map_or(UiValue::Null, LayoutBlame::model),
+        ),
     ])
 }
 
@@ -716,7 +736,7 @@ pub(crate) fn payload_path(payload: Option<&UiValue>) -> Option<PathId> {
 
 fn parse_draft(kind: Option<ValueKind>, text: &str) -> Option<UiValue> {
     let trimmed = text.trim();
-    if kind != Some(ValueKind::Str) && matches!(trimmed, "null" | "#null") {
+    if kind != Some(ValueKind::Str) && trimmed == "null" {
         return Some(UiValue::Null);
     }
     Some(match kind {

@@ -1,25 +1,19 @@
 use super::*;
-const LAYERS: &[&str] = &["reset", "base", "components", "overrides", "unlayered"];
+
 impl Parser<'_> {
-    pub(super) fn module(&mut self) {
+    pub(super) fn module(&mut self, header_end: u32) {
         self.newlines();
-        self.node(K::FretHeader, |p| {
-            if p.kind() != K::At || p.next() != K::Ident || p.text(p.peek(1)) != "fret" {
-                p.missing(D::MissingHeader, "expected @fret(1)");
-                return;
-            }
-            p.bump();
-            if !p.adjacent() {
-                p.error(D::MissingHeader, "expected contiguous @fret");
-            }
-            p.expect_word("fret");
-            p.delimited(K::LParen, K::RParen, |p| {
-                if p.numeric(Num::Uint) != "1" {
-                    p.error(D::MissingHeader, "unsupported grammar revision");
-                }
-            });
-            p.leaf_end();
-        });
+        let mark = self.mark();
+        while self
+            .tokens
+            .front()
+            .is_some_and(|t| t.range.start < header_end)
+        {
+            let token = self.tokens.pop_front().unwrap();
+            self.previous = token.range.end;
+            self.push(token);
+        }
+        self.finish(mark, K::FretHeader);
         self.newlines();
         while self.kind() != K::Eof {
             let before = self.tokens.len();
@@ -28,308 +22,310 @@ impl Parser<'_> {
             self.newlines();
         }
     }
+
     pub(super) fn top(&mut self) {
-        let m = self.mark();
+        let mark = self.mark();
         let exported = self.eat_word("export");
         let kind = match self.word() {
+            "import" => K::Import,
+            "enum" => K::Enum,
+            "struct" => K::Struct,
             "template" => K::Template,
             "theme" => K::Theme,
             "style" => K::SharedStyle,
-            "recipe" => K::Recipe,
             "keyframes" => K::Keyframes,
-            _ => K::ErrorNode,
-        };
-        if kind != K::ErrorNode {
-            self.exportable(kind);
-            if exported {
-                // Keep export inside the declaration.
-                let Some(GreenElement::Node(n)) = self.children.pop() else {
-                    return;
-                };
-                self.children.extend_from_slice(n.children());
-                self.finish(m, kind);
+            _ if exported => {
+                self.error(D::UnexpectedToken, "expected exportable declaration");
+                self.recover_line();
+                self.finish(mark, K::ErrorNode);
+                return;
             }
-            return;
-        }
-        if exported {
-            self.missing(D::UnexpectedToken, "expected exportable declaration");
-            self.recover_line();
-            self.finish(m, K::ErrorNode);
-            return;
-        }
-        match self.word() {
-            "import" => self.import(),
-            "extern" | "state" | "computed" => self.value_declaration(),
-            "action" => self.action(),
-            "layer" => self.layer(),
-            "keymap" => self.keymap(),
+            "extern" => K::Extern,
+            "state" => K::State,
+            "computed" => K::Computed,
+            "action" => K::Action,
+            "layer" => K::LayerBlock,
+            "keymap" => K::Keymap,
             _ if self.kind() == K::At => {
-                self.directive("module", true);
+                self.directive(Owner::Module, true);
+                return;
             }
             _ => {
                 self.error(D::UnexpectedToken, "expected module item");
                 self.recover_line();
+                return;
             }
-        }
-    }
-    fn exportable(&mut self, kind: K) {
-        match kind {
-            K::Template => self.node(kind, |p| {
+        };
+        self.node_from(mark, kind, |p| match kind {
+            K::Import => p.import(),
+            K::Enum => p.enum_decl(),
+            K::Struct => p.struct_decl(),
+            K::Template => {
                 p.bump();
-                p.name();
-                p.attachments("template");
-                p.block(|p| p.body_item("template"));
+                p.type_decl_name();
+                p.attachments(Owner::Template);
+                p.block(|p| p.body_item(Owner::Template));
                 p.block_end();
-            }),
-            K::Theme => self.node(kind, |p| {
+            }
+            K::Theme => {
                 p.bump();
                 p.ident(value);
-                p.attachments("theme");
+                p.attachments(Owner::Theme);
                 p.block(Self::theme_item);
                 p.block_end();
-            }),
-            K::SharedStyle => self.style(true),
-            K::Recipe => self.recipe(),
-            K::Keyframes => self.keyframes(),
-            _ => {}
-        }
-    }
-    fn import(&mut self) {
-        self.node(K::Import, |p| {
-            p.bump();
-            p.string();
-            if p.eat_word("as") {
-                p.ident(value);
             }
-            p.leaf_end();
+            K::SharedStyle => p.style(true),
+            K::Keyframes => p.keyframes(),
+            K::LayerBlock => p.layer(),
+            K::Keymap => p.keymap(),
+            K::Action => p.action(),
+            _ => p.value_declaration(kind),
         });
     }
+
+    fn import(&mut self) {
+        self.bump();
+        self.string();
+        if self.eat_word("as") {
+            self.ident(bindable);
+        }
+        self.leaf_end();
+    }
+
+    fn type_decl_name(&mut self) {
+        self.node(K::Name, |p| {
+            p.ident(type_name);
+        });
+    }
+
+    fn enum_decl(&mut self) {
+        self.bump();
+        self.type_decl_name();
+        self.args(K::LBrace, K::RBrace, false, |p| {
+            p.node(K::EnumCase, |p| {
+                p.ident(id);
+                if p.kind() == K::LParen {
+                    p.delimited(K::LParen, K::RParen, Self::type_expr);
+                }
+            });
+        });
+        self.block_end();
+    }
+
+    fn struct_decl(&mut self) {
+        self.bump();
+        self.type_decl_name();
+        self.block(|p| {
+            p.node(K::Field, |p| {
+                p.ident(value);
+                p.expect(K::Colon);
+                p.type_expr();
+                if p.eat(K::Eq) {
+                    p.expr(1);
+                }
+                if !p.eat(K::Comma) {
+                    p.leaf_end();
+                }
+            });
+        });
+        self.block_end();
+    }
+
     fn theme_item(&mut self) {
         match self.word() {
-            "import" => self.import(),
-            "layer" => self.layer(),
+            "import" => self.node(K::Import, Self::import),
+            "layer" => self.node(K::LayerBlock, Self::layer),
             _ if self.kind() == K::At => {
-                self.directive("theme", true);
+                self.directive(Owner::Theme, true);
             }
-            _ => self.style_or_recipe(),
+            _ => self.sheet_item(),
         }
     }
-    fn style_or_recipe(&mut self) {
-        let m = self.mark();
-        let export = self.eat_word("export");
-        let kind = if self.at("style") {
-            self.style(true);
-            K::SharedStyle
-        } else if self.at("recipe") {
-            self.recipe();
-            K::Recipe
+
+    fn sheet_item(&mut self) {
+        let mark = self.mark();
+        self.eat_word("export");
+        if self.at("style") {
+            self.node_from(mark, K::SharedStyle, |p| p.style(true));
         } else {
-            self.error(D::UnexpectedToken, "expected style or recipe");
+            self.error(D::UnexpectedToken, "expected style declaration");
             self.recover_line();
-            K::ErrorNode
-        };
-        if export
-            && kind != K::ErrorNode
-            && let Some(GreenElement::Node(n)) = self.children.pop()
-        {
-            self.children.extend_from_slice(n.children());
-            self.finish(m, kind);
+            self.finish(mark, K::ErrorNode);
         }
     }
+
     fn layer(&mut self) {
-        self.node(K::LayerBlock, |p| {
-            p.bump();
-            p.choice(LAYERS);
-            p.block(Self::style_or_recipe);
-            p.block_end();
-        });
+        self.bump();
+        self.choice(LAYERS);
+        self.block(Self::sheet_item);
+        self.block_end();
     }
+
     fn style(&mut self, shared: bool) {
-        self.node(
-            if shared {
-                K::SharedStyle
-            } else {
-                K::InlineStyle
-            },
-            |p| {
-                p.bump();
-                if p.eat_word("layer") {
-                    p.choice(LAYERS);
-                }
-                if shared || p.kind() == K::LParen {
-                    p.args(K::LParen, K::RParen, false, |p| p.selector(false));
-                }
-                p.attachments("style");
+        self.bump();
+        if self.eat_word("layer") {
+            self.choice(LAYERS);
+        }
+        if shared || self.kind() == K::LParen {
+            self.args(K::LParen, K::RParen, false, |p| p.selector(false));
+        }
+        self.attachments(Owner::Style);
+        self.block(Self::style_item);
+        self.block_end();
+    }
+
+    fn style_item(&mut self) {
+        match self.kind() {
+            K::At => {
+                self.directive(Owner::Style, true);
+            }
+            K::Dot | K::Colon | K::LBracket => self.node(K::NestedStyle, |p| {
+                p.node(K::PredRun, |p| p.predicates(false, true));
                 p.block(Self::style_item);
                 p.block_end();
-            },
-        );
-    }
-    pub(super) fn style_item(&mut self) {
-        if self.kind() == K::At {
-            self.directive("style", true);
-        } else {
-            self.property();
+            }),
+            _ => self.property(),
         }
     }
-    fn recipe(&mut self) {
-        self.node(K::Recipe, |p| {
-            p.bump();
-            p.ident(type_name);
-            if p.eat_word("layer") {
-                p.choice(LAYERS);
-            }
-            p.args(K::LParen, K::RParen, false, |p| {
-                p.node(K::RecipeAxis, |p| {
-                    p.key();
-                    p.expect(K::Colon);
-                    p.args(K::LBracket, K::RBracket, false, |p| {
-                        p.string();
-                    });
-                })
-            });
-            p.attachments("recipe");
-            p.block(|p| {
-                p.node(K::RecipeCase, |p| {
-                    p.delimited(K::LParen, K::RParen, |p| {
-                        if matches!(p.kind(), K::String | K::Raw) {
-                            p.string();
-                        } else {
-                            p.list(K::RParen, true, |p| {
-                                p.node(K::AxisTest, |p| {
-                                    p.key();
-                                    p.expect(K::Colon);
-                                    p.string();
-                                })
-                            });
-                        }
-                    });
-                    p.attachments("case");
-                    p.block(|p| {
-                        if p.at("style") {
-                            p.style(true);
-                        } else {
-                            p.error(D::UnexpectedToken, "expected style");
-                            p.recover_line();
-                        }
-                    });
-                    p.block_end();
-                })
-            });
-            p.block_end();
-        });
-    }
-    fn keyframes(&mut self) {
-        self.node(K::Keyframes, |p| {
-            p.bump();
-            p.ident(value);
-            p.attachments("keyframes");
-            p.block(|p| {
-                p.node(K::Frame, |p| {
-                    if !p.eat_word("from") && !p.eat_word("to") {
-                        p.numeric(Num::Unit);
-                    }
-                    p.block(|p| {
-                        if p.at("emit") && !p.property_head() {
-                            p.operation();
-                            p.leaf_end();
-                        } else {
-                            p.style_item();
-                        }
-                    });
-                    p.block_end();
-                })
-            });
-            p.block_end();
-        });
-    }
+
     fn keymap(&mut self) {
-        self.node(K::Keymap, |p| {
-            p.bump();
-            if p.kind() == K::Ident && type_name(p.word()) {
-                p.ident(type_name);
-            }
-            p.attachments("keymap");
-            p.block(|p| {
-                p.directive("keymap", true);
-            });
-            p.block_end();
+        self.bump();
+        if self.kind() == K::Ident && type_name(self.word()) {
+            self.ident(type_name);
+        }
+        self.attachments(Owner::Keymap);
+        self.block(|p| {
+            p.directive(Owner::Keymap, true);
         });
+        self.block_end();
     }
+
     pub(super) fn type_expr(&mut self) {
         self.node(K::TypeExpr, |p| {
-            p.name();
-            if p.kind() == K::Lt {
-                p.type_arguments(|p| {
-                    if matches!(p.kind(), K::String | K::Raw) {
-                        p.string();
-                    } else {
-                        p.type_expr();
-                    }
-                });
+            if matches!(p.kind(), K::String | K::Raw) {
+                p.string();
+                while p.eat(K::Pipe) {
+                    p.string();
+                }
+            } else {
+                p.name();
+                if p.kind() == K::Lt {
+                    p.type_arguments(Self::type_expr);
+                }
             }
             p.eat(K::Question);
         });
     }
-    fn value_declaration(&mut self) {
-        let head = self.word();
-        let kind = match head {
-            "param" => K::Param,
-            "extern" => K::Extern,
-            "state" => K::State,
-            _ => K::Computed,
-        };
-        self.node(kind, |p| {
-            p.bump();
-            if head == "param" && p.eat(K::Ellipsis) {
-                p.ident(value);
-                p.expect(K::Colon);
-                p.expect_word("Props");
-            } else {
-                p.ident(value);
-                p.expect(K::Colon);
-                p.type_expr();
-                if matches!(head, "state" | "computed") {
-                    p.expect(K::Eq);
-                    p.expr(1);
-                } else if head == "param" && p.eat(K::Eq) {
-                    p.expr(1);
+
+    fn mode_modifier(&mut self) {
+        if self.eat_word("inout") {
+            self.eat(K::Bang);
+            while self.at("inout") {
+                self.error(D::DuplicateModifier, "duplicate declaration modifier");
+                self.bump();
+                self.eat(K::Bang);
+            }
+        }
+    }
+
+    fn extern_modifiers(&mut self) {
+        let mut seen = 0;
+        while matches!(self.word(), "readonly" | "secret") {
+            let flag = if self.at("readonly") { 1 } else { 2 };
+            if seen & flag != 0 {
+                self.error(D::DuplicateModifier, "duplicate declaration modifier");
+            } else if flag == 1 && seen & 2 != 0 {
+                self.error(D::UnexpectedToken, "readonly must precede secret");
+            }
+            seen |= flag;
+            self.bump();
+        }
+    }
+
+    fn value_declaration(&mut self, kind: K) {
+        self.bump();
+        match kind {
+            K::Extern => self.extern_modifiers(),
+            K::Param => self.mode_modifier(),
+            _ => {}
+        }
+        self.ident(bindable);
+        if kind != K::Let || self.kind() == K::Colon {
+            self.expect(K::Colon);
+            self.type_expr();
+        }
+        match kind {
+            K::Extern => {
+                if self.eat(K::Eq) {
+                    self.string();
                 }
-                if head != "computed" {
-                    p.attachments(head);
+                self.attachments(Owner::Extern);
+            }
+            K::Param => {
+                if self.eat(K::Eq) {
+                    self.expr(1);
                 }
             }
-            p.leaf_end();
-        });
-    }
-    fn action(&mut self) {
-        self.node(K::Action, |p| {
-            p.bump();
-            p.ident(value);
-            p.delimited(K::LParen, K::RParen, |p| {
-                if p.kind() != K::RParen {
-                    p.type_expr();
+            _ => {
+                self.expect(K::Eq);
+                self.expr(1);
+                if kind == K::State {
+                    self.attachments(Owner::State);
                 }
-            });
-            p.attachments("action");
-            p.leaf_end();
+            }
+        }
+        self.leaf_end();
+    }
+
+    fn action(&mut self) {
+        self.bump();
+        self.ident(bindable);
+        self.optional_payload_type();
+        if self.eat(K::Eq) {
+            self.string();
+        }
+        self.attachments(Owner::Action);
+        self.leaf_end();
+    }
+
+    fn optional_payload_type(&mut self) {
+        self.delimited(K::LParen, K::RParen, |p| {
+            if p.kind() != K::RParen {
+                p.type_expr();
+            }
         });
     }
-    fn property_head(&self) -> bool {
-        matches!(self.next(), K::Colon | K::Bind)
-            || (self.next() == K::Minus && self.adjacent_next())
+
+    fn event(&mut self) {
+        self.bump();
+        self.ident(bindable);
+        self.optional_payload_type();
+        self.leaf_end();
     }
-    pub(super) fn body_item(&mut self, owner: &str) {
+
+    fn forward(&mut self) {
+        self.bump();
+        self.expect_word("root");
+        self.expect(K::Colon);
+        self.expect_word("Props");
+        if self.kind() == K::Lt {
+            self.type_arguments(|p| {
+                p.ident(type_name);
+            });
+        } else {
+            self.expect(K::Lt);
+        }
+        self.leaf_end();
+    }
+
+    pub(super) fn property_head(&self) -> bool {
+        self.kind() == K::Ident
+            && (BINDINGS.contains(&self.next()) || self.next() == K::Minus && self.adjacent_next())
+    }
+
+    pub(super) fn body_item(&mut self, owner: Owner) {
         if self.kind() == K::At {
             self.directive(owner, true);
-            return;
-        }
-        if self.kind() == K::Ellipsis {
-            self.node(K::PackSpread, |p| {
-                p.bump();
-                p.ident(value);
-                p.leaf_end();
-            });
             return;
         }
         if self.kind() != K::Ident {
@@ -338,31 +334,77 @@ impl Parser<'_> {
             return;
         }
         if self.property_head() {
-            let m = self.mark();
+            let mark = self.mark();
             let key = self.key();
-            if key == "command-context" && self.kind() == K::LBrace {
-                if owner != "node" {
-                    self.error(D::UnexpectedToken, "command-context requires node body");
-                }
+            if key == "command-context" && self.kind() == K::LBrace && owner == Owner::Node {
                 self.block(Self::context_entry);
                 self.block_end();
-                self.finish(m, K::CommandContext);
+                self.finish(mark, K::CommandContext);
             } else {
                 self.binding();
                 self.leaf_end();
-                self.finish(m, K::Property);
+                self.finish(mark, K::Property);
             }
             return;
         }
-        if owner == "template" && matches!(self.word(), "param" | "state" | "computed") {
-            self.value_declaration();
+        if owner == Owner::Node && self.at("root") && self.next() == K::LBrace {
+            self.node(K::RootBlock, |p| {
+                p.bump();
+                p.block(Self::property);
+                p.block_end();
+            });
             return;
         }
-        match self.word() {
-            "if" => self.if_node(false),
-            "match" => self.node(K::MatchNode, |p| {
+        if self.next() == K::ColonColon {
+            self.retained_node();
+            return;
+        }
+        if self.at("export") && self.next() == K::At {
+            self.error(
+                D::UnexpectedToken,
+                "`export @part` must attach on the preceding node's logical line",
+            );
+            self.recover_line();
+            return;
+        }
+        let kind = match self.word() {
+            "param" if owner == Owner::Template => K::Param,
+            "event" if owner == Owner::Template => K::Event,
+            "forward" if owner == Owner::Template => K::Forward,
+            "out" if owner == Owner::Template => K::Out,
+            "state" if owner == Owner::Template => K::State,
+            "computed" if owner == Owner::Template => K::Computed,
+            "choreography" if owner == Owner::Template => K::Choreo,
+            "let" => K::Let,
+            "if" => {
+                self.if_node(false);
+                return;
+            }
+            "match" => K::MatchNode,
+            "for" => K::ForNode,
+            "slot" => K::Slot,
+            "provide" => K::Provide,
+            "consume" => K::Consume,
+            "style" => K::InlineStyle,
+            "on" => K::On,
+            "else" => {
+                self.error(D::UnexpectedToken, "else without preceding if");
+                self.recover_line();
+                return;
+            }
+            _ => {
+                self.retained_node();
+                return;
+            }
+        };
+        self.node(kind, |p| match kind {
+            K::Event => p.event(),
+            K::Forward => p.forward(),
+            K::Choreo => p.choreo(),
+            K::MatchNode => {
                 p.bump();
                 p.condition();
+                p.attachments(Owner::Arm);
                 p.block(|p| {
                     p.node(K::NodeArm, |p| {
                         p.pattern();
@@ -372,10 +414,10 @@ impl Parser<'_> {
                     })
                 });
                 p.block_end();
-            }),
-            "for" => self.for_node(),
-            "slot" => self.slot(),
-            "provide" => self.node(K::Provide, |p| {
+            }
+            K::ForNode => p.for_node(),
+            K::Slot => p.slot(),
+            K::Provide => {
                 p.bump();
                 p.string();
                 if p.eat(K::Colon) {
@@ -384,36 +426,34 @@ impl Parser<'_> {
                     p.writable();
                 }
                 p.leaf_end();
-            }),
-            "consume" => self.node(K::Consume, |p| {
+            }
+            K::Consume => {
                 p.bump();
+                p.mode_modifier();
                 p.string();
                 p.expect_word("as");
-                p.ident(value);
+                p.ident(bindable);
                 p.expect(K::Colon);
                 p.type_expr();
                 if p.eat(K::Eq) {
                     p.expr(1);
                 }
-                p.attachments("consume");
                 p.leaf_end();
-            }),
-            "style" => self.style(false),
-            "on" => self.on(),
-            "else" => {
-                self.error(D::UnexpectedToken, "else without preceding if");
-                self.recover_line();
             }
-            _ => self.retained_node(),
-        }
+            K::InlineStyle => p.style(false),
+            K::On => p.on(),
+            _ => p.value_declaration(kind),
+        });
     }
-    fn property(&mut self) {
+
+    pub(super) fn property(&mut self) {
         self.node(K::Property, |p| {
             p.key();
             p.binding();
             p.leaf_end();
         });
     }
+
     fn retained_node(&mut self) {
         self.node(K::Node, |p| {
             p.name();
@@ -424,48 +464,62 @@ impl Parser<'_> {
                 p.node(K::Actuals, |p| {
                     p.args(K::LParen, K::RParen, true, |p| {
                         p.node(K::Actual, |p| {
-                            if p.named(&[K::Colon, K::Bind]) {
+                            if p.named(BINDINGS) {
                                 p.ident(value);
                                 p.binding();
                             } else {
                                 p.expr(1);
                             }
-                        })
-                    })
+                        });
+                    });
                 });
             }
-            while matches!(p.kind(), K::At | K::Ellipsis) {
-                if p.kind() == K::At {
-                    p.directive("node", false);
-                } else {
-                    p.node(K::Pack, |p| {
+            loop {
+                match p.kind() {
+                    K::At => {
+                        p.directive(Owner::Node, false);
+                    }
+                    K::Ellipsis => p.node(K::RootSpread, |p| {
                         p.bump();
-                        if p.kind() == K::LBrace {
-                            p.block(Self::pack_item);
-                        } else {
-                            p.ident(value);
-                        }
-                    });
+                        p.expect_word("root");
+                    }),
+                    K::Ident if p.at("export") => p.export_part(),
+                    _ => break,
                 }
             }
             if p.kind() == K::LBrace {
-                p.block(|p| p.body_item("node"));
+                p.block(|p| p.body_item(Owner::Node));
                 p.block_end();
             } else {
                 p.leaf_end();
             }
         });
     }
-    fn pack_item(&mut self) {
-        if self.kind() == K::At {
-            self.directive("pack", false);
-            self.leaf_end();
-        } else if self.at("on") && !self.property_head() {
-            self.on();
-        } else {
-            self.property();
-        }
+
+    fn export_part(&mut self) {
+        self.node(K::ExportPart, |p| {
+            p.bump();
+            p.expect(K::At);
+            p.expect_word("part");
+            p.delimited(K::LParen, K::RParen, |p| {
+                p.key();
+                if p.eat(K::Eq) {
+                    p.key();
+                }
+                if p.eat(K::Comma) && p.kind() != K::RParen {
+                    p.node(K::DirectiveField, |p| {
+                        p.expect_word("styles");
+                        p.expect(K::Colon);
+                        p.args(K::LBracket, K::RBracket, false, |p| {
+                            p.key();
+                        });
+                    });
+                    p.eat(K::Comma);
+                }
+            });
+        });
     }
+
     fn context_entry(&mut self) {
         self.node(K::ContextEntry, |p| {
             if p.at("mask") && p.next() == K::Ident {
@@ -479,10 +533,12 @@ impl Parser<'_> {
             p.leaf_end();
         });
     }
+
     fn arm(&mut self) {
-        self.attachments("arm");
-        self.block(|p| p.body_item("body"));
+        self.attachments(Owner::Arm);
+        self.block(|p| p.body_item(Owner::Body));
     }
+
     fn if_node(&mut self, handler: bool) {
         self.node(if handler { K::IfHandler } else { K::IfNode }, |p| {
             p.bump();
@@ -496,7 +552,7 @@ impl Parser<'_> {
                 return;
             }
             p.newlines();
-            if p.at("else") && !p.property_head() {
+            if p.at("else") && !p.property_head() && p.next() != K::ColonColon {
                 p.bump();
                 if p.at("if") {
                     p.if_node(handler);
@@ -511,115 +567,129 @@ impl Parser<'_> {
             }
         });
     }
+
     fn for_node(&mut self) {
-        self.node(K::ForNode, |p| {
-            p.bump();
-            p.ident(value);
-            if p.eat_word("in") {
-                p.condition();
-                p.expect_word("key");
-                p.condition();
-                p.attachments("for");
-            } else {
-                let count = p.attachments("virtual_for");
-                if count != 1 {
-                    p.error(
-                        D::InvalidDirective,
-                        "adapter-owned for requires one @virtual",
-                    );
-                }
+        self.bump();
+        let item = self.ident(bindable);
+        if self.eat(K::Comma) {
+            let range = self.peek(0).range;
+            if self.ident(bindable) == item {
+                self.error_at(D::InvalidIdentifier, range, "duplicate loop binder");
             }
-            p.block(|p| p.body_item("body"));
-            p.block_end();
-        });
+        }
+        if self.eat_word("in") {
+            self.condition();
+            self.expect_word("key");
+            self.condition();
+            self.attachments(Owner::For);
+        } else if self.attachments(Owner::VirtualFor) != 1 {
+            self.error(
+                D::InvalidDirective,
+                "adapter-owned for requires one @virtual",
+            );
+        }
+        self.block(|p| p.body_item(Owner::Body));
+        self.block_end();
     }
+
     fn slot(&mut self) {
-        self.node(K::Slot, |p| {
-            p.bump();
-            p.key();
-            let mut names = HashSet::new();
-            let mut count = 0;
-            let mut merge = false;
-            let mut anchor = false;
-            let mut relay = false;
-            let mut handle = false;
-            if p.kind() == K::LParen {
-                p.node(K::SlotArgs, |p| {
-                    p.args(K::LParen, K::RParen, true, |p| {
-                        p.node(K::SlotHeadArg, |p| {
-                            let key = p.ident(value);
-                            if !names.insert(key) {
-                                p.error(D::UnexpectedToken, "duplicate slot argument");
+        self.bump();
+        self.key();
+        let mut names = HashSet::new();
+        let mut count = 0;
+        if self.kind() == K::LParen {
+            self.node(K::SlotArgs, |p| {
+                p.args(K::LParen, K::RParen, true, |p| {
+                    p.node(K::SlotHeadArg, |p| {
+                        let range = p.peek(0).range;
+                        let key = p.ident(bindable);
+                        if !names.insert(key) {
+                            p.error_at(D::UnexpectedToken, range, "duplicate slot argument");
+                        }
+                        count += 1;
+                        match key {
+                            "relay" | "anchor" => {
+                                p.expect(K::Colon);
+                                p.expect_word("true");
                             }
-                            count += 1;
-                            match key {
-                                "merge" | "anchor" | "relay" => {
-                                    p.expect(K::Colon);
-                                    let yes = p.boolean();
-                                    match key {
-                                        "merge" => merge = yes,
-                                        "anchor" => anchor = yes,
-                                        _ => relay = yes,
+                            "handle" => {
+                                p.expect(K::Colon);
+                                p.ident(bindable);
+                            }
+                            "part" => {
+                                p.expect(K::Colon);
+                                if matches!(p.kind(), K::String | K::Raw) {
+                                    let range = p.peek(0).range;
+                                    if !surface_key(&super::directive::decode(p.string())) {
+                                        p.error_at(
+                                            D::InvalidIdentifier,
+                                            range,
+                                            "expected static part key",
+                                        );
                                     }
-                                }
-                                "part" => {
-                                    p.expect(K::Colon);
-                                    p.key();
-                                }
-                                "handle" => {
-                                    handle = true;
-                                    p.expect(K::Colon);
-                                    p.reference();
-                                }
-                                _ => {
-                                    if p.eat(K::Colon) {
-                                        p.expr(1);
-                                    }
+                                } else {
+                                    p.ident(key_head);
                                 }
                             }
-                        })
-                    })
+                            _ => {
+                                if p.eat(K::Colon) {
+                                    p.expr(1);
+                                }
+                            }
+                        }
+                    });
                 });
-            }
-            if merge && anchor || handle && !anchor {
-                p.error(D::UnexpectedToken, "invalid slot anchor or merge");
-            }
-            p.attachments("slot");
-            if relay && (count != 1 || p.kind() == K::LBrace) {
-                p.error(D::UnexpectedToken, "relay requires leaf slot");
-            }
-            if p.kind() == K::LBrace {
-                p.block(|p| p.body_item("body"));
-                p.block_end();
-            } else {
-                p.leaf_end();
-            }
-        });
+            });
+        }
+        if (names.contains("handle") || names.contains("part")) && !names.contains("anchor") {
+            self.error(
+                D::UnexpectedToken,
+                "slot handle and part require anchor: true",
+            );
+        }
+        self.attachments(Owner::Slot);
+        if names.contains("relay") && (count != 1 || self.kind() == K::LBrace) {
+            self.error(D::UnexpectedToken, "relay requires leaf slot");
+        }
+        if self.kind() == K::LBrace {
+            self.block(|p| p.body_item(Owner::Body));
+            self.block_end();
+        } else {
+            self.leaf_end();
+        }
     }
+
     fn on(&mut self) {
-        self.node(K::On, |p| {
-            p.bump();
-            p.key();
-            if p.kind() == K::LParen {
-                p.delimited(K::LParen, K::RParen, |p| {
-                    p.ident(value);
-                });
-            }
-            p.expect(K::Arrow);
-            if p.kind() == K::LBrace {
-                p.handler();
-                p.block_end();
+        self.bump();
+        self.node(K::EventKey, |p| {
+            if p.next() == K::Minus && p.adjacent_next() {
+                p.key();
             } else {
-                p.operation();
-                p.leaf_end();
+                p.ident(value);
             }
         });
+        if self.kind() == K::LParen {
+            self.delimited(K::LParen, K::RParen, |p| {
+                p.ident(bindable);
+            });
+        }
+        self.expect(K::Arrow);
+        if self.kind() == K::LBrace {
+            self.handler();
+            self.block_end();
+        } else {
+            self.operation();
+            self.leaf_end();
+        }
     }
+
     fn handler(&mut self) {
         self.node(K::Handler, |p| {
             p.block(|p| {
                 if p.at("if") {
                     p.if_node(true);
+                } else if p.at("let") {
+                    p.node(K::Let, |p| p.value_declaration(K::Let));
                 } else {
                     p.operation();
                     p.leaf_end();
@@ -627,16 +697,31 @@ impl Parser<'_> {
             })
         });
     }
-    fn operation(&mut self) {
+
+    pub(super) fn operation(&mut self) {
         if self.at("emit") {
             self.node(K::EmitOp, |p| {
                 p.bump();
-                if p.kind() == K::LParen {
-                    p.condition();
+                if p.at("write_intent") && p.next() == K::LParen {
+                    p.bump();
+                    p.delimited(K::LParen, K::RParen, |p| {
+                        p.writable();
+                        p.expect(K::Comma);
+                        p.expr(1);
+                    });
                 } else {
-                    p.name();
+                    if p.kind() == K::LParen {
+                        p.condition();
+                    } else {
+                        p.name();
+                    }
+                    p.delimited(K::LParen, K::RParen, |p| {
+                        if p.kind() != K::RParen {
+                            p.expr(1);
+                            p.eat(K::Comma);
+                        }
+                    });
                 }
-                p.args(K::LParen, K::RParen, true, |p| p.expr(1));
             });
         } else {
             self.node(K::SetOp, |p| {
@@ -646,8 +731,5 @@ impl Parser<'_> {
                 p.expr(1);
             });
         }
-    }
-    pub(super) fn boolean(&mut self) -> bool {
-        self.choice(&["true", "false"]) == "true"
     }
 }

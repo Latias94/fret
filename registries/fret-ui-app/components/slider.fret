@@ -1,81 +1,149 @@
+@fret(1)
+
 import "field.fret"
-
-style ".app-slider" { width "100%"; height $control.height; align-items center; cursor pointer; }
-style ".app-slider.vertical" { height 120; min-height 120; flex-direction column; }
-style ".app-slider:disabled" { cursor auto; }
-style ".app-slider-track" {
-    width "100%"
-    height 5
-    radius $radius.pill
-    bg $slider.track
-    hit-slop 8
+style (.app-slider) {
+    width: 100%
+    height: $(control.height)
+    align-items: "center"
+    cursor: "pointer"
 }
-style ".app-slider-track.vertical" { width 5; height "100%"; }
-style ".app-slider-fill" { height "100%"; radius $radius.pill; bg $accent.primary; pointer-filter ignore-tree; }
-style ".app-slider-fill.vertical" { width "100%"; }
-style ".app-slider-fill:disabled" { bg $text.disabled; }
-style ".app-slider-thumb" {
-    width 16
-    height 16
-    radius $radius.pill
-    bg $surface.overlay
-    border-width 1
-    border-color $border.strong
-    background-clip $surface.clip
-    box-shadow $shadow.control
-    cursor pointer
-    transition bg "80ms" ease
-    transition border-color "80ms" ease
+style (.app-slider.vertical) {
+    height: 120px
+    min-height: 120px
+    flex-direction: "column"
 }
-style ".app-slider-thumb:hover" { bg $accent.subtle; }
-style ".app-slider-thumb:active" {
-    bg $accent.primary
-    border-color $accent.primary
-    transition bg "0ms" linear
-    transition border-color "0ms" linear
+style (.app-slider:disabled) {
+    cursor: "auto"
 }
-style ".app-slider-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-style ".app-slider-thumb:disabled" { bg $surface.elevated; border-color $border.default; box-shadow none; cursor auto; }
-
+style (.app-slider-track) {
+    width: 100%
+    height: 5px
+    radius: $(radius.pill)
+    bg: $(slider.track)
+    hit-slop: 8px
+}
+style (.app-slider-track.vertical) {
+    width: 5px
+    height: 100%
+}
+style (.app-slider-fill) {
+    height: 100%
+    radius: $(radius.pill)
+    bg: $(accent.primary)
+    pointer-filter: "ignore-tree"
+}
+style (.app-slider-fill.vertical) {
+    width: 100%
+}
+style (.app-slider-fill:disabled) {
+    bg: $(text.disabled)
+}
+style (.app-slider-thumb) {
+    width: 16px
+    height: 16px
+    radius: $(radius.pill)
+    bg: $(surface.overlay)
+    border-width: 1
+    border-color: $(border.strong)
+    background-clip: $(surface.clip)
+    box-shadow: $(shadow.control)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease")
+    @transition(border-color, 80.0ms, "ease")
+}
+style (.app-slider-thumb:hover) {
+    bg: $(accent.subtle)
+}
+style (.app-slider-thumb:active) {
+    bg: $(accent.primary)
+    border-color: $(accent.primary)
+    @transition(bg, 0.0ms, "linear")
+    @transition(border-color, 0.0ms, "linear")
+}
+style (.app-slider-thumb:focus-visible) {
+    ring-width: 2
+    ring-offset: 1
+    ring-color: $(border.focus)
+}
+style (.app-slider-thumb:disabled) {
+    bg: $(surface.elevated)
+    border-color: $(border.default)
+    box-shadow: "none"
+    cursor: "auto"
+}
 export template Slider {
-    param label "Level"
-    param value
-    param min 0
-    param max 100
-    param step 1
-    param orientation "horizontal"
-    param range #false
-    param lower_label "Minimum"
-    param upper_label "Maximum"
-    param collision "none"
-    param min_steps_between_values 0
-    use Field id=slider-field label="{label}" {
-        slider id=slider part=control class=app-slider class:vertical="{orientation == 'vertical'}" labelled-by="{label_ref}" \
-            bind:value="{value}" min="{min}" max="{max}" step="{step}" orientation="{orientation}" \
-            collision="{collision}" min-steps-between-values="{min_steps_between_values}" ...rest {
-            box id=slider-track part=track class=app-slider-track class:vertical="{orientation == 'vertical'}" {
-                box id=slider-fill part=fill class=app-slider-fill class:vertical="{orientation == 'vertical'}"
-                box id=slider-thumb part=thumb class=app-slider-thumb aria-label="{range ? lower_label : label}"
-                box id=slider-upper-thumb part=thumb class=app-slider-thumb aria-label="{upper_label}" when="{range}"
+    param label: String = "Level"
+    param inout value: Value
+    param min: Int = 0
+    param max: Int = 100
+    param step: Int = 1
+    param orientation: String = "horizontal"
+    param range: Bool = false
+    param lower_label: String = "Minimum"
+    param upper_label: String = "Maximum"
+    param collision: String = "none"
+    param min_steps_between_values: Int = 0
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    Field &slider_field(label: label) ...root {
+        slot default(label_ref) {
+            slider &slider @class(vertical, orientation == "vertical") {
+                class: "app-slider"
+                labelled-by: label_ref
+                value <=>? value
+                min: min
+                max: max
+                step: step
+                orientation: orientation
+                collision: collision
+                min-steps-between-values: min_steps_between_values
+                box &slider_track @part(track) @class(vertical, orientation == "vertical") {
+                    key: "slider_track"
+                    class: "app-slider-track"
+                    box &slider_fill @part(fill) @class(vertical, orientation == "vertical") {
+                        key: "slider_fill"
+                        class: "app-slider-fill"
+                    }
+                    box &slider_thumb @part(thumb) {
+                        key: "slider_thumb"
+                        class: "app-slider-thumb"
+                        aria-label: range ? lower_label : label
+                    }
+                    if (range) {
+                        box &slider_upper_thumb @part(thumb) {
+                            key: "slider_upper_thumb"
+                            class: "app-slider-thumb"
+                            aria-label: upper_label
+                        }
+                    }
+                }
             }
         }
     }
 }
-
 // The bound value is a two-element list of numbers in ascending order.
 export template RangeSlider {
-    param label "Range"
-    param value required=#true
-    param lower_label "Minimum"
-    param upper_label "Maximum"
-    param min 0
-    param max 100
-    param step 1
-    param orientation "horizontal"
-    param collision "none"
-    param min_steps_between_values 0
-
-    use Slider label="{label}" value="{value}" min="{min}" max="{max}" step="{step}" orientation="{orientation}" \
-        range=#true lower_label="{lower_label}" upper_label="{upper_label}" collision="{collision}" \
-        min_steps_between_values="{min_steps_between_values}" ...rest
+    param label: String = "Range"
+    param inout value: List<Number>
+    param lower_label: String = "Minimum"
+    param upper_label: String = "Maximum"
+    param min: Int = 0
+    param max: Int = 100
+    param step: Int = 1
+    param orientation: String = "horizontal"
+    param collision: String = "none"
+    param min_steps_between_values: Int = 0
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    Slider(
+        label: label,
+        value <=>? value,
+        min: min,
+        max: max,
+        step: step,
+        orientation: orientation,
+        range: true,
+        lower_label: lower_label,
+        upper_label: upper_label,
+        collision: collision,
+        min_steps_between_values: min_steps_between_values,
+    ) ...root
 }

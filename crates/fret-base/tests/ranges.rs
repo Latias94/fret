@@ -16,15 +16,53 @@ use fret_data::{
 };
 
 const SLIDER: &str = r#"
+@fret(1)
+
 template Orrery {
-    box id=case width=320 height=110 {
-        slider id=beam class=calibrated bind:value="{channels}" min=0 max=100 step=5 collision=@COLLISION@ min-steps-between-values=2 width=300 height=40 {
-            box id=bracket width=300 height=40 {
-                box id=groove part=track width=300 height=24 {
-                    box id=band part=fill pointer-filter=ignore-tree
-                    box id=peg-a part=thumb width=12 height=18 aria-label="First collar"
-                    box id=peg-b part=thumb width=12 height=18 aria-label="Second collar"
-                    box id=peg-c part=thumb width=12 height=18 aria-label="Third collar"
+    box &case {
+        key: "case"
+        width: 320px
+        height: 110px
+        slider &beam {
+            key: "beam"
+            class: "calibrated"
+            value <=> channels
+            min: 0
+            max: 100
+            step: 5
+            collision: "@COLLISION@"
+            min-steps-between-values: 2
+            width: 300px
+            height: 40px
+            box &bracket {
+                width: 300px
+                height: 40px
+                box &groove @part(track) {
+                    key: "groove"
+                    width: 300px
+                    height: 24px
+                    box &band @part(fill) {
+                        key: "band"
+                        pointer-filter: "ignore-tree"
+                    }
+                    box @part(thumb) {
+                        id: "peg-a"
+                        width: 12px
+                        height: 18px
+                        aria-label: "First collar"
+                    }
+                    box @part(thumb) {
+                        id: "peg-b"
+                        width: 12px
+                        height: 18px
+                        aria-label: "Second collar"
+                    }
+                    box @part(thumb) {
+                        id: "peg-c"
+                        width: 12px
+                        height: 18px
+                        aria-label: "Third collar"
+                    }
                 }
             }
         }
@@ -33,49 +71,41 @@ template Orrery {
 "#;
 
 const SPLIT: &str = r#"
-template Orrery {
-    box id=case width=320 height=110 {
-        split_pane id=hinge default-value=0.5 reset-ratio=0.6 min-first=90 min-second=60 max-second=210 width=310 height=90 {
-            box id=bay-west part=first { box id=wheel-set width=70 height=22; }
-            box id=spindle part=handle class=divider width=10 aria-label="Resize bays"
-            box id=bay-east part=second { box id=drive width=36 height=16; }
-        }
-    }
-}
-"#;
+@fret(1)
 
-const SCROLL: &str = r#"
 template Orrery {
-    box id=case width=320 height=220 flex-direction=column {
-        scroll_area id=porthole width=280 height=140 min-thumb-length=20 {
-            scroll_view id=shelf part=viewport scroll-axis=both width=280 height=140 {
-                box id=chart width=560 height=420 flex-shrink=0
+    box &case {
+        key: "case"
+        width: 320px
+        height: 110px
+        split_pane &hinge {
+            key: "hinge"
+            default-value: 0.5
+            reset-ratio: 0.6
+            min-first: 90
+            min-second: 60
+            max-second: 210
+            width: 310px
+            height: 90px
+            box @part(first) {
+                id: "bay-west"
+                box {
+                    id: "wheel-set"
+                    width: 70px
+                    height: 22px
+                }
             }
-            box id=longitude part=horizontal-track height=12 {
-                box id=longitude-grip part=horizontal-thumb height=8 aria-label="Longitude"
+            box &spindle @part(handle) {
+                key: "spindle"
+                class: "divider"
+                width: 10px
+                aria-label: "Resize bays"
             }
-            box id=latitude part=vertical-track width=12 {
-                box id=latitude-grip part=vertical-thumb width=8 aria-label="Latitude"
-            }
-        }
-        scroll_bar id=strip default-value=40 content-size=500 viewport-size=100 orientation=horizontal width=250 height=24 {
-            box id=rail part=track width=250 height=16 {
-                box id=carriage part=thumb height=12 aria-label="Virtual offset"
-            }
-        }
-    }
-}
-"#;
-
-const NUMBER: &str = r#"
-action inspect_scale
-template Orrery {
-    scroll_view id=case scroll-axis=vertical width=320 height=180 {
-        box id=panel flex-direction=column height=480 width=300 flex-shrink=0 {
-            drag_number id=caliper @VALUE@ @LIMITS@ drag-speed=1 step=2 snap-step=5 width=280 height=44 {
-                box id=bracket width=280 height=44 {
-                    text_input id=dial part=input class=inscription width=100 height=40 aria-label="Caliper reading"
-                    box id=knurl part=handle width=72 height=40 on-context-menu=inspect_scale
+            box @part(second) {
+                id: "bay-east"
+                box &drive {
+                    width: 36px
+                    height: 16px
                 }
             }
         }
@@ -83,7 +113,121 @@ template Orrery {
 }
 "#;
 
-const BOUNDS: &str = "min=0 max=300 soft-min=10 soft-max=80";
+const SCROLL: &str = r#"
+@fret(1)
+
+template Orrery {
+    box &case {
+        key: "case"
+        width: 320px
+        height: 220px
+        flex-direction: "column"
+        scroll_area &porthole {
+            key: "porthole"
+            width: 280px
+            height: 140px
+            min-thumb-length: 20
+            scroll_view &shelf @part(viewport) {
+                key: "shelf"
+                scroll-axis: "both"
+                width: 280px
+                height: 140px
+                box &chart {
+                    key: "chart"
+                    width: 560px
+                    height: 420px
+                    flex-shrink: 0
+                }
+            }
+            box &longitude @part(horizontal-track) {
+                height: 12px
+                box @part(horizontal-thumb) {
+                    id: "longitude-grip"
+                    height: 8px
+                    aria-label: "Longitude"
+                }
+            }
+            box &latitude @part(vertical-track) {
+                key: "latitude"
+                width: 12px
+                box @part(vertical-thumb) {
+                    id: "latitude-grip"
+                    width: 8px
+                    aria-label: "Latitude"
+                }
+            }
+        }
+        scroll_bar &strip {
+            key: "strip"
+            default-value: 40
+            content-size: 500
+            viewport-size: 100
+            orientation: "horizontal"
+            width: 250px
+            height: 24px
+            box &rail @part(track) {
+                key: "rail"
+                width: 250px
+                height: 16px
+                box &carriage @part(thumb) {
+                    key: "carriage"
+                    height: 12px
+                    aria-label: "Virtual offset"
+                }
+            }
+        }
+    }
+}
+"#;
+
+const NUMBER: &str = r#"
+@fret(1)
+
+action inspect_scale() = "inspect_scale"
+template Orrery {
+    scroll_view &case {
+        test-id: "case"
+        scroll-axis: "vertical"
+        width: 320px
+        height: 180px
+        box &panel {
+            flex-direction: "column"
+            height: 480px
+            width: 300px
+            flex-shrink: 0
+            drag_number &caliper {
+                test-id: "caliper"
+                @VALUE@
+                @LIMITS@
+                drag-speed: 1
+                step: 2
+                snap-step: 5
+                width: 280px
+                height: 44px
+                box &bracket {
+                    width: 280px
+                    height: 44px
+                    text_input &dial @part(input) {
+                        test-id: "dial"
+                        class: "inscription"
+                        width: 100px
+                        height: 40px
+                        aria-label: "Caliper reading"
+                    }
+                    box &knurl @part(handle) {
+                        test-id: "knurl"
+                        width: 72px
+                        height: 40px
+                        on context-menu => emit inspect_scale()
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
+const BOUNDS: &str = "min: 0; max: 300; soft-min: 10; soft-max: 80";
 
 struct Surface {
     tree: UiTree,
@@ -132,7 +276,13 @@ impl Surface {
     fn node(&self, key: &str) -> NodeId {
         self.mount
             .live_nodes()
-            .find(|&node| self.tree.key(node) == Some(key))
+            .find(|&node| {
+                self.tree.key(node) == Some(key)
+                    || self
+                        .tree
+                        .semantic_node(node)
+                        .is_some_and(|semantics| semantics.test_id.as_deref() == Some(key))
+            })
             .unwrap()
     }
 
@@ -215,7 +365,7 @@ impl Surface {
     }
 
     fn actions(&mut self) -> Vec<UiAction> {
-        self.tree.drain_actions().collect()
+        self.store.drain_actions(&mut self.tree)
     }
 
     fn semantic(&mut self, key: &str, action: SemanticsActions, value: Option<f64>) -> bool {
@@ -363,7 +513,7 @@ fn slider_collision_modes_keep_the_gap_and_one_host_transaction() {
 fn slider_keyboard_semantics_and_cancel_share_the_authored_thumbs() {
     let source = SLIDER
         .replace("@COLLISION@", "push")
-        .replace("bind:value=\"{channels}\"", "");
+        .replace("value <=> channels", "");
     let mut ui = Surface::new(&source, &[]);
     assert_eq!(
         ui.state("beam").accepted_value(),
@@ -402,7 +552,8 @@ fn slider_keyboard_semantics_and_cancel_share_the_authored_thumbs() {
 
 #[test]
 fn slider_requires_an_authored_thumb() {
-    let source = "template Orrery { slider { box part=track; } }";
+    let source = r#"@fret(1)
+template Orrery { slider { box @part(track) } }"#;
     let error = parse_blueprint(source)
         .unwrap()
         .compile(CONTROL_TAGS)
@@ -511,8 +662,8 @@ fn scroll_area_uses_the_viewport_offset_for_wheel_drag_keys_and_semantics() {
 fn scroll_area_overlay_visibility_preserves_native_scrolling_and_fades() {
     for visibility in ["always", "hover", "scrolling"] {
         let source = SCROLL.replace(
-            "id=porthole",
-            &format!("id=porthole visibility={visibility}"),
+            "scroll_area &porthole {",
+            &format!("scroll_area &porthole {{\n            visibility: \"{visibility}\""),
         );
         let mut ui = Surface::new(&source, &[]);
         let track = ui.node("latitude");
@@ -555,14 +706,35 @@ fn viewport_scrollbar_overlays_the_viewport_and_shares_visibility_behavior() {
     for visibility in ["always", "hover", "scrolling"] {
         let source = format!(
             r#"
+@fret(1)
+
 template Orrery {{
-    box width=320 height=220 {{
-        scroll_bar visibility={visibility} width=280 height=140 {{
-            scroll_view id=shelf part=viewport scroll-axis=vertical width=280 height=140 {{
-                box id=chart width=280 height=420 flex-shrink=0
+    box {{
+        width: 320px
+        height: 220px
+        scroll_bar {{
+            visibility: "{visibility}"
+            width: 280px
+            height: 140px
+            scroll_view &shelf @part(viewport) {{
+                key: "shelf"
+                scroll-axis: "vertical"
+                width: 280px
+                height: 140px
+                box &chart {{
+                    key: "chart"
+                    width: 280px
+                    height: 420px
+                    flex-shrink: 0
+                }}
             }}
-            box id=latitude part=track width=12 {{
-                box id=latitude-grip part=thumb width=8
+            box &latitude @part(track) {{
+                key: "latitude"
+                width: 12px
+                box @part(thumb) {{
+                    id: "latitude-grip"
+                    width: 8px
+                }}
             }}
         }}
     }}
@@ -636,7 +808,7 @@ template Orrery {{
 
 #[test]
 fn standalone_scrollbar_uses_virtual_metrics_and_nonoverflowing_axes_are_not_tabbable() {
-    let source = SCROLL.replace("width=560 height=420", "width=560 height=70");
+    let source = SCROLL.replace("height: 420px", "height: 70px");
     let mut ui = Surface::new(&source, &[]);
     let track = ui.tree.bounds(ui.node("rail")).unwrap();
     let thumb = ui.tree.bounds(ui.node("carriage")).unwrap();
@@ -663,10 +835,24 @@ fn standalone_scrollbar_uses_virtual_metrics_and_nonoverflowing_axes_are_not_tab
 fn scroll_area_without_authored_bars_retains_its_core_scrolling() {
     let mut ui = Surface::new(
         r#"
+@fret(1)
+
 template Orrery {
-    scroll_area id=porthole width=160 height=80 {
-        scroll_view id=shelf part=viewport scroll-axis=vertical width=160 height=80 {
-            box id=chart width=160 height=200 flex-shrink=0
+    scroll_area &porthole {
+        key: "porthole"
+        width: 160px
+        height: 80px
+        scroll_view &shelf @part(viewport) {
+            key: "shelf"
+            scroll-axis: "vertical"
+            width: 160px
+            height: 80px
+            box &chart {
+                key: "chart"
+                width: 160px
+                height: 200px
+                flex-shrink: 0
+            }
         }
     }
 }
@@ -695,7 +881,7 @@ fn number_source(value: &str, limits: &str) -> String {
 
 #[test]
 fn number_scrub_respects_soft_bounds_and_text_arithmetic_uses_hard_bounds() {
-    let mut ui = Surface::new(&number_source("default-value=20", BOUNDS), &[]);
+    let mut ui = Surface::new(&number_source("default-value: 20", BOUNDS), &[]);
     let start = ui.center("knurl");
     let end = [start[0] + 100.0, start[1]];
     assert!(ui.pointer(PointerButton::Primary, start, true));
@@ -721,7 +907,7 @@ fn number_scrub_respects_soft_bounds_and_text_arithmetic_uses_hard_bounds() {
 
 #[test]
 fn number_modified_scrub_and_secondary_cancel_preserve_the_context_menu_contract() {
-    let source = number_source("bind:value=\"{calibration}\"", BOUNDS);
+    let source = number_source("value <=> calibration", BOUNDS);
     let mut ui = Surface::new(&source, &[("calibration", UiValue::F64(20.0))]);
     let start = ui.center("knurl");
     assert!(ui.pointer(PointerButton::Primary, start, true));
@@ -776,8 +962,8 @@ fn number_modified_scrub_and_secondary_cancel_preserve_the_context_menu_contract
 #[test]
 fn number_release_cancels_when_the_domain_becomes_invalid() {
     let source = number_source(
-        "bind:value=\"{calibration}\"",
-        "min=\"{lower}\" max=300 log-scale=#true",
+        "value <=> calibration",
+        "min: lower; max: 300; log-scale: true",
     );
     let mut ui = Surface::new(
         &source,
@@ -806,8 +992,8 @@ fn number_release_cancels_when_the_domain_becomes_invalid() {
 }
 
 #[test]
-fn number_wheel_guard_preserves_passive_scroll_and_supports_focus_or_modifier() {
-    let mut ui = Surface::new(&number_source("default-value=20", BOUNDS), &[]);
+fn number_wheel_guard_preserves_scroll_even_with_focus_and_accepts_modifier() {
+    let mut ui = Surface::new(&number_source("default-value: 20", BOUNDS), &[]);
     let scroller = ui.node("case");
     let point = ui.center("knurl");
     assert!(ui.dispatch(InputEvent::TrackpadScroll {
@@ -850,16 +1036,61 @@ fn number_wheel_guard_preserves_passive_scroll_and_supports_focus_or_modifier() 
     assert!(ui.dispatch(InputEvent::Wheel {
         id: PointerId::Mouse,
         point,
-        delta: [0.0, -20.0],
+        delta: [0.0, 20.0],
         modifiers: Modifiers::default()
     }));
-    near(ui.state("caliper").accepted_value().as_f64().unwrap(), 22.2);
+    near(ui.state("caliper").accepted_value().as_f64().unwrap(), 20.2);
+    assert!(ui.tree.scroll_offset(scroller)[1] > 0.0);
+}
+
+#[test]
+fn window_blur_cancels_an_attached_numeric_scrub_before_release() {
+    let mut ui = Surface::new(
+        &number_source("value <=> reading", BOUNDS),
+        &[("reading", 20.into())],
+    );
+    let start = ui.center("knurl");
+    let end = [start[0] + 18.0, start[1]];
+    assert!(ui.pointer(PointerButton::Primary, start, true));
+    assert!(ui.motion(start, end));
+    assert!(ui.state("caliper").edit_key().is_some());
+    let _ = ui.actions();
+
+    ui.dispatch(InputEvent::WindowFocus(false));
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_none());
+    assert!(ui.state("caliper").edit_key().is_none());
+    ui.pointer(PointerButton::Primary, end, false);
+    assert_eq!(ui.state("caliper").accepted_value(), &UiValue::I64(20));
+    assert!(matches!(
+        ui.actions().as_slice(),
+        [UiAction::SetPath {
+            phase: EditPhase::Cancel,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn number_wheel_can_be_explicitly_enabled_without_a_modifier() {
+    let mut ui = Surface::new(
+        &number_source("default-value: 20; wheel-adjust: true", BOUNDS),
+        &[],
+    );
+    let point = ui.center("knurl");
+    assert!(ui.dispatch(InputEvent::Wheel {
+        id: PointerId::Mouse,
+        point,
+        delta: [0.0, -20.0],
+        modifiers: Modifiers::default(),
+    }));
+    near(ui.state("caliper").accepted_value().as_f64().unwrap(), 22.0);
+    assert_eq!(ui.tree.scroll_offset(ui.node("case")), [0.0; 2]);
 }
 
 #[test]
 fn number_logarithmic_scrub_is_multiplicative_and_requires_positive_bounds() {
     let mut ui = Surface::new(
-        &number_source("default-value=10", "min=1 max=100 log-scale=#true"),
+        &number_source("default-value: 10", "min: 1; max: 100; log-scale: true"),
         &[],
     );
     let start = ui.center("knurl");
@@ -882,8 +1113,8 @@ fn number_logarithmic_scrub_is_multiplicative_and_requires_positive_bounds() {
     for min in [-10, 0] {
         let mut ui = Surface::new(
             &number_source(
-                "default-value=10",
-                &format!("min={min} max=100 log-scale=#true"),
+                "default-value: 10",
+                &format!("min: {min}; max: 100; log-scale: true"),
             ),
             &[],
         );
@@ -901,7 +1132,7 @@ fn number_logarithmic_scrub_is_multiplicative_and_requires_positive_bounds() {
 
 #[test]
 fn mixed_number_scrub_applies_one_delta_to_each_selected_baseline() {
-    let source = number_source("bind:value=\"{calibration}\"", BOUNDS);
+    let source = number_source("value <=> calibration", BOUNDS);
     let mut ui = Surface::new(&source, &[("calibration", UiValue::Null)]);
     let start = ui.center("knurl");
     let end = [start[0] + 12.0, start[1]];
@@ -941,7 +1172,7 @@ fn mixed_number_scrub_applies_one_delta_to_each_selected_baseline() {
 
 #[test]
 fn number_scrub_can_use_an_absolute_host_transaction() {
-    let source = number_source("bind:value=\"{calibration}\" relative=#false", BOUNDS);
+    let source = number_source("value <=> calibration ; relative: false", BOUNDS);
     let mut ui = Surface::new(&source, &[("calibration", UiValue::F64(20.0))]);
     let from = ui.center("knurl");
     let to = [from[0] + 12.0, from[1]];
@@ -961,9 +1192,10 @@ fn number_scrub_can_use_an_absolute_host_transaction() {
 
 #[test]
 fn slider_projects_horizontal_rtl_and_vertical_single_thumb_geometry() {
-    let rtl = SLIDER
-        .replace("@COLLISION@", "none")
-        .replace("id=beam class", "id=beam direction=rtl class");
+    let rtl = SLIDER.replace("@COLLISION@", "none").replace(
+        "slider &beam {\n            key: \"beam\"\n            class",
+        "slider &beam {\n            key: \"beam\"\n            direction: \"rtl\"\n            class",
+    );
     let ui = Surface::new(&rtl, &[("channels", values(&[20.0, 50.0, 80.0]))]);
     let rail = ui.tree.bounds(ui.node("groove")).unwrap();
     let band = ui.tree.bounds(ui.node("band")).unwrap();
@@ -973,12 +1205,33 @@ fn slider_projects_horizontal_rtl_and_vertical_single_thumb_geometry() {
     near(f64::from(band.width), 180.0);
 
     let vertical = r#"
+        @fret(1)
+
         template Orrery {
-            slider id=beam orientation=vertical default-value=75 min=0 max=100 step=5 width=24 height=100 {
-                box id=groove part=track width=10 height=100 {
-                    box id=band part=fill pointer-filter=ignore-tree
+            slider &beam {
+                key: "beam"
+                orientation: "vertical"
+                default-value: 75
+                min: 0
+                max: 100
+                step: 5
+                width: 24px
+                height: 100px
+                box &groove @part(track) {
+                    key: "groove"
+                    width: 10px
+                    height: 100px
+                    box &band @part(fill) {
+                        key: "band"
+                        pointer-filter: "ignore-tree"
+                    }
                 }
-                box id=peg-a part=thumb width=12 height=10 position=absolute
+                box @part(thumb) {
+                    id: "peg-a"
+                    width: 12px
+                    height: 10px
+                    position: "absolute"
+                }
             }
         }
     "#;
@@ -999,15 +1252,35 @@ fn slider_projects_horizontal_rtl_and_vertical_single_thumb_geometry() {
 #[test]
 fn a_failed_dynamic_part_reload_keeps_the_slider_dragging() {
     let source = r#"
+        @fret(1)
+
         template Track {
-            box part=track width=100 height=24 { slot thumb; }
+            box @part(track) {
+                width: 100px
+                height: 24px
+                slot thumb
+            }
         }
         template Main {
-            slider id=volume width=100 height=24 bind:value="{volume}" {
-                use Track {
-                    slot thumb { box id=grip part="{thumb_part}" width=12 height=24; }
+            slider &volume {
+                key: "volume"
+                width: 100px
+                height: 24px
+                value <=> volume
+                Track() {
+                    slot thumb {
+                        box &grip @part(name: thumb_part) {
+                            key: "grip"
+                            width: 12px
+                            height: 24px
+                        }
+                    }
                 }
-                slider id=nested display=none { box part=track; box part=thumb; }
+                slider &nested {
+                    display: "none"
+                    box @part(track)
+                    box @part(thumb)
+                }
             }
         }
     "#;
@@ -1066,8 +1339,10 @@ fn a_failed_dynamic_part_reload_keeps_the_slider_dragging() {
             )
             .consumed
     );
-    let candidate = source.replace("{thumb_part}", "{replacement_part}");
-    let candidate = parse_blueprint(&format!("state discarded: int = 1\n{candidate}")).unwrap();
+    let candidate = source.replace("name: thumb_part", "name: replacement_part");
+    let candidate =
+        parse_blueprint(&candidate.replace("@fret(1)", "@fret(1)\nstate discarded: Int = 1"))
+            .unwrap();
     let error = controls
         .reload(&mut tree, &mut store, &mut mounted, candidate)
         .unwrap_err();

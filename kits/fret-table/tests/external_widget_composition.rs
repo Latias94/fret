@@ -74,13 +74,22 @@ fn accept_toggle_write(
 
 #[test]
 fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
-    let source = r#"
+    let source = r#"@fret(1)
+
+        extern snap: Bool = "editor.snap"
         template Main {
-            box width=144 height=116 flex-direction=column {
-                external_drag_number id="number" caption="Exposure" width=112 height=28
-                data_table id="table" row-height=20 width=112 height=36
-                toggle id="snap" bind:value="{editor.snap}" width=112 height=24 {
-                    box id="snap-trigger" part="trigger" width=100 height=24 aria-label="Snap"
+            box {
+                width: 144px
+                height: 116px
+                flex-direction: "column"
+                external_drag_number &number { key: "number"; caption: "Exposure"; width: 112px; height: 28px }
+                data_table &table { key: "table"; row-height: 20; width: 112px; height: 36px }
+                toggle &snap {
+                    key: "snap"
+                    value <=> snap
+                    width: 112px
+                    height: 24px
+                    box &snap_trigger @part(trigger) { key: "snap_trigger"; width: 100px; height: 24px; aria-label: "Snap" }
                 }
             }
         }
@@ -115,7 +124,7 @@ fn drag_number_table_and_builtin_toggle_share_one_dispatch_and_focus_chain() {
     number.sync_mount(&mut tree, &store, &mount, &delta);
     tables.apply_delta(&mut tree, &store, Some(&mount), &delta, |_, _| {});
     let toggle_control = tree.find_by_key(root, "snap").unwrap();
-    let toggle = tree.find_by_key(root, "snap-trigger").unwrap();
+    let toggle = tree.find_by_key(root, "snap_trigger").unwrap();
     let mut ui = FretTester::new(tree, store, root, (144.0, 116.0));
     let [table_root] = Finder::Key("table")
         .find(&ui.snapshot())

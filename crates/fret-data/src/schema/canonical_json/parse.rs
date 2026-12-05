@@ -4,6 +4,7 @@ use serde::de::{self, IntoDeserializer};
 
 use super::Error;
 
+#[derive(Clone)]
 pub(crate) enum JsonValue {
     Null,
     Bool(bool),
@@ -15,8 +16,17 @@ pub(crate) enum JsonValue {
 }
 
 pub(crate) fn parse_json(source: &str) -> Result<JsonValue, Error> {
+    parse(source, false)
+}
+
+pub(in crate::schema) fn parse_descriptor_json(source: &str) -> Result<JsonValue, Error> {
+    parse(source, true)
+}
+
+fn parse(source: &str, preserve_signed: bool) -> Result<JsonValue, Error> {
     let mut parser = Parser {
         chars: source.chars().peekable(),
+        preserve_signed,
     };
     let value = parser.value(0)?;
     parser.space();
@@ -28,6 +38,7 @@ pub(crate) fn parse_json(source: &str) -> Result<JsonValue, Error> {
 
 struct Parser<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
+    preserve_signed: bool,
 }
 
 impl Parser<'_> {
@@ -189,6 +200,14 @@ impl Parser<'_> {
         if let Ok(integer) = number.parse::<i64>() {
             return Ok(JsonValue::Integer(integer));
         }
+        if self.preserve_signed && !number.contains(['.', 'e', 'E']) {
+            // Large numbers can be valid JCS binary64 values, but their plain
+            // integer spelling cannot be mistaken for a signed wire integer.
+            let float = number.parse::<f64>().map_err(|_| Self::malformed())?;
+            if !float.is_finite() || super::number(float) != number {
+                return Err(Error("integer changes under JCS canonicalization".into()));
+            }
+        }
         let float = number.parse::<f64>().map_err(|_| Self::malformed())?;
         if !float.is_finite() {
             return Err(Error("nonfinite JSON number".into()));
@@ -251,6 +270,9 @@ impl<'de> de::Deserializer<'de> for JsonValue {
     ) -> Result<V::Value, Error> {
         match self {
             Self::String(value) => visitor.visit_enum(value.into_deserializer()),
+            Self::Object(fields) if fields.len() == 1 => {
+                visitor.visit_enum(JsonVariant(fields.into_iter().next().expect("one field")))
+            }
             _ => Err(Error("expected JSON enum name".into())),
         }
     }
@@ -258,5 +280,57 @@ impl<'de> de::Deserializer<'de> for JsonValue {
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf unit
         unit_struct newtype_struct seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+struct JsonVariant((String, JsonValue));
+
+impl<'de> de::EnumAccess<'de> for JsonVariant {
+    type Error = Error;
+    type Variant = JsonValue;
+
+    fn variant_seed<S: de::DeserializeSeed<'de>>(
+        self,
+        seed: S,
+    ) -> Result<(S::Value, Self::Variant), Error> {
+        Ok((seed.deserialize(self.0.0.into_deserializer())?, self.0.1))
+    }
+}
+
+impl<'de> de::VariantAccess<'de> for JsonValue {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<(), Error> {
+        Err(Error("expected a unit variant name".into()))
+    }
+
+    fn newtype_variant_seed<S: de::DeserializeSeed<'de>>(self, seed: S) -> Result<S::Value, Error> {
+        seed.deserialize(self)
+    }
+
+    fn tuple_variant<V: de::Visitor<'de>>(self, _: usize, visitor: V) -> Result<V::Value, Error> {
+        de::Deserializer::deserialize_seq(self, visitor)
+    }
+
+    fn struct_variant<V: de::Visitor<'de>>(
+        self,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        de::Deserializer::deserialize_map(self, visitor)
+    }
+}
+
+impl serde::Serialize for JsonValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Integer(value) => serializer.serialize_i64(*value),
+            Self::Number(value) => serializer.serialize_f64(*value),
+            Self::String(value) => serializer.serialize_str(value),
+            Self::Array(values) => values.serialize(serializer),
+            Self::Object(fields) => fields.serialize(serializer),
+        }
     }
 }

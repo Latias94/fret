@@ -1,0 +1,304 @@
+@fret(1)
+import "property_row.fret"
+import "workbench_color_picker.fret"
+import "workbench_preview.fret"
+
+extern readonly sv_material: Material = "editor.sv_material" @codec("registered-material-id")
+action inspector_pin() = "editor.inspector_pin"
+action fold(RowKey) = "fret.inspector.fold"
+action revert(RowKey) = "fret.inspector.revert"
+action keyframe(RowKey) = "fret.inspector.keyframe"
+action optional_value(RowKey) = "fret.inspector.optional"
+action list_add(RowKey) = "fret.inspector.list_add"
+action map_add(RowKey) = "fret.inspector.map_add"
+action list_up(RowKey) = "fret.inspector.list_up"
+action list_down(RowKey) = "fret.inspector.list_down"
+action list_remove(RowKey) = "fret.inspector.list_remove"
+action map_remove(RowKey) = "fret.inspector.map_remove"
+
+export struct InspectorRow {
+    id: RowKey; role: String; label: String;
+    kind: String? = null; depth: Int? = null; state: String? = null;
+    read_only: Bool? = null; optional: Bool? = null; present: Bool? = null;
+    override: String? = null; driven: Bool? = null; keyframe: String? = null;
+    list_item: Bool? = null; error: String? = null; expanded: Bool? = null;
+    path: String? = null; editor: String? = null; read_only_reason: String? = null;
+    value: Value = null; color_value: Color? = null; step: Number? = null;
+}
+
+style layer base (.workbench-value) { width: 100%; min-width: 0px; align-items: "center"; gap: $(space.xs); }
+
+layer components {
+    style (.workbench-inspector) { width: 100%; height: 100%; min-width: 0px; min-height: 0px; flex-direction: "column"; bg: $(surface.panel); }
+    style (.workbench-filter) { width: 100%; height: $(density.chrome); flex-shrink: 0; padding-x: $(space.sm); align-items: "center"; gap: $(space.sm); bg: $(surface.frame); }
+    style (.workbench-fields) { width: 100%; height: 0px; flex-grow: 1; min-height: 0px; flex-direction: "column"; }
+    style (.workbench-input) {
+        height: $(density.input); width: 0px; min-width: 0px; flex-grow: 1; padding-x: $(space.sm);
+        bg: $(surface.input); border-width: 1px; border-color: $(border.control); radius: $(radius.xs);
+        color: $(text.primary); font-family: $(font.ui); font-size: $(font.size-sm);
+        text-box-trim: "cap-alphabetic"; vertical-align: "center"; wrap: false; text-overflow: "ellipsis"; clip-children: true;
+    }
+    style (.workbench-input:focus-visible) { border-color: $(border.focus); ring-width: 1px; ring-color: $(border.focus); }
+    style (.workbench-input:invalid) { border-color: $(status.danger); }
+    style (.workbench-input:disabled) { color: $(text.secondary); }
+    style (.workbench-section) {
+        width: 100%; height: $(density.section); flex-shrink: 0; align-items: "center"; gap: $(space.sm); padding-x: $(space.lg);
+        bg: $(surface.section); border-bottom-width: 1px; border-color: $(border.default);
+    }
+    style (.workbench-section:hover) { bg: $(surface.hover); }
+    style (.workbench-section:focus-visible) { ring-width: 1px; ring-offset: -1px; ring-color: $(border.focus); }
+    style (.workbench-section-label) { font-weight: 600; }
+    style (.workbench-chevron:rtl) { rotation: 3.141593rad; }
+    style (.workbench-chevron.expanded) { rotation: 1.570796rad; }
+    style (.workbench-caption) {
+        width: 0px; min-width: 0px; flex-grow: 1; color: $(text.secondary); font-family: $(font.ui); font-size: $(font.size-sm);
+        text-box-trim: "cap-alphabetic"; vertical-align: "center"; wrap: false; text-overflow: "ellipsis";
+    }
+    style (.workbench-caption:disabled) { color: $(text.disabled); }
+    style (.workbench-command) {
+        width: 18px; height: $(density.input); flex-shrink: 0; align-items: "center"; justify-content: "center";
+        color: $(text.secondary); font-family: $(font.ui); font-size: $(font.size-sm); text-box-trim: "cap-alphabetic";
+        vertical-align: "center"; text-align: "center"; radius: $(radius.xs);
+    }
+    style (.workbench-command:hover) { bg: $(surface.hover); color: $(text.primary); }
+    style (.workbench-command:active) { bg: $(surface.pressed); }
+    style (.workbench-command.pinned) { bg: $(accent.subtle); color: $(accent.primary); }
+    style (.workbench-command:focus-visible) { ring-width: 1px; ring-color: $(border.focus); }
+    style (.workbench-command:disabled) { color: $(text.disabled); }
+    style (.workbench-axes) { display: "grid"; width: 100%; min-width: 0px; gap: $(space.xs); }
+    style (.workbench-number) {
+        width: 100%; min-width: 0px; height: $(density.input); align-items: "stretch"; bg: $(surface.input);
+        border-width: 1px; border-color: $(border.control); radius: $(radius.xs);
+    }
+    style (.workbench-number:hover) { border-color: $(border.strong); }
+    style (.workbench-number:focus-within) { border-color: $(border.focus); ring-width: 1px; ring-color: $(border.focus); }
+    style (.workbench-number[data-state="scrubbing"]) { bg: $(scrub.fill); }
+    style (.workbench-handle) {
+        width: 16px; flex-shrink: 0; bg: $(surface.control); border-start-width: 2px; border-color: $(border.control);
+        color: $(text.secondary); font-family: $(font.ui); font-size: $(font.size-sm); text-align: "center";
+        text-box-trim: "cap-alphabetic"; vertical-align: "center"; wrap: false; cursor: "ew-resize";
+    }
+    style (.workbench-handle:hover) { bg: $(surface.hover); }
+    style (.workbench-handle.x) { color: $(axis.x.ink); border-color: $(axis.x.base); }
+    style (.workbench-handle.y) { color: $(axis.y.ink); border-color: $(axis.y.base); }
+    style (.workbench-handle.z) { color: $(axis.z.ink); border-color: $(axis.z.base); }
+    style (.workbench-handle.w) { color: $(axis.w.ink); border-color: $(axis.w.base); }
+    style (.workbench-handle:disabled) { color: $(text.disabled); }
+    style (.workbench-number-input) {
+        width: 0px; min-width: 0px; flex-grow: 1; padding-x: $(space.xs); color: $(text.primary);
+        font-family: $(font.mono); font-size: $(font.size-sm); font-variant-numeric: "tabular";
+        text-direction: "ltr"; text-align: "end"; text-box-trim: "cap-alphabetic"; vertical-align: "center";
+        wrap: false; text-overflow: "ellipsis"; clip-children: true;
+    }
+    style (.workbench-number-input:invalid) { color: $(status.danger); }
+    style (.workbench-number-input:disabled) { color: $(text.disabled); }
+    style (.workbench-number-input.mixed) { placeholder-color: $(text.secondary); }
+
+    style (.workbench-number-input.mixed:disabled) { placeholder-color: $(text.disabled); }
+    style (.workbench-message) { min-width: 0px; padding: $(space.sm); color: $(text.muted); font-family: $(font.ui); font-size: $(font.size-sm); }
+    style (.workbench-error) { min-width: 0px; padding-x: $(space.lg); color: $(status.danger); font-family: $(font.ui); font-size: $(font.size-sm); }
+}
+
+template InspectorNumber {
+    param inout target: Number?
+    param title: String
+    param handle: String = "↔"
+    param caps: Value? = null
+    param mixed: Bool = false
+    param read_only: Bool = false
+    param step: Number = 0.01
+    param integer: Bool = false
+    drag_number &scrub @class(mixed, mixed) { key: "scrub";
+        class: "workbench-number"; focusable: false; read-only: read_only; value <=> target;
+        min: mixed ? null : caps.min; max: mixed ? null : caps.max;
+        soft-min: mixed ? caps.mixed_min : caps.soft_min; soft-max: mixed ? caps.mixed_max : caps.soft_max;
+        drag-speed: caps.speed ?? 0.01; step: step; integer: integer; precision: 2;
+        text &handle @part(handle) { key: "handle";  class: f"workbench-handle {lower(handle)}"; value: handle; }
+        text_input &input @part(input) @class(mixed, mixed) { key: "input";
+            class: "workbench-number-input"; aria-label: title; aria-valuetext: mixed ? "—" : null;
+            placeholder: mixed ? "—" : ""; read-only: read_only;
+        }
+    }
+}
+
+template VectorRow {
+    param rows: List<InspectorRow>?
+    param path: String
+    param label: String
+    param size: Int
+    param caps: Value?
+    param step: Number
+    box &axes @part(axes) @container(axis: inline) { key: "axes";
+        class: "workbench-axes"
+        grid-template-columns: (
+            match (size) {
+                3 => repeat(3, minmax(0px, 1fr)),
+                4 => $(self.width) >= 246px ? repeat(4, minmax(0px, 1fr)) : repeat(2, minmax(0px, 1fr)),
+                _ => repeat(2, minmax(0px, 1fr)),
+            }
+        )
+        for axis in (rows) key (axis.id) {
+            if (axis.role == "channel" && axis.path == path) {
+                InspectorNumber(
+                    target <=> axis.value, title: f"{label} {axis.label}", handle: axis.label,
+                    caps: caps, mixed: axis.state == "mixed", read_only: axis.read_only ?? false, step: step,
+                )
+            }
+        }
+    }
+}
+
+export template PropertyInspector {
+    state query: String = ""
+    state rows: List<InspectorRow>? = null
+    state numeric: Map<Value>? = null
+    state pinned: Bool = false
+    state has_selection: Bool = false
+    state feedback: String = ""
+
+    reflection_inspector &property_inspector { key: "property_inspector";
+        class: "workbench-inspector"; aria-label: "Property Inspector";
+        box {
+            class: "workbench-filter"
+            text_input &inspector_filter @part(filter) { key: "inspector_filter";
+                class: "workbench-input"; placeholder: "Filter properties…"; aria-label: "Filter properties";
+                value <=> query using change;
+            }
+            button &inspector_pin @class(pinned, pinned) { key: "inspector_pin";
+                class: "workbench-command"
+                aria-label: pinned ? "Follow selection" : "Pin inspector"
+                tooltip: pinned ? "Follow selection" : "Pin inspector"
+                disabled: !has_selection && !pinned
+                on click => emit inspector_pin()
+                icon("M6 3h12m-9 0v6l-3 3v2h12v-2l-3-3V3m-3 11v7") {
+                    width: 13px; height: 13px; stroke-width: 1.6; color: pinned ? $(accent.primary) : $(text.secondary); pointer-filter: "ignore-tree";
+                }
+            }
+        }
+        box &inspector_scroll { key: "inspector_scroll";
+            class: "workbench-fields"; scroll-axis: "vertical"; scroll-mode: "reserve"; overscroll-behavior: "contain"; focusable: false;
+            box &inspector_sections @part(sections) { key: "inspector_sections";
+                width: 100%; min-width: 0px; flex-direction: "column";
+                if (rows != null && len(rows) == 0) {
+                    text { class: "workbench-message"; value: has_selection ? "No matching properties" : "No selection"; }
+                }
+                for row in (rows) key (row.id) {
+                    if (row.role == "section") {
+                        button &section_fold { key: "section_fold";
+                            class: "workbench-section"; aria-label: row.label; aria-expanded: row.expanded;
+                            on click => emit fold(row.id);
+                            icon("M9 5l7 7-7 7") @class(expanded, row.expanded) {
+                                width: 12px; height: 12px; stroke-width: 2; class: "workbench-chevron"; color: $(text.secondary); pointer-filter: "ignore-tree";
+                            }
+                            text { class: "workbench-caption workbench-section-label"; value: row.label; pointer-filter: "ignore-tree"; }
+                        }
+                    }
+                    if (row.role == "field") {
+                        PropertyRow(
+                            label: row.label, label_width: 30%, label_max_width: 116px, label_indent: min(row.depth, 3) * 8px,
+                            reflow: row.kind == "vec4", read_only: row.read_only ?? false, reason: row.read_only_reason,
+                            overridden: row.override == "overridden" || row.override == "mixed", on_reset: revert,
+                            keyframe_state: row.driven ? "driven" : row.keyframe == "keyed-at-playhead" ? "keyed" :
+                                row.keyframe == "animated-unkeyed" || row.keyframe == "mixed" ? "animated" : "none",
+                            on_keyframe: row.keyframe != "unsupported" && row.keyframe != "unavailable" ? keyframe : null,
+                            action_arg: row.id,
+                        ) {
+                            slot control {
+                                box {
+                                    class: "workbench-value"
+                                    if (row.optional) {
+                                        button &optional_toggle { key: "optional_toggle";
+                                            class: "workbench-command"; label: row.present ? "−" : "+";
+                                            aria-label: row.present ? "Remove optional value" : "Add optional value";
+                                            disabled: row.read_only; on click => emit optional_value(row.id);
+                                        }
+                                    }
+                                    if (row.kind == "float" || row.kind == "int") {
+                                        InspectorNumber(
+                                            target <=> row.value, title: row.label, caps: numeric[row.path],
+                                            mixed: row.state == "mixed", step: row.step ?? (row.kind == "int" ? 1 : 0.01),
+                                            read_only: row.read_only ?? false, integer: row.kind == "int",
+                                        )
+                                    }
+                                    if (row.kind == "vec2" || row.kind == "vec3" || row.kind == "vec4") {
+                                        VectorRow(
+                                            rows: rows, path: row.path ?? "", label: row.label, caps: numeric[row.path],
+                                            step: row.step ?? 0.01, size: row.kind == "vec4" ? 4 : row.kind == "vec3" ? 3 : 2,
+                                        )
+                                    }
+                                    if (row.kind == "bool") {
+                                        checkbox &boolean_field { key: "boolean_field";
+                                            value <=> row.value; disabled: row.read_only;
+                                            box @part(trigger) {
+                                                class: "studio-inspector-checkbox"; aria-label: row.label;
+                                                if (row.state == "mixed") {
+                                                    icon("M5 12h14") { class: "studio-inspector-check"; stroke-width: 2.2; pointer-filter: "ignore-tree"; }
+                                                }
+                                                if (row.state != "mixed" && row.value == true) {
+                                                    icon("M5 13l4 4L19 7") { class: "studio-inspector-check"; stroke-width: 2.2; pointer-filter: "ignore-tree"; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (row.kind == "string") {
+                                        text_input &property_text { key: "property_text";
+                                            class: "workbench-input"; aria-label: row.label; value <=> row.editor using enter;
+                                            placeholder: row.state == "mixed" ? "—" : ""; disabled: row.read_only || (row.optional && !row.present);
+                                        }
+                                    }
+                                    if (row.kind == "color" || row.kind == "rgb") {
+                                        WorkbenchColorPicker(color: row.color_value, mixed: row.state == "mixed", label: row.label, read_only: row.read_only ?? false, material: sv_material)
+                                    }
+                                    if (row.kind == "list" || row.kind == "map") {
+                                        text { class: "workbench-caption"; value: row.state == "mixed" ? "—" : (row.count != null ? f"{row.count}" : ""); }
+                                        button &collection_add { key: "collection_add";
+                                            class: "workbench-command"; label: "+"; disabled: row.read_only;
+                                            aria-label: row.kind == "list" ? "Add list item" : "Add map entry";
+                                            on click => emit (row.kind == "list" ? list_add : map_add)(row.id);
+                                        }
+                                    }
+                                    if (row.list_item) {
+                                        button &list_up { key: "list_up";
+                                            class: "workbench-command"; label: "↑"; aria-label: "Move list item up"; disabled: row.read_only || row.label == "0";
+                                            on click => emit list_up(row.id);
+                                        }
+                                        button &list_down { key: "list_down";
+                                            class: "workbench-command"; label: "↓"; aria-label: "Move list item down"; disabled: row.read_only;
+                                            on click => emit list_down(row.id);
+                                        }
+                                        button &list_remove { key: "list_remove";
+                                            class: "workbench-command"; label: "×"; aria-label: "Remove list item"; disabled: row.read_only;
+                                            on click => emit list_remove(row.id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (row.error != "") { text { class: "workbench-error"; value: row.error; } }
+                    }
+                    if (row.role == "map-key") {
+                        PropertyRow(label: "Key", label_width: 30%, label_max_width: 116px, label_indent: 8px) {
+                            slot control {
+                                box {
+                                    class: "workbench-value"
+                                    text_input &map_key_edit { key: "map_key_edit";
+                                        class: "workbench-input"; value <=> row.editor using enter; aria-label: "Map key";
+                                        placeholder: "New key"; disabled: row.read_only; aria-invalid: row.error != "";
+                                    }
+                                    button &map_key_remove { key: "map_key_remove";
+                                        class: "workbench-command"; label: "×"; aria-label: "Remove map entry"; disabled: row.read_only;
+                                        on click => emit map_remove(row.id);
+                                    }
+                                }
+                            }
+                        }
+                        if (row.error != "") { text { class: "workbench-error"; value: row.error; } }
+                    }
+                }
+            }
+        }
+        if (feedback != "") {
+            text &inspector_feedback { key: "inspector_feedback";  class: "workbench-error"; value: feedback; }
+        }
+    }
+}

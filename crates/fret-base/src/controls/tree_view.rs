@@ -164,7 +164,7 @@ impl TreeRow {
 /// The fixed-topology template must declare writable local `row_key` and `label`
 /// strings and one `item` part. Optional `trigger` and plain-text `input` parts
 /// are descendants of `item`. The parent document supplies a `content` host slot
-/// in a vertical scroll viewport and may bind `on-rename` on `tree_view`.
+/// in a vertical scroll viewport and may bind `on rename(request)` on `tree_view`.
 #[derive(Debug, Clone)]
 pub struct TreeViewSkin {
     module: Arc<CompiledModule>,
@@ -1757,7 +1757,7 @@ impl BaseRuntime {
             return Err(TreeViewError::Unavailable);
         }
         let host = self.tree_view_host(tree, mount, id)?;
-        self.install_tree_view_skin(tree, store, id, host, skin.clone())?;
+        self.install_tree_view_skin(tree, store, Some(mount), id, host, skin.clone())?;
         self.refresh_tree_view(tree, store, id)?;
         self.tree_view_mut(id)
             .ok_or(TreeViewError::Unavailable)?
@@ -1800,6 +1800,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
+        mount: Option<&MountedBlueprint>,
         id: ControlId,
         host: RowHost,
         skin: TreeViewSkin,
@@ -1808,7 +1809,12 @@ impl BaseRuntime {
         let axis = view.axis()?;
         let mut rows = Rows::mount(tree, host, skin)?;
         rows.drag_kind = view.drag_kind.or(rows.skin.drag_kind);
-        let initialized = if view.model.visible.is_empty() {
+        let themed = mount.map_or(Ok(()), |mount| {
+            rows.pool.inherit_themes(tree, store, mount, host.content)
+        });
+        let initialized = if let Err(error) = themed {
+            Err(error.into())
+        } else if view.model.visible.is_empty() {
             rows.probe_empty(tree, store)
         } else {
             rows.sync(
@@ -1841,7 +1847,7 @@ impl BaseRuntime {
         skin: TreeViewSkin,
     ) {
         if self
-            .install_tree_view_skin(tree, store, id, host, skin.clone())
+            .install_tree_view_skin(tree, store, None, id, host, skin.clone())
             .is_ok()
         {
             return;
@@ -2337,6 +2343,24 @@ impl BaseRuntime {
         let _ = self.refresh_tree_view(tree, store, id);
     }
 
+    pub(super) fn sync_tree_view_themes(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+    ) {
+        for id in self.pooled_trees.iter().copied() {
+            if let Behavior::TreeView(view) = &mut self.controls[id].behavior
+                && let Some(rows) = &mut view.rows
+                && mount.is_live_node(rows.host.content)
+            {
+                let _ = rows
+                    .pool
+                    .inherit_themes(tree, store, mount, rows.host.content);
+            }
+        }
+    }
+
     pub(super) fn retire_tree_view(
         &mut self,
         tree: &mut UiTree,
@@ -2455,10 +2479,12 @@ impl BaseRuntime {
                         self.emit_control_action(
                             tree,
                             id,
-                            root,
-                            surface,
-                            seat,
-                            source,
+                            crate::EditOrigin {
+                                target: root,
+                                surface,
+                                seat,
+                                source,
+                            },
                             "activate",
                             Some(UiValue::from(key.as_str())),
                         )
@@ -2497,10 +2523,12 @@ impl BaseRuntime {
         self.emit_control_action(
             tree,
             id,
-            root,
-            surface,
-            seat,
-            source,
+            crate::EditOrigin {
+                target: root,
+                surface,
+                seat,
+                source,
+            },
             "expand",
             Some(payload),
         )
@@ -2736,10 +2764,12 @@ impl BaseRuntime {
                     .emit_control_action(
                         input.tree,
                         id,
-                        control.root,
-                        input.surface,
-                        seat,
-                        ChangeSource::Keyboard,
+                        crate::EditOrigin {
+                            target: control.root,
+                            surface: input.surface,
+                            seat,
+                            source: ChangeSource::Keyboard,
+                        },
                         "delete",
                         Some(UiValue::List(keys.into_iter().collect())),
                     )
@@ -2812,10 +2842,12 @@ impl BaseRuntime {
             self.emit_control_action(
                 input.tree,
                 id,
-                root,
-                input.surface,
-                seat,
-                source,
+                crate::EditOrigin {
+                    target: root,
+                    surface: input.surface,
+                    seat,
+                    source,
+                },
                 "expand",
                 Some(UiValue::Object(Arc::new(
                     [
@@ -3093,7 +3125,7 @@ impl BaseRuntime {
     fn commit_tree_rename(
         &mut self,
         tree: &mut UiTree,
-        store: &DataStore,
+        _store: &DataStore,
         id: ControlId,
         restore_focus: bool,
     ) {
@@ -3116,7 +3148,7 @@ impl BaseRuntime {
             && let Some(info) = view.row_info(&rename.key).filter(|info| !info.row.disabled)
             && let Some(edit) = tree.text_edit(rename.editor)
             && edit.draft() != info.row.label.as_str()
-            && let Some(&action) = control.actions.get(&("rename", control.root))
+            && let Some(&route) = control.actions.get(&("rename", control.root))
         {
             let payload = UiValue::Object(Arc::new(
                 [
@@ -3126,9 +3158,7 @@ impl BaseRuntime {
                 .into_iter()
                 .collect(),
             ));
-            let action = UiAction::Trigger {
-                source: rename.editor,
-                action,
+            let input = fret_core::input::AuthoredEventInput {
                 payload: Some(payload),
                 source_kind: ChangeSource::Keyboard,
                 seat: rename.seat,
@@ -3137,12 +3167,13 @@ impl BaseRuntime {
                 point: None,
                 command_context: None,
             };
-            if let Some(action) = view
-                .guard_action(tree, store, action)
-                .and_then(|action| view.validate_action(tree, action))
-            {
-                tree.emit_action(action);
-            }
+            route.dispatch(
+                tree,
+                control.root,
+                rename.editor,
+                &fret_core::EventKind::named("rename"),
+                input,
+            );
         }
         self.cancel_tree_rename(tree, id, restore_focus);
         self.project(tree, id);
@@ -3220,10 +3251,12 @@ impl BaseRuntime {
         self.emit_control_action(
             tree,
             id,
-            control.root,
-            surface,
-            seat,
-            source,
+            crate::EditOrigin {
+                target: control.root,
+                surface,
+                seat,
+                source,
+            },
             "drop",
             Some(tree_drop_value(&keys, target, zone)),
         )
@@ -3314,7 +3347,18 @@ impl BaseRuntime {
                 Some((id, control.root, *source_kind, value))
             });
         if let Some((id, root, source, value)) = drop {
-            self.emit_control_action(tree, id, root, surface, seat, source, "drop", Some(value));
+            self.emit_control_action(
+                tree,
+                id,
+                crate::EditOrigin {
+                    target: root,
+                    surface,
+                    seat,
+                    source,
+                },
+                "drop",
+                Some(value),
+            );
         }
     }
 
@@ -3370,6 +3414,9 @@ impl BaseRuntime {
             DragPayload::new(kind, tree.semantics_id(node))
         };
         payload.text = Some(key.clone());
+        if !self.timed.insert(tree, id, control.root) {
+            return;
+        }
         if payload.handles.len() > 1 {
             tree.set_drag_source(node, Some(payload.clone()));
         }
@@ -3382,7 +3429,6 @@ impl BaseRuntime {
             payload,
         });
         rows.register_drop_targets(tree, &view.model);
-        self.timed.insert(id);
     }
 
     fn update_tree_hover(&mut self, tree: &mut UiTree, id: ControlId) -> bool {
@@ -3438,7 +3484,7 @@ impl BaseRuntime {
             view.dwell = Duration::ZERO;
         }
         if armed || candidate.is_some() {
-            self.timed.insert(id);
+            let _ = self.timed.insert(tree, id, self.controls[id].root);
         } else {
             self.timed.remove(&id);
         }

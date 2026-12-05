@@ -1,149 +1,262 @@
+@fret(1)
+
 import "button.fret"
 import "field.fret"
 import "overlay_motion.fret"
-import "@fret-ui/icons/index.fret" as=icons
-
-layer "components" {
-    style ".app-command-palette" { min-width 0; flex-direction column; align-items stretch; gap $space.sm; }
-    style ".app-command-panel.app-overlay-surface" { gap $space.sm; padding $space.lg; }
-    style ".app-command-panel[presentation='embedded']" { box-shadow $shadow.control; }
-    style ".app-command-header" { flex-shrink 0; align-items center; justify-content space-between; gap $space.sm; }
-    style ".app-command-results" { min-height 0; flex-direction column; gap "{$space.xs / 2}"; overscroll-behavior contain; }
-    style ".app-command-empty" { padding $space.sm; color $text.secondary; font-family $font.ui; font-size $font.size-sm; }
-
-    export style ".app-command-result" {
-        width "100%"
-        min-height $control.row-height
-        flex-shrink 0
-        padding $space.xs
-        padding-start $space.sm
-        padding-end $space.sm
-        gap $space.sm
-        align-items center
-        justify-content space-between
-        radius $radius.sm
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-md
-        text-align start
-        text-box-trim "cap-alphabetic"
-        cursor pointer
-        transition bg "80ms" ease-out
-    }
-    export style ".app-command-result:hover:not(:disabled)" { bg $surface.hover; }
-    export style ".app-command-result:focus-visible" { bg $surface.hover; ring-color $border.focus; ring-width 2; ring-offset 1; }
-    export style ".app-command-result[data-active='true']" { bg $surface.hover; }
-    export style ".app-command-result:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
-    export style ".app-command-result:disabled" { color $text.disabled; cursor auto; }
-
-    style ".app-command-result-label" {
-        min-width 0
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-md
-        text-box-trim "cap-alphabetic"
-        overflow-wrap anywhere
-        pointer-filter ignore-tree
-    }
-    style ".app-command-result-shortcut" {
-        flex-shrink 0
-        color $text.secondary
-        font-family $font.mono
-        font-features "liga=0, calt=0"
-        font-size $font.size-sm
-        text-box-trim "cap-alphabetic"
-        pointer-filter ignore-tree
-    }
-    style ".app-command-result-label:disabled" { color $text.disabled; }
-    style ".app-command-result-shortcut:disabled" { color $text.disabled; }
+import "@fret-ui/icons/index.fret" as icons
+export struct CommandItem {
+    id: RowKey
+    label: String
+    disabled: Bool = false
+    shortcut: String? = null
 }
 
+@style-facts { presentation: String }
+
+style (.app-command-palette) {
+    min-width: 0px
+    flex-direction: "column"
+    align-items: "stretch"
+    gap: $(space.sm)
+}
+style (.app-command-panel.app-overlay-surface) {
+    gap: $(space.sm)
+    padding: $(space.lg)
+}
+style (.app-command-panel[presentation="embedded"]) {
+    box-shadow: $(shadow.control)
+}
+style (.app-command-header) {
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "space-between"
+    gap: $(space.sm)
+}
+style (.app-command-results) {
+    min-height: 0px
+    flex-direction: "column"
+    gap: $(space.xs) / 2
+    overscroll-behavior: "contain"
+}
+style (.app-command-empty) {
+    padding: $(space.sm)
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+}
+export style (.app-command-result) {
+    width: 100%
+    min-height: $(control.row-height)
+    flex-shrink: 0
+    padding: $(space.xs)
+    padding-start: $(space.sm)
+    padding-end: $(space.sm)
+    gap: $(space.sm)
+    align-items: "center"
+    justify-content: "space-between"
+    radius: $(radius.sm)
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    text-align: "start"
+    text-box-trim: "cap-alphabetic"
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease-out")
+}
+export style (.app-command-result:hover:not(:disabled)) {
+    bg: $(surface.hover)
+}
+export style (.app-command-result:focus-visible) {
+    bg: $(surface.hover)
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+export style (.app-command-result[data-active="true"]) {
+    bg: $(surface.hover)
+}
+export style (.app-command-result:active:not(:disabled)) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+export style (.app-command-result:disabled) {
+    color: $(text.disabled)
+    cursor: "auto"
+}
+export style (.app-command-result-label) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    text-box-trim: "cap-alphabetic"
+    overflow-wrap: "anywhere"
+    pointer-filter: "ignore-tree"
+}
+export style (.app-command-result-shortcut) {
+    flex-shrink: 0
+    color: $(text.secondary)
+    font-family: $(font.mono)
+    font-features: "liga=0, calt=0"
+    font-size: $(font.size-sm)
+    text-box-trim: "cap-alphabetic"
+    pointer-filter: "ignore-tree"
+}
+export style (.app-command-result-label:disabled) {
+    color: $(text.disabled)
+}
+export style (.app-command-result-shortcut:disabled) {
+    color: $(text.disabled)
+}
 template AppRegisteredCommand {
-    box part=option class=app-command-result {
-        text part=option-label class=app-command-result-label
-        text part=shortcut class=app-command-result-shortcut
+    box @part(option) {
+        class: "app-command-result"
+        text @part(option-label) {
+            class: "app-command-result-label"
+        }
+        text @part(shortcut) {
+            class: "app-command-result-shortcut"
+        }
     }
 }
-
 // Omit `query` for instance-local search. Pass a writable string path to control it.
 // `items` takes { id, label, disabled?, shortcut? }. Selecting an item emits its id.
 // A custom `results` slot receives `search_query` and `matches`. Pass `items` to share the built-in filter and empty state.
 export template CommandPalette {
-    param query #null
-    param items #null
-    param open #false
-    param presentation "modal"
-    param title "Command palette"
-    param trigger_label "Open command palette"
-    param close_label "Close"
-    param search_label "Search commands"
-    param empty_label "No matching commands"
-    param results_height 96
-    param on_open #null
-    param on_dismiss #null
-    param on_select #null
-    state local_query: string = ""
-    tokens { command-palette.matches "{filter_contains(items, 'label', query ?? local_query)}"; }
-
-    command_palette id=command-palette part=root class=app-command-palette ...rest \
-        bind:open="{open}" query="{query}" presentation="{presentation}" placement-inset=$space.xl \
-        authored-results="{items != null || has_slot('results')}" \
-        scrim-color=$scrim.modal backdrop-blur="{presentation != 'embedded' && !$env.high-contrast && !$env.reduced-transparency ? $overlay.blur : 0}" {
-        if "{presentation != 'embedded' || has_slot('trigger')}" id=command-palette-show-trigger {
-            box id=command-palette-anchor part=anchor {
-                slot trigger id=slot-trigger {
-                    button id=command-palette-trigger part=trigger class="app-button app-button-text" variant=outline size=sm \
-                        aria-label="{trigger_label}" aria-expanded="{open}" on-click="{on_open}" {
-                        use icons::Icon path=$icons::icon.search size=14 color=$text.secondary pointer-filter=ignore-tree
-                        text class=app-button-text variant=outline size=sm value="{trigger_label}" pointer-filter=ignore-tree
+    param inout query: String? = null
+    param items: List<CommandItem>? = null
+    param inout open: Bool = false
+    param presentation: String = "modal"
+    param title: String = "Command palette"
+    param trigger_label: String = "Open command palette"
+    param close_label: String = "Close"
+    param search_label: String = "Search commands"
+    param empty_label: String = "No matching commands"
+    param results_height: Int = 96
+    param show_close: Bool = false
+    event open()
+    event dismiss()
+    event select(RowKey)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    state local_query: String = ""
+    @tokens {
+        command-palette.matches: filter_contains(items, "label", query ?? local_query)
+    }
+    command_palette &command_palette @part(root) ...root {
+        class: "app-command-palette"
+        open <=>? open
+        query: query
+        presentation: presentation
+        placement-inset: $(space.xl)
+        authored-results: items != null || has_slot("results")
+        scrim-color: $(scrim.modal)
+        backdrop-blur: presentation != "embedded" && ($(env.high-contrast) != true) && ($(env.reduced-transparency) != true) ? $(overlay.blur) : 0
+        if (presentation != "embedded" || has_slot("trigger")) {
+            box &command_palette_anchor {
+                slot trigger {
+                    button &command_palette_trigger @part(trigger) {
+                        key: "command_palette_trigger"
+                        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                        aria-label: trigger_label
+                        aria-expanded: open
+                        on click => emit self::open()
+                        icons::Icon(path: $(icons::icon.search), size: 14, color: $(text.secondary)) {
+                            root {
+                                pointer-filter: "ignore-tree"
+                            }
+                        }
+                        text {
+                            class: "app-button-text app-button-variant-outline app-button-size-sm"
+                            value: trigger_label
+                            pointer-filter: "ignore-tree"
+                        }
                     }
                 }
             }
         }
-            box id=command-palette-panel part=content class="app-overlay-surface app-command-panel" class:app-overlay-motion="{presentation != 'embedded'}" \
-                presentation="{presentation}" width="{presentation == 'embedded' ? '100%' : min(416, $env.vw - 2 * $space.lg)}" \
-                role="{presentation == 'embedded' ? 'box' : 'dialog'}" \
-                labelled-by="#command-palette-title" on-dismiss="{on_dismiss}" {
-                box id=command-palette-header part=header class=app-command-header {
-                    text id=command-palette-title part=title class=app-overlay-title value="{title}"
-                    if "{on_dismiss != null}" id=command-palette-can-close {
-                        button id=command-palette-close part=close class="app-button app-button-text" variant=ghost size=sm label="{close_label}" on-click="{on_dismiss}"
+        box &command_palette_panel @part(content) @fact(presentation, presentation) @class(
+            app-overlay-motion,
+            presentation != "embedded"
+        ) {
+            key: "command_palette_panel"
+            class: "app-overlay-surface app-command-panel"
+            width: presentation == "embedded" ? "100%" : min(416, $(env.vw) - 2 * $(space.lg))
+            role: presentation == "embedded" ? "box" : "dialog"
+            labelled-by: "#command_palette_title"
+            on dismiss => emit self::dismiss()
+            box &command_palette_header {
+                class: "app-command-header"
+                text &command_palette_title {
+                    key: "command_palette_title"
+                    class: "app-overlay-title"
+                    value: title
+                }
+                if (show_close) {
+                    button &command_palette_close @part(close) {
+                        key: "command_palette_close"
+                        class: "app-button app-button-text app-button-variant-ghost app-button-size-sm"
+                        label: close_label
+                        on click => emit self::dismiss()
                     }
                 }
-                text id=command-palette-search-label part=search-label class=app-field-label value="{search_label}"
-                if "{query != null}" id=command-palette-controlled-search {
-                    text_input id=command-palette-search part=input class="app-input-group app-field-control" labelled-by="#command-palette-search-label" \
-                        bind:value="{query}" commit=change autofocus=#true
-                }
-                else {
-                    text_input id=command-palette-search part=input class="app-input-group app-field-control" labelled-by="#command-palette-search-label" \
-                        bind:value="{local_query}" commit=change autofocus=#true
-                }
-                scroll_view id=command-palette-results part=results class=app-command-results height="{results_height}" {
-                    if "{!has_slot('results') || items != null}" id=command-palette-no-items {
-                        text id=command-palette-empty part=empty class=app-command-empty role=status aria-live=polite value="{empty_label}"
+            }
+            text &command_palette_search_label {
+                key: "command_palette_search_label"
+                class: "app-field-label"
+                value: search_label
+            }
+            text_input &command_palette_search @part(input) {
+                key: "command_palette_search"
+                class: "app-input-group app-field-control"
+                labelled-by: "#command_palette_search_label"
+                value <=>? (query ?? local_query) using change
+                autofocus: true
+            }
+            scroll_view &command_palette_results @part(results) {
+                class: "app-command-results"
+                height: results_height
+                overscroll-behavior: "contain"
+                if (!has_slot("results") || items != null) {
+                    text &command_palette_empty @part(empty) {
+                        class: "app-command-empty"
+                        role: "status"
+                        aria-live: "polite"
+                        value: empty_label
                     }
-                    slot results id=slot-results search_query="{query ?? local_query}" matches="{$command-palette.matches}" {
-                        for item=item in="{items}" key=id id=command-palette-items {
-                            button id=command-palette-item part=option item-key="{item.id}" class=app-command-result aria-label="{item.label}" \
-                                disabled="{item.disabled == true}" on-click="{on_select}" arg="{item.id}" {
-                                text id=command-palette-item-label part=option-label class=app-command-result-label value="{item.label}"
-                                if "{item.shortcut != null && item.shortcut != ''}" id=command-palette-item-has-shortcut {
-                                    text id=command-palette-item-shortcut class=app-command-result-shortcut value="{item.shortcut}"
+                }
+                slot results(
+                    search_query: query ?? local_query,
+                    matches: $(command-palette.matches),
+                ) {
+                    for item in (items) key (item.id) {
+                        button &command_palette_item @part(option) {
+                            key: "command_palette_item"
+                            item-key: item.id
+                            class: "app-command-result"
+                            aria-label: item.label
+                            disabled: item.disabled == true
+                            on click => emit self::select(item.id)
+                            text &command_palette_item_label @part(option-label) {
+                                class: "app-command-result-label"
+                                value: item.label
+                            }
+                            if (item.shortcut != null && item.shortcut != "") {
+                                text &command_palette_item_shortcut {
+                                    class: "app-command-result-shortcut"
+                                    value: item.shortcut
                                 }
                             }
                         }
-                        if "{items == null}" id=command-palette-registered {
-                            use AppRegisteredCommand id=command-slot-1
-                            use AppRegisteredCommand id=command-slot-2
-                            use AppRegisteredCommand id=command-slot-3
-                            use AppRegisteredCommand id=command-slot-4
-                            use AppRegisteredCommand id=command-slot-5
-                            use AppRegisteredCommand id=command-slot-6
-                        }
+                    }
+                    if (items == null) {
+                        AppRegisteredCommand &command_slot_1()
+                        AppRegisteredCommand &command_slot_2()
+                        AppRegisteredCommand &command_slot_3()
+                        AppRegisteredCommand &command_slot_4()
+                        AppRegisteredCommand &command_slot_5()
+                        AppRegisteredCommand &command_slot_6()
                     }
                 }
-                slot footer id=slot-footer
             }
+            slot footer
+        }
     }
 }

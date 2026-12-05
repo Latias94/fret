@@ -1,217 +1,568 @@
-import "scrub_number.fret"
+@fret(1)
 
-layer studio-color-picker {
-    style ".studio-color-panel" {
-        width 265
-        padding $space.xl
-        flex-direction column
-        align-items start
-        gap $space.lg
-        bg $surface.overlay
-        border-width 1
-        border-color $border.control
-        radius $radius.lg
-        shadow-color $shadow.overlay
-        shadow-blur 12
-        shadow-offset-y 5
+action save_swatch() = "fret.color.save_swatch"
+action eyedropper() = "fret.color.eyedropper"
+action cancel_eyedropper() = "fret.color.cancel_eyedropper"
+action saved_swatch(Color) = "fret.color.saved_swatch"
+action recent_swatch(Color) = "fret.color.recent_swatch"
+
+import "scrub_number.fret"
+layer components {
+    style (.studio-color-panel) {
+        width: 265px
+        padding: $(space.xl)
+        flex-direction: "column"
+        align-items: "start"
+        gap: $(space.lg)
+        bg: $(surface.overlay)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.lg)
+        shadow-color: $(shadow.overlay)
+        shadow-blur: 12
+        shadow-offset-y: 5
     }
-    style ".studio-color-plane" { width 161; height 161; align-self center; flex-shrink 0; radius $radius.sm; clip-children #true; bg $surface.input; }
-    style ".studio-color-plane:disabled" { cursor not-allowed; }
-    style ".studio-color-cursor" {
-        width 12
-        height 12
-        radius $radius.pill
-        border-width 2
-        border-color $text.primary
-        ring-width 1
-        ring-color $surface.base
-        translate-x -6
-        translate-y -6
+    style (.studio-color-plane) {
+        width: 161px
+        height: 161px
+        align-self: "center"
+        flex-shrink: 0
+        radius: $(radius.sm)
+        clip-children: true
+        bg: $(surface.input)
+    }
+    style (.studio-color-plane:disabled) {
+        cursor: "not-allowed"
+    }
+    style (.studio-color-cursor) {
+        width: 12px
+        height: 12px
+        radius: $(radius.pill)
+        border-width: 2
+        border-color: $(text.primary)
+        ring-width: 1
+        ring-color: $(surface.base)
+        translate-x: -6
+        translate-y: -6
     }
     // The 234 px track places the 30-degree sample at a pixel center at 1x.
-    style ".studio-color-hue-track" { width 234; height 8; flex-shrink 0; radius $radius.pill; clip-children #true; bg $surface.input; }
-    style ".studio-color-hue-thumb" {
-        width 14
-        height 14
-        radius $radius.pill
-        bg $surface.elevated
-        border-width 1
-        border-color $border.strong
-        transition bg "80ms" ease-out
-        transition border-color "80ms" ease-out
+    style (.studio-color-hue-track) {
+        width: 234px
+        height: 8px
+        flex-shrink: 0
+        radius: $(radius.pill)
+        clip-children: true
+        bg: $(surface.input)
     }
-    style ".studio-color-hue-thumb:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    style ".studio-color-hue-thumb:hover" { border-color $accent.primary; }
-    style ".studio-color-hue-thumb:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
-    style ".studio-color-hue-thumb:disabled" { border-color $border.subtle; }
-    style ".studio-color-label" { font-family $font.ui; font-size $font.size-sm; color $text.secondary; text-box-trim "cap-alphabetic"; }
-    style ".studio-color-hex" {
-        width 0
-        min-width 0
-        flex-grow 1
-        height $density.input
-        padding-start $space.md
-        padding-end $space.md
-        bg $surface.input
-        border-width 1
-        border-color $border.control
-        radius $radius.sm
-        font-family $font.mono
-        font-size $font.size-sm
-        font-variant-numeric tabular
-        text-direction ltr
-        vertical-align center
-        color $text.primary
+    style (.studio-color-hue-thumb) {
+        width: 14px
+        height: 14px
+        radius: $(radius.pill)
+        bg: $(surface.elevated)
+        border-width: 1
+        border-color: $(border.strong)
+        @transition(bg, 80.0ms, "ease-out")
+        @transition(border-color, 80.0ms, "ease-out")
     }
-    style ".studio-color-hex:invalid" { border-color $status.danger; }
-    style ".studio-color-hex:hover:not(:invalid)" { border-color $border.strong; }
-    style ".studio-color-hex:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    style ".studio-color-hex:disabled" { color $text.disabled; }
-    style ".studio-color-error" { font-family $font.ui; font-size $font.size-sm; color $status.danger; }
-    style ".studio-palette" { width "100%"; flex-direction column; gap $space.xs; }
-    style ".studio-palette-line" { width "100%"; flex-wrap wrap; align-items center; gap $space.xs; }
-    style ".studio-palette-command" {
-        height $density.input; padding-x $space.sm; align-items center; justify-content center;
-        color $text.primary; font-size $font.size-sm; bg $surface.control; radius $radius.xs;
+    style (.studio-color-hue-thumb:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
     }
-    style ".studio-palette-command:hover" { bg $surface.hover; }
-    style ".studio-palette-command:disabled" { color $text.disabled; }
-    style ".studio-palette-color" { width 22; height 18; border-width 1; border-color $border.control; radius $radius.xs; }
-    style ".studio-palette-command:focus-visible" { ring-width 2; ring-color $border.focus; }
-    style ".studio-palette-color:focus-visible" { ring-width 2; ring-color $border.focus; }
+    style (.studio-color-hue-thumb:hover) {
+        border-color: $(accent.primary)
+    }
+    style (.studio-color-hue-thumb:active) {
+        bg: $(surface.pressed)
+        @transition(bg, 0.0ms, "linear")
+        @transition(border-color, 0.0ms, "linear")
+    }
+    style (.studio-color-hue-thumb:disabled) {
+        border-color: $(border.subtle)
+    }
+    style (.studio-color-label) {
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        color: $(text.secondary)
+        text-box-trim: "cap-alphabetic"
+    }
+    style (.studio-color-hex) {
+        width: 0px
+        min-width: 0px
+        flex-grow: 1
+        height: $(density.input)
+        padding-start: $(space.md)
+        padding-end: $(space.md)
+        bg: $(surface.input)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
+        font-family: $(font.mono)
+        font-size: $(font.size-sm)
+        font-variant-numeric: "tabular"
+        text-direction: "ltr"
+        vertical-align: "center"
+        color: $(text.primary)
+    }
+    style (.studio-color-hex:invalid) {
+        border-color: $(status.danger)
+    }
+    style (.studio-color-hex:hover:not(:invalid)) {
+        border-color: $(border.strong)
+    }
+    style (.studio-color-hex:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
+        ring-color: $(border.focus)
+    }
+    style (.studio-color-hex:disabled) {
+        color: $(text.disabled)
+    }
+    style (.studio-color-error) {
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        color: $(status.danger)
+    }
+    style (.studio-palette) {
+        width: 100%
+        flex-direction: "column"
+        gap: $(space.xs)
+    }
+    style (.studio-palette-line) {
+        width: 100%
+        flex-wrap: "wrap"
+        align-items: "center"
+        gap: $(space.xs)
+    }
+    style (.studio-palette-command) {
+        height: $(density.input)
+        padding-x: $(space.sm)
+        align-items: "center"
+        justify-content: "center"
+        color: $(text.primary)
+        font-size: $(font.size-sm)
+        bg: $(surface.control)
+        radius: $(radius.xs)
+    }
+    style (.studio-palette-command:hover) {
+        bg: $(surface.hover)
+    }
+    style (.studio-palette-command:disabled) {
+        color: $(text.disabled)
+    }
+    style (.studio-palette-color) {
+        width: 22px
+        height: 18px
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.xs)
+    }
+    style (.studio-palette-command:focus-visible) {
+        ring-width: 2
+        ring-color: $(border.focus)
+    }
+    style (.studio-palette-color:focus-visible) {
+        ring-width: 2
+        ring-color: $(border.focus)
+    }
+}
+export struct ColorPickerView {
+    open: Bool = false
+    linear: Color? = null
+    base_rgba: Vec4? = null
+    hue: Number = 0
+    saturation: Number = 0
+    tone: Number = 0
+    alpha: Number = 1
+    ev: Number = 0
+    ev_min: Number = 0
+    ev_max: Number = 0
+    ev_step: Number = 0
+    plane_x: Length = 0%
+    plane_y: Length = 100%
+    hue_x: Length = 0%
+    alpha_x: Length = 100%
+    ev_x: Length = 0%
+    plane_mode: Number = 0
+    readout: "linear" | "srgb" | "hex" = "srgb"
+    hex: String = ""
+    hex_sdr_preview: Bool = false
+    invalid_part: String = ""
+    sampling: Bool = false
+}
+
+export struct ColorPickerSwatch {
+    id: RowKey
+    color: Color
+    display: Color
+    label: String
+}
+
+export struct ColorPickerSwatches {
+    saved: List<ColorPickerSwatch> = []
+    recent: List<ColorPickerSwatch> = []
 }
 
 export template ColorPickerPalette {
-    param picker_view
-    param swatches
-    param sample_scope #null
-    param disabled #false
-    box class=studio-palette {
-        box class=studio-palette-line {
-            button "Save swatch" id=save-swatch part=save-swatch class=studio-palette-command disabled="{disabled}" on-click="{'fret.color.save_swatch'}"
-            if "{sample_scope != null && !picker_view.sampling}" id=start-sampling {
-                button "Eyedropper" id=eyedropper part=eyedropper class=studio-palette-command disabled="{disabled}" \
-                    tooltip="{sample_scope}" on-click="{'fret.color.eyedropper'}"
+    param picker_view: ColorPickerView? = null
+    param swatches: ColorPickerSwatches? = null
+    param sample_scope: String? = null
+    param disabled: Bool = false
+    box {
+        class: "studio-palette"
+        box {
+            class: "studio-palette-line"
+            button &save_swatch @part(save-swatch) {
+                key: "save-swatch"
+                value: "Save swatch"
+                class: "studio-palette-command"
+                disabled: disabled
+                on click => emit save_swatch()
             }
-            if "{picker_view.sampling == true}" id=stop-sampling {
-                button "Cancel eyedropper" id=cancel-eyedropper part=cancel-eyedropper class=studio-palette-command on-click="{'fret.color.cancel_eyedropper'}"
+            if (sample_scope != null && picker_view.sampling != true) {
+                button &eyedropper @part(eyedropper) {
+                    key: "eyedropper"
+                    value: "Eyedropper"
+                    class: "studio-palette-command"
+                    disabled: disabled
+                    tooltip: sample_scope
+                    on click => emit eyedropper()
+                }
             }
-        }
-        if "{picker_view.sampling == true}" id=sampling-status {
-            text class=studio-color-label role=status aria-live=polite value="{sample_scope}"
-        }
-        if "{len(swatches.saved) > 0}" id=saved-colors {
-            box class=studio-palette-line {
-                text "Saved" class=studio-color-label
-                for id=saved-swatches item=swatch in="{swatches.saved}" key=id {
-                    button id=saved-swatch part=saved-swatch class=studio-palette-color bg="{swatch.display}" \
-                        aria-label="{swatch.label}" disabled="{disabled}" on-click="{'fret.color.saved_swatch'}" arg="{swatch.color}"
+            if (picker_view.sampling == true) {
+                button &cancel_eyedropper @part(cancel-eyedropper) {
+                    value: "Cancel eyedropper"
+                    class: "studio-palette-command"
+                    on click => emit cancel_eyedropper()
                 }
             }
         }
-        if "{len(swatches.recent) > 0}" id=recent-colors {
-            box class=studio-palette-line {
-                text "Recent" class=studio-color-label
-                for id=recent-swatches item=swatch in="{swatches.recent}" key=id {
-                    button id=recent-swatch part=recent-swatch class=studio-palette-color bg="{swatch.display}" \
-                        aria-label="{swatch.label}" disabled="{disabled}" on-click="{'fret.color.recent_swatch'}" arg="{swatch.color}"
+        if (picker_view.sampling == true) {
+            text {
+                class: "studio-color-label"
+                role: "status"
+                aria-live: "polite"
+                value: sample_scope
+            }
+        }
+        if (len(swatches.saved) > 0) {
+            box {
+                class: "studio-palette-line"
+                text {
+                    value: "Saved"
+                    class: "studio-color-label"
+                }
+                for swatch in (swatches.saved) key (swatch.id) {
+                    button &saved_swatch @part(saved-swatch) {
+                        key: "saved-swatch"
+                        class: "studio-palette-color"
+                        bg: swatch.display
+                        aria-label: swatch.label
+                        disabled: disabled
+                        on click => emit saved_swatch(swatch.color)
+                    }
+                }
+            }
+        }
+        if (len(swatches.recent) > 0) {
+            box {
+                class: "studio-palette-line"
+                text {
+                    value: "Recent"
+                    class: "studio-color-label"
+                }
+                for swatch in (swatches.recent) key (swatch.id) {
+                    button &recent_swatch @part(recent-swatch) {
+                        class: "studio-palette-color"
+                        bg: swatch.display
+                        aria-label: swatch.label
+                        disabled: disabled
+                        on click => emit recent_swatch(swatch.color)
+                    }
                 }
             }
         }
     }
 }
-
 export template ColorPickerPopover {
-    param open
-    param sv_material #null
-    param label "Color"
-    param on_open #null
-    param sample_scope #null
-
-    state picker_view #null
-    state picker_swatches #null
-    state h #null
-    state s #null
-    state v #null
-    state r #null
-    state g #null
-    state b #null
-    state a #null
-    state hex: string = ""
-    state hex_invalid: bool = #false
-    state mixed: bool = #false
-    state read_only: bool = #true
-    state has_alpha: bool = #true
-    state plane_hue: float = 0.0
-    state cursor_x (pct)0
-    state cursor_y (pct)100
-
-    popover id=color-picker bind:open="{open}" delegate-open="{on_open != null}" trigger-wrapper="{has_slot('trigger')}" ...rest {
-        if "{has_slot('trigger')}" id=color-picker-custom-trigger {
-            box id=color-picker-anchor part=trigger { slot trigger id=trigger-content; }
-        }
-        else {
-            button id=color-picker-trigger part=trigger label="{label}" on-click="{open ? null : on_open}"
-        }
-        scroll_view id=color-picker-panel part=content class=studio-color-panel aria-label="{label}" pointer-filter=stop \
-            scroll-axis=vertical focusable=#false max-height="{max(1, $env.vh - 2 * $space.sm)}" {
-            box part=panel flex-direction=column flex-shrink=0 align-items=start gap=$space.lg {
-            viewport id=color-picker-sv part=plane class=studio-color-plane interactive=#true focusable="{picker_view != null}" \
-                disabled="{read_only && picker_view == null}" cursor=crosshair aria-label="Saturation and value" {
-                custom id=color-picker-sv-material part=sv-material material="{sv_material}" \
-                    width="100%" height="100%" material-param.float.0="{picker_view.hue ?? plane_hue}" pointer-filter=ignore-tree
-                box id=color-picker-cursor part=sv-cursor class=studio-color-cursor position=absolute \
-                    inset-left="{picker_view.plane_x ?? cursor_x}" inset-top="{picker_view.plane_y ?? cursor_y}" pointer-filter=ignore-tree
+    param inout open: Bool
+    param sv_material: Material? = null
+    param label: String = "Color"
+    param delegate_open: Bool = false
+    event open()
+    param sample_scope: String? = null
+    forward root: Props<Layout, Paint, A11y>
+    state picker_view: ColorPickerView? = null
+    state picker_swatches: ColorPickerSwatches? = null
+    state h: Number? = null
+    state s: Number? = null
+    state v: Number? = null
+    state r: Number? = null
+    state g: Number? = null
+    state b: Number? = null
+    state a: Number? = null
+    state hex: String = ""
+    state hex_invalid: Bool = false
+    state mixed: Bool = false
+    state read_only: Bool = true
+    state has_alpha: Bool = true
+    state plane_hue: Number = 0.0
+    state cursor_x: Length = 0%
+    state cursor_y: Length = 100%
+    popover &color_picker ...root {
+        key: "color-picker"
+        open <=>? open
+        delegate-open: delegate_open
+        trigger-wrapper: has_slot("trigger")
+        if (has_slot("trigger")) {
+            box &color_picker_anchor @part(trigger) {
+                slot trigger
             }
-            slider id=color-picker-hue part=hue width=234 height=24 align-items=center direction=ltr \
-                min=0 max=360 step=1 bind:value="{h}" disabled="{read_only}" autofocus=#true aria-label="Hue" \
-                display="{picker_view == null ? 'flex' : 'none'}" {
-                box id=hue-track part=track class=studio-color-hue-track {
-                    custom id=color-picker-hue-material material="{sv_material}" width="100%" height="100%" \
-                        material-param.float.4=1.0 pointer-filter=ignore-tree
+        } else {
+            button &color_picker_trigger @part(trigger) {
+                key: "color_picker_trigger"
+                label: label
+                on click => {
+                    if (delegate_open && !open) { emit self::open() }
                 }
-                box id=hue-thumb part=thumb class=studio-color-hue-thumb position=absolute
             }
-            box id=picker-hue part=hue-track class=studio-color-hue-track focusable=#true aria-label="Hue" \
-                display="{picker_view == null ? 'none' : 'flex'}" {
-                custom material="{sv_material}" width="100%" height="100%" material-param.float.4=1.0 pointer-filter=ignore-tree
-                box class=studio-color-hue-thumb position=absolute inset-left="{picker_view.hue_x}" pointer-filter=ignore-tree
-            }
-            box id=picker-alpha part=alpha-track class=studio-color-hue-track focusable=#true aria-label="Opacity" \
-                display="{picker_view == null || !has_alpha ? 'none' : 'flex'}" {
-                box class=studio-color-hue-thumb position=absolute inset-left="{picker_view.alpha_x}" pointer-filter=ignore-tree
-            }
-            box width=239 gap=$space.sm display="{picker_view == null ? 'flex' : 'none'}" {
-                use ScrubNumber id=color-picker-h target="{h}" label=H accessible_name="Hue in degrees" \
-                    min=0 max=360 step=1 precision=0 drag_speed=1 feedback=#false disabled="{read_only}" width=79
-                use ScrubNumber id=color-picker-s target="{s}" label=S accessible_name="Saturation" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" width=75
-                use ScrubNumber id=color-picker-v target="{v}" label=V accessible_name="Value" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" width=75
-            }
-            box width=239 gap=$space.sm display="{picker_view == null ? 'flex' : 'none'}" {
-                use ScrubNumber id=color-picker-r target="{r}" label=R accessible_name="sRGB red" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" compact=#true width=56
-                use ScrubNumber id=color-picker-g target="{g}" label=G accessible_name="sRGB green" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" compact=#true width=56
-                use ScrubNumber id=color-picker-b target="{b}" label=B accessible_name="sRGB blue" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only}" compact=#true width=56
-                use ScrubNumber id=color-picker-a target="{a}" label=A accessible_name="Alpha" \
-                    min=0 max=1 step=0.01 precision=2 feedback=#false disabled="{read_only || !has_alpha}" compact=#true \
-                    display="{has_alpha ? 'flex' : 'none'}" width=56
-            }
-            box width=239 gap=$space.lg align-items=center {
-                text "Hex" id=hex-label class=studio-color-label
-                text_input id=color-picker-hex part=hex class=studio-color-hex bind:value="{hex}" commit=enter \
-                    labelled-by="#hex-label" described-by="#hex-feedback" aria-invalid="{hex_invalid || picker_view.invalid_part == 'hex'}" \
-                    placeholder="{mixed ? 'Mixed colors' : '#RRGGBB'}" disabled="{read_only && picker_view == null}"
-            }
-            if "{hex_invalid || picker_view.invalid_part == 'hex'}" id=hex-error-visible {
-                text id=hex-feedback part=feedback class=studio-color-error value="Enter #RRGGBB or #RRGGBBAA."
-            }
-            if "{picker_view != null}" id=picker-palette {
-                use ColorPickerPalette id=palette picker_view="{picker_view}" swatches="{picker_swatches}" sample_scope="{sample_scope}"
-            }
+        }
+        scroll_view &color_picker_panel @part(content) export @part(panel) {
+            key: "color-picker-panel"
+            class: "studio-color-panel"
+            aria-label: label
+            pointer-filter: "stop"
+            scroll-axis: "vertical"
+            focusable: false
+            overscroll-behavior: "contain"
+            max-height: max(1px, 100vh - 2 * $(space.sm))
+            hdr_color_picker &picker {
+                key: "color-picker-controls"
+                picker-view: picker_view
+                picker-swatches: picker_swatches
+                flex-direction: "column"
+                flex-shrink: 0
+                align-items: "start"
+                gap: $(space.lg)
+                viewport &color_picker_sv @part(plane) {
+                    key: "color-picker-sv"
+                    class: "studio-color-plane"
+                    interactive: true
+                    focusable: picker_view != null
+                    disabled: read_only && picker_view == null
+                    cursor: "crosshair"
+                    aria-label: "Saturation and value"
+                    custom &color_picker_sv_material {
+                        @material(sv_material, params: { float_0: picker_view.hue ?? plane_hue })
+                        width: 100%
+                        height: 100%
+                        pointer-filter: "ignore-tree"
+                    }
+                    box &color_picker_cursor {
+                        class: "studio-color-cursor"
+                        position: "absolute"
+                        inset-left: picker_view.plane_x ?? cursor_x
+                        inset-top: picker_view.plane_y ?? cursor_y
+                        pointer-filter: "ignore-tree"
+                    }
+                }
+                slider &color_picker_hue {
+                    width: 234px
+                    height: 24px
+                    align-items: "center"
+                    direction: "ltr"
+                    min: 0
+                    max: 360
+                    step: 1
+                    value <=> h
+                    disabled: read_only
+                    autofocus: true
+                    aria-label: "Hue"
+                    display: picker_view == null ? "flex" : "none"
+                    box &hue_track @part(track) {
+                        class: "studio-color-hue-track"
+                        custom &color_picker_hue_material {
+                            key: "color_picker_hue_material"
+                            @material(sv_material, params: { float_4: 1.0 })
+                            width: 100%
+                            height: 100%
+                            pointer-filter: "ignore-tree"
+                        }
+                    }
+                    box &hue_thumb @part(thumb) {
+                        class: "studio-color-hue-thumb"
+                        position: "absolute"
+                    }
+                }
+                box &picker_hue @part(hue-track) {
+                    class: "studio-color-hue-track"
+                    focusable: true
+                    aria-label: "Hue"
+                    display: picker_view == null ? "none" : "flex"
+                    custom {
+                        @material(sv_material, params: { float_4: 1.0 })
+                        width: 100%
+                        height: 100%
+                        pointer-filter: "ignore-tree"
+                    }
+                    box {
+                        class: "studio-color-hue-thumb"
+                        position: "absolute"
+                        inset-left: picker_view.hue_x
+                        pointer-filter: "ignore-tree"
+                    }
+                }
+                box &picker_alpha @part(alpha-track) {
+                    class: "studio-color-hue-track"
+                    focusable: true
+                    aria-label: "Opacity"
+                    display: picker_view == null || !has_alpha ? "none" : "flex"
+                    box {
+                        class: "studio-color-hue-thumb"
+                        position: "absolute"
+                        inset-left: picker_view.alpha_x
+                        pointer-filter: "ignore-tree"
+                    }
+                }
+                box {
+                    width: 239px
+                    gap: $(space.sm)
+                    display: picker_view == null ? "flex" : "none"
+                    ScrubNumber &color_picker_h(
+                        target <=> h,
+                        label: "H",
+                        accessible_name: "Hue in degrees",
+                        min: 0,
+                        max: 360,
+                        step: 1,
+                        precision: 0,
+                        drag_speed: 1,
+                        feedback: false,
+                        disabled: read_only,
+                    ) {
+                        root { width: 79 }
+                    }
+                    ScrubNumber &color_picker_s(
+                        target <=> s,
+                        label: "S",
+                        accessible_name: "Saturation",
+                        min: 0,
+                        max: 1,
+                        step: 0.01,
+                        precision: 2,
+                        feedback: false,
+                        disabled: read_only,
+                    ) {
+                        root { width: 75 }
+                    }
+                    ScrubNumber &color_picker_v(
+                        target <=> v,
+                        label: "V",
+                        accessible_name: "Value",
+                        min: 0,
+                        max: 1,
+                        step: 0.01,
+                        precision: 2,
+                        feedback: false,
+                        disabled: read_only,
+                    ) {
+                        root { width: 75 }
+                    }
+                }
+                box {
+                    width: 239px
+                    gap: $(space.sm)
+                    display: picker_view == null ? "flex" : "none"
+                    ScrubNumber &color_picker_r(
+                        target <=> r,
+                        label: "R",
+                        accessible_name: "sRGB red",
+                        min: 0,
+                        max: 1,
+                        step: 0.01,
+                        precision: 2,
+                        feedback: false,
+                        disabled: read_only,
+                        compact: true,
+                    ) {
+                        root { width: 56 }
+                    }
+                    ScrubNumber &color_picker_g(
+                        target <=> g,
+                        label: "G",
+                        accessible_name: "sRGB green",
+                        min: 0,
+                        max: 1,
+                        step: 0.01,
+                        precision: 2,
+                        feedback: false,
+                        disabled: read_only,
+                        compact: true,
+                    ) {
+                        root { width: 56 }
+                    }
+                    ScrubNumber &color_picker_b(
+                        target <=> b,
+                        label: "B",
+                        accessible_name: "sRGB blue",
+                        min: 0,
+                        max: 1,
+                        step: 0.01,
+                        precision: 2,
+                        feedback: false,
+                        disabled: read_only,
+                        compact: true,
+                    ) {
+                        root { width: 56 }
+                    }
+                    ScrubNumber &color_picker_a(
+                        target <=> a,
+                        label: "A",
+                        accessible_name: "Alpha",
+                        min: 0,
+                        max: 1,
+                        step: 0.01,
+                        precision: 2,
+                        feedback: false,
+                        disabled: read_only || !has_alpha,
+                        compact: true,
+                    ) {
+                        root { display: has_alpha ? "flex" : "none"; width: 56 }
+                    }
+                }
+                box {
+                    width: 239px
+                    gap: $(space.lg)
+                    align-items: "center"
+                    text &hex_label {
+                        key: "hex_label"
+                        value: "Hex"
+                        class: "studio-color-label"
+                    }
+                    text_input &color_picker_hex @part(hex) {
+                        class: "studio-color-hex"
+                        value <=> hex using enter
+                        labelled-by: "#hex_label"
+                        described-by: "#hex_feedback"
+                        aria-invalid: hex_invalid || picker_view.invalid_part == "hex"
+                        placeholder: mixed ? "Mixed colors" : "#RRGGBB"
+                        disabled: read_only && picker_view == null
+                    }
+                }
+                if (hex_invalid || picker_view.invalid_part == "hex") {
+                    text &hex_feedback {
+                        key: "hex_feedback"
+                        class: "studio-color-error"
+                        value: "Enter #RRGGBB or #RRGGBBAA."
+                    }
+                }
+                if (picker_view != null) {
+                    ColorPickerPalette &palette(
+                        picker_view: picker_view,
+                        swatches: picker_swatches,
+                        sample_scope: sample_scope,
+                    )
+                }
             }
         }
     }

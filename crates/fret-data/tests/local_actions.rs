@@ -44,21 +44,26 @@ fn row(key: i64) -> UiValue {
 #[test]
 fn hierarchical_instances_migrate_by_typed_ancestry_and_retire_on_destroy() {
     let source = r#"
+        @fret(1)
+
         template Child {
-            state draft: string = "new"
-            text id=draft "{draft}"
+            state draft: String = "new"
+            text &draft {
+                key: "draft"
+                value: draft
+            }
         }
         template Parent {
-            param items: list = "{fallback}"
-            box id=parent {
-                for item=child in="{items}" key=id {
-                    use Child id=child
+            param items: List<Value> = fallback
+            box &parent {
+                for child in (items) key (child.id) {
+                    Child &child()
                 }
             }
         }
         template Main {
-            for item=row in="{rows}" key=id {
-                use Parent id=parent items="{row.children}"
+            for row in (rows) key (row.id) {
+                Parent &parent(items: row.children)
             }
         }
     "#;
@@ -97,7 +102,7 @@ fn hierarchical_instances_migrate_by_typed_ancestry_and_retire_on_destroy() {
     )
     .unwrap();
     assert_eq!(current(&tree, &mount), [original[1], original[0]]);
-    let bad = moved.replace("text id=draft", "if \"{1}\" { box; }; text id=draft");
+    let bad = moved.replace("text &draft", "if (1) { box }\n            text &draft");
     assert!(
         patch_blueprint(
             &mut tree,
@@ -129,7 +134,7 @@ fn hierarchical_instances_migrate_by_typed_ancestry_and_retire_on_destroy() {
         mount.get_local(&store, revived[1], "draft"),
         Some(&"new".into())
     );
-    let revised = moved.replace("draft: string = \"new\"", "draft: int = 3");
+    let revised = moved.replace("draft: String = \"new\"", "draft: Int = 3");
     let previous = mount.local_path(revived[0], "draft").unwrap();
     patch_blueprint(
         &mut tree,
@@ -149,13 +154,25 @@ fn hierarchical_instances_migrate_by_typed_ancestry_and_retire_on_destroy() {
 #[test]
 fn a_slot_reused_for_a_different_row_does_not_resurrect_instance_state() {
     let source = r#"
-        template Shell { box { slot body id=body; } }
-        template Draft { state draft: int = 1; text id=draft "{draft}"; }
+        @fret(1)
+
+        template Shell {
+            box {
+                slot body @key("body")
+            }
+        }
+        template Draft {
+            state draft: Int = 1
+            text &draft {
+                key: "draft"
+                value: draft
+            }
+        }
         template Main {
-            use Shell id=shell {
+            Shell &shell() {
                 slot body {
-                    for item=row in="{rows}" key=id {
-                        use Draft id=editor
+                    for row in (rows) key (row.id) {
+                        Draft &editor()
                     }
                 }
             }
@@ -188,23 +205,30 @@ fn a_slot_reused_for_a_different_row_does_not_resurrect_instance_state() {
 }
 
 const EVENTS: &str = r#"
-    extern host.left int
-    extern host.right int
+    @fret(1)
+
+    extern host_left: Int = "host.left"
+    extern host_right: Int = "host.right"
+    extern host_action: String? = "host.action"
     template Form {
-        param left: int = 0
-        param right: int = 0
-        param save: action = #null
-        state clicks: int = 0
-        button id=save "Save" {
-            on "click" {
-                set "clicks" "{clicks + 1}"
-                set "left" "{clicks}"
-                set "right" "{clicks + 10}"
-                emit "{save}" arg="{clicks}"
+        param inout! left: Int
+        param inout! right: Int
+        param save: String? = null
+        state clicks: Int = 0
+        button &save {
+            key: "save"
+            value: "Save"
+            on click => {
+                set clicks = clicks + 1
+                emit write_intent(left, clicks)
+                emit write_intent(right, clicks + 10)
+                emit (save)(clicks)
             }
         }
     }
-    template Main { use Form id=form left="{host.left}" right="{host.right}" save="{host.action}"; }
+    template Main {
+        Form &form(left <=> host_left, right <=> host_right, save: host_action)
+    }
 "#;
 
 #[test]
@@ -388,18 +412,23 @@ fn trailing_denial_and_confirmation_leave_the_entire_block_unpublished() {
 #[test]
 fn projected_writes_validate_the_staged_row_before_publishing() {
     let source = r#"
-        state count: int = 0
-        state rows: list = "{seed}"
+        @fret(1)
+
+        action save(Value) = "save"
+        state count: Int = 0
+        state rows: List<Value> = seed
         template Main {
-            for item=row in="{rows}" key=id {
-                button id=save "Save" {
-                    on click {
-                        set "count" "{count + 1}"
-                        set "row.details" "{replacement}"
-                        emit "save" arg="{row.details.name}"
-                        set "row.details.name" "{'after'}"
-                        set "row.details.name" "{'after'}"
-                        emit "save" arg="{row.details.name}"
+            for row in (rows) key (row.id) {
+                button &save {
+                    key: "save"
+                    value: "Save"
+                    on click => {
+                        set count = count + 1
+                        set row.details = replacement
+                        emit save(row.details.name)
+                        set row.details.name = "after"
+                        set row.details.name = "after"
+                        emit save(row.details.name)
                     }
                 }
             }
@@ -462,15 +491,20 @@ fn projected_writes_validate_the_staged_row_before_publishing() {
 #[test]
 fn authored_events_read_queued_controls_and_recompute_staged_dependencies_in_order() {
     let source = r#"
-        state base: int = 1
-        computed twice "{base * 2}"
-        computed derived "{twice + 1}"
+        @fret(1)
+
+        action after(Int)
+        action before(Int)
+        state base: Int = 1
+        computed twice: Int = base * 2
+        computed derived: Int = twice + 1
         template Main {
-            button id=add {
-                on click {
-                    emit "before" arg="{derived}"
-                    set "base" "{base + 1}"
-                    emit "after" arg="{derived}"
+            button &add {
+                key: "add"
+                on click => {
+                    emit before(derived)
+                    set base = base + 1
+                    emit after(derived)
                 }
             }
         }
@@ -543,12 +577,23 @@ fn authored_events_read_queued_controls_and_recompute_staged_dependencies_in_ord
 #[test]
 fn flat_keys_and_vector_channels_share_a_manifest_and_merge_only_the_edited_axis() {
     let source = r#"
-        extern model.pos vec3
-        extern model.pos.x int
+        @fret(1)
+
+        extern model_pos: Vec3 = "model.pos"
+        extern model_pos_x: Int = "model.pos.x"
         template Main {
-            text id=flat "{model.pos.x}"
-            text id=channel "{model.pos[0]}"
-            text_input id=edit bind:value="{model.pos.y}"
+            text &flat {
+                key: "flat"
+                value: model_pos_x
+            }
+            text &channel {
+                key: "channel"
+                value: model_pos[0]
+            }
+            text_input &edit {
+                key: "edit"
+                value <=> model_pos.y
+            }
         }
     "#;
     let module = compiled(source);
@@ -644,17 +689,28 @@ fn flat_keys_and_vector_channels_share_a_manifest_and_merge_only_the_edited_axis
 }
 
 #[test]
-fn vector_set_uses_the_base_permission_and_rejects_a_followup_host_read() {
+fn vector_write_intent_uses_the_base_permission_and_rejects_a_followup_host_read() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = r#"
-        extern host.position vec3
-        extern host.position.x int
+        @fret(1)
+
+        action save() = "save"
+        extern host_position: Vec3 = "host.position"
+        extern host_position_x: Int = "host.position.x"
         template Edit {
-            param position: vec3
-            button id=edit { on click { set "position[0]" "{7}"; emit "save"; } }
+            param inout! position: Vec3
+            button &edit {
+                key: "edit"
+                on click => {
+                    emit write_intent(position[0], 7)
+                    emit save()
+                }
+            }
         }
-        template Main { use Edit position="{host.position}"; }
+        template Main {
+            Edit(position <=> host_position)
+        }
     "#;
     let namespace = MountId("mod.editor".into());
     let mut policy = SandboxPolicy::for_mount(namespace.clone());
@@ -682,16 +738,18 @@ fn vector_set_uses_the_base_permission_and_rejects_a_followup_host_read() {
         matches!(actions.as_slice(), [UiAction::SetPath { path: base, channel: Some(VectorChannel::X), phase: EditPhase::Commit,
         mode: EditMode::Absolute(UiValue::I64(7)), .. }, UiAction::Trigger { .. }] if *base == path)
     );
-    let conflicting = source.replace("emit \"save\";", "emit \"save\" arg=\"{position.y}\";");
-    patch_blueprint(
+    let conflicting = source
+        .replace("action save()", "action save(Number)")
+        .replace("emit save()", "emit save(position.y)");
+    let error = patch_blueprint(
         &mut tree,
         &mut store,
         &mut mount,
         parse_blueprint(&conflicting).unwrap(),
     )
-    .unwrap();
-    let button = find(&tree, mount.root(), "edit");
-    assert!(tree.trigger(button, &EventKind::Click, ChangeSource::Mouse));
+    .unwrap_err();
+    assert!(error.message.contains("reads a host path after writing it"));
+    assert_eq!(find(&tree, mount.root(), "edit"), button);
     assert!(store.drain_actions(&mut tree).is_empty());
     assert_eq!(store.get(path), Some(&UiValue::Vec3([1., 2., 3.])));
 }
@@ -707,18 +765,63 @@ fn trigger_payload_distinguishes_omission_explicit_null_and_null_target() {
     assert!(store.set(target, "save".into()));
     assert!(store.set(target, UiValue::Null));
     let source = r#"
-        action save
+        @fret(1)
+
+        action save(Value?)
+        action save_without_payload()
+        extern host_payload: String? = "host.payload"
+        extern host_action: String? = "host.action"
         template Main {
-            button id=absent on-click=save
-            button id=literal on-click=save arg=#null
-            button id=dynamic on-click=save arg="{host.payload}"
-            button id=value on-click=save arg=18446744073709551615
-            button id=no_target on-click="{host.action}" arg=#null
-            button id=emit_absent { on click { emit save; } }
-            button id=emit_literal { on click { emit save arg=#null; } }
-            button id=emit_dynamic { on click { emit save arg="{host.payload}"; } }
-            button id=emit_value { on click { emit save arg="{18446744073709551615}"; } }
-            button id=emit_no_target { on click { emit "{host.action}" arg=#null; } }
+            button &absent {
+                key: "absent"
+                on click => emit save_without_payload()
+            }
+            button &literal {
+                key: "literal"
+                on click => emit save(null)
+            }
+            button &dynamic {
+                key: "dynamic"
+                on click => emit save(host_payload)
+            }
+            button &value {
+                key: "value"
+                on click => emit save(18446744073709551615u64)
+            }
+            button &no_target {
+                key: "no_target"
+                on click => emit (host_action)(null)
+            }
+            button &emit_absent {
+                key: "emit_absent"
+                on click => {
+                    emit save_without_payload()
+                }
+            }
+            button &emit_literal {
+                key: "emit_literal"
+                on click => {
+                    emit save(null)
+                }
+            }
+            button &emit_dynamic {
+                key: "emit_dynamic"
+                on click => {
+                    emit save(host_payload)
+                }
+            }
+            button &emit_value {
+                key: "emit_value"
+                on click => {
+                    emit save(18446744073709551615u64)
+                }
+            }
+            button &emit_no_target {
+                key: "emit_no_target"
+                on click => {
+                    emit (host_action)(null)
+                }
+            }
         }
     "#;
     let mount = compiled(source)
@@ -753,12 +856,28 @@ fn event_input_reads_originating_seat_while_presentation_roles_remain_scoped() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let source = r#"
-        action save
+        @fret(1)
+
+        action save(Value) = "save"
         template Main {
-            text id=primary "{$input.device}"
-            text id=player "{$input.player.device}"
-            button id=shorthand on-click=save arg="{$input.device}"
-            button id=block { on click { emit save arg="{$input.device}"; } }
+            text &primary {
+                key: "primary"
+                value: $(input.device)
+            }
+            text &player {
+                key: "player"
+                value: $(input.player.device)
+            }
+            button &shorthand {
+                key: "shorthand"
+                on click => emit save($(input.device))
+            }
+            button &block {
+                key: "block"
+                on click => {
+                    emit save($(input.device))
+                }
+            }
         }
     "#;
     let module = compiled(source);
@@ -838,10 +957,19 @@ fn input_surface_transfer_reuses_nodes_and_refreshes_derived_conditions() {
     let surface = tree.spawn(NodeKind::Box, Default::default());
     let program = compiled(
         r#"
-        computed gamepad "{$input.device == 'gamepad'}"
+        @fret(1)
+
+        computed gamepad: Value = $(input.device) == "gamepad"
         template Main {
-            text id=device "{$input.device}"
-            if "{gamepad}" { text id=gamepad "pad"; }
+            text &device {
+                key: "device"
+                value: $(input.device)
+            }
+            if (gamepad) {
+                text &gamepad {
+                    value: "pad"
+                }
+            }
         }
     "#,
     );
@@ -899,10 +1027,17 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
     let mut store = DataStore::new();
     let program = compiled(
         r#"
-        action save
+        @fret(1)
+
+        action save(Value) = "save"
         template Main {
-            text "{$input.player.device}"
-            button id=save on-click=save arg="{$input.player.device}"
+            text {
+                value: $(input.player.device)
+            }
+            button &save {
+                key: "save"
+                on click => emit save($(input.player.device))
+            }
         }
     "#,
     );
@@ -967,15 +1102,28 @@ fn queued_input_events_are_invalidated_by_role_rebind_and_seat_reuse() {
 fn inactive_branch_input_roles_are_checked_at_mount_and_reload() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let source = r#"template Main { if "{false}" { text "{$input.missing.device}"; } }"#;
+    let source = r#"
+@fret(1)
+
+template Main {
+    if (false) {
+        text {
+            value: $(input.missing.device)
+        }
+    }
+}
+"#;
     assert!(
         compiled(source)
             .mount(&mut tree, &mut store, "Main", MountOptions::default())
             .is_err()
     );
-    let mut mount = compiled(r#"template Main { text "live"; }"#)
-        .mount(&mut tree, &mut store, "Main", MountOptions::default())
-        .unwrap();
+    let mut mount = compiled(
+        r#"@fret(1)
+template Main { text { value: "live" } }"#,
+    )
+    .mount(&mut tree, &mut store, "Main", MountOptions::default())
+    .unwrap();
     let live = tree.children(mount.root())[0];
     assert!(
         patch_blueprint(
@@ -990,8 +1138,18 @@ fn inactive_branch_input_roles_are_checked_at_mount_and_reload() {
 
     let themed = compiled(
         r#"
-        theme gamepad { style "text" { opacity "{$input.hud.device == 'gamepad' ? 1 : 0.5}"; }; }
-        template Main { text "ready"; }
+        @fret(1)
+
+        theme gamepad {
+            style (text) {
+                opacity: $(input.hud.device) == "gamepad" ? 1 : 0.5
+            }
+        }
+        template Main {
+            text {
+                value: "ready"
+            }
+        }
     "#,
     );
     assert!(
@@ -1019,8 +1177,21 @@ fn failed_shorthand_argument_suppresses_dispatch_but_explicit_null_dispatches() 
     policy.allow_action("mod.editor.save", ActionPermission::default());
     policy.limits.max_string_bytes = 32;
     let draft = BlueprintDraft::new(
-        parse_blueprint(r#"template Main { button id=save on-click=save arg="{argument}"; }"#)
-            .unwrap(),
+        parse_blueprint(
+            r#"
+            @fret(1)
+
+            extern argument: String?
+            action save(Value?)
+            template Main {
+                button &save {
+                    key: "save"
+                    on click => emit save(argument)
+                }
+            }
+            "#,
+        )
+        .unwrap(),
     );
     let mut mount = draft
         .mount(

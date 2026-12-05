@@ -1,68 +1,94 @@
-import "@fret-ui/icons/index.fret" as=icons
+@fret(1)
 
-style ".app-empty-state" {
-    width "100%"
-    align-items center
-    flex-direction column
-    gap $space.sm
-    padding $space.xl
-    bg $surface.raised
-    border-width 1
-    border-style dashed
-    border-color $border.subtle
-    radius $radius.lg
+import "@fret-ui/icons/index.fret" as icons
+style (.app-empty-state) {
+    width: 100%
+    align-items: "center"
+    flex-direction: "column"
+    gap: $(space.sm)
+    padding: $(space.xl)
+    bg: $(surface.raised)
+    border-width: 1
+    border-style: "dashed"
+    border-color: $(border.subtle)
+    radius: $(radius.lg)
 }
-style ".app-empty-state-icon" {
-    width 36
-    height 36
-    align-items center
-    justify-content center
-    bg $surface.elevated
-    radius $radius.md
-    pointer-filter ignore-tree
+style (.app-empty-state-icon) {
+    width: 36px
+    height: 36px
+    align-items: "center"
+    justify-content: "center"
+    bg: $(surface.elevated)
+    radius: $(radius.md)
+    pointer-filter: "ignore-tree"
 }
-style ".app-empty-state-title" {
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-lg
-    font-weight 600
-    text-align center
+style (.app-empty-state-title) {
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-lg)
+    font-weight: 600
+    text-align: "center"
 }
-style ".app-empty-state-description" {
-    max-width 320
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-md
-    line-height 20
-    text-align center
+style (.app-empty-state-description) {
+    max-width: 320px
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    line-height: 20px
+    text-align: "center"
 }
-style ".app-empty-state-actions" { gap $space.sm; justify-content center; flex-wrap wrap; }
-
+style (.app-empty-state-actions) {
+    gap: $(space.sm)
+    justify-content: "center"
+    flex-wrap: "wrap"
+}
 export template EmptyState {
-    param title: string = "No items yet"
-    param description: string = ""
-    param icon: string = $icons::icon.folder-open
-
-    box id=empty-state part=root class=app-empty-state role=status labelled-by="#empty-state-title" described-by="#empty-state-description" ...rest {
-        box id=empty-state-icon part=icon class=app-empty-state-icon when="{icon != ''}" {
-            use icons::Icon id=empty-state-vector path="{icon}" size=20 color=$text.muted
+    param title: String = "No items yet"
+    param description: String = ""
+    param icon: String = $(icons::icon.folder-open)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    col &empty_state export @part(root) ...root {
+        class: "app-empty-state"
+        role: "status"
+        labelled-by: "#empty_state_title"
+        described-by: "#empty_state_description"
+        if (icon != "") {
+            box &empty_state_icon @part(icon) {
+                class: "app-empty-state-icon"
+                icons::Icon &empty_state_vector(path: icon, size: 20, color: $(text.muted))
+            }
         }
-        text id=empty-state-title part=title class=app-empty-state-title value="{title}"
-        text id=empty-state-description part=description class=app-empty-state-description value="{description}" when="{description != ''}"
-        box id=empty-state-actions part=actions class=app-empty-state-actions display="{has_slot('actions') || has_slot('default') ? 'flex' : 'none'}" {
-            slot actions id=action-slot { slot default id=default-actions; }
+        text &empty_state_title @part(title) {
+            key: "empty_state_title"
+            class: "app-empty-state-title"
+            value: title
+        }
+        if (description != "") {
+            text &empty_state_description @part(description) {
+                key: "empty_state_description"
+                class: "app-empty-state-description"
+                value: description
+            }
+        }
+        row &empty_state_actions @part(actions) {
+            class: "app-empty-state-actions"
+            display: has_slot("actions") || has_slot("default") ? "flex" : "none"
+            slot actions {
+                slot default
+            }
         }
     }
 }
-
 export template Empty {
-    param title: string = "No items yet"
-    param description: string = ""
-    param icon: string = $icons::icon.folder-open
-
-    use EmptyState title="{title}" description="{description}" icon="{icon}" ...rest {
+    param title: String = "No items yet"
+    param description: String = ""
+    param icon: String = $(icons::icon.folder-open)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    EmptyState(title: title, description: description, icon: icon) ...root {
         slot actions {
-            slot actions id=slot-actions { slot default id=slot-default; }
+            slot actions {
+                slot default
+            }
         }
     }
 }

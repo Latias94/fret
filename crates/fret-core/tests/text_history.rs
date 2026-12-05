@@ -775,3 +775,100 @@ fn unknown_editor_shortcuts_do_not_move_or_delete_text() {
     assert_eq!(draft(&tree, id), "keep me");
     assert_eq!(tree.text_edit(id).unwrap().caret(), 2);
 }
+
+#[test]
+fn secret_revision_and_baseline_track_equal_length_edits_and_history() {
+    use fret_core::semantics::{SemanticsFlags, SemanticsNode};
+
+    let mut tree = UiTree::new();
+    let id = field(&mut tree, "abc", false);
+    tree.node_mut(id)
+        .unwrap()
+        .set_semantics(Some(
+            SemanticsNode::default().with(|node| node.flags = SemanticsFlags::SECRET),
+        ))
+        .unwrap();
+    assert!(tree.set_focus_in(id, id));
+    assert!(tree.mark_secret_baseline(id));
+    let initial = tree.text_edit(id).unwrap().content_revision();
+    assert!(tree.text_edit(id).unwrap().matches_secret_baseline());
+    let primary = tree.shortcut_platform().primary_modifiers();
+    key(
+        &mut tree,
+        id,
+        KeyStroke::logical(KeyCode::Character("a".into()), primary),
+    );
+    assert!(tree.paste_text(id, "xyz", ChangeSource::Keyboard));
+    assert_eq!(tree.text_edit(id).unwrap().content_revision(), initial + 1);
+    assert!(!tree.text_edit(id).unwrap().matches_secret_baseline());
+    undo(&mut tree, id);
+    assert_eq!(tree.text_edit(id).unwrap().content_revision(), initial + 2);
+    assert!(tree.text_edit(id).unwrap().matches_secret_baseline());
+    redo(&mut tree, id);
+    assert_eq!(tree.text_edit(id).unwrap().content_revision(), initial + 3);
+    assert!(!tree.text_edit(id).unwrap().matches_secret_baseline());
+    tree.node_mut(id).unwrap().set_text("abc").unwrap();
+    assert_eq!(tree.text_edit(id).unwrap().content_revision(), initial + 4);
+    assert!(tree.text_edit(id).unwrap().matches_secret_baseline());
+    tree.node_mut(id).unwrap().set_text("abc").unwrap();
+    assert_eq!(tree.text_edit(id).unwrap().content_revision(), initial + 4);
+    press(&mut tree, id, KeyCode::Backspace);
+    assert_eq!(tree.text_edit(id).unwrap().content_revision(), initial + 5);
+    assert!(!tree.text_edit(id).unwrap().matches_secret_baseline());
+    commit(&mut tree, id, "c");
+    assert_eq!(tree.text_edit(id).unwrap().content_revision(), initial + 6);
+    assert!(tree.text_edit(id).unwrap().matches_secret_baseline());
+}
+
+#[test]
+fn single_line_enter_submits_with_lock_keys_but_not_shift() {
+    for (modifiers, submits) in [
+        (
+            Modifiers {
+                caps_lock: true,
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            Modifiers {
+                num_lock: true,
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            Modifiers {
+                caps_lock: true,
+                num_lock: true,
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            Modifiers {
+                shift: true,
+                caps_lock: true,
+                num_lock: true,
+                ..Default::default()
+            },
+            false,
+        ),
+    ] {
+        let mut tree = UiTree::new();
+        let id = field(&mut tree, "abc", false);
+        tree.set_event_actions(id, &[(fret_core::EventKind::Submit, ActionId(42))]);
+        assert!(tree.set_focus_in(id, id));
+        key(&mut tree, id, KeyStroke::logical(KeyCode::Enter, modifiers));
+        assert_eq!(
+            tree.drain_actions().any(|action| matches!(
+                action,
+                UiAction::Trigger {
+                    action: ActionId(42),
+                    ..
+                }
+            )),
+            submits
+        );
+    }
+}

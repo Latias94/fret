@@ -11,7 +11,18 @@ use fret_render::Color;
 #[test]
 fn reduced_motion_is_scoped_per_surface_and_uses_tree_fallback() {
     let program = parse_blueprint(
-        r#"template Main { text "motion={$env.reduced-motion}"; text "constant"; }"#,
+        r#"
+@fret(1)
+
+template Main {
+    text {
+        value: f"motion={$(env.reduced-motion) ? "true" : "false"}"
+    }
+    text {
+        value: "constant"
+    }
+}
+"#,
     )
     .unwrap()
     .compile(&[])
@@ -81,10 +92,13 @@ fn reduced_motion_is_scoped_per_surface_and_uses_tree_fallback() {
 
 #[test]
 fn default_breakpoint_boundaries_update_the_authored_binding() {
-    let program = parse_blueprint(r#"template Main { text "{$env.bp}"; }"#)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let program = parse_blueprint(
+        r#"@fret(1)
+template Main { text { value: $(env.bp) } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = program
@@ -114,10 +128,13 @@ fn default_breakpoint_boundaries_update_the_authored_binding() {
 
 #[test]
 fn frame_metrics_preserve_custom_breakpoints_on_each_surface() {
-    let program = parse_blueprint(r#"template Main { text "{$env.bp}"; }"#)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let program = parse_blueprint(
+        r#"@fret(1)
+template Main { text { value: $(env.bp) } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let viewport = ViewportMetrics::new([600.0, 240.0]);
@@ -187,16 +204,45 @@ fn frame_metrics_preserve_custom_breakpoints_on_each_surface() {
 #[test]
 fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
     let source = parse_blueprint(
-        r##"
-        theme light color-scheme=light { marker "#ffffff"; }
-        theme dark color-scheme=dark { marker "#101010"; }
-        template Surface {
-            box width="100vw" height=24 bg=$marker
-            box width=$env.vw height=$env.safe-top
-            box id=compact width=2 height=2 when="{$env.bp == 'sm'}"
-            box id=contrast width=3 height=3 when="{$env.high-contrast}"
+        r#"
+        @fret(1)
+
+        theme light @theme(palette: "light") {
+            @tokens {
+                marker: #ffffff
+            }
         }
-    "##,
+        theme dark @theme(palette: "dark") {
+            @tokens {
+                marker: #101010
+            }
+        }
+        template Surface {
+            box {
+                width: 100vw
+                height: 24px
+                bg: $(marker)
+            }
+            box {
+                width: $(env.vw)
+                height: $(env.safe-top)
+            }
+            if ($(env.bp) == "sm") {
+                box {
+                    key: "compact"
+                    width: 2px
+                    height: 2px
+                }
+            }
+            if ($(env.high-contrast) == true) {
+                box {
+                    key: "contrast"
+                    width: 3px
+                    height: 3px
+                }
+            }
+        }
+    "#,
     )
     .unwrap()
     .compile(&[])
@@ -310,9 +356,15 @@ fn reverse_flush_of_surfaces_sharing_a_tree_and_store_keeps_each_environment() {
 fn environment_is_available_to_initial_state_and_retires_with_the_surface() {
     let program = parse_blueprint(
         r#"
-        state initial "{$env.vw}"
+        @fret(1)
+
+        state initial: Value = $(env.vw)
         template Content {
-            box id=present width="{initial}" when="{$env.vw > 0}"
+            if ($(env.vw) > 0) {
+                box &present {
+                    width: initial
+                }
+            }
         }
     "#,
     )
@@ -562,7 +614,14 @@ fn presenting_two_roots_advances_motion_once_per_tree_and_epoch() {
 fn one_template_sizes_as_surface_pane_intrinsic_row_and_popup() {
     let program = parse_blueprint(
         r#"
-        template Content { box id=content width=44 height=28; }
+        @fret(1)
+
+        template Content {
+            box &content {
+                width: 44px
+                height: 28px
+            }
+        }
     "#,
     )
     .unwrap()
@@ -636,10 +695,13 @@ fn embedded_root_switches_between_pane_surface_and_intrinsic_constraints() {
     };
     use fret_render::Rect;
 
-    let program = parse_blueprint("template Content { box width=44 height=28; }")
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let program = parse_blueprint(
+        r#"@fret(1)
+template Content { box { width: 44px; height: 28px } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let parent = tree.spawn(

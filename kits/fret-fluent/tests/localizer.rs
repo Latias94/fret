@@ -81,7 +81,7 @@ where
 }
 
 #[test]
-fn domains_group_catalogs_and_expose_context_and_plural_to_both_resolvers() {
+fn domains_group_catalogs_and_pass_context_and_count_to_both_resolvers() {
     let primary = r#"
 items = { $context ->
     [toolbar] { $count ->
@@ -125,28 +125,28 @@ detail = { $context } / { $count }
         assert_eq!(
             evaluate(
                 &probe,
-                "t('items', domain='inventory', context='toolbar', plural=amount, count=0)",
+                r#"t("items", domain: "inventory", args: { context: "toolbar", count: amount })"#,
                 &[UiValue::Null, UiValue::Null, number],
             ),
             UiValue::from(expected)
         );
     }
     for (source, expected) in [
-        ("t('items')", "Default domain"),
+        (r#"t("items")"#, "Default domain"),
         (
-            "t('items', domain='inventory', context='other', plural=2)",
+            r#"t("items", domain: "inventory", args: { context: "other", count: 2 })"#,
             "All items",
         ),
         (
-            "t('items', domain='inventory', attr='short', context='toolbar', plural=2)",
+            r#"t("items", domain: "inventory", attr: "short", args: { context: "toolbar", count: 2 })"#,
             "toolbar / 2",
         ),
         (
-            "t('items', domain='unknown', fallback='Unknown domain')",
+            r#"t("items", domain: "unknown", fallback: "Unknown domain")"#,
             "Unknown domain",
         ),
         (
-            "t('default-only', domain='inventory', fallback='Missing pattern')",
+            r#"t("default-only", domain: "inventory", fallback: "Missing pattern")"#,
             "Missing pattern",
         ),
     ] {
@@ -211,13 +211,13 @@ fn compiled_patterns_match_fluent_bundle() {
                 true
             });
             for source in [
-                "t('ready')",
-                "t('greeting', name=user)",
-                "t('greeting', number=amount, attr='details', on=enabled, name=user)",
-                "t('status', on=enabled)",
-                "t('count', number=amount)",
-                "t('ordered', number=amount)",
-                "t('precision', number=amount)",
+                r#"t("ready")"#,
+                r#"t("greeting", args: { name: user })"#,
+                r#"t("greeting", attr: "details", args: { number: amount, on: enabled, name: user })"#,
+                r#"t("status", args: { on: enabled })"#,
+                r#"t("count", args: { number: amount })"#,
+                r#"t("ordered", args: { number: amount })"#,
+                r#"t("precision", args: { number: amount })"#,
             ] {
                 evaluate(&probe, source, &values);
             }
@@ -240,9 +240,10 @@ fn changing_variables_and_plural_categories_allocate_zero_with_reserved_output()
         out.push_str(&buffer);
         true
     });
-    let greeting =
-        expression("t('greeting', attr='details', number=amount, on=enabled, name=user)");
-    let count = expression("t('count', number=amount)");
+    let greeting = expression(
+        r#"t("greeting", attr: "details", args: { number: amount, on: enabled, name: user })"#,
+    );
+    let count = expression(r#"t("count", args: { number: amount })"#);
     let mut scratch = EvalScratch::default();
     for index in 0..80 {
         let name = format!("user {index}");
@@ -309,7 +310,7 @@ choice = { $number ->
         assert_eq!(
             evaluate(
                 &localizer,
-                "t('choice', number=amount)",
+                r#"t("choice", args: { number: amount })"#,
                 &[UiValue::Null, UiValue::Null, number],
             )
             .as_str(),
@@ -329,7 +330,7 @@ count = { $number ->
 }
 "#,
     ));
-    let expr = expression("t('count', number=amount)");
+    let expr = expression(r#"t("count", args: { number: amount })"#);
     let mut scratch = EvalScratch::default();
     let buffer = Mutex::new(String::with_capacity(64));
     let probe = Observe(|request: &L10nRequest<'_>, out: &mut String| {
@@ -394,11 +395,11 @@ host = { ECHO($name) }
     let values = [UiValue::Null, UiValue::Str("Ada".into()), UiValue::I64(22)];
     for (source, expected) in [
         (
-            "t('label', number=amount)",
+            r#"t("label", args: { number: amount })"#,
             "Fret Widgets \u{2068}22.00\u{2069}",
         ),
-        ("t('rank', number=amount)", "Second"),
-        ("t('host', name=user)", "Ada"),
+        (r#"t("rank", args: { number: amount })"#, "Second"),
+        (r#"t("host", args: { name: user })"#, "Ada"),
     ] {
         assert_eq!(
             evaluate(&localizer, source, &values).as_str(),
@@ -408,7 +409,7 @@ host = { ECHO($name) }
     assert_eq!(
         evaluate(
             &localizer,
-            "t('label', number=amount)",
+            r#"t("label", args: { number: amount })"#,
             &[UiValue::Null, UiValue::Null, UiValue::I64(i64::MAX)],
         )
         .as_str(),
@@ -440,7 +441,7 @@ rank = { NUMBER($number, type: "ordinal") ->
     assert_eq!(
         evaluate(
             &probe,
-            "t('rank', number=amount)",
+            r#"t("rank", args: { number: amount })"#,
             &[
                 UiValue::Null,
                 UiValue::Null,
@@ -477,7 +478,10 @@ fn formatter_and_isolating_apply_to_both_paths() {
             catalog.set_formatter(None);
         }
         let localizer = FluentLocalizer::new(catalog);
-        for source in ["t('fast', number=amount)", "t('full', number=amount)"] {
+        for source in [
+            r#"t("fast", args: { number: amount })"#,
+            r#"t("full", args: { number: amount })"#,
+        ] {
             for (number, display) in [(42, "42"), (i64::MAX, "9223372036854775807")] {
                 let formatted = if custom {
                     format!("[{display}]")
@@ -520,37 +524,41 @@ fn overrides_replace_fast_and_full_entries_in_order_including_attributes() {
     let check = |localizer: &FluentLocalizer, source: &str, expected: &str| {
         assert_eq!(evaluate(localizer, source, &[]).as_str(), Some(expected));
     };
-    check(&localizer, "t('title')", "Old");
-    check(&localizer, "t('title', attr='label')", "Cached");
+    check(&localizer, r#"t("title")"#, "Old");
+    check(&localizer, r#"t("title", attr: "label")"#, "Cached");
     localizer
         .add_resource_overriding(
             "-brand = Replacement\ntitle = { -brand }\n    .label = { -brand }",
         )
         .unwrap();
-    check(&localizer, "t('title')", "Replacement");
-    check(&localizer, "t('title', attr='label')", "Replacement");
-    check(&localizer, "t('title', attr='gone')", "Fallback gone");
-    check(&localizer, "t('kept')", "Unrelated");
+    check(&localizer, r#"t("title")"#, "Replacement");
+    check(&localizer, r#"t("title", attr: "label")"#, "Replacement");
+    check(&localizer, r#"t("title", attr: "gone")"#, "Fallback gone");
+    check(&localizer, r#"t("kept")"#, "Unrelated");
 
     localizer
         .add_resource_overriding("title = Compiled again\n    .label = Fast label")
         .unwrap();
-    check(&localizer, "t('title')", "Compiled again");
-    check(&localizer, "t('title', attr='label')", "Fast label");
+    check(&localizer, r#"t("title")"#, "Compiled again");
+    check(&localizer, r#"t("title", attr: "label")"#, "Fast label");
     assert!(matches!(
         localizer.add_resource_overriding("title = Broken {"),
         Err(CatalogError::Parse { index: 3, .. })
     ));
     assert_eq!(localizer.revision(), 3);
-    check(&localizer, "t('title')", "Compiled again");
+    check(&localizer, r#"t("title")"#, "Compiled again");
 
     localizer
         .add_resource_overriding("title = Shadowed\n-title = Now a term")
         .unwrap();
-    check(&localizer, "t('title')", "Fallback");
-    check(&localizer, "t('title', attr='label')", "Fallback attribute");
+    check(&localizer, r#"t("title")"#, "Fallback");
+    check(
+        &localizer,
+        r#"t("title", attr: "label")"#,
+        "Fallback attribute",
+    );
     localizer.add_resource_overriding("title = Final").unwrap();
-    check(&localizer, "t('title')", "Final");
+    check(&localizer, r#"t("title")"#, "Final");
 }
 
 #[test]
@@ -562,7 +570,7 @@ fn an_unsupported_override_leaves_a_compiled_catalog_unchanged() {
     ));
     assert_eq!(localizer.revision(), 0);
     assert_eq!(
-        evaluate(&localizer, "t('title')", &[]).as_str(),
+        evaluate(&localizer, r#"t("title")"#, &[]).as_str(),
         Some("Original")
     );
 }
@@ -588,11 +596,15 @@ fn missing_key_hook_observes_only_missing_patterns_after_fallbacks() {
     });
 
     assert_eq!(
-        evaluate(&localizer, "t('present', attr='label')", &[]).as_str(),
+        evaluate(&localizer, r#"t("present", attr: "label")"#, &[]).as_str(),
         Some("Label")
     );
     assert!(misses.lock().unwrap().is_empty());
-    for source in ["t('broken')", "t('unknown')", "t('present', attr='gone')"] {
+    for source in [
+        r#"t("broken")"#,
+        r#"t("unknown")"#,
+        r#"t("present", attr: "gone")"#,
+    ] {
         let mut expr = expression(source);
         expr.set_fallback(Some("Default"));
         assert_eq!(
@@ -646,10 +658,13 @@ panel = Panel
     ]);
     let values = [UiValue::Null, UiValue::Null, UiValue::I64(2)];
     for (source, expected) in [
-        ("t('panel')", "النافذة"),
-        ("t('panel', attr='label', number=amount)", "Kilka"),
-        ("t('panel', attr='tooltip')", "Podpowiedź"),
-        ("t('panel', attr='hint')", "Hint"),
+        (r#"t("panel")"#, "النافذة"),
+        (
+            r#"t("panel", attr: "label", args: { number: amount })"#,
+            "Kilka",
+        ),
+        (r#"t("panel", attr: "tooltip")"#, "Podpowiedź"),
+        (r#"t("panel", attr: "hint")"#, "Hint"),
     ] {
         assert_eq!(
             evaluate(&localizer, source, &values).as_str(),
@@ -669,7 +684,7 @@ panel = Panel
     localizer.set_primary(catalog("ar-Latn", "panel = Updated"));
     assert_eq!(localizer.revision(), 3);
     assert_eq!(
-        evaluate(&localizer, "t('panel')", &[]).as_str(),
+        evaluate(&localizer, r#"t("panel")"#, &[]).as_str(),
         Some("Updated")
     );
 }
@@ -710,10 +725,10 @@ fn reports_catalog_and_format_errors_and_rolls_back_output() {
         false
     });
     for source in [
-        "t('absent-attr', attr='unknown')",
-        "t('missing-arg', name=amount)",
-        "t('broken-ref')",
-        "t('excessive', name=user)",
+        r#"t("absent-attr", attr: "unknown")"#,
+        r#"t("missing-arg", args: { name: amount })"#,
+        r#"t("broken-ref")"#,
+        r#"t("excessive", args: { name: user })"#,
     ] {
         let mut expr = expression(source);
         expr.set_fallback(Some("Fallback"));
@@ -736,7 +751,7 @@ fn datastore_publishes_locale_direction_and_updates_localized_bindings() {
     let mut tree = UiTree::new();
     let title = store.path("title");
     store
-        .replace_computed([(title, Some(expression("t('title')")))])
+        .replace_computed([(title, Some(expression(r#"t("title")"#)))])
         .unwrap();
     for (locale, direction, expected) in [
         ("en", Direction::Ltr, "Fret"),

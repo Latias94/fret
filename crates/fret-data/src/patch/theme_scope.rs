@@ -7,9 +7,7 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
 use super::expand::{Expansion, Scope, projected_content};
-use super::{
-    CompiledModule, InstanceId, Property, PropertyValue, configuration::event_property, is_flow,
-};
+use super::{CompiledModule, InstanceId, Property, PropertyValue, is_flow};
 use crate::blueprint::{
     BlueprintEntry as Entry, BlueprintNode as Node, Parsed, PropExpr, SourceSpan as Span,
     SpanCheck, UiBlueprint, invalid, namespace_segment,
@@ -161,6 +159,7 @@ impl OpenerIndex {
 #[derive(Default)]
 pub(super) struct ThemeTokens {
     frames: FxHashMap<InstanceId, ThemeScope>,
+    rules: FxHashMap<SmolStr, ThemeScope>,
     pending: FxHashMap<PathId, Option<Computed>>,
     pending_span: Option<Span>,
     computed: Option<usize>,
@@ -311,7 +310,7 @@ pub(super) fn inline_token(source: &UiBlueprint, node: &Node) -> Parsed<SmolStr>
     node.span
         .ensure(!is_system_token(&name), "system tokens are read-only")?;
     node.span.ensure(
-        node.entries.len() == 1 && node.children.is_empty(),
+        node.args().count() == 1 && node.children.is_empty(),
         "expected one token value",
     )?;
     Ok(source.canonical_token(node.span.file_id, &name).into())
@@ -365,6 +364,59 @@ impl Expansion<'_> {
             self.queue_scoped_computed(frame.tokens[&name], expr, entry.span)?;
         }
         self.theme_tokens.frames.insert(id, theme.clone());
+        Ok(theme)
+    }
+
+    pub(super) fn rule_token_scope(
+        &mut self,
+        scope: &Scope<'_>,
+        span: Span,
+        blocks: &[Node],
+    ) -> Checked<ThemeScope> {
+        let address = format_smolstr!(
+            "{}:{}:{:?}:{:?}:{}",
+            span.file_id,
+            span.start,
+            scope.theme.id(),
+            scope.instance,
+            scope.group
+        );
+        if let Some(theme) = self.theme_tokens.rules.get(&address) {
+            return Ok(theme.clone());
+        }
+        let mut definitions = FxHashMap::default();
+        for node in blocks.iter().flat_map(|block| &block.children) {
+            definitions.insert(
+                inline_token(&self.program.source, node)?,
+                node.require_arg(0)?,
+            );
+        }
+        let mut tokens = FxHashMap::default();
+        for (name, entry) in &definitions {
+            let path = format_smolstr!("$rule::{address}::{name}");
+            let path = self.program.intern(
+                self.store,
+                Some(self.namespace),
+                &path,
+                PathOrigin::Token,
+                entry.span,
+            )?;
+            self.scoped_tokens.insert(path);
+            tokens.insert(name.clone(), path);
+        }
+        let frame = Arc::new(ThemeFrame {
+            id: InstanceId(crate::store::next_id()),
+            parent: scope.theme.clone(),
+            named: None,
+            tokens,
+        });
+        let theme = ThemeScope(Some(frame.clone()));
+        let lexical = scope.with_theme(theme.clone());
+        for (name, entry) in definitions {
+            let expr = self.bind(&lexical, entry)?;
+            self.queue_scoped_computed(frame.tokens[&name], expr, entry.span)?;
+        }
+        self.theme_tokens.rules.insert(address, theme.clone());
         Ok(theme)
     }
 
@@ -569,8 +621,7 @@ impl Expansion<'_> {
                 let PropertyValue::Bound(expr) = value else {
                     return false;
                 };
-                let read_now = event_property(name)
-                    || self.program.selector_attrs.contains(name)
+                let read_now = self.program.selector_attrs.contains(name)
                     || name.starts_with("class:")
                     || matches!(name.as_str(), "class" | "@caller-class" | "part")
                     || self.program.rtl_rules && name == "direction";

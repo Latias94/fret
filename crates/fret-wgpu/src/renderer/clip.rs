@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use fret_render::{ClipBox, ClipContour, Corners, Homography2d, Rect};
 
 use super::{
-    Bounds, Geometry, IDENTITY, Matrix, affine_xy,
+    Bounds, Geometry, GpuAdmissionResource, IDENTITY, Matrix, RenderError, affine_xy,
     snap::{planar_affine, projected_bounds, transformed_bounds},
 };
 
@@ -16,6 +16,7 @@ pub(super) struct ClipState {
     pub(super) rect: Bounds,
     pub(super) chain: u32,
     pub(super) shaped_chain: u32,
+    pub(super) path_depth: u32,
 }
 
 impl ClipState {
@@ -29,6 +30,7 @@ impl ClipState {
             rect,
             chain: 0,
             shaped_chain: 0,
+            path_depth: 0,
         }
     }
 }
@@ -57,16 +59,17 @@ impl Geometry {
         shape: ClipContour<'_>,
         transform: usize,
         screen_scale: Option<f32>,
-    ) -> ClipState {
+        max_paths: u32,
+    ) -> Result<ClipState, RenderError> {
         let [clip_x, clip_y] = shape.axes;
         if !clip_x && !clip_y {
-            return parent;
+            return Ok(parent);
         }
         if parent.rect.is_empty()
             || shape.is_empty()
             || !finite_bounds(Bounds::from_rect(shape.bounds))
         {
-            return ClipState::EMPTY;
+            return Ok(ClipState::EMPTY);
         }
         let matrix = self.transforms[transform];
         let [_, _, z, _] = matrix;
@@ -104,16 +107,18 @@ impl Geometry {
         };
         let rect = transformed.map_or(parent.rect, |bounds| parent.rect.intersection(bounds));
         if rect.is_empty() {
-            return ClipState::EMPTY;
+            return Ok(ClipState::EMPTY);
         }
         let inverse = if shaped {
             let Some(rows) = clip_inverse_rows(matrix, planar) else {
-                return ClipState::EMPTY;
+                return Ok(ClipState::EMPTY);
             };
             rows
         } else {
             [[0.0; 4]; 3]
         };
+        let path_depth = parent.path_depth + u32::from(polygon.is_some() || radii != [0.0; 4]);
+        GpuAdmissionResource::ClipPaths.check(u64::from(path_depth), max_paths)?;
         let mut shaped_parent = parent.shaped_chain;
         if let Some(outer) = shape.outer_boundary() {
             self.clip_records.push(ClipRecord {
@@ -168,11 +173,12 @@ impl Geometry {
             packed: 0,
         });
         let chain = self.clip_records.len() as u32;
-        ClipState {
+        Ok(ClipState {
             rect,
             chain,
             shaped_chain: if shaped { chain } else { parent.shaped_chain },
-        }
+            path_depth,
+        })
     }
 
     pub(super) fn texture_clip(
@@ -182,15 +188,17 @@ impl Geometry {
         corners: Corners,
         transform: usize,
         screen_scale: Option<f32>,
-    ) -> ClipState {
+        max_paths: u32,
+    ) -> Result<ClipState, RenderError> {
         if corners == Corners::default() {
-            return parent;
+            return Ok(parent);
         }
         self.clip_shape(
             parent,
             ClipBox::new(bounds, corners).resolve(None),
             transform,
             screen_scale,
+            max_paths,
         )
     }
 
@@ -310,8 +318,12 @@ mod tests {
         let root = ClipState::new(Bounds::from_rect(Rect::new(0.0, 0.0, 32.0, 32.0)));
         let box_contour =
             ClipBox::new(Rect::new(0.0, 0.0, 24.0, 24.0), Corners::all(3.0)).resolve(None);
-        let parent = geometry.clip_shape(root, box_contour, 0, Some(2.0));
-        let child = geometry.clip_shape(parent, polygon.contour(), 0, Some(2.0));
+        let parent = geometry
+            .clip_shape(root, box_contour, 0, Some(2.0), u32::MAX)
+            .unwrap();
+        let child = geometry
+            .clip_shape(parent, polygon.contour(), 0, Some(2.0), u32::MAX)
+            .unwrap();
         assert!(geometry.gpu_clips.is_empty());
         assert_eq!(child.rect.as_array(), [3.5, 3.5, 12.5, 12.5]);
 
@@ -360,7 +372,9 @@ mod tests {
         };
         let in_world = point(clip_inverse_rows(matrix, false).unwrap());
         for contour in [box_clip, polygon.contour()] {
-            let clip = geometry.clip_shape(root, contour, 1, Some(1.0));
+            let clip = geometry
+                .clip_shape(root, contour, 1, Some(1.0), u32::MAX)
+                .unwrap();
             let rows = geometry.clip_records[(clip.chain - 1) as usize].gpu.inverse;
             assert!(rows.iter().all(|row| row[2] == 0.0));
             let local = point(rows);

@@ -19,6 +19,7 @@ serde_json = "1"
 
 [build-dependencies]
 fret-data.workspace = true
+fret-syntax.workspace = true
 
 [dev-dependencies]
 fret-base.workspace = true
@@ -28,6 +29,7 @@ fret-devtools.workspace = true
 fret-grid = { path = "../fret-grid" }
 fret-inspector.workspace = true
 fret-render = { path = "../../crates/fret-render" }
+fret-syntax.workspace = true
 fret-table = { path = "../fret-table" }
 fret-test = { workspace = true }
 swash = "0.2"

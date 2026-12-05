@@ -1,1 +1,4 @@
-theme "project" {}
+@fret(1)
+
+theme project {
+}

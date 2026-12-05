@@ -11,10 +11,12 @@
 
 ## Decision Outcome
 
-The host supplies a `Localizer` that owns catalog lookup, formatting, and
-active locale selection. A lookup carries the message key, optional attribute,
-domain and wording context, and evaluated arguments including any explicit
-plural count. When formatting is unavailable, the binding uses its fallback.
+The host supplies a `Localizer` and pinned message catalogs. Check each `t(...)`
+against the base message's scalar and inline signature. On resolver failure,
+discard all partial output before trying the next admitted locale. For `rich_text`,
+place each named prompt or icon as a Parley `InlineBox` in translation order and
+expose its localized alt at the same point in accessible text.
+[Localization and rendering values](../fret-language-spec.md#33-evaluation-localization-and-rendering-values)
 
 Localization expressions subscribe to their argument paths and to the locale
 revision. The localizer advances that revision when the locale or message data

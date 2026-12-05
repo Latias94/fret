@@ -193,6 +193,10 @@ macro_rules! style_columns {
                     "scroll-axis" => {
                         (self.overflow_x, self.overflow_y) = scroll_overflow($value)?;
                     }
+                    "overflow" => {
+                        let overflow = read_overflow($value)?;
+                        (self.overflow_x, self.overflow_y) = (overflow, overflow);
+                    }
                     _ => if let Some(side) = border_width_side(name) {
                         self.border_width_overrides[side] = optional_pixels($value)?;
                     } else if let Some(side) = border_inline_side(name) {
@@ -207,6 +211,8 @@ macro_rules! style_columns {
                             LayoutEdge::Inset => &mut self.inset,
                             LayoutEdge::Padding => &mut self.padding,
                             LayoutEdge::Margin => &mut self.margin,
+                            LayoutEdge::ScrollPadding => &mut self.scroll_padding,
+                            LayoutEdge::ScrollMargin => &mut self.scroll_margin,
                         };
                         *edges = read_edge(*edges, side, $length()?, *$value == UiValue::Null)?;
                     },
@@ -216,6 +222,12 @@ macro_rules! style_columns {
         }
 
         impl StyleColumns {
+            pub(crate) fn box_clip_path(&self, id: NodeId) -> Option<&ClipPath> {
+                (self.flags[id].display != Display::Contents)
+                    .then(|| self.clip_paths.get(id))
+                    .flatten()
+            }
+
             pub(super) fn insert(&mut self, id: NodeId, style: NodeStyle) {
                 $(self.$column.insert(id, $row { $($bits: NodeBits::empty(),)? $($field: style.$field,)+ });)+
                 self.write_bits(id, &style);
@@ -327,6 +339,11 @@ macro_rules! style_columns {
                         let row = &mut self.flags[id];
                         (update(&mut row.overflow_x, x) | update(&mut row.overflow_y, y), Dirty::ALL)
                     }
+                    "overflow" => {
+                        let overflow = read_overflow($value)?;
+                        let row = &mut self.flags[id];
+                        (update(&mut row.overflow_x, overflow) | update(&mut row.overflow_y, overflow), Dirty::ALL)
+                    }
                     _ => if let Some(side) = border_width_side(name) {
                         let mut next = self.border_widths.get(id).copied().unwrap_or_default();
                         next[side] = optional_pixels($value)?;
@@ -341,13 +358,15 @@ macro_rules! style_columns {
                         (self.edit_decoration(id, |decoration| edit.apply(decoration))?, Dirty::PAINT)
                     } else {
                         let (edge, side) = edge_property(name)?;
-                        let (column, default) = match edge {
-                            LayoutEdge::Inset => (&mut self.inset, EdgeInsets::default()),
-                            LayoutEdge::Padding => (&mut self.padding, EdgeInsets::ZERO),
-                            LayoutEdge::Margin => (&mut self.margin, EdgeInsets::ZERO),
+                        let (column, default, dirty) = match edge {
+                            LayoutEdge::Inset => (&mut self.inset, EdgeInsets::default(), STYLE_LAYOUT),
+                            LayoutEdge::Padding => (&mut self.padding, EdgeInsets::ZERO, STYLE_LAYOUT),
+                            LayoutEdge::Margin => (&mut self.margin, EdgeInsets::ZERO, STYLE_LAYOUT),
+                            LayoutEdge::ScrollPadding => (&mut self.scroll_paddings, EdgeInsets::ZERO, Dirty::HIT),
+                            LayoutEdge::ScrollMargin => (&mut self.scroll_margins, EdgeInsets::ZERO, Dirty::HIT),
                         };
                         let next = read_edge(column.get(id).copied().unwrap_or(default), side, $length()?, *$value == UiValue::Null)?;
-                        (set_nondefault(column, id, next, default), STYLE_LAYOUT)
+                        (set_nondefault(column, id, next, default), dirty)
                     },
                 };
                 if name == "scroll-mode" {
@@ -428,9 +447,9 @@ style_columns! {
     dense {
       flags: NodeFlags [bits] {
         display: Display [Dirty::ALL] = Display::default() => "display" =>
-            parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid),
-        overflow_x: Overflow [Dirty::ALL] = Overflow::Visible,
-        overflow_y: Overflow [Dirty::ALL] = Overflow::Visible,
+            parse_enum!(v, Display, "none" => None, "flex" => Flex, "grid" => Grid, "contents" => Contents),
+        overflow_x: Overflow [Dirty::ALL] = Overflow::Visible => "overflow-x" => read_overflow(v)?,
+        overflow_y: Overflow [Dirty::ALL] = Overflow::Visible => "overflow-y" => read_overflow(v)?,
         pointer_filter: PointerFilter [PAINT_HIT.union(Dirty::A11Y)] = PointerFilter::Pass => "pointer-filter" =>
             parse_enum!(v, PointerFilter, "pass" => Pass, "stop" => Stop, "stop-scroll" => StopScroll,
                 "ignore-self" => IgnoreSelf, "ignore-tree" => IgnoreTree),
@@ -510,6 +529,8 @@ style_columns! {
         inline_edge_precedence in edge_precedence: [InlineEdgePrecedence; 4] [STYLE_LAYOUT] = [InlineEdgePrecedence::default(); 4],
         /// Expands the node's pointer target in local coordinates without affecting layout or paint.
         hit_slop in hit_slops: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO => "hit-slop" => EdgeInsets::all(read_length()?),
+        scroll_padding in scroll_paddings: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO,
+        scroll_margin in scroll_margins: EdgeInsets [Dirty::HIT] = EdgeInsets::ZERO,
         backdrop_blur in backdrop_blurs: f32 [Dirty::PAINT] = 0.0 => "backdrop-blur" => v.pixel_scalar()?,
     }
     optional {
@@ -545,14 +566,19 @@ impl NodeStyle {
     }
 
     pub fn clips_children(&self) -> bool {
-        self.reveal_width.is_some()
-            || self.reveal_height.is_some()
-            || clip_axes(self.clip_children, [self.overflow_x, self.overflow_y]).contains(&true)
+        self.display != Display::Contents
+            && (self.reveal_width.is_some()
+                || self.reveal_height.is_some()
+                || clip_axes(self.clip_children, [self.overflow_x, self.overflow_y])
+                    .contains(&true))
     }
 
     pub fn scrolls(&self) -> bool {
-        self.scroll_mode != ScrollMode::Never
-            && [self.overflow_x, self.overflow_y].contains(&Overflow::Scroll)
+        self.display != Display::Contents
+            && self.scroll_mode != ScrollMode::Never
+            && [self.overflow_x, self.overflow_y]
+                .iter()
+                .any(|axis| matches!(axis, Overflow::Scroll | Overflow::Auto))
     }
 
     /// Parses a composite length for use in this style's dimensions, edges, or grid tracks.
@@ -608,9 +634,7 @@ impl NodeFlags {
     }
 
     pub(crate) fn blocks_scroll(self) -> bool {
-        self.stop_scroll()
-            || self.pointer_filter == PointerFilter::StopScroll
-            || !self.scrolls() && self.overscroll_behavior == OverscrollBehavior::Contain
+        self.stop_scroll() || self.pointer_filter == PointerFilter::StopScroll
     }
 
     pub(crate) fn stops_scroll_bubble(self) -> bool {
@@ -618,6 +642,9 @@ impl NodeFlags {
     }
 
     pub(crate) fn clip_axes(self) -> [bool; 2] {
+        if self.display == Display::Contents {
+            return [false; 2];
+        }
         clip_axes(self.clip_children(), [self.overflow_x, self.overflow_y])
     }
 
@@ -627,13 +654,23 @@ impl NodeFlags {
 
     pub(crate) fn scroll_axes(self) -> [bool; 2] {
         [self.overflow_x, self.overflow_y].map(|overflow| {
-            overflow == Overflow::Scroll && !self.bits.contains(NodeBits::SCROLL_DISABLED)
+            matches!(overflow, Overflow::Scroll | Overflow::Auto)
+                && self.display != Display::Contents
+                && !self.bits.contains(NodeBits::SCROLL_DISABLED)
+        })
+    }
+
+    pub(crate) fn auto_scroll_axes(self) -> [bool; 2] {
+        [self.overflow_x, self.overflow_y].map(|overflow| {
+            overflow == Overflow::Auto
+                && self.display != Display::Contents
+                && !self.bits.contains(NodeBits::SCROLL_DISABLED)
         })
     }
 }
 
 fn clip_axes(clip: bool, overflow: [Overflow; 2]) -> [bool; 2] {
-    overflow.map(|axis| clip || axis != Overflow::Visible)
+    overflow.map(|axis| clip || overflow.contains(&Overflow::Auto) || axis != Overflow::Visible)
 }
 
 impl UiTree {
@@ -775,6 +812,9 @@ impl StyleColumns {
 
     pub(crate) fn clip_axes(&self, id: NodeId) -> [bool; 2] {
         let flags = self.flags[id];
+        if flags.display == Display::Contents {
+            return [false; 2];
+        }
         let [x, y] = flags.clip_axes();
         let gutters = x != y
             && matches!(
@@ -814,9 +854,16 @@ impl StyleColumns {
             {
                 add(*length);
             }
-            for edges in [&self.inset, &self.padding, &self.margin, &self.hit_slops]
-                .into_iter()
-                .filter_map(|map| map.get(id))
+            for edges in [
+                &self.inset,
+                &self.padding,
+                &self.margin,
+                &self.hit_slops,
+                &self.scroll_paddings,
+                &self.scroll_margins,
+            ]
+            .into_iter()
+            .filter_map(|map| map.get(id))
             {
                 [
                     Some(edges.start),
@@ -934,6 +981,16 @@ fn scroll_overflow(value: &UiValue) -> Option<(Overflow, Overflow)> {
     }
 }
 
+fn read_overflow(value: &UiValue) -> Option<Overflow> {
+    if *value == UiValue::Null {
+        return Some(Overflow::Visible);
+    }
+    Some(
+        parse_enum!(value, Overflow, "visible" => Visible, "clip" => Clip,
+        "hidden" => Hidden, "scroll" => Scroll, "auto" => Auto),
+    )
+}
+
 fn read_cursor(value: &UiValue) -> Option<Option<CursorIcon>> {
     if *value == UiValue::Null || value.as_str() == Some("auto") {
         return Some(None);
@@ -945,9 +1002,17 @@ enum LayoutEdge {
     Inset,
     Padding,
     Margin,
+    ScrollPadding,
+    ScrollMargin,
 }
 
 fn edge_property(name: &str) -> Option<(LayoutEdge, &str)> {
+    if let Some(side) = name.strip_prefix("scroll-padding") {
+        return Some((LayoutEdge::ScrollPadding, side));
+    }
+    if let Some(side) = name.strip_prefix("scroll-margin") {
+        return Some((LayoutEdge::ScrollMargin, side));
+    }
     let (group, side) = name.split_at(name.find('-').unwrap_or(name.len()));
     let edge = match group {
         "inset" => LayoutEdge::Inset,

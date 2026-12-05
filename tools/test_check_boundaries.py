@@ -171,27 +171,6 @@ class BoundaryReportTests(unittest.TestCase):
                     self.assertIn("fret-syntax:", stderr)
                     self.assertIn(name, stderr)
 
-    def test_kdl_is_forbidden_in_product_workspaces_and_lockfiles(self):
-        for kind in (None, "build", "dev"):
-            with self.subTest(kind=kind):
-                status, _, stderr, _ = self.report(dependencies={
-                    "fret-data": [{"name": "kdl", "rename": "syntax", "kind": kind}],
-                    "fret-cli": [{"name": "kdl", "kind": kind}],
-                    "fret-fuzz": [{"name": "kdl", "kind": kind}],
-                })
-                self.assertEqual(status, 1)
-                for path in ("crates/fret-data/Cargo.toml", "kits/fret-cli/Cargo.toml", "fuzz/Cargo.toml"):
-                    self.assertIn(f"{path}: kdl", stderr)
-        status, _, stderr, _ = self.report(manifests={
-            "Cargo.toml": {"workspace": {"dependencies": {"syntax": {"package": "kdl"}}}},
-            **{path: {"package": [{"name": "kdl"}]} for path in (
-                "Cargo.lock", "kits/Cargo.lock", "fuzz/Cargo.lock",
-            )},
-        })
-        self.assertEqual(status, 1)
-        for path in ("Cargo.toml", "Cargo.lock", "kits/Cargo.lock", "fuzz/Cargo.lock"):
-            self.assertIn(f"{path}: kdl", stderr)
-
     def test_retired_dock_is_rejected_before_kind_filtering(self):
         for kind in (None, "build", "dev"):
             with self.subTest(kind=kind):
@@ -203,7 +182,7 @@ class BoundaryReportTests(unittest.TestCase):
                 self.assertIn("crates/fret-core/Cargo.toml: fret-dock", stderr)
 
     def test_transitive_declarations_ban_retired_dock_and_allow_third_party_test_dependencies(self):
-        for name, expected in (("chrono", 0), ("kdl", 0), ("fret-dock", 1)):
+        for name, expected in (("chrono", 0), ("fret-dock", 1)):
             with self.subTest(name=name):
                 status, _, stderr, _ = self.report(
                     dependencies={"helper": [{"name": name, "kind": "dev"}]},

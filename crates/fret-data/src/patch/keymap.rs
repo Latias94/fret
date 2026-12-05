@@ -268,7 +268,7 @@ fn parse_stroke(text: &str) -> Option<ShortcutStroke> {
 
 #[cfg(test)]
 mod tests {
-    use fret_core::{ActionId, ContextTag, KeyCode, KeyRoutePolicy, ShortcutPlatform, UiValue};
+    use fret_core::{ActionId, KeyCode, KeyRoutePolicy, ShortcutPlatform};
 
     use super::parse_keymap;
     use crate::blueprint::parse_blueprint_with_file_id;
@@ -326,12 +326,12 @@ mod tests {
     #[test]
     fn scopes_flags_and_literal_arguments_keep_their_authored_values() {
         let source = r#"
-            keymap "editor" context=Studio layer=2 {
-                bind "Primary+K Alt+Left F4" "rename" args=73 allow-in-text-input=#true
-                key-context Outliner layer=7 {
-                    bind "Shift+F2" "inspect" repeat=#true route="hover-then-focus"
-                }
-                bind "Ctrl+Plus" "reset" args=#null layer=-1
+            @fret(1)
+
+            keymap Editor {
+                @shortcut("Primary+K Alt+Left F4", rename, allow-in-text-input: true)
+                @shortcut("Shift+F2", inspect, route: "hover-then-focus")
+                @shortcut("Ctrl+Plus", reset)
             }
         "#;
         let blueprint = parse_blueprint_with_file_id(source, 4).unwrap();
@@ -340,12 +340,12 @@ mod tests {
         assert_eq!(rename.command, "rename");
         let span = rename.command_span;
         assert_eq!(span.file_id, 4);
-        assert_eq!(&source[span.start..span.start + span.len], r#""rename""#);
-        assert_eq!(rename.args(), Some(&UiValue::I64(73)));
+        assert_eq!(&source[span.start..span.start + span.len], "rename");
+        assert_eq!(rename.args(), None);
         let rename = rename.into_binding(ActionId(19));
         assert_eq!(rename.action, ActionId(19));
-        assert_eq!(rename.context, Some(ContextTag("Studio".into())));
-        assert_eq!(rename.layer, 2);
+        assert_eq!(rename.context, None);
+        assert_eq!(rename.layer, 0);
         assert_eq!(rename.route, KeyRoutePolicy::Focus);
         assert!(rename.allow_in_text_input);
         assert!(!rename.repeat);
@@ -357,15 +357,15 @@ mod tests {
         );
 
         let inspect = inspect.into_binding(ActionId(20));
-        assert_eq!(inspect.context, Some(ContextTag("Outliner".into())));
-        assert_eq!(inspect.layer, 7);
+        assert_eq!(inspect.context, None);
+        assert_eq!(inspect.layer, 0);
         assert_eq!(inspect.route, KeyRoutePolicy::HoverThenFocus);
-        assert!(inspect.repeat);
+        assert!(!inspect.repeat);
         assert_eq!(inspect.args, None);
 
         let reset = reset.into_binding(ActionId(21));
-        assert_eq!(reset.layer, -1);
-        assert_eq!(reset.args, Some(UiValue::Null));
+        assert_eq!(reset.layer, 0);
+        assert_eq!(reset.args, None);
         assert_eq!(reset.chord.label(ShortcutPlatform::Control), "Ctrl++");
     }
 
@@ -373,28 +373,25 @@ mod tests {
     fn malformed_bindings_report_the_invalid_keymap_entry() {
         for (entry, message) in [
             (
-                r#"bind "Primary+Primary+A" rename"#,
+                r#"@shortcut("Primary+Primary+A", rename)"#,
                 "invalid shortcut stroke",
             ),
-            (r#"bind "K F0" rename"#, "invalid shortcut stroke"),
+            (r#"@shortcut("K F0", rename)"#, "invalid shortcut stroke"),
             (
-                r#"bind "K" rename args="{selected}""#,
-                "requires a literal value",
-            ),
-            (r#"bind "K" rename layer=2147483648"#, "must fit an i32"),
-            (r#"bind "K" rename repeat=1"#, "requires a boolean"),
-            (r#"bind "K" rename route="hover""#, "keymap route must be"),
-            (r#"bind "K" rename route="{route}""#, "expected a literal"),
-            (
-                r#"bind "K" rename unsupported=0"#,
-                "unknown keymap property",
+                r#"@shortcut("K", rename, route: "hover")"#,
+                "keymap route must be",
             ),
             (
-                r#"bind "K" rename repeat=#true repeat=#false"#,
-                "duplicate keymap property",
+                r#"@shortcut("K", rename, allow-in-text-input: 1)"#,
+                "expected",
+            ),
+            (r#"@shortcut("K", rename, route: route)"#, "expected"),
+            (
+                r#"@shortcut("K", rename, unsupported: 0)"#,
+                "unknown directive field",
             ),
         ] {
-            let source = format!("keymap {{ {entry}; }}");
+            let source = format!("@fret(1)\nkeymap {{\n    {entry}\n}}");
             let error = match parse_blueprint_with_file_id(&source, 9) {
                 Ok(blueprint) => parse_keymap(&blueprint.declarations[0]).unwrap_err(),
                 Err(error) => error,

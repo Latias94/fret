@@ -1,6 +1,6 @@
 //! Screen-space snapping, transform bounds, and glyph raster coordinates.
 
-use fret_render::{Affine2d, Homography2d, PixelSnap};
+use fret_render::{Affine2d, Homography2d, PixelSnap, Rect};
 
 use crate::atlas::{GlyphRaster, MAX_GLYPH_Q4};
 
@@ -132,16 +132,76 @@ pub(super) fn glyph_raster(scale: f32, transform: Matrix, world_space: bool) -> 
     if affine_xy(transform) {
         let [x, y, ..] = transform;
         let zoom = x[0].hypot(x[1]).max(y[0].hypot(y[1]));
-        if zoom.is_finite() && zoom != 1.0 {
-            let octave = zoom.clamp(0.25, f32::from(MAX_GLYPH_Q4)).log2();
-            raster.zoom = ((octave * 4.0).round() * 0.25).exp2();
-        }
+        raster.zoom = zoom_bucket(zoom);
     }
     if let Some(offset) = translation_xy(transform).filter(|_| !world_space && raster.zoom == 1.0) {
         raster.offset = offset.map(|v| v * scale);
         raster.snap = true;
     }
     raster
+}
+
+fn zoom_bucket(zoom: f32) -> f32 {
+    if !zoom.is_finite() || zoom == 1.0 {
+        return 1.0;
+    }
+    let octave = zoom.clamp(0.25, f32::from(MAX_GLYPH_Q4)).log2();
+    ((octave * 4.0).round() * 0.25).exp2()
+}
+
+pub(super) fn icon_raster_bounds(
+    fitted: Rect,
+    snap: Option<PixelSnap>,
+    raster: GlyphRaster,
+) -> (Rect, Rect, [f32; 2]) {
+    let Some(snap) = snap else {
+        return (fitted, fitted, [raster.scale * raster.zoom; 2]);
+    };
+    let placement = snap.rect(fitted);
+    let density = snap.density();
+    if density == [raster.scale; 2] {
+        (placement, placement, density)
+    } else {
+        (
+            fitted,
+            placement,
+            density.map(|axis| raster.scale * zoom_bucket(axis / raster.scale)),
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn icon_zoom_buckets_do_not_change_final_screen_snapping_or_resting_dpr() {
+    use std::collections::BTreeSet;
+
+    use fret_render::{Icon, IconPath, IconStyle, raster::IconRasterSize};
+
+    let icon = Icon::new([IconPath::new("M2 2H22V22H2Z", IconStyle::Fill)]);
+    let fitted = Rect::new(3.2, 8.4, 128.0, 128.0);
+    for dpr in [1.0, 1.25, 1.5, 2.0] {
+        let mut sizes = BTreeSet::new();
+        for frame in 0..=120 {
+            let zoom = 1.0 + frame as f32 / 120.0;
+            let mut transform = IDENTITY;
+            transform[0][0] = zoom;
+            transform[1][1] = zoom;
+            let snap = screen_snap(dpr, transform).unwrap();
+            let (raster, placement, density) =
+                icon_raster_bounds(fitted, Some(snap), glyph_raster(dpr, transform, false));
+            assert_eq!(placement, snap.rect(fitted));
+            let size = IconRasterSize::new(&icon, raster, density, 2048)
+                .unwrap()
+                .pixels();
+            sizes.insert(size);
+            if frame == 0 {
+                assert_eq!(density, [dpr; 2]);
+                assert_eq!(raster, placement);
+                assert_eq!(size, [(128.0 * dpr) as u32; 2]);
+            }
+        }
+        assert_eq!(sizes.len(), 5, "DPR {dpr}: {sizes:?}");
+    }
 }
 
 pub(super) fn material_scissor(
@@ -187,4 +247,110 @@ fn w2a_screen_plane_suppresses_depth_only() {
         0.0
     );
     assert_eq!(mul(ortho_projection(100.0, 50.0), local)[3][2], 20.0);
+}
+
+#[cfg(test)]
+#[test]
+fn glyph_scale_animation_preserves_resting_gpu_raster_size_and_snapping() {
+    use fret_render::{GlyphKey, PositionedGlyph, Rect};
+
+    for (dpr, subpixel_x) in [(1.0, 1), (1.25, 1), (1.5, 2), (2.0, 2)] {
+        let glyph = PositionedGlyph {
+            key: GlyphKey {
+                size_px_q4: (23.25 * dpr * 16.0) as u16,
+                ..GlyphKey::default()
+            },
+            x: 12.25,
+            y: 32.25,
+        };
+        let placement = glyph_raster(dpr, IDENTITY, false)
+            .placement(glyph, 0.0)
+            .unwrap();
+        assert_eq!(placement.variant.glyph, glyph.key, "DPR {dpr}");
+        assert_eq!(placement.variant.subpixel_x, subpixel_x, "DPR {dpr}");
+        assert_eq!(placement.variant.hint_mode, dpr < 2.0, "DPR {dpr}");
+        let bounds = placement.bounds(Rect::new(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(bounds.y, (glyph.y * dpr).round() / dpr, "DPR {dpr}");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn glyph_scale_animation_keeps_all_buckets_on_one_atlas_page() {
+    use fret_render::{FontScope, FontSource, GlyphKey, PositionedGlyph};
+
+    use super::{TextureSamplerDesc, texture_layout};
+    use crate::atlas::{GlyphAtlas, GlyphAtlasBudget};
+
+    const FRAMES: u32 = 60;
+    const DPR: f32 = 1.25;
+    let font = ttf_noto_sans::REGULAR;
+    let charmap = swash::FontRef::from_index(font, 0).unwrap().charmap();
+    let glyphs =
+        [('A', 8.0), ('B', 40.0), ('C', 72.0), ('D', 104.0)].map(|(ch, x)| PositionedGlyph {
+            key: GlyphKey {
+                font_id: 0,
+                glyph_id: charmap.map(ch),
+                size_px_q4: 40 * 16,
+            },
+            x,
+            y: 40.0,
+        });
+    let source = FontSource {
+        data: font,
+        index: 0,
+        normalized_coords: &[],
+        embolden: false,
+        skew_degrees: None,
+    };
+    let (_, device, queue) = super::noop_device();
+    let layout = texture_layout(&device);
+    let sampler = TextureSamplerDesc::LINEAR.create(&device);
+    let mut atlas = GlyphAtlas::new(&layout, &sampler);
+    atlas.set_budget(GlyphAtlasBudget {
+        max_pages: 1,
+        max_bytes: 256 * 256,
+    });
+    let revision = atlas.revision();
+    let scope = FontScope::new(1, 0);
+    let mut pins = Vec::new();
+    let mut prepare_frame = |atlas: &mut GlyphAtlas, frame, source| {
+        let zoom = 1.0 + 0.5 * frame as f32 / (FRAMES - 1) as f32;
+        let mut transform = IDENTITY;
+        transform[0][0] = zoom;
+        transform[1][1] = zoom;
+        let raster = glyph_raster(DPR, transform, false);
+        atlas.begin_frame();
+        pins.clear();
+        for glyph in glyphs {
+            let tile = atlas
+                .tile(
+                    &device,
+                    (scope, glyph, 0.0),
+                    raster,
+                    &|_| source,
+                    &mut pins,
+                    |_| true,
+                )
+                .unwrap_or_else(|err| panic!("animation frame {frame}: {err}"));
+            assert!(tile.is_some(), "missing glyph in frame {frame}");
+        }
+        assert_eq!(atlas.page_count(), 1, "frame {frame}");
+        assert_eq!(atlas.revision(), revision, "frame {frame}");
+        atlas.flush(&queue)
+    };
+    let mut rasterizations = 0;
+    let mut upload_frames = 0;
+    for frame in 0..FRAMES {
+        upload_frames += u32::from(prepare_frame(&mut atlas, frame, Some(source)) != 0);
+        rasterizations += atlas.rasterizations;
+    }
+    assert_eq!(rasterizations, 3 * glyphs.len() as u32);
+    assert_eq!(upload_frames, 3);
+
+    // Revisit each bucket with no font data to detect page recycling.
+    for frame in [0, FRAMES / 2, FRAMES - 1] {
+        assert_eq!(prepare_frame(&mut atlas, frame, None), 0, "frame {frame}");
+        assert_eq!(atlas.rasterizations, 0, "frame {frame}");
+    }
 }

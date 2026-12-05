@@ -1,184 +1,314 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "base" {
-    export style ".app-field" {
-        width "100%"
-        min-width 0
-        flex-direction column
-        gap $space.xs
-        pointer-filter ignore-self
+layer base {
+    export style (.app-field) {
+        width: 100%
+        min-width: 0px
+        flex-direction: "column"
+        gap: $(space.xs)
+        pointer-filter: "ignore-self"
     }
-    export style ".app-field-label" {
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-sm
-        font-weight 500
-        overflow-wrap anywhere
+    export style (.app-field-label) {
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        font-weight: 500
+        overflow-wrap: "anywhere"
     }
-    export style ".app-field-hint" {
-        color $text.secondary
-        font-family $font.ui
-        font-size $font.size-sm
-        overflow-wrap anywhere
+    export style (.app-field-hint) {
+        color: $(text.secondary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        overflow-wrap: "anywhere"
     }
-    style ".app-field-feedback" { height 18; min-height 18; flex-shrink 0; wrap #false; text-overflow ellipsis; clip-children #true; }
-    style ".app-field-feedback.error-description" { position absolute; opacity 0; pointer-filter ignore-tree; }
-    export style ".app-input-group" {
-        width "100%"
-        min-width 0
-        height $control.height
-        align-items center
-        padding-start $space.md
-        padding-end $space.sm
-        gap $space.xs
-        bg $surface.input
-        border-width 1
-        border-color $border.strong
-        radius $radius.md
-        background-clip $surface.clip
-        box-shadow $shadow.control
-        clip-children #true
-        transition border-color "80ms" ease-out
+    style (.app-field-feedback) {
+        height: 18px
+        min-height: 18px
+        flex-shrink: 0
+        wrap: false
+        text-overflow: "ellipsis"
+        clip-children: true
     }
-    export style ".app-field-control" {
-        width 0
-        min-width 0
-        height "100%"
-        flex-grow 1
-        vertical-align center
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-md
-        text-box-trim "cap-alphabetic"
-        caret-color $text.caret
-        selection-color $text.selection
-        placeholder-color $text.placeholder
-        wrap #false
-        clip-children #true
+    style (.app-field-feedback.error-description) {
+        position: "absolute"
+        opacity: 0
+        pointer-filter: "ignore-tree"
+    }
+    export style (.app-input-group) {
+        width: 100%
+        min-width: 0px
+        height: $(control.height)
+        align-items: "center"
+        padding-start: $(space.md)
+        padding-end: $(space.sm)
+        gap: $(space.xs)
+        bg: $(surface.input)
+        border-width: 1
+        border-color: $(border.strong)
+        radius: $(radius.md)
+        background-clip: $(surface.clip)
+        box-shadow: $(shadow.control)
+        clip-children: true
+        @transition(border-color, 80.0ms, "ease-out")
+    }
+    export style (.app-field-control) {
+        width: 0px
+        min-width: 0px
+        height: 100%
+        flex-grow: 1
+        vertical-align: "center"
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-md)
+        text-box-trim: "cap-alphabetic"
+        caret-color: $(text.caret)
+        selection-color: $(text.selection)
+        placeholder-color: $(text.placeholder)
+        wrap: false
+        clip-children: true
     }
     // A single-line input can also own the frame, including Base Field's :invalid state.
-    export style ".app-field-control.app-input-group" { width "100%"; height $control.height; flex-grow 0; }
-    export style ".app-field-control.numeric" { font-variant-numeric tabular; }
-
-    style ".app-number-step" {
-        width $control.height-xs
-        height $control.height-xs
-        flex-shrink 0
-        align-items center
-        justify-content center
-        color $text.secondary
-        radius $radius.xs
-        transition bg "80ms" ease-out
+    export style (.app-field-control.app-input-group) {
+        width: 100%
+        height: $(control.height)
+        flex-grow: 0
+    }
+    export style (.app-field-control.numeric) {
+        font-variant-numeric: "tabular"
+    }
+    style (.app-number-step) {
+        width: $(control.height-xs)
+        height: $(control.height-xs)
+        flex-shrink: 0
+        align-items: "center"
+        justify-content: "center"
+        color: $(text.secondary)
+        radius: $(radius.xs)
+        @transition(bg, 80.0ms, "ease-out")
     }
 }
-
-layer "components" {
-    export style ".app-field-hint.invalid" { color $status.danger; }
-    style ".app-field-hint[data-visual-invalid]" { color $status.danger; }
-    style ".app-field-label[data-visual-invalid]" { color $status.danger; }
-    style ".app-field-label[data-visual-disabled]" { color $text.disabled; }
-    style ".app-field-hint[data-visual-disabled]" { color $text.disabled; }
-    export style ".app-input-group:hover:not(:disabled)" { border-color "{mix($border.strong, $border.focus, 0.24)}"; }
-    export style ".app-input-group:focus-within:not(:disabled)" {
-        border-width 2
-        border-color $border.focus
-        padding-start "{$space.md - $space.hairline}"
-        padding-end "{$space.sm - $space.hairline}"
-        transition border-color "0ms" linear
-    }
-    export style ".app-field-control:invalid" { caret-color $status.danger; }
-
-    style ".app-number-step:hover:not(:disabled)" { bg $surface.hover; cursor pointer; }
-    style ".app-number-step:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
-    style ".app-number-step:focus-visible:not(:disabled)" { ring-width 2; ring-offset 1; ring-color $border.focus; }
+export style (.app-field-hint.invalid) {
+    color: $(status.danger)
 }
-
-layer "overrides" {
-    export style ".app-input-group.invalid" { border-color $status.danger; transition border-color "0ms" linear; }
-    export style ".app-input-group:invalid" { border-color $status.danger; transition border-color "0ms" linear; }
-    export style ".app-input-group:disabled" { bg $surface.raised; box-shadow none; }
-    export style ".app-field-control:disabled" { color $text.disabled; placeholder-color $text.disabled; cursor auto; }
+style (.app-field-hint[data-visual-invalid]) {
+    color: $(status.danger)
 }
-
+style (.app-field-label[data-visual-invalid]) {
+    color: $(status.danger)
+}
+style (.app-field-label[data-visual-disabled]) {
+    color: $(text.disabled)
+}
+style (.app-field-hint[data-visual-disabled]) {
+    color: $(text.disabled)
+}
+export style (.app-input-group:hover:not(:disabled)) {
+    border-color: mix($(border.strong), $(border.focus), 0.24)
+}
+export style (.app-input-group:focus-within:not(:disabled)) {
+    border-color: $(border.focus)
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 1px
+    @transition(border-color, 0.0ms, "linear")
+}
+export style (.app-field-control:invalid) {
+    caret-color: $(status.danger)
+}
+style (.app-number-step:hover:not(:disabled)) {
+    bg: $(surface.hover)
+}
+style (.app-number-step:active:not(:disabled)) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-number-step:focus-visible:not(:disabled)) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+export style (.app-input-group.invalid) {
+    border-color: $(status.danger)
+    @transition(border-color, 0.0ms, "linear")
+}
+export style (.app-input-group:invalid) {
+    border-color: $(status.danger)
+    @transition(border-color, 0.0ms, "linear")
+}
+export style (.app-input-group:disabled) {
+    bg: $(surface.raised)
+    box-shadow: "none"
+}
+export style (.app-field-control:disabled) {
+    color: $(text.disabled)
+    placeholder-color: $(text.disabled)
+    cursor: "auto"
+}
 export template Field {
-    param label "Text"
-    param description ""
-    param error ""
-    param required #false
-    field id=field part=field class=app-field error="{error}" required="{required}" labelled-by="#field-label" ...rest {
-        text id=field-label class=app-field-label value="{label}" when="{label != ''}" visual-from="#field invalid disabled"
-        box id=field-control part=input width="100%" min-width=0 flex-direction=column pointer-filter=ignore-self {
-            slot default id=slot-control label_ref="#field-label" description_ref="{description != '' || error != '' ? '#field-hint' : null}" invalid="{error != ''}"
+    param label: String = "Text"
+    param description: String = ""
+    param error: String = ""
+    param disabled: Bool = false
+    param required: Bool = false
+    param required_message: String = ""
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    field &field ...root {
+        class: "app-field"
+        disabled: disabled
+        error: error
+        required: required
+        required-message: required_message
+        labelled-by: "#field_label"
+        if (label != "") {
+            text &field_label export @part(label) @visual-from(&field, invalid, disabled) {
+                key: "field_label"
+                class: "app-field-label"
+                value: label
+            }
         }
-        text id=field-hint part=description class="app-field-hint app-field-feedback" class:error-description="{description == ''}" value="{description != '' ? description : error}" visual-from="#field invalid disabled"
-        box id=field-error part=error class=app-field-feedback flex-direction=column role=alert {
-            slot error id=slot-error {
-                text id=field-error-text part=error-text class="app-field-hint app-field-feedback invalid"
+        col &field_control @part(input) {
+            width: 100%
+            min-width: 0px
+            pointer-filter: "ignore-self"
+            slot default(
+                label_ref: "#field_label",
+                description_ref: description != "" || error != "" ? "#field_hint" : null,
+                invalid: error != "",
+            )
+        }
+        text &field_hint @visual-from(&field, invalid, disabled) @class(
+            error-description,
+            description == ""
+        ) {
+            key: "field_hint"
+            class: "app-field-hint app-field-feedback"
+            value: description != "" ? description : error
+        }
+        col &field_error @part(error) {
+            key: "field_error"
+            class: "app-field-feedback"
+            role: "alert"
+            slot error {
+                text &field_error_text @part(error-text) {
+                    class: "app-field-hint app-field-feedback invalid"
+                }
             }
         }
     }
 }
-
 export template InputGroup {
-    param invalid #false
-    box id=input-group part=frame class=app-input-group class:invalid="{invalid}" ...rest {
-        slot prefix id=prefix
-        slot default id=control
-        slot suffix id=suffix
+    param invalid: Bool = false
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &input_group export @part(frame) @part(frame) @class(invalid, invalid) ...root {
+        class: "app-input-group"
+        slot prefix
+        slot default
+        slot suffix
     }
 }
-
 export template Input {
-    param label "Text"
-    param description ""
-    param error ""
-    param placeholder ""
-    param disabled #false
-    param read_only #false
-    param autofocus #false
-    param numeric #false
-    param value
-    use Field id=input-field label="{label}" description="{description}" error="{error}" disabled="{disabled}" ...rest {
-        use InputGroup id=input-frame invalid="{invalid}" {
-            slot prefix { slot prefix id=input-prefix; }
-            text_input id=input part=input class=app-field-control class:numeric="{numeric}" labelled-by="{label_ref}" described-by="{description_ref}" \
-                aria-invalid="{invalid}" bind:value="{value}" commit=change placeholder="{placeholder}" read-only="{read_only}" autofocus="{autofocus}"
-            slot suffix { slot suffix id=input-suffix; }
+    param label: String = "Text"
+    param description: String = ""
+    param error: String = ""
+    param required: Bool = false
+    param required_message: String = ""
+    param placeholder: String = ""
+    param disabled: Bool = false
+    param read_only: Bool = false
+    param autofocus: Bool = false
+    param numeric: Bool = false
+    param inout value: String
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    Field &input_field(
+        label: label, description: description, error: error, disabled: disabled,
+        required: required, required_message: required_message,
+    ) ...root {
+        slot default(label_ref, description_ref, invalid) {
+            InputGroup &input_frame(invalid: invalid) {
+                slot prefix(relay: true)
+                text_input &input @part(input) @class(numeric, numeric) {
+                    key: "input"
+                    class: "app-field-control"
+                    labelled-by: label_ref
+                    described-by: description_ref
+                    aria-invalid: invalid
+                    value <=>? value using change
+                    placeholder: placeholder
+                    read-only: read_only
+                    autofocus: autofocus
+                }
+                slot suffix(relay: true)
+            }
         }
     }
 }
-
 export template NumberField {
-    param label "Amount"
-    param description ""
-    param value
-    param min 0
-    param max 100
-    param step 1
-    param unit #null
-    param decrease_fallback "Decrease {label}"
-    param increase_fallback "Increase {label}"
-
-    use Field id=number-field label="{label}" description="{description}" ...rest {
-        drag_number id=number part=number bind:value="{value}" min="{min}" max="{max}" step="{step}" unit="{unit}" focusable=#false flex-direction=column gap=$space.xs {
-            use InputGroup id=number-frame {
-                slot prefix {
-                    slot prefix id=number-prefix
-                    button id=number-decrease part=decrease class=app-number-step \
-                        aria-label="{t('fret-ui-app-number-field-decrease', label=label, fallback=decrease_fallback)}" {
-                        icon "M5 11 H19 V13 H5 Z" width=14 height=14 color=$text.secondary
+    param label: String = "Amount"
+    param description: String = ""
+    param inout value: Number
+    param min: Int = 0
+    param max: Int = 100
+    param step: Int = 1
+    param unit: String? = null
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    Field &number_field(label: label, description: description) ...root {
+        slot default(label_ref, description_ref, invalid) {
+            drag_number &number {
+                value <=>? value
+                min: min
+                max: max
+                step: step
+                unit: unit
+                focusable: false
+                flex-direction: "column"
+                gap: $(space.xs)
+                InputGroup &number_frame() {
+                    slot prefix {
+                        slot prefix
+                        button &number_decrease @part(decrease) {
+                            key: "number_decrease"
+                            class: "app-number-step"
+                            aria-label: t(
+                                "fret-ui-app-number-field-decrease",
+                                args: { label: label },
+                                fallback: "Decrease value",
+                            )
+                            icon {
+                                path: "M5 11 H19 V13 H5 Z"
+                                width: 14px
+                                height: 14px
+                                color: $(text.secondary)
+                            }
+                        }
+                    }
+                    text &number_input @part(input) {
+                        key: "number_input"
+                        class: "app-field-control numeric"
+                        labelled-by: label_ref
+                        described-by: description_ref
+                    }
+                    slot suffix {
+                        button &number_increase @part(increase) {
+                            key: "number_increase"
+                            class: "app-number-step"
+                            aria-label: t(
+                                "fret-ui-app-number-field-increase",
+                                args: { label: label },
+                                fallback: "Increase value",
+                            )
+                            icon {
+                                path: "M5 11 H11 V5 H13 V11 H19 V13 H13 V19 H11 V13 H5 Z"
+                                width: 14px
+                                height: 14px
+                                color: $(text.secondary)
+                            }
+                        }
+                        slot suffix
                     }
                 }
-                text id=number-input part=input class="app-field-control numeric" labelled-by="{label_ref}" described-by="{description_ref}"
-                slot suffix {
-                    button id=number-increase part=increase class=app-number-step \
-                        aria-label="{t('fret-ui-app-number-field-increase', label=label, fallback=increase_fallback)}" {
-                        icon "M5 11 H11 V5 H13 V11 H19 V13 H13 V19 H11 V13 H5 Z" width=14 height=14 color=$text.secondary
-                    }
-                    slot suffix id=number-suffix
+                text &number_feedback @part(feedback) {
+                    class: "app-field-hint invalid"
+                    value: ""
                 }
             }
-            text id=number-feedback part=feedback class="app-field-hint invalid" value=""
         }
     }
 }

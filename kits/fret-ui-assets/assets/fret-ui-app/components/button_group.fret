@@ -1,17 +1,26 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "components" {
-    style ".app-button-group" { min-width 0; flex-wrap wrap; align-items center; gap $space.xs; }
-    style ".app-button-group.vertical" { flex-wrap nowrap; flex-direction column; align-items start; }
+style (.app-button-group) {
+    min-width: 0px
+    flex-wrap: "wrap"
+    align-items: "center"
+    gap: $(space.xs)
 }
-
+style (.app-button-group.vertical) {
+    flex-wrap: "nowrap"
+    flex-direction: "column"
+    align-items: "start"
+}
 export template ButtonGroup {
-    param label "Actions"
-    param orientation "horizontal"
-    param disabled #false
-
-    box id=button-group part=root class=app-button-group class:vertical="{orientation == 'vertical'}" \
-        role=group aria-label="{label}" disabled="{disabled}" ...rest {
-        slot default id=slot-buttons
+    param label: String = "Actions"
+    param orientation: String = "horizontal"
+    param disabled: Bool = false
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &button_group export @part(root) @class(vertical, orientation == "vertical") ...root {
+        class: "app-button-group"
+        role: "group"
+        aria-label: label
+        disabled: disabled
+        slot default
     }
 }

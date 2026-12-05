@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, fs, path::Path, time::Duration};
 
 use fret_core::{
     UiAction,
@@ -36,7 +36,14 @@ fn mount(blueprint: UiBlueprint, story: &Story<'_>) -> FretTester {
     let [width, height] = story.header.viewport.map(|dimension| dimension as f32);
     let tags = [
         fret_base::CONTROL_TAGS,
-        &[fret_table::DATA_TABLE_TAG, fret_grid::DATA_GRID_TAG],
+        &[
+            fret_table::DATA_TABLE_TAG,
+            fret_grid::DATA_GRID_TAG,
+            fret_inspector::ModelInspectorParts::TAG_SPEC,
+            fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
+            fret_inspector::asset::ASSET_PICKER_TAG,
+        ],
+        fret_devtools::DevToolsParts::TAGS,
     ]
     .concat();
     let mut ui =
@@ -71,6 +78,68 @@ fn mount(blueprint: UiBlueprint, story: &Story<'_>) -> FretTester {
 }
 
 #[test]
+fn every_exported_component_has_a_runnable_catalog_story() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registries");
+    let mut missing = BTreeSet::new();
+    for (package, folder, prefix) in [
+        ("app", "fret-ui-app/components", "components/"),
+        ("studio", "fret-ui-studio/components", "components/"),
+        ("hud", "recipes/hud", ""),
+    ] {
+        for file in fs::read_dir(root.join(folder)).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("fret") {
+                continue;
+            }
+            let source = fs::read_to_string(&path).unwrap();
+            let blueprint = parse_blueprint(&source)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let uri = format!(
+                "@fret-ui/{package}/{prefix}{}",
+                path.file_name().unwrap().to_str().unwrap()
+            );
+            for template in blueprint
+                .declarations
+                .iter()
+                .filter(|node| node.tag == "template" && node.exported)
+            {
+                let name = template.arg(0).and_then(|entry| entry.as_str()).unwrap();
+                missing.insert((uri.clone(), format!("{package}::{name}")));
+            }
+        }
+    }
+
+    let mut provider = BuiltinAssetProvider::new();
+    let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
+    for story in catalog.iter() {
+        let blueprint = load(&mut provider, story);
+        let ui = mount(blueprint.clone(), story);
+        let manifest = ui
+            .mounted()
+            .unwrap()
+            .module()
+            .manifest(STORY_ENTRY)
+            .unwrap();
+        missing.retain(|(uri, symbol)| {
+            let (package, name) = symbol.split_once("::").unwrap();
+            let listed = story.header.symbols.iter().any(|candidate| {
+                candidate == symbol
+                    || candidate == name && story.uri.rel_path().starts_with(package)
+            });
+            !listed
+                || !manifest.templates.iter().any(|entry| {
+                    entry.name.rsplit("::").next() == Some(name)
+                        && blueprint
+                            .source_snapshot(entry.span.file_id)
+                            .and_then(|source| source.uri())
+                            .is_some_and(|source| source.as_str() == uri)
+                })
+        });
+    }
+    assert!(missing.is_empty(), "missing catalog coverage: {missing:#?}");
+}
+
+#[test]
 fn every_catalog_story_compiles_mounts_and_uses_its_exact_source() {
     let mut provider = BuiltinAssetProvider::new();
     let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
@@ -85,11 +154,9 @@ fn every_catalog_story_compiles_mounts_and_uses_its_exact_source() {
     for story in catalog.iter() {
         let ui = mount(load(&mut provider, story), story);
         assert!(story.snippet().starts_with("export template Story"));
-        assert!(
-            fret_test::check_a11y_invariants(&ui.snapshot()).is_ok(),
-            "{}",
-            story.uri
-        );
+        let snapshot = ui.snapshot();
+        fret_test::check_a11y_invariants(&snapshot)
+            .unwrap_or_else(|errors| panic!("{}: {errors:#?}", story.uri));
         assert!(!ui.draw_list().commands().is_empty(), "{}", story.uri);
     }
 }
@@ -105,7 +172,16 @@ fn trigger(ui: &mut FretTester, finder: Finder<'_>) -> (fret_core::ActionId, Opt
             } => Some((action, payload)),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("no action for {finder:?}"))
+        .unwrap_or_else(|| {
+            let node = finder.find(&ui.snapshot())[0];
+            let mounted = ui.mounted().unwrap();
+            panic!(
+                "no action for {finder:?} on {node:?}; bounds {:?}; press {:?}; click {:?}",
+                ui.tree.visual_bounds(node),
+                mounted.event_route(&ui.tree, node, &fret_core::EventKind::named("press")),
+                mounted.event_route(&ui.tree, node, &fret_core::EventKind::Click),
+            );
+        })
 }
 
 #[test]
@@ -123,10 +199,10 @@ fn replays_export_modal_and_craft_motion_with_only_story_fixtures() {
     let launch = || Finder::Label("Export project…").and(Finder::Role(SemanticsRole::Button));
     for (finder, name, is_open) in [
         (launch(), "gallery.export", true),
-        (Finder::Key("dialog-cancel"), "gallery.export.cancel", false),
+        (Finder::Key("dialog_cancel"), "gallery.export.cancel", false),
         (launch(), "gallery.export", true),
         (
-            Finder::Key("dialog-confirm"),
+            Finder::Key("dialog_confirm"),
             "gallery.export.confirm",
             false,
         ),
@@ -217,10 +293,16 @@ fn replay_toggle(ui: &mut FretTester, finder: Finder<'_>, path: &str, role: Sema
                 })
             );
         }
-        let state = ui
-            .store
-            .find_path(&ui.mounted().unwrap().namespace().qualify(path))
-            .unwrap();
+        let mount = ui.mounted().unwrap();
+        let state = mount
+            .write_binding(*id, "value")
+            .or_else(|| {
+                ui.tree
+                    .parent(*id)
+                    .and_then(|parent| mount.write_binding(parent, "value"))
+            })
+            .unwrap_or_else(|| panic!("missing writable toggle route for {path}"))
+            .path;
         assert_eq!(ui.store.get(state), Some(&UiValue::Bool(checked)));
         if step == 2 {
             break;
@@ -267,10 +349,17 @@ fn replays_workspace_checkbox_and_craft_switch_with_independent_skins() {
         let story = catalog.get(id).unwrap();
         let mut official = mount(load(&mut provider, story), story);
         let minimal = format!(
-            r#"state {path} #false
+            r#"@fret(1)
+state {path}: Bool = false
 export template Story {{
-    {control} bind:value="{{{path}}}" {{
-        box id=alternate-trigger part=trigger width=236 height=48 aria-label="{label}"
+    {control} {{
+        value <=> {path}
+        box &alternate_trigger @part(trigger) {{
+            key: "alternate_trigger"
+            width: 236px
+            height: 48px
+            aria-label: "{label}"
+        }}
     }}
 }}
 "#
@@ -284,7 +373,7 @@ export template Story {{
         replay_toggle(&mut official, finder, path, role);
         replay_toggle(
             &mut independent,
-            Finder::Key("alternate-trigger"),
+            Finder::Key("alternate_trigger"),
             path,
             role,
         );

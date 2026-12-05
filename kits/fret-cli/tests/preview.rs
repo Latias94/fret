@@ -151,18 +151,41 @@ fn reports_exact_geometry_and_accessibility_failures_with_rtl_and_pseudo_text() 
     let source = temp.path().join("anomalies.fret");
     fs::write(
         &source,
-        r##"
-        action "activate"
-        template Main {
-            box id=panel width=100 height=50 flex-direction=column align-items=start {
-                box width=20 height=10 clip-children=#true {
-                    box id=overflow width=30 height=10 flex-shrink=0 bg="#000000"
-                }
-                button id=unnamed width=40 height=10 on-click="activate"
-                text id=translated value=(t)"Ready" width=100 height=30
+        r#"@fret(1)
+
+action activate() = "activate"
+template Main {
+    box &panel {
+        width: 100px
+        height: 50px
+        flex-direction: "column"
+        align-items: "start"
+        box {
+            width: 20px
+            height: 10px
+            clip-children: true
+            box &overflow {
+                key: "overflow"
+                width: 30px
+                height: 10px
+                flex-shrink: 0
+                bg: #000000
             }
         }
-        "##,
+        button &unnamed {
+            key: "unnamed"
+            width: 40px
+            height: 10px
+            on click => emit activate()
+        }
+        text &translated {
+            value: t("Ready")
+            width: 100px
+            height: 30px
+        }
+    }
+}
+"#,
     )
     .unwrap();
     let report = preview(
@@ -207,14 +230,28 @@ fn reports_exact_geometry_and_accessibility_failures_with_rtl_and_pseudo_text() 
 fn missing_data_limits_only_the_accessible_names_that_use_it() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("names.fret");
-    let authored = r#"
-extern "host.caption" string
-computed caption "host.caption"
+    let authored = r#"@fret(1)
+
+extern host_caption: String = "host.caption"
+computed caption: Value = host_caption
 template Main {
-    box flex-direction=column {
-        button id=bound-label width=100 height=24 aria-label="{host.caption}"
-        button id=bound-text width=100 height=24 {
-            text width=100 height=24 value="{caption}"
+    box {
+        flex-direction: "column"
+        button &bound_label {
+            key: "bound_label"
+            width: 100px
+            height: 24px
+            aria-label: host_caption
+        }
+        button &bound_text {
+            key: "bound_text"
+            width: 100px
+            height: 24px
+            text {
+                width: 100px
+                height: 24px
+                value: caption
+            }
         }
     }
 }
@@ -224,7 +261,7 @@ template Main {
     let report = preview(&args, true);
     assert_eq!(phase(&report, "semantics"), "limited", "{report}");
     let coverage = report["coverage"].as_array().unwrap();
-    for key in ["bound-label", "bound-text"] {
+    for key in ["bound_label", "bound_text"] {
         assert!(
             coverage.iter().any(|limit| {
                 limit["kind"] == "missing_accessible_name"
@@ -236,8 +273,8 @@ template Main {
     }
 
     let independent = authored.replace(
-        "        button id=bound-label",
-        "        button id=static width=100 height=24\n        button id=bound-label",
+        "        button &bound_label",
+        "        button { key: \"static\"; width: 100px; height: 24px; }\n        button &bound_label",
     );
     fs::write(&source, independent).unwrap();
     let report = preview(&args, false);
@@ -275,7 +312,11 @@ template Main {
 fn static_errors_block_mount_and_leave_pixel_coverage_unverified() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("bad.fret");
-    fs::write(&source, "template Main { box width=16px; }\n").unwrap();
+    fs::write(
+        &source,
+        "@fret(1)\ntemplate Main { box { width: 16bogus; } }\n",
+    )
+    .unwrap();
     let png = temp.path().join("bad.png");
     let report = preview(
         &[
@@ -339,6 +380,45 @@ fn default_build_reports_that_gpu_preview_is_unavailable() {
             .as_str()
             .is_some_and(|message| message.contains("gpu feature"))
     }));
+}
+
+#[test]
+fn unprovided_bool_extern_mounts_as_false_while_reporting_host_data_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bool_extern.fret");
+    fs::write(
+        &source,
+        r#"@fret(1)
+
+extern readonly show_banner: Bool = "hud.show_banner"
+template Main {
+    computed label: String = show_banner ? "Shown" : "Hidden"
+    box {
+        width: 120px
+        height: 40px
+        text { value: label }
+        if (show_banner) {
+            text { value: "Banner" }
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let report = preview(
+        &["--check", source.to_str().unwrap(), "--size=120x40"],
+        true,
+    );
+    assert_eq!(phase(&report, "static"), "passed", "{report}");
+    assert_eq!(phase(&report, "mount"), "passed", "{report}");
+    assert!(
+        report["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|limit| limit["kind"] == "host_data" && limit["resource"] == "hud.show_banner"),
+        "{report}"
+    );
 }
 
 #[cfg(feature = "gpu")]

@@ -2,17 +2,47 @@
 
 use std::sync::{Arc, PoisonError};
 
-use fret_render::{Color, DrawCmd, DrawList, FontSource, Homography2d, Rect, TextureId, UvRect};
+use fret_render::{
+    Color, DrawCmd, DrawList, FontSource, GlyphRunSource, Homography2d, Icon, PositionedGlyph,
+    Rect, TextureId, UvRect,
+};
 
 use super::instances::{
     GlyphInstance, ImageInstance, MaterialInstance, QuadInstance, unit_opacity,
 };
-use super::snap::{glyph_raster, material_scissor, screen_snap, visible_projected_bounds};
-use super::{
-    BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, IDENTITY, LayerState, Matrix,
-    Pipeline, PreparedPass, RenderError, RenderSlotEntry, ResourceRevisions, WgpuUiRenderer,
-    affine_xy, mul, quad_style, transformed_bounds,
+use super::snap::{
+    glyph_raster, icon_raster_bounds, material_scissor, screen_snap, visible_projected_bounds,
 };
+use super::{
+    BackdropDraw, BatchKey, Bounds, ClipState, FrameStats, Geometry, GpuAdmissionResource,
+    IDENTITY, LayerState, Matrix, Pipeline, PreparedPass, RenderError, RenderSlotEntry,
+    ResourceRevisions, WgpuUiRenderer, affine_xy, mul, quad_style, transformed_bounds,
+};
+
+enum GlyphSource<'a> {
+    Text(&'a [PositionedGlyph]),
+    Icon(&'a Icon, Rect),
+}
+
+fn resolve_glyph_run(
+    list: &DrawList,
+    source: GlyphRunSource,
+) -> Result<GlyphSource<'_>, RenderError> {
+    match source {
+        GlyphRunSource::Text { start, count } => {
+            let start = start as usize;
+            let end = start
+                .checked_add(count as usize)
+                .ok_or(RenderError::InvalidGlyphRange)?;
+            list.glyphs().get(start..end).map(GlyphSource::Text)
+        }
+        GlyphRunSource::Icon { index, bounds } => list
+            .icons()
+            .get(index as usize)
+            .map(|icon| GlyphSource::Icon(icon, bounds)),
+    }
+    .ok_or(RenderError::InvalidGlyphRange)
+}
 
 impl WgpuUiRenderer {
     pub(super) fn collect<'a>(
@@ -22,10 +52,11 @@ impl WgpuUiRenderer {
         (pass, previous_layers): (&mut PreparedPass, Option<&LayerState>),
         revisions: &mut ResourceRevisions,
         fonts: &impl Fn(u32) -> Option<FontSource<'a>>,
-        pins: &mut Vec<Arc<()>>,
+        mut pins: Option<&mut Vec<Arc<()>>>,
     ) -> Result<FrameStats, RenderError> {
         let (width, height) = pass.signature.logical_size;
         let scale = pass.signature.scale;
+        let limits = pass.signature.admission;
         let mut stats = FrameStats::default();
         geometry.batcher.begin();
         geometry.instances.clear();
@@ -46,10 +77,15 @@ impl WgpuUiRenderer {
         let mut clip = surface_clip;
         let world_space = pass.signature.world_space;
         let screen_scale = (!world_space).then_some(scale);
-        let snap_screen = pass.signature.snap_screen;
         let mut raster = glyph_raster(scale, IDENTITY, world_space);
-        let screen_snap = |matrix| snap_screen.then(|| screen_snap(scale, matrix)).flatten();
-        let mut snap = screen_snap(IDENTITY);
+        // Root offscreen passes retain analytical subpixel coordinates. Isolated
+        // screen-space attachments share the screen overlay pixel grid.
+        let scope_snap = |matrix, scope| {
+            (pass.signature.snap_screen || (!world_space && scope != 0))
+                .then(|| screen_snap(scale, matrix))
+                .flatten()
+        };
+        let mut snap = scope_snap(IDENTITY, 0);
         for cmd in list.commands() {
             let hidden = geometry.layers.is_hidden();
             // Hidden scopes still validate clip and transform nesting.
@@ -63,6 +99,7 @@ impl WgpuUiRenderer {
                         | DrawCmd::PushTransform(_)
                         | DrawCmd::PopTransform
                         | DrawCmd::RenderSlot { .. }
+                        | DrawCmd::GlyphRun { .. }
                 )
             {
                 continue;
@@ -165,12 +202,22 @@ impl WgpuUiRenderer {
                         if let Some(snap) = snap {
                             bounds = snap.rect(bounds);
                         }
-                        let clip =
-                            geometry.texture_clip(clip, bounds, corners, transform, screen_scale);
+                        let clip = geometry.texture_clip(
+                            clip,
+                            bounds,
+                            corners,
+                            transform,
+                            screen_scale,
+                            limits.max_clip_paths,
+                        )?;
                         if let Some(visible) =
                             geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
                         {
-                            let draw = BackdropDraw::new(visible, radius, scale, saturation);
+                            let physical_radius = f64::from(radius) * f64::from(scale);
+                            GpuAdmissionResource::BlurRadius
+                                .check(physical_radius.ceil() as u64, limits.max_blur_radius)?;
+                            let mut draw = BackdropDraw::new(visible, radius, scale, saturation);
+                            draw.scope = geometry.layers.scope();
                             let key = BatchKey::quad(
                                 Pipeline::Backdrop(geometry.backdrops.len() as u32),
                                 transform,
@@ -219,8 +266,14 @@ impl WgpuUiRenderer {
                         })
                         .transpose()?
                         .unwrap_or_default();
-                    let clip =
-                        geometry.texture_clip(clip, bounds, paint.corners, transform, screen_scale);
+                    let clip = geometry.texture_clip(
+                        clip,
+                        bounds,
+                        paint.corners,
+                        transform,
+                        screen_scale,
+                        limits.max_clip_paths,
+                    )?;
                     let pipeline = if sprite {
                         Pipeline::Sprite(texture.0)
                     } else {
@@ -252,6 +305,20 @@ impl WgpuUiRenderer {
                     stroke_width,
                     tint_color_glyphs,
                 } => {
+                    let source = resolve_glyph_run(list, source)?;
+                    if hidden || clip.rect.is_empty() || matches!(source, GlyphSource::Text([])) {
+                        continue;
+                    }
+                    let Some(pins) = pins.as_deref_mut() else {
+                        // A glyph might overhang its pen. Its visible bounds cannot
+                        // exceed the current clip, regardless of the font resolver.
+                        if geometry.layers.scope() != 0 {
+                            geometry.emit_pending_layer_composites();
+                            geometry.layers.include(clip.rect);
+                        }
+                        continue;
+                    };
+                    pass.consulted_atlas = true;
                     let color = color.to_array();
                     let clipped_bounds = |geometry: &Geometry, bounds| {
                         geometry.clipped_bounds(Bounds::from_rect(bounds), clip, transform)
@@ -286,16 +353,7 @@ impl WgpuUiRenderer {
                         }
                     };
                     match source {
-                        fret_render::GlyphRunSource::Text { start, count } => {
-                            let start = start as usize;
-                            let glyphs = list
-                                .glyphs()
-                                .get(start..start.saturating_add(count as usize))
-                                .ok_or(RenderError::InvalidGlyphRange)?;
-                            pass.consulted_atlas |= !glyphs.is_empty();
-                            if clip.rect.is_empty() {
-                                continue;
-                            }
+                        GlyphSource::Text(glyphs) => {
                             for &glyph in glyphs {
                                 let glyph = fret_render::PositionedGlyph {
                                     x: glyph.x + offset[0],
@@ -317,27 +375,14 @@ impl WgpuUiRenderer {
                                 emit(geometry, tile, clipped);
                             }
                         }
-                        fret_render::GlyphRunSource::Icon { index, mut bounds } => {
-                            let icon = list
-                                .icons()
-                                .get(index as usize)
-                                .ok_or(RenderError::InvalidGlyphRange)?;
-                            bounds = icon.fit_rect(bounds);
-                            let density =
-                                snap.map_or([raster.scale * raster.zoom; 2], |snap| snap.density());
-                            if let Some(snap) = snap {
-                                bounds = snap.rect(bounds);
-                            }
-                            pass.consulted_atlas = true;
-                            if clip.rect.is_empty() {
-                                continue;
-                            }
+                        GlyphSource::Icon(icon, bounds) => {
+                            let icon_bounds =
+                                icon_raster_bounds(icon.fit_rect(bounds), snap, raster);
                             let mut clipped = None;
                             let tile = self.atlas.icon_tile(
                                 &self.device,
                                 icon,
-                                bounds,
-                                density,
+                                icon_bounds,
                                 pins,
                                 |bounds| {
                                     clipped = clipped_bounds(geometry, bounds);
@@ -428,7 +473,13 @@ impl WgpuUiRenderer {
                         let contour = list
                             .resolve_clip(shape, snap)
                             .ok_or(RenderError::InvalidDrawPayload)?;
-                        clip = geometry.clip_shape(clip, contour, transform, screen_scale);
+                        clip = geometry.clip_shape(
+                            clip,
+                            contour,
+                            transform,
+                            screen_scale,
+                            limits.max_clip_paths,
+                        )?;
                     }
                     stats.clip_changes += 1;
                 }
@@ -453,7 +504,7 @@ impl WgpuUiRenderer {
                         let world = mul(geometry.transforms[transform], *local);
                         transform = geometry.intern_transform(world);
                         raster = glyph_raster(scale, world, world_space);
-                        snap = screen_snap(world);
+                        snap = scope_snap(world, geometry.layers.scope());
                     }
                 }
                 DrawCmd::PopTransform => {
@@ -471,7 +522,7 @@ impl WgpuUiRenderer {
                     if !hidden {
                         let world = geometry.transforms[transform];
                         raster = glyph_raster(scale, world, world_space);
-                        snap = screen_snap(world);
+                        snap = scope_snap(world, geometry.layers.scope());
                     }
                 }
                 DrawCmd::PushLayer {
@@ -481,9 +532,13 @@ impl WgpuUiRenderer {
                     color_matrix,
                 } => {
                     geometry.push_layer(opacity, blend_mode, bounds, clip, transform, color_matrix);
+                    snap = scope_snap(geometry.transforms[transform], geometry.layers.scope());
+                    GpuAdmissionResource::NestingDepth
+                        .check(u64::from(geometry.layers.depth()), limits.max_nesting_depth)?;
                 }
                 DrawCmd::PopLayer => {
                     geometry.pop_layer()?;
+                    snap = scope_snap(geometry.transforms[transform], geometry.layers.scope());
                 }
                 DrawCmd::RenderSlot { id, bounds } => {
                     geometry.push_render_slot(id, bounds, clip, transform, world_space)?;

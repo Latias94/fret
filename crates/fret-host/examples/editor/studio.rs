@@ -242,11 +242,10 @@ impl Studio {
             };
             ui.tree.commands_mut().register(descriptor);
         }
-        let menu_scope = find(ui, "menu-bar").or_else(|_| find(ui, "editor-menu"))?;
         let studio = Self {
             catalog: AssetCatalog::new(project_assets())?,
-            context_panel: find(ui, "context-panel")?,
-            menu_scope,
+            context_panel: find(ui, "context_panel")?,
+            menu_scope: find(ui, "menu_bar")?,
             can_undo,
         };
         studio.refresh_menu_bar(ui, false);
@@ -636,7 +635,7 @@ pub(super) struct Preview {
     picker: AssetPicker,
     base: BaseRuntime,
     field: FieldKind,
-    trigger: NodeId,
+    pub(super) trigger: NodeId,
     panel: NodeId,
     suggestions: NodeId,
     search: ControlId,
@@ -670,7 +669,7 @@ impl Preview {
         let skin = module.mount(
             &mut ui.tree,
             &mut ui.store,
-            "studio::PreviewInspector",
+            "preview::PreviewInspector",
             MountOptions {
                 track_changes: true,
                 environment: EnvironmentScope::Shared(ui.root),
@@ -687,7 +686,7 @@ impl Preview {
             &mut base,
             &skin,
             root,
-            TreeViewSkin::new(module, "studio::PreviewAssetRow", 8),
+            TreeViewSkin::new(module, "preview::PreviewAssetRow", 8),
             AssetPickerConfig::default(),
         )?;
         let search = base
@@ -706,9 +705,9 @@ impl Preview {
             .ok_or("Missing Preview Mesh field")?;
         let panel = find(&ui, "asset-picker-panel")?;
         let open = skin
-            .write_binding(panel, "open")
-            .ok_or("Missing asset picker open binding")?
-            .path;
+            .instance(panel)
+            .and_then(|instance| skin.local_path(instance, "open"))
+            .ok_or("Missing asset picker open state")?;
         let field = document
             .targets
             .preview

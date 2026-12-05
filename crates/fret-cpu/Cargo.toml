@@ -24,7 +24,6 @@ swash = { workspace = true, features = ["render"] }
 [dev-dependencies]
 font-test-data = { workspace = true }
 fret-core = { workspace = true }
-ttf-noto-sans = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 allocation-counter = "0.8"

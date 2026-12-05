@@ -1,9 +1,17 @@
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 use accesskit::{Node, NodeId as AccessId, Role, TextPosition, TextSelection};
 use fret_core::text::{Affinity, Caret, SemanticTextRun, TextDirection, TextEditState};
 
 use crate::{Nodes, bounds, synthetic_id};
+
+pub(super) fn without_inline_objects(text: &str) -> Cow<'_, str> {
+    if text.contains('\u{fffc}') {
+        Cow::Owned(text.replace('\u{fffc}', ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
 
 #[derive(Debug)]
 struct TextRun {
@@ -42,7 +50,13 @@ impl PublishedText {
             let old = prior.next_if(|old| old.line == span.line);
             let id = old.map_or_else(|| synthetic_id(next_id), |old| old.id);
             let mut node = Node::new(Role::TextRun);
-            node.set_value(&value[span.bytes.clone()]);
+            let text = &value[span.bytes.clone()];
+            if text.contains('\u{fffc}') {
+                // U+200B preserves both UTF-8 and UTF-16 offsets for run geometry and selection.
+                node.set_value(text.replace('\u{fffc}', "\u{200b}"));
+            } else {
+                node.set_value(text);
+            }
             node.set_bounds(bounds(span.bounds));
             node.set_text_direction(match span.direction {
                 TextDirection::Rtl => accesskit::TextDirection::RightToLeft,

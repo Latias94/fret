@@ -4,8 +4,8 @@ use fret_data::{
     SandboxPolicy, SourceStore, UiBlueprint,
     asset::{
         AssetBytes, AssetProvider, AssetRef, AssetStatus, AssetUri, CompositeAssetProvider,
-        LoadOutcome, MemoryAssetProvider, PackageRootError, PackageRoots, load_blueprint,
-        load_blueprint_with_policy, load_blueprint_with_sources,
+        LoadOutcome, MemoryAssetProvider, PackageRoots, load_blueprint, load_blueprint_with_policy,
+        load_blueprint_with_sources,
     },
 };
 
@@ -18,17 +18,9 @@ fn roots(packages: &[&str]) -> PackageRoots {
 }
 
 #[test]
-fn package_roots_reject_overlap_and_bound_relative_paths() {
-    for (first, second) in [("@org", "@org/pkg"), ("@org/pkg", "@org")] {
-        let mut roots = roots(&[first]);
-        assert!(matches!(
-            roots.insert(second),
-            Err(PackageRootError::Overlap { .. })
-        ));
-        assert_eq!(roots.iter().collect::<Vec<_>>(), [first]);
-    }
-
-    let mut roots = roots(&["@org/pkg", "@org/pkg2", "@kit"]);
+fn package_roots_reject_unscoped_names_and_bound_relative_paths() {
+    let mut roots = roots(&["@org/pkg", "@org/pkg2", "@kit/assets"]);
+    assert!(roots.insert("@org").is_err());
     roots.insert("@org/pkg").unwrap();
     for invalid in [
         "org/pkg",
@@ -56,11 +48,7 @@ fn package_roots_reject_overlap_and_bound_relative_paths() {
             .resolve_ref(&root, &AssetRef::new("../../pkg2/card.fret").unwrap())
             .is_err()
     );
-    assert!(
-        PackageRoots::new()
-            .resolve_ref(&root, &AssetRef::new("../card.fret").unwrap())
-            .is_err()
-    );
+
     let other = roots
         .resolve_ref(&root, &AssetRef::new("@org/pkg2/card.fret").unwrap())
         .unwrap();
@@ -72,9 +60,9 @@ fn package_roots_reject_overlap_and_bound_relative_paths() {
     ] {
         assert!(roots.resolve(invalid).is_err(), "{invalid}");
     }
-    let legacy = roots.resolve("@kit/dir/file.fret").unwrap();
-    assert_eq!(legacy.package_id(), Some("@kit"));
-    assert_eq!(legacy.rel_path(), "dir/file.fret");
+    let asset = roots.resolve("@kit/assets/dir/file.fret").unwrap();
+    assert_eq!(asset.package_id(), Some("@kit/assets"));
+    assert_eq!(asset.rel_path(), "dir/file.fret");
 }
 
 #[cfg(feature = "atlas")]
@@ -84,7 +72,7 @@ fn uri_serde_preserves_a_scoped_package_boundary() {
     let scoped = roots(&["@org/pkg"]).resolve(path).unwrap();
     let unscoped = AssetUri::new(path).unwrap();
     assert_eq!(scoped.as_str(), unscoped.as_str());
-    assert_ne!(scoped, unscoped);
+    assert_eq!(scoped, unscoped);
 
     let json = serde_json::to_string(&scoped).unwrap();
     assert_eq!(json, r#"["@org/pkg","pages/main.fret"]"#);
@@ -94,7 +82,7 @@ fn uri_serde_preserves_a_scoped_package_boundary() {
     assert_eq!(restored.rel_path(), "pages/main.fret");
     let escape = AssetRef::new("../../other/card.fret").unwrap();
     assert!(restored.resolve(&escape).is_err());
-    assert!(unscoped.resolve(&escape).is_ok());
+    assert!(unscoped.resolve(&escape).is_err());
 }
 
 #[derive(Debug, Default)]
@@ -153,13 +141,15 @@ fn canonical_scope_survives_transitive_loading_and_asset_manifest_resolution() {
     let entry = "@org/pkg/pages/main.fret";
     probe.insert(
         entry,
-        br#"import "../shared/./lib.fret"
-import "@org/pkg/shared/lib.fret" as=lib
+        br#"@fret(1)
+import "../shared/./lib.fret"
+import "@org/pkg/shared/lib.fret" as lib
 template Main { box; }"#,
     );
     probe.insert(
         "@org/pkg/shared/lib.fret",
-        br#"style text { cue-hover "../sounds/hover.ogg"; }"#,
+        br#"@fret(1)
+export style (text) { @cue(hover, "../sounds/hover.ogg"); }"#,
     );
     let blueprint = ready(load_blueprint(&mut probe, &AssetUri::new(entry).unwrap()).unwrap());
     assert_eq!(probe.fetches, [entry, "@org/pkg/shared/lib.fret"]);
@@ -184,12 +174,17 @@ fn policy_checks_transitive_theme_import_before_provider_fetch() {
     let page = "@org/public/pages/main.fret";
     let shared = "@org/public/lib.fret";
     let private = "@org/private/colors.fret";
-    probe.insert(page, br#"import ".././lib.fret""#);
+    probe.insert(
+        page,
+        br#"@fret(1)
+import ".././lib.fret""#,
+    );
     probe.insert(
         shared,
-        br#"theme dark { import "@org/private/colors.fret"; }"#,
+        br#"@fret(1)
+theme dark { import "@org/private/colors.fret"; }"#,
     );
-    probe.insert(private, b"tokens { width 50; }");
+    probe.insert(private, b"@fret(1)\n@tokens { width: 50px; }");
     let mut policy = SandboxPolicy::default();
     let uri = AssetUri::new(page).unwrap();
 
@@ -208,7 +203,11 @@ fn policy_checks_transitive_theme_import_before_provider_fetch() {
     ready(load_blueprint_with_policy(&mut probe, &uri, &policy).unwrap());
     assert_eq!(probe.fetches, [page, shared, private]);
 
-    probe.insert(page, br#"import "../../private/colors.fret""#);
+    probe.insert(
+        page,
+        br#"@fret(1)
+import "../../private/colors.fret""#,
+    );
     probe.fetches.clear();
     let error = load_blueprint_with_policy(&mut probe, &uri, &policy).unwrap_err();
     assert!(error.message.contains("within its root"));
@@ -253,7 +252,7 @@ fn composite_keeps_the_pinned_owner_and_source_on_pending_or_error() {
     let name = "main.fret";
     let uri = AssetUri::new(name).unwrap();
     let mut fallback = Probe::default();
-    let child_rev = fallback.insert(name, b"template Main { box id=original; }");
+    let child_rev = fallback.insert(name, b"@fret(1)\ntemplate Main { box &original; }");
     let mut assets = CompositeAssetProvider::new(Probe::default(), fallback).unwrap();
     let mut sources = SourceStore::default();
     let original = ready(load_blueprint_with_sources(&mut assets, &uri, &mut sources).unwrap());
@@ -266,7 +265,7 @@ fn composite_keeps_the_pinned_owner_and_source_on_pending_or_error() {
     assert_eq!(
         assets
             .primary_mut()
-            .insert(name, b"template Main { box id=new; }"),
+            .insert(name, b"@fret(1)\ntemplate Main { box &new; }"),
         child_rev
     );
 
@@ -299,28 +298,20 @@ fn composite_keeps_the_pinned_owner_and_source_on_pending_or_error() {
     assert_ne!(replacement.dependencies[0].rev, rev);
     assert_eq!(
         replacement.source_snapshots[0].bytes(),
-        b"template Main { box id=new; }"
+        b"@fret(1)\ntemplate Main { box &new; }"
     );
 }
 
 #[test]
 fn composite_uses_the_same_boundary_in_every_layer() {
     let name = "@org/pkg/main.fret";
-    let mut implicit_kit = Probe::default();
-    implicit_kit.insert(name, b"legacy address");
+    let primary = Probe::default();
     let mut scoped = Probe::with_roots(roots(&["@org/pkg"]));
     scoped.insert(name, b"scoped address");
-    let mut assets = CompositeAssetProvider::new(implicit_kit, scoped).unwrap();
+    let mut assets = CompositeAssetProvider::new(primary, scoped).unwrap();
     let AssetStatus::Ready { bytes, .. } = assets.fetch(name) else {
         panic!("expected the scoped asset");
     };
     assert_eq!(bytes.as_ref(), b"scoped address");
     assert!(assets.primary_mut().fetches.is_empty());
-    assert!(matches!(
-        CompositeAssetProvider::new(
-            MemoryAssetProvider::new(roots(&["@org"])),
-            MemoryAssetProvider::new(roots(&["@org/pkg"]))
-        ),
-        Err(PackageRootError::Overlap { .. })
-    ));
 }

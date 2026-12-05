@@ -1,135 +1,234 @@
+@fret(1)
+
 import "field.fret"
 import "overlay_motion.fret"
-
-style ".app-select" { width "100%"; }
-style ".app-select-trigger" {
-    justify-content space-between
-    padding-start $space.xs
-    cursor pointer
-    transition bg "80ms" ease
-    transition border-color "80ms" ease
+export struct ChoiceItem {
+    id: RowKey
+    label: String
+    disabled: Bool = false
 }
-style ".app-select-trigger:hover:not(:disabled)" { bg $surface.hover; }
-style ".app-select-trigger[data-open='true']" { border-color $border.focus; }
-style ".app-select-trigger:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
-style ".app-select-trigger:disabled" { bg $surface.input; border-color $border.default; cursor auto; }
+
+style (.app-select) {
+    width: 100%
+}
+style (.app-select-trigger) {
+    justify-content: "space-between"
+    padding-start: $(space.xs)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease")
+    @transition(border-color, 80.0ms, "ease")
+}
+style (.app-select-trigger:hover:not(:disabled)) {
+    bg: $(surface.hover)
+}
+style (.app-select-trigger[data-open="true"]) {
+    border-color: $(border.focus)
+}
+style (.app-select-trigger:active:not(:disabled)) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+    @transition(border-color, 0ms, "linear")
+}
+style (.app-select-trigger:disabled) {
+    bg: $(surface.input)
+    border-color: $(border.default)
+    cursor: "auto"
+}
 // The pinned scrollbar sits on the physical right edge in both directions.
-style ".app-select-trigger:rtl" { padding-start $space.lg; }
-style ".app-select-trigger:focus-within" { padding-start "{$space.xs - $space.hairline}"; }
-style ".app-select-trigger:rtl:focus-within" { padding-start "{$space.lg - $space.hairline}"; }
-style ".app-select-caption" { width 0; min-width 0; flex-grow 1; pointer-filter ignore-tree; }
+style (.app-select-trigger:rtl) {
+    padding-start: $(space.lg)
+}
+style (.app-select-caption) {
+    width: 0px
+    min-width: 0px
+    flex-grow: 1
+    pointer-filter: "ignore-tree"
+}
 // Both labels start at the same gutter plus this indent, inside a one-pixel border.
-style ".app-select-indent" { margin-start "{$space.sm - $space.xs}"; }
-style ".app-select-label" {
-    min-width 0
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-md
-    text-box-trim "cap-alphabetic"
-    text-overflow ellipsis
-    wrap #false
-    max-lines 1
-    pointer-filter ignore-tree
+style (.app-select-indent) {
+    margin-start: $(space.sm) - $(space.xs)
 }
-style ".app-select-label.placeholder" { color $text.placeholder; }
-style ".app-select-label:disabled" { color $text.disabled; }
-style ".app-select-chevron" { width 16; height 16; flex-shrink 0; color $text.secondary; pointer-filter ignore-tree; }
-style ".app-select-chevron:disabled" { color $text.disabled; }
-
-style ".app-select-options" {
-    flex-direction column
-    padding-top $space.xs
-    padding-bottom $space.xs
-    bg $surface.overlay
-    background-clip $surface.clip
-    border-width 1
-    border-color $border.default
-    radius $radius.md
-    box-shadow $shadow.overlay-recipe
+style (.app-select-label) {
+    min-width: 0px
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    text-box-trim: "cap-alphabetic"
+    text-overflow: "ellipsis"
+    wrap: false
+    max-lines: 1
+    pointer-filter: "ignore-tree"
 }
-style ".app-select-scroll" { width "100%"; height "100%"; min-height 0; flex-direction column; }
-style ".app-select-rows" {
-    width "100%"
-    flex-direction column
-    flex-shrink 0
-    padding-left $space.xs
-    padding-right $space.lg
+style (.app-select-label.placeholder) {
+    color: $(text.placeholder)
 }
-style ".app-select-option" {
-    width "100%"
-    height "{$control.row-height ?? 28}"
-    flex-shrink 0
-    align-items center
-    padding-end $space.xs
-    radius $radius.sm
-    cursor pointer
-    transition bg "80ms" ease
+style (.app-select-label:disabled) {
+    color: $(text.disabled)
 }
-style ".app-select-option[data-selected='true']" { bg $accent.subtle; }
-style ".app-select-option:hover" { bg $surface.elevated; }
-style ".app-select-option:active" { bg $surface.pressed; transition bg "0ms" linear; }
-style ".app-select-option:focus-visible" { ring-color $border.focus; ring-width 1; ring-offset -1; }
-style ".app-select-option[data-active='true']" { ring-color $border.focus; ring-width 1; ring-offset -1; }
-style ".app-select-option:disabled" { cursor auto; }
-
+style (.app-select-chevron) {
+    width: 16px
+    height: 16px
+    flex-shrink: 0
+    color: $(text.secondary)
+    pointer-filter: "ignore-tree"
+}
+style (.app-select-chevron:disabled) {
+    color: $(text.disabled)
+}
+style (.app-select-options) {
+    flex-direction: "column"
+    padding-top: $(space.xs)
+    padding-bottom: $(space.xs)
+    bg: $(surface.overlay)
+    background-clip: $(surface.clip)
+    border-width: 1
+    border-color: $(border.default)
+    radius: $(radius.md)
+    box-shadow: $(shadow.overlay-recipe)
+}
+style (.app-select-scroll) {
+    width: 100%
+    height: 100%
+    min-height: 0px
+    flex-direction: "column"
+}
+style (.app-select-rows) {
+    width: 100%
+    flex-direction: "column"
+    flex-shrink: 0
+    padding-start: $(space.xs)
+    padding-end: $(space.lg)
+}
+style (.app-select-rows:rtl) {
+    padding-start: $(space.lg)
+    padding-end: $(space.xs)
+}
+style (.app-select-option) {
+    width: 100%
+    height: $(control.row-height) ?? 28
+    flex-shrink: 0
+    align-items: "center"
+    padding-end: $(space.xs)
+    radius: $(radius.sm)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease")
+}
+style (.app-select-option[data-selected="true"]) {
+    bg: $(accent.subtle)
+}
+style (.app-select-option:hover) {
+    bg: $(surface.elevated)
+}
+style (.app-select-option:active) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-select-option:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.app-select-option[data-active="true"]) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.app-select-option:disabled) {
+    cursor: "auto"
+}
 template AppSelectOption {
-    param key_value
-    param label
-    param disabled #false
-    box id=select-option part=option class=app-select-option item-key="{key_value}" aria-label="{label}" disabled="{disabled}" {
-        text id=select-option-label part=option-label class="app-select-label app-select-indent" value="{label}"
+    param key_value: RowKey
+    param label: String
+    param disabled: Bool = false
+    box &select_option @part(option) {
+        class: "app-select-option"
+        item-key: key_value
+        aria-label: label
+        disabled: disabled
+        text &select_option_label @part(option-label) {
+            class: "app-select-label app-select-indent"
+            value: label
+        }
     }
 }
-
-// `options` is the string list. `items` supplies { id, label, disabled } records.
+// Supply records in options and plain strings in items.
 export template Select {
-    param label "Option"
-    param value
-    param options #null
-    param items #null
-    param placeholder "Choose an option"
-    param description ""
-    param error ""
-    param max_popup_height 220
-    param empty_label "No options"
-
-    tokens {
-        select.strings "{options[0].id == null ? options : null}"
-        select.records "{items ?? (options[0].id != null ? options : null)}"
-        select.count "{(len($select.strings) ?? 0) + (len($select.records) ?? 0)}"
-    }
-
-    use Field id=select-field label="{label}" description="{description}" error="{error}" ...rest {
-        select id=select class=app-select bind:value="{value}" focusable=#false {
-            button id=select-trigger part=trigger class="app-input-group app-select-trigger" class:invalid="{invalid}" \
-                labelled-by="{label_ref}" described-by="{description != '' || invalid || has_slot('error') ? description_ref : value == null || $select.count == 0 ? '#select-placeholder' : '#select-value'}" aria-invalid="{invalid}" placeholder="{placeholder}" \
-                disabled="{$select.count == 0}" {
-                text id=select-value part=value-label class="app-select-caption app-select-label app-select-indent" \
-                    when="{value != null && $select.count > 0}"
-                text id=select-placeholder class="app-select-caption app-select-label app-select-indent placeholder" \
-                    value="{placeholder}" when="{value == null || $select.count == 0}"
-                icon "m6 9 6 6 6-6" stroke-width=1.5 class=app-select-chevron
-            }
-
-            box id=select-options part=content class="app-select-options app-overlay-motion app-overlay-motion-anchored" \
-                labelled-by="{label_ref}" placement-size="match-anchor-width fit-available-main" \
-                height="{$select.count * ($control.row-height ?? 28) + 2 * $space.xs + 2}" max-height="{max_popup_height}" {
-                scroll_view id=scroll-area-viewport class=app-select-scroll focusable=#false scroll-axis=vertical \
-                    overscroll-behavior=contain aria-label="{label}" {
-                    box id=select-rows class=app-select-rows {
-                        for id=select-options-by-value item=option in="{$select.strings}" key=self {
-                            use AppSelectOption id=string-option key_value="{option}" label="{option}"
+    param label: String = "Option"
+    param inout value: RowKey?
+    param options: List<ChoiceItem> = []
+    param items: List<String> = []
+    param placeholder: String = "Choose an option"
+    param description: String = ""
+    param error: String = ""
+    param max_popup_height: Int = 220
+    param empty_label: String = "No options"
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    computed option_count: Int = len(options) + len(items)
+    Field &select_field(label: label, description: description, error: error) ...root {
+        slot default(label_ref, description_ref, invalid) {
+            select &select {
+                key: "select"
+                class: "app-select"
+                value <=>? value
+                focusable: false
+                button &select_trigger export @part(trigger) @part(trigger) @class(invalid, invalid) {
+                    key: "select_trigger"
+                    class: "app-input-group app-select-trigger"
+                    labelled-by: label_ref
+                    described-by: description != "" || invalid || has_slot("error") ? description_ref : value == null || option_count == 0 ? "#select_placeholder" : "#select_value"
+                    aria-invalid: invalid
+                    placeholder: placeholder
+                    disabled: option_count == 0
+                    if (value != null && option_count > 0) {
+                        text &select_value @part(value-label) {
+                            key: "select_value"
+                            class: "app-select-caption app-select-label app-select-indent"
                         }
-                        for id=select-options-by-id item=item in="{$select.records}" key=id {
-                            // Keep option eligibility current while the popup is parked.
-                            if "{item.disabled == true}" id=disabled-option {
-                                use AppSelectOption id=record-option key_value="{item.id}" label="{item.label}" disabled=#true
+                    }
+                    if (value == null || option_count == 0) {
+                        text &select_placeholder {
+                            key: "select_placeholder"
+                            class: "app-select-caption app-select-label app-select-indent placeholder"
+                            value: placeholder
+                        }
+                    }
+                    icon {
+                        path: "m6 9 6 6 6-6"
+                        stroke-width: 1.5
+                        class: "app-select-chevron"
+                    }
+                }
+                box &select_options export @part(content) @part(content) {
+                    key: "select_options"
+                    class: "app-select-options app-overlay-motion app-overlay-motion-anchored"
+                    labelled-by: label_ref
+                    placement-size: "match-anchor-width fit-available-main"
+                    height: option_count *($(control.row-height) ?? 28) + 2 * $(space.xs) + 2
+                    max-height: max_popup_height
+                    scroll_view &scroll_area_viewport {
+                        key: "scroll_area_viewport"
+                        class: "app-select-scroll"
+                        focusable: false
+                        scroll-axis: "vertical"
+                        overscroll-behavior: "contain"
+                        aria-label: label
+                        col &select_rows {
+                            class: "app-select-rows"
+                            for option in (items) key (option.self) {
+                                AppSelectOption &string_option(key_value: option, label: option)
                             }
-                            else {
-                                use AppSelectOption id=record-option key_value="{item.id}" label="{item.label}"
+                            for item in (options) key (item.id) {
+                                AppSelectOption &record_option(
+                                    key_value: item.id,
+                                    label: item.label,
+                                    disabled: item.disabled == true,
+                                )
+                            }
+                            text &select_empty @part(empty) {
+                                class: "app-select-label app-select-indent"
+                                role: "status"
+                                aria-live: "polite"
+                                value: empty_label
                             }
                         }
-                        text id=select-empty part=empty class="app-select-label app-select-indent" role=status aria-live=polite value="{empty_label}"
                     }
                 }
             }

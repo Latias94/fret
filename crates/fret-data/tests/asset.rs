@@ -70,9 +70,14 @@ fn ready(provider: &mut Provider<'_>, uri: &AssetUri) -> UiBlueprint {
 #[test]
 fn nested_import_layers_follow_explicit_order_and_reload_in_place() {
     let root_source = r#"
-        import "bridge.fret" as=kit
-        layer "base" "overrides"
-        template Main { box class=target; }
+        @fret(1)
+
+        import "bridge.fret" as kit
+        template Main {
+            box {
+                class: "target"
+            }
+        }
     "#;
     let mut provider = Provider::new([
         ("root.fret", Some(root_source)),
@@ -80,9 +85,19 @@ fn nested_import_layers_follow_explicit_order_and_reload_in_place() {
             "bridge.fret",
             Some(
                 r#"
-            import "leaf.fret"
-            layer "base" { export style ".target.target" { width 12; } }
-            layer "overrides" { export style "box" { min-width 14; } }
+            @fret(1)
+
+            export import "leaf.fret"
+            layer base {
+                export style (.target.target) {
+                    width: 12px
+                }
+            }
+            layer overrides {
+                export style (box) {
+                    min-width: 14px
+                }
+            }
         "#,
             ),
         ),
@@ -90,9 +105,16 @@ fn nested_import_layers_follow_explicit_order_and_reload_in_place() {
             "leaf.fret",
             Some(
                 r#"
-            layer "overrides" {
-                export style "box" { width 24; min-width 10; }
-                style ".target" { height 99; }
+            @fret(1)
+
+            layer overrides {
+                export style (box) {
+                    width: 24px
+                    min-width: 10px
+                }
+                style (.target) {
+                    height: 99px
+                }
             }
         "#,
             ),
@@ -115,9 +137,11 @@ fn nested_import_layers_follow_explicit_order_and_reload_in_place() {
     assert_eq!(style.min_width, Length::Px(14.0));
     assert_eq!(style.height, Length::Auto);
 
-    let reordered =
-        root_source.replace(r#"layer "base" "overrides""#, r#"layer "overrides" "base""#);
-    provider.sources[0].1 = Some(&reordered);
+    let reordered = provider.sources[1]
+        .1
+        .unwrap()
+        .replace("layer base {", "layer overrides {");
+    provider.sources[1].1 = Some(&reordered);
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -137,12 +161,16 @@ fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() 
             "root.fret",
             Some(
                 r#"
-            import "app.fret" as=app
-            import "studio.fret" as=studio
-            tokens { width 80; }
+            @fret(1)
+
+            import "app.fret" as app
+            import "studio.fret" as studio
+            @tokens {
+                width: 80
+            }
             template Main {
-                use "app::Field"
-                use "studio::Field"
+                app::Field()
+                studio::Field()
             }
         "#,
             ),
@@ -151,8 +179,18 @@ fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() 
             "app.fret",
             Some(
                 r##"
-            tokens { density 36; }
-            export template Field { box width=$width height=$density bg="{$env.color-scheme == 'dark' ? '#111111' : '#ffffff'}"; }
+            @fret(1)
+
+            @tokens {
+                density: 36
+            }
+            export template Field {
+                box {
+                    width: $(width)
+                    height: $(density)
+                    bg: $(env.color-scheme) == "dark" ? "#111111" : "#ffffff"
+                }
+            }
         "##,
             ),
         ),
@@ -160,8 +198,18 @@ fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() 
             "studio.fret",
             Some(
                 r##"
-            tokens { density 27; }
-            export template Field { box width=$width height=$density bg="{$env.color-scheme == 'dark' ? '#111111' : '#ffffff'}"; }
+            @fret(1)
+
+            @tokens {
+                density: 27
+            }
+            export template Field {
+                box {
+                    width: $(width)
+                    height: $(density)
+                    bg: $(env.color-scheme) == "dark" ? "#111111" : "#ffffff"
+                }
+            }
         "##,
             ),
         ),
@@ -193,8 +241,20 @@ fn lexical_tokens_isolate_registry_density_but_share_fallback_and_environment() 
 #[test]
 fn polls_imports_tracks_revisions_and_detects_cycles() {
     let mut provider = Provider::new([
-        ("ui/root.fret", Some(r#"import "./lib.fret" as=lib"#)),
-        ("ui/lib.fret", Some(r#"import "card.fret" as=sub"#)),
+        (
+            "ui/root.fret",
+            Some(
+                r#"@fret(1)
+import "lib.fret" as lib"#,
+            ),
+        ),
+        (
+            "ui/lib.fret",
+            Some(
+                r#"@fret(1)
+import "card.fret" as sub"#,
+            ),
+        ),
         ("ui/card.fret", None),
     ]);
     let root = AssetUri::new("ui/./root.fret").unwrap();
@@ -203,11 +263,13 @@ fn polls_imports_tracks_revisions_and_detects_cycles() {
         LoadOutcome::Pending { uris, dependencies }
             if uris.len() == 1 && uris[0].as_str() == "ui/card.fret" && dependencies.len() == 2
     ));
-    provider.sources[2].1 = Some(concat!(
-        "style \".card:hover\" { width $size; }\n",
-        "tokens { size (pct)50; }\n",
-        "template Card { box class=card; }",
-    ));
+    provider.sources[2].1 = Some(
+        r#"@fret(1)
+style (.card:hover) { color: $(accent); }
+@tokens { accent: #abcdef; }
+export template Card { box { class: "card"; } }
+"#,
+    );
     let ui = ready(&mut provider, &root);
     let revisions: Vec<_> = ui.dependencies.iter().map(|dep| dep.rev).collect();
     assert_eq!(revisions, [1, 2, 3]);
@@ -219,7 +281,7 @@ fn polls_imports_tracks_revisions_and_detects_cycles() {
     );
     assert_eq!(
         ui.declarations("tokens").next().unwrap().children[0].tag,
-        "size"
+        "$accent"
     );
     let style = ui.declarations("style").next().unwrap();
     assert_eq!(style.arg(0).unwrap().as_str(), Some(".card:hover"));
@@ -231,9 +293,12 @@ fn polls_imports_tracks_revisions_and_detects_cycles() {
         matches!(&import.arg(0).unwrap().value, PropExpr::Asset(uri) if uri.as_str() == "lib.fret")
     );
     assert_eq!(import.prop("as").unwrap().as_str(), Some("lib"));
-    let token = ui.canonical_token(style.span.file_id, "$size");
-    assert_eq!(token, "$lib::sub::size");
-    provider.sources[2].1 = Some(r#"import "sub/../root.fret" as=cycle"#);
+    let token = ui.canonical_token(style.span.file_id, "$accent");
+    assert_eq!(token, "$lib::sub::accent");
+    provider.sources[2].1 = Some(
+        r#"@fret(1)
+import "sub/../root.fret" as cycle"#,
+    );
     let error = load_blueprint(&mut provider, &root).unwrap_err();
     assert_eq!(error.span.file_id, 2);
     assert_eq!(
@@ -254,11 +319,11 @@ fn validates_package_prefixes_and_normalizes_asset_paths() {
         "/ui/card.fret",
         "@/card.fret",
         "@../card.fret",
-        "@ui/../card.fret",
-        "@ui/./",
+        "@ui/kit/../card.fret",
+        "@ui/kit/./",
         "@ /card.fret",
-        "./@ui/card.fret",
-        ".//@ui/card.fret",
+        "./@ui/kit/card.fret",
+        ".//@ui/kit/card.fret",
         "ui/name.",
         "ui/name ",
         "ui/name /card.fret",
@@ -279,8 +344,8 @@ fn validates_package_prefixes_and_normalizes_asset_paths() {
     }
     assert!(AssetUri::new("a/../b.fret").is_err());
     let root = AssetUri::new("ui/root.fret").unwrap();
-    let package_ref = AssetRef::new("@ui/./card.fret").unwrap();
-    let packaged = AssetUri::new("@ui/card.fret").unwrap();
+    let package_ref = AssetRef::new("@ui/kit/./card.fret").unwrap();
+    let packaged = AssetUri::new("@ui/kit/card.fret").unwrap();
     assert_eq!(root.resolve(&package_ref).unwrap(), packaged);
     let relative = AssetRef::new("./fonts//UI Sans.otf").unwrap();
     assert_eq!(
@@ -289,16 +354,16 @@ fn validates_package_prefixes_and_normalizes_asset_paths() {
     );
     assert_eq!(
         packaged.resolve(&relative).unwrap().as_str(),
-        "@ui/fonts/UI Sans.otf"
+        "@ui/kit/fonts/UI Sans.otf"
     );
     let parent = AssetRef::new("../shared/./card.fret").unwrap();
     assert_eq!(parent.as_str(), "../shared/card.fret");
     assert_eq!(root.resolve(&parent).unwrap().as_str(), "shared/card.fret");
     assert!(packaged.resolve(&parent).is_err());
-    let nested = AssetUri::new("@ui/nested/root.fret").unwrap();
+    let nested = AssetUri::new("@ui/kit/nested/root.fret").unwrap();
     assert_eq!(
         nested.resolve(&parent).unwrap().as_str(),
-        "@ui/shared/card.fret"
+        "@ui/kit/shared/card.fret"
     );
     for escape in ["../../outside.fret", "../@other/card.fret"] {
         assert!(root.resolve(&AssetRef::new(escape).unwrap()).is_err());
@@ -310,7 +375,10 @@ fn validates_package_prefixes_and_normalizes_asset_paths() {
 #[test]
 fn serde_deserialization_validates_canonical_asset_uris() {
     for (path, json) in [
-        ("@ui/./cards//card.fret", r#"["@ui","cards/card.fret"]"#),
+        (
+            "@ui/kit/./cards//card.fret",
+            r#"["@ui/kit","cards/card.fret"]"#,
+        ),
         ("ui/card.fret", r#"[null,"ui/card.fret"]"#),
         ("asset://ui/./card.fret", r#"[null,"asset://ui/card.fret"]"#),
     ] {
@@ -320,10 +388,10 @@ fn serde_deserialization_validates_canonical_asset_uris() {
     }
     for invalid in [
         r#"["@ui","../outside.fret"]"#,
-        r#"["@ui/theme","/outside.fret"]"#,
-        r#"["@ui/theme",""]"#,
-        r#"["@ui/theme/parts","outside.fret"]"#,
-        r#"[null,"@ui/inside.fret"]"#,
+        r#"["@ui/kit/theme","/outside.fret"]"#,
+        r#"["@ui/kit/theme",""]"#,
+        r#"["@ui/kit/theme/parts","outside.fret"]"#,
+        r#"[null,"@ui/kit/inside.fret"]"#,
         r#"[null,"ui/AUX.png"]"#,
         r#"[null,"ui/%2e%2e/outside.fret"]"#,
         r#"[null,"asset://ui/./card.fret"]"#,
@@ -335,36 +403,46 @@ fn serde_deserialization_validates_canonical_asset_uris() {
 #[test]
 fn aliased_diamond_fetches_one_canonical_snapshot_and_projects_entry_spans() {
     let shared_value = "Shared card text retained by both aliased templates";
-    let shared_entry = format!("value=\"{shared_value}\"");
-    let shared = format!("template Card {{ text {shared_entry}; }}");
+    let shared_entry = format!("{shared_value:?}");
+    let shared = format!("@fret(1)\nexport template Card {{ text({shared_entry}); }}");
     let mut provider = Provider::new([
         (
-            "@ui/root.fret",
+            "@ui/kit/root.fret",
             Some(
-                r#"import "parts/left.fret" as=left
-import "right.fret" as=right
-import "./right.fret" as=right"#,
+                r#"
+@fret(1)
+
+import "parts/left.fret" as left
+import "right.fret" as right
+import "right.fret" as right
+"#,
             ),
         ),
         (
-            "@ui/parts/left.fret",
-            Some(r#"import "../shared.fret" as=common"#),
+            "@ui/kit/parts/left.fret",
+            Some(
+                r#"@fret(1)
+import "../shared.fret" as common"#,
+            ),
         ),
         (
-            "@ui/right.fret",
-            Some(r#"import "./shared.fret" as=common"#),
+            "@ui/kit/right.fret",
+            Some(
+                r#"@fret(1)
+import "shared.fret" as common"#,
+            ),
         ),
-        ("@ui/shared.fret", Some(shared.as_str())),
+        ("@ui/kit/shared.fret", Some(shared.as_str())),
     ]);
-    let root = AssetUri::new("@ui/root.fret").unwrap();
+    let root = AssetUri::new("@ui/kit/root.fret").unwrap();
     let blueprint = ready(&mut provider, &root);
     assert_eq!(
         provider.fetched,
         [
-            "@ui/root.fret",
-            "@ui/parts/left.fret",
-            "@ui/shared.fret",
-            "@ui/right.fret",
+            "@ui/kit/root.fret",
+            "@ui/kit/parts/left.fret",
+            "@ui/kit/shared.fret",
+            "@ui/kit/right.fret",
         ]
     );
     assert_eq!(blueprint.dependencies.len(), 5);
@@ -384,7 +462,7 @@ import "./right.fret" as=right"#,
         let source = &blueprint.dependencies[file_id as usize];
         assert_eq!(source.file_id, file_id);
         assert_eq!(source.namespace.as_str(), name);
-        assert_eq!(source.uri.as_str(), "@ui/shared.fret");
+        assert_eq!(source.uri.as_str(), "@ui/kit/shared.fret");
         assert_eq!(source.rev, 4);
         let text = &template.children[0];
         let entry = text.prop("value").unwrap();
@@ -407,9 +485,9 @@ fn import_chain(files: usize) -> Vec<(String, String)> {
         .map(|index| {
             let uri = format!("file{index}.fret");
             let body = if index + 1 < files {
-                format!("import \"file{}.fret\"", index + 1)
+                format!("@fret(1)\nimport \"file{}.fret\"\n", index + 1)
             } else {
-                String::new()
+                "@fret(1)\n".to_owned()
             };
             (uri, body)
         })
@@ -426,13 +504,15 @@ fn import_depth_is_bounded_even_through_previously_visited_subtrees() {
     let mut sources = import_chain(33);
     let mut provider = Provider::from_sources(&sources);
     let error = load_blueprint(&mut provider, &root).unwrap_err();
-    assert!(error.message.contains("import depth exceeds 32"));
+    assert!(error.message.contains("import depth"));
     assert_eq!(provider.fetched.len(), 32);
 
-    sources[0].1.insert_str(0, "import \"file30.fret\"\n");
+    sources[0]
+        .1
+        .insert_str("@fret(1)\n".len(), "import \"file30.fret\"\n");
     let mut provider = Provider::from_sources(&sources);
     let error = load_blueprint(&mut provider, &root).unwrap_err();
-    assert!(error.message.contains("import depth exceeds 32"));
+    assert!(error.message.contains("import depth"));
     assert_eq!(
         provider.fetched[1..4],
         ["file30.fret", "file31.fret", "file32.fret"]
@@ -443,21 +523,21 @@ fn import_depth_is_bounded_even_through_previously_visited_subtrees() {
 #[test]
 fn distinct_import_file_limit_rejects_before_the_next_fetch() {
     let root = AssetUri::new("root.fret").unwrap();
-    let mut sources = vec![(root.as_str().into(), String::new())];
+    let mut sources = vec![(root.as_str().into(), "@fret(1)\n".to_owned())];
     for index in 1..256 {
         let uri = format!("file{index}.fret");
-        writeln!(sources[0].1, "import \"{uri}\"").unwrap();
-        sources.push((uri, String::new()));
+        writeln!(sources[0].1, r#"import "{uri}""#).unwrap();
+        sources.push((uri, "@fret(1)\n".to_owned()));
     }
     let mut provider = Provider::from_sources(&sources);
     let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.dependencies.len(), 256);
     assert_eq!(provider.fetched.len(), 256);
 
-    sources[0].1.push_str("import \"excess.fret\"\n");
+    sources[0].1.push_str(r#"import "excess.fret""#);
     let mut provider = Provider::from_sources(&sources);
     let error = load_blueprint(&mut provider, &root).unwrap_err();
-    assert!(error.message.contains("import file limit of 256"));
+    assert!(error.message.contains("import file"));
     assert_eq!(provider.fetched.len(), 256);
 }
 
@@ -467,32 +547,35 @@ fn import_namespace_limit_stops_an_exponentially_aliased_graph() {
     let mut sources = import_chain(9);
     for (index, (_, source)) in sources.iter_mut().take(8).enumerate() {
         let next = index + 1;
-        *source =
-            format!("import \"file{next}.fret\" as=left\nimport \"./file{next}.fret\" as=right\n");
+        *source = format!(
+            "@fret(1)\nimport \"file{next}.fret\" as left\nimport \"./file{next}.fret\" as right\n"
+        );
     }
-    sources[8].1 = "template Leaf {}".into();
-    sources[0].1.push_str("import \"extra.fret\" as=extra\n");
-    sources.push(("extra.fret".into(), String::new()));
+    sources[8].1 = "@fret(1)\nexport template Leaf {}".into();
+    sources[0].1.push_str("import \"extra.fret\" as extra\n");
+    sources.push(("extra.fret".into(), "@fret(1)".into()));
     let mut provider = Provider::from_sources(&sources);
     let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.dependencies.len(), 512);
     assert_eq!(loaded.declarations("template").count(), 256);
     assert_eq!(provider.fetched.len(), 10);
 
-    sources[0].1.push_str("import \"extra.fret\" as=excess\n");
+    sources[0].1.push_str(r#"import "extra.fret" as excess"#);
     let mut provider = Provider::from_sources(&sources);
     let error = load_blueprint(&mut provider, &root).unwrap_err();
-    assert!(error.message.contains("import projection limit of 512"));
+    assert!(error.message.contains("import projection"));
     assert_eq!(provider.fetched.len(), 10);
 }
 
 #[test]
 fn relative_import_escape_is_rejected_before_fetch() {
-    for uri in ["root.fret", "@ui/root.fret"] {
+    for uri in ["root.fret", "@ui/kit/root.fret"] {
         let root = AssetUri::new(uri).unwrap();
         for source in [
-            r#"import "../outside.fret""#,
-            r#"theme "dark" { import "../outside.fret"; }"#,
+            r#"@fret(1)
+import "../outside.fret""#,
+            r#"@fret(1)
+theme dark { import "../outside.fret" }"#,
         ] {
             let mut provider = Provider::new([(uri, Some(source))]);
             let error = load_blueprint(&mut provider, &root).unwrap_err();
@@ -507,15 +590,18 @@ fn relative_import_escape_is_rejected_before_fetch() {
 fn malformed_imported_document_keeps_canonical_uri_diagnostics() {
     let mut provider = Provider::new([
         (
-            "@ui/views/root.fret",
-            Some(r#"import "../lib/broken.fret" as=lib"#),
+            "@ui/kit/views/root.fret",
+            Some(
+                r#"@fret(1)
+import "../lib/broken.fret" as lib"#,
+            ),
         ),
-        ("@ui/lib/broken.fret", Some("\ntemplat Card {}")),
+        ("@ui/kit/lib/broken.fret", Some("@fret(1)\ntemplat Card {}")),
     ]);
-    let root = AssetUri::new("@ui/views/root.fret").unwrap();
+    let root = AssetUri::new("@ui/kit/views/root.fret").unwrap();
     let error = load_blueprint(&mut provider, &root).unwrap_err();
     let diagnostic = &error.diagnostics[0];
-    assert_eq!(diagnostic.uri.as_deref(), Some("@ui/lib/broken.fret"));
+    assert_eq!(diagnostic.uri.as_deref(), Some("@ui/kit/lib/broken.fret"));
     assert_eq!(diagnostic.span.file_id, 1);
     assert_eq!(diagnostic.line, 2);
     assert_eq!(diagnostic.snippet.as_str(), "templat Card {}");
@@ -523,7 +609,7 @@ fn malformed_imported_document_keeps_canonical_uri_diagnostics() {
 
 #[test]
 fn asset_loads_reuse_a_pinned_source_and_its_unicode_line_index() {
-    let source = "// 中文\r\n// next\u{b}state \"配置\" 1\u{2028}";
+    let source = "@fret(1)\r\n// 中文\r\nstate config: String = \"配置\"\n";
     let mut provider = Provider::new([("app.fret", Some(source))]);
     let uri = AssetUri::new("./app.fret").unwrap();
     let mut sources = SourceStore::default();
@@ -540,7 +626,7 @@ fn asset_loads_reuse_a_pinned_source_and_its_unicode_line_index() {
         snapshot.line_offsets(),
         [
             0,
-            "// 中文\r\n".len(),
+            "@fret(1)\r\n".len(),
             source.find("state").unwrap(),
             source.len()
         ]
@@ -560,7 +646,7 @@ fn asset_loads_reuse_a_pinned_source_and_its_unicode_line_index() {
 #[test]
 fn invalid_utf8_diagnostic_pins_the_original_bytes() {
     struct InvalidUtf8;
-    const BYTES: &[u8] = "// 首行\r\nstate \"中文\" ".as_bytes();
+    const BYTES: &[u8] = "@fret(1)\r\n// 中文 ".as_bytes();
     impl AssetProvider for InvalidUtf8 {
         fn fetch(&mut self, _: &str) -> AssetStatus {
             let mut bytes = BYTES.to_vec();
@@ -579,8 +665,8 @@ fn invalid_utf8_diagnostic_pins_the_original_bytes() {
     let uri = AssetUri::new("app.fret").unwrap();
     let error = load_blueprint(&mut InvalidUtf8, &uri).unwrap_err();
     let diagnostic = &error.diagnostics[0];
-    assert_eq!(diagnostic.location().to_string(), "app.fret:2:12");
-    assert_eq!(diagnostic.snippet, "state \"中文\" �");
+    assert_eq!(diagnostic.location().to_string(), "app.fret:2:7");
+    assert_eq!(diagnostic.snippet, "// 中文 �");
     assert_eq!(diagnostic.source().revision(), Some(5));
     assert_eq!(&diagnostic.source().bytes()[..BYTES.len()], BYTES);
     assert_eq!(&diagnostic.source().bytes()[BYTES.len()..], &[0xff, b'\n']);
@@ -592,14 +678,24 @@ fn polls_all_reachable_siblings_in_one_pass_when_imports_are_pending() {
         (
             "root.fret",
             Some(
-                r#"import "first.fret"
-import "sub/shared.fret" as=a
-import "sub/shared.fret" as=b
-import "last.fret""#,
+                r#"
+@fret(1)
+
+import "first.fret"
+import "sub/shared.fret" as a
+import "sub/shared.fret" as b
+import "last.fret"
+"#,
             ),
         ),
         ("first.fret", None),
-        ("sub/shared.fret", Some(r#"import "nested.fret""#)),
+        (
+            "sub/shared.fret",
+            Some(
+                r#"@fret(1)
+import "nested.fret""#,
+            ),
+        ),
         ("sub/nested.fret", None),
         ("last.fret", None),
     ]);
@@ -639,9 +735,9 @@ import "last.fret""#,
         ]
     );
 
-    provider.sources[1].1 = Some("");
-    provider.sources[3].1 = Some("template Nested {}");
-    provider.sources[4].1 = Some("");
+    provider.sources[1].1 = Some("@fret(1)");
+    provider.sources[3].1 = Some("@fret(1)\nexport template Nested {}");
+    provider.sources[4].1 = Some("@fret(1)");
     let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.dependencies.len(), 7);
     let templates: Vec<_> = loaded
@@ -666,7 +762,10 @@ fn retry_discovers_imports_after_a_pending_root_becomes_ready() {
             if uris == std::slice::from_ref(&root) && dependencies.is_empty()
     ));
 
-    provider.sources[0].1 = Some(r#"import "parts/./leaf.fret""#);
+    provider.sources[0].1 = Some(
+        r#"@fret(1)
+import "parts/leaf.fret""#,
+    );
     assert!(matches!(
         load_blueprint(&mut provider, &root).unwrap(),
         LoadOutcome::Pending { uris, dependencies }
@@ -674,7 +773,10 @@ fn retry_discovers_imports_after_a_pending_root_becomes_ready() {
                 && dependencies.len() == 1 && dependencies[0].uri == root
     ));
 
-    provider.sources[1].1 = Some("template Main {}");
+    provider.sources[1].1 = Some(
+        r#"@fret(1)
+template Main { }"#,
+    );
     let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.dependencies.len(), 2);
     assert!(loaded.declarations("template").next().is_some());
@@ -684,64 +786,83 @@ fn retry_discovers_imports_after_a_pending_root_becomes_ready() {
 fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
     let mut provider = Provider::new([
         (
-            "@ui/views/root.fret",
-            Some(
-                r##"
-                import "../kit.fret" as=app
-                import "./../kit.fret" as=studio
-                theme contrast {
-                    tokens { app::tone "#ff0000"; app::fade 0.9; }
-                    import "../themes/./palette.fret" as=app
-                    import "../themes/palette.fret" as=app
-                    tokens { app::tone "#ffffff"; }
-                }
-                template Main {
-                    use "app::Panel" id=app
-                    use "studio::Panel" id=studio
-                }
-                "##,
-            ),
-        ),
-        (
-            "@ui/kit.fret",
-            Some(
-                r##"
-                tokens { tone "#00ff00"; }
-                style ".panel" { background $tone; }
-                export template Panel { box class=panel; }
-                theme dark { import "themes/palette.fret"; }
-                "##,
-            ),
-        ),
-        (
-            "@ui/themes/palette.fret",
+            "@ui/kit/views/root.fret",
             Some(
                 r#"
-                import "./colors.fret"
-                export style ".panel" { opacity $fade; }
-                template Unused {}
-                theme unrelated { import "missing.fret"; }
+                @fret(1)
+
+                import "../kit.fret" as app
+                import "../kit.fret" as studio
+                theme contrast {
+                    import "../themes/palette.fret" as app
+                    import "../themes/palette.fret" as app
+                }
+                template Main {
+                    app::Panel &app()
+                    studio::Panel &studio()
+                }
                 "#,
             ),
         ),
-        ("@ui/themes/colors.fret", None),
+        (
+            "@ui/kit/kit.fret",
+            Some(
+                r#"
+                @fret(1)
+
+                @tokens {
+                    tone: #00ff00
+                }
+                style (.panel) {
+                    background: $(tone)
+                }
+                export template Panel {
+                    box {
+                        class: "panel"
+                    }
+                }
+                theme dark {
+                    import "themes/palette.fret"
+                }
+                "#,
+            ),
+        ),
+        (
+            "@ui/kit/themes/palette.fret",
+            Some(
+                r#"
+                @fret(1)
+
+                import "colors.fret"
+                export style (.panel) {
+                    opacity: $(fade)
+                }
+                template Unused {
+                }
+                "#,
+            ),
+        ),
+        ("@ui/kit/themes/colors.fret", None),
     ]);
-    let root = AssetUri::new("@ui/views/root.fret").unwrap();
+    let root = AssetUri::new("@ui/kit/views/root.fret").unwrap();
     assert!(matches!(
         load_blueprint(&mut provider, &root).unwrap(),
         LoadOutcome::Pending { uris, dependencies }
-            if uris.len() == 1 && uris[0].as_str() == "@ui/themes/colors.fret"
-                && dependencies.iter().any(|dep| dep.uri.as_str() == "@ui/themes/palette.fret")
+            if uris.len() == 1 && uris[0].as_str() == "@ui/kit/themes/colors.fret"
+                && dependencies.iter().any(|dep| dep.uri.as_str() == "@ui/kit/themes/palette.fret")
     ));
     let fetched = [
-        "@ui/views/root.fret",
-        "@ui/kit.fret",
-        "@ui/themes/palette.fret",
-        "@ui/themes/colors.fret",
+        "@ui/kit/views/root.fret",
+        "@ui/kit/kit.fret",
+        "@ui/kit/themes/palette.fret",
+        "@ui/kit/themes/colors.fret",
     ];
     assert_eq!(provider.fetched, fetched);
     provider.fetched.clear();
-    provider.sources[3].1 = Some(r##"tokens { tone "#0000ff"; fade 0.5; }"##);
+    provider.sources[3].1 = Some(
+        r#"@fret(1)
+@tokens { tone: #0000ff; fade: 0.5 }"#,
+    );
     let source = ready(&mut provider, &root);
     assert_eq!(provider.fetched, fetched);
     assert_eq!(source.declarations("template").count(), 3);
@@ -757,11 +878,11 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
     let span = style.children[0].arg(0).unwrap().span;
     assert_eq!(style.span.file_id, span.file_id);
     let dependency = &source.dependencies[span.file_id as usize];
-    assert_eq!(dependency.uri.as_str(), "@ui/themes/palette.fret");
+    assert_eq!(dependency.uri.as_str(), "@ui/kit/themes/palette.fret");
     assert_eq!(dependency.namespace, "app");
     let manifest = source.extract_manifest().unwrap();
     assert!(manifest.assets.iter().any(|entry| {
-        entry.name == "@ui/themes/colors.fret" && entry.span.file_id == span.file_id
+        entry.name == "@ui/kit/themes/colors.fret" && entry.span.file_id == span.file_id
     }));
 
     let mut tree = UiTree::new();
@@ -777,7 +898,7 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
     let cases: &[(&[&str], Color, f32)] = &[
         (&[], green, 1.0),
         (&["app::dark"], blue, 0.5),
-        (&["contrast"], Color::WHITE, 0.5),
+        (&["contrast"], blue, 0.5),
         (&["contrast", "app::dark"], blue, 0.5),
         (&[], green, 1.0),
     ];
@@ -797,32 +918,50 @@ fn theme_imports_follow_the_active_stack_without_leaking_into_base() {
 #[test]
 fn theme_imports_detect_cycles_by_canonical_uri_across_scopes() {
     let mut provider = Provider::new([
-        ("@ui/root.fret", Some(r#"import "views/panel.fret" as=ui"#)),
         (
-            "@ui/views/panel.fret",
-            Some(r#"theme dark { import ".././root.fret" as=outer; }"#),
+            "@ui/kit/root.fret",
+            Some(
+                r#"@fret(1)
+import "views/panel.fret" as ui"#,
+            ),
+        ),
+        (
+            "@ui/kit/views/panel.fret",
+            Some(
+                r#"@fret(1)
+theme dark { import "../root.fret" as outer }"#,
+            ),
         ),
     ]);
-    let root = AssetUri::new("@ui/root.fret").unwrap();
+    let root = AssetUri::new("@ui/kit/root.fret").unwrap();
     let error = load_blueprint(&mut provider, &root).unwrap_err();
     assert_eq!(
         error.message,
-        "import cycle: @ui/root.fret -> @ui/views/panel.fret -> @ui/root.fret"
+        "import cycle: @ui/kit/root.fret -> @ui/kit/views/panel.fret -> @ui/kit/root.fret"
     );
     assert_eq!(error.span.file_id, 1);
-    assert_eq!(provider.fetched, ["@ui/root.fret", "@ui/views/panel.fret"]);
+    assert_eq!(
+        provider.fetched,
+        ["@ui/kit/root.fret", "@ui/kit/views/panel.fret"]
+    );
 }
 
 #[test]
 fn distinct_theme_projections_share_the_import_limit() {
     let root = AssetUri::new("root.fret").unwrap();
-    let mut source = String::from("import \"palette.fret\"\n");
+    let mut source = String::from("@fret(1)\nimport \"palette.fret\"\n");
     for index in 1..511 {
         writeln!(source, "theme theme{index} {{ import \"palette.fret\"; }}").unwrap();
     }
     let mut provider = Provider::new([
         ("root.fret", Some(source.as_str())),
-        ("palette.fret", Some("tokens { size 8; }")),
+        (
+            "palette.fret",
+            Some(
+                r#"@fret(1)
+@tokens { size: 8 }"#,
+            ),
+        ),
     ]);
     let loaded = ready(&mut provider, &root);
     assert_eq!(loaded.declarations("tokens").count(), 1);
@@ -834,13 +973,19 @@ fn distinct_theme_projections_share_the_import_limit() {
     );
     assert_eq!(provider.fetched, ["root.fret", "palette.fret"]);
 
-    source.push_str("theme extra { import \"./palette.fret\"; }\n");
+    source.push_str(r#"theme extra { import "palette.fret" }"#);
     let mut provider = Provider::new([
         ("root.fret", Some(source.as_str())),
-        ("palette.fret", Some("tokens { size 8; }")),
+        (
+            "palette.fret",
+            Some(
+                r#"@fret(1)
+@tokens { size: 8 }"#,
+            ),
+        ),
     ]);
     let error = load_blueprint(&mut provider, &root).unwrap_err();
-    assert!(error.message.contains("import projection limit of 512"));
+    assert!(error.message.contains("import projection"));
     assert_eq!(provider.fetched, ["root.fret", "palette.fret"]);
 }
 
@@ -851,8 +996,14 @@ fn aliased_compounds_share_their_context_and_appear_in_the_manifest() {
             "app.fret",
             Some(
                 r#"
-                import "dialog.fret" as=app
-                template Main { use app::Dialog.Root { use app::Dialog.Trigger; }; }
+                @fret(1)
+
+                import "dialog.fret" as app
+                template Main {
+                    app::DialogRoot() {
+                        app::DialogTrigger()
+                    }
+                }
                 "#,
             ),
         ),
@@ -860,14 +1011,19 @@ fn aliased_compounds_share_their_context_and_appear_in_the_manifest() {
             "dialog.fret",
             Some(
                 r#"
-                export template Dialog.Root {
-                    state width 64
-                    provide "dialog.width" "{width}"
-                    slot
+                @fret(1)
+
+                export template DialogRoot {
+                    state width: Int = 64
+                    provide "dialog.width": width
+                    slot default
                 }
-                export template Dialog.Trigger {
-                    consume "dialog.width" as=width
-                    button "Open" width="{width}"
+                export template DialogTrigger {
+                    consume "dialog.width" as width: Value
+                    button {
+                        value: "Open"
+                        width: width
+                    }
                 }
                 "#,
             ),
@@ -875,7 +1031,7 @@ fn aliased_compounds_share_their_context_and_appear_in_the_manifest() {
     ]);
     let blueprint = ready(&mut provider, &AssetUri::new("app.fret").unwrap());
     let manifest = blueprint.extract_manifest().unwrap();
-    for name in ["app::Dialog.Root", "app::Dialog.Trigger"] {
+    for name in ["app::DialogRoot", "app::DialogTrigger"] {
         assert!(
             manifest
                 .templates
@@ -892,23 +1048,42 @@ fn aliased_compounds_share_their_context_and_appear_in_the_manifest() {
 
 #[test]
 fn manifest_resolves_aliased_local_reads_and_named_assets_in_source_context() {
-    let panel = r##"
-extern "player.hp" int
-state counter 1
-computed total "{counter + player.hp}"
-tokens { color-500 "#ff0000"; }
-style text { cue-hover "sounds/hover.ogg"; }
-export template Card {
-    text value=" {total} {$color-500} {$env.vw} {t('hud.title')} " cue-click="sounds/click.ogg"
-    text_input bind:value="{counter}"
-    box bg=$color-500
-    sprite atlas="icons/hp.png" fallback-texture="@core/icons/gold.png"
+    let panel = r#"
+@fret(1)
+
+extern player_hp: Int = "player.hp"
+state counter: Int = 1
+computed total: Value = counter + player_hp
+@tokens {
+    color-500: #ff0000
 }
-"##;
+style (text) {
+    @cue(hover, "sounds/hover.ogg")
+}
+export template Card {
+    text {
+        value: f" {total} {$(color-500)} {$(env.vw)} {t("hud.title")} "
+        @cue(click, "sounds/click.ogg")
+    }
+    text_input {
+        value <=> counter
+    }
+    box {
+        bg: $(color-500)
+    }
+    sprite {
+        atlas: "icons/hp.png"
+        fallback-texture: "@core/icons/gold.png"
+    }
+}
+"#;
     let mut provider = Provider::new([
         (
             "ui/root.fret",
-            Some(r#"import "panels/panel.fret" as=widgets"#),
+            Some(
+                r#"@fret(1)
+import "panels/panel.fret" as widgets"#,
+            ),
         ),
         ("ui/panels/panel.fret", Some(panel)),
     ]);
@@ -921,17 +1096,19 @@ export template Card {
         .iter()
         .map(|entry| entry.name.as_str())
         .collect();
+    let counter = r#"@local:"ui/panels/panel.fret":"widgets":None::counter"#;
+    let total = r#"@local:"ui/panels/panel.fret":"widgets":None::total"#;
     assert_eq!(
         read_names,
         [
             "player.hp",
-            "widgets::counter",
+            counter,
             "player.hp",
-            "widgets::total",
+            total,
             "$widgets::color-500",
             "$env.vw",
             "$locale.rev",
-            "widgets::counter",
+            counter,
             "$widgets::color-500"
         ]
     );
@@ -939,17 +1116,14 @@ export template Card {
     assert_eq!(read.span.file_id, 1);
     assert_eq!(
         panel[read.span.start..read.span.start + read.span.len].trim(),
-        r#""{counter + player.hp}""#
+        "counter + player_hp"
     );
     let writes: Vec<_> = manifest
         .write_paths
         .iter()
         .map(|entry| entry.name.as_str())
         .collect();
-    assert_eq!(
-        writes,
-        ["widgets::counter", "widgets::total", "widgets::counter"]
-    );
+    assert_eq!(writes, [counter, total, counter]);
     let assets: Vec<_> = manifest
         .assets
         .iter()
@@ -973,7 +1147,7 @@ export template Card {
     let mount =
         mount_blueprint(&mut tree, &mut store, ui, "widgets::Card", Some(namespace)).unwrap();
     let [title, input, panel, _sprite] = tree.children(mount.root()).try_into().unwrap();
-    let total = store.find_path("mod.hud.widgets::total").unwrap();
+    let total = store.find_path(&mount.namespace().qualify(total)).unwrap();
     assert_eq!(store.get(total), Some(&UiValue::I64(8)));
     assert_eq!(store.origin(total), Some(PathOrigin::Local));
     assert_eq!(tree.kind(input), Some(&NodeKind::Text("1".into())));
@@ -988,24 +1162,46 @@ export template Card {
 }
 
 #[test]
-fn draft_updates_canonical_names_in_aliased_files() {
+fn draft_updates_root_definitions_and_style_in_an_aliased_file() {
     let mut provider = Provider::new([
         (
             "root.fret",
             Some(
-                r#"import "panel.fret" as=menu
-            state amount 3
-            style text { width 15; }
-            template Main { text value="{amount}"; use "menu::Panel"; }"#,
+                r#"
+            @fret(1)
+
+            import "panel.fret" as menu
+            state amount: Int = 3
+            computed total: Int = amount
+            style (text) {
+                width: 15px
+            }
+            template Main {
+                text {
+                    value: total
+                }
+                menu::Panel()
+            }
+            "#,
             ),
         ),
         (
             "panel.fret",
             Some(
-                r#"state amount 1
-            computed total "amount"
-            style text { width 10; }
-            export template Panel { text value="{total}"; }"#,
+                r#"
+            @fret(1)
+
+            state amount: Int = 1
+            computed total: Value = amount
+            style (text) {
+                width: 10px
+            }
+            export template Panel {
+                text {
+                    value: total
+                }
+            }
+            "#,
             ),
         ),
     ]);
@@ -1017,10 +1213,14 @@ fn draft_updates_canonical_names_in_aliased_files() {
     let mut mounted = draft
         .mount(&mut tree, &mut store, "Main", None, &policy)
         .unwrap();
-    let style = fret_data::blueprint::parse_blueprint_with_file_id("style text { width 22; }", 1)
-        .unwrap()
-        .declarations
-        .remove(0);
+    let style = fret_data::blueprint::parse_blueprint_with_file_id(
+        r#"@fret(1)
+style (text) { width: 22px }"#,
+        1,
+    )
+    .unwrap()
+    .declarations
+    .remove(0);
     draft
         .apply(
             &mut tree,
@@ -1029,11 +1229,11 @@ fn draft_updates_canonical_names_in_aliased_files() {
             &policy,
             [
                 PatchOp::SetLocalState {
-                    path: "menu::amount".into(),
+                    path: "amount".into(),
                     value: UiValue::I64(7),
                 },
                 PatchOp::SetComputed {
-                    path: "menu::total".into(),
+                    path: "total".into(),
                     expression: "amount * 2".into(),
                 },
                 PatchOp::UpsertStyle { style },
@@ -1041,23 +1241,38 @@ fn draft_updates_canonical_names_in_aliased_files() {
         )
         .unwrap();
     let [root_text, panel_text] = tree.children(mounted.root()).try_into().unwrap();
-    assert_eq!(tree.kind(root_text), Some(&NodeKind::Text("3".into())));
-    assert_eq!(tree.kind(panel_text), Some(&NodeKind::Text("14".into())));
+    assert_eq!(tree.kind(root_text), Some(&NodeKind::Text("14".into())));
+    assert_eq!(tree.kind(panel_text), Some(&NodeKind::Text("1".into())));
     assert_eq!(tree.style(root_text).unwrap().width, Length::Px(15.0));
     assert_eq!(tree.style(panel_text).unwrap().width, Length::Px(22.0));
     assert_eq!(draft.source().declarations("state").count(), 2);
-    assert_eq!(draft.source().declarations("computed").count(), 1);
+    assert_eq!(draft.source().declarations("computed").count(), 2);
     assert_eq!(draft.source().declarations("style").count(), 2);
 }
 
 #[test]
 fn imported_externs_cannot_widen_or_retype_root_contracts() {
-    for peer in ["extern score i32", "extern score bool read-only=#true"] {
+    for peer in [
+        r#"@fret(1)
+extern score: Int = "score""#,
+        r#"@fret(1)
+extern readonly score: Bool = "score""#,
+    ] {
         let mut provider = Provider::new([
             (
                 "root.fret",
                 Some(
-                    "import \"peer.fret\" as=peer\nextern score i32 read-only=#true\ntemplate Main { text \"{score}\"; }",
+                    r#"
+@fret(1)
+
+import "peer.fret" as peer
+extern readonly score: Int = "score"
+template Main {
+    text {
+        value: score
+    }
+}
+"#,
                 ),
             ),
             ("peer.fret", Some(peer)),

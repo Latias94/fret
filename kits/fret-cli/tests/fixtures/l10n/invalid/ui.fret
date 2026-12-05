@@ -1,8 +1,22 @@
+@fret(1)
+
 template Main {
-    text (t)"missing"
-    text "{t('greeting', user=profile.name)}"
-    text "{t('menu', attr='wrong')}"
-    text "{t('menu.label')}"
-    text "{t('plain', extra=7)}"
-    text (t)"dangling"
+    text {
+        value: t("missing")
+    }
+    text {
+        value: t("greeting", args: { user: profile.name })
+    }
+    text {
+        value: t("menu", attr: "wrong")
+    }
+    text {
+        value: t("menu.label")
+    }
+    text {
+        value: t("plain", args: { extra: 7 })
+    }
+    text {
+        value: t("dangling")
+    }
 }

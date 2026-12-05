@@ -1066,14 +1066,32 @@ mod tests {
                 &mut tree,
                 &mut DataStore::new(),
                 parse_blueprint(
-                    r##"
+                    r#"
+                    @fret(1)
+
                     template CanvasScene {
-                        box width=420 height=112 padding=10 gap=10 {
-                            viewport id=curve width=195 height=92 interactive=#true focusable=#true
-                            viewport id=gradient width=195 height=92 interactive=#true focusable=#true
+                        box {
+                            width: 420px
+                            height: 112px
+                            padding: 10px
+                            gap: 10px
+                            viewport &curve {
+                                key: "curve"
+                                width: 195px
+                                height: 92px
+                                interactive: true
+                                focusable: true
+                            }
+                            viewport &gradient {
+                                key: "gradient"
+                                width: 195px
+                                height: 92px
+                                interactive: true
+                                focusable: true
+                            }
                         }
                     }
-                    "##,
+                    "#,
                 )
                 .unwrap(),
                 "CanvasScene",

@@ -17,6 +17,11 @@ provide roles, relationships, state, and actions; public projections carry
 redacted values for secret fields. Accessibility, observation, and test
 consumers read this shared model.
 
+Label and description relations can each carry multiple ordered targets. Compose
+authored and controller contributions on the primary so a field description and
+an attached tooltip can coexist. Deduplicate targets and withdraw retired or
+private references when projecting accessible identities.
+
 Provide a snapshot and cursor-based updates for accessibility consumers. Publish
 geometry, semantic changes, and removals from the retained tree. A container
 move updates its geometry while leaving unchanged descendant data intact. A

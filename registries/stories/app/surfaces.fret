@@ -1,0 +1,38 @@
+// fret-story {"schema": 1, "id": "app.surfaces", "title": "App surfaces and feedback", "symbols": ["Breadcrumb", "Avatar", "Tag", "StatusIcon", "Kbd", "Carousel", "FileDropzone", "Progress", "Skeleton", "ScrollArea", "Empty"], "viewport": [720, 760]}
+@fret(1)
+
+@story("app.surfaces")
+
+import "@fret-ui/app/index.fret"
+import "@fret-ui/app/themes/light.fret"
+
+state page: Int = 1
+
+export template Story {
+    col {
+        width: 100%
+        padding: 20px
+        gap: 12px
+        bg: $(surface.base)
+        Breadcrumb(items: [{ id: "projects", label: "Projects" }, { id: "atlas", label: "Atlas" }])
+        row {
+            align-items: "center"
+            gap: 8px
+            Avatar(label: "Ada Lovelace")
+            Tag(label: "Draft")
+            StatusIcon(tone: success)
+            Kbd(label: "Shift")
+        }
+        Carousel(
+            page <=> page,
+            slides: [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }],
+        )
+        FileDropzone
+        Progress(value: 0.55, label: "Importing assets")
+        Skeleton
+        ScrollArea {
+            root { height: 90px }
+            Empty(title: "No recent files")
+        }
+    }
+}

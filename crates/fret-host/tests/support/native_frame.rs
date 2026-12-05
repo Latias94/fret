@@ -57,18 +57,38 @@ fn tree_view_fixture() -> (
 ) {
     let (mut ui, app, input) = mount_controls(
         r#"
+        @fret(1)
+
+        action rename(Value)
         template Main {
-            tree_view id=outline row-height=20 on-rename=rename {
-                scroll_view id=rows scroll-axis=vertical width=120 height=60 {
-                    host_slot id=content part=content width=120 flex-direction=column
+            tree_view &outline {
+                key: "outline"
+                row-height: 20
+                on rename(request) => emit rename(request)
+                scroll_view &rows {
+                    key: "rows"
+                    scroll-axis: "vertical"
+                    width: 120px
+                    height: 60px
+                    host_slot &content @part(content) {
+                        key: "content"
+                        width: 120px
+                        flex-direction: "column"
+                    }
                 }
             }
         }
         template Row {
-            state row_key ""
-            state label ""
-            box part=item width=120 height=20 {
-                text_input id=rename part=input width=100 height=20
+            state row_key: String = ""
+            state label: String = ""
+            box @part(item) {
+                width: 120px
+                height: 20px
+                text_input &rename @part(input) {
+                    key: "rename"
+                    width: 100px
+                    height: 20px
+                }
             }
         }
         "#,
@@ -168,7 +188,7 @@ fn relayout_preserves_the_tree_view_rename_draft() {
         repeat: false,
     };
     assert!(surface_input(&mut ui, &confirm, |_| None).consumed);
-    assert!(ui.tree.drain_actions().any(|action| matches!(action,
+    assert!(ui.store.drain_actions(&mut ui.tree).into_iter().any(|action| matches!(action,
         UiAction::Trigger { action, payload: Some(payload), .. }
             if ui.store.action_interner().resolve(action) == Some("rename")
                 && payload.as_object().and_then(|fields| fields.get("label")).and_then(|value| value.as_str()) == Some("Renamed")
@@ -179,9 +199,18 @@ fn relayout_preserves_the_tree_view_rename_draft() {
 fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
     let (mut ui, mut app, mut input) = mount_controls(
         r#"
+        @fret(1)
+
         template Main {
-            toast_viewport id=toasts {
-                box part=item width=100 height=20 { text "" part=message; }
+            toast_viewport &toasts {
+                key: "toasts"
+                box @part(item) {
+                    width: 100px
+                    height: 20px
+                    text @part(message) {
+                        value: ""
+                    }
+                }
             }
         }
         "#,
@@ -602,18 +631,37 @@ fn embedded_default_frame_paints_the_retained_scrollbar_and_the_host_overlay() {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = parse_blueprint(
-        r##"
+        r#"
+        @fret(1)
+
         template Main {
-            scroll_bar id=area width=120 height=100 visibility=always min-thumb-length=48 {
-                scroll_view part=viewport width=120 height=100 focusable=#false scroll-axis=vertical {
-                    box width=120 height=400 flex-shrink=0
+            scroll_bar &area {
+                width: 120px
+                height: 100px
+                visibility: "always"
+                min-thumb-length: 48
+                scroll_view @part(viewport) {
+                    width: 120px
+                    height: 100px
+                    focusable: false
+                    scroll-axis: "vertical"
+                    box {
+                        width: 120px
+                        height: 400px
+                        flex-shrink: 0
+                    }
                 }
-                box part=track width=7 height=100 {
-                    box part=thumb width=7 bg="#ffffff"
+                box @part(track) {
+                    width: 7px
+                    height: 100px
+                    box @part(thumb) {
+                        width: 7px
+                        bg: #ffffff
+                    }
                 }
             }
         }
-        "##,
+        "#,
     )
     .unwrap()
     .compile(CONTROL_TAGS)
@@ -758,8 +806,11 @@ fn on_demand_resize_schedules_a_frame_for_settled_layout_bindings() {
     let mounted = mount_blueprint(
         &mut tree,
         &mut store,
-        parse_blueprint(r#"template Main { text id=size width="100vw" "{$self.width}"; }"#)
-            .unwrap(),
+        parse_blueprint(
+            r#"@fret(1)
+template Main { text &size { key: "size"; width: 100vw; value: $(self.width) } }"#,
+        )
+        .unwrap(),
         "Main",
         None,
     )
@@ -833,10 +884,19 @@ fn property_row_aligns_a_mixed_font_label_and_numeric_editor() {
             &mut store,
             parse_blueprint(
                 r#"
+    @fret(1)
+
     template PropertyRow {
-        box flex-direction=row {
-            text "Samples" id=label
-            text_input id=field value="16"
+        box {
+            flex-direction: "row"
+            text &label {
+                key: "label"
+                value: "Samples"
+            }
+            text_input &field {
+                key: "field"
+                value: "16"
+            }
         }
     }
     "#,
@@ -1699,14 +1759,22 @@ fn devtools_pick_is_clickable_above_a_modal() {
         bounds.x + bounds.width / 2.0,
         bounds.y + bounds.height / 2.0,
     ];
+    let mut clipboard = ClipboardService::default();
     for phase in [
         PointerPhase::Down(PointerButton::Primary),
         PointerPhase::Up(PointerButton::Primary),
     ] {
         let event = phase.at(PointerId::Mouse, point);
-        let response = surface_input(&mut ui, &event, |_| None);
-        ui.inspector_actions(SURFACE, &mut app, Some(&event), &response)
-            .unwrap();
+        let mut response = surface_input(&mut ui, &event, |_| None);
+        drain_actions(
+            &mut app,
+            &mut clipboard,
+            (crate::HostWindowId::PRIMARY, SURFACE),
+            &mut ui,
+            Some(&event),
+            &mut response,
+            &mut text,
+        );
     }
     let select = PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, [1.0, 1.0]);
     assert!(

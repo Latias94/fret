@@ -1,6 +1,6 @@
 use fret_base::UiSurfaceRuntime;
 use fret_core::{
-    InputEvent, InputResponse, NodeId, PseudoState, UiTree, UiValue, layout::Length,
+    InputEvent, InputResponse, NodeId, PathId, PseudoState, UiTree, UiValue, layout::Length,
     semantics::SemanticActionRequest, text::TextVerticalAlign,
 };
 use fret_data::{
@@ -34,6 +34,7 @@ pub(super) struct GalleryCollections {
     table_node: Option<NodeId>,
     grid_node: Option<NodeId>,
     table_window: Option<TableWindow>,
+    page_path: Option<PathId>,
     page: usize,
     bound_page: Option<usize>,
     grid_seeded: bool,
@@ -85,11 +86,6 @@ impl GalleryCollections {
         self.input
     }
 
-    pub(super) fn page(&mut self, page: usize) {
-        self.dirty |= self.page != page;
-        self.page = page;
-    }
-
     pub(super) fn apply_delta(
         &mut self,
         tree: &mut UiTree,
@@ -119,12 +115,15 @@ impl GalleryCollections {
         }
         for &node in delta.spawned.iter().chain(&delta.props_changed) {
             match (mount.tag(node), tree.key(node)) {
-                (Some(tag), Some("data-table-viewport")) if tag == DATA_TABLE_TAG.tag => {
+                (_, Some("collections_page")) => {
+                    self.page_path = mount.module_local_path(store, node, "export_page");
+                }
+                (Some(tag), Some("data_table_viewport")) if tag == DATA_TABLE_TAG.tag => {
                     self.table_node = Some(node);
                     self.layout_pending = true;
                     self.dirty = true;
                 }
-                (Some(tag), Some("data-grid-viewport")) if tag == DATA_GRID_TAG.tag => {
+                (Some(tag), Some("data_grid_viewport")) if tag == DATA_GRID_TAG.tag => {
                     self.grid_node = Some(node);
                     self.layout_pending = true;
                     self.dirty = true;
@@ -153,6 +152,14 @@ impl GalleryCollections {
         else {
             return Ok(());
         };
+        let page = usize::from(
+            self.page_path
+                .and_then(|path| runtime.frame.store.get(path))
+                .and_then(UiValue::as_i64)
+                == Some(2),
+        );
+        self.dirty |= self.page != page;
+        self.page = page;
         let tree = &mut *runtime.frame.tree;
         let rtl = tree.root_direction() == fret_core::layout::Direction::Rtl;
         let palette = Palette::read(runtime.frame.store, mount);

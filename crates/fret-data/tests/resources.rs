@@ -17,13 +17,27 @@ use fret_render::{Color, DrawCmd, DrawList, TextureId};
 fn texture_uri_literals_use_the_tag_schema() {
     let document = parse_blueprint(
         r#"
-        style ".thumbnail" { texture "asset://sprites/hero.png"; }
-        style "box.thumbnail" { texture "asset://sprites/hero.png"; }
+        @fret(1)
+
+        style (.thumbnail) {
+            texture: "asset://sprites/hero.png"
+        }
+        style (box.thumbnail) {
+            texture: "asset://sprites/hero.png"
+        }
         template Main {
-            sprite texture="asset://sprites/hero.png"
-            nine_slice texture="ninepatch://ui/panel.png"
-            viewport atlas="rt://view"
-            box texture="asset://sprites/hero.png"
+            sprite {
+                texture: "asset://sprites/hero.png"
+            }
+            nine_slice {
+                texture: "ninepatch://ui/panel.png"
+            }
+            viewport {
+                atlas: "rt://view"
+            }
+            box {
+                texture: "asset://sprites/hero.png"
+            }
         }
         "#,
     )
@@ -51,15 +65,27 @@ fn texture_uri_literals_use_the_tag_schema() {
     ));
     assert!(matches!(
         document.declarations[1].children[0].arg(0).unwrap().value,
-        PropExpr::Literal(_)
+        PropExpr::Asset(_)
     ));
 }
 
 #[test]
 fn general_asset_properties_used_by_bindgen_still_enter_the_manifest() {
-    let document =
-        parse_blueprint(r#"template Main { box font="a" font-src="b" image="c" src="d"; }"#)
-            .unwrap();
+    let document = parse_blueprint(
+        r#"
+@fret(1)
+
+template Main {
+    box {
+        font: "a"
+        font-src: "b"
+        image: "c"
+        src: "d"
+    }
+}
+"#,
+    )
+    .unwrap();
     let assets = document.extract_manifest().unwrap().assets;
     for name in ["a", "b", "c", "d"] {
         assert!(assets.iter().any(|asset| asset.name == name), "{name}");
@@ -80,16 +106,19 @@ fn scheme_paths_are_canonical_and_stay_within_their_root() {
         "plugin+media.v2-1://ui/sprites/hero.png"
     );
     assert_eq!(
-        base.resolve(&AssetRef::new("@kit/hero.png").unwrap())
+        base.resolve(&AssetRef::new("@kit/assets/hero.png").unwrap())
             .unwrap()
             .as_str(),
-        "@kit/hero.png"
+        "@kit/assets/hero.png"
     );
     assert!(
         base.resolve(&AssetRef::new("../../hero.png").unwrap())
             .is_err()
     );
-    assert_eq!(AssetUri::new("@kit/hero.png").unwrap().scheme_path(), None);
+    assert_eq!(
+        AssetUri::new("@kit/assets/hero.png").unwrap().scheme_path(),
+        None
+    );
     let scope = AssetUri::new("rt://preview").unwrap();
     assert_eq!(scope.scheme_path(), Some("preview"));
     assert_eq!(
@@ -205,16 +234,21 @@ fn sandbox_authorizes_each_canonical_source_and_texture_through_imports() {
     for (uri, bytes) in [
         (
             entry.as_str(),
-            &br#"import "asset://ui/views/./library.fret" as=views
-template Main { use "views::Card"; }"#[..],
+            &br#"@fret(1)
+import "asset://ui/views/./library.fret" as views
+template Main { views::Card() }"#[..],
         ),
-        (library, &br#"import "card.fret""#[..]),
+        (library, &br#"@fret(1)
+import "card.fret" as cards
+export template Card { cards::Card() }"#[..]),
         (
             card,
-            &br#"import "plugin+media.v2-1://kit/card/./overlay.fret"
-export template Card { sprite texture="../sprites/hero.png" fallback-texture="rt://fallback"; }"#[..],
+            &br#"@fret(1)
+import "plugin+media.v2-1://kit/card/./overlay.fret"
+export template Card { sprite { texture: "../sprites/hero.png"; fallback-texture: "rt://fallback" } }"#[..],
         ),
-        (overlay, &br#"style sprite { width 20; }"#[..]),
+        (overlay, &br#"@fret(1)
+export style (sprite) { width: 20px }"#[..]),
     ] {
         provider
             .assets
@@ -257,7 +291,7 @@ export template Card { sprite texture="../sprites/hero.png" fallback-texture="rt
             &policy,
         )
         .unwrap_err();
-    assert_eq!(errors[0].kind, ValidationKind::Asset);
+    assert_eq!(errors[0].kind, ValidationKind::Asset, "{errors:?}");
     assert!(errors[0].message.contains(fallback));
     assert!(tree.is_empty());
     policy.allow_scheme("rt");
@@ -276,8 +310,11 @@ export template Card { sprite texture="../sprites/hero.png" fallback-texture="rt
 #[test]
 fn a_sandboxed_patch_cannot_add_scheme_permissions() {
     let mut draft = BlueprintDraft::new(
-        parse_blueprint(r#"template Main { sprite id=icon texture="asset://ui/icon.png"; }"#)
-            .unwrap(),
+        parse_blueprint(
+            r#"@fret(1)
+template Main { sprite { key: "icon"; texture: "asset://ui/icon.png" } }"#,
+        )
+        .unwrap(),
     );
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -288,8 +325,11 @@ fn a_sandboxed_patch_cannot_add_scheme_permissions() {
         .mount(&mut tree, &mut store, "Main", Some(mount_id), &policy)
         .unwrap();
     let id = tree.children(mounted.root())[0];
-    let replacement =
-        parse_blueprint(r#"template Main { sprite texture="rt://preview"; }"#).unwrap();
+    let replacement = parse_blueprint(
+        r#"@fret(1)
+template Main { sprite { texture: "rt://preview" } }"#,
+    )
+    .unwrap();
     policy.allow_scheme("rt");
     let errors = draft
         .apply(
@@ -314,10 +354,25 @@ fn a_sandboxed_patch_cannot_add_scheme_permissions() {
 fn sprite_and_viewport_paint_loading_ready_and_error_without_unresolved_handles() {
     let document = parse_blueprint(
         r#"
-        style ".preview" { fallback-texture "asset://sprites/fallback.png"; fallback-color "{placeholder}"; }
+        @fret(1)
+
+        style (.preview) {
+            fallback-texture: "asset://sprites/fallback.png"
+            fallback-color: placeholder
+        }
         template Main {
-            sprite class=preview width=20 height=20 texture="asset://sprites/hero.png"
-            viewport class=preview width=20 height=20 texture="asset://sprites/hero.png"
+            sprite {
+                class: "preview"
+                width: 20px
+                height: 20px
+                texture: "asset://sprites/hero.png"
+            }
+            viewport {
+                class: "preview"
+                width: 20px
+                height: 20px
+                texture: "asset://sprites/hero.png"
+            }
         }
         "#,
     )
@@ -444,9 +499,19 @@ fn sprite_and_viewport_paint_loading_ready_and_error_without_unresolved_handles(
         &mut mounted,
         parse_blueprint(
             r#"
+            @fret(1)
+
             template Main {
-                sprite width=20 height=20 texture="asset://sprites/hero.png"
-                viewport width=20 height=20 texture="asset://sprites/hero.png"
+                sprite {
+                    width: 20px
+                    height: 20px
+                    texture: "asset://sprites/hero.png"
+                }
+                viewport {
+                    width: 20px
+                    height: 20px
+                    texture: "asset://sprites/hero.png"
+                }
             }
             "#,
         )
@@ -463,9 +528,17 @@ fn sprite_and_viewport_paint_loading_ready_and_error_without_unresolved_handles(
 #[test]
 fn cascade_and_reload_distinguish_declared_resources_from_direct_bindings() {
     let source = r#"
-        style "sprite" { texture "{host.texture}"; }
-        style "sprite:hover" { texture "asset://hero"; }
-        template Main { sprite id=thumbnail; }
+        @fret(1)
+
+        style (sprite) {
+            texture: host.texture
+        }
+        style (sprite:hover) {
+            texture: "asset://hero"
+        }
+        template Main {
+            sprite { key: "thumbnail" }
+        }
     "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -520,7 +593,11 @@ fn cascade_and_reload_distinguish_declared_resources_from_direct_bindings() {
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint(r#"template Main { sprite id=thumbnail texture="rt://next"; }"#).unwrap(),
+        parse_blueprint(
+            r#"@fret(1)
+template Main { sprite { key: "thumbnail"; texture: "rt://next" } }"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(tree.children(mounted.root()), [id]);

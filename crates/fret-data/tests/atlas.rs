@@ -123,7 +123,7 @@ fn sprites_iterate_by_name_across_pages() {
 
 #[test]
 fn trimmed_rotated_sprite_round_trips_with_draw_placement_and_three_slice() {
-    let descriptor = AssetUri::new("@hud/atlases/ui.json").unwrap();
+    let descriptor = AssetUri::new("@game/hud/atlases/ui.json").unwrap();
     let map = ResourceMap::from_tex_packer(
         &descriptor,
         br#"{
@@ -135,7 +135,7 @@ fn trimmed_rotated_sprite_round_trips_with_draw_placement_and_three_slice() {
         }"#,
     )
     .unwrap();
-    assert_eq!(map.pages()[0].image.as_str(), "@hud/images/panel.png");
+    assert_eq!(map.pages()[0].image.as_str(), "@game/hud/images/panel.png");
     let panel = map.sprite("panel").unwrap();
     assert_eq!(panel.source_size, [16, 16]);
     assert_eq!(panel.trim_offset, [2, 4]);

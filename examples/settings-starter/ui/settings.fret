@@ -1,28 +1,55 @@
-extern "settings.show_details" bool
+@fret(1)
 
-style ".details-switch" {
-    bg "#32465b"
-    radius 8
+extern settings_show_details: Bool = "settings.show_details"
+style (.details-switch) {
+    bg: #32465b
+    radius: 8
 }
-style ".details-switch:checked" {
-    bg "#245d51"
+style (.details-switch:checked) {
+    bg: #245d51
 }
-style ".details-switch:focus-visible" {
-    ring-color "#a1d4ff"
-    ring-width 2
-    ring-offset 2
+style (.details-switch:focus-visible) {
+    ring-color: #a1d4ff
+    ring-width: 2
+    ring-offset: 2
 }
-
 template Settings {
-    box id=settings-page width="100%" height="100%" padding=28 gap=14 flex-direction=column bg="#151f2c" {
-        text "Settings" id=settings-heading height=38 font-size=26 color="#f2f6fa"
-        switch id=details bind:value="{settings.show_details}" {
-            box id=details-toggle part=trigger class=details-switch width=248 height=44 padding=12 \
-                aria-label="Show connection details" {
-                text "Show connection details" font-size=15 color="#f2f6fa" pointer-filter=ignore-tree
+    col &settings_page {
+        width: 100%
+        height: 100%
+        padding: 28px
+        gap: 14px
+        bg: #151f2c
+        text &settings_heading {
+            key: "settings-heading"
+            value: "Settings"
+            height: 38px
+            font-size: 26px
+            color: #f2f6fa
+        }
+        switch &details {
+            value <=> settings_show_details
+            box &details_toggle @part(trigger) {
+                key: "details-toggle"
+                class: "details-switch"
+                width: 248px
+                height: 44px
+                padding: 12px
+                aria-label: "Show connection details"
+                text {
+                    value: "Show connection details"
+                    font-size: 15px
+                    color: #f2f6fa
+                    pointer-filter: "ignore-tree"
+                }
             }
         }
-        text id=details-status text="{settings.show_details == true ? 'Connection: online' : 'Connection details are hidden'}" \
-            height=24 font-size=15 color="#becbd9"
+        text &details_status {
+            key: "details-status"
+            value: settings_show_details == true ? "Connection: online" : "Connection details are hidden"
+            height: 24px
+            font-size: 15px
+            color: #becbd9
+        }
     }
 }

@@ -128,10 +128,19 @@ fn sticky_headers_use_one_valid_item_per_band_even_at_the_partial_tail() {
 fn templated_slots_reject_invalid_rebinds_and_keep_fixed_state_paths() {
     let module = parse_blueprint(
         r#"
+        @fret(1)
+
         template Row {
-            state title: string = "empty"
-            state checked #false
-            box { text "{title}"; text_input bind:value="{title}"; }
+            state title: String = "empty"
+            state checked: Bool = false
+            box {
+                text {
+                    value: title
+                }
+                text_input {
+                    value <=> title
+                }
+            }
         }
     "#,
     )
@@ -242,7 +251,8 @@ fn pooled_list_focus_resolves_only_the_requested_key_and_pins_its_editor() {
             &mut tree,
             &mut store,
             parse_blueprint(
-                "template Spool { listbox id=list { host_slot id=rows part=content; } }",
+                r#"@fret(1)
+template Spool { listbox &list { key: "list"; host_slot &rows @part(content) { key: "rows" } } }"#,
             )
             .unwrap(),
             "Spool",
@@ -254,9 +264,15 @@ fn pooled_list_focus_resolves_only_the_requested_key_and_pins_its_editor() {
     let id = runtime.control(owner).unwrap();
     let module = parse_blueprint(
         r#"
+        @fret(1)
+
         template Row {
-            state title ""
-            box { text_input id=editor bind:value="{title}"; }
+            state title: String = ""
+            box {
+                text_input &editor { key: "editor";
+                    value <=> title
+                }
+            }
         }
     "#,
     )
@@ -409,7 +425,8 @@ fn pooled_list_pins_active_controller_edits_and_captured_descendants() {
             &mut tree,
             &mut store,
             parse_blueprint(
-                "template Main { listbox id=list { host_slot id=rows part=content; }; }",
+                r#"@fret(1)
+template Main { listbox &list { key: "list"; host_slot &rows @part(content) { key: "rows" } } }"#,
             )
             .unwrap(),
             "Main",
@@ -422,12 +439,15 @@ fn pooled_list_pins_active_controller_edits_and_captured_descendants() {
         .unwrap();
     let row = parse_blueprint(
         r#"
+        @fret(1)
+
         template Row {
-            slider id=slider default-value=10 {
-                box part=track
-                box id=thumb part=thumb
+            slider &slider { key: "slider";
+                default-value: 10
+                box @part(track)
+                box &thumb @part(thumb) { key: "thumb" }
             }
-            box id=gesture
+            box &gesture { key: "gesture" }
         }
         "#,
     )
@@ -513,12 +533,23 @@ fn pooled_select_retires_pending_focus_when_the_popup_closes() {
             &mut tree,
             &mut store,
             parse_blueprint(
-                "template Picker {
-                    select id=picker width=180 {
-                        box id=opener part=trigger width=100 height=30
-                        host_slot id=rows part=content width=100
+                r#"
+                    @fret(1)
+
+                    template Picker {
+                        select &picker { key: "picker";
+                            width: 180px
+                            box &opener @part(trigger) { key: "opener";
+                                width: 100px
+                                height: 30px
+                            }
+                            host_slot &rows @part(content) {
+                                key: "rows"
+                                width: 100px
+                            }
+                        }
                     }
-                }",
+                    "#,
             )
             .unwrap(),
             "Picker",
@@ -530,10 +561,13 @@ fn pooled_select_retires_pending_focus_when_the_popup_closes() {
     let id = runtime
         .control(tree.find_by_key(surface, "picker").unwrap())
         .unwrap();
-    let template = parse_blueprint("template Row { box height=24; }")
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let template = parse_blueprint(
+        r#"@fret(1)
+template Row { box { height: 24px } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut pool = VirtualRowPool::new(template, "Row", 1, std::iter::empty::<&str>());
     assert!(
         runtime.set_collection_items(
@@ -596,10 +630,23 @@ fn pooled_select_retires_pending_focus_when_the_popup_closes() {
 fn template_slots_fill_the_list_axis_and_keep_authored_main_sizes() {
     use fret_core::layout::{FlexDirection, LayoutPass, Length, ViewportMetrics};
 
-    let module = parse_blueprint("template Row { state width 20; state height 16; box width=\"{width}\" height=\"{height}\"; }")
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let module = parse_blueprint(
+        r#"
+@fret(1)
+
+template Row {
+    state width: Int = 20
+    state height: Int = 16
+    box {
+        width: width
+        height: height
+    }
+}
+"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     for (axis, expected) in [
         (FlexDirection::Column, [[100.0, 16.0], [100.0, 44.0]]),
         (FlexDirection::RowReverse, [[20.0, 80.0], [44.0, 80.0]]),

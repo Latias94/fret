@@ -1,61 +1,117 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "components" {
-    style ".app-checkbox-group" { min-width 0; flex-direction column; align-items start; gap $space.xs; }
-    style ".app-checkbox-group-items" { min-width 0; flex-direction column; align-items start; gap $space.xs; }
-    style ".app-checkbox-group-item" {
-        min-width 0
-        min-height $control.row-height
-        align-items center
-        gap $space.sm
-        padding-start $space.sm
-        padding-end $space.sm
-        bg $surface.input
-        border-width 1
-        border-color $border.strong
-        radius $radius.sm
-        cursor pointer
-        transition bg "80ms" ease-out
-    }
-    style ".app-checkbox-group-item:hover:not(:disabled)" { bg $surface.hover; }
-    style ".app-checkbox-group-item:active:not(:disabled)" { bg $surface.pressed; transition bg "0ms" linear; }
-    style ".app-checkbox-group-item:checked" { bg $accent.primary; border-color $accent.primary; }
-    style ".app-checkbox-group-item:checked:hover:not(:disabled)" { bg $accent.hover; }
-    style ".app-checkbox-group-item:checked:active:not(:disabled)" { bg $accent.active; }
-    style ".app-checkbox-group-item:indeterminate" { bg $accent.subtle; border-style dashed; }
-    style ".app-checkbox-group-item:focus-visible" { ring-width 2; ring-offset 1; ring-color $border.focus; }
-    style ".app-checkbox-group-item:disabled" { bg $surface.elevated; border-color $border.default; cursor auto; }
-    style ".app-checkbox-group-label" {
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-sm
-        font-weight 500
-        vertical-align center
-        text-box-trim "cap-alphabetic"
-        text-overflow ellipsis
-        wrap #false
-    }
-    style ".app-checkbox-group-label:checked" { color $text.on-accent; }
-    style ".app-checkbox-group-label:disabled" { color $text.disabled; }
+import "select.fret"
+style (.app-checkbox-group) {
+    min-width: 0px
+    flex-direction: "column"
+    align-items: "start"
+    gap: $(space.xs)
 }
-
+style (.app-checkbox-group-items) {
+    min-width: 0px
+    flex-direction: "column"
+    align-items: "start"
+    gap: $(space.xs)
+}
+style (.app-checkbox-group-item) {
+    min-width: 0px
+    min-height: $(control.row-height)
+    align-items: "center"
+    gap: $(space.sm)
+    padding-start: $(space.sm)
+    padding-end: $(space.sm)
+    bg: $(surface.input)
+    border-width: 1
+    border-color: $(border.strong)
+    radius: $(radius.sm)
+    cursor: "pointer"
+    @transition(bg, 80.0ms, "ease-out")
+}
+style (.app-checkbox-group-item:hover:not(:disabled)) {
+    bg: $(surface.hover)
+}
+style (.app-checkbox-group-item:active:not(:disabled)) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+}
+style (.app-checkbox-group-item:checked) {
+    bg: $(accent.primary)
+    border-color: $(accent.primary)
+}
+style (.app-checkbox-group-item:checked:hover:not(:disabled)) {
+    bg: $(accent.hover)
+}
+style (.app-checkbox-group-item:checked:active:not(:disabled)) {
+    bg: $(accent.active)
+}
+style (.app-checkbox-group-item:indeterminate) {
+    bg: $(accent.subtle)
+    border-style: "dashed"
+}
+style (.app-checkbox-group-item:focus-visible) {
+    ring-width: 2
+    ring-offset: 1
+    ring-color: $(border.focus)
+}
+style (.app-checkbox-group-item:disabled) {
+    bg: $(surface.elevated)
+    border-color: $(border.default)
+    cursor: "auto"
+}
+style (.app-checkbox-group-label) {
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 500
+    vertical-align: "center"
+    text-box-trim: "cap-alphabetic"
+    text-overflow: "ellipsis"
+    wrap: false
+}
+style (.app-checkbox-group-label:checked) {
+    color: $(text.on-accent)
+}
+style (.app-checkbox-group-label:disabled) {
+    color: $(text.disabled)
+}
 export template CheckboxGroup {
-    param items: list
-    param selected required=#true
-    param label "Options"
-    param select_all_label ""
-    param disabled #false
-    param on_change #null
-
-    checkbox_group id=checkbox-group part=root class=app-checkbox-group aria-label="{label}" bind:value="{selected}" \
-        on-change="{on_change}" disabled="{disabled}" when="{(len(items) ?? 0) > 0}" ...rest {
-        text id=checkbox-group-all part=trigger class="app-checkbox-group-item app-checkbox-group-label" \
-            value="{select_all_label}" when="{select_all_label != ''}"
-        box id=checkbox-group-items class=app-checkbox-group-items {
-            for id=checkbox-items item=item in="{items}" key=id {
-                text id=checkbox-group-item part=item class="app-checkbox-group-item app-checkbox-group-label" \
-                    item-key="{item.id}" value="{item.label}" disabled="{item.disabled == true}"
+    param items: List<ChoiceItem>
+    param inout selected: List<RowKey>
+    param label: String = "Options"
+    param select_all_label: String = ""
+    param disabled: Bool = false
+    event change(List<RowKey>)
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    if ((len(items) ?? 0) > 0) {
+        checkbox_group &checkbox_group @part(root) ...root {
+            key: "checkbox_group"
+            class: "app-checkbox-group"
+            aria-label: label
+            value <=>? selected
+            on change(value) => emit self::change(value ?? [])
+            disabled: disabled
+            if (select_all_label != "") {
+                text &checkbox_group_all @part(trigger) {
+                    key: "checkbox_group_all"
+                    class: "app-checkbox-group-item app-checkbox-group-label"
+                    value: select_all_label
+                }
             }
+            box &checkbox_group_items {
+                class: "app-checkbox-group-items"
+                for item in (items) key (item.id) {
+                    text &checkbox_group_item @part(item) {
+                        class: "app-checkbox-group-item app-checkbox-group-label"
+                        item-key: item.id
+                        value: item.label
+                        disabled: item.disabled == true
+                    }
+                }
+            }
+        }
+    } else {
+        box ...root {
+            display: "none"
         }
     }
 }

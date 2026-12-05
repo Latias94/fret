@@ -1,0 +1,57 @@
+// fret-story {"schema": 1, "id": "studio.tools", "title": "Studio commands and chrome", "symbols": ["MenuBar", "Breadcrumb", "IconButton", "ToggleButton", "CommandPalette", "ContextMenu", "Submenu", "SplitPanel", "CanvasEditors", "DevTools", "DevToolsElement", "LogRow"], "viewport": [720, 760]}
+@fret(1)
+
+@story("studio.tools")
+
+import "@fret-ui/studio/index.fret"
+import "@fret-ui/studio/components/devtools.fret"
+import "@fret-ui/studio/themes/dark.fret"
+import "@fret-ui/icons/index.fret" as icons
+
+state palette_open: Bool = false
+state query: String = ""
+state commands: List<CommandItem> = [
+    { id: "save", label: "Save scene" },
+    { id: "export", label: "Export" },
+]
+
+export template Story {
+    col {
+        width: 100%
+        padding: 16px
+        gap: 10px
+        bg: $(surface.frame)
+        MenuBar(menus: [{ id: "file", label: "File", items: [{ id: "save", label: "Save scene" }, { id: "export", label: "Export" }] }])
+        Breadcrumb(items: [{ id: "assets", label: "Assets" }, { id: "models", label: "Models" }])
+        box {
+            gap: 8px
+            IconButton(label: "Save", icon: $(icons::icon.pin))
+            ToggleButton(label: "Snap", icon: $(icons::icon.pin), checked: true)
+        }
+        CommandPalette(
+            open <=> palette_open,
+            query <=> query,
+            commands: commands,
+        )
+        ContextMenu(items: [{ id: "save", label: "Save scene" }, { id: "export", label: "Export" }]) {
+            slot trigger {
+                text("Asset actions")
+            }
+            slot items {
+                Submenu(item: { id: "view", label: "View", items: [{ id: "zoom", label: "Zoom" }] })
+            }
+        }
+        SplitPanel {
+            root { height: 120px }
+            slot first {
+                CanvasEditors
+            }
+            slot second {
+                text("Preview")
+            }
+        }
+        DevTools
+        DevToolsElement
+        LogRow(entry: { level: "info", message: "Scene loaded", time: "00:00" })
+    }
+}

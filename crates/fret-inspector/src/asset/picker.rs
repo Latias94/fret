@@ -13,7 +13,7 @@ use fret_core::{
 };
 use fret_data::{
     BlueprintError, DataStore, FieldKind, PathOrigin, UiValue, ValueKind,
-    patch::{CustomPropSpec, CustomTagSpec, MountedBlueprint},
+    patch::{CustomPropSpec, CustomTagSpec, EventRoute, MountedBlueprint},
     reflect::SmolStr,
     schema::{ControlPortSpec, PartSpec, PortKind},
     store::{BindingExpr, StoreId},
@@ -41,16 +41,16 @@ const CONTENT: PartId = PartId("content");
 ///   `reference`, `label`, `status` (`empty`, `resolved`, `missing`, or `incompatible`),
 ///   `can_clear`, and `options`. Options expose `id`, `name`, `asset_type`, `reference`, and
 ///   `label` (a search label containing name, type, and reference).
-/// - `search` is a base `combobox` with `value=""` and `on-change` set to the configured pick
-///   action. Its `content` can render keyed `option` parts from `model.options`, using `id` as
-///   `item-key` and `label` as their semantic label.
+/// - `search` is a base `combobox` with `value=""` and a change handler that emits the
+///   configured pick action with the selected ID. Its `content` can render keyed `option`
+///   parts from `model.options`, using `id` as `item-key` and `label` as their semantic label.
 /// - `results` is a base `tree_view` with a local value port and a vertical viewport around its
 ///   `content` host slot. The caller supplies its [`TreeViewSkin`]. Click selects; Shift extends;
 ///   Control or Command toggles. Drag from blank space to select intersecting visible rows.
 ///   Enter or an accessibility activation proposes one reference assignment.
-/// - Optional `clear` is a button with `on-click` set to the configured clear action. Optional
-///   `drop-target` receives compatible asset links. Authored IDs, labels, style and layout are
-///   owned by the skin.
+/// - Optional `clear` is a button with a click handler that emits the configured clear action.
+///   Optional `drop-target` receives compatible asset links. Authored IDs, labels, style and
+///   layout are owned by the skin.
 pub const ASSET_PICKER_TAG: CustomTagSpec = CustomTagSpec::new(
     "asset_picker",
     &[CustomPropSpec {
@@ -290,8 +290,13 @@ impl AssetPicker {
         let search = runtime.control(parts.search).filter(|&id| {
             runtime.state(id).is_some_and(|state| {
                 state.spec().kind == ControlKind::Combobox
-                    && matches!(state.port(), ValuePort::Controlled { request: Some(request), .. }
-                        if store.action_interner().resolve(*request) == Some(config.pick_action.as_str()))
+                    && match state.port() {
+                        ValuePort::Controlled { request: Some(request), .. } => {
+                            store.action_interner().resolve(*request) == Some(config.pick_action.as_str())
+                        }
+                        ValuePort::AuthoredControlled { request: "change", .. } => true,
+                        _ => false,
+                    }
             })
         }).ok_or(AssetPickerError::Part { part: SEARCH, requirement: "must be a combobox with a controlled value and the configured pick action" })?;
         let popup = runtime
@@ -302,10 +307,10 @@ impl AssetPicker {
                 requirement: "must have a content part",
             })?;
         if let Some(clear) = parts.clear
-            && mount
-                .event_action(clear, &EventKind::Click)
-                .and_then(|action| store.action_interner().resolve(action))
-                != Some(config.clear_action.as_str())
+            && !matches!(
+                mount.event_route(tree, clear, &EventKind::Click),
+                Some(EventRoute::Authored(_))
+            )
         {
             return Err(AssetPickerError::Part {
                 part: CLEAR,
@@ -747,7 +752,7 @@ impl PickerModel {
                         ("reference".into(), info.reference.as_str().into()),
                         (
                             "label".into(),
-                            format!("{} · {} · {}", info.name, info.asset_type, info.reference)
+                            format!("{} - {} - {}", info.name, info.asset_type, info.reference)
                                 .into(),
                         ),
                     ]

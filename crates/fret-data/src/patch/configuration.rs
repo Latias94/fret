@@ -6,14 +6,14 @@ use fret_core::behaviors::{
 };
 use fret_core::input::{DragEffect, DragKindId, DragPayload, DragPreview, DropTarget, DropZones};
 use fret_core::layout::Length;
-use fret_core::{ActionId, EventKind, NodeId, NodeKind, TextureResource, UiTree};
+use fret_core::{ActionId, NodeId, NodeKind, TextureResource, UiTree};
 use fret_render::Color;
 use smol_str::SmolStr;
 
 use super::reconcile::ActiveProps;
 use super::semantics::LinkIndex;
 use super::style::find_prop;
-use super::{CompiledModule, EventActions, MountedNode, Property};
+use super::{CompiledModule, MountedNode};
 use crate::asset::{texture_id, texture_resolution};
 use crate::blueprint::{SourceSpan, SpanCheck, invalid};
 use crate::sandbox::Checked;
@@ -85,50 +85,6 @@ fn resource_color(value: &UiValue) -> Option<Color> {
     }
 }
 
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct EventConfig {
-    pub(super) actions: EventActions,
-    pub(super) confirmation: bool,
-    pub(super) argument: Option<UiValue>,
-    pub(super) invalid_argument: bool,
-}
-
-impl EventConfig {
-    pub(super) fn read(
-        program: &CompiledModule,
-        store: &mut DataStore,
-        props: &[Property],
-        limit: Option<usize>,
-        strict: bool,
-    ) -> Checked<Self> {
-        let mut config = Self::default();
-        for Property(name, value, span) in props {
-            if !event_property(name) {
-                continue;
-            }
-            if let Some(event) = name.strip_prefix("on-") {
-                let value = value.evaluate(store, limit);
-                let event = EventKind::named(event);
-                config.actions.retain(|(old, _)| *old != event);
-                match program.resolve_action(store, &value, span.unwrap_or_default()) {
-                    Ok(Some((id, required))) => {
-                        config.actions.push((event, id));
-                        config.confirmation |= required;
-                    }
-                    Err(error) if strict => return Err(error),
-                    _ => {}
-                }
-            } else {
-                match value.try_evaluate(store, limit) {
-                    Ok(value) => config.argument = Some(value),
-                    Err(_) => config.invalid_argument = true,
-                }
-            }
-        }
-        Ok(config)
-    }
-}
-
 impl CompiledModule {
     pub(super) fn resolve_action(
         &self,
@@ -158,10 +114,6 @@ impl CompiledModule {
         };
         Ok(Some((action, confirmation)))
     }
-}
-
-pub(super) fn event_property(name: &str) -> bool {
-    name == "arg" || name.starts_with("on-")
 }
 
 pub(super) fn drag_property(name: &str) -> bool {
@@ -269,6 +221,13 @@ impl DragConfig {
         }
     }
 
+    pub(super) fn renew_source(&self, tree: &mut UiTree, id: NodeId, owner: Weak<()>) {
+        if self.source.is_some() {
+            tree.set_owned_drag_source(id, self.source.clone(), owner);
+            let _ = tree.set_drag_preview(id, self.preview.map(DragPreview::subtree));
+        }
+    }
+
     pub(super) fn apply(&self, tree: &mut UiTree, id: NodeId, previous: &Self, owner: Weak<()>) {
         if self.source != previous.source {
             tree.set_owned_drag_source(id, self.source.clone(), owner.clone());
@@ -323,7 +282,11 @@ pub(super) fn focus_link(name: &str) -> bool {
 }
 
 pub(super) fn focus_property(name: &str) -> bool {
-    focus_link(name) || matches!(name, "focus-scope" | "nav-trap" | "trap-pointer")
+    focus_link(name)
+        || matches!(
+            name,
+            "focus-scope" | "nav-trap" | "trap-pointer" | "@focus-unavailable"
+        )
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -387,6 +350,7 @@ impl FocusConfig {
     ) -> Self {
         let prop = |name| find_prop(values, name);
         let scope = tree.navigation_scope(id);
+        let block_unavailable = prop("@focus-unavailable").and_then(UiValue::as_bool) == Some(true);
         let resolve = |name| {
             let value = prop(name);
             match value.and_then(UiValue::as_str) {
@@ -397,7 +361,23 @@ impl FocusConfig {
                             tree.is_in_navigation_scope(target, scope)
                         })
                     })
-                    .map_or(NavTarget::Auto, NavTarget::Node),
+                    .map_or_else(
+                        || {
+                            if value.is_some()
+                                && value.and_then(UiValue::as_str) != Some("auto")
+                                && block_unavailable
+                            {
+                                NavTarget::Block
+                            } else {
+                                NavTarget::Auto
+                            }
+                        },
+                        if block_unavailable {
+                            NavTarget::NodeOrBlock
+                        } else {
+                            NavTarget::Node
+                        },
+                    ),
             }
         };
         let trap = match prop("nav-trap") {

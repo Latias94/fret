@@ -12,12 +12,19 @@ use cookbook::{
     fixture::{START, Scene},
 };
 
-const SOURCE: &str = r##"
-    extern key_time f64
+const SOURCE: &str = r#"
+    @fret(1)
+
+    extern key_time: Number = "key_time"
     template Timeline {
-        timeline id=track width=200 height=100 bg="#202630"
+        timeline &track {
+            key: "track"
+            width: 200px
+            height: 100px
+            bg: #202630
+        }
     }
-"##;
+"#;
 const TAG: CustomTagSpec = CustomTagSpec::new("timeline", &[]);
 const PRIMARY: PointerButton = PointerButton::Primary;
 

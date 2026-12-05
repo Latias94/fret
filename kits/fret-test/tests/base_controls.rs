@@ -7,21 +7,54 @@ use fret_core::{
 use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
 use fret_test::FretTester;
 
-const SOURCE: &str = r#"
-            template Main {
-                scroll_view id=scroll width=180 height=64 flex-direction=column {
-                    drag_number id=number default-value=10 step=2 width=160 height=32 flex-shrink=0 {
-                        text_input id=editor part=input aria-label="Quantity" width=96 height=32
-                        box id=handle part=handle width=48 height=32
-                    }
-                    toggle id=toggle width=60 height=32 flex-shrink=0 {
-                        box part=trigger aria-label="Enable" width=60 height=32
-                    }
-                    box width=160 height=128 flex-shrink=0
-                    host_slot id=external
-                }
+const SOURCE: &str = r#"@fret(1)
+
+template Main {
+    scroll_view &scroll {
+        key: "scroll"
+        width: 180px
+        height: 64px
+        flex-direction: "column"
+        drag_number &number {
+            key: "number"
+            default-value: 10
+            step: 2
+            wheel-adjust: true
+            width: 160px
+            height: 32px
+            flex-shrink: 0
+            text_input &editor @part(input) {
+                key: "editor"
+                aria-label: "Quantity"
+                width: 96px
+                height: 32px
             }
-            "#;
+            box &handle @part(handle) {
+                key: "handle"
+                width: 48px
+                height: 32px
+            }
+        }
+        toggle &toggle {
+            key: "toggle"
+            width: 60px
+            height: 32px
+            flex-shrink: 0
+            box @part(trigger) {
+                aria-label: "Enable"
+                width: 60px
+                height: 32px
+            }
+        }
+        box {
+            width: 160px
+            height: 128px
+            flex-shrink: 0
+        }
+        host_slot &external { key: "external" }
+    }
+}
+"#;
 
 fn mount_unpumped() -> FretTester {
     FretTester::mount_with_options(
@@ -141,10 +174,10 @@ fn replacing_a_part_before_the_first_pump_detaches_its_previous_owner() {
     let mut ui = mount_unpumped();
     let previous = node(&ui, "handle");
     let owner = ui.base.part_owner(previous).unwrap();
-    let replacement = SOURCE.replace("id=handle", "id=replacement-handle");
+    let replacement = SOURCE.replace("key: \"handle\"", "key: \"replacement_handle\"");
     ui.reload(parse_blueprint(&replacement).unwrap()).unwrap();
 
-    let handle = node(&ui, "replacement-handle");
+    let handle = node(&ui, "replacement_handle");
     assert_ne!(handle, previous);
     assert!(ui.tree.kind(previous).is_none());
     assert_eq!(ui.base.part_owner(previous), None);
@@ -208,15 +241,22 @@ fn reload_reconciles_controls_before_the_next_frame_and_preserves_mount_changes(
     let _ = ui.take_delta();
     ui.reload(
         parse_blueprint(
-            r#"
-            template Main {
-                scroll_view id=scroll {
-                    checkbox id=replacement default-value=#true {
-                        box id=check part=trigger aria-label="Enable"
-                    }
-                }
+            r#"@fret(1)
+
+template Main {
+    scroll_view &scroll {
+        key: "scroll"
+        checkbox &replacement {
+            key: "replacement"
+            default-value: true
+            box &check @part(trigger) {
+                key: "check"
+                aria-label: "Enable"
             }
-            "#,
+        }
+    }
+}
+"#,
         )
         .unwrap(),
     )

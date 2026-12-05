@@ -25,7 +25,7 @@ Provide an optional, pure-Rust, `#![forbid(unsafe_code)]` software rendering bac
 - **Layering & Safety**:
   - Depends ONLY on `fret-render` (+ `swash` for glyph/icon rasterization and lightweight pure-Rust helpers already in workspace).
   - Strictly `#![forbid(unsafe_code)]`, zero `wgpu`, zero `winit`, zero `accesskit`, zero `Instant::now()`, zero `std::fs`, 100% `wasm32-unknown-unknown` ready.
-  - Register `"fret-cpu"` in `tools/check_boundaries.py` (`ALLOWED_INTERNAL_DEPS["fret-cpu"] = {"fret-render"}`, `FORBIDDEN_EXTERNAL_DEPS` includes `wgpu`, `winit`, `accesskit`, `taffy`, `parley`, `kdl`, proc-macros).
+  - Register `"fret-cpu"` in `tools/check_boundaries.py` (`ALLOWED_INTERNAL_DEPS["fret-cpu"] = {"fret-render"}`, `FORBIDDEN_EXTERNAL_DEPS` includes `wgpu`, `winit`, `accesskit`, `taffy`, `parley`, and proc-macros).
 - **Caller-Owned Buffer API**:
   - `CpuUiRenderer` renders `DrawList` into caller-provided RGBA8 / BGRA8 pixel slices (`CpuTarget { pixels, width, height, stride, format, scale_factor }`), clipped strictly to `DamageRegion` with optional multi-band horizontal strip parallelism (behind optional `std` threads / `rayon`-free work splitting on native, single-threaded on `wasm32`).
   - Shared `CpuGlyphCache` (`swash` R8 alpha masks + RGBA color emoji + vector icons) keyed by `FontScope` + glyph metrics with bounded LRU memory cap.

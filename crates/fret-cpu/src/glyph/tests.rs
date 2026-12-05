@@ -84,6 +84,53 @@ fn fill_shadow_and_stroke_use_local_baseline_and_translation_snap() {
 }
 
 #[test]
+fn glyph_scale_animation_reuses_masks_and_keeps_resting_dpr_size() {
+    const FRAMES: u32 = 60;
+    for dpr in [1.0, 1.25, 1.5, 2.0] {
+        let mut cache = CpuGlyphCache::default();
+        let lookups = Cell::new(0);
+        let fonts = font_resolver(|_| {
+            lookups.set(lookups.get() + 1);
+            Some(source(AHEM))
+        });
+        let mut glyph = positioned(AHEM, 'A', 23, [12.0, 32.0]);
+        // DrawList glyph sizes already include the surface's DPR.
+        glyph.key.size_px_q4 = (23.25 * dpr * 16.0) as u16;
+        let render = |cache: &mut CpuGlyphCache, transform| {
+            cache
+                .glyph(SCOPE, glyph, [0.0; 2], 0.0, transform, dpr, &fonts)
+                .unwrap()
+                .unwrap()
+        };
+        let resting = render(&mut cache, Affine2d::IDENTITY);
+        let resting_key = MaskKey::Text(
+            SCOPE,
+            GlyphVariant {
+                glyph: glyph.key,
+                stroke_q4: 0,
+                subpixel_x: 0,
+                hint_mode: dpr < 2.0,
+            },
+        );
+        assert!(cache.entries.contains_key(&resting_key), "DPR {dpr}");
+
+        for frame in 0..FRAMES {
+            let zoom = 1.0 + 0.5 * frame as f32 / (FRAMES - 1) as f32;
+            let transform = Affine2d::from_cols([zoom, 0.0], [0.0, zoom], [0.0; 2]);
+            render(&mut cache, transform);
+        }
+        assert_eq!(lookups.get(), 3, "DPR {dpr}");
+        assert_eq!(cache.entries.len(), 3, "DPR {dpr}");
+        assert_eq!(
+            render(&mut cache, Affine2d::IDENTITY).bounds,
+            resting.bounds,
+            "DPR {dpr}"
+        );
+        assert_eq!(lookups.get(), 3, "return to rest at DPR {dpr}");
+    }
+}
+
+#[test]
 fn same_glyph_id_isolated_by_font_namespace_and_revision() {
     let mut cache = CpuGlyphCache::default();
     let glyph = positioned(CBDT, '😀', 32, [12.0, 40.0]);

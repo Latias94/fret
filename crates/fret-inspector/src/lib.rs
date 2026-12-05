@@ -1,7 +1,7 @@
 //! Hostless reflection inspector, color picker, and project-asset picker.
 //!
-//! Callers supply reflected targets, a transaction sink, and authored skins. Controllers publish
-//! mount-local view models and consume their own authored actions before store routing.
+//! Callers supply reflected targets, a transaction sink, and authored skins. Model-driven skins read
+//! descriptor-backed outputs and send edit requests to the controller.
 
 #![forbid(unsafe_code)]
 
@@ -9,6 +9,7 @@ pub mod asset;
 mod collections;
 pub mod color;
 mod inspector;
+mod model;
 mod skin;
 mod transaction;
 mod view;
@@ -17,6 +18,7 @@ mod widgets;
 pub use collections::{DraftId, ListEdit, MapKeyDraft};
 pub use fret_base::WriteRejection;
 pub use inspector::{ColorEditTarget, InspectorController, InspectorPin};
+pub use model::{InspectorModel, ModelInspectorParts};
 pub use skin::{InspectorAction, InspectorParts, InspectorSkinError};
 pub use transaction::{
     DocumentEdit, DocumentId, EditHistory, EditReceipt, EditValue, HistoryEntry, HistorySink,

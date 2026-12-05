@@ -6,7 +6,7 @@ use smol_str::{SmolStr, format_smolstr};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
-    TextEditConfig, TextEditState, Utf16Range,
+    SecretBaseline, TextEditConfig, TextEditState, Utf16Range,
     geometry::{Caret, EditGeometry, EditViewport},
     history::{EditKind, EditSelection, HistoryDirection},
     ime::byte_range,
@@ -30,6 +30,7 @@ impl TextEditState {
             self.history.clear();
             self.pending_ime_commit = false;
             self.restore_selection(EditSelection::at(text.len()));
+            if self.draft != text { self.content_revision = self.content_revision.saturating_add(1); }
             self.draft = text;
             self.invalidate_geometry();
         };
@@ -38,6 +39,12 @@ impl TextEditState {
             self.viewport.last_reveal = None;
         };
         pub(super) fn reset_reveal(&mut self) -> () = { self.viewport.last_reveal = None; };
+        /// Opaque, monotonically increasing revision of the actual draft content.
+        pub fn content_revision(&self) -> u64 = self.content_revision;
+        /// Records the current content for later equality checks without exporting it.
+        pub fn mark_secret_baseline(&mut self) -> () = { self.secret_baseline = Some(SecretBaseline(self.draft.clone())); };
+        /// Returns whether the current content equals the recorded baseline.
+        pub fn matches_secret_baseline(&self) -> bool = self.secret_baseline.as_ref().is_some_and(|baseline| baseline.0 == self.draft);
         pub fn draft(&self) -> &str = self.draft.as_str();
         pub fn config(&self) -> Option<TextEditConfig> = self.config;
         pub fn is_editing(&self) -> bool = self.original.is_some();
@@ -90,6 +97,7 @@ impl TextEditState {
     pub(super) fn replace(&mut self, range: Range<usize>, text: &str) {
         let caret = EditSelection::at(range.start + text.len());
         if replace_text(&mut self.draft, range, text) {
+            self.content_revision = self.content_revision.saturating_add(1);
             self.invalidate_geometry();
         }
         self.restore_selection(caret);
@@ -131,6 +139,7 @@ impl TextEditState {
         let (range, text, selection) = self.history.step(direction)?;
         let changed = replace_text(&mut self.draft, range, text);
         if changed {
+            self.content_revision = self.content_revision.saturating_add(1);
             self.invalidate_geometry();
         }
         self.restore_selection(selection);
@@ -200,6 +209,18 @@ impl TextEditState {
 }
 
 impl UiTree {
+    /// Records the masked editor's current content as its opaque baseline.
+    pub fn mark_secret_baseline(&mut self, id: NodeId) -> bool {
+        if !self.secret_text(id) {
+            return false;
+        }
+        let Some(edit) = self.text_edits.get_mut(id) else {
+            return false;
+        };
+        edit.mark_secret_baseline();
+        true
+    }
+
     /// Sets the hint painted when an input's draft is empty. Assistive technology reads the same hint.
     pub fn set_text_placeholder(&mut self, id: NodeId, hint: Option<SmolStr>) -> bool {
         let hint = hint.filter(|s| !s.is_empty());
@@ -701,8 +722,8 @@ impl UiTree {
                 {
                     edit.history.clear();
                 }
-                let submit =
-                    mods == Modifiers::default() && self.trigger(id, &EventKind::Submit, source);
+                let submit = mods.without_locks() == Modifiers::default()
+                    && self.trigger(id, &EventKind::Submit, source);
                 return handled || submit;
             }
             Backspace | Delete if edit.is_editing() => {

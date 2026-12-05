@@ -25,10 +25,10 @@ fn main() {
     fs::create_dir_all(app.join("components")).unwrap();
     fs::write(
         root.join("main.fret"),
-        r#"
+        r#"@fret(1)
         import "@fret-ui/app/themes/dark.fret"
-        import "@fret-ui/app/index.fret"
-        template Main { use Button id=button; }
+        import "@fret-ui/app/components/button.fret"
+        template Main { Button &button }
     "#,
     )
     .unwrap();
@@ -49,8 +49,12 @@ fn main() {
         }
     ));
     let file = app.join("components/button.fret");
-    let definition =
-        |text: &str| format!(r#"export template Button {{ text id=live-caption "{text}"; }}"#);
+    let definition = |text: &str| {
+        format!(
+            r#"@fret(1)
+export template Button {{ text &live_caption("{text}") }}"#
+        )
+    };
     fs::write(&file, definition("Initial")).unwrap();
     let LoadOutcome::Ready(source) = load_blueprint(&mut provider, &uri).unwrap() else {
         panic!("expected available assets");

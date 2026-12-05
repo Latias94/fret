@@ -42,7 +42,7 @@
    - Ship `PseudoLocalizer` (+35% text expansion, accented Latin glyphs, RTL mirroring) in `fret-data::i18n` for automated overflow/RTL testing.
    - Add `fret l10n` subcommand in `kits/fret-cli` to verify missing keys, unused keys, and parameter mismatches across `.fret` and `.ftl` assets.
 2. **Fuzzing (`fuzz/`)**:
-   - Add `cargo-fuzz` / libFuzzer targets for untrusted KDL v2 parsing (`parse_blueprint`), expression parsing (`parse_expr`), `PatchOp` + `SandboxPolicy` validation, and `AssetUri` / `protocol://` parsing.
+   - Add `cargo-fuzz` / libFuzzer targets for untrusted `.fret` modules (`parse_blueprint`), expression parsing (`parse_expr`), `PatchOp` + `SandboxPolicy` validation, and `AssetUri` / `protocol://` parsing.
 3. **Update Lean `tools/check_boundaries.py`**:
    - Register the exact unidirectional allowed/forbidden dependency graph for all workspace crates (`fret-render`, `fret-dock`, `fret-core`, `fret-canvas`, `fret-data`, `fret-base`, `fret-inspector`, `fret-devtools`, `fret-wgpu`, `fret-a11y`, `fret-host`).
    - Enforce strictly: hostless isolation, unidirectional layering, `<= 5` built-in `.wgsl` files, `unsafe_code = "forbid"`, zero UI proc-macros — zero arbitrary crate-count or LOC caps.

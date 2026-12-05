@@ -21,15 +21,16 @@ Apply the proposed batch to an isolated candidate. Validate its resulting
 declarations and capabilities against the mount policy, and check both the batch
 and the resolved module against their respective budgets.
 
-Commit the validated candidate as a single update to the live mount. Rejection
-returns diagnostics and preserves the prior source, retained tree, and store
-state. At runtime, isolate restricted mounts with `MountId`-scoped modality
-(preventing a sandboxed mount from hijacking host focus or Escape), per-mount
-`SandboxRenderQuota` budgets (bounding pixel flux, offscreen/blur passes, and
-glyph-atlas eviction), and a `Sensitivity::Secret` side-channel boundary (zero
-sibling layout displacement or snapshot/clipboard/atlas leakage).
-[Core Contracts](../contracts.md) defines the observable policy and validation
-rules.
+Require finite `GpuAdmissionLimits` alongside CPU and capability grants. During
+preflight reserve physical samples, isolated layers, blur and clip resources,
+including retained exits, against mount, surface and device ceilings. Selector
+bucket, predicate and subscriber limits also apply to imported styles. Exceeding
+a ceiling rejects the candidate before any live owner retires.
+
+Publish admitted tree, store and routes together. Scope modality to the restricted
+mount and recheck privacy and authority at observation and delivery. Independent
+host revocation still invalidates affected leases when a candidate fails.
+[Admission and resource limits](../fret-language-spec.md#39-admission-and-resource-limits)
 
 ## Consequences & Trade-offs
 

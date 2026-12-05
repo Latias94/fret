@@ -1,206 +1,806 @@
-tokens {
-    ink "#100c17"
-    paper "#fff2dc"
-    dim "#e3ac9a"
-    amber "#ffca59"
-    red "#f13e55"
-    edge "#793843"
+@fret(1)
+
+@tokens {
+    ink: #100c17
+    paper: #fff2dc
+    dim: #e3ac9a
+    amber: #ffca59
+    red: #f13e55
+    edge: #793843
 }
 
-action "phantom.strike"
-action "phantom.relay"
-action "phantom.wheel"
-action "phantom.pause"
-action "phantom.ultimate"
+extern readonly hp_bar: Length = "hud.hp_bar" @codec("length-text")
+extern readonly hp_label: String = "hud.hp_label"
+extern readonly sentinel_bar: Length = "hud.sentinel_bar" @codec("length-text")
+extern readonly hud_filter: Filter = "hud.filter" @codec("filter-text")
+extern readonly cooldown_label: String = "hud.cooldown_label"
+extern readonly skill_label: String = "hud.skill_label"
+extern readonly hold_bar: Length = "hud.hold_bar" @codec("logical-px")
+extern readonly dialogue: Bool = "hud.dialogue"
+extern readonly cutin: Bool = "hud.cutin"
+extern readonly paused: Bool = "hud.paused"
+extern readonly wheel: Bool = "hud.wheel"
+extern readonly frame_insets: Vec4 = "hud.frame_insets"
+extern readonly line: String = "hud.line"
+extern readonly crest_texture: Texture = "hud.crest"
+extern readonly ring_texture: Texture = "hud.ring"
+extern readonly frame_texture: Texture = "hud.frame"
+extern readonly portrait_texture: Texture = "hud.portrait"
+extern readonly mask_texture: Texture = "hud.mask"
 
-style "text" { color $paper; font-family "Noto Sans"; }
-style ".micro" {
-    font-size 11
-    font-weight 700
-    letter-spacing 2
-    height 18
-    color $dim
-    wrap #false
+action phantom_strike() = "phantom.strike"
+action phantom_relay() = "phantom.relay"
+action phantom_wheel() = "phantom.wheel"
+action phantom_pause() = "phantom.pause"
+action phantom_ultimate() = "phantom.ultimate"
+
+style (text, rich_text) {
+    color: $(paper)
+    font-family: "Noto Sans"
 }
-style ".title" {
-    font-size 57
-    font-weight 900
-    font-style "italic"
-    letter-spacing -2
-    wrap #false
-    color $paper
-    text-stroke-width 2
-    text-stroke-color "#210f1b"
-    text-shadow-offset-x 5
-    text-shadow-offset-y 6
-    text-shadow-color "#8a1734"
+style (.micro) {
+    font-size: 11px
+    font-weight: 700
+    letter-spacing: 2px
+    height: 18px
+    color: $(dim)
+    wrap: false
 }
-style ".plate" {
-    bg "#1c101d"
-    border-width 1
-    border-color $edge
-    clip-path "polygon(0% 0%, 100% 0%, 100% 78%, 94% 100%, 0% 100%)"
+style (.title) {
+    font-size: 57px
+    font-weight: 900
+    font-style: "italic"
+    letter-spacing: -2px
+    wrap: false
+    color: $(paper)
+    text-stroke-width: 2
+    text-stroke-color: #210f1b
+    text-shadow-offset-x: 5
+    text-shadow-offset-y: 6
+    text-shadow-color: #8a1734
 }
-style ".command" {
-    width 111
-    height 40
-    vertical-align "center"
-    text-align "center"
-    font-size 14
-    font-weight 700
-    color $paper
-    bg "#371b2b"
-    border-width 1
-    border-color $edge
-    clip-path "polygon(0% 0%, 100% 0%, 100% 70%, 88% 100%, 0% 100%)"
-    cue-focus "phantom/focus"
-    cue-click "phantom/select" haptic=light
+style (.plate) {
+    bg: #1c101d
+    border-width: 1
+    border-color: $(edge)
+    clip-path: polygon([0%, 0%], [100%, 0%], [100%, 78%], [94%, 100%], [0%, 100%])
 }
-style ".command:hover" { bg "#643144"; }
-style ".command:focus-visible" { bg $amber; color $ink; border-color $paper; }
-style ".command:active" { bg $red; }
-style ".charge" { width 232; height 38; bg "#74243a"; color $paper; }
-style ".charge:focus-visible" { bg $amber; color $ink; }
-style ".charge[data-state='holding']" { bg $red; color $ink; }
-style ".sector" {
-    position "absolute"
-    width 78
-    height 32
-    font-size 12
-    font-weight 700
-    vertical-align "center"
-    text-align "center"
-    color $paper
-    bg "#2b1626"
-    border-width 1
-    border-color $edge
-    clip-path "polygon(12% 0%, 100% 0%, 100% 70%, 88% 100%, 0% 100%, 0% 30%)"
+style (.command) {
+    width: 111px
+    height: 40px
+    vertical-align: "center"
+    text-align: "center"
+    font-size: 14px
+    font-weight: 700
+    color: $(paper)
+    bg: #371b2b
+    border-width: 1
+    border-color: $(edge)
+    clip-path: polygon([0%, 0%], [100%, 0%], [100%, 70%], [88%, 100%], [0%, 100%])
+    @cue(focus, "phantom/focus")
+    @cue(click, "phantom/select", haptic: "light")
 }
-style ".sector:selected" { color $ink; bg $amber; border-color $paper; }
-style ".meter" { height 5; bg "#4a2531"; }
-style ".dialogue-copy" {
-    font-size 20
-    line-height 26
-    color $paper
-    text-shadow-offset-y 2
-    text-shadow-color "#140d18"
+style (.command:hover) {
+    bg: #643144
+}
+style (.command:focus-visible) {
+    bg: $(amber)
+    color: $(ink)
+    border-color: $(paper)
+}
+style (.command:active) {
+    bg: $(red)
+}
+style (.charge) {
+    width: 232px
+    height: 38px
+    bg: #74243a
+    color: $(paper)
+}
+style (.charge:focus-visible) {
+    bg: $(amber)
+    color: $(ink)
+}
+style (.charge[data-state="holding"]) {
+    bg: $(red)
+    color: $(ink)
+}
+style (.sector) {
+    position: "absolute"
+    width: 78px
+    height: 32px
+    font-size: 12px
+    font-weight: 700
+    vertical-align: "center"
+    text-align: "center"
+    color: $(paper)
+    bg: #2b1626
+    border-width: 1
+    border-color: $(edge)
+    clip-path: polygon([12%, 0%], [100%, 0%], [100%, 70%], [88%, 100%], [0%, 100%], [0%, 30%])
+}
+style (.sector:selected) {
+    color: $(ink)
+    bg: $(amber)
+    border-color: $(paper)
+}
+style (.meter) {
+    height: 5px
+    bg: #4a2531
+}
+style (.dialogue-copy) {
+    font-size: 20px
+    line-height: 26px
+    color: $(paper)
+    text-shadow-offset-y: 2
+    text-shadow-color: #140d18
 }
 
-template "PhantomHud" {
-    box width="100vw" height="100vh" pointer-filter="ignore-self" {
-        box position="absolute" width="100%" height=170 bg="#160e1d" pointer-filter="ignore-tree" {
-            box position="absolute" width="78%" height=168 bg="#5b1831" clip-path="polygon(0% 0%, 100% 0%, 81% 100%, 0% 100%)"
-            box position="absolute" width="74%" height=168 gradient="linear-gradient(0deg, #381329, #651632)" clip-path="polygon(0% 0%, 100% 0%, 78% 100%, 0% 100%)"
-            box position="absolute" inset-top=124 width="100%" height=46 bg="#301321" clip-path="polygon(0% 0%, 66% 0%, 100% 94%, 100% 100%, 0% 100%)"
-            box position="absolute" inset-top=128 width="100%" height=42 bg="#160e1d" clip-path="polygon(0% 0%, 66% 0%, 100% 100%, 0% 100%)"
+enum CutInPhase { Resting, Active }
+
+keyframes cutin_in {
+    from { opacity: 0 }
+    to { opacity: 1 }
+}
+
+export template PhantomHud {
+    computed cutin_phase: CutInPhase = cutin ? CutInPhase::Active : CutInPhase::Resting
+
+    choreography cutin_flow(cutin_phase) {
+        from Resting -> Active {
+            &cutin { play "cutin_in" duration: 160ms curve: "ease-out" phase: enter }
         }
-        box position="absolute" inset-bottom=0 width="100%" height=176 bg="#130d18" pointer-filter="ignore-tree" {
-            box position="absolute" inset-bottom=0 width="100%" height=170 bg="#401628" clip-path="polygon(36% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 77%)"
-            box position="absolute" inset-bottom=0 width="100%" height=146 bg="#1d101e" clip-path="polygon(48% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 77%)"
-        }
+    }
 
-        render-slot id=8 key=arena position="absolute" inset-top=138 inset-bottom=128 inset-left=0 inset-right=0 pointer-filter="ignore-tree"
-
-        box position="absolute" inset-top=23 inset-left=39 width=535 height=105 flex-direction="column" pointer-filter="ignore-tree" {
-            text "BREACH DIVISION       /       THE CINDER VAULT" class="micro" color=$amber
-            text "PHANTOM // RIFT" id="title" class="title" height=76 skew-x="-8deg" origin-x=0
-        }
-        box id="status" class="plate" position="absolute" inset-top=34 inset-right=40 width=259 height=93 perspective=560 rotate-x="12deg" rotate-y="-14deg" skew-x="-7deg" translate-z=13 padding=11 gap=4 flex-direction="column" pointer-filter="ignore-tree" color-matrix="{hud.filter}" {
-            text "VESPER  /  RIFT OPERATIVE" class="micro" color=$amber
-            box height=19 gap=8 align-items="center" {
-                text "HP" class="micro" width=26 color=$paper
-                box class="meter" width=143 { box width="{hud.hp_bar}" bg=$red; }
-                text value="{hud.hp_label}" class="micro" width=56 color=$paper letter-spacing=0
+    box &hud_panel {
+        width: 100vw
+        height: 100vh
+        pointer-filter: "ignore-self"
+        box {
+            position: "absolute"
+            width: 100%
+            height: 170px
+            bg: #160e1d
+            pointer-filter: "ignore-tree"
+            box {
+                position: "absolute"
+                width: 78%
+                height: 168px
+                bg: #5b1831
+                clip-path: polygon([0%, 0%], [100%, 0%], [81%, 100%], [0%, 100%])
             }
-            box height=19 gap=8 align-items="center" {
-                text "SP" class="micro" width=26 color=$paper
-                box class="meter" width=143 { box width="64%" bg=$amber; }
-                text "064" class="micro" width=56 color=$paper letter-spacing=0
+            box {
+                position: "absolute"
+                width: 74%
+                height: 168px
+                gradient: linear_gradient(0deg, #381329, #651632)
+                clip-path: polygon([0%, 0%], [100%, 0%], [78%, 100%], [0%, 100%])
+            }
+            box {
+                position: "absolute"
+                inset-top: 124px
+                width: 100%
+                height: 46px
+                bg: #301321
+                clip-path: polygon([0%, 0%], [66%, 0%], [100%, 94%], [100%, 100%], [0%, 100%])
+            }
+            box {
+                position: "absolute"
+                inset-top: 128px
+                width: 100%
+                height: 42px
+                bg: #160e1d
+                clip-path: polygon([0%, 0%], [66%, 0%], [100%, 100%], [0%, 100%])
             }
         }
-
-        box position="absolute" inset-left=36 inset-top=158 width=206 height=101 flex-direction="column" pointer-filter="ignore-tree" {
-            text "ENGAGEMENT / 04" class="micro" color=$amber
-            text "CORE SENTINEL" height=34 font-size=23 font-style="italic" font-weight=800 color=$paper wrap=#false text-effect="shake(0.45, 12)"
-            box width=150 height=3 bg="#65243a" { box width="{hud.sentinel_bar}" bg=$red; }
-        }
-        sprite id="crest" position="absolute" inset-left=47 inset-top=224 width=70 height=70 texture="{hud.crest}" pointer-filter="stop" on-click="phantom.relay" aria-label="Open Vesper's relay" role="button" focus-mode="none" cue-click="phantom/crest" haptic=light
-
-        box position="absolute" inset-bottom=34 inset-left=39 width=326 height=113 perspective=650 rotate-x="11deg" rotate-y="13deg" skew-x="-8deg" translate-z=18 origin-x=0 flex-direction="column" gap=5 pointer-filter="ignore-self" color-matrix="{hud.filter}" {
-            text "FIELD COMMANDS" class="micro" color=$amber pointer-filter="ignore-tree"
-            box gap=6 height=40 pointer-filter="ignore-self" {
-                button "STRIKE" id="strike" class="command" on-click="phantom.strike"
-                button "RELAY" id="relay" class="command" on-click="phantom.relay"
+        box {
+            position: "absolute"
+            inset-bottom: 0px
+            width: 100%
+            height: 176px
+            bg: #130d18
+            pointer-filter: "ignore-tree"
+            box {
+                position: "absolute"
+                inset-bottom: 0px
+                width: 100%
+                height: 170px
+                bg: #401628
+                clip-path: polygon([36%, 0%], [100%, 0%], [100%, 100%], [0%, 100%], [0%, 77%])
             }
-            box gap=6 height=40 pointer-filter="ignore-self" {
-                button "SKILLS" id="skills" class="command" on-click="phantom.wheel"
-                button "PAUSE" id="pause" class="command" on-click="phantom.pause"
+            box {
+                position: "absolute"
+                inset-bottom: 0px
+                width: 100%
+                height: 146px
+                bg: #1d101e
+                clip-path: polygon([48%, 0%], [100%, 0%], [100%, 100%], [0%, 100%], [0%, 77%])
             }
         }
-
-        box position="absolute" inset-right=35 inset-bottom=29 width=247 height=154 flex-direction="column" gap=4 pointer-filter="ignore-self" color-matrix="{hud.filter}" {
-            box width=232 height=60 gap=8 align-items="center" pointer-filter="ignore-tree" {
-                sprite position="absolute" inset-left=0 inset-top=4 width=50 height=50 texture="{hud.ring}" tint="#7e293f"
-                sprite id="cooldown" width=50 height=50 texture="{hud.ring}" tint=$amber radial-fill=0.72
-                box width=171 flex-direction="column" {
-                    text value="{hud.skill_label}" class="micro" color=$amber
-                    text value="{hud.cooldown_label}" height=20 font-size=13
+        render_slot {
+            key: "arena"
+            id: 8
+            position: "absolute"
+            inset-top: 138px
+            inset-bottom: 128px
+            inset-left: 0px
+            inset-right: 0px
+            pointer-filter: "ignore-tree"
+        }
+        col {
+            position: "absolute"
+            inset-top: 23px
+            inset-left: 39px
+            width: 535px
+            height: 105px
+            pointer-filter: "ignore-tree"
+            text {
+                value: "BREACH DIVISION       /       THE CINDER VAULT"
+                class: "micro"
+                color: $(amber)
+            }
+            text &title {
+                key: "title"
+                value: "PHANTOM // RIFT"
+                class: "title"
+                height: 76px
+                skew-x: -8deg
+                origin-x: 0
+            }
+        }
+        col &status {
+            key: "status"
+            class: "plate"
+            position: "absolute"
+            inset-top: 34px
+            inset-right: 40px
+            width: 259px
+            height: 93px
+            perspective: 560
+            rotate-x: 12deg
+            rotate-y: -14deg
+            skew-x: -7deg
+            translate-z: 13
+            padding: 11px
+            gap: 4px
+            pointer-filter: "ignore-tree"
+            color-matrix: hud_filter
+            text {
+                value: "VESPER  /  RIFT OPERATIVE"
+                class: "micro"
+                color: $(amber)
+            }
+            row {
+                height: 19px
+                gap: 8px
+                align-items: "center"
+                text {
+                    value: "HP"
+                    class: "micro"
+                    width: 26px
+                    color: $(paper)
+                }
+                box {
+                    class: "meter"
+                    width: 143px
+                    box {
+                        width: hp_bar
+                        bg: $(red)
+                    }
+                }
+                text {
+                    value: hp_label
+                    class: "micro"
+                    width: 56px
+                    color: $(paper)
+                    letter-spacing: 0px
                 }
             }
-            hold_button id="ultimate" on-press="phantom.ultimate" hold-ms=700 cancel-threshold=9 pointer-filter="ignore-self" {
-                text "SEVER THE RIFT" id="ult-trigger" part="trigger" class="command charge" cue-click="phantom/ultimate" haptic=heavy
-                box position="absolute" inset-left=0 inset-bottom=0 width="{hud.hold_bar}" height=3 bg=$amber pointer-filter="ignore-tree"
-            }
-            text id="charge-prompt" class="micro" value="{ui.input.device == 'gamepad' ? 'HOLD  A  /  ULTIMATE' : 'HOLD  SPACE  /  ULTIMATE'}" pointer-filter="ignore-tree"
-        }
-        text id="input-prompt" class="micro" position="absolute" inset-left=40 inset-bottom=10 height=17 value="{ui.input.device == 'gamepad' ? 'LS MOVE   /   RS AIM   /   A SELECT' : 'ARROWS MOVE   /   ENTER SELECT   /   R RELAY'}" pointer-filter="ignore-tree"
-        text class="micro" position="absolute" inset-right=51 inset-bottom=10 height=17 value="{$env.reduced-motion ? 'MOTION OFF  /  M TO TOGGLE' : 'MOTION ON  /  M TO TOGGLE'}" pointer-filter="ignore-tree"
-
-        if "{hud.dialogue}" {
-            box id="transmission" position="absolute" inset-left="25%" inset-bottom=62 width=488 height=126 bg="#221226f5" pointer-filter="ignore-tree" {
-                nine_slice id="dialogue-frame" position="absolute" width="100%" height="100%" texture="{hud.frame}" nine-slice="{hud.frame_insets}" nine-slice-x="tile" nine-slice-y="tile" omit-center=#true
-                box position="absolute" inset-top=11 inset-left=13 width=108 height=103 bg="#6d213b" clip-path="polygon(19% 0%, 100% 0%, 83% 100%, 0% 100%)" {
-                    sprite width="100%" height="100%" texture="{hud.portrait}"
+            row {
+                height: 19px
+                gap: 8px
+                align-items: "center"
+                text {
+                    value: "SP"
+                    class: "micro"
+                    width: 26px
+                    color: $(paper)
                 }
-                box position="absolute" inset-top=15 inset-left=135 width=328 height=93 flex-direction="column" gap=5 {
-                    text "VESPER  /  OPEN CHANNEL" class="micro" color=$amber
-                    text id="dialogue-copy" class="dialogue-copy" value="{hud.line}" visible-chars=0 visible-chars-mode="after-shaping" text-effect="wave(0.8, 0.5, 5)"
+                box {
+                    class: "meter"
+                    width: 143px
+                    box {
+                        width: 64%
+                        bg: $(amber)
+                    }
                 }
-            }
-        }
-        if "{hud.wheel}" {
-            box position="absolute" inset-left=0 inset-top=0 width="100%" height="100%" justify-content="center" align-items="center" pointer-filter="ignore-self" {
-                radial_menu id="wheel" width=344 height=266 deadzone=22 pointer-filter="stop" {
-                    box position="absolute" inset-left=8 inset-top=6 width=328 height=252 gradient="radial-gradient(#502431, #170e20)" border-width=2 border-color=$edge clip-path="polygon(24% 0%, 76% 0%, 100% 25%, 100% 75%, 76% 100%, 24% 100%, 0% 75%, 0% 25%)" pointer-filter="ignore-tree"
-                    sprite position="absolute" inset-left=115 inset-top=76 width=114 height=114 texture="{hud.ring}" tint=$red pointer-filter="ignore-tree"
-                    text "RIFT ARSENAL" position="absolute" inset-left=100 inset-top=123 width=144 height=24 text-align="center" font-size=15 font-weight=800 color=$amber pointer-filter="ignore-tree"
-                    text "EDGE" id="edge-skill" part="item" item-key="EDGE" class="sector" inset-left=252 inset-top=117
-                    text "WARP" part="item" item-key="WARP" class="sector" inset-left=224 inset-top=193
-                    text "ECHO" part="item" item-key="ECHO" class="sector" inset-left=133 inset-top=226
-                    text "VEIL" part="item" item-key="VEIL" class="sector" inset-left=42 inset-top=193
-                    text "PARRY" part="item" item-key="PARRY" class="sector" inset-left=14 inset-top=117
-                    text "FLARE" part="item" item-key="FLARE" class="sector" inset-left=42 inset-top=41
-                    text "LANCE" part="item" item-key="LANCE" class="sector" inset-left=133 inset-top=8
-                    text "TRACE" id="trace-skill" part="item" item-key="TRACE" class="sector" inset-left=224 inset-top=41
+                text {
+                    value: "064"
+                    class: "micro"
+                    width: 56px
+                    color: $(paper)
+                    letter-spacing: 0px
                 }
             }
         }
-        if "{hud.cutin}" {
-            box id="cutin" position="absolute" inset-top=195 inset-left=0 width="100%" height=240 pointer-filter="ignore-tree" isolate-layer=#true clip-path="polygon(0% 40%, 100% 0%, 100% 60%, 0% 100%)" backdrop-blur=13 backdrop-saturation=0.4 {
-                box position="absolute" width="100%" height="100%" isolate-layer=#true {
-                    box position="absolute" width="100%" height="100%" gradient="linear-gradient(0deg, #8f2346, #b31842, #e8603c)"
-                    box position="absolute" inset-top=76 width="100%" height=4 bg=$amber skew-y="-5deg"
-                    box position="absolute" inset-top=151 width="100%" height=3 bg=$paper skew-y="-5deg"
-                    box position="absolute" inset-top=177 width="100%" height=8 bg="#ec8d4f" skew-y="-5deg"
-                    sprite position="absolute" inset-right=132 inset-top=6 width=274 height=224 texture="{hud.portrait}" clip-path="polygon(24% 0%, 100% 0%, 76% 100%, 0% 100%)"
-                    text "RIFT // SEVERED" id="cutin-title" class="title" position="absolute" inset-left=133 inset-top=86 width=580 height=82 color=$amber skew-x="-14deg" text-effect="jitter(1.2, 10)"
-                    sprite position="absolute" width="100%" height="100%" texture="{hud.mask}" blend-mode="dst-in"
+        col {
+            position: "absolute"
+            inset-left: 36px
+            inset-top: 158px
+            width: 206px
+            height: 101px
+            pointer-filter: "ignore-tree"
+            text {
+                value: "ENGAGEMENT / 04"
+                class: "micro"
+                color: $(amber)
+            }
+            text {
+                value: "CORE SENTINEL"
+                height: 34px
+                font-size: 23px
+                font-style: "italic"
+                font-weight: 800
+                color: $(paper)
+                wrap: false
+                text-effect: shake(0.45, 12)
+            }
+            box {
+                width: 150px
+                height: 3px
+                bg: #65243a
+                box {
+                    width: sentinel_bar
+                    bg: $(red)
                 }
             }
         }
-        if "{hud.paused}" {
-            box id="pause-banner" position="absolute" inset-top=152 inset-left="34%" width=335 height=61 class="plate" pointer-filter="ignore-tree" {
-                text "ARENA PAUSED" width="100%" height="100%" font-size=27 font-weight=800 text-align="center" vertical-align="center" color=$amber
+        sprite &crest {
+            key: "crest"
+            position: "absolute"
+            inset-left: 47px
+            inset-top: 224px
+            width: 70px
+            height: 70px
+            texture: crest_texture
+            pointer-filter: "stop"
+            on click => emit phantom_relay()
+            aria-label: "Open Vesper's relay"
+            role: "button"
+            focus-mode: "none"
+            @cue(click, "phantom/crest", haptic: "light")
+        }
+        col {
+            position: "absolute"
+            inset-bottom: 34px
+            inset-left: 39px
+            width: 326px
+            height: 113px
+            perspective: 650
+            rotate-x: 11deg
+            rotate-y: 13deg
+            skew-x: -8deg
+            translate-z: 18
+            origin-x: 0
+            gap: 5px
+            pointer-filter: "ignore-self"
+            color-matrix: hud_filter
+            text {
+                value: "FIELD COMMANDS"
+                class: "micro"
+                color: $(amber)
+                pointer-filter: "ignore-tree"
+            }
+            row {
+                gap: 6px
+                height: 40px
+                pointer-filter: "ignore-self"
+                button &strike {
+                    key: "strike"
+                    value: "STRIKE"
+                    class: "command"
+                    on click => emit phantom_strike()
+                }
+                button &relay {
+                    key: "relay"
+                    value: "RELAY"
+                    class: "command"
+                    on click => emit phantom_relay()
+                }
+            }
+            row {
+                gap: 6px
+                height: 40px
+                pointer-filter: "ignore-self"
+                button &skills {
+                    key: "skills"
+                    value: "SKILLS"
+                    class: "command"
+                    on click => emit phantom_wheel()
+                }
+                button &pause {
+                    key: "pause"
+                    value: "PAUSE"
+                    class: "command"
+                    on click => emit phantom_pause()
+                }
+            }
+        }
+        col {
+            position: "absolute"
+            inset-right: 35px
+            inset-bottom: 29px
+            width: 247px
+            height: 154px
+            gap: 4px
+            pointer-filter: "ignore-self"
+            color-matrix: hud_filter
+            row {
+                width: 232px
+                height: 60px
+                gap: 8px
+                align-items: "center"
+                pointer-filter: "ignore-tree"
+                sprite {
+                    position: "absolute"
+                    inset-left: 0px
+                    inset-top: 4px
+                    width: 50px
+                    height: 50px
+                    texture: ring_texture
+                    tint: #7e293f
+                }
+                sprite &cooldown {
+                    key: "cooldown"
+                    width: 50px
+                    height: 50px
+                    texture: ring_texture
+                    tint: $(amber)
+                    radial-fill: 0.72
+                }
+                col {
+                    width: 171px
+                    text {
+                        value: skill_label
+                        class: "micro"
+                        color: $(amber)
+                    }
+                    text {
+                        value: cooldown_label
+                        height: 20px
+                        font-size: 13px
+                    }
+                }
+            }
+            hold_button &ultimate {
+                key: "ultimate"
+                on press => emit phantom_ultimate()
+                hold-duration: 700ms
+                cancel-threshold: 9px
+                pointer-filter: "ignore-self"
+                text &ult_trigger @part(trigger) {
+                    key: "ult-trigger"
+                    value: "SEVER THE RIFT"
+                    class: "command charge"
+                    @cue(click, "phantom/ultimate", haptic: "heavy")
+                }
+                box {
+                    position: "absolute"
+                    inset-left: 0px
+                    inset-bottom: 0px
+                    width: hold_bar
+                    height: 3px
+                    bg: $(amber)
+                    pointer-filter: "ignore-tree"
+                }
+            }
+            rich_text &charge_prompt {
+                // The standalone host uses the literal fallback until a localizer supplies a prompt.
+                key: "charge-prompt"
+                class: "micro"
+                value: ($(input.device) == "gamepad"
+                    ? t("hud.hold",
+                        inline: { key: input_prompt(phantom_ultimate) },
+                        fallback: "HOLD  A  /  ULTIMATE",
+                    )
+                    : t("hud.hold",
+                        inline: { key: input_prompt(phantom_ultimate) },
+                        fallback: "HOLD  SPACE  /  ULTIMATE",
+                    ))
+                pointer-filter: "ignore-tree"
+            }
+        }
+        text &input_prompt {
+            key: "input-prompt"
+            class: "micro"
+            position: "absolute"
+            inset-left: 40px
+            inset-bottom: 10px
+            height: 17px
+            value: $(input.device) == "gamepad" ? "LS MOVE   /   RS AIM   /   A SELECT" : "ARROWS MOVE   /   ENTER SELECT   /   R RELAY"
+            pointer-filter: "ignore-tree"
+        }
+        text {
+            class: "micro"
+            position: "absolute"
+            inset-right: 51px
+            inset-bottom: 10px
+            height: 17px
+            value: $(env.reduced-motion) ? "MOTION OFF  /  M TO TOGGLE" : "MOTION ON  /  M TO TOGGLE"
+            pointer-filter: "ignore-tree"
+        }
+        if (dialogue) {
+            box &transmission {
+                key: "transmission"
+                position: "absolute"
+                inset-left: 25%
+                inset-bottom: 62px
+                width: 488px
+                height: 126px
+                bg: #221226f5
+                pointer-filter: "ignore-tree"
+                nine_slice &dialogue_frame {
+                    key: "dialogue-frame"
+                    position: "absolute"
+                    width: 100%
+                    height: 100%
+                    texture: frame_texture
+                    nine-slice: frame_insets
+                    nine-slice-x: "tile"
+                    nine-slice-y: "tile"
+                    omit-center: true
+                }
+                box {
+                    position: "absolute"
+                    inset-top: 11px
+                    inset-left: 13px
+                    width: 108px
+                    height: 103px
+                    bg: #6d213b
+                    clip-path: polygon([19%, 0%], [100%, 0%], [83%, 100%], [0%, 100%])
+                    sprite {
+                        width: 100%
+                        height: 100%
+                        texture: portrait_texture
+                    }
+                }
+                col {
+                    position: "absolute"
+                    inset-top: 15px
+                    inset-left: 135px
+                    width: 328px
+                    height: 93px
+                    gap: 5px
+                    text {
+                        value: "VESPER  /  OPEN CHANNEL"
+                        class: "micro"
+                        color: $(amber)
+                    }
+                    text &dialogue_copy {
+                        key: "dialogue-copy"
+                        class: "dialogue-copy"
+                        value: line
+                        visible-chars: 0
+                        visible-chars-mode: "after-shaping"
+                        text-effect: wave(0.8, 0.5, 5)
+                    }
+                }
+            }
+        }
+        if (wheel) {
+            box {
+                position: "absolute"
+                inset-left: 0px
+                inset-top: 0px
+                width: 100%
+                height: 100%
+                justify-content: "center"
+                align-items: "center"
+                pointer-filter: "ignore-self"
+                radial_menu &wheel {
+                    key: "wheel"
+                    width: 344px
+                    height: 266px
+                    deadzone: 22px
+                    pointer-filter: "stop"
+                    box {
+                        position: "absolute"
+                        inset-left: 8px
+                        inset-top: 6px
+                        width: 328px
+                        height: 252px
+                        gradient: radial_gradient(#502431, #170e20)
+                        border-width: 2
+                        border-color: $(edge)
+                        clip-path: polygon([24%, 0%], [76%, 0%], [100%, 25%], [100%, 75%], [76%, 100%], [24%, 100%], [0%, 75%], [0%, 25%])
+                        pointer-filter: "ignore-tree"
+                    }
+                    sprite {
+                        position: "absolute"
+                        inset-left: 115px
+                        inset-top: 76px
+                        width: 114px
+                        height: 114px
+                        texture: ring_texture
+                        tint: $(red)
+                        pointer-filter: "ignore-tree"
+                    }
+                    text {
+                        value: "RIFT ARSENAL"
+                        position: "absolute"
+                        inset-left: 100px
+                        inset-top: 123px
+                        width: 144px
+                        height: 24px
+                        text-align: "center"
+                        font-size: 15px
+                        font-weight: 800
+                        color: $(amber)
+                        pointer-filter: "ignore-tree"
+                    }
+                    text &edge_skill @part(item) {
+                        key: "edge-skill"
+                        value: "EDGE"
+                        item-key: "EDGE"
+                        class: "sector"
+                        inset-left: 252px
+                        inset-top: 117px
+                    }
+                    text @part(item) {
+                        value: "WARP"
+                        item-key: "WARP"
+                        class: "sector"
+                        inset-left: 224px
+                        inset-top: 193px
+                    }
+                    text @part(item) {
+                        value: "ECHO"
+                        item-key: "ECHO"
+                        class: "sector"
+                        inset-left: 133px
+                        inset-top: 226px
+                    }
+                    text @part(item) {
+                        value: "VEIL"
+                        item-key: "VEIL"
+                        class: "sector"
+                        inset-left: 42px
+                        inset-top: 193px
+                    }
+                    text @part(item) {
+                        value: "PARRY"
+                        item-key: "PARRY"
+                        class: "sector"
+                        inset-left: 14px
+                        inset-top: 117px
+                    }
+                    text @part(item) {
+                        value: "FLARE"
+                        item-key: "FLARE"
+                        class: "sector"
+                        inset-left: 42px
+                        inset-top: 41px
+                    }
+                    text @part(item) {
+                        value: "LANCE"
+                        item-key: "LANCE"
+                        class: "sector"
+                        inset-left: 133px
+                        inset-top: 8px
+                    }
+                    text &trace_skill @part(item) {
+                        key: "trace-skill"
+                        value: "TRACE"
+                        item-key: "TRACE"
+                        class: "sector"
+                        inset-left: 224px
+                        inset-top: 41px
+                    }
+                }
+            }
+        }
+        if (cutin) {
+            box &cutin {
+                key: "cutin"
+                position: "absolute"
+                inset-top: 195px
+                inset-left: 0px
+                width: 100%
+                height: 240px
+                pointer-filter: "ignore-tree"
+                isolate-layer: true
+                clip-path: polygon([0%, 40%], [100%, 0%], [100%, 60%], [0%, 100%])
+                backdrop-blur: 13
+                backdrop-saturation: 0.4
+                box {
+                    position: "absolute"
+                    width: 100%
+                    height: 100%
+                    isolate-layer: true
+                    box {
+                        position: "absolute"
+                        width: 100%
+                        height: 100%
+                        gradient: linear_gradient(0deg, #8f2346, #b31842, #e8603c)
+                    }
+                    box {
+                        position: "absolute"
+                        inset-top: 76px
+                        width: 100%
+                        height: 4px
+                        bg: ($(env.hdr-headroom) > 1
+                            ? linear_rgba($(env.hdr-headroom), 0.59, 0.1, 1)
+                            : $(amber))
+                        skew-y: -5deg
+                    }
+                    box {
+                        position: "absolute"
+                        inset-top: 151px
+                        width: 100%
+                        height: 3px
+                        bg: $(paper)
+                        skew-y: -5deg
+                    }
+                    box {
+                        position: "absolute"
+                        inset-top: 177px
+                        width: 100%
+                        height: 8px
+                        bg: #ec8d4f
+                        skew-y: -5deg
+                    }
+                    sprite {
+                        position: "absolute"
+                        inset-right: 132px
+                        inset-top: 6px
+                        width: 274px
+                        height: 224px
+                        texture: portrait_texture
+                        clip-path: polygon([24%, 0%], [100%, 0%], [76%, 100%], [0%, 100%])
+                    }
+                    text &cutin_title {
+                        key: "cutin-title"
+                        value: "RIFT // SEVERED"
+                        class: "title"
+                        position: "absolute"
+                        inset-left: 133px
+                        inset-top: 86px
+                        width: 580px
+                        height: 82px
+                        color: $(amber)
+                        skew-x: -14deg
+                        text-effect: jitter(1.2, 10)
+                    }
+                    sprite {
+                        position: "absolute"
+                        width: 100%
+                        height: 100%
+                        texture: mask_texture
+                        blend-mode: "dst-in"
+                    }
+                }
+            }
+        }
+        if (paused) {
+            box &pause_banner {
+                key: "pause-banner"
+                position: "absolute"
+                inset-top: 152px
+                inset-left: 34%
+                width: 335px
+                height: 61px
+                class: "plate"
+                pointer-filter: "ignore-tree"
+                text {
+                    value: "ARENA PAUSED"
+                    width: 100%
+                    height: 100%
+                    font-size: 27px
+                    font-weight: 800
+                    text-align: "center"
+                    vertical-align: "center"
+                    color: $(amber)
+                }
             }
         }
     }

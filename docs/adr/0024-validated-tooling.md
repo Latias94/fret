@@ -12,21 +12,19 @@
 
 ## Decision Outcome
 
-CLI, LSP, and MCP share runtime parsing and validation through the tooling layer.
-They use the same source model and registered tag, property, and part descriptors.
-Diagnostics refer back to the source revisions being checked. Bindgen consumes
-validated declarations for host paths and actions and produces typed Rust handles.
+CLI, LSP and MCP consume the same revision-selected syntax, pinned linked graph
+and effective descriptor tables as source mounting. The editor can recover an
+incomplete CST. Publication, bindgen and source compilation require strict proofs.
+Diagnostics carry physical source revisions and byte spans. Bindgen preserves
+nominal enums and structs, payload arity, nullability and lossless `u64`.
 
-Resolve typed patch operations against a pinned baseline of the entry and its imports.
-Validate the candidate through the shared tooling before returning the changed sources
-and preview results. The MCP patch workflow is preview-only: it keeps drafts and
-rollbacks in memory. Registry installation uses its own opt-in authority.
-
-Publish an approved patch through the explicit CLI commit path. The CLI reloads the
-workspace, re-verifies the baseline and writable scope, validates the candidate, and
-publishes only the authorized changes. The [core contracts](../contracts.md) describe
-shared runtime semantics. The [CLI guide](../../kits/fret-cli/README.md) describes the
-preview and publication workflow.
+`PatchOp` identifies the physical declaration, lexical site and syntactic role.
+Pin baseline bytes, ordered projections, dependency locks and old value or absence.
+Reject ambiguous or overlapping edits. Recompile every affected projection and
+report cascade, wiring, privacy and session effects. MCP keeps its sandbox in memory.
+Publish through the CLI with approval tied to the sandboxed batch. Recheck
+writable files against the baseline and journal writes atomically. Rollback
+touches only matching after-images. [Source and edit contracts](../fret-language-spec.md#44-source-and-edit-contracts) | [CLI guide](../../kits/fret-cli/README.md)
 
 ## Consequences & Trade-offs
 

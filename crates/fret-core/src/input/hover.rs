@@ -322,6 +322,15 @@ impl UiTree {
                 .any(|(pointer, path)| *pointer == id && path.contains(&target))
     }
 
+    /// Returns the latest routed hit after pointer intent handling, including disabled targets.
+    pub fn pointer_hit_in(&self, root: NodeId, id: PointerId) -> Option<NodeId> {
+        self.input
+            .pointer_positions
+            .iter()
+            .find(|position| position.root == root && position.id == id)?
+            .hit
+    }
+
     pub(crate) fn hovered_trigger(
         &self,
         root: NodeId,

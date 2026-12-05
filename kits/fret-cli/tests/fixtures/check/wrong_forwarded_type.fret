@@ -1,3 +1,15 @@
-template Wrapper { box ...rest; }
-template Nested { use Wrapper ...rest; }
-template Main { if "false" { use Nested width=#true; }; }
+@fret(1)
+
+template Wrapper {
+    forward root: Props<Layout>
+    box ...root
+}
+template Nested {
+    forward root: Props<Layout>
+    Wrapper ...root
+}
+template Main {
+    if (false) {
+        Nested { root { width: true } }
+    }
+}

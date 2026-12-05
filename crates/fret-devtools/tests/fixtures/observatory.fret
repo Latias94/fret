@@ -1,78 +1,196 @@
-tokens {
-    outline "#7b3769"
-    cpu "#745b25"
-    gpu "#38734c"
-}
-theme night color-scheme=dark {
-    outline "#e18bc1"
-    cpu "#eabe65"
-    gpu "#83d697"
-}
-theme day color-scheme=light { outline "#712453"; }
-theme contrast high-contrast=#true { outline "#ffffff"; }
+@fret(1)
 
+action fret_devtools_apply_draft() = "fret.devtools.apply-draft"
+action fret_devtools_filter_events(Value) = "fret.devtools.filter-events"
+action fret_devtools_hard_reset_state() = "fret.devtools.hard-reset-state"
+action fret_devtools_pause_events() = "fret.devtools.pause-events"
+action fret_devtools_select_element() = "fret.devtools.select-element"
+action fret_devtools_select_path(Value) = "fret.devtools.select-path"
+action fret_devtools_toggle_branch() = "fret.devtools.toggle-branch"
+action fret_devtools_toggle_pseudo(Value) = "fret.devtools.toggle-pseudo"
+action fret_devtools_view(Value) = "fret.devtools.view"
+@tokens {
+    outline: #7b3769
+    cpu: #745b25
+    gpu: #38734c
+}
+theme night @theme(palette: "dark") {
+    @tokens {
+        outline: #e18bc1
+        cpu: #eabe65
+        gpu: #83d697
+    }
+}
+theme day @theme(palette: "light") {
+    @tokens {
+        outline: #712453
+    }
+}
+theme contrast @theme(contrast: true) {
+    @tokens {
+        outline: #ffffff
+    }
+}
 template Observatory {
-    state view "elements"
-    state elements #null type=any
-    state element_query ""
-    state cascade #null type=any
-    state store_model #null type=any
-    state store_query ""
-    state store_draft ""
-    state events #null type=any
-    state perf #null type=any
-
-    devtools_panel width=250 height=260 content-color=$outline clip-color=$outline dirty-color=$outline batch-color=$outline cpu-color=$cpu gpu-color=$gpu {
-        text id=heading "Observatory"
-        box height=20 flex-direction=row {
-            button "Tree" id=show-elements on-click=fret.devtools.view arg=elements
-            button "Rules" id=show-cascade on-click=fret.devtools.view arg=cascade
-            button "Store" id=show-store on-click=fret.devtools.view arg=store
-            button "Events" id=show-events on-click=fret.devtools.view arg=events
-            button "Perf" id=show-perf on-click=fret.devtools.view arg=perf
+    state view: String = "elements"
+    state elements: Value = null
+    state element_query: String = ""
+    state cascade: Value = null
+    state store_model: Value = null
+    state store_query: String = ""
+    state store_draft: String = ""
+    state events: Value = null
+    state perf: Value = null
+    devtools_panel {
+        width: 250px
+        height: 260px
+        content-color: $(outline)
+        clip-color: $(outline)
+        dirty-color: $(outline)
+        batch-color: $(outline)
+        cpu-color: $(cpu)
+        gpu-color: $(gpu)
+        text &heading {
+            key: "heading"
+            value: "Observatory"
         }
-        box part=elements {
-            text_input id=search-nodes bind:value="{element_query}" commit=change aria-label="Find nodes" height=20
-            button "Toggle hover" id=force-hover on-click=fret.devtools.toggle-pseudo arg=hover
-            button "Hard Reset State" id=reset-state on-click=fret.devtools.hard-reset-state disabled="{!elements.can_reset_state}"
-            host_slot id=visible-rows part=element-rows scroll-axis=vertical width=220 height=60
-        }
-        box part=cascade {
-            for item=property in="{cascade.properties}" key=property {
-                text "{property.property}"
+        box {
+            height: 20px
+            flex-direction: "row"
+            button &show_elements {
+                key: "show_elements"
+                value: "Tree"
+                on click => emit fret_devtools_view("elements");
+            }
+            button &show_cascade {
+                key: "show_cascade"
+                value: "Rules"
+                on click => emit fret_devtools_view("cascade");
+            }
+            button &show_store {
+                key: "show_store"
+                value: "Store"
+                on click => emit fret_devtools_view("store");
+            }
+            button &show_events {
+                key: "show_events"
+                value: "Events"
+                on click => emit fret_devtools_view("events");
+            }
+            button &show_perf {
+                key: "show_perf"
+                value: "Perf"
+                on click => emit fret_devtools_view("perf");
             }
         }
-        box part=store {
-            text_input id=search-paths bind:value="{store_query}" commit=change aria-label="Find paths" height=20
-            for item=path in="{store_model.rows}" key=id {
-                button "{path.name}" on-click=fret.devtools.select-path arg="{path.id}"
+        box @part(elements) {
+            text_input &search_nodes {
+                key: "search_nodes"
+                value <=> element_query using change
+                aria-label: "Find nodes"
+                height: 20px
             }
-            text_input id=draft bind:value="{store_draft}" commit=change aria-label="Proposed value" height=20
-            button "Apply" id=apply on-click=fret.devtools.apply-draft
+            button &force_hover {
+                key: "force_hover"
+                value: "Toggle hover"
+                on click => emit fret_devtools_toggle_pseudo("hover");
+            }
+            button &reset_state {
+                key: "reset_state"
+                value: "Hard Reset State"
+                on click => emit fret_devtools_hard_reset_state();
+                disabled: elements.can_reset_state != true
+            }
+            host_slot &visible_rows @part(element-rows) {
+                key: "visible_rows"
+                scroll-axis: "vertical"
+                width: 220px
+                height: 60px
+            }
         }
-        box part=events {
-            button "Pause or resume" id=pause on-click=fret.devtools.pause-events
-            button "Only edits" id=edits on-click=fret.devtools.filter-events arg=edit
-            for item=event in="{events.rows}" key=id { text "{event.kind}"; }
+        box @part(cascade) {
+            for property in (cascade.properties) key (property.property) {
+                text {
+                    value: property.property
+                }
+            }
         }
-        box part=perf {
-            text id=timing-status "{perf.available ? 'Timing available' : 'Timing unavailable'}"
-            box part=perf-plot width=180 height=72
+        box @part(store) {
+            text_input &search_paths {
+                key: "search_paths"
+                value <=> store_query using change
+                aria-label: "Find paths"
+                height: 20px
+            }
+            for path in (store_model.rows) key (path.id) {
+                button {
+                    value: path.name
+                    on click => emit fret_devtools_select_path(path.id);
+                }
+            }
+            text_input &draft {
+                key: "draft"
+                value <=> store_draft using change
+                aria-label: "Proposed value"
+                height: 20px
+            }
+            button &apply {
+                key: "apply"
+                value: "Apply"
+                on click => emit fret_devtools_apply_draft();
+            }
+        }
+        box @part(events) {
+            button &pause {
+                key: "pause"
+                value: "Pause or resume"
+                on click => emit fret_devtools_pause_events();
+            }
+            button &edits {
+                key: "edits"
+                value: "Only edits"
+                on click => emit fret_devtools_filter_events("edit");
+            }
+            for event in (events.rows) key (event.id) {
+                text {
+                    value: event.kind
+                }
+            }
+        }
+        box @part(perf) {
+            text &timing_status {
+                key: "timing_status"
+                value: perf.available == true ? "Timing available" : "Timing unavailable"
+            }
+            box @part(perf-plot) {
+                width: 180px
+                height: 72px
+            }
         }
     }
 }
-
 template HierarchyRow {
-    state label ""
-    state depth 0
-    state branch #false
-    state expanded #false
-    state selected #false
-
-    devtools_element height=20 {
-        box part=item height=20 flex-direction=row {
-            button "{expanded ? '-' : '+'}" id=fold disabled="{!branch}" on-click=fret.devtools.toggle-branch
-            button "{label}" id=inspect on-click=fret.devtools.select-element
+    state label: String = ""
+    state depth: Int = 0
+    state branch: Bool = false
+    state expanded: Bool = false
+    state selected: Bool = false
+    devtools_element {
+        height: 20px
+        box @part(item) {
+            height: 20px
+            flex-direction: "row"
+            button &fold {
+                key: "fold"
+                value: expanded ? "-" : "+"
+                disabled: !branch
+                on click => emit fret_devtools_toggle_branch();
+            }
+            button &inspect {
+                key: "inspect"
+                value: label
+                on click => emit fret_devtools_select_element();
+            }
         }
     }
 }

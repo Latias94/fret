@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use fret_core::{
     ActionId, AuthoredEvent, EditMode, EditPhase, EventKind, NodeId, UiAction, UiTree, UiValue,
@@ -7,20 +7,55 @@ use fret_core::{
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
-use super::CompiledModule;
+use super::{
+    CompiledModule,
+    submit::{SubmitPermit, SubmitReceiptError},
+};
 use crate::blueprint::{Parsed, PropExpr, SpanCheck, invalid};
 use crate::expr::{CompiledExpr, PathAccess};
 use crate::sandbox::{Checked, SandboxLimit};
 use crate::store::{DataStore, MountToken, StagedEvalError, StagedWrites, next_id};
 use crate::{BlueprintEntry, BlueprintNode, PathId, PathOrigin, PathPrivacy, SourceSpan};
 
+/// The route selected for an event on a live mounted node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventRoute {
+    Authored(u64),
+}
+
+impl EventRoute {
+    pub fn dispatch(
+        self,
+        tree: &mut UiTree,
+        owner: NodeId,
+        origin: NodeId,
+        kind: &EventKind,
+        input: fret_core::input::AuthoredEventInput,
+    ) -> bool {
+        match self {
+            Self::Authored(generation) => {
+                tree.queue_scoped_authored_event(owner, origin, kind, generation, input)
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) struct Handler {
     pub event: EventKind,
     pub blocks: SmallVec<[Vec<Operation>; 1]>,
+    pub action_target: Option<UiValue>,
 }
 
 impl Handler {
+    pub(super) fn validate_public_effects(&self, store: &DataStore) -> Checked<()> {
+        let mut captures = FxHashSet::default();
+        for block in &self.blocks {
+            validate_public_effects(store, block, false, &mut captures)?;
+        }
+        Ok(())
+    }
+
     fn reads(&self) -> SmallVec<[&CompiledExpr; 8]> {
         let mut reads = SmallVec::new();
         for operation in self.blocks.iter().flatten() {
@@ -36,32 +71,93 @@ impl Handler {
             handlers.push(Self {
                 event,
                 blocks: smallvec::smallvec![ops],
+                action_target: None,
             });
         }
     }
 
-    pub(super) fn append_native(
+    pub(super) fn append_checked(
         handlers: &mut Vec<Self>,
         event: EventKind,
         ops: Vec<Operation>,
-        observer: bool,
         span: SourceSpan,
     ) -> Checked<()> {
-        if let Some(previous) = handlers.iter().find(|handler| handler.event == event) {
-            span.ensure(observer, "duplicate event writer")?;
-            span.ensure(
-                !ops.iter().any(Operation::writes)
-                    || !previous.blocks.iter().flatten().any(Operation::writes),
-                "duplicate event writer",
-            )?;
-        }
+        span.ensure(
+            !handlers.iter().any(|handler| handler.event == event),
+            "duplicate event writer",
+        )?;
         Self::append(handlers, event, ops);
         Ok(())
     }
 }
 
+fn validate_public_effects(
+    store: &DataStore,
+    operations: &[Operation],
+    private_control: bool,
+    captures: &mut FxHashSet<PathId>,
+) -> Checked<()> {
+    for op in operations {
+        let private = |expr: &CompiledExpr| {
+            expr.dependencies()
+                .any(|path| captures.contains(&path) || store.is_diagnostic_redacted(path))
+        };
+        match op {
+            Operation::Let { path, value, .. }
+            | Operation::ForwardPayload {
+                path: Some(path),
+                value,
+                ..
+            } => {
+                if private_control || private(value) {
+                    captures.insert(*path);
+                }
+            }
+            Operation::If { test, yes, no, .. } => {
+                let private_control = private_control || private(test);
+                validate_public_effects(store, yes, private_control, captures)?;
+                validate_public_effects(store, no, private_control, captures)?;
+            }
+            Operation::Set {
+                target,
+                value,
+                span,
+                ..
+            } => span.ensure(
+                !private_control && !private(value) && !store.is_diagnostic_redacted(target.base),
+                "secret expression cannot control a public state write",
+            )?,
+            Operation::Emit {
+                action, arg, span, ..
+            } => span.ensure(
+                !private_control && !private(action) && !arg.as_deref().is_some_and(private),
+                "secret expression cannot control a public action",
+            )?,
+            Operation::Payload { .. } | Operation::ForwardPayload { path: None, .. } => {}
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Operation {
+    Payload {
+        path: PathId,
+        ty: crate::lowering::types::LinkedType,
+        codec: Option<crate::action_wire::WireCodec>,
+        span: SourceSpan,
+    },
+    ForwardPayload {
+        path: Option<PathId>,
+        ty: crate::lowering::types::LinkedType,
+        value: CompiledExpr,
+        span: SourceSpan,
+    },
+    Let {
+        path: PathId,
+        value: CompiledExpr,
+        span: SourceSpan,
+    },
     Set {
         target: PathAccess<PathId>,
         value: CompiledExpr,
@@ -71,6 +167,7 @@ pub(super) enum Operation {
     Emit {
         action: CompiledExpr,
         arg: Option<Box<CompiledExpr>>,
+        payload_type: Option<crate::lowering::types::LinkedType>,
         span: SourceSpan,
     },
     If {
@@ -86,7 +183,7 @@ pub(super) fn target(node: &BlueprintNode) -> Parsed<BlueprintEntry> {
     let name = entry.require_text("expected a writable path")?;
     Ok(BlueprintEntry {
         name: Some("bind:value".into()),
-        value: PropExpr::Expression(name.into()),
+        value: PropExpr::WriteTarget(name.into()),
         annotation: None,
         span: entry.span,
     })
@@ -98,6 +195,7 @@ pub(crate) struct RegisteredEvents {
     program: Arc<CompiledModule>,
     handlers: Vec<(u64, Handler)>,
     retired_epoch: Option<u64>,
+    submit_permits: Vec<Weak<SubmitPermit>>,
 }
 
 impl RegisteredEvents {
@@ -107,23 +205,23 @@ impl RegisteredEvents {
 }
 
 impl Operation {
-    fn writes(&self) -> bool {
-        match self {
-            Self::Set { .. } => true,
-            Self::Emit { .. } => false,
-            Self::If { yes, no, .. } => yes.iter().chain(no).any(Self::writes),
-        }
-    }
-
     fn span(&self) -> SourceSpan {
         match self {
-            Self::Set { span, .. } | Self::Emit { span, .. } | Self::If { span, .. } => *span,
+            Self::Payload { span, .. }
+            | Self::ForwardPayload { span, .. }
+            | Self::Let { span, .. }
+            | Self::Set { span, .. }
+            | Self::Emit { span, .. }
+            | Self::If { span, .. } => *span,
         }
     }
 
     fn visit_reads<'a>(&'a self, reads: &mut SmallVec<[&'a CompiledExpr; 8]>) {
         match self {
-            Self::Set { value, .. } => reads.push(value),
+            Self::Payload { .. } => (),
+            Self::Set { value, .. }
+            | Self::Let { value, .. }
+            | Self::ForwardPayload { value, .. } => reads.push(value),
             Self::Emit { action, arg, .. } => {
                 reads.push(action);
                 reads.extend(arg.as_deref());
@@ -149,23 +247,21 @@ impl DataStore {
         program: &Arc<CompiledModule>,
         handlers: Option<Box<[Handler]>>,
         reset: bool,
-    ) {
+    ) -> bool {
         let key = (tree.id(), node);
         let Some(handlers) = handlers else {
-            self.retire_node_events(tree, node);
-            return;
+            return self.retire_node_events(tree, node);
         };
         if !reset
-            && self.events.get(&key).is_some_and(|previous| {
-                Arc::ptr_eq(&previous.program, program)
-                    && previous
-                        .handlers
-                        .iter()
-                        .map(|(_, handler)| handler)
-                        .eq(handlers.iter())
-            })
+            && let Some(previous) = self.events.get_mut(&key)
+            && Arc::ptr_eq(&previous.program, program)
+            && previous
+                .handlers
+                .iter()
+                .map(|(_, handler)| handler)
+                .eq(handlers.iter())
         {
-            return;
+            return false;
         }
         let handlers: Vec<_> = handlers
             .into_iter()
@@ -190,14 +286,18 @@ impl DataStore {
                 program: program.clone(),
                 handlers,
                 retired_epoch: None,
+                submit_permits: Vec::new(),
             },
         );
+        true
     }
 
-    pub(super) fn retire_node_events(&mut self, tree: &mut UiTree, node: NodeId) {
-        if self.events.remove(&(tree.id(), node)).is_some() {
-            tree.set_authored_event_handlers(node, &[], Default::default());
+    pub(super) fn retire_node_events(&mut self, tree: &mut UiTree, node: NodeId) -> bool {
+        if self.events.remove(&(tree.id(), node)).is_none() {
+            return false;
         }
+        tree.set_authored_event_handlers(node, &[], Default::default());
+        true
     }
 
     pub(super) fn retain_exit_handlers(
@@ -207,6 +307,7 @@ impl DataStore {
         lifetime: &Arc<()>,
     ) {
         if let Some(routes) = self.events.get_mut(&(tree.id(), node)) {
+            routes.submit_permits.clear();
             routes
                 .handlers
                 .retain(|(_, handler)| is_exit_completion(&handler.event));
@@ -305,7 +406,7 @@ impl DataStore {
                     }
                 }
                 let key = (tree.id(), event.source);
-                let Some(routes) = self.events.remove(&key) else { continue; };
+                let Some(mut routes) = self.events.remove(&key) else { continue; };
                 let live = tree.kind(event.source).is_some() && tree.semantics_id(event.source) == event.entity;
                 let current = match event.transition_epoch {
                     Some(epoch) if routes.retired_epoch == Some(epoch) => {
@@ -316,14 +417,25 @@ impl DataStore {
                     None => live,
                 };
                 if current && event.input_is_current(tree) && let Some((_, handler)) = routes.handlers.iter().find(|(id, _)| *id == event.handler) {
-                    let batch_size = if routes.program.source.native { handler.blocks.len().max(1) } else { 1 };
+                    let batch_size = handler.blocks.len().max(1);
                     for blocks in handler.blocks.chunks(batch_size) {
                         let prepared = self.with_event_action_checkpoint(|store| {
-                            Prepared::evaluate(store, tree, &routes.program, blocks, &event, &mut confirm, routes.mount)
+                            Prepared::evaluate(store, tree, &routes.program, (blocks, handler.action_target.as_ref()), &event, &mut confirm, routes.mount)
                         });
                         if let Ok(prepared) = prepared {
                             self.publish_staged_writes(prepared.locals);
-                            for action in prepared.actions.into_iter().filter_map(|action| deliver(self, action, false)) {
+                            for action in prepared.actions {
+                                let Some(action) = deliver(self, action, false) else { continue; };
+                                if live && event.transition_epoch.is_none()
+                                    && matches!(&action, UiAction::Trigger { .. }) {
+                                    routes.submit_permits.retain(|permit| {
+                                        let Some(permit) = permit.upgrade() else {
+                                            return false;
+                                        };
+                                        permit.accept(self, event.handler, tree.semantics_id(event.source), event.tx);
+                                        true
+                                    });
+                                }
                                 append(action, event.transition_epoch.map(|epoch| (event.source, epoch)));
                             }
                         }
@@ -347,6 +459,26 @@ impl DataStore {
         });
         forwarded
     }
+
+    pub(super) fn register_submit(
+        &mut self,
+        tree: &UiTree,
+        node: NodeId,
+        permit: &Arc<SubmitPermit>,
+    ) -> Result<(), SubmitReceiptError> {
+        let routes = self
+            .events
+            .get_mut(&(tree.id(), node))
+            .ok_or(SubmitReceiptError::Expired)?;
+        routes
+            .submit_permits
+            .retain(|permit| permit.strong_count() != 0);
+        if routes.submit_permits.len() >= 32 {
+            return Err(SubmitReceiptError::Capacity);
+        }
+        routes.submit_permits.push(Arc::downgrade(permit));
+        Ok(())
+    }
 }
 
 pub(super) fn is_exit_completion(event: &EventKind) -> bool {
@@ -363,12 +495,19 @@ impl Prepared {
         store: &mut DataStore,
         tree: &UiTree,
         program: &CompiledModule,
-        blocks: &[Vec<Operation>],
+        (blocks, action_target): (&[Vec<Operation>], Option<&UiValue>),
         event: &AuthoredEvent,
         confirm: &mut impl FnMut(&AuthoredEvent, ActionId, &str) -> bool,
         mount: MountToken,
     ) -> Checked<Self> {
+        {
+            let mut captures = FxHashSet::default();
+            for block in blocks {
+                validate_public_effects(store, block, false, &mut captures)?;
+            }
+        }
         let mut locals = StagedWrites::default();
+        let mut captures = SmallVec::<[_; 4]>::new();
         let mut hosts = StagedWrites::default();
         let mut actions = SmallVec::new();
         let mut host_writes = FxHashSet::default();
@@ -427,19 +566,64 @@ impl Prepared {
                             invalid(span, crate::expr::EvalError::InexactUnsigned.to_string())
                                 .into()
                         }
-                        StagedEvalError::InvalidNativeOperand => invalid(
-                            span,
-                            crate::expr::EvalError::InvalidNativeOperand.to_string(),
-                        )
-                        .into(),
+                        StagedEvalError::InvalidOperand => {
+                            invalid(span, crate::expr::EvalError::InvalidOperand.to_string()).into()
+                        }
                         StagedEvalError::ListScanLimit => {
                             invalid(span, crate::expr::EvalError::ListScanLimit.to_string()).into()
                         }
+                        StagedEvalError::Arithmetic(fault) => crate::store::eval_issue(
+                            crate::expr::EvalError::Arithmetic(fault),
+                            max,
+                            span,
+                        ),
                     })?;
                 span.ensure(value.strings_fit(max), "event value exceeds string limit")?;
                 Ok::<_, crate::ValidationIssue>(value)
             };
             match op {
+                Operation::Payload {
+                    path,
+                    ty,
+                    codec,
+                    span,
+                } => {
+                    let value = event
+                        .payload
+                        .as_ref()
+                        .and_then(|value| match codec {
+                            Some(codec) if *value != UiValue::Null => codec.decode(value),
+                            _ => Some(value.clone()),
+                        })
+                        .filter(|value| ty.accepts(value))
+                        .ok_or_else(|| {
+                            invalid(*span, "snapshot payload does not match its event type")
+                        })?;
+                    span.ensure(value.strings_fit(max), "event payload exceeds string limit")?;
+                    locals.capture(*path, value);
+                    captures.push(*path);
+                }
+                Operation::ForwardPayload {
+                    path,
+                    ty,
+                    value,
+                    span,
+                } => {
+                    let value = evaluate(value, *span)?;
+                    span.ensure(
+                        ty.accepts(&value),
+                        "forwarded payload does not match its event type",
+                    )?;
+                    if let Some(path) = *path {
+                        locals.capture(path, value);
+                        captures.push(path);
+                    }
+                }
+                Operation::Let { path, value, span } => {
+                    let value = evaluate(value, *span)?;
+                    locals.capture(*path, value);
+                    captures.push(*path);
+                }
                 Operation::Set {
                     target,
                     value,
@@ -467,7 +651,7 @@ impl Prepared {
                             .map_err(rejected)?;
                         host_writes.insert(base);
                         actions.push(UiAction::SetPath {
-                            source: event.source,
+                            source: event.origin,
                             path,
                             mode: EditMode::Absolute(value),
                             phase: EditPhase::Commit,
@@ -484,16 +668,31 @@ impl Prepared {
                             .map_err(rejected)?;
                     }
                 }
-                Operation::Emit { action, arg, span } => {
+                Operation::Emit {
+                    action,
+                    arg,
+                    payload_type,
+                    span,
+                } => {
                     let span = *span;
                     let value = evaluate(action, span)?;
+                    span.ensure(
+                        action_target.is_none_or(|target| *target == value),
+                        "event action route changed after arming",
+                    )?;
                     if value == UiValue::Null || value.as_str() == Some("") {
                         continue;
                     }
                     let payload = arg.as_ref().map(|arg| evaluate(arg, span)).transpose()?;
+                    if let Some(ty) = payload_type {
+                        span.ensure(
+                            payload.as_ref().is_some_and(|payload| ty.accepts(payload)),
+                            "action payload does not match its linked type",
+                        )?;
+                    }
                     if let Some(signature) = value
                         .as_str()
-                        .and_then(|name| program.native_action_signatures.get(name))
+                        .and_then(|name| program.action_signatures.get(name))
                     {
                         span.ensure(
                             signature.accepts(payload.as_ref()),
@@ -514,7 +713,7 @@ impl Prepared {
                             confirmations.push((action, smol_str::SmolStr::new(prompt), span));
                         }
                         actions.push(UiAction::Trigger {
-                            source: event.source,
+                            source: event.origin,
                             action,
                             payload,
                             source_kind: event.source_kind,
@@ -539,6 +738,7 @@ impl Prepared {
                 }
             }
         }
+        locals.discard_captures(&captures);
         blocks
             .iter()
             .flatten()
@@ -568,7 +768,8 @@ fn access(
         .ok_or_else(|| invalid(span, "event path no longer exists"))?;
     span.ensure(
         store.privacy(base) != Some(PathPrivacy::Secret)
-            && store.privacy(path) != Some(PathPrivacy::Secret),
+            && store.privacy(path) != Some(PathPrivacy::Secret)
+            && (!store.is_diagnostic_redacted(path)),
         "event path is private",
     )?;
     if let Some(sandbox) = &program.sandbox

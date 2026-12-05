@@ -29,5 +29,5 @@ python3 tools/check_boundaries.py
 - **Runtime APIs, ABI budgets, or lifecycle changes**: read [Core Contracts](docs/contracts.md).
 - **Layering, subsystem topology, or ownership**: read [Architecture](docs/architecture.md) and the owning [ADR](docs/adr/README.md).
 - **Controls, skins, or capability placement**: read [ADR-0002](docs/adr/0002-capability-placement.md) and [ADR-0012](docs/adr/0012-skin-agnostic-controls.md).
-- **Editing or validating `.fret` files**: read the [authoring skill](skills/fret-authoring/SKILL.md).
+- **Editing or validating `.fret` files**: read the frozen [`@fret(1)` language specification](docs/fret-language-spec.md) and the [authoring skill](skills/fret-authoring/SKILL.md).
 - **Planned tracks and acceptance criteria**: read the [plan index](docs/plans/README.md).

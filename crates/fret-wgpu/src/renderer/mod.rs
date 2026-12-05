@@ -1,5 +1,6 @@
 //! Extract → Prepare → Render backend for caller-owned wgpu passes.
 
+mod admission;
 mod backdrop;
 mod clip;
 mod geometry;
@@ -29,6 +30,7 @@ use thiserror::Error;
 use crate::atlas::{GlyphAtlas, GlyphAtlasBudget, GlyphPins};
 use crate::batch::{BatchKey, Batcher, Bounds, Pipeline};
 
+pub use admission::{GpuAdmissionLimits, GpuAdmissionResource};
 pub use backdrop::BackdropSource;
 use backdrop::{BackdropDraw, BackdropPipelines, BackdropState};
 use clip::ClipState;
@@ -48,6 +50,17 @@ pub use target::{PassTargetKey, RendererCapabilities};
 #[cfg(feature = "vello")]
 pub use texture_transaction::TextureTransaction;
 use uniforms::Uniforms;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn noop_device() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let instance = wgpu::Instance::new(desc);
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    (adapter, device, queue)
+}
 
 const IDENTITY: Matrix = [
     [1.0, 0.0, 0.0, 0.0],
@@ -206,6 +219,14 @@ pub enum RenderError {
     InvalidSurface,
     #[error("attachment extent must be nonzero and within the device's 2D texture limit")]
     InvalidAttachmentExtent,
+    #[error("GPU admission exceeded for {resource:?}: requested {requested}, limit {limit}")]
+    GpuAdmissionExceeded {
+        resource: GpuAdmissionResource,
+        requested: u64,
+        limit: u64,
+    },
+    #[error("GPU attachment sample accounting overflowed")]
+    GpuAdmissionOverflow,
     #[error("color format {0:?} does not support premultiplied blending on this device")]
     UnsupportedColorFormat(wgpu::TextureFormat),
     #[error(
@@ -335,6 +356,7 @@ struct PrepareSignature {
     scale: f32,
     world_space: bool,
     snap_screen: bool,
+    admission: GpuAdmissionLimits,
     target: PassTargetKey,
 }
 
@@ -459,6 +481,9 @@ pub struct WgpuUiRenderer {
     pipelines: FxHashMap<PassTargetKey, PipelineSet>,
     layer_pipelines: FxHashMap<(PassTargetKey, BlendMode, bool), LayerBlendPipelines>,
     backdrop_pipelines: Option<Box<BackdropPipelines>>,
+    admission_limits: GpuAdmissionLimits,
+    admission_geometry: Geometry,
+    admission_revisions: ResourceRevisions,
     textures: FxHashMap<TextureId, Arc<TextureSlot>>,
     material_names: FxHashMap<Box<str>, MaterialId>,
     materials: FxHashMap<(MaterialId, PassTargetKey), Arc<Material>>,
@@ -501,6 +526,9 @@ impl WgpuUiRenderer {
             pipelines: FxHashMap::default(),
             layer_pipelines: FxHashMap::default(),
             backdrop_pipelines: None,
+            admission_limits: GpuAdmissionLimits::default(),
+            admission_geometry: Geometry::default(),
+            admission_revisions: ResourceRevisions::default(),
             textures: FxHashMap::default(),
             material_names: FxHashMap::default(),
             materials: FxHashMap::default(),
@@ -510,6 +538,12 @@ impl WgpuUiRenderer {
             next_material_id: 1,
             pipeline_owners: FxHashMap::default(),
         })
+    }
+
+    /// Sets the limits used to admit subsequent preparations on this renderer.
+    /// A rejected preparation leaves the last admitted pass available for recording.
+    pub fn set_gpu_admission_limits(&mut self, limits: GpuAdmissionLimits) {
+        self.admission_limits = limits;
     }
 
     pub fn create_pass_state(&self) -> UiPassState {

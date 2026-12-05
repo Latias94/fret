@@ -771,10 +771,25 @@ fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
             &mut store,
             parse_blueprint(
                 r#"
+        @fret(1)
+
         template Outline {
-            tree_view id=outline row-height=20 width=120 height=100 {
-                scroll_view id=viewport scroll-axis=vertical width=120 height=100 flex-direction=column {
-                    host_slot id=rows part=content width=120 flex-shrink=0
+            tree_view &outline {
+                key: "outline"
+                row-height: 20
+                width: 120px
+                height: 100px
+                scroll_view &viewport {
+                    key: "viewport"
+                    scroll-axis: "vertical"
+                    width: 120px
+                    height: 100px
+                    flex-direction: "column"
+                    host_slot &rows @part(content) {
+                        key: "rows"
+                        width: 120px
+                        flex-shrink: 0
+                    }
                 }
             }
         }
@@ -787,11 +802,17 @@ fn wheel_input_synchronizes_virtual_rows_before_the_next_hit_test() {
         .unwrap();
     let row_skin = parse_blueprint(
         r#"
+        @fret(1)
+
         template Row {
-            state row_key ""
-            state label ""
-            box part=item width=120 height=20 {
-                text "{label}"
+            state row_key: String = ""
+            state label: String = ""
+            box @part(item) {
+                width: 120px
+                height: 20px
+                text {
+                    value: label
+                }
             }
         }
     "#,

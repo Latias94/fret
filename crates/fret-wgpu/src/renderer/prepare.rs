@@ -173,6 +173,7 @@ impl WgpuUiRenderer {
             scale: surface.scale_factor(),
             world_space: matches!(surface, UiSurface::WorldSpace3D { .. }),
             snap_screen: matches!(surface, UiSurface::ScreenOverlay { .. }),
+            admission: self.admission_limits,
             target,
         };
         let (width, height) = signature.logical_size;
@@ -211,20 +212,6 @@ impl WgpuUiRenderer {
             state.last_stats.atlas_upload_bytes = 0;
             return Ok(state.last_stats);
         }
-        state.prepared = None;
-        state.last_stats = FrameStats::default();
-        state.resources.clear();
-        state.pipeline_pins = [None, None];
-        state.revisions.textures.clear();
-        state.revisions.materials.clear();
-        if !self.pipelines.contains_key(&target)
-            && let Err(error) = self.validate_target(target)
-        {
-            state.glyph_pins.retire();
-            state.glyph_pins = self.atlas.empty_pins();
-            return Err(error);
-        }
-        self.atlas.begin_frame();
         let mut pass = PreparedPass {
             queue: queue.clone(),
             signature,
@@ -235,8 +222,29 @@ impl WgpuUiRenderer {
             unresolved_font: false,
             viewport_size,
             pixel_extent: viewport_size.map(|size| size.ceil() as u32),
-            max_texture_dimension: self.device.limits().max_texture_dimension_2d,
+            max_texture_dimension: self
+                .device
+                .limits()
+                .max_texture_dimension_2d
+                .min(signature.admission.max_attachment_dimension),
         };
+        let admitted = self.preflight_compositing(state, list, &mut pass)?;
+        state.prepared = None;
+        state.last_stats = FrameStats::default();
+        state.resources.clear();
+        state.pipeline_pins = [None, None];
+        if admitted.is_none() {
+            state.revisions.textures.clear();
+            state.revisions.materials.clear();
+        }
+        if !self.pipelines.contains_key(&target)
+            && let Err(error) = self.validate_target(target)
+        {
+            state.glyph_pins.retire();
+            state.glyph_pins = self.atlas.empty_pins();
+            return Err(error);
+        }
+        self.atlas.begin_frame();
         // Recorded passes keep the old pin set until their GPU work completes.
         if Arc::get_mut(&mut state.glyph_pins).is_none() {
             state.glyph_pins.retire();
@@ -255,19 +263,22 @@ impl WgpuUiRenderer {
             source
         };
         let geometry = &mut state.geometry;
-        let mut stats = self
-            .collect(
+        let mut stats = if let Some(stats) = admitted {
+            stats
+        } else {
+            self.collect(
                 geometry,
                 list,
                 (&mut pass, state.layers.as_deref()),
                 &mut state.revisions,
                 &resolve,
-                pins,
+                Some(pins),
             )
             .inspect_err(|_| {
                 geometry.batcher.invalidate();
                 pins.clear();
-            })?;
+            })?
+        };
         if !self.capabilities.backdrop && !geometry.backdrops.is_empty() {
             geometry.batcher.invalidate();
             pins.clear();
@@ -423,16 +434,78 @@ impl WgpuUiRenderer {
         if geometry.layers.active_count == 0 {
             state.layers = None;
         } else {
-            state
-                .layers
-                .get_or_insert_with(Box::default)
-                .resize(geometry.layers.count());
+            let layers = state.layers.get_or_insert_with(Box::default);
+            layers.resize(geometry.layers.count());
+            layers.retire_replaced(&geometry.layers.draws);
         }
         state.pipeline_pins = [Some(target), layer_target]
             .map(|key| key.map(|key| Arc::clone(self.pipeline_owners.entry(key).or_default())));
         state.prepared = Some(pass);
         state.last_stats = stats;
         Ok(stats)
+    }
+
+    fn preflight_compositing(
+        &mut self,
+        state: &mut UiPassState,
+        list: &DrawList,
+        pass: &mut PreparedPass,
+    ) -> Result<Option<FrameStats>, RenderError> {
+        if !list.commands().iter().any(|cmd| match *cmd {
+            fret_render::DrawCmd::PushLayer { .. }
+            | fret_render::DrawCmd::BackdropBlur { .. }
+            | fret_render::DrawCmd::PushClip(_) => true,
+            fret_render::DrawCmd::Sprite { paint, .. }
+            | fret_render::DrawCmd::ExternalTexture { paint, .. } => paint
+                .and_then(|id| list.texture_paint(id))
+                .is_some_and(|paint| paint.corners != Default::default()),
+            _ => false,
+        }) {
+            return Ok(None);
+        }
+        let mut geometry = std::mem::take(&mut self.admission_geometry);
+        let mut revisions = std::mem::take(&mut self.admission_revisions);
+        revisions.textures.clear();
+        revisions.materials.clear();
+        let checked = self
+            .collect(
+                &mut geometry,
+                list,
+                (pass, state.layers.as_deref()),
+                &mut revisions,
+                &|_| None,
+                None,
+            )
+            .and_then(|stats| {
+                super::admission::admit_attachments(&geometry, pass, state.backdrop.as_deref())?;
+                Ok(stats)
+            });
+        let result = match checked {
+            Ok(stats) if list.glyphs().is_empty() && list.icons().is_empty() => {
+                std::mem::swap(&mut geometry, &mut state.geometry);
+                std::mem::swap(&mut revisions, &mut state.revisions);
+                Ok(Some(stats))
+            }
+            Ok(_) => {
+                geometry.batcher.invalidate();
+                Ok(None)
+            }
+            Err(
+                error @ (RenderError::GpuAdmissionExceeded { .. }
+                | RenderError::GpuAdmissionOverflow),
+            ) => {
+                geometry.batcher.invalidate();
+                Err(error)
+            }
+            Err(_) => {
+                // Let the normal collection path preserve its error ordering and invalidation.
+                geometry.batcher.invalidate();
+                Ok(None)
+            }
+        };
+        self.admission_geometry = geometry;
+        self.admission_revisions = revisions;
+        result
     }
 
     fn resources_current(&self, revisions: &ResourceRevisions) -> bool {

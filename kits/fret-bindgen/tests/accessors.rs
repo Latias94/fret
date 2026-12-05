@@ -58,7 +58,15 @@ fn instance_and_vector_handles_are_generated_and_work_on_the_live_store() {
             .iter()
             .copied()
             .find(|&node| tree.key(node) == Some(key))
-            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {key}; keys: {:?}",
+                    children
+                        .iter()
+                        .map(|&node| tree.key(node))
+                        .collect::<Vec<_>>()
+                )
+            })
     };
     let a = mounted.instance(by_key("a")).unwrap();
     let b = mounted.instance(by_key("b")).unwrap();
@@ -125,7 +133,12 @@ fn instance_and_vector_handles_are_generated_and_work_on_the_live_store() {
     assert_eq!(store.get_typed(paths.pos_x), Some(99_i32));
     assert!(Locals::HOST_ONLY.set(&mounted, &mut store, a, 52));
     assert_eq!(Locals::HOST_ONLY.get(&mounted, &store, a), Some(52));
-    assert!(Locals::ON_HIT.set(&mounted, &mut store, a, Some(Arc::from("hit"))));
+    assert!(Locals::ON_HIT.set(
+        &mounted,
+        &mut store,
+        a,
+        Some(generated::ActionRef::new(Arc::from("hit")))
+    ));
     assert!(Locals::ON_HIT.set(&mounted, &mut store, a, None));
     assert_eq!(Locals::ON_HIT.get(&mounted, &store, a), Some(None));
     assert_eq!(
@@ -177,7 +190,7 @@ fn instance_and_vector_handles_are_generated_and_work_on_the_live_store() {
         &mut tree,
         &mut store,
         &mut mounted,
-        parse_blueprint(&SOURCE.replace("caption \"lexical\"", "caption \"edited theme\""))
+        parse_blueprint(&SOURCE.replace("caption: \"lexical\"", "caption: \"edited theme\""))
             .unwrap(),
     )
     .unwrap();
@@ -231,10 +244,14 @@ fn overrides_for_channels_reject_non_numeric_codecs() {
 
 #[test]
 fn a_flat_path_can_use_a_reserved_override_prefix() {
-    let source = r#"
-        extern "local:A::choice" int
-        template A { state choice: int = 0; box; }
-    "#;
+    let source = r#"@fret(1)
+
+extern local_a_choice: Int = "local:A::choice"
+template A {
+    state choice: Int = 0
+    box
+}
+"#;
     let mut options = Options::default();
     options
         .path_types

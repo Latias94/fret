@@ -1,17 +1,25 @@
 //! Compiles declarative UI and reconciles edits against the live tree.
 //!
-//! Style blocks accept `transition bg "180ms" ease-out` and `animation pulse "1s" linear`.
-//! Timeline blocks use `keyframes pulse { at 0.0 { opacity 0; }; }`. Cues can be declared in
-//! styles or inline with `cue-click="audio/click.ogg" haptic=light`. `#null` clears a cue or animation.
+//! Style blocks accept `@transition(bg, 180ms, "ease-out")`. Define keyframes with
+//! `keyframes pulse { from { opacity: 0 }; to { opacity: 1 } }` and select them with `@animation`.
 
+mod admission;
+pub use admission::GpuAdmissionBudget;
 mod analysis;
+mod attachments;
+#[path = "../motion/choreography/mount.rs"]
+pub(crate) mod choreography;
 mod configuration;
+pub use attachments::DecoratorAttachment;
 pub(crate) mod events;
+pub use events::EventRoute;
 mod expand;
 mod instances;
 mod keymap;
 mod manifest;
 mod parts;
+mod portable;
+mod portal;
 mod reconcile;
 mod row_pool;
 mod semantics;
@@ -28,16 +36,25 @@ pub(crate) use crate::schema::is_text_tag;
 pub use analysis::StaticAnalysis;
 pub(crate) use expand::extract_manifest;
 pub use instances::InstanceId;
+pub use portable::{CompiledIr, DebugMap, FretbError};
 pub use reconcile::{
     CascadeDeclarationTrace, CascadePropertyTrace, MountedBlueprint, SubtreeBindings,
     mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
 };
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
-pub use row_pool::{GuardedRowAction, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError};
-pub use style::Selector;
+pub use row_pool::{
+    GuardedRowAction, GuardedVirtualDrop, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
+};
+pub use row_pool::{VirtualFieldSource, VirtualWriteScope};
+pub use style::{CascadeTier, Selector};
 pub(crate) use style::{coerce_kind, valid_compositing_binding, valid_edge_length};
 pub use virtual_adapter::{
     VirtualAdapterError, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowLease, VirtualRowSize,
+};
+
+pub use virtual_adapter::window::{
+    VirtualAxis, VirtualAxisSize, VirtualAxisWindow, VirtualCell, VirtualItemKey, VirtualKeyOracle,
+    VirtualReadingAnchor, VirtualRegion, VirtualRevision, VirtualWindowItem, VirtualWindowSnapshot,
 };
 
 pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<String>)>> {
@@ -47,16 +64,14 @@ pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<St
 use std::sync::Arc;
 
 use fret_core::text::TextEditConfig;
-use fret_core::{ActionId, EventKind, NodeId, NodeKind, PseudoState, WriteBinding};
+use fret_core::{NodeId, NodeKind, PseudoState, WriteBinding};
 use fret_core::{layout::Overflow, semantics::SemanticsNode};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Serialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use self::{
-    configuration::EventConfig,
-    style::{StyleRules, Theme},
-};
+use self::style::{StyleRules, Theme};
 use crate::SurfaceEnvironment;
 use crate::blueprint::{BlueprintEntry as Entry, SourceSpan as Span, UiBlueprint};
 use crate::expr::CompiledExpr as Expr;
@@ -67,14 +82,29 @@ use crate::schema::{
     ControlMetadata, ControlPortSpec, PartSpec, ProjectionSpec, PropSpec, PropType,
 };
 use crate::store::{BindingExpr, Extern};
-use crate::value::{PathInterner, UiValue, ValueKind};
+use crate::value::{PathId, PathInterner, UiValue, ValueKind};
+
+pub(crate) mod rich_text;
+mod submit;
+pub use submit::{SubmitGrant, SubmitReceipt, SubmitReceiptError};
 
 type ThemeStack = SmallVec<[SmolStr; 4]>;
+
+fn serialize_optional_reload_span<S: serde::Serializer>(
+    span: &Option<Span>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(transparent)]
+    struct Wire(#[serde(serialize_with = "crate::blueprint::SourceSpanWire::serialize")] Span);
+
+    span.map(Wire).serialize(serializer)
+}
 
 data_records! {
     /// Validated, store-independent declarations and expressions shared by mounted trees.
     [Default] pub struct CompiledModule {
-        source: Arc<UiBlueprint>, sandbox: Option<Sandbox>, symbols: PathInterner,
+        source: Arc<UiBlueprint>, authored_source: Option<Arc<UiBlueprint>>, sandbox: Option<Sandbox>, symbols: PathInterner,
         templates: FxHashMap<SmolStr, Template>, base: Theme, themes: FxHashMap<SmolStr, Theme>,
         visible: Vec<FxHashSet<u32>>, named_templates: FxHashMap<(u32, SmolStr), SmolStr>,
         sites: Option<instances::AuthoredSites>,
@@ -84,20 +114,27 @@ data_records! {
         externs: FxHashMap<SmolStr, (Extern, Span)>, actions: FxHashSet<SmolStr>, custom_tags: Vec<CustomTagSpec>,
         expressions: FxHashMap<(ExprMode, SmolStr, Span), Expr>, selector_attrs: Arc<FxHashSet<SmolStr>>, rtl_rules: bool,
         path_kinds: FxHashMap<SmolStr, ValueKind>,
-        native_externs: FxHashMap<(u32, SmolStr), SmolStr>,
-        native_parts: parts::PublicParts,
+        extern_aliases: FxHashMap<(u32, SmolStr), SmolStr>,
+        parts: parts::PublicParts,
+        attachments: attachments::Topology,
+        type_tables: Arc<crate::lowering::types::TypeGraph>,
         virtual_sites: virtual_adapter::VirtualSites,
-        native_action_signatures: FxHashMap<SmolStr, crate::action_wire::NativeActionSignature>,
+        action_signatures: FxHashMap<SmolStr, crate::action_wire::ActionSignature>,
         attached_styles: style::AttachedStyles,
         manifest: manifest::ManifestGraph,
+        portable_expressions: bool,
+        choreography: choreography::Compiled,
     }
     [] enum Template { Source(usize), Checking, Compiled(usize) }
-    [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Code, Target, Text, Localize, Native }
+    [Clone, Copy, PartialEq, Eq, Hash] enum ExprMode { Target, Value }
 }
 
 data_records! {
     [] enum PropertyValue { Literal(UiValue), Bound(BindingExpr), Declaration(Arc<[Entry]>, Effect), }
-    [PartialEq, Eq, Hash, Clone] struct Identity { group: SmolStr, key: SmolStr, ordinal: Option<usize>, }
+    [PartialEq, Eq, Hash, Clone] struct Identity {
+        group: SmolStr, key: SmolStr, ordinal: Option<usize>, key_kind: IdentityKeyKind,
+    }
+    [PartialEq, Eq, Hash, Clone, Copy] enum IdentityKeyKind { Derived, Text, Signed, Unsigned }
     /// Source-level properties and widget parts for an authored tag.
     #[non_exhaustive]
     [Clone, Copy] pub struct TagSpec {
@@ -112,6 +149,7 @@ data_records! {
         package: Option<&'static str>, contract: Option<u32>,
         commit_policies: &'static [(&'static str, &'static [crate::schema::CommitPolicy])],
         value_events: &'static [(&'static str, &'static str)],
+        record_types: Option<fn() -> Vec<crate::schema::TypeDescriptor>>,
     }
     /// Required properties are validated on the element. Reactive consumers still check the runtime kind.
     [Clone, Copy, PartialEq, Eq] pub struct CustomPropSpec { pub name: &'static str, pub kind: ValueKind, pub required: bool, }
@@ -125,28 +163,64 @@ data_records! {
         /// Parents whose authored children changed order.
         pub reordered: Vec<NodeId>,
     }
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    [Clone, Copy, PartialEq, Eq] pub enum ReloadResetReason {
+        ContainerShift, OwnerBoundaryReset, RouteChanged,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    [Clone, Copy, PartialEq, Eq] pub enum ReloadDecision {
+        Preserve, Reset(ReloadResetReason), Remove,
+    }
+    [Clone, PartialEq, Eq, Serialize] pub struct ReloadSurvivor {
+        pub previous: NodeId, pub current: Option<NodeId>,
+        #[serde(serialize_with = "crate::blueprint::SourceSpanWire::serialize")]
+        pub site: Span,
+        #[serde(serialize_with = "serialize_optional_reload_span")]
+        pub current_site: Option<Span>, pub evidence: ReloadEvidence,
+        pub decision: ReloadDecision, pub resources: ReloadResources,
+    }
+    [Clone, PartialEq, Eq, Serialize] pub struct ReloadEvidence {
+        pub key: Option<SmolStr>, pub handle: Option<SmolStr>,
+        pub instance: Option<InstanceId>, pub ordinal: Option<usize>,
+    }
+    [Clone, Copy, PartialEq, Eq, Serialize] pub struct ReloadResources {
+        pub retained_state: ReloadDecision, pub editor: ReloadDecision,
+        pub ime: ReloadDecision, pub focus: ReloadDecision,
+        pub capture: ReloadDecision, pub host_children: ReloadDecision,
+        pub presence: ReloadDecision, pub event_route: ReloadDecision,
+    }
+    [Default, Clone, PartialEq, Eq, Serialize] pub struct PatchImpactReport {
+        pub survivors: Vec<ReloadSurvivor>, pub entering: Vec<NodeId>,
+    }
     /// A Rust child attached directly to a blueprint container without a host slot.
     [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
     [] struct Desired {
         node: MountedNode, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
         conditional_children: bool,
-        link_scope: usize, explicit_id: bool, has_links: bool,
+        link_scope: usize, public_key: Option<SmolStr>, has_links: bool,
         visual: Option<semantics::VisualLink>,
+        attachment_endpoint: Option<Box<attachments::Endpoint>>,
+        portal_endpoint: Option<Box<portal::Endpoint>>,
         handlers: Option<Box<[events::Handler]>>, instance: Option<InstanceId>,
         virtual_viewport: Option<virtual_adapter::ViewportOwner>,
         virtual_row: Option<Box<virtual_adapter::VirtualRow>>,
+        choreography_site: Option<choreography::Site>,
     }
     [] struct MountedNode {
-        identity: Identity, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
+        identity: Identity, owner: Option<InstanceId>, tag: SmolStr, span: Span, props: Vec<Property>, rules: StyleRules,
         style: NodeStyleState, forced: Option<PseudoState>, active: Vec<Property>, effects: Option<Box<Effects>>,
         text_edit: Option<TextEditConfig>, text_selectable: bool, max_string_bytes: Option<usize>, writes: WriteBindings, host_container: bool,
-        event: EventConfig, button_container: bool, presence: Option<PresenceProperties>,
+        button_container: bool, presence: Option<PresenceProperties>,
+        controller_outputs: Box<[(SmolStr, PathId)]>,
     }
     [Clone, Copy, PartialEq, Eq] struct PresenceProperties { primary: &'static str, default: Option<&'static str>, }
     [Clone, Default, PartialEq] struct NodeStyleState {
         pseudo: PseudoState, classes: SmallVec<[SmolStr; 2]>, class_bits: u64, attrs: SmallVec<[(SmolStr, UiValue); 2]>, rtl: bool,
         theme: theme_scope::ThemeScope, selector_id: Option<SmolStr>, part: Option<SmolStr>, caller_class: Option<Arc<str>>,
         endpoints: Option<Arc<[parts::Endpoint]>>,
+        facts: Option<Arc<FxHashMap<crate::lowering::types::FactId, UiValue>>>,
     }
     /// Configures instance-local state without mutating the compiled module.
     [Default] pub struct MountOptions {
@@ -217,6 +291,7 @@ impl TagSpec {
             && self.contract == other.contract
             && self.commit_policies == other.commit_policies
             && self.value_events == other.value_events
+            && same_factory(self.record_types, other.record_types)
             && same_factory(self.authoring, other.authoring)
     }
     pub const fn new(tag: &'static str, props: &'static [CustomPropSpec]) -> Self {
@@ -239,6 +314,7 @@ impl TagSpec {
             contract: None,
             commit_policies: &[],
             value_events: &[],
+            record_types: None,
         }
     }
 
@@ -309,6 +385,23 @@ impl TagSpec {
         self.value_events
             .iter()
             .find_map(|(event, kind)| (*event == name).then_some(*kind))
+    }
+
+    pub(crate) fn value_events(&self) -> &'static [(&'static str, &'static str)] {
+        self.value_events
+    }
+
+    /// Supplies named record types used by this tag's authoring contract.
+    pub const fn with_record_types(
+        mut self,
+        types: fn() -> Vec<crate::schema::TypeDescriptor>,
+    ) -> Self {
+        self.record_types = Some(types);
+        self
+    }
+
+    pub(crate) fn record_types(&self) -> Vec<crate::schema::TypeDescriptor> {
+        self.record_types.map_or_else(Vec::new, |types| types())
     }
 
     /// Describes properties consumed by the tag in addition to general properties.
@@ -447,9 +540,8 @@ impl PartialEq for PropertyValue {
         }
     }
 }
-type EventActions = SmallVec<[(EventKind, ActionId); 2]>;
 type WriteBindings = SmallVec<[(SmolStr, WriteBinding); 1]>;
 
 accessors! {
-    pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "else-if" | "else" | "for" | "virtual-for" | "match" | "slot" | "use");
+    pub(crate) fn is_flow(tag: &str) -> bool = matches!(tag, "if" | "else-if" | "else" | "for" | "virtual-for" | "match" | "match-arm" | "slot" | "use");
 }

@@ -1,6 +1,6 @@
 # fret-syntax
 
-The native Fret lexer, lossless concrete syntax tree, fragment parsers, recovery diagnostics, and source coordinates. The frontend is hostless and has no dependencies.
+The Fret lexer, lossless concrete syntax tree, fragment parsers, recovery diagnostics, and source coordinates. The frontend is hostless and has no dependencies.
 
 ```rust
 use fret_syntax::{parse, ast::{AstNode, Module}};
@@ -15,7 +15,7 @@ assert_eq!(module.templates().count(), 1);
 
 Green tokens contain only a kind and byte width. Immutable green nodes share their children through `Arc`. Red cursors calculate absolute byte ranges and resolve text against a single shared source snapshot. `ast` exposes typed views for declarations, expressions, selectors and directive payloads. `LineIndex` translates between zero-based byte and UTF-16 positions.
 
-Use `parse_expr`, `parse_selector`, `parse_type`, `parse_token_path`, `parse_interpolation`, and `parse_directive` for native fragments. `parse_interpolation` accepts `hp:.2` or `{hp:.2}`. `parse_directive` checks the supplied owner and standalone or attachment form for known directives. All entry points use the same lexer and parser. Syntax diagnostics are available even when the resulting tree contains damage.
+Use `parse_expr`, `parse_selector`, `parse_type`, `parse_token_path`, `parse_interpolation`, and `parse_directive` for syntax fragments. `parse_interpolation` accepts `hp:.2` or `{hp:.2}`. `parse_directive` checks the supplied owner and standalone or attachment form for known directives. All entry points use the same lexer and parser. Syntax diagnostics are available even when the resulting tree contains damage.
 
 `ParseLimits` bounds source bytes, syntax depth, and diagnostics. Lexing caps tokens and restart points at 1,048,576 and 524,288 respectively, further bounded by the byte budget. The lexer reserves separate slots for the terminal checkpoint, EOF, and any unprocessed suffix. An input exceeding the byte budget returns an empty snapshot with a `ByteLimitExceeded` diagnostic. If lexing or parsing stops early within an accepted snapshot, a trailing error node preserves the unprocessed bytes.
 

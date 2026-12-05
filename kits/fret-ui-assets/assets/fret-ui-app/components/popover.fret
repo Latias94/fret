@@ -1,36 +1,84 @@
+@fret(1)
+
 import "button.fret"
 import "overlay_motion.fret"
-
-layer "components" {
-    style ".app-popover" { min-width 0; flex-direction column; align-items start; }
-    style ".app-popover-panel" { gap $space.sm; padding $space.md; radius $radius.md; }
-    style ".app-popover-title" { font-size $font.size-md; }
-    style ".app-popover-description" { font-size $font.size-sm; }
+style (.app-popover) {
+    min-width: 0px
+    flex-direction: "column"
+    align-items: "start"
 }
-
+style (.app-popover-panel) {
+    gap: $(space.sm)
+    padding: $(space.md)
+    radius: $(radius.md)
+}
+style (.app-popover-title) {
+    font-size: $(font.size-md)
+}
+style (.app-popover-description) {
+    font-size: $(font.size-sm)
+}
 export template Popover {
-    param open
-    param title "Details"
-    param description ""
-    param trigger_label "Show details"
-    param on_open #null
-    param on_dismiss #null
-        popover id=popover class=app-popover bind:open="{open}" delegate-open="{on_open != null}" \
-            delegate-dismiss="{on_dismiss != null}" trigger-wrapper="{has_slot('trigger')}" ...rest {
-            if "{has_slot('trigger')}" id=popover-custom-trigger {
-                box id=popover-anchor part=trigger { slot trigger id=custom-trigger; }
+    param inout open: Bool
+    param title: String = "Details"
+    param description: String = ""
+    param trigger_label: String = "Show details"
+    param attached: Bool = false
+    param request_open: Bool = false
+    param request_dismiss: Bool = false
+    event open()
+    event dismiss()
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box {
+        display: "contents"
+        popover &popover @class(app-attached-overlay, attached) ...root {
+            key: "popover"
+            class: "app-popover"
+            open <=>? open
+            delegate-open: request_open
+            delegate-dismiss: request_dismiss
+            trigger-wrapper: !attached && has_slot("trigger")
+            if (!attached) {
+                if (has_slot("trigger")) {
+                    box &popover_anchor @part(trigger) {
+                        slot trigger
+                    }
+                } else {
+                    button &popover_trigger @part(trigger) {
+                        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
+                        label: trigger_label
+                        on click => {
+                            if (!open) { emit self::open() }
+                        }
+                    }
+                }
             }
-            else {
-                button id=popover-trigger part=trigger class="app-button app-button-text" variant=outline size=sm label="{trigger_label}" on-click="{open ? null : on_open}"
-            }
-            box id=popover-panel part=content class="app-overlay-surface app-popover-panel app-overlay-motion app-overlay-motion-anchored" \
-                width="{min(272, $env.vw - 2 * $space.lg)}" on-dismiss="{on_dismiss}" labelled-by="#popover-title" described-by="#popover-description" {
-                box part=panel flex-direction=column gap=$space.sm {
-                text id=popover-title part=title class="app-overlay-title app-popover-title" value="{title}"
-                text id=popover-description part=description class="app-overlay-description app-popover-description" value="{description}" when="{description != ''}"
-                slot body id=body
-                slot footer id=footer
+            box &popover_panel @part(content) {
+                key: "popover_panel"
+                overscroll-behavior: "contain"
+                class: "app-overlay-surface app-popover-panel app-overlay-motion app-overlay-motion-anchored"
+                width: min(272, $(env.vw) - 2 * $(space.lg))
+                on dismiss => emit self::dismiss()
+                labelled-by: "#popover_title"
+                described-by: "#popover_description"
+                col {
+                    gap: $(space.sm)
+                    text &popover_title {
+                        key: "popover_title"
+                        class: "app-overlay-title app-popover-title"
+                        value: title
+                    }
+                    if (description != "") {
+                        text &popover_description {
+                            key: "popover_description"
+                            class: "app-overlay-description app-popover-description"
+                            value: description
+                        }
+                    }
+                    slot body
+                    slot footer
                 }
             }
         }
+    }
 }

@@ -1,94 +1,89 @@
-tokens {
-    surface.base "#000000"
-    surface.raised "#0A0A0A"
-    surface.elevated "#141414"
-    surface.overlay "#000000"
-    surface.input "#000000"
-    surface.hover "#141414"
-    surface.pressed "#0A0A0A"
-    surface.clip "border-box"
-    slider.track "#626262"
+@fret(1)
 
-    text.primary "#FFFFFF"
-    text.secondary "#F4F4F4"
-    text.muted "#D4D4D4"
-    text.disabled "#AFAFAF"
-    text.on-accent "#000000"
-    text.placeholder $text.muted
-    text.selection "#FFFFFF14"
-    text.caret $text.primary
-
-    accent.primary "#FFFFFF"
-    accent.hover "#E5E5E5"
-    accent.active "#CCCCCC"
-    accent.subtle "#141414"
-    accent.brand $accent.primary
-
-    border.subtle "#8C8C8C"
-    border.default "#B3B3B3"
-    border.strong "#FFFFFF"
-    border.focus "#FFDF5D"
-
-    status.info "#B6D8FF"
-    status.info-ink $status.info
-    status.info-tint "#10243A"
-    status.info-solid $status.info
-    status.info-on-solid "#000000"
-    status.success "#A7F4C8"
-    status.success-ink $status.success
-    status.success-tint "#102A20"
-    status.success-solid $status.success
-    status.success-on-solid "#000000"
-    status.warning "#FFE38A"
-    status.warning-ink $status.warning
-    status.warning-tint "#2E240F"
-    status.warning-solid $status.warning
-    status.warning-on-solid "#000000"
-    status.danger "#FFB6B6"
-    status.danger-ink $status.danger
-    status.danger-tint "#301616"
-    status.danger-solid $status.danger
-    status.danger-on-solid "#000000"
-
-    rim.highlight "#00000000"
-    shadow.overlay "#00000000"
-    shadow.control "none"
-    shadow.overlay-recipe "none"
-    shadow.solid "none"
-    shadow.pressed "none"
-    scrim.modal "#000000B3"
-    overlay.blur 0
-
-    control.height 32
-    control.height-xs 24
-    control.height-sm 28
-    control.height-md 32
-    control.height-lg 36
-    control.height-xl 40
-    control.row-height 28
-    control.disabled-fill-mix 0.14
-    space.hairline 1
-    space.xs 4
-    space.sm 8
-    space.md 12
-    space.lg 16
-    space.xl 24
-    radius.xs 4
-    radius.sm 6
-    radius.md 8
-    radius.lg 10
-    radius.xl 14
-    radius.2xl 16
-    radius.pill 999
-
-    font.ui "Inter Variable, Inter, Noto Sans, system-ui, sans-serif"
-    font.mono "JetBrains Mono, ui-monospace, monospace"
-    font.size-2xs 11
-    font.size-xs 12
-    font.size-sm 13
-    font.size-md 14
-    font.size-lg 16
-    font.size-xl 18
-    font.size-2xl 20
-    font.size-3xl 24
+@tokens {
+    export surface.base: Color = #000000
+    export surface.raised: Color = #0A0A0A
+    export surface.elevated: Color = #141414
+    export surface.overlay: Color = #000000
+    export surface.input: Color = #000000
+    export surface.hover: Color = #141414
+    export surface.pressed: Color = #0A0A0A
+    export surface.clip: String = "border-box"
+    export slider.track: Color = #626262
+    export text.primary: Color = #FFFFFF
+    export text.secondary: Color = #F4F4F4
+    export text.muted: Color = #D4D4D4
+    export text.disabled: Color = #AFAFAF
+    export text.on-accent: Color = #000000
+    export text.placeholder: Color = $(text.muted)
+    export text.selection: Color = #FFFFFF14
+    export text.caret: Color = $(text.primary)
+    export accent.primary: Color = #FFFFFF
+    export accent.hover: Color = #E5E5E5
+    export accent.active: Color = #CCCCCC
+    export accent.subtle: Color = #141414
+    export accent.brand: Color = $(accent.primary)
+    export border.subtle: Color = #8C8C8C
+    export border.default: Color = #B3B3B3
+    export border.strong: Color = #FFFFFF
+    export border.focus: Color = #FFDF5D
+    export status.info: Color = #B6D8FF
+    export status.info-ink: Color = $(status.info)
+    export status.info-tint: Color = #10243A
+    export status.info-solid: Color = $(status.info)
+    export status.info-on-solid: Color = #000000
+    export status.success: Color = #A7F4C8
+    export status.success-ink: Color = $(status.success)
+    export status.success-tint: Color = #102A20
+    export status.success-solid: Color = $(status.success)
+    export status.success-on-solid: Color = #000000
+    export status.warning: Color = #FFE38A
+    export status.warning-ink: Color = $(status.warning)
+    export status.warning-tint: Color = #2E240F
+    export status.warning-solid: Color = $(status.warning)
+    export status.warning-on-solid: Color = #000000
+    export status.danger: Color = #FFB6B6
+    export status.danger-ink: Color = $(status.danger)
+    export status.danger-tint: Color = #301616
+    export status.danger-solid: Color = $(status.danger)
+    export status.danger-on-solid: Color = #000000
+    export rim.highlight: Color = #00000000
+    export shadow.overlay: Color = #00000000
+    export shadow.control: String = "none"
+    export shadow.overlay-recipe: String = "none"
+    export shadow.solid: String = "none"
+    export shadow.pressed: String = "none"
+    export scrim.modal: Color = #000000B3
+    export overlay.blur: Int = 0
+    export control.height: Int = 32
+    export control.height-xs: Int = 24
+    export control.height-sm: Int = 28
+    export control.height-md: Int = 32
+    export control.height-lg: Int = 36
+    export control.height-xl: Int = 40
+    export control.row-height: Int = 28
+    export control.disabled-fill-mix: Number = 0.14
+    export space.hairline: Int = 1
+    export space.xs: Int = 4
+    export space.sm: Int = 8
+    export space.md: Int = 12
+    export space.lg: Int = 16
+    export space.xl: Int = 24
+    export radius.xs: Int = 4
+    export radius.sm: Int = 6
+    export radius.md: Int = 8
+    export radius.lg: Int = 10
+    export radius.xl: Int = 14
+    export radius["2xl"]: Int = 16
+    export radius.pill: Int = 999
+    export font.ui: String = "Inter Variable, Inter, Noto Sans, system-ui, sans-serif"
+    export font.mono: String = "JetBrains Mono, ui-monospace, monospace"
+    export font.size-2xs: Int = 11
+    export font.size-xs: Int = 12
+    export font.size-sm: Int = 13
+    export font.size-md: Int = 14
+    export font.size-lg: Int = 16
+    export font.size-xl: Int = 18
+    export font.size-2xl: Int = 20
+    export font.size-3xl: Int = 24
 }

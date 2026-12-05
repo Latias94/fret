@@ -1,6 +1,22 @@
-style ".outer" { color $missing; }
+@fret(1)
+
+style (.outer) {
+    color: $(missing)
+}
 template Main {
-    box class=outer { tokens { subtree "#aabbcc"; }; box color=$subtree; }
-    box width="{$env.vw + 1}"
-    text id=other aria-label="主题" label="{$subtree}"
+    box {
+        class: "outer"
+        @tokens {
+            subtree: #aabbcc
+        }
+        box {
+            color: $(subtree)
+        }
+    }
+    box {
+        width: $(env.vw) + 1
+    }
+    text &other {
+        aria-label: "主题"; label: $(subtree)
+    }
 }

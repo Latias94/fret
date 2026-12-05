@@ -1,2 +1,8 @@
-tokens { accent "#123456"; }
-export style ".accent" { bg $accent; }
+@fret(1)
+
+@tokens {
+    accent: #123456
+}
+export style (.accent) {
+    bg: $(accent)
+}

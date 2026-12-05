@@ -28,7 +28,7 @@
 
 ### 1. `fret-inspector`
 - **Purge all Studio hardcoding** (`crates/fret-widgets/src/property_inspector/selection/rows.rs`, `color.rs`, `asset.rs`):
-  - Replace 400 lines of `writeln!` KDL generation (`use PropertyRow`, `use Vec3Row`, `.studio-inspector-*`, `"PROPERTY"`, `"VALUE"`) with **typed row view-models projected into `DataStore` + skin slot/part templates**.
+  - Replace 400 lines of `writeln!`-generated inspector markup for `PropertyRow` and `Vec3Row`, including `.studio-inspector-*` classes and the `PROPERTY` and `VALUE` labels, with **typed row view-models projected into `DataStore` + skin slot/part templates**.
   - Remove `"ColorPickerPopover"` / `"color-picker-hex"` hardcoding in `color.rs` -> bind strictly via explicit `ColorPickerParts` / `CustomTagSpec`.
   - Remove `"fret-ui-studio.asset.*"` hardcoding in `asset.rs` -> use neutral default action IDs overridable via `AssetPickerConfig`.
 - **Pro Reflection Inspector Features**:
@@ -47,7 +47,7 @@
 
 ### 2. `fret-devtools`
 - **Zero-idle-cost on-demand observability**: subscribes only while open; zero steady-frame sampling when closed; never puts clocks or full event logs into `CoreFrameStats`; redacts `PathPrivacy::Secret`.
-- **Purge hardcoded cyan KDL (`#17222b` / `#426788`)**: render via caller-supplied / theme-tokenized `.fret` skin following host Dark/Light/HC.
+- **Theme DevTools colors.** Move hardcoded cyan values (`#17222b` / `#426788`) into a caller-supplied `.fret` skin with tokens for the host's dark, light, and high-contrast themes.
 - **5 Diagnostic Views**:
   1. **Elements**: virtualized searchable node tree + box-model/clip/dirty/batch overlays + forced pseudo-states.
   2. **Cascade**: per-property winner/loser rules, `@layer`, specificity, source location, and token dereference chain.

@@ -87,12 +87,22 @@ fn snapshot_round_trips_public_sources_by_name() {
 #[test]
 fn hydration_preserves_destination_privacy_and_notifies_mount_readers() {
     let source = r#"
-        extern limit i64 read-only=#true
-        state count: int = 0
-        computed doubled "count * 2"
+        @fret(1)
+
+        extern readonly limit: Int = "limit"
+        state count: Int = 0
+        computed doubled: Value = count * 2
         template Main {
-            text id=count "{doubled}"
-            text id=label "{label}" when="{visible}"
+            text &count {
+                key: "count";
+                value: doubled
+            }
+            if (visible) {
+                text &label {
+                    key: "label";
+                    value: label
+                }
+            }
         }
     "#;
     let namespace = MountId("hydration".into());
@@ -156,10 +166,14 @@ fn hydration_preserves_destination_privacy_and_notifies_mount_readers() {
 #[test]
 fn snapshot_restores_mount_state_and_only_matching_live_instance_names() {
     let source = r#"
-        state count 0
+        @fret(1)
+
+        state count: Int = 0
         template Main {
-            state draft: string = "initial"
-            text "{count}: {draft}"
+            state draft: String = "initial"
+            text {
+                value: f"{count}: {draft}"
+            }
         }
     "#;
     let namespace = MountId("pane".into());
@@ -214,14 +228,21 @@ fn pooled_visual_links_follow_the_new_key_after_recycling() {
     use fret_core::PseudoState;
 
     let module = parse_blueprint(
-        r##"
+        r#"
+        @fret(1)
+
         template Row {
-            state selected #false
-            box id=source selected="{selected}" {
-                text id=decoration "Mark" visual-from="#source selected hover"
+            state selected: Bool = false
+            box &source {
+                key: "source";
+                selected: selected
+                text &decoration @visual-from(&source, selected, hover) {
+                    key: "decoration";
+                    value: "Mark"
+                }
             }
         }
-    "##,
+    "#,
     )
     .unwrap()
     .compile(&[])
@@ -258,14 +279,18 @@ fn invalid_first_row_leaves_the_unassigned_slot_without_visual_links() {
     use fret_data::patch::{VirtualRowPool, VirtualRowPoolError};
 
     let module = parse_blueprint(
-        r##"
+        r#"
+        @fret(1)
+
         template Row {
-            state selected: bool = #true
-            box id=source selected="{selected}" {
-                box id=decoration visual-from="#source selected"
+            state selected: Bool = true
+            box &source {
+                key: "source";
+                selected: selected
+                box &decoration @visual-from(&source, selected) { key: "decoration"; }
             }
         }
-        "##,
+        "#,
     )
     .unwrap()
     .compile(&[])
@@ -293,10 +318,13 @@ fn invalid_first_row_leaves_the_unassigned_slot_without_visual_links() {
 
 #[test]
 fn recycled_row_sources_are_excluded_from_capture_and_hydration() {
-    let module = parse_blueprint(r#"template Row { state title ""; text "{title}"; }"#)
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let module = parse_blueprint(
+        r#"@fret(1)
+template Row { state title: String = ""; text { value: title } }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());

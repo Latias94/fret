@@ -73,8 +73,15 @@ fn surface_clock_advances_once_and_removed_mounts_deliver_final_deltas() {
     let mut paint_cache = PaintCache::default();
     let mut draw_list = DrawList::default();
     let source = r#"
+        @fret(1)
+
         template Root {
-            toggle id=toggle { box part=trigger width=32 height=20; }
+            toggle &toggle { key: "toggle";
+                box @part(trigger) {
+                    width: 32px
+                    height: 20px
+                }
+            }
         }
     "#;
     let mut mount = controls
@@ -143,11 +150,13 @@ fn surface_clock_advances_once_and_removed_mounts_deliver_final_deltas() {
 
 #[test]
 fn attaching_an_undrained_mount_retires_controls_when_its_root_is_removed() {
-    let blueprint =
-        parse_blueprint("template Root { toggle id=toggle { box id=trigger part=trigger; } }")
-            .unwrap()
-            .compile(CONTROL_TAGS)
-            .unwrap();
+    let blueprint = parse_blueprint(
+        r#"@fret(1)
+template Root { toggle &toggle { key: "toggle"; box &trigger @part(trigger) { key: "trigger" } } }"#,
+    )
+    .unwrap()
+    .compile(CONTROL_TAGS)
+    .unwrap();
     for use_surface_frame in [false, true] {
         let mut tree = UiTree::new();
         let mut store = DataStore::new();

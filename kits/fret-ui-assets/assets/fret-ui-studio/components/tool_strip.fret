@@ -1,85 +1,161 @@
-layer "studio-components" {
-    style ".studio-tool-strip" {
-        width "100%"
-        height $density.chrome
-        flex-shrink 0
-        align-items center
-        gap $space.lg
-        padding-start $space.sm
-        padding-end $space.lg
-        border-bottom-width 1
-        border-color $border.subtle
-        bg $surface.frame
+@fret(1)
+
+layer components {
+    style (.studio-tool-strip) {
+        width: 100%
+        height: $(density.chrome)
+        flex-shrink: 0
+        align-items: "center"
+        gap: $(space.lg)
+        padding-start: $(space.sm)
+        padding-end: $(space.lg)
+        border-bottom-width: 1
+        border-color: $(border.subtle)
+        bg: $(surface.frame)
     }
-    style ".studio-tool-list" {
-        width 0
-        height "100%"
-        min-width 0
-        flex-grow 1
-        align-items center
-        gap $space.xs
-        padding-start $space.xs
-        padding-end $space.xs
+    style (.studio-tool-list) {
+        width: 0px
+        height: 100%
+        min-width: 0px
+        flex-grow: 1
+        align-items: "center"
+        gap: $(space.xs)
+        padding-start: $(space.xs)
+        padding-end: $(space.xs)
     }
-    style ".studio-tool-strip.vertical" { width auto; height "100%"; flex-direction column; }
-    style ".studio-tool-list.vertical" { width "100%"; height 0; min-height 0; flex-direction column; }
-    style ".studio-tool-button" {
-        height $density.row
-        flex-shrink 0
-        align-items center
-        gap $space.sm
-        padding-start $space.md
-        padding-end $space.md
-        radius $radius.sm
-        border-width 1
-        border-color "{alpha($border.strong, 0)}"
-        cursor pointer
-        transition bg "80ms" ease-out
-        transition border-color "80ms" ease-out
+    style (.studio-tool-strip.vertical) {
+        width: "auto"
+        height: 100%
+        flex-direction: "column"
     }
-    style ".studio-tool-button:hover" { bg $surface.hover; border-color $border.strong; }
-    style ".studio-tool-button:active" { bg $surface.pressed; border-color $border.strong; transition bg "0ms" linear; transition border-color "0ms" linear; }
-    style ".studio-tool-button:selected" { bg $accent.subtle; border-color $accent.primary; }
-    style ".studio-tool-button:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
-    style ".studio-tool-button:selected:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
-    style ".studio-tool-button:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
-    style ".studio-tool-button:disabled" { bg $surface.frame; border-color "{alpha($border.strong, 0)}"; cursor auto; }
-    style ".studio-tool-button:selected:disabled" { bg $surface.panel; border-color $border.default; }
-    style ".studio-tool-label" {
-        font-family $font.ui
-        font-size $font.size-sm
-        font-weight 500
-        text-box-trim "cap-alphabetic"
-        wrap #false
+    style (.studio-tool-list.vertical) {
+        width: 100%
+        height: 0px
+        min-height: 0px
+        flex-direction: "column"
     }
-    style ".studio-tool-ink" { color $text.secondary; }
-    style ".studio-tool-ink.studio-tool-current" { color $text.primary; }
-    style ".studio-tool-ink:disabled" { color $text.disabled; }
+    style (.studio-tool-button) {
+        height: $(density.row)
+        flex-shrink: 0
+        align-items: "center"
+        gap: $(space.sm)
+        padding-start: $(space.md)
+        padding-end: $(space.md)
+        radius: $(radius.sm)
+        border-width: 1
+        border-color: alpha($(border.strong), 0)
+        cursor: "pointer"
+        @transition(bg, 80.0ms, "ease-out")
+        @transition(border-color, 80.0ms, "ease-out")
+    }
+    style (.studio-tool-button:hover) {
+        bg: $(surface.hover)
+        border-color: $(border.strong)
+    }
+    style (.studio-tool-button:active) {
+        bg: $(surface.pressed)
+        border-color: $(border.strong)
+        @transition(bg, 0.0ms, "linear")
+        @transition(border-color, 0.0ms, "linear")
+    }
+    style (.studio-tool-button:selected) {
+        bg: $(accent.subtle)
+        border-color: $(accent.primary)
+    }
+    style (.studio-tool-button:selected:hover) {
+        bg: mix($(accent.subtle), $(surface.hover), 0.35)
+        border-color: $(accent.primary)
+    }
+    style (.studio-tool-button:selected:active) {
+        bg: mix($(accent.subtle), $(surface.pressed), 0.6)
+        border-color: $(accent.primary)
+    }
+    style (.studio-tool-button:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    style (.studio-tool-button:disabled) {
+        bg: $(surface.frame)
+        border-color: alpha($(border.strong), 0)
+        cursor: "auto"
+    }
+    style (.studio-tool-button:selected:disabled) {
+        bg: $(surface.panel)
+        border-color: $(border.default)
+    }
+    style (.studio-tool-label) {
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        font-weight: 500
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+    }
+    style (.studio-tool-ink) {
+        color: $(text.secondary)
+    }
+    style (.studio-tool-ink.studio-tool-current) {
+        color: $(text.primary)
+    }
+    style (.studio-tool-ink:disabled) {
+        color: $(text.disabled)
+    }
+}
+export struct ToolItem {
+    id: RowKey
+    label: String
+    icon: String? = null
+    shortcut: String? = null
+    checked: Bool? = null
+    disabled: Bool = false
 }
 
-export template "ToolStrip" {
-    param label "Viewport tools"
-    param tools #null
-    param active_key #null
-    param on_activate "fret-ui-studio.tools.activate"
-    param orientation "horizontal"
-
-    toolbar id=tool-strip part=toolbar class=studio-tool-strip class:vertical="{orientation == 'vertical'}" \
-        orientation="{orientation}" aria-label="{label}" ...rest {
-        box part=item display=none pointer-filter=ignore-tree
-        scroll_view id=tools part=tools class=studio-tool-list class:vertical="{orientation == 'vertical'}" focusable=#false scroll-axis="{orientation}" {
-            for id=tool-items item=tool in="{tools}" key=id {
-                button id=activate part=item class=studio-tool-button aria-label="{tool.label}" \
-                    selected="{tool.id == active_key}" disabled="{tool.disabled == true}" on-click="{on_activate}" arg="{tool.id}" {
-                    if "{tool.icon != null}" id=has-icon {
-                        icon id=tool-icon path="{tool.icon}" width=14 height=14 stroke-width=1.8 flex-shrink=0 class=studio-tool-ink \
-                            class:studio-tool-current="{tool.id == active_key}" pointer-filter=ignore-tree
+export template ToolStrip {
+    param label: String = "Viewport tools"
+    param tools: List<ToolItem> = []
+    param active_key: RowKey? = null
+    event activate(RowKey)
+    param orientation: "horizontal" | "vertical" = "horizontal"
+    forward root: Props<Layout, Paint, A11y>
+    toolbar &tool_strip @class(vertical, orientation == "vertical") ...root {
+        class: "studio-tool-strip"
+        orientation: orientation
+        aria-label: label
+        box @part(item) {
+            display: "none"
+            pointer-filter: "ignore-tree"
+        }
+        scroll_view &tools export @part(tools) @class(vertical, orientation == "vertical") {
+            class: "studio-tool-list"
+            focusable: false
+            scroll-axis: orientation
+            for tool in (tools) key (tool.id) {
+                button &activate @part(item) {
+                    class: "studio-tool-button"
+                    aria-label: tool.label
+                    aria-keyshortcuts: tool.shortcut
+                    selected: tool.id == active_key
+                    disabled: tool.disabled == true
+                    on click => emit self::activate(tool.id)
+                    if (tool.icon != null) {
+                        icon &tool_icon @class(studio-tool-current, tool.id == active_key) {
+                            path: tool.icon
+                            width: 14px
+                            height: 14px
+                            stroke-width: 1.8
+                            flex-shrink: 0
+                            class: "studio-tool-ink"
+                            pointer-filter: "ignore-tree"
+                        }
                     }
-                    text id=label part=label class="studio-tool-label studio-tool-ink" value="{tool.label}" \
-                        class:studio-tool-current="{tool.id == active_key}" pointer-filter=ignore-tree
+                    text &label @class(studio-tool-current, tool.id == active_key) {
+                        key: "label"
+                        class: "studio-tool-label studio-tool-ink"
+                        value: tool.label
+                        pointer-filter: "ignore-tree"
+                    }
                 }
             }
         }
-        slot trailing id=slot-trailing
+        slot trailing
     }
 }

@@ -35,6 +35,13 @@ the protected chain by default; touch uses press-time dismissal. Trigger, descen
 and exempt regions remain part of the hit policy. Wheel dismissal is opt-in, and
 safe-corridor hover tracking leaves wheel events available to scroll targets.
 
+Follow W3C `overscroll-behavior: contain` at the boundary of a scrollable axis.
+An inner region with zero overflow on that axis passes wheel or trackpad input
+up the hit path. A positive-range region can contain the gesture at its edge.
+The opt-in `RoutingTrace` records the hit path, per-axis limits and decisions,
+final target and blocker. The Why-Not Inspector explains the recorded dispatch
+without collecting key text, IME content or action payloads.
+
 Controllers hold capture while their interaction remains eligible and cancel it when
 that eligibility ends. Modal dismissal takes effect on acceptance, with the initiating
 gesture consumed through release. Focus restoration follows the seat's eligible

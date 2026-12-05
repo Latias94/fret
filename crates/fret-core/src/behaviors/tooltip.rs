@@ -5,7 +5,8 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{
-    Interaction, Layer, LayerKind, Placement, PlacementSide, PlacementTarget, finite, rect_axes,
+    Interaction, Layer, LayerKind, MountTimer, Placement, PlacementSide, PlacementTarget, finite,
+    rect_axes,
 };
 use crate::{NodeId, PointerId, TreeError, UiTree, layout::Display};
 
@@ -80,10 +81,12 @@ enum Trigger {
 #[derive(Debug, Default)]
 struct SurfaceTooltips {
     pending: Option<Hover>,
+    pending_timer: Option<MountTimer>,
     shown: Option<Shown>,
     suppressed_hover: Option<Hover>,
     suppressed_focus: Option<NodeId>,
     warm_remaining: f32,
+    warm_mount: Option<NodeId>,
 }
 
 impl SurfaceTooltips {
@@ -233,7 +236,10 @@ impl UiTree {
                 return;
             }
             self.tooltips.surfaces.retain(|_, surface| {
-                surface.pending = surface.pending.filter(|hover| hover.anchor != anchor);
+                if surface.pending.is_some_and(|hover| hover.anchor == anchor) {
+                    surface.pending = None;
+                    surface.pending_timer = None;
+                }
                 surface.shown = surface.shown.filter(|shown| shown.anchor != anchor);
                 surface.suppressed_hover = surface
                     .suppressed_hover
@@ -470,8 +476,46 @@ impl UiTree {
         closed
     }
 
+    pub(crate) fn dismiss_visible_tooltip(&mut self, root: NodeId, target: Option<NodeId>) -> bool {
+        let opened = self
+            .tooltips
+            .surfaces
+            .get(&root)
+            .and_then(|surface| surface.shown)
+            .is_some_and(|shown| {
+                self.tooltip_is_open(root, shown)
+                    && self.mount_scope(shown.anchor).is_none_or(|owner| {
+                        target.and_then(|node| self.mount_scope(node)) == Some(owner)
+                    })
+            });
+        if opened {
+            self.cancel_tooltip(root);
+        }
+        opened
+    }
+
     pub(crate) fn cancel_tooltip(&mut self, root: NodeId) {
         self.cancel_tooltip_except_focus(root, None);
+    }
+
+    pub(crate) fn cancel_tooltip_for_target(
+        &mut self,
+        root: NodeId,
+        target: Option<NodeId>,
+        new_focus: Option<NodeId>,
+    ) {
+        if let Some(surface) = self.tooltips.surfaces.get(&root)
+            && let Some(anchor) = surface
+                .shown
+                .map(|shown| shown.anchor)
+                .or(surface.pending.map(|hover| hover.anchor))
+            && self
+                .mount_scope(anchor)
+                .is_some_and(|owner| target.and_then(|node| self.mount_scope(node)) != Some(owner))
+        {
+            return;
+        }
+        self.cancel_tooltip_except_focus(root, new_focus);
     }
 
     /// Dismisses the old tooltip while allowing a new keyboard focus target to show its own.
@@ -513,6 +557,9 @@ impl UiTree {
         }
         let mut surface = self.tooltips.surfaces.remove(&root).unwrap_or_default();
         let changed = self.tick_surface_tooltip(root, dt, &mut surface);
+        if surface.pending.is_none() {
+            surface.pending_timer = None;
+        }
         self.tooltips.store(root, surface);
         changed
     }
@@ -588,14 +635,22 @@ impl UiTree {
             return closed;
         }
         surface.suppressed_hover = None;
-        let mut pending = surface
+        let previous = surface
             .pending
-            .filter(|last| last.within_jitter(hover, jitter))
-            .unwrap_or(hover);
+            .filter(|last| last.within_jitter(hover, jitter));
+        let mut pending = previous.unwrap_or(hover);
         pending.elapsed += dt;
-        if surface.warm_remaining == 0.0
-            && pending.elapsed < finite(provider.spec.dwell_seconds).max(0.0)
-        {
+        let warm =
+            surface.warm_remaining > 0.0 && surface.warm_mount == self.mount_scope(hover.anchor);
+        if !warm && pending.elapsed < finite(provider.spec.dwell_seconds).max(0.0) {
+            if previous.is_none() {
+                surface.pending_timer = None;
+                let Ok(timer) = self.reserve_mount_timer(hover.anchor) else {
+                    surface.pending = None;
+                    return closed;
+                };
+                surface.pending_timer = timer;
+            }
             surface.pending = Some(pending);
             return closed;
         }
@@ -612,6 +667,7 @@ impl UiTree {
             && self.close_tooltip(root, shown)
         {
             surface.warm_remaining = WARM_GRACE_SECONDS;
+            surface.warm_mount = self.mount_scope(shown.anchor);
             return true;
         }
         false

@@ -1,55 +1,102 @@
-import "@fret-ui/icons/index.fret" as=icons
+@fret(1)
 
-layer "components" {
-    style ".app-badge" {
-        min-width 0
-        min-height $control.height-xs
-        padding-start $space.sm
-        padding-end $space.sm
-        align-items center
-        align-self start
-        gap $space.xs
-        bg $surface.elevated
-        radius $radius.sm
-    }
-    style ".app-badge-label" {
-        min-width 0
-        font-family $font.ui
-        font-size $font.size-sm
-        font-weight 500
-        text-box-trim "cap-alphabetic"
-        overflow-wrap anywhere
-    }
+import "@fret-ui/icons/index.fret" as icons
+export enum StatusTone { neutral, info, success, warning, danger, custom(Color) }
 
-    export style ".app-status-tint[tone='info']" { bg $status.info-tint; }
-    export style ".app-status-tint[tone='success']" { bg $status.success-tint; }
-    export style ".app-status-tint[tone='warning']" { bg $status.warning-tint; }
-    export style ".app-status-tint[tone='danger']" { bg $status.danger-tint; }
-
-    export style ".app-status-ink" { color $status.info-ink; }
-    export style ".app-status-ink[tone='success']" { color $status.success-ink; }
-    export style ".app-status-ink[tone='warning']" { color $status.warning-ink; }
-    export style ".app-status-ink[tone='danger']" { color $status.danger-ink; }
+@style-facts {
+    tone: StatusTone
 }
 
+style (.app-badge) {
+    min-width: 0px
+    min-height: $(control.height-xs)
+    padding-start: $(space.sm)
+    padding-end: $(space.sm)
+    align-items: "center"
+    align-self: "start"
+    gap: $(space.xs)
+    bg: $(surface.elevated)
+    radius: $(radius.sm)
+}
+style (.app-badge-label) {
+    min-width: 0px
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 500
+    text-box-trim: "cap-alphabetic"
+    overflow-wrap: "anywhere"
+}
+export style (.app-status-tint[tone=info]) {
+    bg: $(status.info-tint)
+}
+export style (.app-status-tint[tone=success]) {
+    bg: $(status.success-tint)
+}
+export style (.app-status-tint[tone=warning]) {
+    bg: $(status.warning-tint)
+}
+export style (.app-status-tint[tone=danger]) {
+    bg: $(status.danger-tint)
+}
+export style (.app-status-ink) {
+    color: $(status.info-ink)
+}
+export style (.app-status-ink[tone=success]) {
+    color: $(status.success-ink)
+}
+export style (.app-status-ink[tone=warning]) {
+    color: $(status.warning-ink)
+}
+export style (.app-status-ink[tone=danger]) {
+    color: $(status.danger-ink)
+}
 export template StatusIcon {
-    param tone "info"
-    param size 16
-    icon id=status-icon class=app-status-ink tone="{tone}" width="{size}" height="{size}" flex-shrink=0 pointer-filter=ignore-tree \
-        path="{tone == 'success' ? $icons::icon.success : tone == 'warning' ? $icons::icon.warning : tone == 'danger' ? $icons::icon.error : $icons::icon.info}" \
-        view-box="0 0 24 24" stroke-width="{36 / size}" stroke-linecap=round stroke-linejoin=round ...rest
+    param tone: StatusTone = info
+    param size: Int = 16
+    param margin_top: Length = 0px
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    icon &status_icon export @part(icon) @fact(tone, tone) ...root {
+        class: "app-status-ink"
+        width: size
+        height: size
+        margin-top: margin_top
+        flex-shrink: 0
+        pointer-filter: "ignore-tree"
+        path: match (tone) {
+            success => $(icons::icon.success),
+            warning => $(icons::icon.warning),
+            danger => $(icons::icon.error),
+            _ => $(icons::icon.info),
+        }
+        view-box: "0 0 24 24"
+        stroke-width: 36 / size
+        stroke-linecap: "round"
+        stroke-linejoin: "round"
+    }
 }
-
 export template Badge {
-    param label "Ready"
-    param tone "info"
-    box id=badge part=root class="app-badge app-status-tint" tone="{tone}" pointer-filter=ignore-tree ...rest {
-        slot prefix id=slot-prefix {
-            if "{tone == 'info' || tone == 'success' || tone == 'warning' || tone == 'danger'}" id=badge-status-icon {
-                use StatusIcon part=icon tone="{tone}" size=12
+    param label: String = "Ready"
+    param tone: StatusTone = info
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    row &badge export @part(root) @fact(tone, tone) ...root {
+        class: "app-badge app-status-tint"
+        pointer-filter: "ignore-tree"
+        slot prefix {
+            if (match (tone) { info | success | warning | danger => true, _ => false }) {
+                StatusIcon(tone: tone, size: 12) export @part(icon = icon)
             }
         }
-        text id=badge-label part=label class=app-badge-label value="{label}" \
-            color="{tone == 'info' ? $status.info-ink : tone == 'success' ? $status.success-ink : tone == 'warning' ? $status.warning-ink : tone == 'danger' ? $status.danger-ink : tone == 'neutral' ? $text.secondary : tone}"
+        text &badge_label @part(label) {
+            class: "app-badge-label"
+            value: label
+            color: match (tone) {
+                info => $(status.info-ink),
+                success => $(status.success-ink),
+                warning => $(status.warning-ink),
+                danger => $(status.danger-ink),
+                neutral => $(text.secondary),
+                custom(color) => color,
+            }
+        }
     }
 }

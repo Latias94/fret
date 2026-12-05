@@ -13,17 +13,28 @@ use fret_core::{
 use fret_data::{DataStore, PathOrigin, UiValue, parse_blueprint};
 use fret_test::{Budget, Finder, FretTester, TestError, check_a11y_invariants, ddmin};
 
-const SOURCE: &str = r##"
-style ".save" {
-    bg "#235180"
-    cue-click "sound/save" haptic=light
+const SOURCE: &str = r#"@fret(1)
+
+action test_save() = "test.save"
+style (.save) {
+    bg: #235180
+    @cue(click, "sound/save", haptic: "light")
 }
-template "Test" {
-    box id="root" width=96 height=64 flex-direction=column {
-        button id="save" class="save" label="Save" width=96 height=24 on-click="test.save"
+template Test {
+    box &root {
+        width: 96px
+        height: 64px
+        flex-direction: "column"
+        button &save {
+            class: "save"
+            label: "Save"
+            width: 96px
+            height: 24px
+            on click => emit test_save()
+        }
     }
 }
-"##;
+"#;
 
 fn tester() -> FretTester {
     FretTester::mount(parse_blueprint(SOURCE).unwrap(), "Test", (96.0, 64.0), &[]).unwrap()
@@ -153,15 +164,28 @@ fn a11y_checks_the_targets_of_public_relationships() {
 
 #[test]
 fn a11y_allows_public_password_relations_and_rejects_secret_data_and_targets() {
-    let source = r##"
-        template Test {
-            box {
-                text id=label "Passphrase"
-                text id=hint "Enter your passphrase"
-                text_input id=entry value="private draft" secret=#true labelled-by="#label" described-by="#hint"
-            }
+    let source = r##"@fret(1)
+
+template Test {
+    box {
+        text &label {
+            key: "label"
+            value: "Passphrase"
         }
-    "##;
+        text &hint {
+            key: "hint"
+            value: "Enter your passphrase"
+        }
+        text_input &entry {
+            key: "entry"
+            value: "private draft"
+            secret: true
+            labelled-by: "#label"
+            described-by: "#hint"
+        }
+    }
+}
+"##;
     let mut ui =
         FretTester::mount(parse_blueprint(source).unwrap(), "Test", (120.0, 80.0), &[]).unwrap();
     ui.pump(Duration::ZERO).unwrap();
@@ -274,6 +298,8 @@ fn raw_dispatch_leaves_actions_and_cues_for_the_caller() {
     for phase in [PointerPhase::Down(button), PointerPhase::Up(button)] {
         ui.dispatch_raw(phase.at(mouse, [48.0, 12.0]));
     }
+    ui.store
+        .resolve_authored_events(&mut ui.tree, |_, _, _| true);
     assert!(matches!(
         ui.tree.pending_actions(),
         [UiAction::Trigger { source, .. }] if *source == save
@@ -292,8 +318,8 @@ fn raw_dispatch_leaves_actions_and_cues_for_the_caller() {
 #[test]
 fn hover_and_drag_steps_enter_before_press_and_end_at_the_sum_of_deltas() {
     let source = SOURCE.replace(
-        "on-click=\"test.save\"",
-        "\n        button label=\"Destination\" width=96 height=24",
+        "            on click => emit test_save()\n        }",
+        "        }\n        button { label: \"Destination\"; width: 96px; height: 24px }",
     );
     let mut ui =
         FretTester::mount(parse_blueprint(&source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
@@ -438,13 +464,23 @@ fn checked_pointer_gestures_cannot_take_an_existing_mouse_drag() {
 
 #[test]
 fn viewport_changes_refresh_retained_paint() {
-    let source = r##"
-        template "Test" {
-            box width="100vw" height=24 bg="#235180" {
-                text "A" width=80 height=24 font-size="1rem" text-color="#ffffff"
-            }
+    let source = r#"@fret(1)
+
+template Test {
+    box {
+        width: 100vw
+        height: 24px
+        bg: #235180
+        text {
+            value: "A"
+            width: 80px
+            height: 24px
+            font-size: 1rem
+            text-color: #ffffff
         }
-    "##;
+    }
+}
+"#;
     let mut ui =
         FretTester::mount(parse_blueprint(source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
     let first = ui.pump(Duration::ZERO).unwrap();
@@ -494,14 +530,21 @@ fn viewport_changes_refresh_retained_paint() {
 
 #[test]
 fn text_reshape_tracking_is_opt_in_and_flags_truncated_samples() {
-    let source = r#"
-        template Test {
-            box {
-                text "A" id=first
-                text "B" id=second
-            }
+    let source = r#"@fret(1)
+
+template Test {
+    box {
+        text &first {
+            key: "first"
+            value: "A"
         }
-    "#;
+        text &second {
+            key: "second"
+            value: "B"
+        }
+    }
+}
+"#;
     let mut ui =
         FretTester::mount(parse_blueprint(source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
     ui.pump(Duration::ZERO).unwrap();
@@ -529,14 +572,23 @@ fn text_reshape_tracking_is_opt_in_and_flags_truncated_samples() {
 
 #[test]
 fn env_is_available_at_mount_and_tracks_logical_viewport_and_dpi() {
-    let source = r#"
-        template "Test" {
-            box {
-                text "Compact" when="{$env.bp == 'sm'}"
-                text "Wide" when="{$env.bp == 'md'}"
+    let source = r#"@fret(1)
+
+template Test {
+    box {
+        if ($(env.bp) == "sm") {
+            text {
+                value: "Compact"
             }
         }
-    "#;
+        if ($(env.bp) == "md") {
+            text {
+                value: "Wide"
+            }
+        }
+    }
+}
+"#;
     let mut ui = FretTester::mount_with_store(
         parse_blueprint(source).unwrap(),
         "Test",
@@ -611,11 +663,11 @@ fn pump_keeps_the_inclusive_double_click_window_exact() {
 #[test]
 fn virtual_clock_presents_animation_and_checks_idle_budget() {
     let source = SOURCE.replace(
-        "style \".save\" {",
+        "style (.save) {",
         r#"
-keyframes "fade" { at 0 { opacity 0.25; }; at 1 { opacity 1; }; }
-style ".save" {
-    animation "fade" "100ms" linear
+keyframes fade { from { opacity: 0.25 }; to { opacity: 1 } }
+style (.save) {
+    @animation(track: "fade", frames: "fade", duration: 100ms, curve: "linear")
 "#,
     );
     let mut ui =
@@ -657,13 +709,31 @@ style ".save" {
 
 #[test]
 fn pump_until_settled_steps_an_entrance_started_by_initial_placement() {
-    let source = r#"
-        keyframes entrance { at 0 { opacity 0; }; at 1 { opacity 1; }; }
-        style ".popup" { animation entrance "100ms" linear; }
-        template Test {
-            box class=popup layer=modal placement=viewport-center width=40 height=20 on-animation-end=settled
-        }
-    "#;
+    let source = r#"@fret(1)
+
+action settled() = "settled"
+keyframes entrance {
+    from {
+        opacity: 0
+    }
+    to {
+        opacity: 1
+    }
+}
+style (.popup) {
+    @animation(track: "entrance", frames: "entrance", duration: 100.0ms, curve: "linear")
+}
+template Test {
+    box {
+        class: "popup"
+        layer: "modal"
+        placement: "viewport-center"
+        width: 40px
+        height: 20px
+        on animation-end => emit settled()
+    }
+}
+"#;
     let mut ui =
         FretTester::mount(parse_blueprint(source).unwrap(), "Test", (96.0, 64.0), &[]).unwrap();
     assert!(!ui.tree.has_active_animations());

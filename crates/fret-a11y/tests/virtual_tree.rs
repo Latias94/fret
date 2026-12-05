@@ -29,19 +29,37 @@ impl VirtualTree {
         let height = ROW_HEIGHT * viewport_rows as f32;
         let source = format!(
             r#"
-            template Main {{
-                tree_view id=outline row-height={ROW_HEIGHT} selection-mode={selection} width=260 height={height} {{
-                    host_slot id=viewport part=content width=260 height={height} scroll-axis=vertical
-                }}
-            }}
+@fret(1)
+
+template Main {{
+    tree_view &outline {{
+        key: "outline"
+        row-height: {ROW_HEIGHT}
+        selection-mode: "{selection}"
+        width: 260px
+        height: {height}
+        host_slot &viewport @part(content) {{
+            key: "viewport"
+            width: 260px
+            height: {height}
+            scroll-axis: "vertical"
+        }}
+    }}
+}}
         "#
         );
         let skin = parse_blueprint(
             r#"
+            @fret(1)
+
             template Row {
-                state row_key ""
-                state label ""
-                box part=item { text text="{label}"; }
+                state row_key: String = ""
+                state label: String = ""
+                box @part(item) {
+                    text {
+                        text: label
+                    }
+                }
             }
         "#,
         )

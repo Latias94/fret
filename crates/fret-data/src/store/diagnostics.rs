@@ -1,6 +1,4 @@
 use fret_core::{NodeId, TreeId};
-use rustc_hash::FxHashSet;
-use smallvec::SmallVec;
 use thiserror::Error;
 
 use super::{BindingExpr, DataStore, EvalScratch, PathState, Refresh, StagedWrites};
@@ -79,7 +77,9 @@ impl InspectionWriteError {
 impl PathState {
     pub(super) fn declared_kind(&self) -> Option<ValueKind> {
         self.extern_refs
+            .as_ref()
             .map(|(contract, _)| contract.kind)
+            .filter(|kind| *kind != ValueKind::Null)
             .or_else(|| self.local_kind.map(|local| local.kind))
     }
 }
@@ -172,21 +172,7 @@ impl DataStore {
     /// Treats secret inputs, projections of secret sources, and transitive computed reads as
     /// private. Unknown or retired IDs are also redacted so delayed event payloads fail closed.
     pub fn is_diagnostic_redacted(&self, path: PathId) -> bool {
-        let mut pending = SmallVec::<[PathId; 8]>::from_slice(&[path]);
-        let mut visited = FxHashSet::default();
-        while let Some(path) = pending.pop() {
-            let Some(slot) = self.slot(path) else {
-                return true;
-            };
-            if slot.secret.is_some() {
-                return true;
-            }
-            let mut deps = self.diagnostic_dependencies(path).peekable();
-            if deps.peek().is_some() && visited.insert(path) {
-                pending.extend(deps);
-            }
-        }
-        false
+        self.state.is_redacted(path)
     }
 
     /// Applies a direct diagnostic write using the store's local/host source contracts.
@@ -244,11 +230,7 @@ impl DataStore {
         &self,
         path: PathId,
     ) -> impl Iterator<Item = PathId> + '_ {
-        self.slot(path)
-            .and_then(|slot| slot.computed.as_deref())
-            .into_iter()
-            .flat_map(|computed| computed.expr.dependencies())
-            .chain(self.state.projection_parent(path))
+        self.state.privacy_dependencies(path)
     }
 
     pub(crate) fn diagnostic_binding_value(

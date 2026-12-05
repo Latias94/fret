@@ -3,7 +3,7 @@ use crate::{
     input::{CueSpec, CueTrigger},
 };
 
-use super::{Animation, AnimationDirection, AnimationIterations};
+use super::Animation;
 
 /// A cue or action emitted when the playhead crosses a normalized keyframe offset.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,13 +56,13 @@ pub(super) struct MarkerCursor {
 }
 
 impl MarkerCursor {
-    pub(super) fn new(elapsed: f64, duration: f32) -> Self {
+    pub(super) fn new(elapsed: f64, animation: &Animation) -> Self {
         Self {
             // At a zero start time the markers at offset zero have not fired yet.
             through: if elapsed == 0.0 {
                 -1.0
             } else {
-                elapsed / f64::from(duration)
+                animation.normalized_time(elapsed)
             },
             resume: None,
             reversed: false,
@@ -73,15 +73,15 @@ impl MarkerCursor {
         self.resume.is_some()
     }
 
-    pub(super) fn reposition(&mut self, elapsed: f64, duration: f32, reversed: bool) {
-        self.through = elapsed / f64::from(duration);
+    pub(super) fn reposition(&mut self, elapsed: f64, animation: &Animation, reversed: bool) {
+        self.through = animation.normalized_time(elapsed);
         self.resume = None;
         self.reversed = reversed;
     }
 
-    pub(super) fn set_direction(&mut self, elapsed: f64, duration: f32, reversed: bool) {
+    pub(super) fn set_direction(&mut self, elapsed: f64, animation: &Animation, reversed: bool) {
         if self.reversed != reversed {
-            self.reposition(elapsed, duration, reversed);
+            self.reposition(elapsed, animation, reversed);
         }
     }
 }
@@ -105,7 +105,7 @@ impl Animation {
         budget: &mut MarkerBudget,
     ) {
         let before = cursor.through;
-        let after = elapsed / f64::from(self.duration);
+        let after = self.normalized_time(elapsed);
         let reversed = cursor.reversed;
         if self.markers.is_empty()
             || if reversed {
@@ -117,11 +117,8 @@ impl Animation {
             return;
         }
         let (lower, upper) = (before.min(after), before.max(after));
-        let count = match self.iterations {
-            AnimationIterations::Count(count) => f64::from(count.get()),
-            AnimationIterations::Infinite => f64::INFINITY,
-        };
-        let alternate = self.direction == AnimationDirection::Alternate;
+        let count = self.iteration_count();
+        let alternate = self.direction.alternates();
         let first_iteration = before.max(0.0).floor().min(count - 1.0);
         let (mut iteration, mut resume) = cursor
             .resume
@@ -167,7 +164,7 @@ impl Animation {
             && iteration <= upper
             && iteration + 1.0 >= lower
         {
-            let descending = alternate && iteration % 2.0 >= 1.0;
+            let descending = self.direction.reversed(iteration);
             let time = |marker: &AnimationMarker| {
                 let offset = f64::from(marker.offset);
                 iteration + if descending { 1.0 - offset } else { offset }
@@ -235,6 +232,7 @@ mod tests {
     use crate::{CueId, EventKind, HapticKind, UiAction};
 
     use super::*;
+    use crate::behaviors::{AnimationDirection, AnimationIterations};
 
     #[test]
     fn large_steps_through_short_infinite_timelines_keep_marker_work_bounded() {

@@ -1,4 +1,4 @@
-//! Lossless source-backed syntax for the native Fret language.
+//! Lossless source-backed syntax for the Fret language.
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
@@ -8,8 +8,10 @@ mod diagnostic;
 mod kind;
 pub mod lexer;
 mod parser;
+mod revision;
 mod source;
 mod span;
+mod string_literal;
 
 pub use cst::*;
 pub use diagnostic::*;
@@ -18,6 +20,7 @@ use parser::Entry;
 pub use source::*;
 pub use span::*;
 use std::sync::Arc;
+pub use string_literal::{decode_cooked_string_body, decode_string_literal};
 
 /// Resource budgets for lexing and parsing untrusted source text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +60,7 @@ pub struct Parse {
     diagnostics: Vec<Diagnostic>,
     limits: ParseLimits,
     entry: Entry,
+    revision: Option<TextRange>,
     checkpoints: Arc<Vec<lexer::LexerCheckpoint>>,
     delimiter_depth: usize,
 }
@@ -70,6 +74,11 @@ impl Parse {
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
+    /// The exact decimal revision spelling selected by the source envelope.
+    pub fn revision(&self) -> Option<&str> {
+        let range = self.revision?;
+        self.source.get(range.start as usize..range.end as usize)
+    }
     pub fn is_ok(&self) -> bool {
         self.diagnostics.is_empty()
     }
@@ -80,32 +89,52 @@ impl Parse {
         &self.checkpoints
     }
     pub fn lossless_print(&self) -> String {
-        self.source.to_string()
+        self.root().lossless_print()
     }
 }
 fn parse_entry(source: &str, limits: ParseLimits, entry: Entry) -> Parse {
     if !limits.accepts_bytes(source.len()) {
-        return Parse {
-            source: Source::Shared(Arc::from("")),
-            green: GreenNode::new(entry.root_kind(), Vec::new()),
-            diagnostics: vec![Diagnostic::new(
-                DiagnosticCode::ByteLimitExceeded,
-                TextRange::default(),
-                "source byte limit exceeded",
-            )],
-            limits,
-            entry,
-            checkpoints: Arc::default(),
-            delimiter_depth: 0,
-        };
+        return byte_limit_parse(limits, entry);
     }
     parse_snapshot(Source::Shared(Arc::from(source)), limits, entry)
+}
+fn byte_limit_parse(limits: ParseLimits, entry: Entry) -> Parse {
+    Parse {
+        source: Source::Shared(Arc::from("")),
+        green: GreenNode::new(entry.root_kind(), Vec::new()),
+        diagnostics: vec![Diagnostic::new(
+            DiagnosticCode::ByteLimitExceeded,
+            TextRange::default(),
+            "source byte limit exceeded",
+        )],
+        limits,
+        entry,
+        revision: None,
+        checkpoints: Arc::default(),
+        delimiter_depth: 0,
+    }
+}
+
+fn parse_byte_entry(source: &[u8], limits: ParseLimits, entry: Entry) -> Result<Parse, Diagnostic> {
+    if !limits.accepts_bytes(source.len()) {
+        return Ok(byte_limit_parse(limits, entry));
+    }
+    let source = std::str::from_utf8(source).map_err(|error| {
+        let start = error.valid_up_to() as u32;
+        Diagnostic::new(
+            DiagnosticCode::InvalidUtf8,
+            TextRange::new(start, start + 1),
+            "invalid UTF-8",
+        )
+    })?;
+    Ok(parse_entry(source, limits, entry))
 }
 struct ParsedParts {
     green: Arc<GreenNode>,
     diagnostics: Vec<Diagnostic>,
     checkpoints: Vec<lexer::LexerCheckpoint>,
     delimiter_depth: usize,
+    revision: Option<TextRange>,
 }
 fn parse_parts(source: &str, limits: ParseLimits, entry: Entry) -> ParsedParts {
     let mut lexed = if entry == Entry::Interpolation {
@@ -115,12 +144,27 @@ fn parse_parts(source: &str, limits: ParseLimits, entry: Entry) -> ParsedParts {
     };
     let checkpoints = std::mem::take(&mut lexed.checkpoints);
     let delimiter_depth = lexed.delimiter_depth;
-    let (green, diagnostics) = parser::Parser::run(source, lexed, limits, entry);
+    let header = revision::inspect(
+        source,
+        &mut lexed,
+        limits,
+        matches!(entry, Entry::Module | Entry::TokenTree),
+    );
+    let selected = if entry == Entry::Module
+        && !header.is_some_and(|header| {
+            &source[header.revision.start as usize..header.revision.end as usize] == "1"
+        }) {
+        Entry::TokenTree
+    } else {
+        entry
+    };
+    let (green, diagnostics) = parser::Parser::run(source, lexed, limits, selected, header);
     ParsedParts {
         green,
         diagnostics,
         checkpoints,
         delimiter_depth,
+        revision: header.map(|header| header.revision),
     }
 }
 fn parse_snapshot(source: Source, limits: ParseLimits, entry: Entry) -> Parse {
@@ -129,6 +173,7 @@ fn parse_snapshot(source: Source, limits: ParseLimits, entry: Entry) -> Parse {
         diagnostics,
         checkpoints,
         delimiter_depth,
+        revision,
     } = parse_parts(&source, limits, entry);
     Parse {
         source,
@@ -136,6 +181,7 @@ fn parse_snapshot(source: Source, limits: ParseLimits, entry: Entry) -> Parse {
         diagnostics,
         limits,
         entry,
+        revision,
         checkpoints: Arc::new(checkpoints),
         delimiter_depth,
     }
@@ -147,6 +193,23 @@ pub fn parse(source: &str) -> Parse {
 /// empty snapshot with a [`DiagnosticCode::ByteLimitExceeded`] diagnostic.
 pub fn parse_with_limits(source: &str, limits: ParseLimits) -> Parse {
     parse_entry(source, limits, Entry::Module)
+}
+/// Parse a byte source without substituting invalid UTF-8.
+pub fn parse_bytes(source: &[u8]) -> Result<Parse, Diagnostic> {
+    parse_bytes_with_limits(source, ParseLimits::default())
+}
+pub fn parse_bytes_with_limits(source: &[u8], limits: ParseLimits) -> Result<Parse, Diagnostic> {
+    parse_byte_entry(source, limits, Entry::Module)
+}
+/// Index the frozen token envelope without parsing any revision's item grammar.
+pub fn index_token_tree(source: &str) -> Parse {
+    index_token_tree_with_limits(source, ParseLimits::default())
+}
+pub fn index_token_tree_with_limits(source: &str, limits: ParseLimits) -> Parse {
+    parse_entry(source, limits, Entry::TokenTree)
+}
+pub fn index_token_tree_bytes(source: &[u8], limits: ParseLimits) -> Result<Parse, Diagnostic> {
+    parse_byte_entry(source, limits, Entry::TokenTree)
 }
 pub fn parse_expr(source: &str) -> Parse {
     parse_entry(source, ParseLimits::default(), Entry::Expr)
@@ -186,41 +249,13 @@ pub enum DirectiveOwner {
     Action,
     Consume,
     Slot,
-    Pack,
     Arm,
     For,
     VirtualFor,
-    Recipe,
-    RecipeCase,
     Keyframes,
+    Frame,
     Keymap,
     Body,
-}
-impl DirectiveOwner {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Module => "module",
-            Self::Theme => "theme",
-            Self::Template => "template",
-            Self::Node => "node",
-            Self::Style => "style",
-            Self::Param => "param",
-            Self::Extern => "extern",
-            Self::State => "state",
-            Self::Action => "action",
-            Self::Consume => "consume",
-            Self::Slot => "slot",
-            Self::Pack => "pack",
-            Self::Arm => "arm",
-            Self::For => "for",
-            Self::VirtualFor => "virtual_for",
-            Self::Recipe => "recipe",
-            Self::RecipeCase => "case",
-            Self::Keyframes => "keyframes",
-            Self::Keymap => "keymap",
-            Self::Body => "body",
-        }
-    }
 }
 /// Parse a complete standalone directive in a node context.
 pub fn parse_directive_payload(source: &str) -> Parse {
@@ -328,7 +363,7 @@ fn rejected_edit(prev: &Parse, mut offset: u32, code: DiagnosticCode, message: S
 /// top-level item. Dirty boundaries and ambiguous entry/exit conditions widen
 /// to the full module.
 fn reparse_item(prev: &Parse, source: &Source, edit: &TextEdit) -> Option<Parse> {
-    if prev.entry != Entry::Module || !prev.is_ok() {
+    if prev.entry != Entry::Module || prev.revision() != Some("1") || !prev.is_ok() {
         return None;
     }
     let mut candidates = Vec::new();
@@ -443,6 +478,7 @@ fn reparse_region(
         diagnostics,
         checkpoints: local_checkpoints,
         delimiter_depth,
+        revision: _,
     } = parse_parts(
         source.get(start as usize..new_end as usize)?,
         prev.limits,
@@ -504,6 +540,7 @@ fn reparse_region(
         diagnostics: Vec::new(),
         limits: prev.limits,
         entry: prev.entry,
+        revision: prev.revision,
         checkpoints: Arc::new(checkpoints),
         delimiter_depth,
     })

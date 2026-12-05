@@ -3,9 +3,9 @@ use fret_core::behaviors::{Layer, LayerKind, Tooltip};
 use fret_core::layout::{LayoutDirection, LayoutPass, Length, Overflow, Position, ViewportMetrics};
 use fret_core::observe::SnapshotMode;
 use fret_core::semantics::{
-    A11yChange, AriaCurrent, HasPopup, LiveAnnouncement, LiveRegion, Orientation, SemanticScroll,
-    SemanticsActions as A, SemanticsFlags as F, SemanticsNode, SemanticsRole as R, SortDirection,
-    SourceSpan,
+    A11yChange, AriaCurrent, ControlSemantics, HasPopup, LiveAnnouncement, LiveRegion, Orientation,
+    SemanticScroll, SemanticsActions as A, SemanticsFlags as F, SemanticsNode, SemanticsRole as R,
+    SortDirection, SourceSpan,
 };
 use fret_core::text::TextEditConfig;
 use fret_core::{
@@ -71,6 +71,88 @@ fn authored_metadata_survives_resolution_and_changes_the_semantic_fingerprint() 
     assert_eq!(R::from_name("radio"), Some(R::RadioButton));
     assert_eq!(R::from_name("row"), Some(R::Row));
     assert_eq!(R::from_name("cell"), Some(R::Cell));
+}
+
+#[test]
+fn descriptions_compose_and_retire_independently_of_primary_semantics() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let [editor, description, error, tooltip, other_tooltip] = [(); 5].map(|_| {
+        tree.spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap()
+    });
+    tree.node_mut(editor)
+        .unwrap()
+        .set_semantics(Some(SemanticsNode::default().with(|node| {
+            node.set_described_by_targets([description]);
+            node.set_labelled_by_targets([description, tooltip, tooltip]);
+        })))
+        .unwrap();
+    let controller = || ControlSemantics {
+        role: R::TextInput,
+        additional_descriptions: [error, description].into_iter().collect(),
+        ..Default::default()
+    };
+    tree.set_control_semantics(editor, Some(controller()));
+    tree.set_control_description_anchor(tooltip, Some(editor));
+    tree.set_control_description_anchor(other_tooltip, Some(editor));
+    let mut cursor = tree.subscribe_a11y();
+    let allocations = measure(|| {
+        let resolved = tree.semantic_node(editor).unwrap();
+        assert_eq!(resolved.role, R::TextInput);
+        assert_eq!(resolved.described_by, Some(description));
+        assert!(resolved.labelled_by_targets().eq([description, tooltip]));
+        assert!(
+            resolved
+                .described_by_targets()
+                .eq([description, error, tooltip, other_tooltip])
+        );
+    });
+    assert_eq!(allocations.count_total, 0);
+
+    tree.node_mut(description)
+        .unwrap()
+        .set_semantics(Some(
+            SemanticsNode::default().with(|node| node.flags = F::SECRET),
+        ))
+        .unwrap();
+    let snapshot = tree.snapshot(SnapshotMode::Public);
+    let resolved = &snapshot
+        .nodes
+        .iter()
+        .find(|node| node.id == editor)
+        .unwrap()
+        .semantics;
+    assert_eq!(resolved.described_by, Some(error));
+    assert!(
+        resolved
+            .described_by_targets()
+            .eq([error, tooltip, other_tooltip])
+    );
+    assert_eq!(resolved.labelled_by, Some(tooltip));
+    assert!(resolved.labelled_by_targets().eq([tooltip]));
+
+    assert!(tree.remove_subtree(tooltip));
+    tree.set_control_semantics(editor, Some(controller()));
+    assert!(
+        cursor
+            .pull(&tree)
+            .unwrap()
+            .any(|change| change == (editor, A11yChange::Full))
+    );
+    assert!(
+        tree.semantic_node(editor)
+            .unwrap()
+            .described_by_targets()
+            .eq([description, error, other_tooltip])
+    );
+    tree.set_control_description_anchor(other_tooltip, None);
+    assert!(
+        tree.semantic_node(editor)
+            .unwrap()
+            .described_by_targets()
+            .eq([description, error])
+    );
 }
 
 #[test]

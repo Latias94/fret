@@ -629,9 +629,9 @@ impl WorkbenchInspector {
         self.cancel_color(ui)?;
         let open = self
             .mount
-            .write_binding(panel, "open")
-            .ok_or("Missing color open binding")?
-            .path;
+            .instance(panel)
+            .and_then(|instance| self.mount.local_path(instance, "popup_open"))
+            .ok_or("Missing color popup_open state")?;
         let picker = if let Some(mut picker) = self.previous_picker.take() {
             picker.replace_color(tint)?;
             picker
@@ -951,7 +951,11 @@ mod tests {
     }
 
     #[test]
-    fn closing_or_unmounting_popup_retires_eyedropper_with_live_opener() {
+    fn closing_or_unmounting_popup_retires_eyedropper_with_live_opener() -> Result<()> {
+        super::super::with_workbench_stack(check_eyedropper_retirement)
+    }
+
+    fn check_eyedropper_retirement() -> Result<()> {
         for unmount in [false, true] {
             let (mut ui, mut inspector, mut document) = opened();
             let baseline = document.targets.objects[0].tint;
@@ -994,10 +998,15 @@ mod tests {
             assert_eq!(document.targets.objects[0].tint, baseline);
             assert_eq!(document.history.undo_len(), 0);
         }
+        Ok(())
     }
 
     #[test]
-    fn cancelled_drag_resyncs_document_color_before_next_alpha_edit() {
+    fn cancelled_drag_resyncs_document_color_before_next_alpha_edit() -> Result<()> {
+        super::super::with_workbench_stack(check_cancelled_color_drag)
+    }
+
+    fn check_cancelled_color_drag() -> Result<()> {
         let (mut ui, mut inspector, mut document) = opened();
         let popup = inspector.color.as_ref().unwrap().popup;
         let swatch = ui.tree.find_by_key(popup, "save-swatch").unwrap();
@@ -1059,5 +1068,6 @@ mod tests {
             external
         );
         assert_eq!(document.history.undo_len(), 1);
+        Ok(())
     }
 }

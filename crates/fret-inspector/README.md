@@ -1,18 +1,29 @@
 # Fret Inspector
 
-`InspectorController` reads a selection through `InspectorTargets`. The caller refreshes it after a
-selection change, document close, or external write. Author a `.fret` template with your own layout
-and styles. Register `InspectorParts::TAG_SPEC` with the compiler, mount the template, then attach
-its `reflection_inspector` node with `InspectorParts::attach`. Call `publish` after refreshing or
-handling input. Use `DataStore::drain_actions_intercepting` to deliver the panel's `UiAction`s to
-`handle_action` before local edits reach the store. Consume `Handled`, `Applied`, and `Rejected`,
-and return `false` for `InspectorAction::Forward` to keep the regular dispatch path.
+`InspectorController` reads reflected fields through `InspectorTargets`. Model-driven skins register
+`ModelInspectorParts::TAG_SPEC` and attach with `ModelInspectorParts::attach`. Bind `model` to
+an `InspectorModel` encoded with `to_value`. Call `publish` after the mounted input changes, a
+document closes, or the host accepts a write. The `rows` output exposes `List<InspectorRow>`. Use
+`&inspector.rows` in a keyed loop and iterate `row.channels` by `channel.id` inside it. Vector and
+color components appear in schema order. Each channel has `label`, `value: Consensus<Number>`,
+`driven`, `editable`, and `read_only_reason`.
 
-## Inspector skin contract
+Bind `edit-request` to a declared `Action<InspectorEditRequest>` to enable edits. A skin can emit
+that action with `{ channel: channel.id, value: number }` from a descendant of `sections`. Forward
+the resulting action to `ModelInspectorParts::handle_action` with the document transaction sink.
+A read-only skin can omit `edit-request`.
 
-- The controller's template declares the local sources `state query ""` and `state rows #null`.
-- `part=filter` is a text input with `bind:value="{query}"`.
-- `part=sections` contains a keyed loop `for item=row in="{rows}" key=id`.
+## Inspector skins with local row state
+
+Skins with local row state register `InspectorParts::TAG_SPEC` with the compiler, then use
+`InspectorParts::attach`. Call `publish` after refreshing or handling input. Use
+`DataStore::drain_actions_intercepting` to deliver the panel's `UiAction`s to `handle_action`
+before local edits reach the store. Consume `Handled`, `Applied`, and `Rejected`. Return `false`
+for `InspectorAction::Forward` to keep the regular dispatch path.
+
+- The controller's template declares the local sources `state query: String = ""` and `state rows: List<InspectorFieldRow>? = null`.
+- The `text_input` marked `@part(filter)` binds `value <=> query using change`.
+- The node marked `@part(sections)` contains a keyed loop `for row in (rows) key (row.id)`.
 - Every row exposes an opaque `id` for action payloads and a `role`. `section` rows expose `label`
   and `expanded`. `field` and `channel` rows expose `path`, `label`, `depth`, `state`, `value`,
   `editor`, `read_only`, `reason`, `error_code`, and `error`. `state` distinguishes `same`, `mixed`,
@@ -24,7 +35,7 @@ and return `false` for `InspectorAction::Forward` to keep the regular dispatch p
   editors a stable keyed loop and bind them to `row.editor` to retain focus through a rejected or
   successful rename. Bind typed controls to `row.value` and text inputs to `row.editor`.
 
-Declare and bind the controls your skin uses. Each trigger takes `arg="{row.id}"`.
+Declare and bind the controls your skin uses. Declare each action with a row ID payload and pass `row.id` to `emit`.
 
 | Row | Action suffix after `fret.inspector.` |
 | --- | --- |

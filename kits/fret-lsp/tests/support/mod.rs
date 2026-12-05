@@ -40,6 +40,10 @@ impl Session {
     }
 
     pub async fn with_capabilities(root: &std::path::Path, capabilities: Value) -> Self {
+        Self::with_options(root, capabilities, Value::Null).await
+    }
+
+    pub async fn with_options(root: &std::path::Path, capabilities: Value, options: Value) -> Self {
         let (client, server) = tokio::io::duplex(32 * 1024);
         let (input, output) = tokio::io::split(server);
         tokio::spawn(fret_lsp::serve(input, output));
@@ -53,7 +57,8 @@ impl Session {
                 "initialize",
                 json!({
                     "rootUri": Uri::from_file_path(root).unwrap(),
-                    "capabilities": capabilities
+                    "capabilities": capabilities,
+                    "initializationOptions": options
                 }),
             )
             .await;

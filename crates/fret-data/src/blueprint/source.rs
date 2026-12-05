@@ -6,7 +6,7 @@ use smol_str::SmolStr;
 
 use crate::asset::{AssetBytes, AssetUri};
 
-/// Exact bytes of one source revision with a lazily built KDL line index.
+/// Exact bytes of one source revision with a lazily built physical line index.
 pub struct SourceSnapshot {
     asset: Option<(AssetUri, u64)>,
     bytes: AssetBytes,
@@ -37,21 +37,14 @@ impl SourceSnapshot {
     /// Byte offsets of line starts, including the empty line after a trailing newline.
     pub fn line_offsets(&self) -> &[usize] {
         self.line_offsets.get_or_init(|| {
-            let bytes = self.bytes();
-            let mut offsets = vec![0];
-            let mut base = 0;
-            for chunk in bytes.utf8_chunks() {
-                let valid = chunk.valid();
-                for (relative, newline) in valid.match_indices(is_newline) {
-                    let at = base + relative;
-                    // CRLF is one KDL newline. Its line starts after the LF.
-                    if newline != "\r" || bytes.get(at + 1) != Some(&b'\n') {
-                        offsets.push(at + newline.len());
-                    }
-                }
-                base += valid.len() + chunk.invalid().len();
-            }
-            offsets.into_boxed_slice()
+            std::iter::once(0)
+                .chain(
+                    self.bytes()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, &byte)| (byte == b'\n').then_some(index + 1)),
+                )
+                .collect()
         })
     }
 
@@ -66,20 +59,13 @@ impl SourceSnapshot {
         // byte. Ignore partial scalars and any newline bytes before the span offset.
         let prefix = bytes[start..byte].utf8_chunks().next();
         let column = prefix.map_or(1, |chunk| {
-            chunk.valid().trim_end_matches(is_newline).chars().count() + 1
+            chunk.valid().trim_end_matches(['\r', '\n']).chars().count() + 1
         });
         let text = String::from_utf8_lossy(&bytes[start..end]);
-        let snippet = text.trim_end_matches(is_newline);
+        let snippet = text.trim_end_matches(['\r', '\n']);
         let limit = snippet.floor_char_boundary(snippet.len().min(256));
         (line, column, snippet[..limit].into())
     }
-}
-
-fn is_newline(ch: char) -> bool {
-    matches!(
-        ch,
-        '\r' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    )
 }
 
 impl fmt::Debug for SourceSnapshot {

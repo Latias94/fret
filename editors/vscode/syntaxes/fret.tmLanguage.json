@@ -1,488 +1,97 @@
 {
   "name": "Fret",
   "scopeName": "source.fret",
-  "fileTypes": [
-    "fret"
-  ],
-  "patterns": [
-    { "include": "#nodes" }
-  ],
+  "fileTypes": ["fret"],
+  "patterns": [{ "include": "#code" }],
   "repository": {
-    "nodes": {
+    "code": {
       "patterns": [
         { "include": "#comments" },
-        { "include": "#disabled-node" },
-        { "include": "#annotation" },
-        { "include": "#node" },
-        {
-          "match": ";",
-          "name": "punctuation.terminator.node.fret"
-        }
+        { "include": "#strings" },
+        { "match": "(@fret)(\\()(0|[1-9][0-9]*)(\\))", "captures": {
+          "1": { "name": "keyword.control.version.fret" },
+          "2": { "name": "punctuation.section.group.begin.fret" },
+          "3": { "name": "constant.numeric.version.fret" },
+          "4": { "name": "punctuation.section.group.end.fret" }
+        } },
+        { "match": "@[a-z][a-z0-9]*(?:-[a-z0-9]+)*", "name": "storage.modifier.directive.fret" },
+        { "include": "#query" },
+        { "match": "\\b(?:export[ \\t]+(?:enum|struct|import|template|theme|style|keyframes)|forward[ \\t]+root|root(?=[ \\t]*\\{)|import|export|enum|struct|template|param|event|out|let|state|computed|extern|action|theme|layer|style|keyframes|choreography|slot|provide|consume|keymap|command-context)\\b(?![\\w-]|::)", "name": "keyword.declaration.fret" },
+        { "match": "\\b(?:if|else|match|for|on|set|emit|mask|as|in|key|using|from|to|at|handoff|cue|play|transition)\\b(?![\\w-]|::)", "name": "keyword.control.fret" },
+        { "match": "\\binout\\b!?|\\b(?:readonly|secret)\\b", "name": "storage.modifier.fret" },
+        { "match": "\\brecover\\b", "name": "keyword.operator.fret" },
+        { "match": "\\.\\.\\.(?=root\\b)", "name": "keyword.operator.spread.fret" },
+        { "match": "(?:&[a-z][a-z0-9]*(?:_[a-z0-9]+)*)?::part\\(([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\\)", "name": "meta.selector.part.fret", "captures": {
+          "1": { "name": "entity.name.section.part.fret" }
+        } },
+        { "match": "&[a-z][a-z0-9]*(?:_[a-z0-9]+)*", "name": "variable.other.handle.fret" },
+        { "match": "\\b[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?=[ \\t]*(?::(?!:)|<=>))", "name": "entity.other.attribute-name.fret" },
+        { "match": "\\b[A-Z][A-Za-z0-9]*\\b", "name": "entity.name.type.fret" },
+        { "match": "\\b(?:box|row|col|grid|spacer|text|button|text_input|text_area|checkbox|toggle|tabs|slider|scroll_view|data_grid|data_table|tree_view|host_slot|dialog|popover|tooltip|icon|sprite)\\b", "name": "support.class.fret" },
+        { "include": "#literals" },
+        { "match": "<=>\\?|<=>|=>|->|::|\\?\\?|\\|\\||&&|[!=<>]=|[-+*/%!?=:<>]", "name": "keyword.operator.fret" },
+        { "match": "[{}()\\[\\]]", "name": "punctuation.section.fret" },
+        { "match": "[.,;]", "name": "punctuation.separator.fret" }
       ]
-    },
-    "node": {
-      "begin": "(?:(export)(?=$|[\\s\\\\/(){};\\[\\]\"#=])(?:[^\\S\\r\\n]+(style|template)(?=$|[\\s\\\\/(){};\\[\\]\"#=]))?|(param|state)[^\\S\\r\\n]+([^\\s\\\\/(){};\\[\\]\"#=]+:)[^\\S\\r\\n]+((?:action|string|color|float|bool|list|vec2|vec3|vec4|any|f32|f64|i64|int))(?=$|[\\s\\\\/(){};\\[\\]\"#=])|((?:layout-transition|key-context|transition|animation|keyframes|computed|template|consume|provide|action|extern|import|keymap|spring|tokens|layer|param|state|style|theme|bind|emit|exit|slot|cue|set|at|on))(?=$|[\\s\\\\/(){};\\[\\]\"#=])|((?:else-if|else|for|use|if))(?=$|[\\s\\\\/(){};\\[\\]\"#=])|((?:menu_item_checkbox|command_palette|menu_item_radio|checkbox_group|toast_viewport|alert_dialog|autocomplete|context_menu|toggle_group|collapsible|drag_number|hold_button|radial_menu|radio_group|render-slot|scroll-view|scroll_area|scroll_view|data_table|hover_card|nine_slice|scroll_bar|split_pane|text-input|text_input|accordion|data_grid|host_slot|menu_item|text-area|text_area|tree_view|checkbox|combobox|fieldset|menu_bar|viewport|listbox|popover|toolbar|tooltip|button|custom|dialog|drawer|select|slider|sprite|switch|toggle|field|meter|sheet|form|icon|menu|tabs|text|box))(?=$|[\\s\\\\/(){};\\[\\]\"#=])|((?:on-|cue-|material-param\\.)[^\\s\\\\/(){};\\[\\]\"#=]+)|(?=#+\"|\"\"\")|([^\\s\\\\/(){};\\[\\]\"#=]+|\"(?:[^\"\\\\\\r\\n]|\\\\.)*\"))",
-      "end": "(?=[^\\S\\r\\n]*(?:[;}\\r\\n]|$))",
-      "name": "meta.node.fret",
-      "beginCaptures": {
-        "1": { "name": "keyword.declaration.fret" },
-        "2": { "name": "keyword.declaration.fret" },
-        "3": { "name": "keyword.declaration.fret" },
-        "4": { "name": "variable.parameter.fret" },
-        "5": { "name": "storage.type.fret" },
-        "6": { "name": "keyword.declaration.fret" },
-        "7": { "name": "keyword.control.fret" },
-        "8": { "name": "support.class.fret" },
-        "9": { "name": "keyword.other.binding.fret" },
-        "10": { "name": "entity.name.tag.fret" }
-      },
-      "patterns": [
-        { "include": "#comments" },
-        { "include": "#continuation" },
-        { "include": "#disabled-entry" },
-        { "include": "#children" },
-        { "include": "#annotation" },
-        { "include": "#entries" },
-        { "include": "#strings" }
-      ]
-    },
-    "children": {
-      "begin": "\\{",
-      "end": "\\}",
-      "name": "meta.block.fret",
-      "beginCaptures": {
-        "0": { "name": "punctuation.definition.block.begin.fret" }
-      },
-      "endCaptures": {
-        "0": { "name": "punctuation.definition.block.end.fret" }
-      },
-      "patterns": [
-        { "include": "#nodes" }
-      ]
-    },
-    "entries": {
-      "patterns": [
-        {
-          "match": "\\.\\.\\.rest(?=$|[\\s\\\\/(){};\\[\\]\"#=])",
-          "name": "keyword.operator.spread.fret"
-        },
-        {
-          "match": "(?:in|merge-props)(?=[^\\S\\r\\n]*=)",
-          "name": "keyword.control.fret"
-        },
-        {
-          "match": "((?:bind:|class:|on-|cue-|context-slot:|material-param\\.|field:))([^\\s\\\\/(){};\\[\\]\"#=]+)(?=[^\\S\\r\\n]*=)",
-          "captures": {
-            "1": { "name": "keyword.other.binding.fret" },
-            "2": { "name": "entity.other.attribute-name.fret" }
-          }
-        },
-        {
-          "match": "(?:part|id|class|role|(?:aria|data)-[^\\s\\\\/(){};\\[\\]\"#=]+)(?=[^\\S\\r\\n]*=)",
-          "name": "entity.other.attribute-name.semantic.fret"
-        },
-        {
-          "match": "(?:[^\\s\\\\/(){};\\[\\]\"#=]+|\"(?:[^\"\\\\\\r\\n]|\\\\.)*\")(?=[^\\S\\r\\n]*=)",
-          "name": "entity.other.attribute-name.fret"
-        },
-        {
-          "match": "=",
-          "name": "keyword.operator.assignment.fret"
-        },
-        {
-          "match": "#(?:true|false)(?=$|[\\s\\\\/(){};\\[\\]\"#=])",
-          "name": "constant.language.boolean.fret"
-        },
-        {
-          "match": "#null(?=$|[\\s\\\\/(){};\\[\\]\"#=])",
-          "name": "constant.language.null.fret"
-        },
-        {
-          "match": "#(?:-?inf|nan)(?=$|[\\s\\\\/(){};\\[\\]\"#=])",
-          "name": "constant.numeric.special.fret"
-        },
-        {
-          "match": "[+-]?(?:0x[0-9a-fA-F][0-9a-fA-F_]*|0o[0-7][0-7_]*|0b[01][01_]*|[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)(?=$|[\\s\\\\/(){};\\[\\]\"#=])",
-          "name": "constant.numeric.fret"
-        },
-        {
-          "match": "\\$\\w+(?:(?:::|[.-])\\w+)*(?=$|[\\s\\\\/(){};\\[\\]\"#=])",
-          "name": "variable.other.constant.token.fret"
-        },
-        {
-          "match": "[^\\s\\\\/(){};\\[\\]\"#=]+",
-          "name": "string.unquoted.fret"
-        }
-      ]
-    },
-    "annotation": {
-      "begin": "\\(",
-      "end": "\\)|(?=[;}\\r\\n]|$)",
-      "name": "storage.type.annotation.fret",
-      "beginCaptures": {
-        "0": { "name": "punctuation.definition.annotation.begin.fret" }
-      },
-      "endCaptures": {
-        "0": { "name": "punctuation.definition.annotation.end.fret" }
-      },
-      "patterns": [
-        { "include": "#comments" },
-        { "include": "#disabled-strings" }
-      ]
-    },
-    "continuation": {
-      "match": "([\\\\])[^\\S\\r\\n]*(?:(//[^\\r\\n]*))?(?:\\r?\\n|$)",
-      "captures": {
-        "1": { "name": "punctuation.separator.continuation.fret" },
-        "2": { "name": "comment.line.double-slash.fret" }
-      }
     },
     "comments": {
       "patterns": [
-        { "include": "#block-comment" },
-        {
-          "match": "//[^\\r\\n]*",
-          "name": "comment.line.double-slash.fret"
-        }
+        { "match": "///.*$", "name": "comment.line.documentation.fret" },
+        { "match": "//.*$", "name": "comment.line.double-slash.fret" },
+        { "include": "#block-comment" }
       ]
     },
     "block-comment": {
       "begin": "/\\*",
       "end": "\\*/",
       "name": "comment.block.fret",
-      "beginCaptures": {
-        "0": { "name": "punctuation.definition.comment.begin.fret" }
-      },
-      "endCaptures": {
-        "0": { "name": "punctuation.definition.comment.end.fret" }
-      },
-      "patterns": [
-        { "include": "#block-comment" }
-      ]
-    },
-    "disabled-node": {
-      "begin": "(?=/-)",
-      "end": "(?=[^\\S\\r\\n]*(?:[;}\\r\\n]|$))",
-      "comment": "In node position, slashdash consumes the entire node and any child blocks.",
-      "name": "comment.block.slash-dash.fret",
-      "patterns": [
-        { "include": "#slash-dash" },
-        { "include": "#comments" },
-        { "include": "#continuation" },
-        { "include": "#disabled-children" },
-        { "include": "#disabled-strings" }
-      ]
-    },
-    "disabled-entry": {
-      "begin": "(?=/-)",
-      "end": "(?<=[^\\s=)])(?<!/-)(?=\\s|[;/{}]|$)(?![^\\S\\r\\n]*=)",
-      "comment": "In entry position, stop after one argument, property, or brace block.",
-      "name": "comment.block.slash-dash.fret",
-      "applyEndPatternLast": 1,
-      "patterns": [
-        { "include": "#slash-dash" },
-        { "include": "#disabled-children" },
-        { "include": "#disabled-strings" }
-      ]
-    },
-    "slash-dash": {
-      "begin": "/-",
-      "end": "(?=[^\\s/]|/(?![/*]))",
-      "beginCaptures": {
-        "0": { "name": "punctuation.definition.comment.fret" }
-      },
-      "patterns": [
-        { "include": "#comments" },
-        { "include": "#continuation" }
-      ]
-    },
-    "disabled-children": {
-      "begin": "\\{",
-      "end": "\\}",
-      "patterns": [
-        { "include": "#comments" },
-        { "include": "#disabled-children" },
-        { "include": "#disabled-strings" }
-      ]
-    },
-    "disabled-strings": {
-      "patterns": [
-        {
-          "begin": "(#+)\"\"\"",
-          "end": "\"\"\"\\1"
-        },
-        {
-          "begin": "(#+)\"",
-          "end": "\"\\1|(?=$)"
-        },
-        {
-          "begin": "\"\"\"",
-          "end": "\"\"\"",
-          "patterns": [
-            { "include": "#kdl-escape" }
-          ]
-        },
-        {
-          "begin": "\"",
-          "end": "\"|(?=$)",
-          "patterns": [
-            { "include": "#kdl-escape" }
-          ]
-        }
-      ]
+      "patterns": [{ "include": "#block-comment" }]
     },
     "strings": {
       "patterns": [
-        {
-          "begin": "(#+)\"\"\"",
-          "end": "\"\"\"\\1",
-          "name": "string.quoted.other.raw.multiline.fret",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.string.begin.fret" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.string.end.fret" }
-          },
-          "patterns": [
-            { "include": "#raw-interpolation" }
-          ]
-        },
-        {
-          "begin": "(#+)\"",
-          "end": "\"\\1|(?=$)",
-          "name": "string.quoted.other.raw.fret",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.string.begin.fret" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.string.end.fret" }
-          },
-          "patterns": [
-            { "include": "#raw-interpolation" }
-          ]
-        },
-        {
-          "begin": "\"\"\"",
-          "end": "\"\"\"",
-          "name": "string.quoted.double.multiline.fret",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.string.begin.fret" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.string.end.fret" }
-          },
-          "patterns": [
-            { "include": "#kdl-escape" },
-            { "include": "#multiline-interpolation" }
-          ]
-        },
-        {
-          "begin": "\"",
-          "end": "\"|(?=$)",
-          "name": "string.quoted.double.fret",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.string.begin.fret" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.string.end.fret" }
-          },
-          "patterns": [
-            { "include": "#kdl-escape" },
-            { "include": "#interpolation" }
-          ]
-        }
+        { "begin": "\\br(#{0,16})\"", "end": "\"\\1", "name": "string.quoted.other.raw.fret" },
+        { "begin": "\\bf\"", "end": "\"|$", "name": "string.quoted.double.format.fret", "patterns": [
+          { "include": "#escape" },
+          { "match": "\\{\\{|\\}\\}", "name": "constant.character.escape.brace.fret" },
+          { "begin": "\\{", "end": "\\}", "name": "meta.interpolation.fret", "patterns": [
+            { "match": ":\\s*\\.[0-9]{1,2}(?=\\s*\\})", "name": "constant.numeric.precision.fret" },
+            { "include": "#interpolation-block" },
+            { "include": "#code" }
+          ] }
+        ] },
+        { "begin": "\"", "end": "\"|$", "name": "string.quoted.double.fret", "patterns": [{ "include": "#escape" }] }
       ]
     },
-    "kdl-escape": {
-      "match": "\\\\(?:[^\\S\\r\\n]*\\r?\\n|[^\\S\\r\\n]+|u\\{[\\da-fA-F]{1,6}\\}|[\"\\\\/bfnrts])",
+    "interpolation-block": {
+      "begin": "\\{",
+      "end": "\\}",
+      "name": "meta.block.interpolation.fret",
+      "patterns": [{ "include": "#interpolation-block" }, { "include": "#code" }]
+    },
+    "escape": {
+      "match": "\\\\(?:[\"\\\\nrt]|u\\{[0-9a-fA-F]{1,6}\\})",
       "name": "constant.character.escape.fret"
     },
-    "interpolation": {
+    "query": {
+      "begin": "\\$\\(",
+      "end": "\\)",
+      "name": "meta.query.fret",
+      "beginCaptures": { "0": { "name": "punctuation.definition.query.begin.fret" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.query.end.fret" } },
       "patterns": [
-        {
-          "match": "\\{\\{|\\}\\}",
-          "name": "constant.character.escape.brace.fret"
-        },
-        {
-          "begin": "\\{",
-          "end": "\\}|(?=\"|$)",
-          "name": "meta.interpolation.fret",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.interpolation.begin.fret" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.interpolation.end.fret" }
-          },
-          "patterns": [
-            { "include": "#kdl-expression-strings" },
-            { "include": "#expression-tokens" }
-          ]
-        }
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "match": "\\b(?:env|input|self)(?=\\.)", "name": "variable.language.fret" },
+        { "match": "[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*", "name": "variable.other.constant.token.fret" }
       ]
     },
-    "multiline-interpolation": {
+    "literals": {
       "patterns": [
-        {
-          "match": "\\{\\{|\\}\\}",
-          "name": "constant.character.escape.brace.fret"
-        },
-        {
-          "begin": "\\{",
-          "end": "\\}|(?=\"\"\")",
-          "name": "meta.interpolation.fret",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.interpolation.begin.fret" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.interpolation.end.fret" }
-          },
-          "patterns": [
-            { "include": "#kdl-expression-strings" },
-            { "include": "#expression-double-string" },
-            { "include": "#expression-tokens" }
-          ]
-        }
-      ]
-    },
-    "raw-interpolation": {
-      "patterns": [
-        {
-          "match": "\\{\\{|\\}\\}",
-          "name": "constant.character.escape.brace.fret"
-        },
-        {
-          "begin": "\\{",
-          "end": "\\}|(?=\"(?:\"\")?#+)",
-          "name": "meta.interpolation.fret",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.interpolation.begin.fret" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.interpolation.end.fret" }
-          },
-          "patterns": [
-            { "include": "#raw-expression-single-string" },
-            { "include": "#expression-double-string" },
-            { "include": "#expression-tokens" }
-          ]
-        }
-      ]
-    },
-    "kdl-expression-strings": {
-      "patterns": [
-        {
-          "begin": "\\\\\"",
-          "end": "\\\\\"|(?=\")",
-          "name": "string.quoted.double.expression.fret",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.string.begin.fret" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.string.end.fret" }
-          },
-          "patterns": [
-            {
-              "match": "\\\\\\\\(?:\\\\\"|.)",
-              "name": "constant.character.escape.fret"
-            }
-          ]
-        },
-        {
-          "begin": "'",
-          "end": "'|(?=\\\")",
-          "name": "string.quoted.single.expression.fret",
-          "beginCaptures": {
-            "0": { "name": "punctuation.definition.string.begin.fret" }
-          },
-          "endCaptures": {
-            "0": { "name": "punctuation.definition.string.end.fret" }
-          },
-          "patterns": [
-            {
-              "match": "\\\\(?:\\\\(?:\\\\\"|.)|\")",
-              "name": "constant.character.escape.fret"
-            }
-          ]
-        }
-      ]
-    },
-    "raw-expression-single-string": {
-      "begin": "'",
-      "end": "'",
-      "name": "string.quoted.single.expression.fret",
-      "beginCaptures": {
-        "0": { "name": "punctuation.definition.string.begin.fret" }
-      },
-      "endCaptures": {
-        "0": { "name": "punctuation.definition.string.end.fret" }
-      },
-      "patterns": [
-        { "include": "#expression-escape" }
-      ]
-    },
-    "expression-double-string": {
-      "begin": "\"",
-      "end": "\"",
-      "name": "string.quoted.double.expression.fret",
-      "beginCaptures": {
-        "0": { "name": "punctuation.definition.string.begin.fret" }
-      },
-      "endCaptures": {
-        "0": { "name": "punctuation.definition.string.end.fret" }
-      },
-      "patterns": [
-        { "include": "#expression-escape" }
-      ]
-    },
-    "expression-escape": {
-      "match": "\\\\[\\\\\\'\"nrt]",
-      "name": "constant.character.escape.fret"
-    },
-    "expression-tokens": {
-      "patterns": [
-        {
-          "match": "(?<![\\w.])(?:filter_contains|with_alpha|contains|has_slot|lighten|darken|alpha|clamp|floor|lower|round|ceil|lerp|rgba|trim|abs|len|max|min|mix|pct|px|t)(?=\\s*\\()",
-          "name": "support.function.builtin.fret"
-        },
-        {
-          "match": "(?<![\\w.])(?:true|false|null)\\b",
-          "name": "constant.language.fret"
-        },
-        {
-          "match": "\\$\\w+(?:(?:::|[.-])\\w+)*",
-          "name": "variable.other.constant.token.fret"
-        },
-        {
-          "match": "--available-(?:height|width)\\b",
-          "name": "variable.language.fret"
-        },
-        {
-          "match": "(:)(\\.[0-9]+)(?=\\s*\\})",
-          "captures": {
-            "1": { "name": "punctuation.separator.format.fret" },
-            "2": { "name": "constant.numeric.precision.fret" }
-          }
-        },
-        {
-          "match": "(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?",
-          "name": "constant.numeric.fret"
-        },
-        {
-          "match": "\\?\\?|\\|\\||&&|[!=<>]=|[-+*/%!?=:<>.]",
-          "name": "keyword.operator.fret"
-        },
-        {
-          "match": "[()\\[\\]]",
-          "name": "punctuation.brackets.fret"
-        },
-        {
-          "match": ",",
-          "name": "punctuation.separator.arguments.fret"
-        },
-        {
-          "match": "(?:[^\\W\\d]|_)\\w*",
-          "name": "variable.other.fret"
-        }
+        { "match": "\\b(?:true|false|null)\\b", "name": "constant.language.fret" },
+        { "match": "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![A-Za-z0-9_])", "name": "constant.other.color.fret" },
+        { "match": "(?<![\\w.])([0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(px|rem|vw|vh|vmin|vmax|%|fr|ms|s|deg|rad|turn|x|u64)?(?![\\w.%])", "name": "constant.numeric.fret", "captures": {
+          "2": { "name": "keyword.other.unit.fret" }
+        } }
       ]
     }
   }

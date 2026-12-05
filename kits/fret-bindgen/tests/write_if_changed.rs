@@ -8,13 +8,33 @@ use fret_data::parse_blueprint;
 
 #[test]
 fn visual_edits_preserve_generated_bytes_and_mtime_but_contract_edits_rewrite() {
-    let source = r##"
-        extern "model.hp" int
-        action "hud.cast"
-        keyframes fade { at 0 { opacity 0; }; at 1 { opacity 1; }; }
-        style button { bg "#114477"; animation fade duration="1s" fill=both; }
-        template Hud { button "Cast" width=100 on-click="hud.cast"; text "{model.hp}"; }
-    "##;
+    let source = r#"@fret(1)
+
+extern model_hp: Int = "model.hp"
+action hud_cast() = "hud.cast"
+keyframes fade {
+    from {
+        opacity: 0
+    }
+    to {
+        opacity: 1
+    }
+}
+style (button) {
+    bg: #114477
+    @animation(track: "fade", frames: "fade", duration: 1000.0ms, curve: "linear", fill: "both")
+}
+template Hud {
+    button {
+        value: "Cast"
+        width: 100px
+        on click => emit hud_cast()
+    }
+    text {
+        value: model_hp
+    }
+}
+"#;
     let options = Options {
         entry: Some("Hud".into()),
         ..Options::default()
@@ -39,9 +59,9 @@ fn visual_edits_preserve_generated_bytes_and_mtime_but_contract_edits_rewrite() 
 
     let visual = source
         .replace("#114477", "#aa7700")
-        .replace("width=100", "width=160")
-        .replace("opacity 0", "opacity 0.25")
-        .replace("duration=\"1s\"", "duration=\"2s\"");
+        .replace("width: 100px", "width: 160px")
+        .replace("opacity: 0", "opacity: 0.25")
+        .replace("duration: 1000.0ms", "duration: 2000.0ms");
     let same = generate_for(&visual);
     assert_eq!(same.code, initial.code);
     assert!(!same.write_if_changed(&path).unwrap());

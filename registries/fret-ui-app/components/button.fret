@@ -1,226 +1,348 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "base" {
-    export style ".app-button" {
-        min-width 0
-        height $control.height
-        padding-start $space.lg
-        padding-end $space.lg
-        align-items center
-        justify-content center
-        gap $space.xs
-        cursor pointer
-        bg $accent.primary
-        border-width 1
-        border-color $accent.primary
-        radius $radius.md
-        box-shadow $shadow.solid
-        cue-click "@fret-ui/app/cues/click" haptic="light"
-        transition bg "80ms" ease-out
-        transition border-color "80ms" ease-out
-    }
-    export style ".app-button-text" {
-        color $text.on-accent
-        font-family $font.ui
-        font-size $font.size-md
-        font-weight 500
-        text-align center
-        vertical-align center
-        text-box-trim "cap-alphabetic"
-        wrap #false
-        text-overflow ellipsis
-    }
-    style ".app-button-caption" { min-width 0; pointer-filter ignore-tree; }
+export enum ButtonVariant { solid, secondary, outline, ghost, destructive }
+export enum ButtonSize { xs, sm, md, lg, xl, icon }
+
+@style-facts {
+    variant: ButtonVariant
+    size: ButtonSize
 }
 
-layer "components" {
-    export style ".app-button:hover:not(:disabled)" { bg $accent.hover; border-color $accent.hover; }
-    export style ".app-button:active:not(:disabled)" {
-        bg $accent.active
-        border-color $accent.active
-        box-shadow $shadow.pressed
-        transition bg "0ms" linear
-        transition border-color "0ms" linear
+layer base {
+    export style (.app-button) {
+        min-width: 0px
+        height: $(control.height)
+        padding-start: $(space.lg)
+        padding-end: $(space.lg)
+        align-items: "center"
+        justify-content: "center"
+        gap: $(space.xs)
+        cursor: "pointer"
+        bg: $(accent.primary)
+        border-width: 1
+        border-color: $(accent.primary)
+        radius: $(radius.md)
+        box-shadow: $(shadow.solid)
+        @cue(click, "@fret-ui/app/cues/click", haptic: "light")
+        @transition(bg, 80.0ms, "ease-out")
+        @transition(border-color, 80.0ms, "ease-out")
     }
-
-    export style ".app-button[variant='secondary']" {
-        bg $surface.elevated
-        border-color $border.subtle
-        background-clip $surface.clip
-        box-shadow $shadow.control
+    export style (.app-button-text) {
+        color: $(text.on-accent)
+        font-family: $(font.ui)
+        font-size: $(font.size-md)
+        font-weight: 500
+        text-align: "center"
+        vertical-align: "center"
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+        text-overflow: "ellipsis"
     }
-    export style ".app-button[variant='secondary']:hover:not(:disabled)" { bg $accent.subtle; border-color $border.default; }
-    export style ".app-button[variant='secondary']:active:not(:disabled)" { bg $surface.raised; border-color $border.default; box-shadow $shadow.control; }
-    export style ".app-button-text[variant='secondary']" { color $text.primary; }
-
-    export style ".app-button[variant='outline']" {
-        bg $surface.input
-        border-color $border.default
-        background-clip $surface.clip
-        box-shadow $shadow.control
+    style (.app-button-caption) {
+        min-width: 0px
+        pointer-filter: "ignore-tree"
     }
-    export style ".app-button[variant='outline']:hover:not(:disabled)" { bg "{mix($surface.input, $surface.hover, 0.72)}"; border-color $border.strong; }
-    export style ".app-button[variant='outline']:active:not(:disabled)" { bg $accent.subtle; border-color $border.strong; box-shadow $shadow.control; }
-    export style ".app-button-text[variant='outline']" { color $text.primary; }
-
-    export style ".app-button[variant='ghost']" {
-        bg "{alpha($surface.base, 0)}"
-        border-width 0
-        border-color "{alpha($border.default, 0)}"
-        box-shadow none
-    }
-    export style ".app-button[variant='ghost']:hover:not(:disabled)" { bg $surface.hover; border-color "{alpha($border.default, 0)}"; }
-    export style ".app-button[variant='ghost']:active:not(:disabled)" { bg $surface.pressed; border-color "{alpha($border.default, 0)}"; box-shadow none; }
-    export style ".app-button-text[variant='ghost']" { color $text.primary; }
-
-    export style ".app-button[variant='destructive']" { bg $status.danger-solid; border-color $status.danger-solid; }
-    export style ".app-button[variant='destructive']:hover:not(:disabled)" {
-        bg "{mix($status.danger-solid, $accent.hover, 0.12)}"
-        border-color "{mix($status.danger-solid, $accent.hover, 0.12)}"
-    }
-    export style ".app-button[variant='destructive']:active:not(:disabled)" {
-        bg "{mix($status.danger-solid, $accent.active, 0.24)}"
-        border-color "{mix($status.danger-solid, $accent.active, 0.24)}"
-    }
-    export style ".app-button-text[variant='destructive']" { color $status.danger-on-solid; }
-
-    export style ".app-button[size='xs']" { height $control.height-xs; padding-start $space.sm; padding-end $space.sm; radius $radius.xs; }
-    export style ".app-button[size='sm']" { height $control.height-sm; padding-start $space.md; padding-end $space.md; radius $radius.sm; }
-    export style ".app-button[size='lg']" { height $control.height-lg; padding-start $space.lg; padding-end $space.lg; }
-    export style ".app-button[size='xl']" { height $control.height-xl; padding-start $space.xl; padding-end $space.xl; radius $radius.lg; }
-    export style ".app-button[size='icon']" { width $control.height; padding 0; }
-    export style ".app-button-text[size='xs']" { font-size $font.size-xs; }
-    export style ".app-button-text[size='sm']" { font-size $font.size-sm; }
-    export style ".app-button-text[size='xl']" { font-size $font.size-lg; }
-
-    export style ".app-button:selected:not(:disabled)" { ring-width 1; ring-color $border.focus; }
-    export style ".app-button:focus-visible:not(:disabled)" {
-        ring-width 2
-        ring-offset 1
-        ring-color $border.focus
-    }
-    style ".app-hold-button[data-state='holding']:not([data-progress='0'])" { border-color $border.focus; }
-    style ".app-hold-button[data-progress='1']" { ring-width 2; ring-color $border.focus; }
 }
-
-layer "overrides" {
-    export style ".app-button:invalid:not(:disabled)" { border-width 1; border-color $status.danger; transition border-color "0ms" linear; }
-    export style ".app-button:invalid:focus-visible:not(:disabled)" { ring-color $status.danger; }
-
-    export style ".app-button:disabled" {
-        bg "{mix($accent.primary, $surface.input, $control.disabled-fill-mix)}"
-        border-color "{mix($accent.primary, $surface.input, $control.disabled-fill-mix)}"
-        box-shadow none
-        cursor auto
-        transition bg "0ms" linear
-        transition border-color "0ms" linear
-    }
-    export style ".app-button-text:disabled" { color "{mix($text.on-accent, $text.disabled, 0.08)}"; }
-    export style ".app-button[variant='secondary']:disabled" {
-        bg "{mix($surface.elevated, $surface.raised, 0.58)}"
-        border-color "{alpha($border.subtle, 0.65)}"
-    }
-    export style ".app-button-text[variant='secondary']:disabled" { color "{mix($text.secondary, $text.disabled, 0.72)}"; }
-    export style ".app-button[variant='outline']:disabled" {
-        bg "{mix($surface.input, $surface.base, 0.58)}"
-        border-color "{alpha($border.default, 0.65)}"
-    }
-    export style ".app-button-text[variant='outline']:disabled" { color "{mix($text.secondary, $text.disabled, 0.72)}"; }
-    export style ".app-button[variant='ghost']:disabled" { bg "{alpha($surface.base, 0)}"; border-color "{alpha($border.default, 0)}"; }
-    export style ".app-button-text[variant='ghost']:disabled" { color "{mix($text.secondary, $text.disabled, 0.72)}"; }
-    export style ".app-button[variant='destructive']:disabled" {
-        bg "{mix($status.danger-solid, $surface.input, $control.disabled-fill-mix)}"
-        border-color "{mix($status.danger-solid, $surface.input, $control.disabled-fill-mix)}"
-    }
-    export style ".app-button-text[variant='destructive']:disabled" { color "{mix($status.danger-on-solid, $text.disabled, 0.08)}"; }
+export style (.app-button:hover:not(:disabled)) {
+    bg: $(accent.hover)
+    border-color: $(accent.hover)
 }
-
+export style (.app-button:active:not(:disabled)) {
+    bg: $(accent.active)
+    border-color: $(accent.active)
+    box-shadow: $(shadow.pressed)
+    @transition(bg, 0.0ms, "linear")
+    @transition(border-color, 0.0ms, "linear")
+}
+export style (.app-button[variant=secondary], .app-button.app-button-variant-secondary) {
+    bg: $(surface.elevated)
+    border-color: $(border.subtle)
+    background-clip: $(surface.clip)
+    box-shadow: $(shadow.control)
+}
+export style (.app-button[variant=secondary]:hover:not(:disabled), .app-button.app-button-variant-secondary:hover:not(:disabled)) {
+    bg: $(accent.subtle)
+    border-color: $(border.default)
+}
+export style (.app-button[variant=secondary]:active:not(:disabled), .app-button.app-button-variant-secondary:active:not(:disabled)) {
+    bg: $(surface.raised)
+    border-color: $(border.default)
+    box-shadow: $(shadow.control)
+}
+export style (.app-button-text[variant=secondary], .app-button-text.app-button-variant-secondary) {
+    color: $(text.primary)
+}
+export style (.app-button[variant=outline], .app-button.app-button-variant-outline) {
+    bg: $(surface.input)
+    border-color: $(border.default)
+    background-clip: $(surface.clip)
+    box-shadow: $(shadow.control)
+}
+export style (.app-button[variant=outline]:hover:not(:disabled), .app-button.app-button-variant-outline:hover:not(:disabled)) {
+    bg: mix($(surface.input), $(surface.hover), 0.72)
+    border-color: $(border.strong)
+}
+export style (.app-button[variant=outline]:active:not(:disabled), .app-button.app-button-variant-outline:active:not(:disabled)) {
+    bg: $(accent.subtle)
+    border-color: $(border.strong)
+    box-shadow: $(shadow.control)
+}
+export style (.app-button-text[variant=outline], .app-button-text.app-button-variant-outline) {
+    color: $(text.primary)
+}
+export style (.app-button[variant=ghost], .app-button.app-button-variant-ghost) {
+    bg: alpha($(surface.base), 0)
+    border-width: 1px
+    border-color: transparent
+    box-shadow: "none"
+}
+export style (.app-button[variant=ghost]:hover:not(:disabled), .app-button.app-button-variant-ghost:hover:not(:disabled)) {
+    bg: $(surface.hover)
+    border-color: alpha($(border.default), 0)
+}
+export style (.app-button[variant=ghost]:active:not(:disabled), .app-button.app-button-variant-ghost:active:not(:disabled)) {
+    bg: $(surface.pressed)
+    border-color: alpha($(border.default), 0)
+    box-shadow: "none"
+}
+export style (.app-button-text[variant=ghost], .app-button-text.app-button-variant-ghost) {
+    color: $(text.primary)
+}
+export style (.app-button[variant=destructive], .app-button.app-button-variant-destructive) {
+    bg: $(status.danger-solid)
+    border-color: $(status.danger-solid)
+}
+export style (.app-button[variant=destructive]:hover:not(:disabled), .app-button.app-button-variant-destructive:hover:not(:disabled)) {
+    bg: mix($(status.danger-solid), $(accent.hover), 0.12)
+    border-color: mix($(status.danger-solid), $(accent.hover), 0.12)
+}
+export style (.app-button[variant=destructive]:active:not(:disabled), .app-button.app-button-variant-destructive:active:not(:disabled)) {
+    bg: mix($(status.danger-solid), $(accent.active), 0.24)
+    border-color: mix($(status.danger-solid), $(accent.active), 0.24)
+}
+export style (.app-button-text[variant=destructive], .app-button-text.app-button-variant-destructive) {
+    color: $(status.danger-on-solid)
+}
+export style (.app-button[size=xs], .app-button.app-button-size-xs) {
+    height: $(control.height-xs)
+    padding-start: $(space.sm)
+    padding-end: $(space.sm)
+    radius: $(radius.xs)
+}
+export style (.app-button[size=sm], .app-button.app-button-size-sm) {
+    height: $(control.height-sm)
+    padding-start: $(space.md)
+    padding-end: $(space.md)
+    radius: $(radius.sm)
+}
+export style (.app-button[size=lg], .app-button.app-button-size-lg) {
+    height: $(control.height-lg)
+    padding-start: $(space.lg)
+    padding-end: $(space.lg)
+}
+export style (.app-button[size=xl], .app-button.app-button-size-xl) {
+    height: $(control.height-xl)
+    padding-start: $(space.xl)
+    padding-end: $(space.xl)
+    radius: $(radius.lg)
+}
+export style (.app-button[size=icon], .app-button.app-button-size-icon) {
+    width: $(control.height)
+    padding: 0px
+}
+export style (.app-button-text[size=xs], .app-button-text.app-button-size-xs) {
+    font-size: $(font.size-xs)
+}
+export style (.app-button-text[size=sm], .app-button-text.app-button-size-sm) {
+    font-size: $(font.size-sm)
+}
+export style (.app-button-text[size=xl], .app-button-text.app-button-size-xl) {
+    font-size: $(font.size-lg)
+}
+export style (.app-button:selected:not(:disabled)) {
+    ring-width: 1
+    ring-color: $(border.focus)
+}
+export style (.app-button:focus-visible:not(:disabled)) {
+    ring-width: 2
+    ring-offset: 1
+    ring-color: $(border.focus)
+}
+style (.app-hold-button[data-state="holding"]:not([data-progress="0"])) {
+    border-color: $(border.focus)
+}
+style (.app-hold-button[data-progress="1"]) {
+    ring-width: 2
+    ring-color: $(border.focus)
+}
+export style (.app-button:invalid:not(:disabled)) {
+    border-width: 1
+    border-color: $(status.danger)
+    @transition(border-color, 0.0ms, "linear")
+}
+export style (.app-button:invalid:focus-visible:not(:disabled)) {
+    ring-color: $(status.danger)
+}
+export style (.app-button:disabled) {
+    bg: mix($(accent.primary), $(surface.input), $(control.disabled-fill-mix))
+    border-color: mix($(accent.primary), $(surface.input), $(control.disabled-fill-mix))
+    box-shadow: "none"
+    cursor: "auto"
+    @transition(bg, 0.0ms, "linear")
+    @transition(border-color, 0.0ms, "linear")
+}
+export style (.app-button-text:disabled, .app-button-caption-disabled) {
+    color: mix($(text.on-accent), $(text.disabled), 0.08)
+}
+export style (.app-button[variant=secondary]:disabled, .app-button.app-button-variant-secondary:disabled) {
+    bg: mix($(surface.elevated), $(surface.raised), 0.58)
+    border-color: alpha($(border.subtle), 0.65)
+}
+export style (.app-button-text[variant=secondary]:disabled, .app-button-text.app-button-variant-secondary:disabled, .app-button-caption-disabled[variant=secondary]) {
+    color: mix($(text.secondary), $(text.disabled), 0.72)
+}
+export style (.app-button[variant=outline]:disabled, .app-button.app-button-variant-outline:disabled) {
+    bg: mix($(surface.input), $(surface.base), 0.58)
+    border-color: alpha($(border.default), 0.65)
+}
+export style (.app-button-text[variant=outline]:disabled, .app-button-text.app-button-variant-outline:disabled, .app-button-caption-disabled[variant=outline]) {
+    color: mix($(text.secondary), $(text.disabled), 0.72)
+}
+export style (.app-button[variant=ghost]:disabled, .app-button.app-button-variant-ghost:disabled) {
+    bg: alpha($(surface.base), 0)
+    border-color: alpha($(border.default), 0)
+}
+export style (.app-button-text[variant=ghost]:disabled, .app-button-text.app-button-variant-ghost:disabled, .app-button-caption-disabled[variant=ghost]) {
+    color: mix($(text.secondary), $(text.disabled), 0.72)
+}
+export style (.app-button[variant=destructive]:disabled, .app-button.app-button-variant-destructive:disabled) {
+    bg: mix($(status.danger-solid), $(surface.input), $(control.disabled-fill-mix))
+    border-color: mix($(status.danger-solid), $(surface.input), $(control.disabled-fill-mix))
+}
+export style (.app-button-text[variant=destructive]:disabled, .app-button-text.app-button-variant-destructive:disabled, .app-button-caption-disabled[variant=destructive]) {
+    color: mix($(status.danger-on-solid), $(text.disabled), 0.08)
+}
 // Give icon buttons a label and supply the icon through prefix or suffix.
 // Native triggers with their own authored IDs can use both exported classes directly.
-export template "Button" {
-    param label "Apply"
-    param variant "solid"
-    param size "md"
-    param disabled #false
-    param selected #false
-    param action #null
-    param payload #null
-    param part #null
-    param role #null
-    param hold_ms #null
-    if "{hold_ms != null}" id=hold-variant {
-        use HoldButton label="{label}" variant="{variant}" size="{size}" disabled="{disabled}" selected="{selected}" \
-            action="{action}" payload="{payload}" part="{part}" role="{role}" hold_ms="{hold_ms}" \
-            show_caption="{size != 'icon' || (!has_slot('prefix') && !has_slot('suffix'))}" ...rest {
-            slot prefix { slot prefix id=hold-prefix; }
-            slot suffix { slot suffix id=hold-suffix; }
-        }
-    }
-    else id=standalone-button {
-        use AppButtonFace label="{label}" variant="{variant}" size="{size}" disabled="{disabled}" selected="{selected}" \
-            action="{action}" payload="{payload}" part="{part}" role="{role}" \
-            show_caption="{size != 'icon' || (!has_slot('prefix') && !has_slot('suffix'))}" ...rest {
-            slot prefix { slot prefix id=button-prefix; }
-            slot suffix { slot suffix id=button-suffix; }
-        }
+
+template AppButtonCaption {
+    param label: String
+    param variant: ButtonVariant
+    param size: ButtonSize
+    param disabled: Bool
+    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) {
+        key: "caption"
+        class: "app-button-text app-button-caption"
+        value: label
     }
 }
 
-template AppButtonFace {
-    param label
-    param variant
-    param size
-    param disabled
-    param selected
-    param action
-    param payload
-    param part
-    param role
-    param show_caption
+export template Button {
+    param label: String = "Apply"
+    param variant: ButtonVariant = solid
+    param size: ButtonSize = md
+    param disabled: Bool = false
+    param selected: Bool = false
+    param part: "trigger" | "close" | "safe-action" | "previous" | "next" | "segment" | "browse" | "item" | "control"? = null
+    param role: String? = null
+    param test_id: String? = null
+    param hold_ms: Int? = null
+    event activate()
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
 
-    if "{part == 'trigger' || part == 'close'}" id=owned-trigger {
-        button id=button part="{part}" class="app-button app-button-text" variant="{variant}" size="{size}" aria-label="{label}" \
-            disabled="{disabled}" selected="{selected}" role="{role}" on-click="{action}" arg="{payload}" ...rest {
-            slot prefix id=prefix
-            if "{show_caption}" id=button-has-caption {
-                text id=caption part=caption class="app-button-text app-button-caption" value="{label}" variant="{variant}" size="{size}"
+    if (hold_ms == null && (part == "trigger" || part == "close" || part == "safe-action")) {
+        button &button @part(name: part ?? "trigger") @fact(variant, variant) @fact(size, size) ...root {
+            key: "button"
+            class: "app-button app-button-text"
+            aria-label: label
+            disabled: disabled
+            selected: selected
+            role: role
+            test-id: test_id
+            on click => emit self::activate()
+            slot prefix
+            if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
+                AppButtonCaption(label: label, variant: variant, size: size, disabled: disabled)
             }
-            slot suffix id=suffix
+            slot suffix
         }
-    }
-    else id=base-trigger {
-        base_button id=button part="{part ?? 'control'}" class="app-button app-button-text" variant="{variant}" size="{size}" aria-label="{label}" \
-            focusable=#true disabled="{disabled}" selected="{selected}" role="{role}" on-press="{action}" arg="{payload}" ...rest {
-            slot prefix id=prefix
-            if "{show_caption}" id=button-has-caption {
-                text id=caption part=caption class="app-button-text app-button-caption" value="{label}" variant="{variant}" size="{size}"
+    } else {
+        base_button &button @part(name: part ?? "control") @fact(variant, variant) @fact(size, size) ...root {
+            key: "button"
+            class: hold_ms == null ? "app-button app-button-text" : ""
+            aria-label: hold_ms == null ? label : null
+            focusable: hold_ms == null
+            disabled: disabled
+            selected: selected
+            role: hold_ms == null ? role : "box"
+            test-id: hold_ms == null ? test_id : null
+            on press => {
+                if (hold_ms == null) { emit self::activate() }
             }
-            slot suffix id=suffix
+            if (hold_ms == null) {
+                slot prefix
+                if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
+                    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) {
+                        key: "caption"
+                        class: "app-button-text app-button-caption"
+                        value: label
+                    }
+                }
+                slot suffix
+            } else {
+                HoldButton(
+                    label: label,
+                    variant: variant,
+                    size: size,
+                    hold_ms: hold_ms ?? 600,
+                    disabled: disabled,
+                    selected: selected,
+                    role: role,
+                    test_id: test_id,
+                ) {
+                    on activate => emit self::activate()
+                    slot prefix(relay: true)
+                    slot suffix(relay: true)
+                }
+            }
         }
     }
 }
 
 template HoldButton {
-    param label "Confirm"
-    param action #null
-    param payload #null
-    param hold_ms 600
-    param disabled #false
-    param variant "solid"
-    param size "md"
-    param selected #false
-    param part #null
-    param role #null
-    param show_caption #true
+    param label: String = "Confirm"
+    param hold_ms: Int = 600
+    param disabled: Bool = false
+    param variant: ButtonVariant = solid
+    param size: ButtonSize = md
+    param selected: Bool = false
+    param part: "trigger" | "close" | "safe-action" | "previous" | "next" | "segment" | "browse" | "item" | "control"? = null
+    param role: String? = null
+    param test_id: String? = null
+    event activate()
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
 
-    hold_button id=hold-button-control part="{part ?? 'control'}" hold-ms="{hold_ms}" min-width=0 ...rest {
-        box id=hold-button part=trigger class="app-button app-button-text app-hold-button" aria-label="{label}" variant="{variant}" size="{size}" \
-            on-press="{action}" arg="{payload}" disabled="{disabled}" selected="{selected}" role="{role}" {
-            slot prefix id=prefix
-            if "{show_caption}" id=button-has-caption {
-                text id=caption part=caption class="app-button-text app-button-caption" value="{label}" variant="{variant}" size="{size}"
+    hold_button &hold_button_control @part(name: part ?? "control") ...root {
+        hold-ms: hold_ms
+        min-width: 0px
+        box &hold_button @part(trigger) @fact(variant, variant) @fact(size, size) {
+            key: "hold_button"
+            class: "app-button app-button-text app-hold-button"
+            aria-label: label
+            on press => emit self::activate()
+            disabled: disabled
+            selected: selected
+            role: role
+            test-id: test_id
+            slot prefix
+            if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
+                text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) {
+                    key: "caption"
+                    class: "app-button-text app-button-caption"
+                    value: label
+                }
             }
-            slot suffix id=suffix
+            slot suffix
         }
     }
 }

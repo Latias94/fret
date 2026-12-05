@@ -4,13 +4,31 @@ use fret_core::{PseudoState, behaviors::MaterialParam, semantics::SemanticsRole}
 
 pub(crate) mod canonical_json;
 mod descriptor;
-mod sha256;
+pub(crate) mod effective;
+mod manifest;
+pub(crate) mod material;
+pub(crate) mod sha256;
+pub use crate::lowering::types::{Members, Type, TypeGraph, TypeId};
 pub use canonical_json::{DescriptorNumber, WireValue};
 pub use descriptor::*;
+pub use effective::*;
+pub use manifest::*;
 
 use crate::ValueKind;
 pub use crate::patch::TagSpec;
 use crate::sandbox::SandboxTags;
+
+/// Core state outputs available to a node's `@visual-from` projection.
+pub const VISUAL_PROJECTION_STATES: [(&str, PseudoState); 8] = [
+    ("hover", PseudoState::HOVERED),
+    ("focus-within", PseudoState::FOCUS_WITHIN),
+    ("focus-visible-within", PseudoState::FOCUS_VISIBLE_WITHIN),
+    ("selected", PseudoState::SELECTED),
+    ("open", PseudoState::OPEN),
+    ("invalid", PseudoState::INVALID),
+    ("disabled", PseudoState::DISABLED),
+    ("active", PseudoState::ACTIVE),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PropType {
@@ -358,7 +376,7 @@ general_properties! {
     Enum(&["change", "blur", "enter"]) => ["commit"],
     Enum(fret_core::input::CursorIcon::AUTHORED_NAMES) => ["cursor"],
     Enum(&["inherit", "ltr", "rtl"]) => ["direction"],
-    Enum(&["none", "flex", "grid"]) => ["display"],
+    Enum(&["none", "flex", "grid", "contents"]) => ["display"],
     Enum(&["none", "click", "all", "accessibility"]) => ["focus-mode"],
     Enum(&["row", "row-reverse", "column", "column-reverse"]) => ["flex-direction"],
     Enum(&["wrap", "nowrap", "wrap-reverse"]) => ["flex-wrap"],
@@ -430,6 +448,10 @@ const SPRITE_PROPS: &[PropSpec] = &[
 /// Tags implemented by `fret-data` and `fret-core` without a widget registry.
 pub const BUILTIN_TAGS: &[TagSpec] = &[
     TagSpec::new("box", &[]),
+    TagSpec::new("row", &[]),
+    TagSpec::new("col", &[]),
+    TagSpec::new("grid", &[]),
+    TagSpec::new("spacer", &[]),
     TagSpec::new("scroll_view", &[]).with_sandbox_tag(SandboxTags::BOX),
     TagSpec::new("scroll-view", &[]).with_sandbox_tag(SandboxTags::BOX),
     TagSpec::new("host_slot", &[])
@@ -443,18 +465,25 @@ pub const BUILTIN_TAGS: &[TagSpec] = &[
     TagSpec::new("text", &[])
         .with_sandbox_tag(SandboxTags::TEXT)
         .with_properties(&[PropSpec::new("selectable", Bool)]),
+    TagSpec::new("rich_text", &[])
+        .with_sandbox_tag(SandboxTags::TEXT)
+        .with_properties(&[PropSpec::new("value", Any)]),
     TagSpec::new("text_input", &[])
         .with_sandbox_tag(SandboxTags::TEXT)
-        .with_properties(TEXT_INPUT_PROPS),
+        .with_properties(TEXT_INPUT_PROPS)
+        .with_value_events(&[("change", "String")]),
     TagSpec::new("text-input", &[])
         .with_sandbox_tag(SandboxTags::TEXT)
-        .with_properties(TEXT_INPUT_PROPS),
+        .with_properties(TEXT_INPUT_PROPS)
+        .with_value_events(&[("change", "String")]),
     TagSpec::new("text_area", &[])
         .with_sandbox_tag(SandboxTags::TEXT)
-        .with_properties(TEXT_INPUT_PROPS),
+        .with_properties(TEXT_INPUT_PROPS)
+        .with_value_events(&[("change", "String")]),
     TagSpec::new("text-area", &[])
         .with_sandbox_tag(SandboxTags::TEXT)
-        .with_properties(TEXT_INPUT_PROPS),
+        .with_properties(TEXT_INPUT_PROPS)
+        .with_value_events(&[("change", "String")]),
     TagSpec::new("sprite", &[])
         .with_sandbox_tag(SandboxTags::SPRITE)
         .with_properties(SPRITE_PROPS),
@@ -492,16 +521,6 @@ pub(crate) fn builtin_tag(tag: &str) -> Option<&'static TagSpec> {
     BUILTIN_TAGS.iter().find(|spec| spec.tag == tag)
 }
 
-/// Authored spellings supported alongside the primary built-in tag names.
-pub fn tag_aliases(tag: &str) -> &'static [&'static str] {
-    match tag {
-        "scroll_view" => &["scroll-view"],
-        "text_input" => &["text-input"],
-        "text_area" => &["text-area"],
-        _ => &[],
-    }
-}
-
 /// Properties with a variable suffix. Material parameters require aligned byte offsets.
 pub const PATTERNED_PROPS: &[PropSpec] = &[
     PropSpec::new("class:*", Bool),
@@ -521,6 +540,9 @@ pub(crate) fn context_slot_key(name: &str) -> Option<&str> {
 /// An empty tag looks up properties shared by possible matches of a class or part selector.
 pub fn property_kind(tag: &str, name: &str, registered: &[TagSpec]) -> Option<PropType> {
     let name = canonical_property(tag, name);
+    if material::UniformField::from_key(name).is_some() {
+        return Some(Any);
+    }
     if tag.is_empty() {
         return general_kind(name)
             .or_else(|| tag_property_kind(BUILTIN_TAGS, tag, name))
@@ -645,7 +667,7 @@ pub(crate) fn replacement_for(name: &str) -> Option<&'static str> {
 pub(crate) fn is_text_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "text" | "button" | "text_input" | "text-input" | "text_area" | "text-area"
+        "text" | "rich_text" | "button" | "text_input" | "text-input" | "text_area" | "text-area"
     )
 }
 

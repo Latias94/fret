@@ -39,11 +39,19 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
     const SLOTS: usize = 32;
     let module = parse_blueprint(
         r#"
-        action choose
+        @fret(1)
+
+        action choose() = "choose"
         template Row {
-            state title ""
-            box role="row" height=20 flex-shrink=0 {
-                text_input bind:value="{title}" commit="blur" on-click=choose
+            state title: String = ""
+            box {
+                role: "row"
+                height: 20px
+                flex-shrink: 0
+                text_input {
+                    value <=> title using blur
+                    on click => emit choose()
+                }
             }
         }
         "#,
@@ -206,7 +214,18 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
 #[test]
 fn recycling_either_endpoint_cancels_the_drag_and_rejects_a_deferred_drop() {
     let module = parse_blueprint(
-        "template Row { box height=32 width=100 flex-shrink=0 pointer-filter=stop; }",
+        r#"
+@fret(1)
+
+template Row {
+    box {
+        height: 32px
+        width: 100px
+        flex-shrink: 0
+        pointer-filter: "stop"
+    }
+}
+"#,
     )
     .unwrap()
     .compile(&[])
@@ -291,10 +310,13 @@ fn recycling_either_endpoint_cancels_the_drag_and_rejects_a_deferred_drop() {
 
 #[test]
 fn a_receiving_pool_cannot_stamp_a_delivered_drag_end_for_a_recycled_row() {
-    let module = parse_blueprint("template Row { box; }")
-        .unwrap()
-        .compile(&[])
-        .unwrap();
+    let module = parse_blueprint(
+        r#"@fret(1)
+        template Row { box }"#,
+    )
+    .unwrap()
+    .compile(&[])
+    .unwrap();
     let mut receiver = UiTree::new();
     let mut store = DataStore::new();
     let receiver_root = receiver.spawn(NodeKind::Box, NodeStyle::default());

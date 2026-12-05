@@ -10,13 +10,21 @@ use fret_test::{
 
 #[test]
 fn reads_srgb_pixels_and_keeps_gpu_counters() {
-    let source = r##"
-        template "Tile" {
-            box width=48 height=32 bg="#235180" {
-                box width=12 height=12 bg="#ffba49"
-            }
+    let source = r#"@fret(1)
+
+template Tile {
+    box {
+        width: 48px
+        height: 32px
+        bg: #235180
+        box {
+            width: 12px
+            height: 12px
+            bg: #ffba49
         }
-    "##;
+    }
+}
+"#;
     let mut tester =
         FretTester::mount(parse_blueprint(source).unwrap(), "Tile", (48.0, 32.0), &[]).unwrap();
     let mut renderer = GoldenRenderer::new().unwrap();
@@ -87,14 +95,30 @@ fn reads_srgb_pixels_and_keeps_gpu_counters() {
 
 #[test]
 fn screen_capture_blurs_the_backdrop_of_an_authored_popover() {
-    let source = r##"
-        template "Glass" {
-            box width=64 height=48 bg="#000000" {
-                box width=32 height=48 bg="#ffffff"
-                box layer=popover position=absolute inset-left=16 inset-top=12 width=32 height=24 backdrop-blur=6
-            }
+    let source = r#"@fret(1)
+
+template Glass {
+    box {
+        width: 64px
+        height: 48px
+        bg: #000000
+        box {
+            width: 32px
+            height: 48px
+            bg: #ffffff
         }
-    "##;
+        box {
+            layer: "popover"
+            position: "absolute"
+            inset-left: 16px
+            inset-top: 12px
+            width: 32px
+            height: 24px
+            backdrop-blur: 6
+        }
+    }
+}
+"#;
     let mut tester =
         FretTester::mount(parse_blueprint(source).unwrap(), "Glass", (64.0, 48.0), &[]).unwrap();
     tester.pump(Duration::ZERO).unwrap();

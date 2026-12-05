@@ -107,6 +107,8 @@ impl Skin {
                 &mut response,
             )
             .unwrap();
+        self.store
+            .resolve_authored_events(&mut self.tree, |_, _, _| false);
         let actions: Vec<_> = self.tree.drain_actions().collect();
         for action in actions {
             if !self
@@ -386,7 +388,7 @@ fn independent_skin_captures_plane_and_tracks_and_commits_keyboard_numbers() {
     skin.key(KeyCode::Enter);
     close_to(skin.color().r.into(), 2.0_f64.powf(1.5), 2e-7);
     assert_eq!(skin.color().a, 0.0);
-    let ev = skin.node("light-power");
+    let ev = skin.node("light_power");
     skin.tree.set_focus(Some(ev));
     skin.key(KeyCode::Arrow(NavDirection::Right));
     close_to(skin.picker.picker().exposure().ev(), 1.6, 1e-10);
@@ -483,8 +485,8 @@ fn malformed_replacement_skin_preserves_the_attached_picker() {
     let mut skin = Skin::new();
     let plane = skin.node("sheet");
     for candidate in [
-        SKIN.replace("part=plane", "part=extra"),
-        SKIN.replace("part=hue-track", "part=plane"),
+        SKIN.replace("@part(plane)", "@part(extra)"),
+        SKIN.replace("@part(hue-track)", "@part(plane)"),
     ] {
         assert!(
             patch_blueprint(

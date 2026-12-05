@@ -210,7 +210,7 @@ impl PortTransaction<'_> {
         }
         let key = draft.key;
         let value = draft.value.clone();
-        let action = match route {
+        let submitted = match route {
             WriteRoute::Local => {
                 self.control.local_edited = true;
                 let revision = self.control.revision.wrapping_add(1);
@@ -231,27 +231,30 @@ impl PortTransaction<'_> {
             WriteRoute::HostPath(path) => {
                 self.emit_begin(tree, store, path, false);
                 let draft = self.control.draft.as_ref()?;
-                path_action(
+                let action = path_action(
                     self.root,
                     draft.host_target?,
                     draft,
                     draft.mode.clone(),
                     EditPhase::Commit,
-                )
+                );
+                tree.try_emit_action(action)
             }
-            WriteRoute::Request(action) => UiAction::Trigger {
-                source: self.root,
-                action,
-                payload: Some(value.clone()),
-                source_kind: draft.source,
-                seat: key.seat,
-                surface: draft.surface,
-                tx: TransactionId(key.tx),
-                point: None,
-                command_context: None,
-            },
+            WriteRoute::Request(_) | WriteRoute::AuthoredRequest { .. } => route.dispatch_request(
+                tree,
+                self.root,
+                fret_core::input::AuthoredEventInput {
+                    payload: Some(value.clone()),
+                    source_kind: draft.source,
+                    seat: key.seat,
+                    surface: draft.surface,
+                    tx: TransactionId(key.tx),
+                    point: None,
+                    command_context: None,
+                },
+            ),
         };
-        if !tree.try_emit_action(action) {
+        if !submitted {
             return None;
         }
         self.control.draft.as_mut()?.phase = DraftPhase::Settling;
@@ -416,6 +419,7 @@ impl PortTransaction<'_> {
         let mut draft = self.cancel(invalidate)?;
         draft.reason = reason;
         self.control.reason = reason;
+        tree.cancel_authored_transaction(self.root, TransactionId(draft.key.tx));
         tree.retain_actions(|action| match action {
             UiAction::SetPath {
                 source,
@@ -573,7 +577,7 @@ impl ControlledPort {
             return false;
         }
         self.owner = Some(owner);
-        let port = ValuePort::resolve(mount, self.root, self.id, self.spec);
+        let port = ValuePort::resolve_live(tree, mount, self.root, self.id, self.spec);
         let secret = port.is_secret(store);
         let changed = self.parts_generation != parts.binding_generation()
             || !self.state.initialized
@@ -932,13 +936,10 @@ fn authored_read(
                 .and_then(|name| mount.active_prop(store, root, name))
                 .unwrap_or(fallback),
         )
-    } else if port.writes_locally(store) {
-        Some(
-            port.read_path()
-                .and_then(|path| store.public_value(path))
-                .cloned()
-                .unwrap_or_default(),
-        )
+    } else if port.writes_locally(store)
+        && let Some(path) = port.read_path()
+    {
+        Some(store.public_value(path).cloned().unwrap_or_default())
     } else {
         Some(
             mount
@@ -981,7 +982,7 @@ impl BaseRuntime {
         let next = if unbound_field {
             ValuePort::Local(LocalSlotId(id))
         } else {
-            ValuePort::resolve(mount, root, id, spec)
+            ValuePort::resolve_live(tree, mount, root, id, spec)
         };
         let initial = !control.initialized;
         let port_changed = control.port != next;
@@ -1295,10 +1296,12 @@ impl BaseRuntime {
                 self.emit_control_action(
                     tree,
                     key.control,
-                    root,
-                    tree.interaction_root(root),
-                    key.seat,
-                    source,
+                    crate::EditOrigin {
+                        target: root,
+                        surface: tree.interaction_root(root),
+                        seat: key.seat,
+                        source,
+                    },
                     "select",
                     Some(selection),
                 );
@@ -1339,6 +1342,7 @@ impl BaseRuntime {
         if previous == value {
             return false;
         }
+        self.queue_value_output(id);
         let control = &self.controls[id];
         if let Some(spec) = control.spec.value_port() {
             self.delta.ports.push(PortDelta::ValueChanged {

@@ -1,32 +1,52 @@
-extern "player.health" f64 read-only=#true
-extern "player.level" int
-extern "player.score" i32
-extern "player.name" string read-only=#true
-extern "player.items" list
-extern "player.metadata" object read-only=#true
-extern "camera.offset" vec2
-extern "camera.position" vec3
-extern "camera.rotation" vec4
-extern "card.icon" texture
-extern "card.tint" color
-extern "card.width" length
-extern "hud.zoom" f32
-extern "ready" bool
-action "type"
-action "hud.cast"
-action "gen"
-state "draft" "Draft"
-computed "caption" "{host.message}"
-tokens { draft "Theme draft"; }
-theme "night" { tokens { draft "Night draft"; }; }
+@fret(1)
 
+extern readonly player_health: Number = "player.health"
+extern player_level: Int = "player.level"
+extern player_score: Int = "player.score"
+extern readonly player_name: String = "player.name"
+extern player_items: List<Value> = "player.items"
+extern readonly player_metadata: Map<Value> = "player.metadata"
+extern camera_offset: Vec2 = "camera.offset"
+extern camera_position: Vec3 = "camera.position"
+extern camera_rotation: Vec4 = "camera.rotation"
+extern card_icon: Texture = "card.icon"
+extern card_tint: Color = "card.tint"
+extern card_width: Length = "card.width"
+extern hud_zoom: Number = "hud.zoom"
+extern ready: Bool = "ready"
+action type() = "type"
+action hud_cast() = "hud.cast"
+action gen() = "gen"
+state draft: String = "Draft"
+computed caption: Value = host.message
+@tokens {
+    draft: "Theme draft"
+}
+theme night {
+    @tokens {
+        draft: "Night draft"
+    }
+}
 export template Hud {
-    text "{host.message}"
-    text_input bind:value="{host.message}"
-    button "Cast" on-click="hud.cast"
-    text $draft
-    text "{host.hint}"
-    host_slot id="hud_tools"
-    slot "footer"
-    custom material="fx/glow.wgsl"
+    text {
+        value: host.message
+    }
+    text_input {
+        value <=> host.message
+    }
+    button {
+        value: "Cast"
+        on click => emit hud_cast()
+    }
+    text {
+        value: $(draft)
+    }
+    text {
+        value: host.hint
+    }
+    host_slot { id: "hud_tools"; }
+    slot footer
+    custom {
+        @material("fx/glow.wgsl")
+    }
 }

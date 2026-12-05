@@ -1,13 +1,22 @@
-use crate::{NodeId, UiTree, semantics::SemanticsFlags, spatial::TransformSpace, tree::accessors};
+use super::{RoutingReason, SkippedHit, trace::TRACE_CAPACITY};
+use crate::{
+    NodeId, PointerFilter, UiTree, semantics::SemanticsFlags, spatial::TransformSpace,
+    tree::accessors,
+};
 use fret_render::Rect;
 use smallvec::SmallVec;
 
 /// Refines a node's shape in coordinates relative to its untransformed top-left corner.
 pub type HitFilter<'a> = dyn Fn(NodeId, [f32; 2]) -> bool + 'a;
 
+enum Hit {
+    Body,
+    Slop,
+}
+
 impl UiTree {
     accessors! {
-        /// Hit-tests the tree and its layers in reverse paint order.
+        /// Hit-tests the tree in reverse paint order, resolving overlapping expanded targets by distance.
         pub fn hit_test(&self, root: NodeId, point: [f32; 2]) -> Option<NodeId> = self.hit_test_with(root, point, None);
         pub fn hit_test_with(&self, root: NodeId, point: [f32; 2], filter: Option<&HitFilter<'_>>) -> Option<NodeId> =
             self.layer_hit::<false>(root, point, filter).0;
@@ -20,7 +29,35 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> (Option<NodeId>, Option<NodeId>) {
-        self.layer_hit_with_menu_filter::<INSPECT>(root, point, filter, None)
+        self.layer_hit_with_menu_filter::<INSPECT, false>(root, point, filter, None, &|_, _| {})
+    }
+
+    pub(super) fn dispatch_hit<const TRACE: bool>(
+        &mut self,
+        root: NodeId,
+        point: [f32; 2],
+        filter: Option<&HitFilter<'_>>,
+    ) -> (Option<NodeId>, Option<NodeId>) {
+        if TRACE {
+            let skipped = std::cell::RefCell::new(SmallVec::<[SkippedHit; 4]>::new());
+            let picked = self.layer_hit_with_menu_filter::<false, true>(
+                root,
+                point,
+                filter,
+                None,
+                &|id, reason| {
+                    let mut skipped = skipped.borrow_mut();
+                    if skipped.len() < TRACE_CAPACITY {
+                        skipped.push(SkippedHit { node: id, reason });
+                    }
+                },
+            );
+            self.trace_hit_path(root, picked.0);
+            self.trace_skipped_hits(skipped.into_inner());
+            picked
+        } else {
+            self.layer_hit::<false>(root, point, filter)
+        }
     }
 
     pub(super) fn hit_below_menu(
@@ -31,16 +68,23 @@ impl UiTree {
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
         let menu_group = self.layers().menu_group(shield)?;
-        self.layer_hit_with_menu_filter::<false>(root, point, filter, Some(menu_group))
-            .0
+        self.layer_hit_with_menu_filter::<false, false>(
+            root,
+            point,
+            filter,
+            Some(menu_group),
+            &|_, _| {},
+        )
+        .0
     }
 
-    fn layer_hit_with_menu_filter<const INSPECT: bool>(
+    fn layer_hit_with_menu_filter<const INSPECT: bool, const TRACE: bool>(
         &self,
         root: NodeId,
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
         skipped_menu: Option<NodeId>,
+        skipped: &impl Fn(NodeId, RoutingReason),
     ) -> (Option<NodeId>, Option<NodeId>) {
         if !point.into_iter().all(f32::is_finite)
             || self.surface_mapping(root).is_some_and(|mapping| {
@@ -60,18 +104,43 @@ impl UiTree {
                 })
             })
         };
-        let hit = |id| self.hit_branch_in::<INSPECT>(id, point, filter, scope);
+        let hit = |id| self.hit_branch_in::<INSPECT, TRACE>(id, point, filter, scope, skipped);
         let modal = if INSPECT {
             None
         } else {
-            self.active_modal(root).map(|layer| layer.root)
+            self.active_modal(root)
+        };
+        let panel_modal = if INSPECT {
+            None
+        } else {
+            self.portal_modal_at(root, point)
+        };
+        let scoped_shield = |target| {
+            self.interactive_layers(root).rfind(|layer| {
+                self.layer_mount(layer.root).is_some()
+                    && self.portal_modal_panel(layer.root).is_none()
+                    && self.layer_matches_mount(*layer, Some(target))
+                    && layer.kind.traps_focus()
+                    && skipped_menu
+                        .is_none_or(|menu| self.layers().menu_group(layer.root) != Some(menu))
+            })
         };
         let mut shield = None;
         let mut menu_group = None;
         for layer in self.surface_layers(root).rev() {
+            if !self.portal_is_live(layer.root)
+                || self.portal_host(layer.root).is_some_and(|_| {
+                    !self.portal_contains_point(layer.root, point)
+                        || !INSPECT
+                            && modal
+                                .is_some_and(|modal| !self.layer_contains_hit(modal, layer.root))
+                })
+            {
+                continue;
+            }
             if !INSPECT
                 && (!layer.occlude
-                    || !self.eligibility(layer.root).is_focus_eligible()
+                    || !self.eligibility(layer.root).is_interaction_branch()
                     || skipped_menu
                         .is_some_and(|menu| self.layers().menu_group(layer.root) == Some(menu))
                     || menu_group
@@ -87,12 +156,41 @@ impl UiTree {
             {
                 continue;
             }
-            if !INSPECT && layer.kind.traps_focus() {
+            let extent = self.layer_local_extent(layer.root);
+            if !INSPECT
+                && (panel_modal.is_some_and(|panel| !self.layer_contains_hit(panel, layer.root))
+                    || extent.is_some()
+                        && (!self.interaction_mount_live(layer.root)
+                            || !self.layer_mount_applies_at(layer.root, point)
+                            || modal
+                                .is_some_and(|modal| !self.layer_contains_hit(modal, layer.root))))
+            {
+                continue;
+            }
+            if !INSPECT && extent.is_none() && layer.kind.traps_focus() {
                 shield.get_or_insert(layer.root);
                 menu_group = self.layers().menu_group(layer.root);
             }
             if let Some(target) = hit(layer.root) {
-                return (Some(target), shield.or(modal).or(scope));
+                if !INSPECT && let Some(local) = scoped_shield(target) {
+                    if !self.layer_contains_hit(local, target) {
+                        continue;
+                    }
+                    return (
+                        Some(target),
+                        shield
+                            .or(modal.map(|layer| layer.root))
+                            .or(scope)
+                            .or(Some(local.root)),
+                    );
+                }
+                return (
+                    Some(target),
+                    shield
+                        .or(modal.map(|layer| layer.root))
+                        .or(scope)
+                        .or(panel_modal.map(|layer| layer.root)),
+                );
             }
             if shield.is_some() && menu_group.is_none() {
                 break;
@@ -101,7 +199,18 @@ impl UiTree {
         if shield.is_some() {
             return (None, shield);
         }
-        (hit(root), scope)
+        if let Some(panel) = panel_modal {
+            return (None, Some(panel.root));
+        }
+        let target = hit(root);
+        if !INSPECT
+            && let Some(local) = self
+                .mount_pointer_target(root, target, point)
+                .and_then(scoped_shield)
+        {
+            return (None, Some(local.root));
+        }
+        (target, scope)
     }
     pub(super) fn hit_branch<const INSPECT: bool>(
         &self,
@@ -109,20 +218,21 @@ impl UiTree {
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
     ) -> Option<NodeId> {
-        self.hit_branch_in::<INSPECT>(root, point, filter, None)
+        self.hit_branch_in::<INSPECT, false>(root, point, filter, None, &|_, _| {})
     }
 
-    fn hit_branch_in<const INSPECT: bool>(
+    fn hit_branch_in<const INSPECT: bool, const TRACE: bool>(
         &self,
         root: NodeId,
         point: [f32; 2],
         filter: Option<&HitFilter<'_>>,
         scope: Option<NodeId>,
+        skipped: &impl Fn(NodeId, RoutingReason),
     ) -> Option<NodeId> {
         enum Visit {
             Branch(NodeId, Rect, TransformSpace),
             Sibling(NodeId, usize, [f32; 2], TransformSpace),
-            Target(NodeId, [f32; 2], Rect),
+            Target(NodeId, [f32; 2], Rect, TransformSpace),
         }
         let mut scope_path = SmallVec::<[NodeId; 16]>::new();
         if let Some(mut descendant) = scope {
@@ -133,11 +243,15 @@ impl UiTree {
         }
         let mut pending = SmallVec::<[Visit; 32]>::new();
         let mut siblings = SmallVec::<[(NodeId, usize); 16]>::new();
+        let mut nearest: Option<(NodeId, f64)> = None;
         let root_bounds = self.bounds(root)?;
         let has_clip_paths = !self.styles.clip_paths.is_empty();
-        let world = self
+        let local = self
             .space_for_bounds(root, root_bounds)
             .unwrap_or(TransformSpace::IDENTITY);
+        let world = self
+            .portal_space(root)
+            .map_or(local, |(panel, _)| panel.compose(local));
         pending.push(Visit::Branch(root, root_bounds, world));
         let child_branch = |child, origin, space: TransformSpace| {
             let bounds = self.local_bounds(child)?.translated(origin);
@@ -162,9 +276,35 @@ impl UiTree {
                     }
                     continue;
                 }
-                Visit::Target(id, local, bounds) => {
-                    if self.hit_target::<INSPECT>(id, local, bounds, filter) {
-                        return Some(id);
+                Visit::Target(id, local, bounds, world) => {
+                    let local_bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
+                    match self.hit_target::<INSPECT, TRACE>(
+                        id,
+                        local,
+                        local_bounds,
+                        filter,
+                        skipped,
+                    ) {
+                        Some(Hit::Body) => {
+                            // Ordinary hits preserve paint order. For overlapping expanded
+                            // targets, a hit on the original shape has zero distance.
+                            return Some(if self.styles.hit_slops.contains_key(id) {
+                                id
+                            } else {
+                                nearest.map_or(id, |(target, _)| target)
+                            });
+                        }
+                        Some(Hit::Slop) => {
+                            let distance = if local_bounds.contains(local[0], local[1]) {
+                                0.0
+                            } else {
+                                distance_to_bounds(point, bounds, world)
+                            };
+                            if nearest.is_none_or(|(_, best)| distance < best) {
+                                nearest = Some((id, distance));
+                            }
+                        }
+                        None => {}
                     }
                     continue;
                 }
@@ -173,8 +313,16 @@ impl UiTree {
             if if INSPECT {
                 !eligibility.is_inspectable()
             } else {
-                !eligibility.is_pointer_branch()
+                !eligibility.is_pointer_branch() || self.is_expired_mount_root(id)
             } {
+                if TRACE
+                    && self.styles.flags[id].pointer_filter == PointerFilter::IgnoreTree
+                    && world
+                        .unproject(point)
+                        .is_some_and(|[x, y]| bounds.contains(x, y))
+                {
+                    skipped(id, RoutingReason::PointerFilter);
+                }
                 continue;
             }
             let layout_point = world.unproject(point);
@@ -182,28 +330,39 @@ impl UiTree {
                 continue;
             }
             if has_clip_paths
-                && let Some(path) = self.styles.clip_paths.get(id)
+                && let Some(path) = self.styles.box_clip_path(id)
                 && !layout_point.is_some_and(|point| {
                     path.resolve(bounds)
                         .is_some_and(|polygon| polygon.contour().contains(point))
                 })
             {
+                if TRACE && layout_point.is_some_and(|[x, y]| bounds.contains(x, y)) {
+                    skipped(id, RoutingReason::Clip);
+                }
                 continue;
             }
             let origin = [bounds.x, bounds.y];
+            if TRACE
+                && self.styles.flags[id].pointer_filter == PointerFilter::IgnoreSelf
+                && layout_point.is_some_and(|[x, y]| bounds.contains(x, y))
+            {
+                skipped(id, RoutingReason::PointerFilter);
+            }
             if scope_path.is_empty()
                 && (INSPECT || eligibility.is_pointer_hittable())
                 && let Some(layout_point) = layout_point
             {
                 let local = [layout_point[0] - origin[0], layout_point[1] - origin[1]];
-                let local_bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
-                pending.push(Visit::Target(id, local, local_bounds));
+                pending.push(Visit::Target(id, local, bounds, world));
             }
             if self.child_clip_shape(id, bounds).is_some_and(|shape| {
                 !layout_point.is_some_and(|point| {
                     shape.resolve(self.space_snap(root, world)).contains(point)
                 })
             }) {
+                if TRACE && !self.children(id).is_empty() {
+                    skipped(id, RoutingReason::Clip);
+                }
                 continue;
             }
             let space = self.child_space(id, world);
@@ -227,25 +386,27 @@ impl UiTree {
                 pending.push(Visit::Sibling(id, self.children(id).len(), origin, space));
             }
         }
-        None
+        nearest.map(|(id, _)| id)
     }
 
-    fn hit_target<const INSPECT: bool>(
+    fn hit_target<const INSPECT: bool, const TRACE: bool>(
         &self,
         id: NodeId,
         local: [f32; 2],
         bounds: Rect,
         filter: Option<&HitFilter<'_>>,
-    ) -> bool {
+        skipped: &impl Fn(NodeId, RoutingReason),
+    ) -> Option<Hit> {
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
-            return false;
+            return None;
         }
         let inside = bounds.contains(local[0], local[1]);
         if INSPECT {
-            return inside;
+            return inside.then_some(Hit::Body);
         }
         let size = [bounds.width, bounds.height];
         let corners = self.styles.visual[id].corners;
+        let body = inside && rounded_hit(corners, size, local);
         let hit = if let Some(&edges) = self.styles.hit_slops.get(id) {
             let slop = self.resolve_hit_slop(id, edges, bounds);
             let [x, y] = [
@@ -259,10 +420,46 @@ impl UiTree {
                         .bounds(id)
                         .is_some_and(|rect| self.visible_rect(id, rect).is_some()))
         } else {
-            inside && rounded_hit(corners, size, local)
+            body
         };
-        hit && filter.is_none_or(|filter| filter(id, local))
+        if !hit {
+            return None;
+        }
+        let accepted = filter.is_none_or(|filter| filter(id, local));
+        if TRACE && !accepted {
+            skipped(id, RoutingReason::PointerFilter);
+        }
+        accepted.then_some(if body { Hit::Body } else { Hit::Slop })
     }
+}
+
+fn distance_to_bounds([x, y]: [f32; 2], bounds: Rect, world: TransformSpace) -> f64 {
+    let left = bounds.x;
+    let top = bounds.y;
+    let right = left + bounds.width;
+    let bottom = top + bounds.height;
+    if world == TransformSpace::IDENTITY {
+        let dx = f64::from((left - x).max(x - right).max(0.0));
+        let dy = f64::from((top - y).max(y - bottom).max(0.0));
+        return dx * dx + dy * dy;
+    }
+    let vertices = [[left, top], [right, top], [right, bottom], [left, bottom]]
+        .map(|point| world.point(point));
+    (0..4)
+        .filter_map(|index| {
+            let [ax, ay] = vertices[index]?.map(f64::from);
+            let [bx, by] = vertices[(index + 1) % 4]?.map(f64::from);
+            let (dx, dy) = (bx - ax, by - ay);
+            let (px, py) = (f64::from(x) - ax, f64::from(y) - ay);
+            let length_squared = dx * dx + dy * dy;
+            let t = if length_squared > 0.0 {
+                ((px * dx + py * dy) / length_squared).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Some((px - t * dx).powi(2) + (py - t * dy).powi(2))
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 // Find the nearest point to the shape's center reachable within the slop on this axis.

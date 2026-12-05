@@ -1,0 +1,479 @@
+use std::sync::Arc;
+
+use fret_core::behaviors::{
+    DismissReason, FocusScope, Layer, LayerKind, Placement, PlacementAdjustments, PortalClip,
+    PortalModal,
+};
+use fret_core::input::PointerPhase;
+use fret_core::layout::{FlexDirection, LayoutPass, Length, RootSizing, ViewportMetrics};
+use fret_core::paint::{PaintCache, extract_draw_list};
+use fret_core::text::TextLayoutCache;
+use fret_core::{
+    ActionId, ChangeSource, CommandDescriptor, FocusMode, NodeId, NodeKind, NodeStyle,
+    PointerButton, PointerId, SeatId, Transform2d, TreeError, UiTree, UiValue,
+};
+use fret_render::{ClipShape, Color, DrawCmd, DrawList, Homography2d, Rect};
+
+fn rect(tree: &mut UiTree, size: [f32; 2]) -> NodeId {
+    tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(size[0]);
+            style.height = Length::Px(size[1]);
+        }),
+    )
+}
+
+fn layout(tree: &mut UiTree, surface: NodeId, text: &mut TextLayoutCache) {
+    tree.layout(
+        LayoutPass::new(ViewportMetrics::new([240.0, 200.0]))
+            .for_root(surface, RootSizing::Surface)
+            .with_text(text, 1.0),
+    );
+}
+
+#[test]
+fn domain_anchor_uses_panel_geometry_and_revokes_command_receipts() {
+    let mut tree = UiTree::new();
+    let surface = rect(&mut tree, [240.0, 200.0]);
+    let panel = rect(&mut tree, [120.0, 100.0]);
+    let canvas = rect(&mut tree, [100.0, 80.0]);
+    let portal = rect(&mut tree, [40.0, 12.0]);
+    tree.append_child(surface, panel).unwrap();
+    tree.append_child(panel, canvas).unwrap();
+    tree.append_child(surface, portal).unwrap();
+    tree.node_mut(panel)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate: [20.0, 10.0],
+            scale: [1.5, 1.5],
+            origin: [0.0, 0.0],
+            ..Transform2d::default()
+        })
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    layout(&mut tree, surface, &mut text);
+
+    let host = tree
+        .capture_portal_host(surface, panel, PortalClip::Panel, PortalModal::Local)
+        .unwrap();
+    let anchor = Rect::new(30.0, 22.0, 17.0, 13.0);
+    let registration = tree
+        .register_domain_hit(host, canvas, UiValue::U64(u64::MAX), 7, anchor)
+        .unwrap();
+    let hit = registration.hit();
+    let nodes = tree.len();
+    tree.open_portal(
+        host,
+        Layer::new(portal, LayerKind::Persistent),
+        None,
+        Some(&hit),
+        SeatId::PRIMARY,
+    )
+    .unwrap();
+    layout(&mut tree, surface, &mut text);
+
+    assert_eq!(tree.len(), nodes);
+    assert_eq!(tree.parent(portal), Some(surface));
+    assert_eq!(tree.layer_surface(portal), Some(surface));
+    assert_eq!(
+        tree.layer_placement(portal).unwrap().bounds,
+        Rect::new(30.0, 35.0, 40.0, 12.0)
+    );
+    let panel_transform = tree.world_homography(panel).unwrap();
+    assert_eq!(
+        tree.visual_bounds(portal),
+        panel_transform.bounds(Rect::new(30.0, 35.0, 40.0, 12.0))
+    );
+    let point = panel_transform.point([40.0, 40.0]).unwrap();
+    assert_eq!(tree.hit_test(surface, point), Some(portal));
+    let context = Arc::clone(tree.layer_command_context(portal, SeatId::PRIMARY).unwrap());
+    assert_eq!(context.target(), canvas);
+    assert_eq!(
+        context.domain_hit().unwrap().target(),
+        Some((UiValue::U64(u64::MAX), 7))
+    );
+    let action = ActionId(1);
+    tree.commands_mut()
+        .register(CommandDescriptor::new(action, "Inspect"));
+    assert!(tree.execute_command(action, &context, None, ChangeSource::Programmatic));
+
+    drop(registration);
+    assert!(!tree.execute_command(action, &context, None, ChangeSource::Programmatic));
+    assert_ne!(tree.hit_test(surface, point), Some(portal));
+    layout(&mut tree, surface, &mut text);
+    assert_eq!(tree.layer_surface(portal), None);
+}
+
+#[test]
+fn host_and_opener_are_scoped_and_generation_checked() {
+    let mut tree = UiTree::new();
+    let surface = rect(&mut tree, [240.0, 200.0]);
+    let foreign_surface = rect(&mut tree, [100.0, 100.0]);
+    let panel = rect(&mut tree, [70.0, 60.0]);
+    let canvas = rect(&mut tree, [40.0, 30.0]);
+    let foreign_canvas = rect(&mut tree, [40.0, 30.0]);
+    let portal = rect(&mut tree, [20.0, 10.0]);
+    tree.append_child(surface, panel).unwrap();
+    tree.append_child(panel, canvas).unwrap();
+    tree.append_child(surface, portal).unwrap();
+    tree.append_child(foreign_surface, foreign_canvas).unwrap();
+    let mut text = TextLayoutCache::new();
+    layout(&mut tree, surface, &mut text);
+    let host = tree
+        .capture_portal_host(surface, panel, PortalClip::Surface, PortalModal::Local)
+        .unwrap();
+    let anchor = Rect::new(2.0, 3.0, 4.0, 5.0);
+    assert!(
+        tree.register_domain_hit(host, foreign_canvas, 9_i64.into(), 1, anchor)
+            .is_none()
+    );
+    let other_owner = Arc::new(());
+    let scoped_canvas = rect(&mut tree, [20.0, 10.0]);
+    tree.append_child(panel, scoped_canvas).unwrap();
+    tree.set_command_scope_owner(scoped_canvas, Arc::downgrade(&other_owner));
+    assert!(
+        tree.register_domain_hit(host, scoped_canvas, 9_i64.into(), 1, anchor)
+            .is_none()
+    );
+    assert!(
+        tree.register_domain_hit(
+            host,
+            canvas,
+            9_i64.into(),
+            1,
+            Rect::new(f32::NAN, 0.0, 1.0, 1.0)
+        )
+        .is_none()
+    );
+    let layer = Layer::new(portal, LayerKind::Persistent);
+    assert_eq!(
+        tree.open_portal(host, layer, Some(foreign_canvas), None, SeatId::PRIMARY),
+        Err(TreeError::InvalidLayer)
+    );
+    assert_eq!(
+        tree.open_portal(host, layer, Some(scoped_canvas), None, SeatId::PRIMARY),
+        Err(TreeError::InvalidLayer)
+    );
+    tree.open_portal(host, layer, Some(canvas), None, SeatId::PRIMARY)
+        .unwrap();
+    tree.rotate_semantic_ids(canvas);
+    assert_eq!(tree.layer_surface(portal), None);
+    tree.open_portal(host, layer, Some(canvas), None, SeatId::PRIMARY)
+        .unwrap();
+    tree.rotate_semantic_ids(panel);
+    assert_eq!(tree.layer_surface(portal), None);
+    assert_eq!(
+        tree.open_portal(host, layer, Some(canvas), None, SeatId::PRIMARY),
+        Err(TreeError::InvalidLayer)
+    );
+}
+
+#[test]
+fn panel_and_surface_clip_agree_between_paint_and_hit_testing() {
+    for clip in [PortalClip::Panel, PortalClip::Surface] {
+        let mut tree = UiTree::new();
+        let surface = rect(&mut tree, [240.0, 200.0]);
+        let panel = rect(&mut tree, [70.0, 60.0]);
+        let portal = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(20.0);
+                style.height = Length::Px(10.0);
+                style.background = Color::WHITE;
+            }),
+        );
+        tree.append_child(surface, panel).unwrap();
+        tree.append_child(surface, portal).unwrap();
+        tree.set_click_action(portal, Some(ActionId(1)));
+        let mut text = TextLayoutCache::new();
+        layout(&mut tree, surface, &mut text);
+        let host = tree
+            .capture_portal_host(surface, panel, clip, PortalModal::Local)
+            .unwrap();
+        let registration = tree
+            .register_domain_hit(host, panel, 7_i64.into(), 1, Rect::new(65.0, 0.0, 3.0, 4.0))
+            .unwrap();
+        let layer = Layer::new(portal, LayerKind::Persistent).with(|layer| {
+            layer.placement = Some(Placement {
+                adjustments: PlacementAdjustments::empty(),
+                ..Placement::default()
+            });
+        });
+        tree.open_portal(
+            host,
+            layer,
+            None,
+            Some(&registration.hit()),
+            SeatId::PRIMARY,
+        )
+        .unwrap();
+        layout(&mut tree, surface, &mut text);
+        assert_eq!(tree.hit_test(surface, [67.0, 7.0]), Some(portal));
+        assert_eq!(
+            tree.hit_test(surface, [77.0, 7.0]) == Some(portal),
+            clip == PortalClip::Surface
+        );
+        assert_eq!(
+            tree.layer_applies_at(portal, [77.0, 7.0]),
+            clip == PortalClip::Surface
+        );
+        click(&mut tree, surface, [77.0, 7.0]);
+        assert_eq!(
+            tree.drain_actions().count(),
+            usize::from(clip == PortalClip::Surface)
+        );
+        let mut draw = DrawList::default();
+        extract_draw_list(
+            &tree,
+            surface,
+            &mut text,
+            &mut PaintCache::default(),
+            1.0,
+            &mut draw,
+        );
+        assert_eq!(
+            draw.commands()
+                .iter()
+                .filter(|command| matches!(command, DrawCmd::PushClip(_)))
+                .count(),
+            if clip == PortalClip::Panel { 2 } else { 1 }
+        );
+        assert!(draw.commands().iter().any(
+            |command| matches!(command, DrawCmd::SdfQuad { fill, .. } if *fill == Color::WHITE)
+        ));
+    }
+}
+
+fn click(tree: &mut UiTree, surface: NodeId, point: [f32; 2]) -> bool {
+    let down = tree.dispatch(
+        surface,
+        PointerPhase::Down(PointerButton::Primary).at(PointerId::Mouse, point),
+        Default::default(),
+    );
+    let up = tree.dispatch(
+        surface,
+        PointerPhase::Up(PointerButton::Primary).at(PointerId::Mouse, point),
+        Default::default(),
+    );
+    down.consumed && up.consumed
+}
+
+#[test]
+fn local_modal_blocks_its_panel_and_restores_focus_on_accepted_dismissal() {
+    let mut tree = UiTree::new();
+    let surface = rect(&mut tree, [240.0, 200.0]);
+    let panel = rect(&mut tree, [100.0, 80.0]);
+    let underlay = rect(&mut tree, [100.0, 80.0]);
+    let outside = rect(&mut tree, [100.0, 80.0]);
+    let modal = rect(&mut tree, [20.0, 10.0]);
+    tree.node_mut(surface)
+        .unwrap()
+        .edit_style(|style| style.flex_direction = FlexDirection::Row)
+        .unwrap();
+    tree.append_child(surface, panel).unwrap();
+    tree.append_child(panel, underlay).unwrap();
+    tree.append_child(surface, outside).unwrap();
+    tree.append_child(surface, modal).unwrap();
+    for (node, action) in [(underlay, 1), (outside, 2), (modal, 3)] {
+        tree.node_mut(node)
+            .unwrap()
+            .edit_style(|style| style.focus_mode = FocusMode::All)
+            .unwrap();
+        tree.set_click_action(node, Some(ActionId(action)));
+    }
+    tree.set_focus_scope(
+        modal,
+        Some(FocusScope {
+            trap: true,
+            trap_pointer: true,
+            ..Default::default()
+        }),
+    );
+    let mut text = TextLayoutCache::new();
+    layout(&mut tree, surface, &mut text);
+    let other_seat = SeatId(1);
+    assert!(tree.set_focus_in(surface, underlay));
+    assert!(tree.set_focus_for_seat(surface, other_seat, outside));
+    let backdrop = [60.0, 40.0];
+    let _ = tree.dispatch(
+        surface,
+        PointerPhase::Move([0.0, 0.0]).at(PointerId::Mouse, backdrop),
+        Default::default(),
+    );
+    assert!(tree.pointer_hovers(PointerId::Mouse, underlay));
+    let host = tree
+        .capture_portal_host(surface, panel, PortalClip::Surface, PortalModal::Local)
+        .unwrap();
+    let layer = Layer::new(modal, LayerKind::Modal).with(|layer| {
+        layer.dismiss_on_backdrop = true;
+        layer.dismiss_on_wheel = true;
+        layer.initial_focus = Some(modal);
+    });
+    tree.open_portal(host, layer, None, None, SeatId::PRIMARY)
+        .unwrap();
+    assert!(!tree.pointer_hovers(PointerId::Mouse, underlay));
+    layout(&mut tree, surface, &mut text);
+    let outside_point = tree
+        .world_homography(outside)
+        .unwrap()
+        .point([5.0, 5.0])
+        .unwrap();
+    assert_eq!(tree.focused(), Some(modal));
+    assert_eq!(tree.focused_for_seat(other_seat), Some(outside));
+    assert!(!tree.set_focus_in(surface, underlay));
+    assert!(tree.set_focus_in(surface, outside));
+    assert!(tree.set_focus_in(surface, modal));
+    assert_eq!(tree.hit_test(surface, [5.0, 5.0]), Some(modal));
+    assert_eq!(tree.hit_test(surface, backdrop), None);
+    assert_eq!(tree.hit_test(surface, outside_point), Some(outside));
+    assert!(tree.layer_applies_at(modal, backdrop));
+    assert!(!tree.layer_applies_at(modal, outside_point));
+    let wheel = PointerPhase::Wheel([0.0, 12.0], Default::default());
+    assert!(
+        !tree
+            .dispatch(
+                surface,
+                wheel.at(PointerId::Mouse, outside_point),
+                Default::default(),
+            )
+            .consumed
+    );
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    assert!(
+        tree.dispatch(
+            surface,
+            wheel.at(PointerId::Mouse, backdrop),
+            Default::default()
+        )
+        .consumed
+    );
+    let [attempt] = tree.drain_dismiss_attempts().collect::<Vec<_>>()[..] else {
+        panic!("expected one wheel dismissal");
+    };
+    assert_eq!(
+        (attempt.root, attempt.reason),
+        (modal, DismissReason::Wheel)
+    );
+    assert!(tree.resolve_dismiss_attempt(attempt, false));
+    assert!(click(&mut tree, surface, outside_point));
+    assert!(matches!(
+        tree.drain_actions().next(),
+        Some(fret_core::UiAction::Trigger {
+            action: ActionId(2),
+            ..
+        })
+    ));
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    assert!(click(&mut tree, surface, [5.0, 5.0]));
+    assert!(matches!(
+        tree.drain_actions().next(),
+        Some(fret_core::UiAction::Trigger {
+            action: ActionId(3),
+            ..
+        })
+    ));
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    for accept in [false, true] {
+        assert!(click(&mut tree, surface, backdrop));
+        assert!(tree.pending_actions().is_empty());
+        let [attempt] = tree.drain_dismiss_attempts().collect::<Vec<_>>()[..] else {
+            panic!("expected one backdrop dismissal");
+        };
+        assert_eq!(attempt.root, modal);
+        assert_eq!(attempt.reason, DismissReason::Backdrop);
+        assert_eq!(tree.layer_surface(modal), Some(surface));
+        assert!(tree.resolve_dismiss_attempt(attempt, accept));
+        assert_eq!(tree.focused(), Some(if accept { underlay } else { modal }));
+        assert_eq!(tree.focused_for_seat(other_seat), Some(outside));
+    }
+    assert_eq!(tree.layer_surface(modal), None);
+    assert_eq!(tree.hit_test(surface, backdrop), Some(underlay));
+}
+
+#[test]
+fn rotated_local_modal_scrim_and_input_follow_the_panel_clip() {
+    let mut tree = UiTree::new();
+    let surface = rect(&mut tree, [240.0, 200.0]);
+    let panel = rect(&mut tree, [84.0, 70.0]);
+    let modal = rect(&mut tree, [20.0, 10.0]);
+    tree.append_child(surface, panel).unwrap();
+    tree.append_child(surface, modal).unwrap();
+    tree.node_mut(panel)
+        .unwrap()
+        .set_transform(Transform2d {
+            translate: [70.0, 30.0],
+            rotation: std::f32::consts::FRAC_PI_4,
+            origin: [0.0, 0.0],
+            ..Transform2d::default()
+        })
+        .unwrap();
+    let mut text = TextLayoutCache::new();
+    layout(&mut tree, surface, &mut text);
+    let host = tree
+        .capture_portal_host(surface, panel, PortalClip::Surface, PortalModal::Local)
+        .unwrap();
+    let scrim = Color::from_srgb(0.2, 0.3, 0.4, 0.6);
+    let layer = Layer::new(modal, LayerKind::Modal).with(|layer| {
+        layer.scrim_color = scrim;
+        layer.backdrop_blur = 4.0;
+    });
+    tree.open_portal(host, layer, None, None, SeatId::PRIMARY)
+        .unwrap();
+    layout(&mut tree, surface, &mut text);
+
+    let world = tree.world_homography(panel).unwrap();
+    let panel_bounds = tree.visual_bounds(panel).unwrap();
+    let inside = world.point([45.0, 32.0]).unwrap();
+    let outside = [panel_bounds.x + 5.0, panel_bounds.y + 5.0];
+    assert!(tree.layer_applies_at(modal, inside));
+    assert!(!tree.layer_applies_at(modal, outside));
+    assert_eq!(tree.hit_test(surface, inside), None);
+    assert_eq!(tree.hit_test(surface, outside), Some(surface));
+
+    let mut draw = DrawList::default();
+    extract_draw_list(
+        &tree,
+        surface,
+        &mut text,
+        &mut PaintCache::default(),
+        1.0,
+        &mut draw,
+    );
+    let [
+        (
+            DrawCmd::PushTransform(matrix),
+            DrawCmd::PushClip(ClipShape::Box(clip)),
+            DrawCmd::PopTransform,
+            DrawCmd::BackdropBlur {
+                bounds,
+                radius: 4.0,
+                ..
+            },
+            DrawCmd::SdfQuad { fill, .. },
+            DrawCmd::PopClip,
+        ),
+    ] = draw
+        .commands()
+        .windows(6)
+        .filter_map(|commands| {
+            let [a, b, c, d @ DrawCmd::BackdropBlur { .. }, e, f] = commands else {
+                return None;
+            };
+            Some((a, b, c, d, e, f))
+        })
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected one transformed panel clip around the scrim and blur");
+    };
+    assert_eq!(
+        Homography2d::from_mat4_z0(*draw.transform(*matrix).unwrap()),
+        world
+    );
+    assert_eq!(clip.bounds, Rect::new(0.0, 0.0, 84.0, 70.0));
+    assert!((bounds.x - panel_bounds.x).abs() < 0.001);
+    assert!((bounds.y - panel_bounds.y).abs() < 0.001);
+    assert!((bounds.width - panel_bounds.width).abs() < 0.001);
+    assert!((bounds.height - panel_bounds.height).abs() < 0.001);
+    assert_eq!(*fill, scrim);
+}

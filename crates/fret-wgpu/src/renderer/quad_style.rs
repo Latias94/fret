@@ -113,7 +113,7 @@ pub(super) fn pack_quad_style(
     let mut extra = None;
     if let Some((decoration, ring_visible, ring_scale)) = decoration {
         let mut ring_width = finite_length(decoration.ring_width).max(0.0);
-        let mut ring_offset = finite_length(decoration.ring_offset).max(0.0);
+        let mut ring_offset = finite_length(decoration.ring_offset);
         let ring = if ring_visible {
             premultiplied(decoration.ring_color)
         } else {
@@ -139,7 +139,7 @@ pub(super) fn pack_quad_style(
         let shadows = &decoration.shadows[..decoration.shadows.len().min(MAX_BOX_SHADOWS)];
         pad = shadows
             .iter()
-            .fold(ring_offset + ring_width, |pad, shadow| {
+            .fold((ring_offset + ring_width).max(0.0), |pad, shadow| {
                 pad.max(shadow.outer_outset())
             });
         let features = (u32::from(decoration.border_style == BorderStyle::Dashed) * DASHED_FLAG)
@@ -159,7 +159,7 @@ pub(super) fn pack_quad_style(
             });
         }
     }
-    if !projected && pad > 0.0 {
+    if !projected && (pad > 0.0 || flags & RING_FLAG != 0) {
         flags |= OUTSET_AA_FLAG;
     }
     if !projected && extra.is_none() && widths == [0.0; 4] && radii == [0.0; 4] {

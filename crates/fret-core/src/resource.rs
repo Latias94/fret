@@ -1,8 +1,40 @@
-//! Caller-resolved textures and their retained fallback paint.
+//! Caller-resolved paint resources.
 
-use fret_render::{Color, TextureId};
+use std::sync::{Arc, Weak};
+
+use fret_render::{Color, MaterialId, TextureId};
 
 use crate::{DirtyFlags, NodeId, NodeKind, TreeError, UiTree};
+
+/// A retained paint grant that expires when its owner drops the registration.
+#[derive(Debug, Clone)]
+pub struct MaterialPaintLease {
+    id: MaterialId,
+    registration: Weak<()>,
+    invalidated: bool,
+}
+
+impl MaterialPaintLease {
+    pub fn new(id: MaterialId, registration: &Arc<()>) -> Self {
+        Self {
+            id,
+            registration: Arc::downgrade(registration),
+            invalidated: false,
+        }
+    }
+
+    pub fn permits(&self, id: MaterialId) -> bool {
+        self.id == id && self.registration.strong_count() != 0
+    }
+}
+
+impl PartialEq for MaterialPaintLease {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.registration.ptr_eq(&other.registration)
+    }
+}
+
+impl Eq for MaterialPaintLease {}
 
 /// The resolution status of a declared resource, independent of its fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +100,35 @@ impl TextureResource {
 }
 
 impl UiTree {
+    /// Invalidates cached paint when the host registry changes. The rejected
+    /// lease stays attached so its node cannot fall back to an unmanaged ID.
+    pub fn invalidate_revoked_material_paint(&mut self) {
+        let mut revoked = smallvec::SmallVec::<[NodeId; 8]>::new();
+        for (node, lease) in &mut self.material_paint_leases {
+            if !lease.invalidated && !lease.permits(lease.id) {
+                lease.invalidated = true;
+                revoked.push(node);
+            }
+        }
+        for node in revoked {
+            self.mark_dirty(node, DirtyFlags::PAINT);
+        }
+    }
+
+    /// Pins a registry-managed custom draw to the current host registration.
+    pub fn set_material_paint_lease(
+        &mut self,
+        node: NodeId,
+        lease: Option<MaterialPaintLease>,
+    ) -> Result<bool, TreeError> {
+        self.kind(node).ok_or(TreeError::MissingNode)?;
+        let changed = crate::tree::update_sparse(&mut self.material_paint_leases, node, lease);
+        if changed {
+            self.mark_dirty(node, DirtyFlags::PAINT);
+        }
+        Ok(changed)
+    }
+
     /// Updates a sprite or viewport. An empty value removes its sparse state.
     pub fn set_texture_resource(
         &mut self,

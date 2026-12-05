@@ -166,26 +166,22 @@ pub(super) struct VisualLink {
 }
 
 impl VisualLink {
+    pub(super) fn source(&self) -> &str {
+        &self.source
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
-        use fret_core::PseudoState as P;
         let mut terms = text.split_ascii_whitespace();
         let source = terms
             .next()?
             .strip_prefix('#')
             .filter(|id| !id.is_empty())?;
-        let mut states = P::empty();
+        let mut states = fret_core::PseudoState::empty();
         for name in terms {
-            states |= match name {
-                "hover" => P::HOVERED,
-                "focus-within" => P::FOCUS_WITHIN,
-                "focus-visible-within" => P::FOCUS_VISIBLE_WITHIN,
-                "selected" => P::SELECTED,
-                "open" => P::OPEN,
-                "invalid" => P::INVALID,
-                "disabled" => P::DISABLED,
-                "active" => P::ACTIVE,
-                _ => return None,
-            };
+            let (_, state) = crate::schema::VISUAL_PROJECTION_STATES
+                .iter()
+                .find(|(key, _)| *key == name)?;
+            states |= *state;
         }
         (!states.is_empty()).then(|| Self {
             source: source.into(),
@@ -346,6 +342,24 @@ impl LinkIndex {
         self.resolve_where(tree, id, value, |_| true)
     }
 
+    fn resolve_targets(&self, tree: &UiTree, id: NodeId, value: &UiValue) -> SmallVec<[NodeId; 4]> {
+        // Preserve exact legacy ID resolution and typed lexical NodeRef values.
+        if let Some(target) = self.resolve(tree, id, Some(value)) {
+            return smallvec::smallvec![target];
+        }
+        let Some(text) = value.as_str() else {
+            return SmallVec::new();
+        };
+        let terms = text.split_ascii_whitespace();
+        if terms.clone().all(|term| term.starts_with('#')) {
+            terms
+                .filter_map(|term| self.resolve_name(tree, id, &term[1..], |_| true))
+                .collect()
+        } else {
+            SmallVec::new()
+        }
+    }
+
     pub(super) fn resolve_where(
         &self,
         tree: &UiTree,
@@ -353,7 +367,10 @@ impl LinkIndex {
         value: Option<&UiValue>,
         in_scope: impl Fn(NodeId) -> bool,
     ) -> Option<NodeId> {
-        let name = value?.as_str()?.strip_prefix('#')?;
+        let name = match value? {
+            UiValue::Object(reference) => reference.get("@node-ref")?.as_str()?,
+            value => value.as_str()?.strip_prefix('#')?,
+        };
         self.resolve_name(tree, id, name, in_scope)
     }
 
@@ -501,21 +518,24 @@ pub(super) fn apply(
             SemanticProperty::Hidden | SemanticProperty::Placeholder => continue,
             SemanticProperty::LabelledBy | SemanticProperty::DescribedBy => {
                 let labelled = field == SemanticProperty::LabelledBy;
-                let relation = if matches!(value, None | Some(UiValue::Null)) {
-                    if labelled {
-                        defaults.labelled_by
-                    } else {
-                        defaults.described_by
+                match value {
+                    None | Some(UiValue::Null) if labelled => {
+                        node.set_labelled_by_targets(defaults.labelled_by_targets())
                     }
-                } else {
-                    links.and_then(|links| links.resolve(tree, id, value))
-                };
-                let slot = if labelled {
-                    &mut node.labelled_by
-                } else {
-                    &mut node.described_by
-                };
-                update(slot, relation)
+                    None | Some(UiValue::Null) => {
+                        node.set_described_by_targets(defaults.described_by_targets())
+                    }
+                    Some(value) => {
+                        let targets = links.map_or_else(SmallVec::new, |links| {
+                            links.resolve_targets(tree, id, value)
+                        });
+                        if labelled {
+                            node.set_labelled_by_targets(targets)
+                        } else {
+                            node.set_described_by_targets(targets)
+                        }
+                    }
+                }
             }
             SemanticProperty::ValueText => update(
                 &mut node.properties_mut().valuetext,

@@ -124,6 +124,7 @@ impl BindingId {
 #[derive(Debug)]
 struct PendingChord {
     context: Box<CommandContext>,
+    _timer: Option<crate::behaviors::MountTimer>,
     strokes: SmallVec<[KeyStroke; 3]>,
     fallback: Option<ShortcutMatch>,
     // Absolute with a host clock, remaining time for caller-driven animation steps.
@@ -505,6 +506,24 @@ impl UiTree {
         }
     }
 
+    pub(super) fn cancel_key_chord_for_mount(
+        &mut self,
+        surface: NodeId,
+        mount: Option<NodeId>,
+    ) -> bool {
+        if mount.is_none_or(|mount| {
+            self.input
+                .keymap
+                .pending
+                .as_ref()
+                .is_some_and(|pending| self.mount_scope(pending.context.target) == Some(mount))
+        }) {
+            self.cancel_key_chord(surface)
+        } else {
+            false
+        }
+    }
+
     pub(super) fn prune_key_chord(&mut self) -> bool {
         if self.input.keymap.pending.is_some() && self.pending_key_chord().is_none() {
             self.reset_key_chord();
@@ -821,7 +840,7 @@ impl UiTree {
         }
         if self.input.keymap.has_hover_bindings()
             && hover_compatible
-            && self.global_shortcuts_allowed(surface)
+            && self.global_shortcuts_allowed(surface, focus)
             && let Some(hover) = self.command_pointer_target(surface, seat, hit_filter)
         {
             let context =
@@ -846,9 +865,13 @@ impl UiTree {
         if probe.longer.is_empty() {
             return self.finish_shortcut(probe, &context, stroke);
         }
+        let Ok(timer) = self.reserve_mount_timer(context.target) else {
+            return self.finish_shortcut(probe, &context, stroke);
+        };
         self.request_anim_frame(context.surface);
         self.input.keymap.pending = Some(PendingChord {
             context: Box::new(context),
+            _timer: timer,
             strokes: smallvec![stroke.clone()],
             fallback: probe.complete,
             deadline: self.input.keymap.now().saturating_add(CHORD_TIMEOUT),

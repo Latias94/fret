@@ -8,7 +8,11 @@ fn base_retires_a_removed_mount_through_its_delta_after_the_removal_journal_lags
     let mut store = DataStore::new();
     let mut base = BaseRuntime::default();
     let [mut removed, kept] = [(); 2].map(|_| {
-        let blueprint = parse_blueprint("template Main { toggle { box part=trigger; }; }").unwrap();
+        let blueprint = parse_blueprint(
+            r#"@fret(1)
+template Main { toggle { box @part(trigger) } }"#,
+        )
+        .unwrap();
         base.mount(&mut tree, &mut store, blueprint, "Main", Default::default())
             .unwrap()
     });
@@ -50,7 +54,8 @@ fn recycled_control_rejects_a_receipt_before_its_mount_delta_is_delivered() {
     let selected = store.path("selected");
     assert!(store.set(selected, false.into()));
     let module = parse_blueprint(
-        r#"template Row { toggle id=control bind:value="{selected}" { box id=target part=trigger; }; }"#,
+        r#"@fret(1)
+template Row { toggle &control { key: "control"; value <=> selected; box &target @part(trigger) { key: "target" } } }"#,
     )
     .unwrap()
     .compile(CONTROL_TAGS)

@@ -73,22 +73,23 @@ pub(crate) fn document_edit(
     source.apply(source.version(), edits).ok()?;
     let edits = edits
         .iter()
-        .map(|edit| {
-            let range = range(
-                source,
-                ByteSpan {
-                    start: edit.start,
-                    end: edit.end,
-                },
-            )?;
-            Some(OneOf::Left(TextEdit {
-                range,
-                new_text: edit.replacement.clone(),
-            }))
-        })
+        .map(|edit| text_edit(source, edit).map(OneOf::Left))
         .collect::<Option<Vec<_>>>()?;
     Some(TextDocumentEdit {
         text_document: OptionalVersionedTextDocumentIdentifier { uri, version },
         edits,
+    })
+}
+
+pub(crate) fn text_edit(source: &Source, edit: &Edit) -> Option<TextEdit> {
+    Some(TextEdit {
+        range: range(
+            source,
+            ByteSpan {
+                start: edit.start,
+                end: edit.end,
+            },
+        )?,
+        new_text: edit.replacement.clone(),
     })
 }

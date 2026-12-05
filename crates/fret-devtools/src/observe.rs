@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
@@ -9,7 +9,13 @@ use fret_core::{
 };
 
 const INVALIDATION_LIMIT: usize = 512;
-static INSPECTED_TREES: Mutex<BTreeSet<TreeId>> = Mutex::new(BTreeSet::new());
+static INSPECTED_TREES: Mutex<BTreeMap<TreeId, TreeObservers>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct TreeObservers {
+    surfaces: BTreeSet<NodeId>,
+    observer: Weak<Observer>,
+}
 
 /// The latest structural work counts. Fingerprints are left with the host observer.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -58,73 +64,103 @@ pub(crate) struct Observed {
     pub recent_invalidations: VecDeque<Invalidation>,
 }
 
-/// Reserve one wrapper per tree so teardown always restores the exact previous observer.
-pub(crate) struct ObserverSlot(TreeId);
+pub(crate) struct ObserverSlot(TreeId, NodeId);
 
 impl ObserverSlot {
-    pub fn reserve(tree: TreeId) -> Option<Self> {
-        let inserted = INSPECTED_TREES
+    pub fn reserve(tree: TreeId, surface: NodeId) -> Option<Self> {
+        let mut trees = INSPECTED_TREES
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tree);
-        inserted.then(|| Self(tree))
+            .unwrap_or_else(PoisonError::into_inner);
+        trees.retain(|_, state| !state.surfaces.is_empty() || state.observer.strong_count() != 0);
+        if !trees.entry(tree).or_default().surfaces.insert(surface) {
+            return None;
+        }
+        Some(Self(tree, surface))
     }
 }
 
 impl Drop for ObserverSlot {
     fn drop(&mut self) {
-        INSPECTED_TREES
+        if let Some(state) = INSPECTED_TREES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.0);
+            .get_mut(&self.0)
+        {
+            state.surfaces.remove(&self.1);
+        }
     }
 }
 
 pub(crate) struct Observer {
     previous: Option<Arc<dyn UiObserver>>,
-    observed: Weak<Mutex<Observed>>,
+    observed: Mutex<Vec<Weak<Mutex<Observed>>>>,
 }
 
 impl Observer {
     pub fn install(tree: &mut UiTree, observed: &Arc<Mutex<Observed>>) -> Arc<Self> {
+        let mut trees = INSPECTED_TREES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = trees.entry(tree.id()).or_default();
+        if let Some(observer) = state.observer.upgrade()
+            && observer.is_installed(tree)
+        {
+            let mut samples = observer
+                .observed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            samples.retain(|sample| sample.strong_count() != 0);
+            samples.push(Arc::downgrade(observed));
+            drop(samples);
+            return observer;
+        }
         let observer = Arc::new(Self {
             previous: tree.observer().cloned(),
-            observed: Arc::downgrade(observed),
+            observed: Mutex::new(vec![Arc::downgrade(observed)]),
         });
+        state.observer = Arc::downgrade(&observer);
         tree.set_observer(Some(observer.clone()));
         observer
     }
 
-    pub fn restore(self: &Arc<Self>, tree: &mut UiTree) {
+    fn is_installed(self: &Arc<Self>, tree: &UiTree) -> bool {
         let installed: Arc<dyn UiObserver> = self.clone();
-        if tree
-            .observer()
+        tree.observer()
             .is_some_and(|observer| Arc::ptr_eq(observer, &installed))
-        {
+    }
+
+    pub fn restore(self: &Arc<Self>, tree: &mut UiTree) {
+        let mut samples = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        samples.retain(|sample| sample.strong_count() != 0);
+        if samples.is_empty() && self.is_installed(tree) {
             tree.set_observer(self.previous.clone());
+        }
+    }
+
+    fn for_each_sample(&self, mut update: impl FnMut(&mut Observed)) {
+        let samples = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        for sample in samples.iter().filter_map(Weak::upgrade) {
+            let mut observed = sample.lock().unwrap_or_else(PoisonError::into_inner);
+            if !observed.paused {
+                update(&mut observed);
+            }
         }
     }
 }
 
 impl UiObserver for Observer {
     fn on_frame(&self, stats: CoreFrameStats) {
-        if let Some(observed) = self.observed.upgrade()
-            && let mut observed = observed.lock().unwrap_or_else(PoisonError::into_inner)
-            && !observed.paused
-        {
+        self.for_each_sample(|observed| {
             observed.frames = observed.frames.saturating_add(1);
             observed.counters = Some(stats.into());
-        }
+        });
         if let Some(previous) = &self.previous {
             previous.on_frame(stats);
         }
     }
 
     fn on_invalidation(&self, node: NodeId, flags: DirtyFlags, cause: InvalidationCause) {
-        if let Some(observed) = self.observed.upgrade()
-            && let mut observed = observed.lock().unwrap_or_else(PoisonError::into_inner)
-            && !observed.paused
-        {
+        self.for_each_sample(|observed| {
             if matches!(
                 cause,
                 InvalidationCause::Topology | InvalidationCause::Semantics
@@ -137,7 +173,7 @@ impl UiObserver for Observer {
             observed
                 .recent_invalidations
                 .push_back(Invalidation { node, flags, cause });
-        }
+        });
         if let Some(previous) = &self.previous {
             previous.on_invalidation(node, flags, cause);
         }

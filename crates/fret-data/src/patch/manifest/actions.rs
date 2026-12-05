@@ -486,11 +486,11 @@ impl<'a, 'graph> Trace<'a, 'graph> {
     ) {
         let context = self.context(body);
         match site {
-            SiteEntry::Value(value) => self.describe_value(context, value, false, false, out),
+            SiteEntry::Value(value) => self.describe_value(context, value, false, out),
             SiteEntry::Provider(frame, index) => {
                 let scopes = &self.program.manifest.bodies[body].action_scopes;
                 if let SlotBinding::Providers(providers) = &scopes.frames[*frame].binding {
-                    self.describe_value(context, &providers[*index].value, false, false, out);
+                    self.describe_value(context, &providers[*index].value, false, out);
                 }
             }
             SiteEntry::Default(index) => self.describe_default(context, *index, out),
@@ -513,7 +513,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             return;
         };
         let mut contexts = self.concrete(context);
-        if matches!((self.scope, context.arguments), (ManifestScope::LegacyDocument(root), Arguments::Incoming) if root != Some(context.body))
+        if matches!((self.scope, context.arguments), (ManifestScope::SourceDocument(root), Arguments::Incoming) if root != Some(context.body))
         {
             contexts.push(Context {
                 arguments: Arguments::Defaults,
@@ -529,7 +529,6 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                     },
                     value,
                     false,
-                    false,
                     out,
                 );
             }
@@ -541,7 +540,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         let call = &bodies[caller.body].calls[index];
         let Some(callee) = call.callee else {
             for property in argument_winners(&call.arguments, |property| property.entry.field()) {
-                self.describe_value(caller, &property.value, false, false, out);
+                self.describe_value(caller, &property.value, false, out);
             }
             return;
         };
@@ -551,7 +550,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             } in self.arguments(context)
             {
                 if bodies[callee].receives(property.entry.field()) {
-                    self.describe_value(scope, &property.value, false, false, out);
+                    self.describe_value(scope, &property.value, false, out);
                 }
             }
         }
@@ -563,7 +562,12 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         element: &'a Element,
         out: &mut BlueprintManifest,
     ) {
-        let contexts = if element.rest {
+        let contexts = if element.rest
+            || element
+                .properties
+                .iter()
+                .any(|property| property.value.forward.is_some())
+        {
             self.concrete(context)
         } else {
             smallvec![context]
@@ -584,26 +588,29 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                 .iter()
                 .copied()
                 .filter(|argument| !body.receives(argument.property.entry.field()));
-            let declarations = inline.chain(rest).map(|argument| {
-                (
+            let declarations = inline.chain(rest).filter_map(|argument| {
+                let forwarded = self.forwarded(argument.scope, &argument.property.value);
+                if forwarded.is_some_and(|(present, _)| !present) {
+                    return None;
+                }
+                Some((
                     argument.property.entry.field(),
                     &argument.property.entry,
-                    argument,
-                )
+                    (
+                        argument,
+                        forwarded.is_some_and(|(_, route)| route.is_some()),
+                    ),
+                ))
             });
-            for (name, binding, entry, declaration) in property_winners(&element.tag, declarations)
+            for (name, binding, entry, (declaration, forwarded)) in
+                property_winners(&element.tag, declarations)
             {
                 let binding = binding
                     || declaration.binding
+                    || forwarded
                     || declaration.scope == context
                         && self.passes_binding(body, &arguments, name, entry);
-                self.describe_value(
-                    declaration.scope,
-                    &declaration.property.value,
-                    binding,
-                    name.starts_with("on-"),
-                    out,
-                );
+                self.describe_value(declaration.scope, &declaration.property.value, binding, out);
             }
         }
     }
@@ -613,7 +620,6 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         context: Context,
         value: &'a ValueSite,
         binding: bool,
-        event: bool,
         out: &mut BlueprintManifest,
     ) {
         if let Some(asset) = &value.asset
@@ -621,15 +627,13 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         {
             out.assets.push(asset.clone());
         }
-        if binding && let Some(path) = value.direct() {
+        if binding && let Some(path) = self.write_path(context, value) {
             self.describe_access(context, path, Access::Binding, out);
-        } else {
+        }
+        if !binding || value.direct().is_none() {
             for path in &value.paths {
                 self.describe_access(context, path, Access::Read, out);
             }
-        }
-        if event && let Some(action) = &value.action {
-            self.describe_actions(context, action, &mut out.actions);
         }
     }
 
@@ -672,11 +676,13 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             if seen.insert((context, std::ptr::from_ref(path), channel)) {
                 pending.extend(aliases.into_iter().filter_map(|(scope, value, component)| {
                     let channel = component.or(channel);
-                    (access != Access::Read || channel.is_some()).then_some((
-                        scope,
-                        value.direct()?,
-                        channel,
-                    ))
+                    let path = if access == Access::Read {
+                        channel?;
+                        value.direct()?
+                    } else {
+                        self.write_path(scope, value)?
+                    };
+                    Some((scope, path, channel))
                 }));
             }
         }
@@ -778,19 +784,24 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         let mut arguments = call
             .arguments
             .iter()
-            .map(|property| {
+            .filter_map(|property| {
                 let field = property.entry.field();
-                ScopedProperty {
+                let forwarded = self.forwarded(caller, &property.value);
+                if forwarded.is_some_and(|(present, _)| !present) {
+                    return None;
+                }
+                Some(ScopedProperty {
                     scope: caller,
                     property,
                     binding: field.starts_with("bind:")
+                        || forwarded.is_some_and(|(_, route)| route.is_some())
                         || self.passes_binding(
                             body,
                             &inherited,
                             parameter_name(field),
                             &property.entry,
                         ),
-                }
+                })
             })
             .collect::<ArgumentsAtCall<'a>>();
         if !inherited.is_empty() {
@@ -816,6 +827,45 @@ impl<'a, 'graph> Trace<'a, 'graph> {
             .rfind(|argument| parameter_name(argument.property.entry.field()) == name)
     }
 
+    fn forwarded(
+        &self,
+        context: Context,
+        value: &'a ValueSite,
+    ) -> Option<(bool, Option<&'a PathSite>)> {
+        let forward = value.forward?;
+        let body = &self.program.manifest.bodies[context.body];
+        let primary = value.path(forward.primary)?;
+        let name = self.program.symbol(primary.symbol);
+        if primary.entry.channel.is_some()
+            || primary.scope.after != 0
+            || body.parameter(name).is_none()
+        {
+            return None;
+        }
+        if let Some(argument) = self.argument(context, name) {
+            return Some((true, argument.binding.then_some(primary)));
+        }
+        let alternate = forward
+            .alternate
+            .and_then(|access| value.path(access))
+            .filter(|path| {
+                let name = self.program.symbol(path.symbol);
+                path.scope.after == 0
+                    && (body.state.contains_key(path_head(name))
+                        || self
+                            .argument(context, name)
+                            .is_some_and(|argument| argument.binding))
+            });
+        Some((forward.coalesces, alternate))
+    }
+
+    fn write_path(&self, context: Context, value: &'a ValueSite) -> Option<&'a PathSite> {
+        match self.forwarded(context, value) {
+            Some((_, route)) => route,
+            None => value.direct(),
+        }
+    }
+
     fn concrete(&mut self, context: Context) -> SmallVec<[Context; 2]> {
         if !matches!(context.arguments, Arguments::Incoming) {
             return smallvec![context];
@@ -825,7 +875,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         }
         let mut contexts = SmallVec::new();
         if matches!(self.scope, ManifestScope::Document)
-            || matches!(self.scope, ManifestScope::LegacyDocument(Some(root)) if root == context.body)
+            || matches!(self.scope, ManifestScope::SourceDocument(Some(root)) if root == context.body)
         {
             contexts.push(Context {
                 arguments: Arguments::Defaults,
@@ -841,7 +891,13 @@ impl<'a, 'graph> Trace<'a, 'graph> {
 
     fn invoke_all(&mut self, caller: Context, index: usize) -> SmallVec<[Context; 2]> {
         let body = &self.program.manifest.bodies[caller.body];
-        if body.calls[index].rest && body.forwards_rest {
+        let call = &body.calls[index];
+        if (call.rest && body.forwards_rest)
+            || call
+                .arguments
+                .iter()
+                .any(|argument| argument.value.forward.is_some())
+        {
             self.concrete(caller)
                 .into_iter()
                 .filter_map(|caller| self.invoke(caller, index))
@@ -905,6 +961,9 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                     }
                 }
                 SlotBinding::Projection { call, name: slot } => {
+                    let Some(export) = body.calls[*call].slot_export(slot, name) else {
+                        continue;
+                    };
                     let mut matched = false;
                     let mut all_export = true;
                     for projector in self.invoke_all(context, *call) {
@@ -916,9 +975,9 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                         {
                             matched = true;
                             all_export &= if path == name {
-                                outlet.resolve(projector, name, &mut aliases)
+                                outlet.resolve(projector, export, &mut aliases)
                             } else {
-                                outlet.contains(name)
+                                outlet.contains(export)
                             };
                         }
                     }
@@ -966,7 +1025,7 @@ impl<'a, 'graph> Trace<'a, 'graph> {
         }
         let free = if matches!(context.arguments, Arguments::Incoming) {
             if document_defaults
-                && matches!(self.scope, ManifestScope::LegacyDocument(root) if root != Some(context.body))
+                && matches!(self.scope, ManifestScope::SourceDocument(root) if root != Some(context.body))
             {
                 self.parameter(
                     Context {
@@ -974,16 +1033,17 @@ impl<'a, 'graph> Trace<'a, 'graph> {
                         ..context
                     },
                     name,
+                    access,
                     &mut aliases,
                 );
             }
             let mut free = false;
             for context in self.concrete(context) {
-                free |= self.parameter(context, name, &mut aliases);
+                free |= self.parameter(context, name, access, &mut aliases);
             }
             free
         } else {
-            self.parameter(context, name, &mut aliases)
+            self.parameter(context, name, access, &mut aliases)
         };
         if path != name {
             aliases.clear();
@@ -1052,19 +1112,29 @@ impl<'a, 'graph> Trace<'a, 'graph> {
     }
 
     // Reports whether this invocation leaves the name free in the declaring template.
-    fn parameter(&self, context: Context, name: &str, aliases: &mut Aliases<'a>) -> bool {
+    fn parameter(
+        &self,
+        context: Context,
+        name: &str,
+        access: Access,
+        aliases: &mut Aliases<'a>,
+    ) -> bool {
+        let body = &self.program.manifest.bodies[context.body];
         if let Some(argument) = self.argument(context, name) {
-            aliases.push((argument.scope, &argument.property.value, None));
+            if access == Access::Read || argument.binding {
+                aliases.push((argument.scope, &argument.property.value, None));
+            }
             return false;
         }
-        let body = &self.program.manifest.bodies[context.body];
         let Some(index) = body
             .parameter(name)
             .filter(|&index| context.before.is_none_or(|before| index < before))
         else {
             return true;
         };
-        if let Some(value) = &body.parameters[index].default {
+        if (access == Access::Read)
+            && let Some(value) = &body.parameters[index].default
+        {
             aliases.push((
                 Context {
                     before: Some(index),

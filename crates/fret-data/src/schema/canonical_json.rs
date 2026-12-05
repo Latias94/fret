@@ -3,28 +3,73 @@ use std::{collections::BTreeMap, fmt::Write};
 use serde::{Deserialize, Serialize, de, ser};
 
 mod parse;
+pub(super) use parse::parse_descriptor_json;
 pub(crate) use parse::{JsonValue, parse_json};
 
-pub(super) fn from_str<T: de::DeserializeOwned>(source: &str) -> Result<T, Error> {
-    T::deserialize(parse_json(source)?)
-}
+/// A wire number retaining exact signed integers through schema validation.
+#[derive(Clone, Copy, Debug)]
+pub struct DescriptorNumber(Number);
 
-/// A finite binary64 JSON number, with both zero signs treated alike.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct DescriptorNumber(f64);
+#[derive(Clone, Copy, Debug)]
+enum Number {
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+}
 
 impl DescriptorNumber {
     pub fn new(value: f64) -> Option<Self> {
-        value.is_finite().then_some(Self(value))
+        value.is_finite().then_some(Self(Number::Float(value)))
     }
 
     pub fn get(self) -> f64 {
-        self.0
+        match self.0 {
+            Number::Signed(value) => value as f64,
+            Number::Unsigned(value) => value as f64,
+            Number::Float(value) => value,
+        }
+    }
+
+    pub(super) fn signed(self) -> Option<i64> {
+        match self.0 {
+            Number::Signed(value) => Some(value),
+            Number::Unsigned(value) => i64::try_from(value).ok(),
+            Number::Float(_) => None,
+        }
+    }
+
+    pub(super) fn is_jcs_exact(self) -> bool {
+        match self.0 {
+            Number::Signed(value) => number(value as f64).parse() == Ok(value),
+            Number::Unsigned(value) => number(value as f64).parse() == Ok(value),
+            Number::Float(_) => true,
+        }
+    }
+}
+
+impl PartialEq for DescriptorNumber {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.0, other.0) {
+            (Number::Signed(a), Number::Signed(b)) => a == b,
+            (Number::Unsigned(a), Number::Unsigned(b)) => a == b,
+            (Number::Float(a), Number::Float(b)) => a == b,
+            _ if self.is_jcs_exact() && other.is_jcs_exact() => self.get() == other.get(),
+            _ => false,
+        }
     }
 }
 
 impl Eq for DescriptorNumber {}
+
+impl Serialize for DescriptorNumber {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Number::Signed(value) => serializer.serialize_i64(value),
+            Number::Unsigned(value) => serializer.serialize_u64(value),
+            Number::Float(value) => serializer.serialize_f64(value),
+        }
+    }
+}
 
 /// A data-only JSON wire value for a descriptor default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -49,6 +94,15 @@ pub(crate) fn canonical_u64(value: &str) -> Option<u64> {
 }
 
 impl WireValue {
+    pub(super) fn is_jcs_exact(&self) -> bool {
+        match self {
+            Self::Number(number) => number.is_jcs_exact(),
+            Self::Array(values) => values.iter().all(Self::is_jcs_exact),
+            Self::Object(fields) => fields.values().all(Self::is_jcs_exact),
+            _ => true,
+        }
+    }
+
     pub(super) fn valid_tags(&self) -> bool {
         match self {
             Self::Array(values) => values.iter().all(Self::valid_tags),
@@ -81,11 +135,11 @@ impl<'de> Deserialize<'de> for WireValue {
             }
 
             fn visit_i64<E: de::Error>(self, value: i64) -> Result<WireValue, E> {
-                self.visit_f64(value as f64)
+                Ok(WireValue::Number(DescriptorNumber(Number::Signed(value))))
             }
 
             fn visit_u64<E: de::Error>(self, value: u64) -> Result<WireValue, E> {
-                self.visit_f64(value as f64)
+                Ok(WireValue::Number(DescriptorNumber(Number::Unsigned(value))))
             }
 
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<WireValue, E> {
@@ -125,24 +179,50 @@ impl<'de> Deserialize<'de> for WireValue {
 }
 
 pub(super) fn to_string(value: &impl Serialize) -> String {
-    value
-        .serialize(Json::VALUE)
-        .expect("descriptor JSON schema")
+    try_to_string(value).expect("validated descriptor JSON schema")
 }
 
+pub(super) fn try_to_string(value: &impl Serialize) -> Result<String, Error> {
+    value.serialize(Json::VALUE)
+}
+
+pub(crate) fn executable_to_string(value: &impl Serialize) -> Result<String, Error> {
+    value.serialize(Json {
+        exact_integers: true,
+        ..Json::VALUE
+    })
+}
+
+pub(super) fn set_key(value: &impl Serialize) -> Result<String, Error> {
+    value.serialize(Json::KEY)
+}
+
+#[derive(Clone, Copy)]
 struct Json {
     raw_string: bool,
+    exact_integers: bool,
 }
 
 impl Json {
-    const VALUE: Self = Self { raw_string: false };
-    const KEY: Self = Self { raw_string: true };
+    const VALUE: Self = Self {
+        raw_string: false,
+        exact_integers: false,
+    };
+    const KEY: Self = Self {
+        raw_string: true,
+        exact_integers: false,
+    };
 }
 
 macro_rules! integer_methods {
     ($($method:ident: $kind:ty),+ $(,)?) => {
         $(fn $method(self, value: $kind) -> Result<Self::Ok, Self::Error> {
-            self.serialize_f64(value as f64)
+            if self.exact_integers { return Ok(value.to_string()); }
+            let canonical = number(value as f64);
+            if canonical.parse() != Ok(value) {
+                return Err(Error("integer changes under JCS canonicalization".into()));
+            }
+            Ok(canonical)
         })+
     };
 }
@@ -151,9 +231,9 @@ impl serde::Serializer for Json {
     type Ok = String;
     type Error = Error;
     type SerializeSeq = Array;
-    type SerializeTuple = ser::Impossible<String, Error>;
+    type SerializeTuple = Array;
     type SerializeTupleStruct = ser::Impossible<String, Error>;
-    type SerializeTupleVariant = ser::Impossible<String, Error>;
+    type SerializeTupleVariant = TupleVariant;
     type SerializeMap = Object;
     type SerializeStruct = Object;
     type SerializeStructVariant = ser::Impossible<String, Error>;
@@ -219,7 +299,7 @@ impl serde::Serializer for Json {
     }
 
     fn serialize_seq(self, _: Option<usize>) -> Result<Array, Error> {
-        Ok(Array("[".into()))
+        Ok(Array("[".into(), self))
     }
 
     fn serialize_struct(self, _: &'static str, len: usize) -> Result<Object, Error> {
@@ -230,6 +310,7 @@ impl serde::Serializer for Json {
         Ok(Object {
             fields: Vec::with_capacity(len.unwrap_or_default()),
             key: None,
+            serializer: self,
         })
     }
 
@@ -245,14 +326,20 @@ impl serde::Serializer for Json {
         self,
         _: &'static str,
         _: u32,
-        _: &'static str,
-        _: &T,
+        variant: &'static str,
+        value: &T,
     ) -> Result<String, Error> {
-        Err(Error::unsupported())
+        if !self.exact_integers {
+            return Err(Error::unsupported());
+        }
+        Ok(variant_object(variant, value.serialize(self)?))
     }
 
     fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Error> {
-        Err(Error::unsupported())
+        if !self.exact_integers {
+            return Err(Error::unsupported());
+        }
+        self.serialize_seq(None)
     }
 
     fn serialize_tuple_struct(
@@ -267,10 +354,13 @@ impl serde::Serializer for Json {
         self,
         _: &'static str,
         _: u32,
-        _: &'static str,
-        _: usize,
+        variant: &'static str,
+        len: usize,
     ) -> Result<Self::SerializeTupleVariant, Error> {
-        Err(Error::unsupported())
+        if !self.exact_integers {
+            return Err(Error::unsupported());
+        }
+        Ok(TupleVariant(variant, self.serialize_seq(Some(len))?))
     }
 
     fn serialize_struct_variant(
@@ -306,7 +396,16 @@ impl de::Error for Error {
     }
 }
 
-struct Array(String);
+fn variant_object(variant: &str, value: String) -> String {
+    let mut output = String::from("{");
+    quote(variant, &mut output);
+    output.push(':');
+    output.push_str(&value);
+    output.push('}');
+    output
+}
+
+struct Array(String, Json);
 
 impl ser::SerializeSeq for Array {
     type Ok = String;
@@ -316,7 +415,7 @@ impl ser::SerializeSeq for Array {
         if self.0.len() > 1 {
             self.0.push(',');
         }
-        self.0.push_str(&value.serialize(Json::VALUE)?);
+        self.0.push_str(&value.serialize(self.1)?);
         Ok(())
     }
 
@@ -326,9 +425,38 @@ impl ser::SerializeSeq for Array {
     }
 }
 
+impl ser::SerializeTuple for Array {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<String, Error> {
+        ser::SerializeSeq::end(self)
+    }
+}
+
+struct TupleVariant(&'static str, Array);
+
+impl ser::SerializeTupleVariant for TupleVariant {
+    type Ok = String;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        ser::SerializeSeq::serialize_element(&mut self.1, value)
+    }
+
+    fn end(self) -> Result<String, Error> {
+        Ok(variant_object(self.0, ser::SerializeSeq::end(self.1)?))
+    }
+}
+
 struct Object {
     fields: Vec<(String, String)>,
     key: Option<String>,
+    serializer: Json,
 }
 
 impl ser::SerializeMap for Object {
@@ -342,7 +470,7 @@ impl ser::SerializeMap for Object {
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
         let key = self.key.take().ok_or_else(Error::unsupported)?;
-        self.fields.push((key, value.serialize(Json::VALUE)?));
+        self.fields.push((key, value.serialize(self.serializer)?));
         Ok(())
     }
 
@@ -374,7 +502,7 @@ impl ser::SerializeStruct for Object {
         value: &T,
     ) -> Result<(), Error> {
         self.fields
-            .push((key.into(), value.serialize(Json::VALUE)?));
+            .push((key.into(), value.serialize(self.serializer)?));
         Ok(())
     }
 

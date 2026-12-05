@@ -101,8 +101,19 @@ def smoke(root: Path, mode: str) -> None:
     assert not (root / "registries").exists()
     cargo("check", "-p", "fret-host", "-p", "fret-tooling")
     docs = cargo("run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--", "docs", "select", capture=True)
-    if not docs or "data-active" not in docs or "Minimal skin" not in docs:
+    if not docs or "data-active" not in docs or "Minimal Skin" not in docs:
         raise ValueError("packaged CLI could not query the shared control schema")
+    with tempfile.TemporaryDirectory(prefix="docs-", dir=root) as sandbox:
+        blocks = docs.split("## Minimal Skin", 1)[1].split("```fret\n")[1:]
+        if not blocks:
+            raise ValueError("packaged CLI docs did not include a Fret example")
+        for index, block in enumerate(blocks):
+            source, close, _ = block.partition("```")
+            if not close or not source.startswith("@fret(1)\n"):
+                raise ValueError("packaged CLI docs contain an invalid Fret code block")
+            example = Path(sandbox) / f"example-{index}.fret"
+            example.write_text(source, encoding="utf-8")
+            cargo("run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--", "check", str(example))
     cargo("build", "-p", "fret-lsp", "--bin", "fret-lsp")
     executable = "fret-lsp.exe" if os.name == "nt" else "fret-lsp"
     verify_lsp(target_dir / "debug" / executable, root)
@@ -110,12 +121,17 @@ def smoke(root: Path, mode: str) -> None:
     with tempfile.TemporaryDirectory(prefix="mcp-", dir=root) as sandbox:
         project = Path(sandbox)
         entry = project / "entry.fret"
-        source = 'state caption "Original"\ntemplate Main { text value="{caption}"; }\n'
+        source = '@fret(1)\nstate caption: String = "Original"\ntemplate Main { text(caption) { aria-label: caption } }\n'
         entry.write_text(source, encoding="utf-8")
+        baseline_report = cargo(
+            "run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--",
+            "patch", str(entry), "--root", str(project), "--format=json", capture=True,
+        )
+        baseline = json.loads(baseline_report or "{}")["baseline"]
         responses = cargo(
             "run", "--quiet", "-p", "fret-cli", "--bin", "fret", "--",
             "mcp", "--workspace", str(project), "--allow-add", capture=True,
-            stdin=mcp_requests(root / "Cargo.toml"),
+            stdin=mcp_requests(root / "Cargo.toml", baseline),
         )
         verify_mcp(responses or "")
         if entry.read_text(encoding="utf-8") != source:
@@ -129,7 +145,7 @@ def smoke(root: Path, mode: str) -> None:
             _, marker, tail = code.partition("pub enum Action {\n")
             if not marker:
                 raise ValueError(f"{registry} Gallery is missing its Action enum")
-            variants = [line.strip().removesuffix(",") for line in tail.split("\n}", 1)[0].splitlines()]
+            variants = [line.strip().removesuffix(",").split("(", 1)[0] for line in tail.split("\n}", 1)[0].splitlines()]
             if sorted(variants) != sorted(expected):
                 raise ValueError(f"{registry} Gallery Action enum: expected {sorted(expected)}, got {variants}")
             print(f"Verified {registry} Gallery action enum ({len(variants)} variants)", flush=True)
@@ -184,13 +200,19 @@ def verify_lsp(binary: Path, root: Path) -> None:
                 server.kill()
 
 
-def mcp_requests(outside: Path) -> str:
+def mcp_requests(outside: Path, baseline: str) -> str:
     tools = [
         ("check", {"path": "entry.fret"}),
         ("docs", {"symbol": "select"}),
-        ("patch_sandbox", {"entry": "entry.fret", "ops": [
-            {"SetLocalState": {"path": "caption", "value": {"Str": "Packaged preview"}}},
-        ]}),
+        ("patch_sandbox", {"entry": "entry.fret", "ops": {
+            "protocol": 2, "baseline": baseline, "ops": [{
+                "op": "UpdateState",
+                "target": {"document": "entry.fret", "owner": "$module", "kind": "module"},
+                "name": "caption",
+                "expect": {"presence": "present", "declaration": 'state caption: String = "Original"'},
+                "replacement": 'state caption: String = "Packaged preview"',
+            }],
+        }}),
         ("preview_check", {"entry": "entry.fret"}),
         ("add", {"recipe": "@fret-ui/icons"}),
         ("check", {"path": str(outside)}),

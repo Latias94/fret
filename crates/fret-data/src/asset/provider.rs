@@ -135,8 +135,13 @@ impl<A: AssetProvider, B: AssetProvider> CompositeAssetProvider<A, B> {
     /// The same package may be supplied by both layers.
     pub fn new(primary: A, fallback: B) -> Result<Self, PackageRootError> {
         let mut roots = primary.package_roots().clone();
-        for package in fallback.package_roots().iter() {
-            roots.insert(package)?;
+        let fallback_roots = fallback.package_roots();
+        for package in fallback_roots.iter() {
+            if fallback_roots.is_library(package) {
+                roots.insert_library(package)?;
+            } else {
+                roots.insert(package)?;
+            }
         }
         Ok(Self {
             primary,
@@ -170,7 +175,7 @@ impl<A: AssetProvider, B: AssetProvider> CompositeAssetProvider<A, B> {
         ]
         .into_iter()
         .find_map(|(layer, provider)| {
-            if !compatible(provider, &uri) {
+            if !compatible(provider, &self.roots, &uri) {
                 return None;
             }
             let status = provider.fetch(uri.as_str());
@@ -204,7 +209,13 @@ impl<A: AssetProvider, B: AssetProvider> CompositeAssetProvider<A, B> {
     }
 }
 
-fn compatible(provider: &dyn AssetProvider, uri: &AssetUri) -> bool {
+fn compatible(provider: &dyn AssetProvider, roots: &PackageRoots, uri: &AssetUri) -> bool {
+    if let Some(package) = uri.package_id()
+        && roots.contains(package)
+        && !provider.package_roots().contains(package)
+    {
+        return false;
+    }
     uri.scheme()
         .is_none_or(|scheme| provider.supports_scheme(scheme))
         && provider
@@ -234,7 +245,7 @@ impl<A: AssetProvider, B: AssetProvider> AssetProvider for CompositeAssetProvide
             Layer::Primary => &mut self.primary,
             Layer::Fallback => &mut self.fallback,
         };
-        if !compatible(provider, &uri) {
+        if !compatible(provider, &self.roots, &uri) {
             return AssetStatus::Error("asset owner's scheme or package support changed".into());
         }
         owner.publish(provider.fetch(uri.as_str()), &self.revision)
@@ -249,7 +260,7 @@ impl<A: AssetProvider, B: AssetProvider> AssetProvider for CompositeAssetProvide
             Layer::Primary => &self.primary,
             Layer::Fallback => &self.fallback,
         };
-        compatible(provider, &uri)
+        compatible(provider, &self.roots, &uri)
             .then(|| provider.revision(uri.as_str()))
             .flatten()
             .map(|rev| owner.project(rev, &self.revision))

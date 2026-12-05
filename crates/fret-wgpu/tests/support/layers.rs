@@ -1136,6 +1136,198 @@ fn layer_scope_errors_leave_the_renderer_reusable() {
 }
 
 #[test]
+fn signed_focus_rings_match_cpu_pixels_and_screen_snapping_at_each_dpi() {
+    use fret_cpu::{CpuPixelFormat, CpuTarget, CpuUiRenderer};
+    use fret_render::{BorderWidths, DamageRegion, QuadPaint};
+
+    let (adapter, device, queue) = headless_gpu();
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut cpu = CpuUiRenderer::new();
+    for scale_factor in [1.0, 1.25, 1.5, 2.0] {
+        let logical = SIDE as f32 / scale_factor;
+        let physical_rect = |x, y, w, h| {
+            Rect::new(
+                x / scale_factor,
+                y / scale_factor,
+                w / scale_factor,
+                h / scale_factor,
+            )
+        };
+        let mut list = DrawList::new();
+        list.push(quad(Rect::new(0.0, 0.0, logical, logical), BLUE));
+        group(
+            &mut list,
+            1.0,
+            BlendMode::SrcOver,
+            physical_rect(7.6, 10.4, 100.0, 36.0),
+        );
+        for (x, ring_offset) in [(8.0, -2.0), (42.0, 0.0), (76.0, 2.0)] {
+            let decoration = list.push_decoration(&QuadDecoration {
+                ring_width: 2.0,
+                ring_offset,
+                ring_color: RED,
+                ..Default::default()
+            });
+            list.push_quad(
+                physical_rect(x + 0.4, 16.4, 24.0, 24.0),
+                GREEN,
+                BorderWidths::default(),
+                1.0,
+                QuadPaint {
+                    decoration: Some(decoration),
+                    ..Default::default()
+                },
+            );
+        }
+        list.push(DrawCmd::PopLayer);
+        let mut cpu_pixels = vec![[0; 4]; (SIDE * SIDE) as usize];
+        cpu.render(
+            &list,
+            CpuTarget {
+                pixels: bytemuck::cast_slice_mut(&mut cpu_pixels),
+                width: SIDE,
+                height: SIDE,
+                stride: SIDE as usize * 4,
+                format: CpuPixelFormat::Rgba8Srgb,
+                scale_factor,
+            },
+            DamageRegion::FULL,
+            &font_resolver(|_| None),
+        )
+        .unwrap();
+
+        let surface = UiSurface::Offscreen {
+            width: logical,
+            height: logical,
+            scale_factor,
+        };
+        renderer
+            .prepare(&mut state, &queue, &list, target, surface)
+            .unwrap();
+        let offscreen: Vec<[u8; 4]> = read_layers(&device, &queue, &renderer, &mut state, target);
+        let differing = offscreen
+            .iter()
+            .zip(&cpu_pixels)
+            .filter(|(gpu, cpu)| gpu != cpu)
+            .count();
+        assert_eq!(
+            differing,
+            0,
+            "CPU and GPU differ at DPR {scale_factor}: {:?}",
+            offscreen
+                .iter()
+                .zip(&cpu_pixels)
+                .enumerate()
+                .filter(|(_, (gpu, cpu))| gpu != cpu)
+                .take(16)
+                .map(|(index, (gpu, cpu))| ((index as u32 % SIDE, index as u32 / SIDE), gpu, cpu))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(at(&offscreen, 18, 15), [0, 0, 255, 255]);
+        assert_eq!(at(&offscreen, 18, 16), [255, 0, 0, 255]);
+        assert_eq!(at(&offscreen, 18, 21), [0, 255, 0, 255]);
+        assert_eq!(at(&offscreen, 52, 15), [255, 0, 0, 255]);
+        assert_eq!(at(&offscreen, 52, 16), [0, 255, 0, 255]);
+        assert_eq!(at(&offscreen, 86, 15), [0, 0, 255, 255]);
+        let outer_edge = 16 - (4.0 * scale_factor).round() as u32;
+        assert_eq!(
+            at(&offscreen, 86, outer_edge),
+            [255, 0, 0, 255],
+            "DPR {scale_factor}"
+        );
+
+        let overlay = UiSurface::ScreenOverlay {
+            width: logical,
+            height: logical,
+            scale_factor,
+        };
+        renderer
+            .prepare(&mut state, &queue, &list, target, overlay)
+            .unwrap();
+        let screen: Vec<[u8; 4]> = read_layers(&device, &queue, &renderer, &mut state, target);
+        assert_eq!(
+            offscreen, screen,
+            "isolated surface snapping differs at DPR {scale_factor}"
+        );
+    }
+}
+
+#[test]
+fn rounded_padding_box_border_and_inset_ring_keep_shared_aa_samples_opaque() {
+    use fret_cpu::{CpuPixelFormat, CpuTarget, CpuUiRenderer};
+    use fret_render::{BackgroundClip, BorderWidths, DamageRegion, QuadPaint};
+
+    let (adapter, device, queue) = headless_gpu();
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();
+    let mut state = renderer.create_pass_state();
+    let mut list = DrawList::new();
+    list.push(quad(Rect::new(0.0, 0.0, SIDE as f32, SIDE as f32), BLUE));
+    for (x, ring_width) in [(8.0, 0.0), (60.0, 2.0)] {
+        let decoration = list.push_decoration(&QuadDecoration {
+            background_clip: BackgroundClip::PaddingBox,
+            ring_color: Color::WHITE,
+            ring_width,
+            ring_offset: -2.0,
+            ..Default::default()
+        });
+        list.push_quad(
+            Rect::new(x, 8.0, 40.0, 40.0),
+            GREEN,
+            BorderWidths::all(2.0),
+            1.0,
+            QuadPaint {
+                corners: Corners::all(10.0),
+                border_color: RED,
+                decoration: Some(decoration),
+            },
+        );
+    }
+    renderer
+        .prepare(&mut state, &queue, &list, target, SURFACE)
+        .unwrap();
+    let gpu: Vec<[u8; 4]> = read_layers(&device, &queue, &renderer, &mut state, target);
+    let mut cpu = vec![[0; 4]; (SIDE * SIDE) as usize];
+    CpuUiRenderer::new()
+        .render(
+            &list,
+            CpuTarget {
+                pixels: bytemuck::cast_slice_mut(&mut cpu),
+                width: SIDE,
+                height: SIDE,
+                stride: SIDE as usize * 4,
+                format: CpuPixelFormat::Rgba8Srgb,
+                scale_factor: 1.0,
+            },
+            DamageRegion::FULL,
+            &font_resolver(|_| None),
+        )
+        .unwrap();
+    for pixels in [&gpu, &cpu] {
+        // This point has partial coverage of the rounded padding contour and full
+        // coverage of the outer contour. Independent source-over would leak blue here.
+        let [r, g, b, a] = at(pixels, 12, 12);
+        assert!(
+            (1..255).contains(&r) && (1..255).contains(&g),
+            "{:?}",
+            [r, g, b, a]
+        );
+        assert_eq!((b, a), (0, 255));
+        // Without correlated coverage, an opaque inset ring could add alpha to the
+        // analytically covered outer edge. It must match the border's edge coverage.
+        for (x, y) in [(10, 11), (11, 10), (11, 11)] {
+            let border = at(pixels, x, y);
+            let ring = at(pixels, x + 52, y);
+            assert_eq!(border[0], ring[0], "edge coverage at ({x}, {y})");
+            assert_eq!(border[1], 0);
+            assert_eq!(ring[0], ring[1]);
+        }
+    }
+}
+
+#[test]
 fn fractional_dpi_scissor_reset_reaches_the_rightmost_and_bottom_pixels() {
     let (adapter, device, queue) = headless_gpu();
     let mut renderer = WgpuUiRenderer::new(&device, &adapter).unwrap();

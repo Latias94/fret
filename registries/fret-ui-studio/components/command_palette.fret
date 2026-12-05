@@ -1,74 +1,185 @@
-import "inspector_section.fret"
+@fret(1)
 
-keyframes studio-palette-in {
-    at 0 { opacity 0; translate-y -4; }
-    at 1 { opacity 1; translate-y 0; }
+import "inspector_section.fret"
+keyframes studio_palette_in {
+    from {
+        opacity: 0
+        translate-y: -4
+    }
+    to {
+        opacity: 1
+        translate-y: 0
+    }
 }
-keyframes studio-palette-out {
-    at 0 { opacity 1; }
-    at 1 { opacity 0; }
+keyframes studio_palette_out {
+    from {
+        opacity: 1
+    }
+    to {
+        opacity: 0
+    }
 }
-layer studio-palette {
-    style ".studio-palette-panel" {
-        width 356; max-width "94vw"; flex-direction column; padding $space.md; gap $space.sm;
-        bg $surface.overlay; radius $radius.lg; border-width 1; border-color $border.control;
-        shadow-color $shadow.overlay; shadow-blur 16; shadow-offset-y 6;
-        animation studio-palette-in "150ms" ease-out;
-        exit studio-palette-out "100ms" ease-in;
+layer components {
+    style (.studio-palette-panel) {
+        width: 356px
+        max-width: 94vw
+        flex-direction: "column"
+        padding: $(space.md)
+        gap: $(space.sm)
+        bg: $(surface.overlay)
+        radius: $(radius.lg)
+        border-width: 1
+        border-color: $(border.control)
+        shadow-color: $(shadow.overlay)
+        shadow-blur: 16
+        shadow-offset-y: 6
+        @animation(
+            track: "studio-palette-in",
+            frames: "studio_palette_in",
+            duration: 150.0ms,
+            curve: "ease-out"
+        )
+        @animation(
+            track: "studio-palette-out",
+            frames: "studio_palette_out",
+            duration: 100.0ms,
+            curve: "ease-in",
+            phase: "exit"
+        )
     }
-    style ".studio-palette-search" {
-        height $density.section; width "100%"; min-width 0; flex-shrink 0; padding-x $space.md;
-        bg $surface.input; border-width 1; border-color $border.control; radius $radius.sm;
-        color $text.primary; font-size $font.size-md; text-box-trim "cap-alphabetic";
+    style (.studio-palette-search) {
+        height: $(density.section)
+        width: 100%
+        min-width: 0px
+        flex-shrink: 0
+        padding-x: $(space.md)
+        bg: $(surface.input)
+        border-width: 1
+        border-color: $(border.control)
+        radius: $(radius.sm)
+        color: $(text.primary)
+        font-size: $(font.size-md)
+        text-box-trim: "cap-alphabetic"
     }
-    style ".studio-palette-search:focus-visible" { ring-width 2; ring-color $border.focus; }
-    style ".studio-palette-option" {
-        height $density.row; width "100%"; min-width 0; flex-shrink 0; align-items center;
-        padding-x $space.md; color $text.primary; font-size $font.size-sm; text-align start;
-        text-box-trim "cap-alphabetic"; wrap #false; text-overflow ellipsis; radius $radius.xs;
+    style (.studio-palette-search:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
     }
-    style ".studio-palette-option:hover" { bg $surface.hover; }
-    style ".studio-palette-option:active" { bg $surface.pressed; }
-    style ".studio-palette-option:focus-visible" { ring-width 1; ring-color $border.focus; }
-    style ".studio-palette-option[data-active='true']" { bg $surface.hover; }
-    style ".studio-palette-option:disabled" { color $text.disabled; }
+    style (.studio-palette-option) {
+        height: $(density.row)
+        width: 100%
+        min-width: 0px
+        flex-shrink: 0
+        align-items: "center"
+        padding-x: $(space.md)
+        color: $(text.primary)
+        font-size: $(font.size-sm)
+        text-align: "start"
+        text-box-trim: "cap-alphabetic"
+        wrap: false
+        text-overflow: "ellipsis"
+        radius: $(radius.xs)
+    }
+    style (.studio-palette-option:hover) {
+        bg: $(surface.hover)
+    }
+    style (.studio-palette-option:active) {
+        bg: $(surface.pressed)
+    }
+    style (.studio-palette-option:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
+    }
+    style (.studio-palette-option[data-active="true"]) {
+        bg: $(surface.hover)
+    }
+    style (.studio-palette-option:disabled) {
+        color: $(text.disabled)
+    }
+}
+export struct CommandItem {
+    id: RowKey
+    label: String
+    disabled: Bool = false
 }
 
 template StudioRegisteredCommand {
-    text part=option class=studio-palette-option
+    text @part(option) {
+        class: "studio-palette-option"
+    }
 }
-
 export template CommandPalette {
-    param open
-    param query
-    param commands
-    param on_open
-    param on_close
-    param on_select
-    param on_submit
-
-    command_palette id=command-palette ...rest bind:open="{open}" query="{query}" authored-results="{commands != null}" placement-inset=56 scrim-color=$scrim.modal {
-        box id=palette-trigger {
-            slot trigger merge-props=#true part=trigger on-click="{on_open}" {
-                button id=palette-open part=trigger class=studio-palette-option label="Commands" aria-label="Command palette" on-click="{on_open}"
+    param inout open: Bool
+    param inout query: String
+    param commands: List<CommandItem>? = null
+    event open()
+    event close()
+    event select(RowKey)
+    event submit()
+    forward root: Props<Layout, Paint, A11y>
+    command_palette &command_palette ...root {
+        open <=>? open
+        query: query
+        authored-results: commands != null
+        placement-inset: 56
+        scrim-color: $(scrim.modal)
+        box &palette_trigger @part(trigger) {
+            key: "palette-open"
+            aria-label: "Command palette"
+            on click => emit self::open()
+            slot trigger {
+                button &palette_open {
+                    class: "studio-palette-option"
+                    label: "Commands"
+                    aria-label: "Command palette"
+                    on click => emit self::open()
+                }
             }
         }
-        box id=palette-panel part=content class=studio-palette-panel role=dialog aria-label="Command palette" on-dismiss="{on_close}" {
-            text_input id=palette-query part=input class=studio-palette-search bind:value="{query}" commit=change autofocus=#true \
-                placeholder="Type a command…" aria-label="Search commands" on-submit="{on_submit}"
-            scroll_view id=palette-results part=results width="100%" max-height=176 flex-direction=column scroll-axis=vertical focusable=#false {
-                for id=palette-items item=command in="{commands}" key=id {
-                    button id=palette-result part=option item-key="{command.id}" class=studio-palette-option label="{command.label}" disabled="{command.disabled}" \
-                        on-click="{on_select}" arg="{command.id}"
+        col &palette_panel @part(content) export @part(panel) {
+            key: "palette-panel"
+            class: "studio-palette-panel"
+            role: "dialog"
+            aria-label: "Command palette"
+            on dismiss => emit self::close()
+            text_input &palette_query @part(input) {
+                key: "palette-query"
+                class: "studio-palette-search"
+                value <=>? query using change
+                autofocus: true
+                placeholder: "Type a command…"
+                aria-label: "Search commands"
+                on submit => emit self::submit()
+            }
+            scroll_view &palette_results @part(results) {
+                width: 100%
+                max-height: 176px
+                flex-direction: "column"
+                scroll-axis: "vertical"
+                focusable: false
+                for command in (commands) key (command.id) {
+                    button &palette_result @part(option) {
+                        item-key: command.id
+                        class: "studio-palette-option"
+                        label: command.label
+                        disabled: command.disabled
+                        on click => emit self::select(command.id)
+                    }
                 }
-                if "{commands == null}" id=palette-registered {
-                    use StudioRegisteredCommand id=command-slot-1
-                    use StudioRegisteredCommand id=command-slot-2
-                    use StudioRegisteredCommand id=command-slot-3
-                    use StudioRegisteredCommand id=command-slot-4
-                    use StudioRegisteredCommand id=command-slot-5
+                if (commands == null) {
+                    StudioRegisteredCommand &command_slot_1()
+                    StudioRegisteredCommand &command_slot_2()
+                    StudioRegisteredCommand &command_slot_3()
+                    StudioRegisteredCommand &command_slot_4()
+                    StudioRegisteredCommand &command_slot_5()
                 }
-                text "No matching commands" id=palette-empty part=empty class=studio-palette-option color=$text.secondary role=status aria-live=polite
+                text &palette_empty @part(empty) {
+                    value: "No matching commands"
+                    class: "studio-palette-option"
+                    color: $(text.secondary)
+                    role: "status"
+                    aria-live: "polite"
+                }
             }
         }
     }

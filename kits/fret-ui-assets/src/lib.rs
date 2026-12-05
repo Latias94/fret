@@ -58,17 +58,12 @@ mod decimal_u64 {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Revision {
-            Decimal(String),
-            Legacy(u64),
+        let text = String::deserialize(deserializer)?;
+        let value: u64 = text.parse().map_err(D::Error::custom)?;
+        if value.to_string() != text {
+            return Err(D::Error::custom("expected canonical decimal revision"));
         }
-
-        match Revision::deserialize(deserializer)? {
-            Revision::Decimal(value) => value.parse().map_err(D::Error::custom),
-            Revision::Legacy(value) => Ok(value),
-        }
+        Ok(value)
     }
 }
 
@@ -115,8 +110,7 @@ impl BuiltinAssetProvider {
     }
 
     /// Returns canonical catalog sources in URI order from `@fret-ui/stories`.
-    /// Story candidates live directly under `app/` or `studio/`. Underscore-prefixed
-    /// files are support modules. Metadata validation belongs to the catalog consumer.
+    /// The package index and underscore-prefixed support modules are excluded.
     pub fn story_sources(&self) -> impl Iterator<Item = (AssetUri, &'static str)> + use<> {
         let roots = self.roots;
         PACKAGES
@@ -125,11 +119,8 @@ impl BuiltinAssetProvider {
             .into_iter()
             .flat_map(|package| package.assets)
             .filter_map(move |asset| {
-                let (directory, name) = asset.uri.rsplit_once('/')?;
-                if directory == "@fret-ui/stories"
-                    || !name.ends_with(".fret")
-                    || name.starts_with('_')
-                {
+                let (_, name) = asset.uri.rsplit_once('/')?;
+                if name == "index.fret" || !name.ends_with(".fret") || name.starts_with('_') {
                     return None;
                 }
                 let uri = roots.resolve(asset.uri).expect("embedded asset URI");

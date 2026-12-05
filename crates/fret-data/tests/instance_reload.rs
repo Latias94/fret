@@ -5,18 +5,22 @@ use fret_render::Color;
 
 #[test]
 fn visual_links_follow_keyed_rows_and_retarget_compatible_nodes_on_reload() {
-    let source = r##"
-        style "[data-visual-open]" { opacity 0.5; }
+    let source = r#"
+        @fret(1)
+
+        style (&mark[data-visual-open]) {
+            opacity: 0.5
+        }
         template Main {
-            for item=row in="{rows}" key=self {
+            for row in (rows) key (row.self) {
                 box {
-                    box id=source
-                    box id=alternate
-                    box id=mark visual-from="#source open"
+                    box &source
+                    box &alternate
+                    box &mark @visual-from(&source, open)
                 }
             }
         }
-    "##;
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let rows = store.path("rows");
@@ -48,7 +52,7 @@ fn visual_links_follow_keyed_rows_and_retarget_compatible_nodes_on_reload() {
         &mut tree,
         &mut store,
         &mut mount,
-        parse_blueprint(&source.replace("#source open", "#alternate open")).unwrap(),
+        parse_blueprint(&source.replace("&source, open", "&alternate, open")).unwrap(),
     )
     .unwrap();
     assert_eq!(tree.children(row)[2], mark);
@@ -67,8 +71,14 @@ fn visual_links_follow_keyed_rows_and_retarget_compatible_nodes_on_reload() {
 #[test]
 fn visual_from_rejects_stylesheets_and_bound_inline_values() {
     let style = r##"
-        style "box" { visual-from "#source selected"; }
-        template Main { box; }
+        @fret(1)
+
+        style (box) {
+            visual-from: "#source selected"
+        }
+        template Main {
+            box
+        }
     "##;
     let error = parse_blueprint(style).unwrap().compile(&[]).unwrap_err();
     assert!(
@@ -81,8 +91,9 @@ fn visual_from_rejects_stylesheets_and_bound_inline_values() {
     let mut store = DataStore::new();
     let source = store.path("source");
     assert!(store.set(source, "#anchor selected".into()));
-    for value in ["{source}", "{'#anchor selected'}"] {
-        let authored = format!("template Main {{ box id=anchor; box visual-from={value:?}; }}");
+    for value in ["source", "f\"#anchor selected\""] {
+        let authored =
+            format!("@fret(1)\ntemplate Main {{ box &anchor; box {{ visual-from: {value} }} }}");
         let error = mount_blueprint(
             &mut tree,
             &mut store,
@@ -109,19 +120,33 @@ fn projection_b3_selection_flush_layout_and_extraction_allocate_nothing_after_wa
     let mut store = DataStore::new();
     let rows = store.path("rows");
     assert!(store.set(rows, (0..ROWS).map(UiValue::I64).collect::<Vec<_>>().into()));
-    let source = r##"
-        style "#fill" { bg "#224466"; }
-        style "#fill[data-visual-selected]" { bg "#446699"; }
+    let source = r#"
+        @fret(1)
+
+        style (&fill) {
+            bg: #224466
+        }
+        style (&fill[data-visual-selected]) {
+            bg: #446699
+        }
         template Main {
-            scroll_view width=960 height=768 flex-direction=column {
-                for item=row in="{rows}" key=self {
-                    box id=source height=20 flex-shrink=0 flex-direction=row {
-                        box id=fill flex-grow=1 visual-from="#source selected"
+            scroll_view {
+                width: 960px
+                height: 768px
+                flex-direction: "column"
+                for row in (rows) key (row.self) {
+                    box &source {
+                        height: 20px
+                        flex-shrink: 0
+                        flex-direction: "row"
+                        box &fill @visual-from(&source, selected) {
+                            flex-grow: 1
+                        }
                     }
                 }
             }
         }
-    "##;
+    "#;
     let mut mounted = mount_blueprint(
         &mut tree,
         &mut store,
@@ -174,9 +199,10 @@ fn projection_b3_selection_flush_layout_and_extraction_allocate_nothing_after_wa
 
 #[test]
 fn sibling_loops_keep_distinct_instances_when_spans_collide_and_sources_move() {
-    let draft = r#"template Draft { state note: int = 0; text id=note "{note}"; }"#;
-    let left = r#"for item=row in="{left}" key=self { use Draft id=draft; }"#;
-    let right = r#"for item=row in="{right}" key=self { use Draft id=draft; }"#;
+    let draft = r#"@fret(1)
+template Draft { state note: Int = 0; text &note { value: note } }"#;
+    let left = "for row in (left) key (row.self) { Draft &draft() }";
+    let right = "for row in (right) key (row.self) { Draft &draft() }";
     let document = |first, second| {
         let mut source =
             parse_blueprint(&format!("{draft}\ntemplate Main {{ {first}; {second}; }}")).unwrap();
@@ -215,7 +241,11 @@ fn sibling_loops_keep_distinct_instances_when_spans_collide_and_sources_move() {
 
 #[test]
 fn token_only_root_mounts_without_visual_nodes() {
-    let source = parse_blueprint(r##"template Main { tokens { tint "#112233"; }; }"##).unwrap();
+    let source = parse_blueprint(
+        r#"@fret(1)
+template Main { @tokens { tint: #112233 } }"#,
+    )
+    .unwrap();
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mount = mount_blueprint(&mut tree, &mut store, source, "Main", None).unwrap();
@@ -226,10 +256,22 @@ fn token_only_root_mounts_without_visual_nodes() {
 fn static_nodes_have_no_local_instance_and_projected_nodes_use_the_callers_state() {
     let source = parse_blueprint(
         r#"
-        template Shell { box id=shell { slot default; } }
+        @fret(1)
+
+        template Shell {
+            box &shell {
+                key: "shell"
+                slot default
+            }
+        }
         template Main {
-            state name "Draft"
-            use Shell { text id=label "{name}"; }
+            state name: String = "Draft"
+            Shell() {
+                text &label {
+                    key: "label"
+                    value: name
+                }
+            }
         }
     "#,
     )
@@ -245,15 +287,27 @@ fn static_nodes_have_no_local_instance_and_projected_nodes_use_the_callers_state
 
 #[test]
 fn reloading_style_in_an_instance_keeps_the_unkeyed_editor_draft_and_ime() {
-    let source = r##"
-        style ".draft" { background "#4488cc"; }
-        template Editor {
-            tokens { ink "#ffffff"; }
-            state note: string = "start"
-            text_input class=draft color=$ink bind:value="{note}" commit=enter
+    let source = r#"
+        @fret(1)
+
+        style (.draft) {
+            background: #4488cc
         }
-        template Main { use Editor; }
-    "##;
+        template Editor {
+            @tokens {
+                ink: #ffffff
+            }
+            state note: String = "start"
+            text_input {
+                class: "draft"
+                color: $(ink)
+                value <=> note using enter
+            }
+        }
+        template Main {
+            Editor()
+        }
+    "#;
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
     let mut mount = parse_blueprint(source)
@@ -314,24 +368,29 @@ fn tightening_state_resets_only_the_incompatible_live_value() {
     let document = |declaration: &str| -> UiBlueprint {
         parse_blueprint(&format!(
             r#"
-            template Main {{
-                state changed{declaration} "default"
-                state compatible{declaration} "default"
-                text id=label "{{changed}} {{compatible}}"
-            }}
+@fret(1)
+
+template Main {{
+    state changed: {declaration} = "default"
+    state compatible: {declaration} = "default"
+    text &label {{
+        value: f"{{changed}} {{compatible}}"
+    }}
+}}
         "#
         ))
         .unwrap()
     };
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
-    let mut mount = mount_blueprint(&mut tree, &mut store, document(""), "Main", None).unwrap();
+    let mut mount =
+        mount_blueprint(&mut tree, &mut store, document("Value"), "Main", None).unwrap();
     let instance = mount.root_instance();
     let old = mount.local_path(instance, "changed").unwrap();
     let kept = mount.local_path(instance, "compatible").unwrap();
     assert!(mount.set_local(&mut store, instance, "changed", 17_i64.into()));
     assert!(mount.set_local(&mut store, instance, "compatible", "keep".into()));
-    patch_blueprint(&mut tree, &mut store, &mut mount, document(": string =")).unwrap();
+    patch_blueprint(&mut tree, &mut store, &mut mount, document("String")).unwrap();
     assert_ne!(mount.local_path(instance, "changed"), Some(old));
     assert_eq!(store.get(old), None);
     assert_eq!(
@@ -348,16 +407,20 @@ fn tightening_state_resets_only_the_incompatible_live_value() {
 #[test]
 fn reload_refreshes_changed_defaults_only_while_they_are_untouched() {
     let source = r#"
-        extern seed i64
-        state heading "{seed + 1}"
-        state preserved 7
+        @fret(1)
+
+        extern seed: Int = "seed"
+        state heading: Value = seed + 1
+        state preserved: Int = 7
         template Item {
-            state amount: int = "{seed + 2}"
-            text "{amount}"
+            state amount: Int = seed + 2
+            text {
+                value: amount
+            }
         }
         template Main {
-            use Item id=untouched
-            use Item id=edited
+            Item &untouched()
+            Item &edited()
         }
     "#;
     let mut tree = UiTree::new();
@@ -406,7 +469,7 @@ fn reload_refreshes_changed_defaults_only_while_they_are_untouched() {
     let revised = source
         .replace("seed + 1", "seed + 3")
         .replace("seed + 2", "seed + 4")
-        .replace("preserved 7", "preserved 8");
+        .replace("preserved: Int = 7", "preserved: Int = 8");
     patch_blueprint(
         &mut tree,
         &mut store,
@@ -430,9 +493,13 @@ fn reload_refreshes_changed_defaults_only_while_they_are_untouched() {
 #[test]
 fn reload_keeps_compatible_secret_instance_state_private() {
     let source = r#"
+        @fret(1)
+
         template Main {
-            state credential: string = "initial"
-            text "{credential ?? 'redacted'}"
+            state credential: String = "initial"
+            text {
+                value: credential ?? "redacted"
+            }
         }
     "#;
     let mut tree = UiTree::new();
@@ -473,15 +540,19 @@ fn hard_reset_reinitializes_only_the_selected_mount_and_cancels_its_edit() {
     use fret_core::{ChangeSource, EditMode, EditPhase};
 
     let source = r#"
-        extern seed i64
-        state count "{count ?? 0}"
-        state step "{count + seed}"
-        state ordered "{later ?? 1}"
-        state later 2
+        @fret(1)
+
+        extern seed: Int = "seed"
+        state count: Value = count ?? 0
+        state step: Value = count + seed
+        state ordered: Value = later ?? 1
+        state later: Int = 2
         template Main {
-            state amount: int = "{amount ?? step}"
-            state note: string = "{seed} note"
-            text_input id=editor bind:value="{note}" commit=enter
+            state amount: Int = amount ?? step
+            state note: String = f"{seed} note"
+            text_input &editor {
+                value <=> note using enter
+            }
         }
     "#;
     let mut tree = UiTree::new();

@@ -1254,7 +1254,6 @@ dependencies = [
  "fret-render",
  "rustc-hash 2.1.3",
  "swash",
- "ttf-noto-sans",
 ]
 
 [[package]]
@@ -1306,7 +1305,6 @@ dependencies = [
  "fret-base",
  "fret-core",
  "fret-data",
- "fret-render",
  "thiserror 2.0.21",
 ]
 
@@ -1418,6 +1416,7 @@ name = "fret-ui-assets"
 version = "0.2.0"
 dependencies = [
  "fret-data",
+ "fret-syntax",
  "serde",
  "serde_json",
 ]

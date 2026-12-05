@@ -1,19 +1,25 @@
 //! Owned authoring contracts, independent of executable tag registration.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{PartPlacement, PortKind, PortPhase, PropType, TagSpec, WireValue};
+use super::{
+    PartPlacement, PortKind, PortPhase, PropSpec, PropType, StyleGroup, TagSpec, WireValue,
+};
+use super::{canonical_json as json, effective};
 
 pub const DESCRIPTOR_SCHEMA: u32 = 1;
 
 macro_rules! record {
-    ($(pub struct $name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? })*) => {
+    ($(pub struct $name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? $(; $private:ident: $private_ty:ty)? })*) => {
         $(#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
-        pub struct $name { $($(#[$attr])* pub $field: $ty),* })*
+        pub struct $name { $($(#[$attr])* pub $field: $ty,)* $(#[serde(skip)] $private: $private_ty)? })*
     };
 }
 
@@ -39,7 +45,10 @@ closed_enum!(Placement {
     ChildOrChildOf
 });
 closed_enum!(PropertyEffect {
+    A11y,
+    Control,
     Hit,
+    Identity,
     Layout,
     Match,
     Paint,
@@ -48,6 +57,7 @@ closed_enum!(PropertyEffect {
 closed_enum!(OutputOwner { Controller, Core });
 closed_enum!(OutputVisibility { Public, Secret });
 closed_enum!(OutputUse {
+    Value,
     Paint,
     PresenceBit,
     Attribute,
@@ -57,49 +67,108 @@ closed_enum!(OutputUse {
 });
 closed_enum!(PublicCardinality { One, Optional });
 closed_enum!(AdapterTopology { Fixed, Bounded });
+closed_enum!(PartRole { Primary, Decorator });
+closed_enum!(VariantKind { Enum, Tagged });
+closed_enum!(SlotMode {
+    Fragment,
+    Anchor,
+    Relay
+});
+closed_enum!(UniformType {
+    Float,
+    Vec2,
+    Vec3,
+    Vec4,
+    U32
+});
+closed_enum!(UniformSemantic { LinearRgba });
 
 record! {
     pub struct TagDescriptor {
         schema: u32, package: String, key: String, contract: u32, behavior: String,
-        #[serde(deserialize_with = "unique_set")] capabilities: BTreeSet<String>, properties: Vec<PropertyDescriptor>, ports: Vec<PortDescriptor>,
-        parts: Vec<PartDescriptor>, events: Vec<EventDescriptor>, outputs: Vec<OutputDescriptor>, focus: FocusDescriptor,
-        active_descendant: Option<String>, public_parts: Vec<PublicPartDescriptor>, adapters: Vec<AdapterDescriptor>,
-        types: Vec<TypeDescriptor>, assets: Vec<AssetDescriptor>, directives: Vec<DirectiveDescriptor>,
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] capabilities: BTreeSet<String>,
+        properties: Vec<PropertyDescriptor>,
+        #[serde(deserialize_with = "required_nullable")] positional: Option<String>,
+        forward_groups: Vec<GroupDescriptor>, variants: Vec<VariantDescriptor>, slots: Vec<SlotDescriptor>,
+        ports: Vec<PortDescriptor>, parts: Vec<PartDescriptor>, events: Vec<EventDescriptor>,
+        outputs: Vec<OutputDescriptor>, focus: FocusDescriptor,
+        #[serde(deserialize_with = "required_nullable")] active_descendant: Option<String>,
+        public_parts: Vec<PublicPartDescriptor>, adapters: Vec<AdapterDescriptor>,
+        #[serde(deserialize_with = "required_nullable")] reset_contract: Option<ResetDescriptor>,
+        material_uniforms: Vec<UniformDescriptor>, types: Vec<TypeDescriptor>,
+        assets: Vec<AssetDescriptor>, directives: Vec<DirectiveDescriptor>;
+        canonical_input: CanonicalInput
     }
     pub struct PropertyDescriptor {
         key: String, #[serde(rename = "type")] kind: String, nullable: bool,
-        #[serde(deserialize_with = "unique_set")] modes: BTreeSet<BindingMode>, forward: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")] port: Option<String>,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] #[serde(deserialize_with = "unique_set")] aliases: BTreeSet<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] codec: Option<String>,
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] modes: BTreeSet<BindingMode>, forward: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] port: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] aliases: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] codec: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")] required: bool,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")] default: Option<WireValue>,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] #[serde(deserialize_with = "unique_set")] effects: BTreeSet<PropertyEffect>,
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] effects: BTreeSet<PropertyEffect>,
+    }
+    pub struct GroupDescriptor {
+        id: String,
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] properties: BTreeSet<String>,
+    }
+    pub struct VariantDescriptor {
+        id: String, kind: VariantKind, cases: Vec<VariantCaseDescriptor>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] tag_field: Option<String>,
+    }
+    pub struct VariantCaseDescriptor {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] payload: Option<String>,
+    }
+    pub struct SlotDescriptor {
+        id: String, mode: SlotMode, exports: Vec<SlotExportDescriptor>, required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] part: Option<String>,
+    }
+    pub struct SlotExportDescriptor {
+        name: String, #[serde(rename = "type")] kind: String, nullable: bool,
     }
     pub struct PortDescriptor {
         id: String, property: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")] default: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] request: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] default: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] request: Option<String>,
         phase: PortPhase, commit: Vec<CommitPolicy>,
     }
     pub struct PartDescriptor {
-        id: String, placement: Placement, min: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")] parent: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] required_when: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] max: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] key: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")] pair: Option<String>,
+        id: String, role: PartRole, placement: Placement, min: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] parent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] required_when: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] max: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] pair: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] routes: BTreeSet<String>,
     }
     pub struct EventDescriptor { key: String, owner: String, payload: PayloadDescriptor }
     pub struct OutputDescriptor { key: String, source: String, owner: OutputOwner,
         #[serde(rename = "type")] kind: String, visibility: OutputVisibility, #[serde(rename = "use")] usage: OutputUse }
     pub struct FocusDescriptor { owner: String, parked_input: bool }
-    pub struct PublicPartDescriptor { key: String, part: String, cardinality: PublicCardinality, #[serde(deserialize_with = "unique_set")] style_groups: BTreeSet<String> }
-    pub struct AdapterDescriptor { id: String, viewport: String, topology: AdapterTopology, capacity: u32, reset: String, lease: String }
+    pub struct PublicPartDescriptor { key: String, part: String, cardinality: PublicCardinality, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] style_groups: BTreeSet<String> }
+    pub struct AdapterDescriptor {
+        id: String, viewport: String, topology: AdapterTopology, dimensions: u32,
+        capacity: u32, reset: String, lease: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] row_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] cell_type: Option<String>,
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] writable_fields: BTreeSet<String>,
+    }
+    pub struct ResetDescriptor {
+        id: String,
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] revoke: BTreeSet<String>,
+        #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] restore: BTreeSet<String>,
+    }
+    pub struct UniformDescriptor {
+        name: String, #[serde(rename = "type")] kind: UniformType, offset: u32, required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")] semantic: Option<UniformSemantic>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_value")] default: Option<WireValue>,
+    }
     pub struct TypeDescriptor { id: String, codec: String, fields: Vec<FieldDescriptor> }
     pub struct FieldDescriptor { key: String, #[serde(rename = "type")] kind: String, nullable: bool, required: bool, writable: bool }
-    pub struct AssetDescriptor { id: String, codec: String, #[serde(deserialize_with = "unique_set")] capabilities: BTreeSet<String> }
-    pub struct DirectiveDescriptor { key: String, payload: String, #[serde(deserialize_with = "unique_set")] owners: BTreeSet<String>, #[serde(deserialize_with = "unique_set")] capabilities: BTreeSet<String>, #[serde(deserialize_with = "unique_set")] dependencies: BTreeSet<String> }
+    pub struct AssetDescriptor { id: String, codec: String, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] capabilities: BTreeSet<String> }
+    pub struct DirectiveDescriptor { key: String, payload: String, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] owners: BTreeSet<String>, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] capabilities: BTreeSet<String>, #[serde(serialize_with = "serialize_set", deserialize_with = "unique_set")] dependencies: BTreeSet<String> }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +179,11 @@ pub enum PayloadDescriptor {
         #[serde(rename = "type")]
         kind: String,
         nullable: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
         codec: Option<String>,
     },
 }
@@ -118,16 +191,64 @@ pub enum PayloadDescriptor {
 fn unique_set<'de, D, T>(deserializer: D) -> Result<BTreeSet<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Ord,
+    T: Deserialize<'de> + Serialize + Ord,
 {
+    let mut previous: Option<String> = None;
     let mut result = BTreeSet::new();
     for value in Vec::<T>::deserialize(deserializer)? {
-        if !result.insert(value) {
-            return Err(serde::de::Error::custom("duplicate set member"));
+        let key = json::set_key(&value).map_err(serde::de::Error::custom)?;
+        if key.is_empty()
+            || previous
+                .as_ref()
+                .is_some_and(|prev| prev.encode_utf16().cmp(key.encode_utf16()).is_ge())
+        {
+            return Err(serde::de::Error::custom(
+                "set must contain unique, nonempty members in UTF-16 order",
+            ));
         }
+        result.insert(value);
+        previous = Some(key);
     }
     Ok(result)
 }
+
+fn serialize_set<S: serde::Serializer, T: Serialize>(
+    set: &BTreeSet<T>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut entries = set
+        .iter()
+        .map(|value| json::set_key(value).map(|key| (key, value)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(serde::ser::Error::custom)?;
+    entries.sort_unstable_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+    serializer.collect_seq(entries.into_iter().map(|(_, value)| value))
+}
+
+fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+// Preserve the canonical form of a validated source document while its typed fields
+// remain unchanged. Equality of descriptors compares the authoring fields only.
+#[derive(Clone, Debug, Default)]
+struct CanonicalInput(Option<(String, String)>);
+
+impl PartialEq for CanonicalInput {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CanonicalInput {}
 
 fn is_false(value: &bool) -> bool {
     !value
@@ -165,6 +286,34 @@ fn unique<'a>(
 }
 
 fn valid_kind(kind: &str, descriptor: &TagDescriptor) -> bool {
+    valid_kind_at_depth(kind, descriptor, 0)
+}
+
+fn valid_kind_at_depth(kind: &str, descriptor: &TagDescriptor, depth: usize) -> bool {
+    if depth == 128 {
+        return false;
+    }
+    let kind = kind.strip_suffix('?').unwrap_or(kind);
+    let wrapped = |name: &str| {
+        kind.strip_prefix(name)
+            .and_then(|inner| inner.strip_suffix('>'))
+    };
+    if let Some(inner) = wrapped("List<")
+        .or_else(|| wrapped("VirtualCell<"))
+        .or_else(|| wrapped("Map<"))
+        .or_else(|| wrapped("Action<"))
+    {
+        return valid_kind_at_depth(inner, descriptor, depth + 1);
+    }
+    if let Some(inner) = wrapped("Consensus<") {
+        return !inner.ends_with('?') && valid_kind_at_depth(inner, descriptor, depth + 1);
+    }
+    builtin_kind(kind)
+        || descriptor.types.iter().any(|entry| entry.id == kind)
+        || descriptor.variants.iter().any(|entry| entry.id == kind)
+}
+
+fn builtin_kind(kind: &str) -> bool {
     matches!(
         kind,
         "Null"
@@ -195,14 +344,28 @@ fn valid_kind(kind: &str, descriptor: &TagDescriptor) -> bool {
             | "List"
             | "Filter"
             | "Action"
-    ) || descriptor.types.iter().any(|entry| entry.id == kind)
+            | "Role"
+            | "PartName"
+            | "RichText"
+    )
+}
+
+fn valid_separate_nullable(kind: &str, d: &TagDescriptor) -> bool {
+    !kind.ends_with('?') && valid_kind(kind, d)
 }
 
 fn valid_codec(codec: &str) -> bool {
-    matches!(
-        codec,
-        "registered-material-id" | "length-text" | "filter-text" | "logical-px"
-    )
+    crate::action_wire::WireCodec::named(codec).is_some()
+}
+
+fn codec_matches(codec: &str, kind: &str) -> bool {
+    use crate::action_wire::WireCodec::*;
+    match crate::action_wire::WireCodec::named(codec) {
+        Some(MaterialId) => matches!(kind, "Material" | "Int" | "I64"),
+        Some(LengthText | LogicalPx) => kind == "Length",
+        Some(FilterText) => matches!(kind, "Filter" | "String"),
+        None => false,
+    }
 }
 
 fn valid_capabilities(capabilities: &BTreeSet<String>) -> bool {
@@ -211,43 +374,168 @@ fn valid_capabilities(capabilities: &BTreeSet<String>) -> bool {
         .all(|capability| capability == "routed-input")
 }
 
-fn valid_default(
-    property: &PropertyDescriptor,
-    value: &WireValue,
-    descriptor: &TagDescriptor,
-) -> bool {
-    use WireValue::{Array, Bool, Null, Number, Object, String};
-    if !value.valid_tags() {
+fn valid_default(p: &PropertyDescriptor, value: &WireValue, d: &TagDescriptor) -> bool {
+    value.valid_tags()
+        && value.is_jcs_exact()
+        && valid_wire(&p.kind, p.nullable, value, d)
+        && (matches!(value, WireValue::Null)
+            || p.codec
+                .as_deref()
+                .is_none_or(|codec| codec_accepts(codec, value)))
+}
+
+fn codec_accepts(codec: &str, value: &WireValue) -> bool {
+    let Some(codec) = crate::action_wire::WireCodec::named(codec) else {
         return false;
-    }
+    };
+    let value: crate::UiValue = match value {
+        WireValue::String(text) => text.as_str().into(),
+        WireValue::Number(number) => number
+            .signed()
+            .map_or_else(|| crate::UiValue::F64(number.get()), crate::UiValue::I64),
+        _ => return false,
+    };
+    codec.decode(&value).is_some()
+}
+
+fn valid_wire(kind: &str, nullable: bool, value: &WireValue, d: &TagDescriptor) -> bool {
+    use WireValue::{Array, Bool, Null, Number, Object, String};
+    let inner = kind.strip_suffix('?');
     if matches!(value, Null) {
-        return property.nullable;
+        return nullable || inner.is_some() || kind == "Null";
     }
+    let kind = inner.unwrap_or(kind);
     let tagged = matches!(value, Object(fields) if fields.contains_key("$u64"));
-    let signed = matches!(value, Number(number) if number.get().fract() == 0.0 && (-9223372036854775808.0..9223372036854775808.0).contains(&number.get()));
-    match property.kind.as_str() {
+    let signed = match value {
+        Number(number) => number.signed(),
+        _ => None,
+    };
+    match kind {
         "Any" | "Value" => true,
         "Bool" => matches!(value, Bool(_)),
-        "String" | "Asset" | "NodeRef" | "Filter" | "Action" => matches!(value, String(_)),
-        "Int" | "I64" => signed,
+        "NodeRef" => false,
+        "String" | "Asset" | "Filter" | "Action" | "Role" | "PartName" | "RichText" => {
+            matches!(value, String(_))
+        }
+        "Int" | "I64" => signed.is_some(),
         "u64" | "U64" => tagged,
-        "RowKey" => tagged || signed || matches!(value, String(_)),
+        "RowKey" => tagged || signed.is_some() || matches!(value, String(_)),
         "Number" | "F64" => matches!(value, Number(_)),
-        "Scalar" | "Length" | "Duration" | "Angle" | "Color" => {
-            matches!(value, Number(_) | String(_))
-        }
-        "Material" | "Texture" => signed && matches!(value, Number(number) if number.get() >= 0.0),
-        "Vec2" | "Vec3" | "Vec4" => {
-            matches!(value, Array(values) if values.len() == usize::from(property.kind.as_bytes()[3] - b'0') && values.iter().all(|value| matches!(value, Number(_))))
-        }
+        "Scalar" => matches!(value, Number(_)),
+        "Length" => match value {
+            Number(_) => finite_f32(value),
+            String(text) => {
+                matches!(text.as_str(), "auto" | "min-content" | "max-content")
+                    || matches!(literal_unit(text), Some(crate::UiValue::Length(_)))
+            }
+            _ => false,
+        },
+        "Duration" => match value {
+            Number(number) => number.get() >= 0.0,
+            String(text) => {
+                matches!(literal_unit(text), Some(crate::UiValue::F64(ms)) if ms >= 0.0)
+            }
+            _ => false,
+        },
+        "Angle" => matches!(value, Number(_)),
+        "Color" => match value {
+            String(text) => matches!(literal_unit(text), Some(crate::UiValue::Color(_))),
+            _ => finite_vector(value, 4),
+        },
+        "Material" | "Texture" => signed.is_some_and(|number| u32::try_from(number).is_ok()),
+        "Vec2" | "Vec3" | "Vec4" => finite_vector(value, usize::from(kind.as_bytes()[3] - b'0')),
         "List" => matches!(value, Array(_)),
         "Object" => !tagged && matches!(value, Object(_)),
-        kind => {
+        _ if kind.starts_with("List<") && kind.ends_with('>') => {
+            let element = &kind[5..kind.len() - 1];
+            matches!(value, Array(values) if values.iter().all(|value| valid_wire(element, false, value, d)))
+        }
+        _ if kind.starts_with("Map<") && kind.ends_with('>') => {
+            let element = &kind[4..kind.len() - 1];
             !tagged
-                && matches!(value, Object(_))
-                && descriptor.types.iter().any(|entry| entry.id == kind)
+                && matches!(value, Object(fields) if fields.values().all(|value| valid_wire(element, false, value, d)))
+        }
+        _ if kind.starts_with("Consensus<") && kind.ends_with('>') => match value {
+            String(case) => matches!(case.as_str(), "SameNull" | "Mixed"),
+            Object(fields) if fields.len() == 1 => {
+                fields.get("Same").is_some_and(|value| {
+                    !matches!(value, Null) && valid_wire(&kind[10..kind.len() - 1], false, value, d)
+                }) || matches!(fields.get("Unavailable"), Some(String(_)))
+            }
+            _ => false,
+        },
+        _ => {
+            if let Some(record) = d.types.iter().find(|entry| entry.id == kind) {
+                return matches!(value, Object(fields) if !tagged && record_accepts(record, fields, d));
+            }
+            d.variants
+                .iter()
+                .find(|entry| entry.id == kind)
+                .is_some_and(|variant| variant_accepts(variant, value, d))
         }
     }
+}
+
+fn record_accepts(
+    record: &TypeDescriptor,
+    fields: &BTreeMap<String, WireValue>,
+    d: &TagDescriptor,
+) -> bool {
+    record.fields.iter().all(|field| {
+        fields.get(&field.key).map_or(!field.required, |value| {
+            valid_wire(&field.kind, field.nullable, value, d)
+        })
+    }) && fields
+        .keys()
+        .all(|key| record.fields.iter().any(|field| &field.key == key))
+}
+
+fn variant_accepts(variant: &VariantDescriptor, value: &WireValue, d: &TagDescriptor) -> bool {
+    match (variant.kind, value) {
+        (VariantKind::Enum, WireValue::String(name)) => variant
+            .cases
+            .iter()
+            .any(|case| &case.name == name && case.payload.is_none()),
+        (VariantKind::Enum, WireValue::Object(fields)) if fields.len() == 1 => {
+            let Some((name, value)) = fields.first_key_value() else {
+                return false;
+            };
+            variant
+                .cases
+                .iter()
+                .find(|case| &case.name == name)
+                .and_then(|case| case.payload.as_deref())
+                .is_some_and(|kind| valid_wire(kind, false, value, d))
+        }
+        (VariantKind::Tagged, WireValue::Object(fields)) => {
+            let Some(tag) = &variant.tag_field else {
+                return false;
+            };
+            let Some(WireValue::String(name)) = fields.get(tag) else {
+                return false;
+            };
+            variant
+                .cases
+                .iter()
+                .find(|case| &case.name == name)
+                .and_then(|case| case.payload.as_deref())
+                .and_then(|kind| d.types.iter().find(|record| record.id == kind))
+                .is_some_and(|record| record_accepts(record, fields, d))
+        }
+        _ => false,
+    }
+}
+
+fn literal_unit(text: &str) -> Option<crate::UiValue> {
+    crate::blueprint::literal_string(text).flatten()
+}
+
+fn finite_vector(value: &WireValue, length: usize) -> bool {
+    matches!(value, WireValue::Array(values) if values.len() == length && values.iter().all(finite_f32))
+}
+
+fn finite_f32(value: &WireValue) -> bool {
+    matches!(value, WireValue::Number(number) if (number.get() as f32).is_finite())
 }
 
 pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorError> {
@@ -273,16 +561,77 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
     unique(d.outputs.iter().map(|p| p.key.as_str()), "output")?;
     unique(d.public_parts.iter().map(|p| p.key.as_str()), "public part")?;
     unique(d.adapters.iter().map(|p| p.id.as_str()), "adapter")?;
-    unique(d.types.iter().map(|p| p.id.as_str()), "type")?;
     unique(d.assets.iter().map(|p| p.id.as_str()), "asset")?;
     unique(d.directives.iter().map(|p| p.key.as_str()), "directive")?;
-    let property = |key: &str| d.properties.iter().find(|p| p.key == key);
+    let properties = d.effective_properties();
+    let property = |key: &str| properties.iter().find(|p| p.key == key);
+    let declared_keys = d
+        .properties
+        .iter()
+        .map(|p| p.key.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut claimed = BTreeSet::new();
+    for p in &properties {
+        require(
+            !effective::is_reserved_property(&p.key)
+                && super::canonical_property(&d.key, &p.key) == p.key,
+            "noncanonical property ID",
+        )?;
+        require(
+            claimed.insert(p.key.as_str()),
+            "duplicate effective property",
+        )?;
+        for alias in &p.aliases {
+            require(
+                !effective::is_reserved_property(alias) && claimed.insert(alias.as_str()),
+                "colliding effective property alias",
+            )?;
+            let normalized = super::canonical_property(&d.key, alias);
+            require(
+                normalized == alias || normalized == p.key,
+                "conflicting normalized property alias",
+            )?;
+        }
+        if declared_keys.contains(p.key.as_str())
+            && let Some(general) = effective::shared_kind(&d.key, &p.key)
+        {
+            require(
+                shared_definition_matches(d, p, general),
+                format!("conflicting shared property `{}`", p.key),
+            )?;
+        }
+    }
+    if let Some(positional) = &d.positional {
+        require(
+            property(positional).is_some_and(|p| {
+                p.modes.contains(&BindingMode::Fixed) || p.modes.contains(&BindingMode::Read)
+            }),
+            "invalid positional property",
+        )?;
+    }
+    unique(
+        d.forward_groups.iter().map(|group| group.id.as_str()),
+        "forward group",
+    )?;
+    for group in &d.forward_groups {
+        let style = StyleGroup::named(&group.id).filter(|style| style.id() == group.id);
+        require(
+            style.is_some_and(|style| {
+                group.properties.iter().all(|key| {
+                    property(key).is_some_and(|p| p.forward && style.allows(key, &p.effects))
+                })
+            }),
+            "invalid property or effect in forward group",
+        )?;
+    }
     let part = |id: &str| id == "root" || d.parts.iter().any(|p| p.id == id);
     for p in &d.properties {
         require(
-            valid_kind(&p.kind, d)
+            valid_separate_nullable(&p.kind, d)
                 && !p.modes.is_empty()
-                && p.codec.as_deref().is_none_or(valid_codec)
+                && p.codec
+                    .as_deref()
+                    .is_none_or(|codec| codec_matches(codec, &p.kind))
                 && p.default
                     .as_ref()
                     .is_none_or(|value| valid_default(p, value, d)),
@@ -323,7 +672,12 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
         if let Some(default) = &port.default {
             require(
                 property(default).is_some_and(|other| {
-                    other.key != p.key && other.kind == p.kind && other.nullable == p.nullable
+                    other.key != p.key
+                        && other.kind == p.kind
+                        && other.nullable == p.nullable
+                        && other.codec == p.codec
+                        && other.port.is_none()
+                        && other.modes.contains(&BindingMode::Fixed)
                 }),
                 format!("invalid default property `{default}`"),
             )?;
@@ -341,7 +695,25 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
             require(d.events.iter().any(|event| event.key == *request && matches!(&event.payload, PayloadDescriptor::Value { kind, nullable, codec } if kind == &p.kind && *nullable == p.nullable && codec == &p.codec)), format!("invalid request event `{request}`"))?;
         }
     }
+    require(
+        d.parts
+            .iter()
+            .filter(|part| part.placement == Placement::Root)
+            .count()
+            <= 1,
+        "multiple root part declarations",
+    )?;
     for p in &d.parts {
+        require(
+            p.routes.iter().all(|route| !route.is_empty()),
+            "empty part route ID",
+        )?;
+        require(
+            (p.id != "root" || p.placement == Placement::Root)
+                && (p.placement != Placement::Root
+                    || p.min <= 1 && p.max.is_some_and(|max| max <= 1)),
+            "invalid root part",
+        )?;
         require(
             p.max.is_none_or(|max| max >= p.min),
             "invalid part cardinality",
@@ -359,6 +731,24 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
                 .is_none_or(|key| key != p.id && part(key)),
             "invalid part placement or condition",
         )?;
+        for follow_parent in [true, false] {
+            let mut chain = BTreeSet::new();
+            let mut current = Some(p);
+            while let Some(next) = current {
+                require(
+                    chain.insert(next.id.as_str()),
+                    "part placement or condition cycle",
+                )?;
+                let reference = if follow_parent {
+                    &next.parent
+                } else {
+                    &next.required_when
+                };
+                current = reference
+                    .as_ref()
+                    .and_then(|id| d.parts.iter().find(|candidate| &candidate.id == id));
+            }
+        }
         if let Some(key) = &p.key {
             require(
                 property(key).is_some_and(|p| {
@@ -388,18 +778,47 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
         part(&d.focus.owner) && d.active_descendant.as_deref().is_none_or(part),
         "dangling focus part",
     )?;
+    unique(d.slots.iter().map(|slot| slot.id.as_str()), "slot")?;
+    for slot in &d.slots {
+        unique(
+            slot.exports.iter().map(|export| export.name.as_str()),
+            "slot export",
+        )?;
+        require(
+            match slot.mode {
+                SlotMode::Anchor => slot
+                    .part
+                    .as_deref()
+                    .is_none_or(|id| id != "root" && part(id)),
+                SlotMode::Fragment | SlotMode::Relay => slot.part.is_none(),
+            },
+            "invalid slot part",
+        )?;
+        require(
+            slot.exports.iter().all(|export| {
+                !matches!(export.name.as_str(), "anchor" | "relay" | "handle" | "part")
+                    && valid_separate_nullable(&export.kind, d)
+            }),
+            "invalid slot export",
+        )?;
+    }
     for event in &d.events {
         require(part(&event.owner), "dangling event owner")?;
         if let PayloadDescriptor::Value { kind, codec, .. } = &event.payload {
             require(
-                valid_kind(kind, d) && codec.as_deref().is_none_or(valid_codec),
+                valid_separate_nullable(kind, d)
+                    && codec
+                        .as_deref()
+                        .is_none_or(|codec| codec_matches(codec, kind)),
                 "invalid event payload",
             )?;
         }
     }
     for output in &d.outputs {
         require(
-            part(&output.source) && valid_kind(&output.kind, d),
+            part(&output.source)
+                && valid_kind(&output.kind, d)
+                && (output.usage != OutputUse::PresenceBit || output.kind == "Bool"),
             "invalid output source or type",
         )?;
     }
@@ -409,9 +828,28 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
                 || d.parts.iter().any(|part| {
                     part.id == public.part
                         && part.max == Some(1)
-                        && (public.cardinality == PublicCardinality::Optional || part.min == 1)
+                        && (public.cardinality == PublicCardinality::Optional
+                            || part.min == 1 && part.required_when.is_none())
                 }),
             "invalid public part cardinality",
+        )?;
+        require(
+            public
+                .style_groups
+                .iter()
+                .all(|group| matches!(group.as_str(), "paint" | "typography" | "motion")),
+            "invalid public part style group",
+        )?;
+    }
+    if let Some(reset) = &d.reset_contract {
+        require(
+            !reset.id.is_empty()
+                && reset
+                    .revoke
+                    .iter()
+                    .chain(&reset.restore)
+                    .all(|key| !key.is_empty()),
+            "empty reset contract member",
         )?;
     }
     for adapter in &d.adapters {
@@ -419,13 +857,108 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
             part(&adapter.viewport)
                 && adapter.capacity > 0
                 && !adapter.reset.is_empty()
-                && !adapter.lease.is_empty(),
+                && !adapter.lease.is_empty()
+                && match adapter.dimensions {
+                    1 => {
+                        adapter
+                            .row_type
+                            .as_deref()
+                            .is_some_and(|kind| valid_kind(kind, d))
+                            && adapter.cell_type.is_none()
+                    }
+                    2 => {
+                        adapter
+                            .cell_type
+                            .as_deref()
+                            .is_some_and(|kind| valid_kind(kind, d))
+                            && adapter.row_type.is_none()
+                    }
+                    _ => false,
+                },
             "invalid adapter",
         )?;
+        if !adapter.writable_fields.is_empty() {
+            let row = adapter.row_type.as_ref().or(adapter.cell_type.as_ref());
+            require(
+                d.types
+                    .iter()
+                    .find(|ty| Some(&ty.id) == row)
+                    .is_some_and(|ty| {
+                        adapter.writable_fields.iter().all(|key| {
+                            ty.fields
+                                .iter()
+                                .any(|field| &field.key == key && field.writable)
+                        })
+                    }),
+                "invalid writable adapter field",
+            )?;
+        }
+    }
+    unique(
+        d.types
+            .iter()
+            .map(|ty| ty.id.as_str())
+            .chain(d.variants.iter().map(|variant| variant.id.as_str())),
+        "linked type",
+    )?;
+    for variant in &d.variants {
+        require(
+            !builtin_kind(&variant.id) && !variant.cases.is_empty(),
+            "invalid variant ID or empty cases",
+        )?;
+        unique(
+            variant.cases.iter().map(|case| case.name.as_str()),
+            "variant case",
+        )?;
+        match variant.kind {
+            VariantKind::Enum => require(
+                variant.tag_field.is_none()
+                    && variant.cases.iter().all(|case| {
+                        case.payload
+                            .as_deref()
+                            .is_none_or(|kind| valid_kind(kind, d))
+                    }),
+                "invalid enum contract",
+            )?,
+            VariantKind::Tagged => {
+                let tag = variant
+                    .tag_field
+                    .as_deref()
+                    .filter(|tag| !tag.is_empty())
+                    .ok_or_else(|| {
+                        DescriptorError("tagged type requires a discriminant field".into())
+                    })?;
+                let mut records = BTreeSet::new();
+                for case in &variant.cases {
+                    let record = case
+                        .payload
+                        .as_deref()
+                        .and_then(|kind| d.types.iter().find(|ty| ty.id == kind));
+                    require(
+                        record.is_some_and(|record| {
+                            records.insert(&record.id)
+                                && record.fields.iter().any(|field| {
+                                    field.key == tag
+                                        && field.kind == "String"
+                                        && field.required
+                                        && !field.nullable
+                                        && !field.writable
+                                })
+                        }),
+                        "invalid tagged record discriminant or case schema",
+                    )?;
+                }
+            }
+        }
     }
     for ty in &d.types {
         require(
-            valid_codec(&ty.codec) && ty.fields.iter().all(|field| valid_kind(&field.kind, d)),
+            !builtin_kind(&ty.id)
+                && (ty.codec == "record" || valid_codec(&ty.codec))
+                && ty
+                    .fields
+                    .iter()
+                    .all(|field| valid_separate_nullable(&field.kind, d)),
             "invalid record codec or field type",
         )?;
         unique(
@@ -433,6 +966,9 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
             "record field",
         )?;
     }
+    crate::lowering::types::validate_descriptor_types(d)
+        .map_err(|error| DescriptorError(error.message))?;
+    validate_uniforms(&d.material_uniforms)?;
     for asset in &d.assets {
         require(
             valid_codec(&asset.codec) && valid_capabilities(&asset.capabilities),
@@ -448,21 +984,170 @@ pub fn validate_descriptor(descriptor: &TagDescriptor) -> Result<(), DescriptorE
     Ok(())
 }
 
+fn shared_definition_matches(d: &TagDescriptor, p: &PropertyDescriptor, common: PropType) -> bool {
+    let kind_matches = p.kind == property_kind(common)
+        || match (p.key.as_str(), &d.key[..]) {
+            ("value", _) if p.port.is_some() => true,
+            ("item-key", _) => p.kind == "RowKey",
+            ("id", "render-slot" | "render_slot") => p.kind == "Int",
+            ("placement-inset" | "backdrop-blur", "command_palette") => p.kind == "Length",
+            _ => false,
+        };
+    let baseline = effective::property_effects(&d.key, &p.key).0;
+    kind_matches
+        && (baseline == [PropertyEffect::Control]
+            || baseline.iter().all(|effect| p.effects.contains(effect)))
+}
+
+fn validate_uniforms(uniforms: &[UniformDescriptor]) -> Result<(), DescriptorError> {
+    unique(
+        uniforms.iter().map(|uniform| uniform.name.as_str()),
+        "uniform",
+    )?;
+    let mut occupied = 0_u64;
+    for uniform in uniforms {
+        let (alignment, size) = match uniform.kind {
+            UniformType::Float | UniformType::U32 => (4, 4),
+            UniformType::Vec2 => (8, 8),
+            UniformType::Vec3 => (16, 12),
+            UniformType::Vec4 => (16, 16),
+        };
+        require(
+            uniform.offset.is_multiple_of(alignment) && uniform.offset <= 64 - size,
+            "invalid material uniform layout",
+        )?;
+        let mask = ((1_u64 << size) - 1) << uniform.offset;
+        require(occupied & mask == 0, "overlapping material uniforms")?;
+        occupied |= mask;
+        require(
+            uniform.semantic.is_none() || uniform.kind == UniformType::Vec4,
+            "linear-rgba requires vec4",
+        )?;
+        require(uniform.default.as_ref().is_none_or(|value| {
+            value.is_jcs_exact() && match uniform.kind {
+                UniformType::Float => finite_f32(value),
+                UniformType::Vec2 => finite_vector(value, 2),
+                UniformType::Vec3 => finite_vector(value, 3),
+                UniformType::Vec4 => finite_vector(value, 4),
+                UniformType::U32 => matches!(value, WireValue::Number(number) if number.signed().is_some_and(|value| u32::try_from(value).is_ok())),
+            }
+        }), "invalid material uniform default")?;
+    }
+    Ok(())
+}
+
+impl AdapterDescriptor {
+    /// Checks a candidate two-axis reservation, including both frozen bands.
+    pub fn admit_axes(&self, rows: u32, cols: u32, frozen_rows: u32, frozen_cols: u32) -> bool {
+        self.dimensions == 2
+            && rows > 0
+            && cols > 0
+            && frozen_rows <= rows
+            && frozen_cols <= cols
+            && rows
+                .checked_mul(cols)
+                .is_some_and(|cells| cells <= self.capacity)
+    }
+}
+
 impl TagDescriptor {
     pub fn from_json(source: &str) -> Result<Self, DescriptorError> {
-        let descriptor = super::canonical_json::from_str(source)
-            .map_err(|error| DescriptorError(error.to_string()))?;
+        Self::from_json_value(json::parse_descriptor_json(source).map_err(json_error)?)
+    }
+
+    fn from_json_value(value: json::JsonValue) -> Result<Self, DescriptorError> {
+        let mut descriptor = Self::deserialize(value.clone()).map_err(json_error)?;
         validate_descriptor(&descriptor)?;
+        let canonical = json::try_to_string(&value).map_err(json_error)?;
+        let decoded =
+            Self::deserialize(json::parse_descriptor_json(&canonical).map_err(json_error)?)
+                .map_err(json_error)?;
+        validate_descriptor(&decoded)?;
+        require(
+            descriptor == decoded,
+            "typed descriptor changes under JCS canonicalization",
+        )?;
+        let projection = json::to_string(&descriptor);
+        if canonical != projection {
+            descriptor.canonical_input = CanonicalInput(Some((canonical, projection)));
+        }
         Ok(descriptor)
     }
+
     /// Canonical UTF-8 JSON with object keys sorted by UTF-16 code units.
     pub fn canonical_json(&self) -> String {
-        super::canonical_json::to_string(self)
+        let current = json::to_string(self);
+        match &self.canonical_input.0 {
+            Some((original, projection)) if projection == &current => original.clone(),
+            _ => current,
+        }
     }
 
     pub fn digest(&self) -> String {
         super::sha256::digest(self.canonical_json().as_bytes())
     }
+
+    /// Resolves property aliases against the merged common and tag-local slots.
+    pub fn effective_property(&self, name: &str) -> Option<Cow<'_, PropertyDescriptor>> {
+        if effective::is_reserved_property(name) {
+            return None;
+        }
+        let canonical = super::canonical_property(&self.key, name);
+        self.properties
+            .iter()
+            .find(|property| property.key == canonical || property.aliases.contains(name))
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                effective::common_properties(&self.key)
+                    .find(|property| property.name == canonical)
+                    .map(|property| Cow::Owned(project_property(&self.key, property)))
+            })
+    }
+
+    pub fn effective_properties(&self) -> Vec<Cow<'_, PropertyDescriptor>> {
+        let keys = self
+            .properties
+            .iter()
+            .map(|property| property.key.as_str())
+            .collect::<BTreeSet<_>>();
+        self.properties
+            .iter()
+            .map(Cow::Borrowed)
+            .chain(
+                effective::common_properties(&self.key)
+                    .filter(|property| !keys.contains(property.name))
+                    .map(|property| Cow::Owned(project_property(&self.key, property))),
+            )
+            .collect()
+    }
+
+    pub fn allows_forward(&self, name: &str, group: StyleGroup, mode: BindingMode) -> bool {
+        self.effective_property(name).is_some_and(|property| {
+            property.forward
+                && property.modes.contains(&mode)
+                && group.allows(&property.key, &property.effects)
+                && self
+                    .forward_groups
+                    .iter()
+                    .any(|grant| grant.id == group.id() && grant.properties.contains(&property.key))
+        })
+    }
+
+    pub fn part(&self, id: &str) -> Option<&PartDescriptor> {
+        self.parts.iter().find(|part| part.id == id)
+    }
+
+    pub fn value_output(&self, name: &str) -> Option<&OutputDescriptor> {
+        self.outputs.iter().find(|output| {
+            output.key == name
+                && output.usage == OutputUse::Value
+                && output.visibility == OutputVisibility::Public
+        })
+    }
+}
+
+fn json_error(error: json::Error) -> DescriptorError {
+    DescriptorError(error.to_string())
 }
 
 /// Validated registrations and their immutable authoring digests.
@@ -489,7 +1174,18 @@ impl<'de> Deserialize<'de> for DescriptorCatalog {
 
 impl DescriptorCatalog {
     pub fn from_json(source: &str) -> Result<Self, DescriptorError> {
-        super::canonical_json::from_str(source).map_err(|error| DescriptorError(error.to_string()))
+        let json::JsonValue::Array(values) =
+            json::parse_descriptor_json(source).map_err(json_error)?
+        else {
+            return Err(DescriptorError(
+                "descriptor catalog must be a JSON array".into(),
+            ));
+        };
+        let mut catalog = Self::default();
+        for value in values {
+            catalog.register(TagDescriptor::from_json_value(value)?)?;
+        }
+        Ok(catalog)
     }
     pub fn register(&mut self, descriptor: TagDescriptor) -> Result<(), DescriptorError> {
         validate_descriptor(&descriptor)?;
@@ -527,18 +1223,15 @@ impl DescriptorCatalog {
             "runtime part contract mismatch",
         )?;
         require(
-            actual.ports.len() == projected.ports.len()
-                && actual
-                    .ports
-                    .iter()
-                    .zip(&projected.ports)
-                    .all(|(actual, projected)| {
-                        actual.property == projected.property
-                            && actual.default == projected.default
-                            && actual.request == projected.request
-                            && actual.phase == projected.phase
-                            && actual.commit == projected.commit
-                    }),
+            projected.ports.iter().all(|projected| {
+                actual.ports.iter().any(|actual| {
+                    actual.property == projected.property
+                        && actual.default == projected.default
+                        && actual.request == projected.request
+                        && actual.phase == projected.phase
+                        && actual.commit == projected.commit
+                })
+            }),
             "runtime port contract mismatch",
         )?;
         for port in &actual.ports {
@@ -548,15 +1241,38 @@ impl DescriptorCatalog {
                     .iter()
                     .position(|prop| prop.key == port.property)
             };
-            let compatible = property(&actual).zip(property(&projected)).is_some_and(
-                |(actual_id, projected_id)| {
-                    let actual = &actual.properties[actual_id];
-                    let projected = &projected.properties[projected_id];
-                    actual.kind == projected.kind
-                        && actual.nullable == projected.nullable
-                        && actual.modes == projected.modes
-                },
-            );
+            let compatible = property(&actual)
+                .zip(property(&projected))
+                .is_some_and(|(a, p)| {
+                    let authored = &actual.properties[a];
+                    let runtime = &projected.properties[p];
+                    if runtime.port.is_some() {
+                        return authored.kind == runtime.kind
+                            && authored.nullable == runtime.nullable
+                            && authored.modes == runtime.modes;
+                    }
+                    // A descriptor can expose an ordinary runtime property as a read-only input.
+                    let wire_kind =
+                        if authored.kind.starts_with("Action<") || authored.kind == "Action" {
+                            "String"
+                        } else if actual
+                            .types
+                            .iter()
+                            .any(|ty| ty.id == authored.kind && ty.codec == "record")
+                        {
+                            "Object"
+                        } else {
+                            &authored.kind
+                        };
+                    port.phase == PortPhase::Value
+                        && port.default.is_none()
+                        && port.request.is_none()
+                        && port.commit.is_empty()
+                        && !authored.modes.contains(&BindingMode::Write)
+                        && authored.modes.is_subset(&runtime.modes)
+                        && (!authored.nullable || runtime.nullable)
+                        && (runtime.kind == wire_kind || runtime.kind == "Value")
+                });
             require(compatible, "runtime port property contract mismatch")?;
         }
         self.validate_behavior(package, registration.tag, &actual.digest())
@@ -576,39 +1292,77 @@ impl DescriptorCatalog {
 }
 
 fn property_kind(kind: PropType) -> String {
+    use crate::ValueKind;
     match kind {
-        PropType::Value(crate::ValueKind::Str) => "String".into(),
+        PropType::Any => "Value".into(),
+        PropType::Scalar | PropType::Value(ValueKind::F64) => "Number".into(),
+        PropType::Value(ValueKind::I64) => "Int".into(),
+        PropType::Value(ValueKind::U64) => "u64".into(),
+        PropType::Value(ValueKind::List) => "List<Value?>".into(),
+        PropType::Value(ValueKind::Str) | PropType::Text | PropType::Enum(_) => "String".into(),
         PropType::Value(kind) => format!("{kind:?}"),
-        PropType::Text => "String".into(),
-        PropType::Enum(_) => "String".into(),
         kind => format!("{kind:?}"),
     }
 }
 
+fn project_property(tag: &str, prop: PropSpec) -> PropertyDescriptor {
+    let (effects, groups) = effective::property_effects(tag, prop.name);
+    let nullable = matches!(prop.kind, PropType::Any);
+    let mut kind = property_kind(prop.kind);
+    let mut codec = None;
+    if let Some(source_type) = effective::lowering_type(tag, prop.name) {
+        kind = source_type.into();
+        if source_type == "Length" {
+            codec = Some("logical-px".into());
+        }
+    }
+    PropertyDescriptor {
+        key: prop.name.into(),
+        kind,
+        nullable,
+        modes: [BindingMode::Fixed, BindingMode::Read].into(),
+        forward: !groups.is_empty(),
+        port: None,
+        aliases: super::property_aliases(tag, prop.name)
+            .map(str::to_owned)
+            .collect(),
+        codec,
+        required: prop.required,
+        default: None,
+        effects: effects.iter().copied().collect(),
+    }
+}
+
 impl TagSpec {
-    /// Projects the static authoring portion of a host registration into owned data.
+    /// Projects the effective authoring contract from a host registration.
     pub fn descriptor(&self, package: &str, contract: u32, behavior: &str) -> TagDescriptor {
-        let mut properties: Vec<_> = self
+        let mut properties = self
             .properties()
-            .map(|p| PropertyDescriptor {
-                key: p.name.into(),
-                kind: property_kind(p.kind),
-                nullable: matches!(p.kind, PropType::Any),
-                modes: [BindingMode::Fixed, BindingMode::Read].into(),
-                forward: false,
-                port: None,
-                aliases: super::property_aliases(self.tag, p.name)
-                    .map(str::to_owned)
-                    .collect(),
-                codec: None,
-                required: p.required,
-                default: None,
-                effects: BTreeSet::new(),
-            })
-            .collect();
+            .filter(|p| !effective::is_reserved_property(p.name))
+            .map(|p| project_property(self.tag, p))
+            .collect::<Vec<_>>();
+        let locals = properties
+            .iter()
+            .map(|p| p.key.clone())
+            .collect::<BTreeSet<_>>();
+        properties.extend(
+            effective::common_properties(self.tag)
+                .filter(|p| !locals.contains(p.name))
+                .map(|p| project_property(self.tag, p)),
+        );
+        for name in ["hold-duration", "delay"] {
+            if effective::lowering_type(self.tag, name).is_some() && !locals.contains(name) {
+                properties.push(project_property(
+                    self.tag,
+                    PropSpec::new(name, PropType::Scalar),
+                ));
+            }
+        }
         let metadata = self.control_metadata();
-        if !metadata.keyed_parts.is_empty() && !properties.iter().any(|p| p.key == "item-key") {
-            properties.push(PropertyDescriptor {
+        if !metadata.keyed_parts.is_empty()
+            && let Some(index) = properties.iter().position(|p| p.key == "item-key")
+        {
+            properties[index] = PropertyDescriptor {
                 key: "item-key".into(),
                 kind: "RowKey".into(),
                 nullable: false,
@@ -619,8 +1373,8 @@ impl TagSpec {
                 codec: None,
                 required: false,
                 default: None,
-                effects: BTreeSet::new(),
-            });
+                effects: [PropertyEffect::Identity].into(),
+            };
         }
         let mut events: Vec<_> = self
             .ports()
@@ -632,16 +1386,40 @@ impl TagSpec {
                 payload: self.event_payload_kind(p.name).map_or(
                     PayloadDescriptor::None {},
                     |kind| PayloadDescriptor::Value {
-                        kind: kind.into(),
-                        nullable: false,
+                        kind: kind.strip_suffix('?').unwrap_or(kind).into(),
+                        nullable: kind.ends_with('?'),
                         codec: None,
                     },
                 ),
             })
             .collect();
+        for &(name, kind) in self.value_events() {
+            if events.iter().all(|event| event.key != name) {
+                events.push(EventDescriptor {
+                    key: name.into(),
+                    owner: "root".into(),
+                    payload: PayloadDescriptor::Value {
+                        kind: kind.strip_suffix('?').unwrap_or(kind).into(),
+                        nullable: kind.ends_with('?'),
+                        codec: None,
+                    },
+                });
+            }
+        }
+        // Core text editors settle writes in the mount and have no controller registration.
+        let text_value_port = (package == "fret-data"
+            && matches!(
+                self.tag,
+                "text_input" | "text-input" | "text_area" | "text-area"
+            ))
+        .then_some(super::ControlPortSpec {
+            default_prop: None,
+            ..super::ControlPortSpec::value(PortKind::String)
+        });
         let ports = self
             .ports()
             .iter()
+            .chain(text_value_port.iter())
             .filter(|p| p.kind != PortKind::Action)
             .filter_map(|port| {
                 let property = properties.iter_mut().find(|p| p.key == port.name)?;
@@ -670,13 +1448,21 @@ impl TagSpec {
                     default: port.default_prop.map(str::to_owned),
                     request: port.request_action.map(str::to_owned),
                     phase: port.phase,
-                    commit: self.port_commit_policies(port.name).map_or_else(
-                        || {
-                            port.request_action
-                                .map_or_else(Vec::new, |_| vec![CommitPolicy::Change])
-                        },
-                        <[CommitPolicy]>::to_vec,
-                    ),
+                    commit: if text_value_port.as_ref() == Some(port) {
+                        vec![
+                            CommitPolicy::Change,
+                            CommitPolicy::Blur,
+                            CommitPolicy::Enter,
+                        ]
+                    } else {
+                        self.port_commit_policies(port.name).map_or_else(
+                            || {
+                                port.request_action
+                                    .map_or_else(Vec::new, |_| vec![CommitPolicy::Change])
+                            },
+                            <[CommitPolicy]>::to_vec,
+                        )
+                    },
                 })
             })
             .collect();
@@ -685,6 +1471,22 @@ impl TagSpec {
             .iter()
             .map(|part| PartDescriptor {
                 id: part.name.into(),
+                role: if package == "fret-base"
+                    && part.name == "trigger"
+                    && matches!(self.tag, "tooltip" | "hover_card" | "popover")
+                {
+                    PartRole::Decorator
+                } else {
+                    PartRole::Primary
+                },
+                routes: if package == "fret-base"
+                    && part.name == "trigger"
+                    && matches!(self.tag, "base_button" | "hold_button" | "popover")
+                {
+                    ["context".into()].into()
+                } else {
+                    BTreeSet::new()
+                },
                 placement: match part.placement {
                     PartPlacement::DirectChild => Placement::Child,
                     PartPlacement::Descendant => Placement::Descendant,
@@ -718,6 +1520,57 @@ impl TagSpec {
                     .or_insert(projection.part.map_or("root", |part| part.0));
             }
         }
+        let mut outputs = outputs
+            .into_iter()
+            .map(|(key, source)| {
+                (
+                    key.to_owned(),
+                    OutputDescriptor {
+                        key: key.into(),
+                        source: source.into(),
+                        owner: OutputOwner::Controller,
+                        kind: "Any".into(),
+                        visibility: OutputVisibility::Public,
+                        usage: OutputUse::Attribute,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        for port in self
+            .ports()
+            .iter()
+            .filter(|port| port.kind != PortKind::Action)
+        {
+            if let Some(property) = properties.iter().find(|p| p.key == port.name) {
+                let key = property.key.clone();
+                outputs.insert(
+                    key.clone(),
+                    OutputDescriptor {
+                        key,
+                        source: "root".into(),
+                        owner: OutputOwner::Controller,
+                        kind: if property.nullable {
+                            format!("{}?", property.kind)
+                        } else {
+                            property.kind.clone()
+                        },
+                        visibility: OutputVisibility::Public,
+                        usage: OutputUse::Value,
+                    },
+                );
+            }
+        }
+        let forward_groups = StyleGroup::ALL
+            .into_iter()
+            .map(|group| GroupDescriptor {
+                id: group.id().into(),
+                properties: properties
+                    .iter()
+                    .filter(|p| p.forward && group.allows(&p.key, &p.effects))
+                    .map(|p| p.key.clone())
+                    .collect(),
+            })
+            .collect();
         TagDescriptor {
             schema: DESCRIPTOR_SCHEMA,
             package: package.into(),
@@ -726,20 +1579,14 @@ impl TagSpec {
             behavior: behavior.into(),
             capabilities: BTreeSet::new(),
             properties,
+            positional: effective::builtin_positional(self.tag).map(str::to_owned),
+            forward_groups,
+            variants: Vec::new(),
+            slots: Vec::new(),
             ports,
             parts,
             events,
-            outputs: outputs
-                .into_iter()
-                .map(|(key, source)| OutputDescriptor {
-                    key: key.into(),
-                    source: source.into(),
-                    owner: OutputOwner::Controller,
-                    kind: "Any".into(),
-                    visibility: OutputVisibility::Public,
-                    usage: OutputUse::Attribute,
-                })
-                .collect(),
+            outputs: outputs.into_values().collect(),
             focus: FocusDescriptor {
                 owner: metadata.focus_owner.map_or("root", |part| part.0).into(),
                 parked_input: metadata.parked_input_keepalive,
@@ -747,9 +1594,12 @@ impl TagSpec {
             active_descendant: metadata.active_descendant_target.map(|part| part.0.into()),
             public_parts: Vec::new(),
             adapters: Vec::new(),
-            types: Vec::new(),
+            reset_contract: None,
+            material_uniforms: Vec::new(),
+            types: self.record_types(),
             assets: Vec::new(),
             directives: Vec::new(),
+            canonical_input: CanonicalInput::default(),
         }
     }
 }

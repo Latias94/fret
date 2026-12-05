@@ -361,6 +361,15 @@ records! {
         affinity: [Affinity; 2], preferred_x: Option<f32>,
         composition: Option<Composition>, published: bool, viewport: EditViewport,
         history: history::EditHistory, pending_ime_commit: bool,
+        content_revision: u64, secret_baseline: Option<SecretBaseline>,
+    }
+}
+
+struct SecretBaseline(SmolStr);
+
+impl std::fmt::Debug for SecretBaseline {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<secret baseline>")
     }
 }
 

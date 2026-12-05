@@ -1,12 +1,26 @@
-extern "receiver.band" string
+@fret(1)
 
+extern receiver_band: String = "receiver.band"
 export template RecordCabinet {
-    param caption: string = "Signal log"
-    provide "cabinet.band" "{receiver.band}" writable=#true
-
-    box id=cabinet width=320 height=260 padding=16 gap=8 flex-direction=column bg="#202a37" {
-        text id=ledger-title text="{caption}" height=24
-        text "Archived receiver results" id=ledger-hint height=20
-        slot instruments label_ref="#ledger-title" hint_ref="#ledger-hint"
+    param caption: String = "Signal log"
+    provide "cabinet.band" <=> receiver_band
+    box &cabinet {
+        width: 320px
+        height: 260px
+        padding: 16px
+        gap: 8px
+        flex-direction: "column"
+        bg: #202a37
+        text &ledger_title {
+            key: "ledger_title"
+            value: caption
+            height: 24px
+        }
+        text &ledger_hint {
+            key: "ledger_hint"
+            value: "Archived receiver results"
+            height: 20px
+        }
+        slot instruments(label_ref: &ledger_title, hint_ref: &ledger_hint)
     }
 }

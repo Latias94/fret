@@ -493,15 +493,15 @@ fn package_mounts_remap_cached_uris_and_watch_external_roots() {
         let _ = send.send(());
     })
     .unwrap();
-    let uri = "@pkg/fragment.fret";
+    let uri = "@pkg/main/fragment.fret";
     assert!(matches!(assets.fetch(uri), AssetStatus::NotFound));
     let rev = assets.revision(uri).unwrap();
     fs::write(external.join("fragment.fret"), b"first").unwrap();
     fs::write(other.join("fragment.fret"), b"second").unwrap();
     assert!(assets.mount_package("@pkg/extra/deep", &external).is_err());
     assert!(assets.mount_package("pkg", &external).is_err());
-    assets.mount_package("@pkg", &external).unwrap();
-    assert!(assets.mount_package("@pkg/extra", &external).is_err());
+    assets.mount_package("@pkg/main", &external).unwrap();
+    assert!(assets.mount_package("@pkg/main/extra", &external).is_err());
     wait_for_change(&mut assets, &wake, uri);
     assert_eq!(ready(&mut assets, uri, b"first"), rev + 1);
     assert!(matches!(
@@ -509,39 +509,43 @@ fn package_mounts_remap_cached_uris_and_watch_external_roots() {
         AssetStatus::NotFound
     ));
 
-    assets.mount_package("@pkg", &other).unwrap();
+    assets.mount_package("@pkg/main", &other).unwrap();
     wait_for_change(&mut assets, &wake, uri);
     assert_eq!(ready(&mut assets, uri, b"second"), rev + 2);
-    assert!(assets.mount_package("@pkg", other.join("missing")).is_err());
+    assert!(
+        assets
+            .mount_package("@pkg/main", other.join("missing"))
+            .is_err()
+    );
     fs::write(other.join("fragment.fret"), b"changed").unwrap();
     wait_for_change(&mut assets, &wake, uri);
     assert_eq!(ready(&mut assets, uri, b"changed"), rev + 3);
 }
 
 #[test]
-fn scoped_mount_invalidates_a_cached_legacy_interpretation() {
+fn scoped_mount_refreshes_a_cached_package_uri() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("assets");
-    let legacy = root.join("@org/pkg");
+    let original = root.join("@org/pkg");
     let mounted = dir.path().join("mounted");
-    fs::create_dir_all(&legacy).unwrap();
+    fs::create_dir_all(&original).unwrap();
     fs::create_dir(&mounted).unwrap();
-    fs::write(legacy.join("source.fret"), b"legacy").unwrap();
+    fs::write(original.join("source.fret"), b"original").unwrap();
     fs::write(mounted.join("source.fret"), b"mounted").unwrap();
     let (mut assets, _) = injected(&root);
     let name = "@org/pkg/source.fret";
-    let legacy_uri = assets.package_roots().resolve(name).unwrap();
-    let previous = ready(&mut assets, name, b"legacy");
+    let original_uri = assets.package_roots().resolve(name).unwrap();
+    let previous = ready(&mut assets, name, b"original");
 
     assets.mount_package("@org/pkg", &mounted).unwrap();
     assert!(matches!(
         assets.mount_package("@org", &root),
-        Err(FsAssetError::Package(PackageRootError::Overlap { .. }))
+        Err(FsAssetError::Package(PackageRootError::Invalid { .. }))
     ));
     let uri = assets.package_roots().resolve(name).unwrap();
     assert_eq!(uri.package_id(), Some("@org/pkg"));
     assert_eq!(uri.rel_path(), "source.fret");
-    assert_eq!(assets.poll_changes().changed, [legacy_uri]);
+    assert_eq!(assets.poll_changes().changed, [original_uri]);
     assert!(ready(&mut assets, name, b"mounted") > previous);
     assert!(assets.evict(&uri));
     assert_eq!(assets.revision(name), None);
@@ -563,11 +567,13 @@ fn scoped_fs_overlay_reloads_a_sandboxed_import_with_injected_events() {
     let entry = "@org/pkg/parts/panel.fret";
     let denied = "@org/pkg/secret.fret";
     let path = mounted.join("parts/panel.fret");
-    let initial = br#"tokens { title "before"; }"#;
-    let replacement = br#"tokens { title "after"; }"#;
+    let initial = br#"@fret(1)
+@tokens { title: "before" }"#;
+    let replacement = br#"@fret(1)
+@tokens { title: "after" }"#;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, initial).unwrap();
-    fs::write(mounted.join("secret.fret"), b"template Secret {}").unwrap();
+    fs::write(mounted.join("secret.fret"), b"@fret(1)\ntemplate Secret {}").unwrap();
 
     let (mut overlay, send) = injected(dir.path());
     overlay.mount_package("@org/pkg", &mounted).unwrap();
@@ -577,15 +583,19 @@ fn scoped_fs_overlay_reloads_a_sandboxed_import_with_injected_events() {
         .insert(
             root.as_str(),
             AssetBytes::Static(
-                br#"import "@org/pkg/parts/panel.fret"
-template Main { text id=label value="{$title}"; }"#,
+                br#"@fret(1)
+import "@org/pkg/parts/panel.fret"
+template Main { text &label { value: $(title) } }"#,
             ),
         )
         .unwrap();
     memory
         .insert(
             entry,
-            AssetBytes::Static(br#"tokens { title "fallback"; }"#),
+            AssetBytes::Static(
+                br#"@fret(1)
+@tokens { title: "fallback" }"#,
+            ),
         )
         .unwrap();
     let mut assets = CompositeAssetProvider::new(overlay, memory).unwrap();
@@ -614,8 +624,9 @@ template Main { text id=label value="{$title}"; }"#,
     };
     fs::write(
         &path,
-        br#"import "../secret.fret"
-tokens { title "denied"; }"#,
+        br#"@fret(1)
+import "../secret.fret"
+@tokens { title: "denied" }"#,
     )
     .unwrap();
     report_save();

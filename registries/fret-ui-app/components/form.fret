@@ -1,28 +1,42 @@
+@fret(1)
+
 import "button.fret"
-
-layer "reset" "base" "components" "overrides"
-
-layer "components" {
-    style ".app-form" { min-width 0; flex-direction column; gap $space.md; }
-    style ".app-form-submit" { align-self start; }
+style (.app-form) {
+    min-width: 0px
+    flex-direction: "column"
+    gap: $(space.md)
 }
-
 // The submit slot projects one control. Other actions can go in the default slot.
 export template Form {
-    param label ""
-    param labelled_by #null
-    param on_submit #null
-    param submit_label "Submit"
-    param disabled #false
-
-    form id=form part=root class=app-form aria-label="{label}" labelled-by="{labelled_by}" on-submit="{on_submit}" disabled="{disabled}" ...rest {
-        if "{has_slot('label')}" id=has-label {
-            slot label id=slot-label merge-props=#true part=label
+    param label: String = ""
+    param labelled_by: String? = null
+    param show_submit: Bool = false
+    event submit()
+    param submit_label: String = "Submit"
+    param disabled: Bool = false
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    form &form export @part(root) ...root {
+        key: "form"
+        class: "app-form"
+        aria-label: label
+        labelled-by: labelled_by
+        on submit => emit self::submit()
+        disabled: disabled
+        if (has_slot("label")) {
+            box &label_anchor_1 @part(label) {
+                slot label
+            }
         }
-        slot default id=slot-fields
-        if "{has_slot('submit') || on_submit != null}" id=has-submit {
-            slot submit id=slot-submit merge-props=#true part=trigger class=app-form-submit {
-                use Button id=form-submit part=trigger class=app-form-submit label="{submit_label}" variant=solid
+        slot default
+        if (has_slot("submit")) {
+            box &submit_anchor @part(trigger) {
+                slot submit
+            }
+        } else if (show_submit) {
+            button &form_submit @part(trigger) {
+                class: "app-button app-button-text"
+                align-self: "stretch"
+                label: submit_label
             }
         }
     }

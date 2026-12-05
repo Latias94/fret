@@ -1,24 +1,38 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
-mod diagnostics;
-mod docs;
-mod format;
+pub mod catalog;
+mod compiler_diagnostics;
+pub mod diagnostics;
+pub mod docs;
+pub mod format;
 mod lint;
-pub mod native;
 mod overlay;
+mod parts;
 pub mod patch;
+mod project_docs;
 pub mod registry_lock;
 mod schema;
 pub mod semantic;
 mod source;
 pub mod stories;
 
-pub use diagnostics::{Diagnostic, Severity, apply_fixes, check_blueprint, check_error};
-pub use docs::{SEMANTIC_TOKENS, symbol_docs};
-pub use format::{FormatError, format_source};
+pub use catalog::{
+    load_descriptor_catalog_json, merge_descriptor_catalogs, standard_descriptor_catalog,
+};
+pub use diagnostics::{
+    Diagnostic, Severity, SourceDiagnostic, apply_fixes, check_blueprint, check_error,
+    projection_diagnostics, source_diagnostics,
+};
+pub use docs::{minimal_skin, symbol_docs};
+pub use format::{FormatError, format_edits, format_source};
 pub use overlay::SourceOverlay;
+pub use patch::{plan_patch, plan_patch_checked, validate_patch_compile};
+pub use project_docs::{SEMANTIC_TOKENS, project_symbol_docs};
 pub use schema::ProjectSchema;
+pub use semantic::{
+    DocumentIndex, complete, hover, hover_projection, plan_rename, plan_rename_with_catalog,
+};
 pub use source::{ByteSpan, EditError, Position, Source, TextEdit, sha256};
 
 /// Control tags and extension tags shared by Fret's authoring tools.
@@ -29,7 +43,7 @@ pub fn standard_tags() -> Vec<fret_data::patch::CustomTagSpec> {
         .chain([
             fret_table::DATA_TABLE_TAG,
             fret_grid::DATA_GRID_TAG,
-            fret_inspector::InspectorParts::TAG_SPEC,
+            fret_inspector::ModelInspectorParts::TAG_SPEC,
             fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
             fret_inspector::asset::ASSET_PICKER_TAG,
         ])

@@ -14,23 +14,45 @@ use fret_test::{Finder, FretTester};
 use super::{mount_registry_fixture, token};
 
 const SELECT: &str = r#"
+@fret(1)
+
 import "themes/light.fret"
 import "components/select.fret"
+extern chosen: RowKey?
+extern readonly presets: List<ChoiceItem>
 template Main {
-    box width=200 flex-direction=column {
-        tokens { space.xs 5; space.sm 13; space.lg 21; }
-        use Select label="Quality" items="{presets}" value="{chosen}" max_popup_height=112
-        button id=after width=80 height=24 label="After"
+    box {
+        width: 200px
+        flex-direction: "column"
+        @tokens {
+            space.xs: 5
+            space.sm: 13
+            space.lg: 21
+        }
+        Select(label: "Quality", options: presets, value <=> chosen, max_popup_height: 112)
+        button &after {
+            key: "after"
+            width: 80px
+            height: 24px
+            label: "After"
+        }
     }
 }
 "#;
 
 const COMBOBOX: &str = r#"
+@fret(1)
+
 import "themes/light.fret"
 import "components/combobox.fret"
+import "components/select.fret"
+extern chosen: RowKey?
+extern readonly presets: List<ChoiceItem>
 template Main {
-    box width=200 flex-direction=column {
-        use Combobox label="Quality" items="{presets}" value="{chosen}"
+    box {
+        width: 200px
+        flex-direction: "column"
+        Combobox(label: "Quality", items: presets, value <=> chosen)
     }
 }
 "#;
@@ -143,10 +165,10 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
             ],
         );
         let mut ui = mount(SELECT, store);
-        let trigger = keyed(&ui, "select-trigger");
-        let caption = keyed(&ui, "select-value");
-        let popup = keyed(&ui, "select-options");
-        let viewport = keyed(&ui, "scroll-area-viewport");
+        let trigger = keyed(&ui, "select_trigger");
+        let caption = keyed(&ui, "select_value");
+        let popup = keyed(&ui, "select_options");
+        let viewport = keyed(&ui, "scroll_area_viewport");
         assert!(ui.tree.set_focus_in(ui.root(), trigger));
         open_select(&mut ui);
         let balanced = option(&ui, "Balanced");
@@ -185,14 +207,14 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
                 .contains(SemanticsFlags::DISABLED)
         );
         let draft = option(&ui, "Draft");
-        let ring = |ui: &FretTester, node| {
-            ui.tree
-                .style(node)
-                .unwrap()
-                .decoration
-                .filter(|d| d.ring_width > 0.0)
+        let focus_shadow = |ui: &FretTester, node| {
+            ui.tree.style(node).unwrap().decoration.and_then(|d| {
+                d.shadows
+                    .into_iter()
+                    .find(|shadow| shadow.inset && shadow.spread == 2.0)
+            })
         };
-        assert!(ring(&ui, draft).is_none());
+        assert!(focus_shadow(&ui, draft).is_none());
         key(
             &mut ui,
             KeyCode::Arrow(NavDirection::Down),
@@ -204,7 +226,7 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
         );
         ui.pump(Duration::ZERO).unwrap();
         assert_eq!(
-            ring(&ui, draft).unwrap().ring_color,
+            focus_shadow(&ui, draft).unwrap().color,
             token(&ui, "$border.focus")
         );
         key(
@@ -218,9 +240,9 @@ fn select_aligns_labels_with_custom_density_and_skips_unavailable_options() {
             Some(high)
         );
         ui.pump(Duration::ZERO).unwrap();
-        assert!(ring(&ui, draft).is_none());
+        assert!(focus_shadow(&ui, draft).is_none());
         assert_eq!(
-            ring(&ui, high).unwrap().ring_color,
+            focus_shadow(&ui, high).unwrap().color,
             token(&ui, "$border.focus")
         );
         assert_eq!(ui.tree.focused(), Some(trigger));
@@ -256,9 +278,9 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     let fresh = ("balanced", "Balanced", false);
     set_presets(&mut store, [blocked, fresh, ("high", "High", false)]);
     let mut ui = mount(SELECT, store);
-    let trigger = keyed(&ui, "select-trigger");
-    let label = keyed(&ui, "select-value");
-    let popup = keyed(&ui, "select-options");
+    let trigger = keyed(&ui, "select_trigger");
+    let label = keyed(&ui, "select_value");
+    let popup = keyed(&ui, "select_options");
     assert_eq!(ui.tree.kind(label), Some(&NodeKind::Text("High".into())));
     assert_eq!(
         ui.tree.semantic_node(trigger).unwrap().described_by,
@@ -316,8 +338,8 @@ fn select_projects_and_handles_native_accesskit_expansion() {
     set_presets(&mut store, [("high", "High", false)]);
     let mut ui = mount(SELECT, store);
     let root = ui.root();
-    let trigger = keyed(&ui, "select-trigger");
-    let popup = keyed(&ui, "select-options");
+    let trigger = keyed(&ui, "select_trigger");
+    let popup = keyed(&ui, "select_options");
     let trigger_id = AccessId(ui.tree.semantics_id(trigger));
     let popup_id = AccessId(ui.tree.semantics_id(popup));
     let mut a11y = Accessibility::default();
@@ -342,7 +364,7 @@ fn select_projects_and_handles_native_accesskit_expansion() {
         assert_eq!(node.has_popup(), Some(HasPopup::Listbox));
         assert_eq!(
             node.described_by(),
-            &[AccessId(ui.tree.semantics_id(keyed(&ui, "select-value")))]
+            &[AccessId(ui.tree.semantics_id(keyed(&ui, "select_value")))]
         );
         assert_eq!(node.is_expanded(), Some(expanded));
         assert!(node.supports_action(action));
@@ -406,10 +428,10 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
         ],
     );
     let mut ui = mount(COMBOBOX, store);
-    let popup = keyed(&ui, "combobox-popup");
-    let search = keyed(&ui, "combobox-search");
-    let trigger = keyed(&ui, "combobox-trigger");
-    ui.click(&Finder::Key("combobox-trigger"), true).unwrap();
+    let popup = keyed(&ui, "combobox_popup");
+    let search = keyed(&ui, "combobox_search");
+    let trigger = keyed(&ui, "combobox_trigger");
+    ui.click(&Finder::Key("combobox_trigger"), true).unwrap();
     ui.pump(Duration::from_millis(120)).unwrap();
     assert_eq!(ui.tree.focused(), Some(search));
 
@@ -420,7 +442,7 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
             .find(&ui.snapshot())
             .is_empty()
     );
-    assert_eq!(Finder::Key("combobox-empty").find(&ui.snapshot()).len(), 1);
+    assert_eq!(Finder::Key("combobox_empty").find(&ui.snapshot()).len(), 1);
     assert!(ui.tree.set_text_selection_utf16(search, [0, 3]));
     assert!(
         ui.dispatch(InputEvent::TextCommit(" HIGH ".into()))
@@ -428,7 +450,7 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
     );
     ui.pump(Duration::ZERO).unwrap();
     assert!(
-        Finder::Key("combobox-empty")
+        Finder::Key("combobox_empty")
             .find(&ui.snapshot())
             .is_empty()
     );
@@ -549,9 +571,9 @@ fn combobox_filters_once_and_keyboard_selects_the_first_enabled_match() {
             .map(|label| (label.as_str(), label.as_str(), true)),
     );
     ui.pump(Duration::ZERO).unwrap();
-    ui.click(&Finder::Key("combobox-trigger"), true).unwrap();
+    ui.click(&Finder::Key("combobox_trigger"), true).unwrap();
     ui.pump(Duration::from_millis(120)).unwrap();
-    let viewport = keyed(&ui, "scroll-area-viewport");
+    let viewport = keyed(&ui, "scroll_area_viewport");
     assert!(ui.tree.scroll_limit(viewport)[1] > 0.0);
     key(
         &mut ui,

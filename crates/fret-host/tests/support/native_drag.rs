@@ -161,9 +161,19 @@ fn closing_drag_origin_flushes_cancel_before_destroying_the_surface() {
             &mut tree,
             &mut store,
             parse_blueprint(
-                r#"template Main {
-                box draggable=#true drag-kind=7 drag-handle=42 on-drag-cancel="test.cancel";
-            }"#,
+                r#"
+                @fret(1)
+
+                action test_cancel() = "test.cancel"
+                template Main {
+                    box {
+                        draggable: true
+                        drag-kind: 7
+                        drag-handle: 42
+                        on drag-cancel => emit test_cancel()
+                    }
+                }
+                "#,
             )
             .unwrap(),
             "Main",

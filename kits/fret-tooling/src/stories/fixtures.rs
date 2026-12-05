@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fret_base::TreeRow;
-use fret_data::{ActionId, DataStore, MountId, UiValue};
+use fret_data::{ActionId, DataStore, MountId, PathId, UiValue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -42,6 +42,19 @@ impl StoryFixture {
         action: ActionId,
         payload: Option<&UiValue>,
     ) {
+        self.apply_action_at(store, action, payload, |store, name| {
+            store.find_path(&mount.qualify(&format!("{prefix}{name}")))
+        });
+    }
+
+    /// Settles a fixture action using the host's mounted state resolver.
+    pub fn apply_action_at(
+        self,
+        store: &mut DataStore,
+        action: ActionId,
+        payload: Option<&UiValue>,
+        resolve: impl Fn(&DataStore, &str) -> Option<PathId>,
+    ) {
         let Some(name) = store.action_interner().resolve(action) else {
             return;
         };
@@ -62,7 +75,7 @@ impl StoryFixture {
         };
         let clear_notes = name == "gallery.confirm.apply";
         let set_local = |store: &mut DataStore, name, value| {
-            if let Some(path) = store.find_path(&mount.qualify(&format!("{prefix}{name}"))) {
+            if let Some(path) = resolve(store, name) {
                 let _ = store.set(path, value);
             }
         };

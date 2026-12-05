@@ -372,6 +372,9 @@ records! {
     /// Errors produced by tree mutations.
     pub enum TreeError {
         #[error("invalid layer anchor, parent, or surface")] InvalidLayer,
+        #[error("mount overlay limit of {0} exceeded")] MountOverlayLimit(usize),
+        #[error("mount timer limit of {0} exceeded")] MountTimerLimit(usize),
+        #[error("mount interaction scope has retired")] MountRetired,
         #[error("widget registry belongs to a different tree")] ForeignTree,
         #[error("node does not exist")] MissingNode,
         #[error("cannot reparent a node beneath itself or its descendant")] CycleDetected,
@@ -452,6 +455,7 @@ tree_columns! {
         pub(crate) text_styles: SparseSecondaryMap<NodeId, TextStyle> => text_style -> Option<&TextStyle>,
         pub(crate) text_alignments: SparseSecondaryMap<NodeId, TextVerticalAlign>,
         pub(crate) material_parameters: SparseSecondaryMap<NodeId, MaterialParameters>,
+        pub(crate) material_paint_leases: SparseSecondaryMap<NodeId, crate::MaterialPaintLease>,
         pub(crate) pseudo: NodeMap<PseudoState> => pseudo_state -> PseudoState [copied, unwrap_or_default],
         pub(crate) local_pseudo: SparseSecondaryMap<NodeId, PseudoState>,
         pub(crate) pseudo_watches: SparseSecondaryMap<NodeId, crate::state::PseudoWatch>,
@@ -472,6 +476,7 @@ tree_columns! {
         backdrop_saturations: SparseSecondaryMap<NodeId, f32>,
         pub(crate) texture_resources: SparseSecondaryMap<NodeId, crate::TextureResource>,
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
+        pub(crate) inline_text_alt: SparseSecondaryMap<NodeId, SmolStr>,
         pub(crate) control_semantics: SparseSecondaryMap<NodeId, crate::semantics::ControlSemantics>,
         control_display: SparseSecondaryMap<NodeId, Display>,
         pub(crate) text_edits: SparseSecondaryMap<NodeId, TextEditState>,
@@ -873,8 +878,10 @@ impl UiTree {
     fn remove_detached_subtrees(&mut self, mut stack: SmallVec<[NodeId; 16]>) {
         let record_removals = self.removals.begin();
         while let Some(curr) = stack.pop() {
+            self.forget_mount_interaction_scope(curr);
             self.remove_visual_links(curr);
             self.retire_active_descendant(curr);
+            self.retire_control_descriptions(curr);
             self.a11y_changes.remove_node(curr);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);
@@ -1144,6 +1151,8 @@ impl UiTree {
         let changed = self.style_changed(id, flags, old.order != new.order, old.hit != new.hit);
         if old.order.0 != Display::None && new.order.0 == Display::None {
             self.on_lifecycle_transition(Transition::NodeHidden(id));
+        } else if old.order.0 != Display::Contents && new.order.0 == Display::Contents {
+            self.recover_focus_where(id, |_, focused| focused == id);
         }
         changed
     }

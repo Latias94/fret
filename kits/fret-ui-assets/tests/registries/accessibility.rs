@@ -19,9 +19,19 @@ use fret_test::{Finder, FretTester, check_a11y_invariants};
 fn mount(store: DataStore, body: &str) -> FretTester {
     let source = format!(
         r#"
+        @fret(1)
+
         import "@fret-ui/app/index.fret"
         import "@fret-ui/app/themes/light.fret"
-        template Main {{ {body} }}
+        action password_submit() = "password.submit"
+        extern selected: String?
+        extern query: String
+        extern notes: String
+        extern dialog_open: Bool = "open"
+        extern readonly progress: Number?
+        template Main {{
+            {body}
+        }}
         "#
     );
     let mut ui = mount_registry_fixture("app", "Main", source, (480.0, 420.0), store);
@@ -122,16 +132,26 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
     let mut ui = mount(
         store,
         r#"
-        box flex-direction=column {
-            button id=before "Before"
-            use RadioGroup items="{options}" selected="{selected}" orientation="{axis}" label="Quality"
-            button id=after "After"
-            box id=pressed-color bg=$accent.subtle
+        box {
+            flex-direction: "column"
+            button &before {
+                key: "before"
+                value: "Before"
+            }
+            RadioGroup(items: options, selected <=> selected, orientation: axis, label: "Quality")
+            button &after {
+                key: "after"
+                value: "After"
+            }
+            box &pressed_color {
+                key: "pressed_color"
+                bg: $(accent.subtle)
+            }
         }
         "#,
     );
-    let group = one(&ui, Finder::Key("radio-options"));
-    let label = one(&ui, Finder::Key("radio-group-label"));
+    let group = one(&ui, Finder::Key("radio_options"));
+    let label = one(&ui, Finder::Key("radio_group_label"));
     let [draft, disabled, high] = *Finder::Role(SemanticsRole::RadioButton)
         .find(&ui.snapshot())
         .as_slice()
@@ -200,7 +220,7 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
     assert_eq!(ui.tree.focused(), Some(high));
     accept_write(&mut ui, group, selected, "high");
 
-    let pressed = one(&ui, Finder::Key("pressed-color"));
+    let pressed = one(&ui, Finder::Key("pressed_color"));
     let bounds = ui.tree.visual_bounds(high).unwrap();
     let point = [
         bounds.x + bounds.width / 2.0,
@@ -222,12 +242,13 @@ fn password_enter_and_button_send_the_same_intent_with_public_label_and_error() 
     const SECRET: &str = "F6a-private-draft";
     let mut ui = mount(
         DataStore::new(),
-        r#"use PasswordInput label="Preview password" error="Password is required" on_submit="password.submit";"#,
+        r#"PasswordInput(label: "Preview password", error: "Password is required", show_submit: true) { on submit => emit password_submit() }"#,
     );
     let input = one(&ui, Finder::Role(SemanticsRole::TextInput));
-    let button = one(&ui, Finder::Key("password-submit"));
-    let label = one(&ui, Finder::Key("field-label"));
-    let error = one(&ui, Finder::Key("field-hint"));
+    let button = one(&ui, Finder::Key("password_submit"));
+    let label = one(&ui, Finder::Key("field_label"));
+    let error = one(&ui, Finder::Key("field_hint"));
+    let error_message = one(&ui, Finder::Key("field_error"));
     assert!(ui.tree.set_focus_in(ui.root(), input));
     assert!(ui.dispatch(InputEvent::TextCommit(SECRET.into())).consumed);
     assert!(ui.tree.set_text_selection_utf16(input, [0, SECRET.len()]));
@@ -237,7 +258,11 @@ fn password_enter_and_button_send_the_same_intent_with_public_label_and_error() 
     let editor = published(&update, &ui, input);
     assert_eq!(editor.role(), Role::PasswordInput);
     assert_eq!(editor.labelled_by(), [access_id(&ui, label)]);
-    assert_eq!(editor.described_by(), [access_id(&ui, error)]);
+    assert_eq!(
+        editor.described_by(),
+        [access_id(&ui, error), access_id(&ui, error_message)]
+    );
+    assert_eq!(published(&update, &ui, error_message).role(), Role::Alert);
     assert_eq!(
         published(&update, &ui, label).value(),
         Some("Preview password")
@@ -260,7 +285,7 @@ fn password_enter_and_button_send_the_same_intent_with_public_label_and_error() 
 
     key(&mut ui, KeyCode::Enter, Modifiers::default());
     let keyboard = ui.take_output();
-    ui.click(&Finder::Key("password-submit"), true).unwrap();
+    ui.click(&Finder::Key("password_submit"), true).unwrap();
     let pointer = ui.take_output();
     for (output, node, kind) in [
         (keyboard, input, ChangeSource::Keyboard),
@@ -279,23 +304,23 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
     let mut store = DataStore::new();
     let query = store.path("query");
     assert!(store.set(query, "png".into()));
-    let mut ui = mount(store, r#"use SearchInput query="{query}" match_count=2;"#);
-    let input = one(&ui, Finder::Key("search-input"));
-    let clear = one(&ui, Finder::Key("search-clear"));
-    let count = one(&ui, Finder::Key("search-match-count"));
+    let mut ui = mount(store, r#"SearchInput(query <=> query, match_count: 2)"#);
+    let input = one(&ui, Finder::Key("search_input"));
+    let clear = one(&ui, Finder::Key("search_clear"));
+    let count = one(&ui, Finder::Key("search_match_count"));
     let update = project(&mut bridge(), &ui);
     assert!(published(&update, &ui, clear).supports_action(Action::Click));
     let count = published(&update, &ui, count);
     assert_eq!(count.role(), Role::Status);
     assert_eq!(count.live(), Some(Live::Polite));
 
-    ui.click(&Finder::Key("search-clear"), true).unwrap();
+    ui.click(&Finder::Key("search_clear"), true).unwrap();
     assert_eq!(ui.tree.focused(), Some(input));
     assert_eq!(ui.tree.text_edit(input).unwrap().draft(), "");
     assert_eq!(ui.store.get(query).and_then(UiValue::as_str), Some("png"));
     accept_write(&mut ui, input, query, "");
     assert_eq!(ui.tree.focused(), Some(input));
-    assert!(Finder::Key("search-clear").find(&ui.snapshot()).is_empty());
+    assert!(Finder::Key("search_clear").find(&ui.snapshot()).is_empty());
     assert!(ui.dispatch(InputEvent::TextCommit("jpeg".into())).consumed);
     accept_write(&mut ui, input, query, "jpeg");
 
@@ -318,7 +343,7 @@ fn search_clear_returns_focus_and_escape_gives_ime_first_refusal() {
 
     assert!(ui.dispatch(InputEvent::TextCommit("webp".into())).consumed);
     accept_write(&mut ui, input, query, "webp");
-    let clear = one(&ui, Finder::Key("search-clear"));
+    let clear = one(&ui, Finder::Key("search_clear"));
     key(&mut ui, KeyCode::Tab, Modifiers::default());
     assert_eq!(ui.tree.focused(), Some(clear));
     key(&mut ui, KeyCode::Enter, Modifiers::default());
@@ -333,19 +358,20 @@ fn confirm_dialog_projects_an_alert_dialog_and_default_cancel_writes_closed() {
     assert!(store.set(open, true.into()));
     let mut ui = mount(
         store,
-        r#"use ConfirmDialog open="{open}" title="Clear notes?";"#,
+        r#"ConfirmDialog(open <=> dialog_open, title: "Clear notes?")"#,
     );
     settle(&mut ui);
-    let panel = one(&ui, Finder::Key("dialog-panel"));
-    let cancel = one(&ui, Finder::Key("confirm-dialog-cancel"));
+    let panel = one(&ui, Finder::Key("dialog_panel"));
+    let controller = one(&ui, Finder::Key("confirm_dialog"));
+    let cancel = one(&ui, Finder::Key("confirm_dialog_cancel"));
     let update = project(&mut bridge(), &ui);
     let dialog = published(&update, &ui, panel);
     assert_eq!(dialog.role(), Role::AlertDialog);
     assert!(dialog.is_modal());
     assert_eq!(ui.tree.focused(), Some(cancel));
-    ui.click(&Finder::Key("confirm-dialog-cancel"), true)
+    ui.click(&Finder::Key("confirm_dialog_cancel"), true)
         .unwrap();
-    accept_write(&mut ui, cancel, open, false);
+    accept_write(&mut ui, controller, open, false);
     settle(&mut ui);
     assert_eq!(ui.store.get(open).and_then(UiValue::as_bool), Some(false));
     assert!(
@@ -363,16 +389,17 @@ fn progress_and_alerts_publish_numeric_values_and_explicit_live_priority() {
     let mut ui = mount(
         store,
         r#"
-        box flex-direction=column {
-            use ProgressBar label="Export" value="{progress}"
-            use Alert title="Export rejected" tone=danger test-id=danger
-            use Alert title="Export queued" tone=info test-id=info
+        box {
+            flex-direction: "column"
+            ProgressBar(label: "Export", value: progress)
+            Alert(title: "Export rejected", tone: danger)
+            Alert(title: "Export queued", tone: info)
         }
         "#,
     );
-    let bar = one(&ui, Finder::Key("progress-bar"));
-    let danger = one(&ui, Finder::TestId("danger"));
-    let info = one(&ui, Finder::TestId("info"));
+    let bar = one(&ui, Finder::Key("progress_bar"));
+    let danger = one(&ui, Finder::Role(SemanticsRole::Alert));
+    let info = one(&ui, Finder::Role(SemanticsRole::Status));
     let mut a11y = bridge();
     let update = project(&mut a11y, &ui);
     let determinate = published(&update, &ui, bar);
@@ -406,16 +433,20 @@ fn text_area_commits_on_blur_and_shows_a_ring_only_for_keyboard_focus() {
     let mut ui = mount(
         store,
         r#"
-        box flex-direction=column {
-            use TextArea value="{notes}" commit=blur
-            button id=after "After"
+        box {
+            flex-direction: "column"
+            TextArea(value <=> notes, commit: "blur")
+            button &after {
+                key: "after"
+                value: "After"
+            }
         }
         "#,
     );
-    let editor = one(&ui, Finder::Key("text-area"));
-    let frame = one(&ui, Finder::Key("text-area-frame"));
+    let editor = one(&ui, Finder::Key("text_area"));
+    let frame = one(&ui, Finder::Key("text_area_frame"));
     let after = one(&ui, Finder::Key("after"));
-    ui.click(&Finder::Key("text-area"), true).unwrap();
+    ui.click(&Finder::Key("text_area"), true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.focused(), Some(editor));
     assert_eq!(ring_width(&ui, frame), 0.0);
@@ -448,5 +479,14 @@ fn text_area_commits_on_blur_and_shows_a_ring_only_for_keyboard_focus() {
     );
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.focused(), Some(editor));
-    assert_eq!(ring_width(&ui, editor), 2.0);
+    assert!(
+        ui.tree
+            .style(editor)
+            .unwrap()
+            .decoration
+            .unwrap()
+            .shadows
+            .iter()
+            .any(|shadow| shadow.inset && shadow.spread == 2.0)
+    );
 }

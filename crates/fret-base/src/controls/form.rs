@@ -184,14 +184,14 @@ struct FieldStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 enum FieldValue {
-    SecretLength(usize),
+    Secret { revision: u64, filled: bool },
     Value(UiValue),
 }
 
 impl FieldValue {
     fn filled(&self) -> bool {
         match self {
-            Self::SecretLength(length) => *length != 0,
+            Self::Secret { filled, .. } => *filled,
             Self::Value(value) => match value {
                 UiValue::Null | UiValue::Bool(false) => false,
                 UiValue::Str(value) => !value.is_empty(),
@@ -242,10 +242,14 @@ impl FormBehavior {
             Self::Field(field) => (field.status, field.issue.as_ref()),
             Self::Group(group) => (group.status(), None),
         };
-        let label = tree
+        let mut labels: SmallVec<[NodeId; 4]> = tree
             .authored_semantics(control.root)
-            .and_then(|semantics| semantics.labelled_by)
-            .or_else(|| control.part(LABEL));
+            .into_iter()
+            .flat_map(|semantics| semantics.labelled_by_targets())
+            .collect();
+        if labels.is_empty() {
+            labels.extend(control.part(LABEL));
+        }
         let error = control.part(ERROR);
         let inputs = primary_part(tree, control, INPUT);
         let editor = match self {
@@ -271,26 +275,25 @@ impl FormBehavior {
             } else {
                 if tree
                     .authored_semantics(node)
-                    .and_then(|semantics| semantics.labelled_by)
-                    .is_none()
+                    .is_none_or(|semantics| semantics.labelled_by_targets().next().is_none())
                 {
-                    projection.semantics.labelled_by = label;
+                    projection
+                        .semantics
+                        .additional_labels
+                        .extend_from_slice(&labels);
                 }
-                if tree
-                    .authored_semantics(node)
-                    .and_then(|node| node.described_by)
-                    .is_none()
+                let error_message = error.filter(|_| issue.is_some());
+                projection
+                    .semantics
+                    .additional_descriptions
+                    .extend(error_message);
+                if let Self::Field(field) = self
+                    && (field.required || error_message.is_some())
                 {
-                    projection.semantics.described_by = error.filter(|_| issue.is_some());
-                }
-                if let Self::Field(field) = self {
-                    let error_message = error.filter(|_| issue.is_some());
-                    if field.required || error_message.is_some() {
-                        let mut properties = SemanticsProperties::default();
-                        properties.required = field.required.then_some(true);
-                        properties.error_message = error_message;
-                        projection.semantics.properties = Some(Arc::new(properties));
-                    }
+                    let mut properties = SemanticsProperties::default();
+                    properties.required = field.required.then_some(true);
+                    properties.error_message = error_message;
+                    projection.semantics.properties = Some(Arc::new(properties));
                 }
             }
             if part.is_none() {
@@ -564,7 +567,7 @@ impl BaseRuntime {
             mount
                 .write_binding(*node, "value")
                 .is_some_and(|binding| binding.commit == CommitPolicy::Blur)
-                || mount.event_action(*node, &EventKind::Submit).is_some()
+                || mount.event_route(tree, *node, &EventKind::Submit).is_some()
         });
         // The Field can own the port when the editor has no authored value of its own.
         let next = editor.filter(|&node| {
@@ -783,7 +786,10 @@ impl BaseRuntime {
                 .filter(|edit| edit.config().is_some())
             {
                 if secret {
-                    FieldValue::SecretLength(text.draft().len())
+                    FieldValue::Secret {
+                        revision: text.content_revision(),
+                        filled: !text.draft().is_empty(),
+                    }
                 } else {
                     FieldValue::Value(UiValue::from(text.draft()))
                 }
@@ -869,9 +875,18 @@ impl BaseRuntime {
             }
             field.edited |= changed && (edited || nested_edit);
             if field.baseline.is_none() || changed && !field.edited {
+                if matches!(value, FieldValue::Secret { .. }) {
+                    tree.mark_secret_baseline(editor);
+                }
                 field.baseline = Some(Box::new(value.clone()));
             }
-            field.status.dirty = field.edited && field.baseline.as_deref() != Some(&value);
+            field.status.dirty = field.edited
+                && match value {
+                    FieldValue::Secret { .. } => tree
+                        .text_edit(editor)
+                        .is_some_and(|edit| !edit.matches_secret_baseline()),
+                    FieldValue::Value(_) => field.baseline.as_deref() != Some(&value),
+                };
             field.status.filled = value.filled();
             field.previous = Some(value);
         }
@@ -1098,7 +1113,18 @@ impl BaseRuntime {
         if validating {
             return None;
         }
-        self.emit_control_action(tree, id, target, surface, seat, source, SUBMIT, None)
+        self.emit_control_action(
+            tree,
+            id,
+            crate::EditOrigin {
+                target,
+                surface,
+                seat,
+                source,
+            },
+            SUBMIT,
+            None,
+        )
     }
 
     pub(super) fn field_at(&self, tree: &UiTree, node: NodeId) -> Option<ControlId> {

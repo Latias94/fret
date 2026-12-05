@@ -32,25 +32,66 @@ use fret_devtools::{
 use fret_render::{BatchBreakReason, Color, DrawList, Rect};
 
 const SKIN: &str = include_str!("fixtures/observatory.fret");
-const SUBJECT: &str = r##"
-    tokens { measure 58; alias $measure; }
-    layer defaults { style "#leaf" { width 30; height 20; } }
-    layer details { style ".sample" { width $alias; } }
-    style ".sample:hover" { height 25; }
-    style ".sample:focus-visible" { min-width 18; }
-    style ".sample:active" { opacity 0.6; }
-    style ".sample:disabled" { max-width 72; }
-    computed double "host.count * 2"
-    computed mirrored "host.credential"
+const SUBJECT: &str = r#"
+    @fret(1)
+
+    @tokens {
+        measure: 58
+        alias: $(measure)
+    }
+    layer base {
+        style (&leaf) {
+            width: 30px
+            height: 20px
+        }
+    }
+    layer components {
+        style (.sample) {
+            width: $(alias)
+        }
+    }
+    style (.sample:hover) {
+        bg: #ff0000
+    }
+    style (.sample:focus-visible) {
+        min-width: 18px
+    }
+    style (.sample:active) {
+        opacity: 0.6
+    }
+    style (.sample:disabled) {
+        max-width: 72px
+    }
+    extern host_count: Int = "host.count"
+    extern host_credential: String = "host.credential"
+    computed double: Value = host_count * 2
+    computed mirrored: Value = host_credential
     template Subject {
-        box id=specimens width=100 height=80 clip-children=#true flex-shrink=0 {
-            box id=leaf class=sample margin=2 padding=2 border-width=1 {
-                text id=readout "{double}"
+        box &specimens {
+            key: "specimens"
+            width: 100px
+            height: 80px
+            clip-children: true
+            flex-shrink: 0
+            box &leaf {
+                key: "leaf"
+                class: "sample"
+                margin: 2px
+                padding: 2px
+                border-width: 1
+                text &readout {
+                    key: "readout"
+                    value: double
+                }
             }
         }
-        host_slot id=tools width=260 height=280
+        host_slot &tools {
+            key: "tools"
+            width: 260px
+            height: 280px
+        }
     }
-"##;
+"#;
 
 fn skin(source: &str) -> DevToolsSkin {
     let module = parse_blueprint(source)
@@ -198,6 +239,204 @@ fn get<'a>(value: &'a UiValue, field: &str) -> &'a UiValue {
 }
 
 #[test]
+fn routing_trace_runs_only_in_the_open_events_view() {
+    use fret_core::{Modifiers, PointerId, input::PointerPhase};
+
+    let mut scene = Scene::new();
+    let surface = scene.subject.root();
+    let dispatch = |scene: &mut Scene| {
+        let input = PointerPhase::Wheel([0.0, 4.0], Modifiers::default())
+            .at(PointerId::Mouse, [10.0, 10.0]);
+        let _ = scene.tree.dispatch(surface, input, Default::default());
+    };
+    dispatch(&mut scene);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    scene.open();
+    dispatch(&mut scene);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+
+    scene.click("show_events");
+    dispatch(&mut scene);
+    assert!(scene.tree.is_routing_trace_enabled(surface));
+    assert!(scene.tree.routing_trace().is_none());
+    scene.sync();
+    let trace = get(scene.model("events"), "input_trace").as_list().unwrap();
+    let [record] = trace else {
+        panic!("expected one input trace row");
+    };
+    assert_eq!(get(record, "event").as_str(), Some("Wheel"));
+    assert!(get(record, "hit_path").as_list().is_some());
+    assert!(get(record, "explanation").as_str().is_some());
+    scene.click("pause");
+    dispatch(&mut scene);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    scene.click("pause");
+    scene.action(actions::PICK, UiValue::Null);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    scene.action(actions::PICK, UiValue::Null);
+    assert!(scene.tree.is_routing_trace_enabled(surface));
+    scene.click("show_perf");
+    dispatch(&mut scene);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+
+    scene.click("show_events");
+    dispatch(&mut scene);
+    assert!(scene.close());
+    dispatch(&mut scene);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+}
+
+#[test]
+fn ancestor_hiding_public_pause_and_drop_stop_routing_before_the_next_sync() {
+    use fret_core::{Modifiers, PointerId, input::PointerPhase};
+
+    let mut scene = Scene::new();
+    scene.open();
+    scene.click("show_events");
+    let surface = scene.subject.root();
+    let ancestor = scene.subject.host_slot("tools").unwrap();
+    let wheel =
+        PointerPhase::Wheel([0.0, 4.0], Modifiers::default()).at(PointerId::Mouse, [10.0, 10.0]);
+    let _ = scene
+        .tree
+        .dispatch(surface, wheel.clone(), Default::default());
+    scene.sync();
+    assert_eq!(scene.tools.input_diagnostics(&scene.tree).count(), 1);
+
+    scene.tree.set_control_hidden(ancestor, true);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    let _ = scene
+        .tree
+        .dispatch(surface, wheel.clone(), Default::default());
+    scene.sync();
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    scene.tree.set_control_hidden(ancestor, false);
+    scene.sync();
+    assert_eq!(scene.tools.input_diagnostics(&scene.tree).count(), 1);
+
+    scene.tools.event_tap().unwrap().set_paused(true);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    let _ = scene
+        .tree
+        .dispatch(surface, wheel.clone(), Default::default());
+    scene.tools.event_tap().unwrap().set_paused(false);
+    scene.sync();
+    assert_eq!(scene.tools.input_diagnostics(&scene.tree).count(), 1);
+    assert!(scene.tree.is_routing_trace_enabled(surface));
+
+    drop(scene.tools);
+    assert!(!scene.tree.is_routing_trace_enabled(surface));
+    let _ = scene.tree.dispatch(surface, wheel, Default::default());
+    assert!(scene.tree.take_routing_trace().is_none());
+}
+
+#[test]
+fn two_panels_and_the_host_drain_independent_traces_from_one_tree() {
+    use fret_core::{Modifiers, PointerId, input::PointerPhase};
+
+    let mut scene = Scene::new();
+    scene.open();
+    scene.click("show_events");
+    let first = scene.subject.root();
+    let mut other_subject = mount_blueprint(
+        &mut scene.tree,
+        &mut scene.store,
+        parse_blueprint(SUBJECT).unwrap(),
+        "Subject",
+        None,
+    )
+    .unwrap();
+    let second = other_subject.root();
+    let mut other = DevTools::default();
+    other
+        .open(
+            &mut scene.tree,
+            &mut scene.store,
+            second,
+            other_subject.host_slot("tools").unwrap(),
+            &skin(SKIN),
+        )
+        .unwrap();
+    let tab = scene
+        .tree
+        .find_by_key(other.root().unwrap(), "show_events")
+        .unwrap();
+    assert!(
+        scene
+            .tree
+            .trigger(tab, &EventKind::Click, ChangeSource::Mouse)
+    );
+    let [action] = scene
+        .store
+        .drain_actions(&mut scene.tree)
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        other
+            .handle_action(
+                &mut scene.tree,
+                &mut scene.store,
+                &mut [&mut other_subject],
+                &action
+            )
+            .unwrap(),
+        DevToolsAction::Handled
+    );
+    scene.tree.enable_routing_trace(true);
+    let wheel =
+        PointerPhase::Wheel([0.0, 4.0], Modifiers::default()).at(PointerId::Mouse, [10.0, 10.0]);
+    let _ = scene
+        .tree
+        .dispatch(first, wheel.clone(), Default::default());
+    let _ = scene
+        .tree
+        .dispatch(second, wheel.clone(), Default::default());
+    scene.sync();
+    assert_eq!(
+        scene
+            .tools
+            .input_diagnostics(&scene.tree)
+            .map(|diagnostic| diagnostic.route.surface)
+            .collect::<Vec<_>>(),
+        [first]
+    );
+    assert!(scene.close());
+    other
+        .sync(&mut scene.tree, &mut scene.store, &mut [&mut other_subject])
+        .unwrap();
+    assert_eq!(
+        other
+            .input_diagnostics(&scene.tree)
+            .map(|diagnostic| diagnostic.route.surface)
+            .collect::<Vec<_>>(),
+        [second]
+    );
+    let host = scene.tree.take_routing_trace().unwrap();
+    assert_eq!(
+        host.entries()
+            .iter()
+            .map(|route| route.surface)
+            .collect::<Vec<_>>(),
+        [first, second]
+    );
+
+    scene.tree.enable_routing_trace(false);
+    assert!(!scene.tree.is_routing_trace_enabled(first));
+    assert!(scene.tree.is_routing_trace_enabled(second));
+    let _ = scene.tree.dispatch(second, wheel, Default::default());
+    other
+        .sync(&mut scene.tree, &mut scene.store, &mut [&mut other_subject])
+        .unwrap();
+    assert_eq!(other.input_diagnostics(&scene.tree).count(), 2);
+    assert!(
+        other
+            .close(&mut scene.tree, &mut scene.store, &mut [&mut other_subject])
+            .unwrap()
+    );
+    assert!(scene.tree.observer().is_none());
+}
+
+#[test]
 fn independent_skin_mounts_replaces_and_switches_all_five_views() {
     let mut scene = Scene::new();
     scene.open();
@@ -226,15 +465,19 @@ fn independent_skin_mounts_replaces_and_switches_all_five_views() {
     assert_eq!(scene.tools.selected(), Some(scene.leaf));
 
     for (button, view, model) in [
-        ("show-cascade", DevToolsView::Cascade, "cascade"),
-        ("show-store", DevToolsView::Store, "store_model"),
-        ("show-events", DevToolsView::Events, "events"),
-        ("show-perf", DevToolsView::Perf, "perf"),
-        ("show-elements", DevToolsView::Elements, "elements"),
+        ("show_cascade", DevToolsView::Cascade, "cascade"),
+        ("show_store", DevToolsView::Store, "store_model"),
+        ("show_events", DevToolsView::Events, "events"),
+        ("show_perf", DevToolsView::Perf, "perf"),
+        ("show_elements", DevToolsView::Elements, "elements"),
     ] {
         scene.click(button);
         assert_eq!(scene.tools.view(), Some(view));
-        assert!(scene.model(model).as_object().is_some());
+        assert!(
+            scene.model(model).as_object().is_some(),
+            "{view:?}: {:?}",
+            scene.model(model)
+        );
         for pane in DevToolsView::ALL {
             assert_eq!(
                 scene
@@ -275,11 +518,18 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
     assert!(store.set(host, 48_i64.into()));
     let module = parse_blueprint(
         r#"
-        extern document_id i64
-        state page 1
+        @fret(1)
+
+        extern document_id: Int = "document_id"
+        state page: Int = 1
         template Document {
-            state note "default"
-            text_input id=note bind:value="{note}" commit=blur width=120 height=24
+            state note: String = "default"
+            text_input &note {
+                key: "note"
+                value <=> note using blur
+                width: 120px
+                height: 24px
+            }
         }
         "#,
     )
@@ -326,7 +576,7 @@ fn hard_reset_action_targets_the_selected_mount_and_cancels_preedit() {
         .open(&mut tree, &mut store, root, root, &skin(SKIN))
         .unwrap();
     let reset = tree
-        .find_by_key(tools.root().unwrap(), "reset-state")
+        .find_by_key(tools.root().unwrap(), "reset_state")
         .unwrap();
     tools
         .sync(&mut tree, &mut store, &mut [&mut target, &mut sibling])
@@ -479,10 +729,11 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
             Some(scene.leaf),
         )
         .unwrap();
-    scene.click("force-hover");
+    let original_background = scene.tree.style(scene.leaf).unwrap().background;
+    scene.click("force_hover");
     assert_eq!(
-        scene.tree.style(scene.leaf).unwrap().height,
-        Length::Px(25.0)
+        scene.tree.style(scene.leaf).unwrap().background,
+        Color::from_srgb8(255, 0, 0, 255)
     );
     scene
         .tools
@@ -502,24 +753,32 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
     assert_eq!(style.opacity, 0.6);
     assert!(scene.tree.pseudo_state(scene.leaf).is_empty());
 
-    scene.click("show-cascade");
+    scene.click("show_cascade");
     let trace = scene.model("cascade");
     let properties = get(trace, "properties").as_list().unwrap();
-    let width = properties
-        .iter()
-        .find(|property| get(property, "property").as_str() == Some("width"))
-        .unwrap();
-    let [loser, winner] = get(width, "declarations").as_list().unwrap() else {
+    let declarations = |name| {
+        let property = properties
+            .iter()
+            .find(|property| get(property, "property").as_str() == Some(name))
+            .unwrap();
+        get(property, "declarations").as_list().unwrap()
+    };
+    let [loser, winner] = declarations("width") else {
         panic!("expected two width rules");
     };
-    assert_eq!(get(loser, "layer"), &"defaults".into());
+    assert_eq!(get(loser, "layer"), &"base".into());
     assert_eq!(get(loser, "winner"), &false.into());
-    assert_eq!(get(winner, "layer"), &"details".into());
+    assert_eq!(get(winner, "layer"), &"components".into());
     assert_eq!(get(winner, "selector"), &".sample".into());
     assert_eq!(get(winner, "winner"), &true.into());
+    assert_eq!(get(winner, "tier").as_str(), Some("base"));
     assert_eq!(
-        get(winner, "specificity").as_list().unwrap(),
-        &[0.into(), 1.into(), 0.into()]
+        get(&declarations("opacity")[0], "tier").as_str(),
+        Some("refined")
+    );
+    assert_eq!(
+        get(&declarations("border-width")[0], "tier"),
+        &UiValue::Null
     );
     assert!(get(get(winner, "source"), "length").as_i64().unwrap() > 0);
     let tokens = get(winner, "tokens").as_list().unwrap();
@@ -548,6 +807,7 @@ fn cascade_reports_provenance_and_temporary_pseudo_preview() {
     assert_eq!(style.opacity, 1.0);
     assert_eq!(style.max_width, Length::Auto);
     assert_eq!(style.height, Length::Px(20.0));
+    assert_eq!(style.background, original_background);
     assert!(scene.tree.observer().is_none());
 }
 
@@ -565,7 +825,7 @@ fn replacing_a_computed_expression_revokes_its_old_value_in_store_and_dag() {
         ])
         .unwrap();
     scene.open();
-    scene.click("show-store");
+    scene.click("show_store");
     scene.action(actions::SELECT_PATH, alias.0);
     let old = UiValue::from("private-credential");
     assert_eq!(
@@ -609,7 +869,7 @@ fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
     let mirror = scene.path("mirrored");
     let double = scene.path("double");
     scene.open();
-    scene.click("show-store");
+    scene.click("show_store");
     scene.action(actions::SELECT_PATH, count.0);
     let value = get(scene.model("store_model"), "selected");
     assert!(
@@ -728,7 +988,7 @@ fn store_edits_feed_the_dag_and_private_values_stay_out_of_store_and_events() {
     assert_eq!(tap.records(EventFilter::All).count(), 5);
     assert!(!format!("{tap:?}").contains("private-credential"));
 
-    scene.click("show-events");
+    scene.click("show_events");
     assert!(!format!("{:?}", scene.model("events")).contains("private-credential"));
     scene.click("edits");
     assert_eq!(
@@ -808,9 +1068,9 @@ fn theme_tokens_drive_overlays_and_cpu_gpu_sparklines_emit_canvas_draws() {
                 .any(|mark| matches!(mark.kind, OverlayKind::Batch { .. }))
         );
     }
-    scene.click("show-perf");
+    scene.click("show_perf");
     assert_eq!(
-        scene.tree.kind(scene.control("timing-status")),
+        scene.tree.kind(scene.control("timing_status")),
         Some(&NodeKind::Text("Timing unavailable".into()))
     );
     let mut canvas = Painter2D::new();
@@ -856,7 +1116,7 @@ fn theme_tokens_drive_overlays_and_cpu_gpu_sparklines_emit_canvas_draws() {
     );
     scene.sync();
     assert_eq!(
-        scene.tree.kind(scene.control("timing-status")),
+        scene.tree.kind(scene.control("timing_status")),
         Some(&NodeKind::Text("Timing available".into()))
     );
     assert_eq!(

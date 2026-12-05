@@ -13,7 +13,7 @@ This index names the ADR that owns each enduring architectural decision. Current
 
 | ADR | Decision | Status |
 | --- | --- | --- |
-| [ADR-0003](./0003-fret-source-model.md) | One Declarative KDL v2 Source Model | Accepted |
+| [ADR-0003](./0003-fret-source-model.md) | Select the Source Grammar Before Linking | Accepted |
 | [ADR-0004](./0004-single-node-cascade.md) | Resolve Styles on One Node with Explicit Visual Projections | Accepted |
 | [ADR-0005](./0005-keyed-reconciliation.md) | Reconcile Validated Assets In Place | Accepted |
 | [ADR-0006](./0006-reactive-state.md) | Settle Explicit Binding Dependencies Locally | Accepted |

@@ -12,7 +12,8 @@ use slotmap::{Key, KeyData, SecondaryMap, SlotMap, SparseSecondaryMap, new_key_t
 use smallvec::SmallVec;
 use taffy::prelude::{Style, length};
 use taffy::style::{
-    CalcHandle, CompactLength, Contain, Dimension, LengthPercentage, LengthPercentageAuto, Overflow,
+    CalcHandle, CompactLength, Contain, Dimension, Display as TaffyDisplay, LengthPercentage,
+    LengthPercentageAuto, Overflow,
 };
 use taffy::tree::ScrollableOverflow;
 use taffy::{
@@ -23,7 +24,7 @@ use taffy::{
     compute_oof_layout,
 };
 
-use super::{CalcLengths, Direction, Display, Size, ViewportMetrics, calc, space_key};
+use super::{CalcLengths, Direction, Display, ScrollMode, Size, ViewportMetrics, calc, space_key};
 use crate::{
     NodeId, NodeKind,
     semantics::{A11yChange, A11yChanges},
@@ -376,6 +377,38 @@ impl ResolvedStyles {
     pub(super) fn popup_style(&self, node: NodeId) -> Option<&Style> {
         self.popups.get(node).map(|entry| &entry.style)
     }
+
+    pub(super) fn update_overflow(
+        &mut self,
+        node: NodeId,
+        id: StyleId,
+        apply: impl FnOnce(&mut Style),
+    ) -> StyleId {
+        let mut style = self.style(id).clone();
+        apply(&mut style);
+        let overflow = (style.overflow, style.scrollbar_width);
+        let popup = self.popups.remove(node);
+        let next = self.sync(node, id, style);
+        if let Some(mut popup) = popup {
+            (popup.style.overflow, popup.style.scrollbar_width) = overflow;
+            self.popups.insert(node, popup);
+        }
+        if let Some(reveal) = self.reveals.get_mut(node) {
+            reveal.key.0 = next;
+            let factors = reveal.key.1;
+            let revealed = |overflow, factor| {
+                if factor < 1.0 && overflow == Overflow::Visible {
+                    Overflow::Clip
+                } else {
+                    overflow
+                }
+            };
+            reveal.outer.overflow.x = revealed(overflow.0.x, factors[0]);
+            reveal.outer.overflow.y = revealed(overflow.0.y, factors[1]);
+            reveal.outer.scrollbar_width = overflow.1;
+        }
+        next
+    }
 }
 
 pub(super) fn cap_sizes(
@@ -469,6 +502,7 @@ pub(super) struct LayoutNode {
     pub(super) parent: Option<NodeId>,
     pub(super) measured: Layout,
     pub(super) post: PostState,
+    pub(super) contents: bool,
 }
 
 impl LayoutNode {
@@ -589,6 +623,7 @@ impl LayoutCaches {
 
 type Nodes = SecondaryMap<NodeId, LayoutNode>;
 pub(super) type Children = SparseSecondaryMap<NodeId, SmallVec<[NodeId; 4]>>;
+type GutterChanges = FxHashMap<NodeId, [bool; 2]>;
 type Measure<'a> =
     dyn FnMut(LayoutInput, NodeId, &Style, &dyn Fn(CalcHandle, f32) -> f32) -> LayoutOutput + 'a;
 
@@ -603,9 +638,56 @@ pub(super) fn children_of(children: &Children, node: NodeId) -> &[NodeId] {
     children.get(node).map_or(&[], SmallVec::as_slice)
 }
 
+pub(super) fn solver_children<'a>(
+    children: &'a Children,
+    flattened: &'a Children,
+    node: NodeId,
+) -> &'a [NodeId] {
+    if !flattened.is_empty()
+        && let Some(children) = flattened.get(node)
+    {
+        return children;
+    }
+    children_of(children, node)
+}
+
+pub(super) fn gutters(layout: Layout) -> [bool; 2] {
+    [
+        layout.scrollbar_size.height > 0.0,
+        layout.scrollbar_size.width > 0.0,
+    ]
+}
+
+fn auto_gutters(layout: Layout, axes: [bool; 2]) -> [bool; 2] {
+    let active = gutters(layout);
+    let overflow = layout.scrollable_overflow_rect;
+    let rect = overflow.rect();
+    let reversed = overflow.is_reversed();
+    let fit = [
+        if reversed.x {
+            rect.right - rect.left
+        } else {
+            rect.right
+        } - (layout.size.width
+            - layout.scrollbar_size.width
+            - layout.border.left
+            - layout.border.right),
+        if reversed.y {
+            rect.bottom - rect.top
+        } else {
+            rect.bottom
+        } - (layout.size.height
+            - layout.scrollbar_size.height
+            - layout.border.top
+            - layout.border.bottom),
+    ];
+    std::array::from_fn(|axis| axes[axis] && (fit[axis] > 0.0 || active[axis] && fit[axis] >= -1.0))
+}
+
 pub(super) struct Solve<'a> {
     pub(super) nodes: &'a mut Nodes,
     pub(super) children: &'a Children,
+    pub(super) flattened: &'a Children,
     pub(super) styles: &'a ResolvedStyles,
     pub(super) popup: Option<(NodeId, &'a Style)>,
     pub(super) kinds: &'a SecondaryMap<NodeId, NodeKind>,
@@ -615,6 +697,8 @@ pub(super) struct Solve<'a> {
     pub(super) natural_boxes: &'a mut SparseSecondaryMap<NodeId, RevealBox>,
     pub(super) caches: &'a mut LayoutCaches,
     pub(super) changed: &'a mut Vec<NodeId>,
+    pub(super) scroll_modes: &'a SparseSecondaryMap<NodeId, ScrollMode>,
+    pub(super) gutter_changes: Option<&'a mut GutterChanges>,
     pub(super) measure: &'a mut Measure<'a>,
     pub(super) a11y_changes: &'a mut A11yChanges,
 }
@@ -628,6 +712,10 @@ fn node_id(id: TaffyId) -> NodeId {
 }
 
 impl<'a> Solve<'a> {
+    fn children(&self, id: TaffyId) -> &[NodeId] {
+        solver_children(self.children, self.flattened, node_id(id))
+    }
+
     fn style(&self, id: NodeId) -> &'a Style {
         self.popup.filter(|&(root, _)| root == id).map_or_else(
             || self.styles.style(self.nodes[id].style),
@@ -654,8 +742,9 @@ impl<'a> Solve<'a> {
         let display = self.flags[node].display;
         let mut result = match (display, self.child_count(id) > 0) {
             (Display::None, _) => compute_hidden_layout(self, id),
-            (Display::Flex, true) => compute_flexbox_layout(self, id, input),
+            (Display::Flex | Display::Contents, true) => compute_flexbox_layout(self, id, input),
             (Display::Grid, true) => compute_grid_layout(self, id, input),
+            (Display::Contents, false) => LayoutOutput::HIDDEN,
             _ => {
                 let style = self.style(node);
                 let (resolved, calcs) = (self.styles, self.layout_calcs);
@@ -744,11 +833,14 @@ impl<'a> Solve<'a> {
     }
 
     fn fixed_box(&self, node: NodeId) -> bool {
-        if !matches!(self.kinds[node], NodeKind::Box) || self.children.contains_key(node) {
+        if !matches!(self.kinds[node], NodeKind::Box)
+            || self.children.contains_key(node)
+            || self.nodes[node].contents
+        {
             return false;
         }
         let style = self.style(node);
-        matches!(style.display, Display::Flex | Display::Grid)
+        matches!(style.display, TaffyDisplay::Flex | TaffyDisplay::Grid)
             && [style.size.width, style.size.height]
                 .into_iter()
                 .all(|dim| dim.into_option().is_some_and(f32::is_finite))
@@ -762,18 +854,15 @@ impl TraversePartialTree for Solve<'_> {
         Self: 'a;
 
     fn child_ids(&self, id: TaffyId) -> Self::ChildIter<'_> {
-        children_of(self.children, node_id(id))
-            .iter()
-            .copied()
-            .map(taffy_id)
+        self.children(id).iter().copied().map(taffy_id)
     }
 
     fn child_count(&self, id: TaffyId) -> usize {
-        children_of(self.children, node_id(id)).len()
+        self.children(id).len()
     }
 
     fn get_child_id(&self, id: TaffyId, index: usize) -> TaffyId {
-        taffy_id(children_of(self.children, node_id(id))[index])
+        taffy_id(self.children(id)[index])
     }
 }
 
@@ -794,7 +883,27 @@ impl LayoutPartialTree for Solve<'_> {
 
     fn set_unrounded_layout(&mut self, id: TaffyId, layout: &Layout) {
         let id = node_id(id);
+        if self.nodes[id].contents {
+            return;
+        }
         let mut layout = *layout;
+        let axes = self.flags[id].auto_scroll_axes();
+        if let Some(changes) = self.gutter_changes.as_deref_mut()
+            && axes.contains(&true)
+            && !matches!(
+                self.scroll_modes.get(id),
+                Some(ScrollMode::Always | ScrollMode::Reserve)
+            )
+        {
+            let next = auto_gutters(layout, axes);
+            let active = gutters(layout);
+            let current = std::array::from_fn(|axis| axes[axis] && active[axis]);
+            if next != current && layout.size != Size::ZERO {
+                changes.insert(id, next);
+            } else if !changes.is_empty() {
+                changes.remove(&id);
+            }
+        }
         if let Some(natural) = self.natural_boxes.get(id) {
             layout.padding = natural.padding;
             layout.border = natural.border;

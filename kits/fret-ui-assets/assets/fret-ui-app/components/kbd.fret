@@ -1,35 +1,41 @@
-style ".app-kbd" {
-    min-width 22
-    min-height 22
-    align-self center
-    align-items center
-    justify-content center
-    padding-start $space.xs
-    padding-end $space.xs
-    bg $surface.elevated
-    border-width 1
-    border-bottom-width 2
-    border-color $border.subtle
-    radius $radius.sm
-    pointer-filter ignore-tree
-}
-style ".app-kbd-label" {
-    color $text.secondary
-    font-family $font.mono
-    font-features "liga=0, calt=0"
-    font-size $font.size-sm
-    font-variant-numeric tabular
-    line-height 18
-    text-align center
-    text-direction ltr
-    wrap #false
-}
+@fret(1)
 
+style (.app-kbd) {
+    min-width: 22px
+    min-height: 22px
+    align-self: "center"
+    align-items: "center"
+    justify-content: "center"
+    padding-start: $(space.xs)
+    padding-end: $(space.xs)
+    bg: $(surface.elevated)
+    border-width: 1
+    border-bottom-width: 2
+    border-color: $(border.subtle)
+    radius: $(radius.sm)
+    pointer-filter: "ignore-tree"
+}
+style (.app-kbd-label) {
+    color: $(text.secondary)
+    font-family: $(font.mono)
+    font-features: "liga=0, calt=0"
+    font-size: $(font.size-sm)
+    font-variant-numeric: "tabular"
+    line-height: 18px
+    text-align: "center"
+    text-direction: "ltr"
+    wrap: false
+}
 export template Kbd {
-    param label: string = "Enter"
-    param accessible_label: string = "{label}"
-
-    box id=kbd part=root class=app-kbd ...rest {
-        text id=kbd-label part=label class=app-kbd-label value="{label}" aria-label="{accessible_label}"
+    param label: String = "Enter"
+    param accessible_label: String = label
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &kbd export @part(root) ...root {
+        class: "app-kbd"
+        text &kbd_label @part(label) {
+            class: "app-kbd-label"
+            value: label
+            aria-label: accessible_label
+        }
     }
 }

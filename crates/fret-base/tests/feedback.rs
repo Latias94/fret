@@ -15,141 +15,484 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const QUARRY: &str = r#"
-action request_gate
-action seal_record
-style ".stone[data-state='open']" { opacity 0.9; }
+@fret(1)
+
+action request_gate(Bool) = "request_gate"
+action seal_record() = "seal_record"
+style (.stone[data-state="open"]) {
+    opacity: 0.9
+}
 template Quarry {
-    box width=420 height=340 flex-direction=column {
-        dialog id=gate open="{gate_open}" on-open-change=request_gate {
-            box id=lever part=trigger width=40 height=24 aria-label="Open gate"
-            box id=alcove part=content width=120 height=74 class=stone {
-                box part=close width=50 height=24 aria-label="Close gate"
+    box {
+        width: 420px
+        height: 340px
+        flex-direction: "column"
+        dialog &gate { key: "gate";
+            open: gate_open
+            on open-change(open) => emit request_gate(open)
+            box &lever @part(trigger) { key: "lever";
+                width: 40px
+                height: 24px
+                aria-label: "Open gate"
+            }
+            box &alcove @part(content) { key: "alcove";
+                width: 120px
+                height: 74px
+                class: "stone"
+                box @part(close) {
+                    width: 50px
+                    height: 24px
+                    aria-label: "Close gate"
+                }
             }
         }
-        alert_dialog id=warning dismiss-on-backdrop=#true {
-            box part=trigger width=40 height=24
-            box part=content width=120 height=72 {
-                button "Apply" id=seal width=42 height=24 on-click=seal_record
-                box part=safe-action width=50 height=24 aria-label="Keep record"
+        alert_dialog &warning { key: "warning";
+            dismiss-on-backdrop: true
+            box @part(trigger) {
+                width: 40px
+                height: 24px
+            }
+            box @part(content) {
+                width: 120px
+                height: 72px
+                button &seal { key: "seal";
+                    value: "Apply"
+                    width: 42px
+                    height: 24px
+                    on click => emit seal_record()
+                }
+                box @part(safe-action) {
+                    width: 50px
+                    height: 24px
+                    aria-label: "Keep record"
+                }
             }
         }
-        sheet id=docket side=left {
-            box part=trigger width=40 height=24
-            box part=content width=90 height=64 { box part=close width=32 height=20; }
-        }
-        drawer id=trough side=bottom {
-            box part=trigger width=40 height=24
-            box part=content width=130 height=65 { box part=handle width=84 height=28; }
-        }
-        popover id=sample {
-            box part=trigger width=40 height=24
-            box part=content width=110 height=44 { box part=close width=36 height=24; }
-        }
-        box flex-direction=row height=32 {
-            tooltip id=grain width=100 follow-cursor=#true {
-                box part=trigger width=42 height=26 aria-label="Grain"
-                box part=content width=80 height=28 { text "Grain detail"; }
+        sheet &docket { key: "docket";
+            side: "left"
+            box @part(trigger) {
+                width: 40px
+                height: 24px
             }
-            hover_card id=vein width=110 placement-gap=24 {
-                box part=trigger width=46 height=26 aria-label="Vein"
-                box part=content width=90 height=32 { text "Vein detail"; }
+            box @part(content) {
+                width: 90px
+                height: 64px
+                box @part(close) {
+                    width: 32px
+                    height: 20px
+                }
             }
         }
-        toast_viewport id=ledger width=160 queue-capacity=4 peek-size=6 {
-            box part=trigger width=70 height=22 aria-label="All notices"
-            box part=item width=140 height=28 class=stone {
-                text "" part=message
-                box part=toast-action width=28 height=20 aria-label="Review"
-                box part=toast-dismiss width=28 height=20 aria-label="Dismiss"
+        drawer &trough { key: "trough";
+            side: "bottom"
+            box @part(trigger) {
+                width: 40px
+                height: 24px
             }
-            box part=item width=140 height=28 class=stone {
-                text "" part=message
-                box part=toast-action width=28 height=20 aria-label="Review"
-                box part=toast-dismiss width=28 height=20 aria-label="Dismiss"
-            }
-            box part=item width=140 height=28 class=stone {
-                text "" part=message
-                box part=toast-action width=28 height=20 aria-label="Review"
-                box part=toast-dismiss width=28 height=20 aria-label="Dismiss"
+            box @part(content) {
+                width: 130px
+                height: 65px
+                box @part(handle) {
+                    width: 84px
+                    height: 28px
+                }
             }
         }
-        meter id=grade value="{level}" width=90 height=12 min=0 max=100 low=20 high=85 optimum=10
+        popover &sample { key: "sample";
+            box @part(trigger) {
+                width: 40px
+                height: 24px
+            }
+            box @part(content) {
+                width: 110px
+                height: 44px
+                box @part(close) {
+                    width: 36px
+                    height: 24px
+                }
+            }
+        }
+        box {
+            flex-direction: "row"
+            height: 32px
+            tooltip &grain { key: "grain";
+                width: 100px
+                follow-cursor: true
+                box @part(trigger) {
+                    width: 42px
+                    height: 26px
+                    aria-label: "Grain"
+                }
+                box @part(content) {
+                    width: 80px
+                    height: 28px
+                    text {
+                        value: "Grain detail"
+                    }
+                }
+            }
+            hover_card &vein { key: "vein";
+                width: 110px
+                placement-gap: 24
+                box @part(trigger) {
+                    width: 46px
+                    height: 26px
+                    aria-label: "Vein"
+                }
+                box @part(content) {
+                    width: 90px
+                    height: 32px
+                    text {
+                        value: "Vein detail"
+                    }
+                }
+            }
+        }
+        toast_viewport &ledger { key: "ledger";
+            width: 160px
+            queue-capacity: 4
+            peek-size: 6
+            box @part(trigger) {
+                width: 70px
+                height: 22px
+                aria-label: "All notices"
+            }
+            box @part(item) {
+                width: 140px
+                height: 28px
+                class: "stone"
+                text @part(message) {
+                    value: ""
+                }
+                box @part(toast-action) {
+                    width: 28px
+                    height: 20px
+                    aria-label: "Review"
+                }
+                box @part(toast-dismiss) {
+                    width: 28px
+                    height: 20px
+                    aria-label: "Dismiss"
+                }
+            }
+            box @part(item) {
+                width: 140px
+                height: 28px
+                class: "stone"
+                text @part(message) {
+                    value: ""
+                }
+                box @part(toast-action) {
+                    width: 28px
+                    height: 20px
+                    aria-label: "Review"
+                }
+                box @part(toast-dismiss) {
+                    width: 28px
+                    height: 20px
+                    aria-label: "Dismiss"
+                }
+            }
+            box @part(item) {
+                width: 140px
+                height: 28px
+                class: "stone"
+                text @part(message) {
+                    value: ""
+                }
+                box @part(toast-action) {
+                    width: 28px
+                    height: 20px
+                    aria-label: "Review"
+                }
+                box @part(toast-dismiss) {
+                    width: 28px
+                    height: 20px
+                    aria-label: "Dismiss"
+                }
+            }
+        }
+        meter &grade { key: "grade";
+            value: level
+            width: 90px
+            height: 12px
+            min: 0
+            max: 100
+            low: 20
+            high: 85
+            optimum: 10
+        }
     }
 }
 "#;
 
 const TIDEPOOL: &str = r#"
-action steer_hatch
-action confirm_marker
-style ".ripple[data-state='open']" { opacity 0.85; }
+@fret(1)
+
+action steer_hatch(Bool) = "steer_hatch"
+action confirm_marker() = "confirm_marker"
+style (.ripple[data-state="open"]) {
+    opacity: 0.85
+}
 template Tidepool {
-    box width=420 height=340 flex-direction=column {
-        box height=124 flex-direction=column {
-            dialog id=hatch open="{gate_open}" on-open-change=steer_hatch {
-                box { box id=rope part=trigger width=48 height=22 aria-label="Open hatch"; }
-                box { box id=cabin part=content width=132 height=72 class=ripple {
-                    box { box part=close width=44 height=22 aria-label="Close hatch"; }
-                }; }
-            }
-            alert_dialog id=buoy dismiss-on-backdrop=#true {
-                box { box part=trigger width=48 height=22; }
-                box part=content width=116 height=70 flex-direction=column {
-                    button "Mark" id=marker width=48 height=24 on-click=confirm_marker
-                    box { box part=safe-action width=52 height=22 aria-label="Leave marker"; }
-                }
-            }
-            sheet id=sail side=left {
-                box { box part=trigger width=48 height=22; }
-                box part=content width=92 height=66 { box { box part=close width=40 height=22; }; }
-            }
-            drawer id=locker side=bottom {
-                box { box part=trigger width=48 height=22; }
-                box part=content width=132 height=66 { box { box part=handle width=86 height=28; }; }
-            }
-            popover id=kelp {
-                box { box part=trigger width=48 height=22; }
-                box part=content width=108 height=44 { box { box part=close width=38 height=24; }; }
-            }
-        }
-        box flex-direction=row height=34 {
-            box width=102 {
-                tooltip id=shell width=98 follow-cursor=#true {
-                    text "Shell" part=trigger width=52 height=24
-                    box { box part=content width=84 height=28 { text "Shell detail"; }; }
-                }
-            }
-            hover_card id=coral width=110 placement-gap=24 {
-                box { text "Coral" part=trigger width=50 height=24; }
-                box { box part=content width=94 height=32 { text "Coral detail"; }; }
-            }
-        }
-        toast_viewport id=rack width=166 queue-capacity=4 peek-size=6 {
-            box { box part=trigger width=68 height=20 aria-label="Notifications"; }
-            box width=150 flex-direction=column {
-                box part=item class=ripple width=150 height=26 {
-                    box { text "" part=message; }
-                    box width=68 {
-                        box part=toast-dismiss width=28 height=20 aria-label="Remove"
-                        box part=toast-action width=30 height=20 aria-label="Read"
+    box {
+        width: 420px
+        height: 340px
+        flex-direction: "column"
+        box {
+            height: 124px
+            flex-direction: "column"
+            dialog &hatch { key: "hatch";
+                open: gate_open
+                on open-change(open) => emit steer_hatch(open)
+                box {
+                    box &rope @part(trigger) { key: "rope";
+                        width: 48px
+                        height: 22px
+                        aria-label: "Open hatch"
                     }
                 }
-                box part=item class=ripple width=150 height=26 {
-                    box { text "" part=message; }
-                    box width=68 {
-                        box part=toast-dismiss width=28 height=20 aria-label="Remove"
-                        box part=toast-action width=30 height=20 aria-label="Read"
-                    }
-                }
-                box part=item class=ripple width=150 height=26 {
-                    box { text "" part=message; }
-                    box width=68 {
-                        box part=toast-dismiss width=28 height=20 aria-label="Remove"
-                        box part=toast-action width=30 height=20 aria-label="Read"
+                box {
+                    box &cabin @part(content) { key: "cabin";
+                        width: 132px
+                        height: 72px
+                        class: "ripple"
+                        box {
+                            box @part(close) {
+                                width: 44px
+                                height: 22px
+                                aria-label: "Close hatch"
+                            }
+                        }
                     }
                 }
             }
+            alert_dialog &buoy { key: "buoy";
+                dismiss-on-backdrop: true
+                box {
+                    box @part(trigger) {
+                        width: 48px
+                        height: 22px
+                    }
+                }
+                box @part(content) {
+                    width: 116px
+                    height: 70px
+                    flex-direction: "column"
+                    button &marker { key: "marker";
+                        value: "Mark"
+                        width: 48px
+                        height: 24px
+                        on click => emit confirm_marker()
+                    }
+                    box {
+                        box @part(safe-action) {
+                            width: 52px
+                            height: 22px
+                            aria-label: "Leave marker"
+                        }
+                    }
+                }
+            }
+            sheet &sail { key: "sail";
+                side: "left"
+                box {
+                    box @part(trigger) {
+                        width: 48px
+                        height: 22px
+                    }
+                }
+                box @part(content) {
+                    width: 92px
+                    height: 66px
+                    box {
+                        box @part(close) {
+                            width: 40px
+                            height: 22px
+                        }
+                    }
+                }
+            }
+            drawer &locker { key: "locker";
+                side: "bottom"
+                box {
+                    box @part(trigger) {
+                        width: 48px
+                        height: 22px
+                    }
+                }
+                box @part(content) {
+                    width: 132px
+                    height: 66px
+                    box {
+                        box @part(handle) {
+                            width: 86px
+                            height: 28px
+                        }
+                    }
+                }
+            }
+            popover &kelp { key: "kelp";
+                box {
+                    box @part(trigger) {
+                        width: 48px
+                        height: 22px
+                    }
+                }
+                box @part(content) {
+                    width: 108px
+                    height: 44px
+                    box {
+                        box @part(close) {
+                            width: 38px
+                            height: 24px
+                        }
+                    }
+                }
+            }
         }
-        box { meter id=depth value="{level}" width=94 height=14 min=0 max=100 low=20 high=85 optimum=10; }
+        box {
+            flex-direction: "row"
+            height: 34px
+            box {
+                width: 102px
+                tooltip &shell { key: "shell";
+                    width: 98px
+                    follow-cursor: true
+                    text @part(trigger) {
+                        value: "Shell"
+                        width: 52px
+                        height: 24px
+                    }
+                    box {
+                        box @part(content) {
+                            width: 84px
+                            height: 28px
+                            text {
+                                value: "Shell detail"
+                            }
+                        }
+                    }
+                }
+            }
+            hover_card &coral { key: "coral";
+                width: 110px
+                placement-gap: 24
+                box {
+                    text @part(trigger) {
+                        value: "Coral"
+                        width: 50px
+                        height: 24px
+                    }
+                }
+                box {
+                    box @part(content) {
+                        width: 94px
+                        height: 32px
+                        text {
+                            value: "Coral detail"
+                        }
+                    }
+                }
+            }
+        }
+        toast_viewport &rack { key: "rack";
+            width: 166px
+            queue-capacity: 4
+            peek-size: 6
+            box {
+                box @part(trigger) {
+                    width: 68px
+                    height: 20px
+                    aria-label: "Notifications"
+                }
+            }
+            box {
+                width: 150px
+                flex-direction: "column"
+                box @part(item) {
+                    class: "ripple"
+                    width: 150px
+                    height: 26px
+                    box {
+                        text @part(message) {
+                            value: ""
+                        }
+                    }
+                    box {
+                        width: 68px
+                        box @part(toast-dismiss) {
+                            width: 28px
+                            height: 20px
+                            aria-label: "Remove"
+                        }
+                        box @part(toast-action) {
+                            width: 30px
+                            height: 20px
+                            aria-label: "Read"
+                        }
+                    }
+                }
+                box @part(item) {
+                    class: "ripple"
+                    width: 150px
+                    height: 26px
+                    box {
+                        text @part(message) {
+                            value: ""
+                        }
+                    }
+                    box {
+                        width: 68px
+                        box @part(toast-dismiss) {
+                            width: 28px
+                            height: 20px
+                            aria-label: "Remove"
+                        }
+                        box @part(toast-action) {
+                            width: 30px
+                            height: 20px
+                            aria-label: "Read"
+                        }
+                    }
+                }
+                box @part(item) {
+                    class: "ripple"
+                    width: 150px
+                    height: 26px
+                    box {
+                        text @part(message) {
+                            value: ""
+                        }
+                    }
+                    box {
+                        width: 68px
+                        box @part(toast-dismiss) {
+                            width: 28px
+                            height: 20px
+                            aria-label: "Remove"
+                        }
+                        box @part(toast-action) {
+                            width: 30px
+                            height: 20px
+                            aria-label: "Read"
+                        }
+                    }
+                }
+            }
+        }
+        box {
+            meter &depth { key: "depth";
+                value: level
+                width: 94px
+                height: 14px
+                min: 0
+                max: 100
+                low: 20
+                high: 85
+                optimum: 10
+            }
+        }
     }
 }
 "#;
@@ -603,6 +946,42 @@ fn drawer_swipe_cancel_and_capture_loss_preserve_open_intent() {
 }
 
 #[test]
+fn tooltip_description_composes_with_authored_description() {
+    let mut ui = Harness::from_source(
+        r##"
+        @fret(1)
+        template Main {
+            text &hint { key: "hint"; value: "Persistent description" }
+            tooltip &tip { key: "tip";
+                box &trigger @part(trigger) { key: "trigger";
+                    width: 60px
+                    height: 24px
+                    described-by: "#hint"
+                }
+                text @part(content) { value: "More detail"; width: 80px; height: 24px }
+            }
+        }
+        "##,
+        "Main",
+    );
+    let tooltip = ui.control("tip");
+    let trigger = ui.part(tooltip, "trigger");
+    let content = ui.part(tooltip, "content");
+    let hint = ui.tree.find_by_key(ui.root(), "hint").unwrap();
+    let point = ui.point(trigger);
+    ui.move_pointer(point);
+    ui.advance(500);
+    assert!(ui.open(tooltip));
+    assert!(
+        ui.tree
+            .semantic_node(trigger)
+            .unwrap()
+            .described_by_targets()
+            .eq([hint, content])
+    );
+}
+
+#[test]
 fn rich_hover_layers_keep_kind_local_warmth_follow_cursor_and_preserve_a_safe_path() {
     for skin in &SKINS {
         let mut ui = Harness::new(skin);
@@ -678,19 +1057,54 @@ fn rich_hover_layers_keep_kind_local_warmth_follow_cursor_and_preserve_a_safe_pa
 fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
     let mut ui = Harness::from_source(
         r#"
+        @fret(1)
+
         template Main {
-            box width=420 height=340 {
-                hover_card id=outer delay-ms=0 side=right placement-gap=16 {
-                    box part=trigger width=35 height=28
-                    box part=content width=65 height=54 {
-                        hover_card id=middle delay-ms=0 side=right placement-gap=16 {
-                            box part=trigger width=42 height=28
-                            box part=content width=65 height=54 {
-                                hover_card id=inner delay-ms=0 side=right placement-gap=16 {
-                                    box part=trigger width=42 height=28
-                                    box part=content width=85 height=64 {
-                                        scroll_view id=scroller scroll-axis=vertical width=80 height=60 {
-                                            box width=72 height=260 flex-shrink=0
+            box {
+                width: 420px
+                height: 340px
+                hover_card &outer { key: "outer";
+                    delay-ms: 0
+                    side: "right"
+                    placement-gap: 16
+                    box @part(trigger) {
+                        width: 35px
+                        height: 28px
+                    }
+                    box @part(content) {
+                        width: 65px
+                        height: 54px
+                        hover_card &middle { key: "middle";
+                            delay-ms: 0
+                            side: "right"
+                            placement-gap: 16
+                            box @part(trigger) {
+                                width: 42px
+                                height: 28px
+                            }
+                            box @part(content) {
+                                width: 65px
+                                height: 54px
+                                hover_card &inner { key: "inner";
+                                    delay-ms: 0
+                                    side: "right"
+                                    placement-gap: 16
+                                    box @part(trigger) {
+                                        width: 42px
+                                        height: 28px
+                                    }
+                                    box @part(content) {
+                                        width: 85px
+                                        height: 64px
+                                        scroll_view &scroller { key: "scroller";
+                                            scroll-axis: "vertical"
+                                            width: 80px
+                                            height: 60px
+                                            box {
+                                                width: 72px
+                                                height: 260px
+                                                flex-shrink: 0
+                                            }
                                         }
                                     }
                                 }
@@ -746,15 +1160,38 @@ fn nested_hover_cards_keep_ancestors_open_while_the_deepest_card_scrolls() {
 fn outside_wheel_dismisses_layer_before_editing_drag_number() {
     let mut ui = Harness::from_source(
         r#"
+        @fret(1)
+
         template Main {
-            box width=420 height=340 flex-direction=column {
-                popover id=popover dismiss-on-wheel=#true {
-                    box part=trigger width=40 height=24
-                    box part=content width=60 height=30
+            box {
+                width: 420px
+                height: 340px
+                flex-direction: "column"
+                popover &popover { key: "popover";
+                    dismiss-on-wheel: true
+                    box @part(trigger) {
+                        width: 40px
+                        height: 24px
+                    }
+                    box @part(content) {
+                        width: 60px
+                        height: 30px
+                    }
                 }
-                drag_number id=number default-value=4 step=2 width=160 height=24 flex-direction=row {
-                    box part=handle width=80 height=24
-                    text_input part=input width=60 height=24
+                drag_number &number { key: "number";
+                    default-value: 4
+                    step: 2
+                    width: 160px
+                    height: 24px
+                    flex-direction: "row"
+                    box @part(handle) {
+                        width: 80px
+                        height: 24px
+                    }
+                    text_input @part(input) {
+                        width: 60px
+                        height: 24px
+                    }
                 }
             }
         }
@@ -906,13 +1343,34 @@ fn toast_deck_is_bounded_and_resumes_timers_without_reusing_live_identity() {
 #[test]
 fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
     let source = r#"
-        keyframes fade { at 0 { opacity 1; }; at 1 { opacity 0; }; }
-        style ".notice" { exit fade "100ms" linear; }
+        @fret(1)
+
+        keyframes fade {
+            from {
+                opacity: 1
+            }
+            to {
+                opacity: 0
+            }
+        }
+        style (.notice) {
+            @animation(track: "fade", frames: "fade", duration: 100.0ms, curve: "linear", phase: "exit")
+        }
         template Main {
-            toast_viewport id=deck width=160 {
-                box part=item width=140 height=28 class=notice {
-                    text "" part=message
-                    box part=toast-dismiss width=28 height=20 aria-label="Dismiss"
+            toast_viewport &deck { key: "deck";
+                width: 160px
+                box @part(item) {
+                    width: 140px
+                    height: 28px
+                    class: "notice"
+                    text @part(message) {
+                        value: ""
+                    }
+                    box @part(toast-dismiss) {
+                        width: 28px
+                        height: 20px
+                        aria-label: "Dismiss"
+                    }
                 }
             }
         }
@@ -1012,7 +1470,7 @@ fn missing_replacement_content_is_a_structured_error() {
         let mut ui = Harness::new(skin);
         let dialog = ui.control(skin.dialog);
         let retained = ui.part(dialog, "content");
-        let invalid = skin.source.replacen("part=content", "", 1);
+        let invalid = skin.source.replacen("@part(content)", "", 1);
         let error = ui
             .runtime
             .reload(
@@ -1045,11 +1503,11 @@ fn alert_dialog_rejects_a_candidate_with_the_safe_action_outside_content() {
     assert!(ui.store.set(inside, UiValue::from("other")));
     assert!(ui.store.set(outside, UiValue::from("safe-action")));
     let invalid = QUARRY
-        .replace("part=safe-action", "part=\"{inside_part}\"")
+        .replace("@part(safe-action)", "@part(name: inside_part)")
         .replace(
-            "alert_dialog id=warning dismiss-on-backdrop=#true {",
-            r#"alert_dialog id=warning dismiss-on-backdrop=#true {
-            box part="{outside_part}""#,
+            "alert_dialog &warning { key: \"warning\";",
+            r#"alert_dialog &warning { key: "warning";
+            box @part(name: outside_part)"#,
         );
     let error = ui
         .runtime
@@ -1073,11 +1531,13 @@ fn alert_dialog_rejects_a_candidate_with_the_safe_action_outside_content() {
 
 #[test]
 fn alert_dialog_focuses_content_when_the_safe_action_cannot_take_focus() {
-    for attribute in [Some("disabled=#true"), Some("focus-mode=none"), None] {
+    for attribute in [Some("disabled: true"), Some(r#"focus-mode: "none""#), None] {
         let mut ui = Harness::new(&SKINS[0]);
         if let Some(attribute) = attribute {
-            let source =
-                QUARRY.replace("part=safe-action", &format!("part=safe-action {attribute}"));
+            let source = QUARRY.replace(
+                "@part(safe-action) {",
+                &format!("@part(safe-action) {{ {attribute};"),
+            );
             ui.runtime
                 .reload(
                     &mut ui.tree,
@@ -1119,7 +1579,7 @@ fn overlay_exit_preserves_local_open_after_the_controller_detaches() {
     assert!(ui.tree.pseudo_state(content).contains(PseudoState::EXITING));
     assert!(!ui.tree.pseudo_state(content).contains(PseudoState::OPEN));
 
-    let source = QUARRY.replace("popover id=sample", "box id=sample");
+    let source = QUARRY.replace("popover &sample", "box &sample");
     ui.runtime
         .reload(
             &mut ui.tree,

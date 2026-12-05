@@ -297,7 +297,7 @@ impl Tabs {
                         _ => {
                             close.is_some()
                                 || mount
-                                    .event_action(root, &fret_core::EventKind::named("close"))
+                                    .event_route(tree, root, &fret_core::EventKind::named("close"))
                                     .is_some()
                         }
                     };

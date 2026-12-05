@@ -1,137 +1,220 @@
+@fret(1)
+
 import "inspector_section.fret"
-
-style ".studio-asset-grid" { width "100%"; flex-direction column; bg $surface.raised; }
-style ".studio-asset-viewport" {
-    width "100%"
-    min-width 0
-    flex-wrap wrap
-    align-items start
-    gap $space.sm
-    padding $space.sm
-    clip-children #true
-    overscroll-behavior contain
-    bg $surface.input
+style (.studio-asset-grid) {
+    width: 100%
+    flex-direction: "column"
+    bg: $(surface.raised)
 }
-style ".studio-asset-empty" {
-    width "100%"
-    padding $space.md
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-sm
+style (.studio-asset-viewport) {
+    width: 100%
+    min-width: 0px
+    flex-wrap: "wrap"
+    align-items: "start"
+    gap: $(space.sm)
+    padding: $(space.sm)
+    clip-children: true
+    overscroll-behavior: "contain"
+    bg: $(surface.input)
 }
-style ".studio-asset-card" {
-    width "100%"
-    height "100%"
-    flex-direction column
-    border-width 1
-    border-color $border.subtle
-    radius $radius.sm
-    bg $surface.raised
-    clip-children #true
-    transition bg "80ms" ease-out
-    transition border-color "80ms" ease-out
+style (.studio-asset-empty) {
+    width: 100%
+    padding: $(space.md)
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
 }
-style ".studio-asset-card:hover" { bg $surface.hover; border-color $border.strong; }
-style ".studio-asset-card:active" { bg $surface.pressed; transition bg "0ms" linear; transition border-color "0ms" linear; }
-style ".studio-asset-card:selected" { bg $accent.subtle; border-color $accent.primary; }
-style ".studio-asset-card:selected:hover" { bg "{mix($accent.subtle, $surface.hover, 0.35)}"; border-color $accent.primary; }
-style ".studio-asset-card:selected:active" { bg "{mix($accent.subtle, $surface.pressed, 0.6)}"; border-color $accent.primary; }
-style ".studio-asset-card:focus-visible" { ring-width 2; ring-offset 0; ring-color $border.focus; }
-style ".studio-asset-preview" {
-    height 0
-    flex-grow 1
-    align-items center
-    justify-content center
-    gap $space.sm
-    padding-x $space.sm
-    border-bottom-width 1
-    border-color $border.subtle
-    bg $surface.input
+style (.studio-asset-card) {
+    width: 100%
+    height: 100%
+    flex-direction: "column"
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.sm)
+    bg: $(surface.raised)
+    clip-children: true
+    @transition(bg, 80.0ms, "ease-out")
+    @transition(border-color, 80.0ms, "ease-out")
 }
-style ".studio-asset-type" {
-    min-width 0
-    padding-x $space.sm
-    radius $radius.sm
-    bg $surface.elevated
-    font-family $font.ui
-    font-size $font.size-sm
-    line-height 16
-    color $text.muted
-    wrap #false
-    text-overflow ellipsis
-    text-box-trim "cap-alphabetic"
+style (.studio-asset-card:hover) {
+    bg: $(surface.hover)
+    border-color: $(border.strong)
 }
-style ".studio-asset-caption" {
-    width "100%"
-    height 22
-    flex-shrink 0
-    padding-x $space.md
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
-    line-height 18
-    vertical-align center
-    color $text.primary
-    wrap #false
-    text-overflow ellipsis
-    text-box-trim "cap-alphabetic"
+style (.studio-asset-card:active) {
+    bg: $(surface.pressed)
+    @transition(bg, 0.0ms, "linear")
+    @transition(border-color, 0.0ms, "linear")
 }
-
-export template "AssetGrid" {
-    param label "Assets"
-    param tile_width 96
-    param tile_height 64
-    param view_height 144
-    param sticky_headers #true
-    param virtual #false
-    param content_height 0
-    param empty #false
-    param empty_label "No assets"
-
-    box id=asset-browser part=asset-browser class=studio-asset-grid ...rest {
-        box id=header part=header class=studio-panel-header {
-            text id=title part=title class=studio-panel-title value="{label}"
-            slot tools id=slot-tools
+style (.studio-asset-card:selected) {
+    bg: $(accent.subtle)
+    border-color: $(accent.primary)
+}
+style (.studio-asset-card:selected:hover) {
+    bg: mix($(accent.subtle), $(surface.hover), 0.35)
+    border-color: $(accent.primary)
+}
+style (.studio-asset-card:selected:active) {
+    bg: mix($(accent.subtle), $(surface.pressed), 0.6)
+    border-color: $(accent.primary)
+}
+style (.studio-asset-card:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.studio-asset-preview) {
+    height: 0px
+    flex-grow: 1
+    align-items: "center"
+    justify-content: "center"
+    gap: $(space.sm)
+    padding-x: $(space.sm)
+    border-bottom-width: 1
+    border-color: $(border.subtle)
+    bg: $(surface.input)
+}
+style (.studio-asset-type) {
+    min-width: 0px
+    padding-x: $(space.sm)
+    radius: $(radius.sm)
+    bg: $(surface.elevated)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    line-height: 16px
+    color: $(text.muted)
+    wrap: false
+    text-overflow: "ellipsis"
+    text-box-trim: "cap-alphabetic"
+}
+style (.studio-asset-caption) {
+    width: 100%
+    height: 22px
+    flex-shrink: 0
+    padding-x: $(space.md)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 500
+    line-height: 18px
+    vertical-align: "center"
+    color: $(text.primary)
+    wrap: false
+    text-overflow: "ellipsis"
+    text-box-trim: "cap-alphabetic"
+}
+export template AssetGrid {
+    param label: String = "Assets"
+    param tile_width: Int = 96
+    param tile_height: Int = 64
+    param view_height: Int = 144
+    param sticky_headers: Bool = true
+    param virtual: Bool = false
+    param content_height: Int = 0
+    param empty: Bool = false
+    param empty_label: String = "No assets"
+    event context_menu()
+    forward root: Props<Layout, Paint, A11y>
+    col &asset_browser @part(asset-browser) ...root {
+        class: "studio-asset-grid"
+        on context-menu => emit self::context_menu()
+        box &header @part(header) {
+            key: "header"
+            class: "studio-panel-header"
+            text &title @part(title) {
+                key: "title"
+                class: "studio-panel-title"
+                value: label
+            }
+            slot tools
         }
-        if "{virtual}" id=virtual-assets {
-            scroll_view id=assets-scroll part=grid role=listbox labelled-by="#title" scroll-axis=vertical \
-                width="100%" height="{view_height}" bg=$surface.track border-color=$border.focus overscroll-behavior=contain {
-                box id=assets-content width="100%" height="{content_height}" flex-shrink=0 {
-                    slot default id=slot-default
+        if (virtual) {
+            scroll_view &assets_scroll @part(grid) {
+                key: "assets-scroll"
+                role: "listbox"
+                labelled-by: "#title"
+                scroll-axis: "vertical"
+                width: 100%
+                height: view_height
+                bg: $(surface.track)
+                border-color: $(border.focus)
+                overscroll-behavior: "contain"
+                box &assets_content {
+                    key: "assets-content"
+                    width: 100%
+                    height: content_height
+                    flex-shrink: 0
+                    slot default
                 }
             }
-        }
-        else {
-            data_grid id=grid part=grid class=studio-asset-viewport height="{view_height}" \
-                tile-width="{tile_width}" tile-height="{tile_height}" header-height=24 \
-                sticky-headers="{sticky_headers}" labelled-by="#title" {
-                slot default id=slot-default
+        } else {
+            data_grid &grid @part(grid) {
+                key: "grid"
+                class: "studio-asset-viewport"
+                height: view_height
+                tile-width: tile_width
+                tile-height: tile_height
+                header-height: 24
+                sticky-headers: sticky_headers
+                labelled-by: "#title"
+                slot default
             }
         }
-        if "{empty}" id=assets-is-empty {
-            slot empty id=slot-empty {
-                text id=assets-empty part=empty class=studio-asset-empty value="{empty_label}"
+        if (empty) {
+            slot empty {
+                text &assets_empty @part(empty) {
+                    class: "studio-asset-empty"
+                    value: empty_label
+                }
             }
         }
     }
 }
-
-export template "AssetTile" {
-    param asset_key ""
-    param label "Untitled"
-    param kind_label "Asset"
-    param selected #false
-    param on_select "fret-ui-studio.assets.select"
-
-    button id=tile part=tile class=studio-asset-card role=option selected="{selected}" \
-        aria-label="{label}" on-click="{on_select}" arg="{asset_key}" ...rest {
-        box id=preview part=preview class=studio-asset-preview pointer-filter=ignore-tree {
-            slot preview id=slot-preview {
-                icon "M12 3 3 8.5v7L12 21l9-5.5v-7ZM3 8.5 12 14l9-5.5M12 14v7" \
-                    stroke-width=2 width=16 height=16 flex-shrink=0 color=$text.secondary
-                text id=type part=type class=studio-asset-type value="{kind_label}"
+export template AssetTile {
+    param asset_key: RowKey = ""
+    param label: String = "Untitled"
+    param kind_label: String = "Asset"
+    param selected: Bool = false
+    param draggable: Bool = false
+    param drag_kind: Int? = null
+    param drag_handle: RowKey? = null
+    param drag_effect: "move" | "copy" | "link" = "move"
+    param drag_preview: String? = null
+    event select(RowKey)
+    forward root: Props<Layout, Paint, A11y>
+    button &tile @part(tile) ...root {
+        key: "tile"
+        class: "studio-asset-card"
+        role: "option"
+        selected: selected
+        draggable: draggable
+        drag-kind: drag_kind
+        drag-handle: drag_handle
+        drag-effect: drag_effect
+        drag-preview: drag_preview
+        aria-label: label
+        on click => emit self::select(asset_key)
+        box &preview export @part(preview) {
+            key: "preview"
+            class: "studio-asset-preview"
+            pointer-filter: "ignore-tree"
+            slot preview {
+                icon {
+                    path: "M12 3 3 8.5v7L12 21l9-5.5v-7ZM3 8.5 12 14l9-5.5M12 14v7"
+                    stroke-width: 2
+                    width: 16px
+                    height: 16px
+                    flex-shrink: 0
+                    color: $(text.secondary)
+                }
+                text &type @part(type) {
+                    class: "studio-asset-type"
+                    value: kind_label
+                }
             }
         }
-        text id=caption part=caption class=studio-asset-caption value="{label}" pointer-filter=ignore-tree
+        text &caption export @part(caption) {
+            key: "caption"
+            class: "studio-asset-caption"
+            value: label
+            pointer-filter: "ignore-tree"
+        }
     }
 }

@@ -1,7 +1,9 @@
 #![doc = include_str!("../README.md")]
 
+mod manifest;
 mod paths;
 mod render;
+mod types;
 
 use std::{
     borrow::Cow,
@@ -13,11 +15,16 @@ use std::{
 };
 
 use fret_data::{
-    BlueprintError, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue,
+    BlueprintError, BlueprintNode, SourceSpan, UiBlueprint,
     asset::{AssetProvider, AssetUri, LoadOutcome, load_blueprint},
-    patch::CustomTagSpec,
+    patch::{CompiledModule, CustomTagSpec},
+    schema::{DescriptorCatalog, EngineRegistryPins, EngineSchemaManifest},
 };
 use thiserror::Error;
+
+pub use manifest::{
+    BindingManifest, BindingPath, DependencyPin, ParameterContract, ParameterMode, TemplateContract,
+};
 
 /// Configures which handles are emitted and their Rust names and types.
 #[derive(Debug, Clone, Default)]
@@ -32,8 +39,21 @@ pub struct Options {
     pub path_names: BTreeMap<String, String>,
     /// Field names for actions. These also determine the constant and enum variant names.
     pub action_names: BTreeMap<String, String>,
+    /// Edition used to reserve Rust keywords in generated identifiers.
+    pub edition: RustEdition,
     /// Additional tags recognized by the compiler. Supply the descriptors used by your runtime.
     pub custom_tags: Vec<CustomTagSpec>,
+    /// If supplied, require these engine schema pins and embed their digest in the bindings.
+    pub engine_schema: Option<EngineSchemaManifest>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RustEdition {
+    E2015,
+    E2018,
+    E2021,
+    #[default]
+    E2024,
 }
 
 /// Rust source and the deduplicated source documents that produced it.
@@ -43,6 +63,7 @@ pub struct Generated {
     /// Sorted canonical URIs of the loaded source and its transitive imports.
     /// Empty for an inline blueprint parsed without a provider.
     pub dependencies: Vec<AssetUri>,
+    pub manifest: BindingManifest,
 }
 
 impl Generated {
@@ -108,6 +129,10 @@ fn output_target(path: &Path) -> io::Result<Cow<'_, Path>> {
 pub enum Error {
     #[error(transparent)]
     Blueprint(#[from] BlueprintError),
+    #[error(transparent)]
+    Descriptor(#[from] fret_data::schema::DescriptorError),
+    #[error("engine schema manifest mismatch: expected {expected}, linked {actual}")]
+    EngineSchemaMismatch { expected: String, actual: String },
     #[error("load imports through an AssetProvider before generating bindings ({span:?})")]
     UnresolvedImports { span: SourceSpan },
     #[error("conflicting extern declarations for {name:?}: {first:?} and {second:?}")]
@@ -145,6 +170,31 @@ pub enum Error {
 
 /// Generates Rust handles for a single document or a blueprint with loaded imports.
 pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated, Error> {
+    generate_with(blueprint, options, |blueprint| {
+        blueprint.compile(&options.custom_tags)
+    })
+}
+
+/// Generates bindings using a descriptor catalog locked to qualified runtime registrations.
+pub fn generate_with_descriptor_catalog(
+    blueprint: &UiBlueprint,
+    options: &Options,
+    catalog: &DescriptorCatalog,
+    registrations: &[(&'static str, CustomTagSpec)],
+) -> Result<Generated, Error> {
+    generate_with(blueprint, options, |blueprint| {
+        blueprint.compile_with_descriptor_catalog(catalog, registrations)
+    })
+}
+
+fn generate_with(
+    blueprint: &UiBlueprint,
+    options: &Options,
+    compile: impl FnOnce(
+        UiBlueprint,
+    )
+        -> Result<std::sync::Arc<fret_data::patch::CompiledModule>, BlueprintError>,
+) -> Result<Generated, Error> {
     if blueprint.dependencies.is_empty()
         && let Some(import) = blueprint.declarations("import").next().or_else(|| {
             blueprint
@@ -155,8 +205,55 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
     {
         return Err(Error::UnresolvedImports { span: import.span });
     }
+    let compiled = compile(blueprint.clone()).map_err(|error| compile_error(blueprint, error))?;
+    let prepared = prepare(&compiled, options)?;
+    let code = render::code(
+        options.module.as_deref(),
+        &prepared.paths,
+        &prepared.actions,
+        &prepared.catalog,
+        &prepared.codec_code,
+        prepared.manifest.engine_schema_digest.as_deref(),
+    );
+    Ok(Generated {
+        code,
+        dependencies: prepared
+            .manifest
+            .dependencies
+            .iter()
+            .map(|pin| pin.uri.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        manifest: prepared.manifest,
+    })
+}
+
+/// Computes stable signatures for the generated host API of an already linked module.
+/// Use the same options for both sides of an ABI comparison.
+/// `custom_tags` is only used when linking. If `engine_schema` is supplied, it
+/// must match the linked descriptors of both modules and the runtime's registry pins.
+/// Source revisions and presentation-only edits do not affect these signatures.
+pub fn abi_signatures(
+    compiled: &CompiledModule,
+    options: &Options,
+) -> Result<BTreeMap<String, String>, Error> {
+    let prepared = prepare(compiled, options)?;
+    Ok(prepared.abi_signatures(options))
+}
+
+struct Prepared {
+    manifest: BindingManifest,
+    paths: paths::Handles,
+    actions: Vec<ActionHandle>,
+    catalog: [(&'static str, Vec<Name>); 4],
+    codec_code: String,
+}
+
+fn prepare(compiled: &CompiledModule, options: &Options) -> Result<Prepared, Error> {
+    let blueprint = compiled.documents();
     if let Some(module) = &options.module
-        && !is_identifier(module)
+        && !is_identifier(module, options.edition)
     {
         return Err(Error::InvalidIdentifier {
             kind: "module",
@@ -165,29 +262,42 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
         });
     }
 
-    let externs = extern_contracts(blueprint)?;
-    let compiled = blueprint.clone().compile(&options.custom_tags)?;
+    let engine_digest = options
+        .engine_schema
+        .as_ref()
+        .map(|expected| check_engine_schema(compiled, expected))
+        .transpose()?;
+    let graph = compiled.type_graph();
+    let mut codecs = types::Codecs::new(graph, options.edition);
+    codecs.source_types(blueprint)?;
     let manifest = match &options.entry {
         Some(entry) => compiled.manifest(entry)?,
         None => compiled.manifest_all()?,
     };
-    let paths = paths::Handles::collect(blueprint, &manifest, &externs, options)?;
+    let paths = paths::Handles::collect(blueprint, &manifest, graph, &mut codecs, options)?;
 
-    let actions = actions(names(
-        manifest
-            .actions
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect(),
-        Some(&options.action_names),
-        "action",
-    )?)?;
+    let actions = actions(
+        blueprint,
+        graph,
+        &mut codecs,
+        &options.action_names,
+        names(
+            manifest
+                .actions
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect(),
+            Some(&options.action_names),
+            "action",
+            options.edition,
+        )?,
+    )?;
     let reachable: BTreeSet<_> = manifest
         .templates
         .iter()
         .map(|entry| paths::span_key(entry.span))
         .collect();
-    let mut templates = BTreeSet::new();
+    let mut templates = BTreeMap::new();
     let mut slots = BTreeSet::new();
     for node in blueprint.declarations("template") {
         if reachable.contains(&paths::span_key(node.span)) {
@@ -195,7 +305,7 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
                 && let Some(name) = canonical_name(blueprint, node)
                 && compiled.is_entry_template(&name)
             {
-                templates.insert(name);
+                templates.insert(name, TemplateContract::from_template(node, graph));
             }
             collect_slots(&node.children, false, &mut slots);
         }
@@ -204,42 +314,113 @@ pub fn generate(blueprint: &UiBlueprint, options: &Options) -> Result<Generated,
         .declarations("theme")
         .filter_map(|node| canonical_name(blueprint, node))
         .collect();
+    let slots = names(slots, None, "slot", options.edition)?;
+    let assets = names(
+        manifest
+            .assets
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect(),
+        None,
+        "asset",
+        options.edition,
+    )?;
+    let mut manifest = BindingManifest::new(blueprint, &paths, &actions, &slots, &assets);
+    manifest.engine_schema_digest = engine_digest;
+    (manifest.types, manifest.type_signatures) = codecs.manifest_types();
     let catalog = [
         (
             "Templates",
             names(
-                templates.iter().map(Cow::as_ref).collect(),
+                templates.keys().map(Cow::as_ref).collect(),
                 None,
                 "template",
+                options.edition,
             )?,
         ),
         (
             "Themes",
-            names(themes.iter().map(Cow::as_ref).collect(), None, "theme")?,
-        ),
-        ("Slots", names(slots, None, "slot")?),
-        (
-            "Assets",
             names(
-                manifest
-                    .assets
-                    .iter()
-                    .map(|entry| entry.name.as_str())
-                    .collect(),
+                themes.iter().map(Cow::as_ref).collect(),
                 None,
-                "asset",
+                "theme",
+                options.edition,
             )?,
         ),
+        ("Slots", slots),
+        ("Assets", assets),
     ];
-    let dependencies: BTreeSet<_> = blueprint
-        .dependencies
-        .iter()
-        .map(|dep| dep.uri.clone())
+    manifest.templates = templates
+        .into_iter()
+        .map(|(name, contract)| (name.into_owned(), contract))
         .collect();
-    Ok(Generated {
-        code: render::code(options.module.as_deref(), &paths, &actions, &catalog),
-        dependencies: dependencies.into_iter().collect(),
+    Ok(Prepared {
+        manifest,
+        paths,
+        actions,
+        catalog,
+        codec_code: codecs.finish(),
     })
+}
+
+impl Prepared {
+    fn abi_signatures(&self, options: &Options) -> BTreeMap<String, String> {
+        let mut signatures = BTreeMap::new();
+        if let Some(module) = &options.module {
+            signatures.insert("module".into(), module.clone());
+        }
+        if let Some(digest) = &self.manifest.engine_schema_digest {
+            signatures.insert("engine-schema".into(), digest.clone());
+        }
+        for (name, shape) in &self.manifest.type_signatures {
+            signatures.insert(format!("type:{name}"), shape.clone());
+        }
+        for path in &self.paths.paths {
+            signatures.insert(
+                format!("path:{:?}:{:?}", path.base, path.channel),
+                format!(
+                    "{} {:?} writable={} scope={:?} codec={:?}",
+                    path.name.ident,
+                    path.ty.as_ref().map(paths::PathType::signature),
+                    path.writable,
+                    path.scope,
+                    path.wire_codec,
+                ),
+            );
+        }
+        for path in &self.paths.locals {
+            signatures.insert(
+                format!("local:{:?}:{:?}:{:?}", path.owner, path.state, path.channel),
+                format!(
+                    "{} {:?} writable={}",
+                    path.name.constant,
+                    path.ty.as_ref().map(paths::PathType::signature),
+                    path.writable
+                ),
+            );
+        }
+        for action in &self.actions {
+            signatures.insert(
+                format!("action:{}", action.name.source),
+                format!(
+                    "{} {} {:?} codec={:?}",
+                    action.name.ident,
+                    action.variant,
+                    action.payload.as_ref().map(|payload| &payload.signature),
+                    action.wire_codec,
+                ),
+            );
+        }
+        for (name, template) in &self.manifest.templates {
+            signatures.insert(format!("template:{name}"), format!("{template:?}"));
+        }
+        for (group, entries) in &self.catalog {
+            for name in entries {
+                signatures.insert(format!("{group}:{}", name.source), name.constant.clone());
+            }
+        }
+        signatures
+    }
 }
 
 /// Loads a document and its imports before generating handles. Returns `None` while assets are pending.
@@ -262,7 +443,7 @@ fn collect_slots<'a>(nodes: &'a [BlueprintNode], use_body: bool, slots: &mut BTr
     for node in nodes {
         let name = match node.tag.as_str() {
             "slot" if !use_body => node.arg(0),
-            "host_slot" => node.prop("id"),
+            "host_slot" => node.prop("key").or_else(|| node.prop("id")),
             _ => None,
         };
         if let Some(name) = name.and_then(|entry| entry.as_str()) {
@@ -272,74 +453,47 @@ fn collect_slots<'a>(nodes: &'a [BlueprintNode], use_body: bool, slots: &mut BTr
     }
 }
 
-struct Extern {
-    kind: &'static str,
-    ty: Option<&'static str>,
-    read_only: bool,
-    span: SourceSpan,
-}
-
-fn extern_contracts(blueprint: &UiBlueprint) -> Result<BTreeMap<&str, Extern>, Error> {
-    let mut contracts = BTreeMap::<_, Extern>::new();
-    for node in blueprint.declarations("extern") {
-        let name = node
-            .arg(0)
-            .and_then(|entry| entry.as_str())
-            .ok_or_else(|| BlueprintError::new(node.span, "expected an extern path name"))?;
-        let entry = node
-            .arg(1)
-            .ok_or_else(|| BlueprintError::new(node.span, "expected an extern type"))?;
-        let (kind, ty) = entry.as_str().and_then(extern_kind).ok_or_else(|| {
-            BlueprintError::new(
-                entry.span,
-                format!("unknown extern value kind for {name:?}"),
-            )
-        })?;
-        let read_only = node
-            .prop("read-only")
-            .is_some_and(|entry| matches!(entry.value, PropExpr::Literal(UiValue::Bool(true))));
-        if let Some(first) = contracts.get(name) {
-            if (first.kind, first.read_only) != (kind, read_only) {
-                return Err(Error::ConflictingExtern {
-                    name: name.to_owned(),
-                    first: first.span,
-                    second: node.span,
-                });
-            }
-        } else {
-            contracts.insert(
-                name,
-                Extern {
-                    kind,
-                    ty,
-                    read_only,
-                    span: node.span,
-                },
-            );
+fn compile_error(blueprint: &UiBlueprint, error: BlueprintError) -> Error {
+    if error.message == "conflicting extern declarations" {
+        let mut externs = blueprint.declarations("extern");
+        if let Some(second) = externs.find(|node| node.span == error.span)
+            && let Some(name) = second.arg(0).and_then(|entry| entry.as_str())
+            && let Some(first) = blueprint
+                .declarations("extern")
+                .take_while(|node| node.span != second.span)
+                .find(|node| node.arg(0).and_then(|entry| entry.as_str()) == Some(name))
+        {
+            return Error::ConflictingExtern {
+                name: name.to_owned(),
+                first: first.span,
+                second: second.span,
+            };
         }
     }
-    Ok(contracts)
+    error.into()
 }
 
-fn extern_kind(kind: &str) -> Option<(&'static str, Option<&'static str>)> {
-    Some(match kind {
-        "bool" => ("bool", Some("::core::primitive::bool")),
-        "i32" => ("i32", Some("::core::primitive::i32")),
-        "int" | "i64" => ("i64", Some("::core::primitive::i64")),
-        "f32" => ("f32", Some("::core::primitive::f32")),
-        "float" | "f64" => ("f64", Some("::core::primitive::f64")),
-        "string" | "str" => ("string", Some("::std::sync::Arc<::core::primitive::str>")),
-        "vec2" => ("vec2", Some("[::core::primitive::f32; 2]")),
-        "vec3" => ("vec3", Some("[::core::primitive::f32; 3]")),
-        "vec4" => ("vec4", Some("[::core::primitive::f32; 4]")),
-        "color" => ("color", Some("::fret_render::Color")),
-        "length" => ("length", Some("::fret_core::layout::Length")),
-        "texture" => ("texture", Some("::fret_render::TextureId")),
-        "null" => ("null", None),
-        "list" => ("list", None),
-        "object" => ("object", None),
-        _ => return None,
-    })
+fn check_engine_schema(
+    compiled: &fret_data::patch::CompiledModule,
+    expected: &EngineSchemaManifest,
+) -> Result<String, Error> {
+    expected.validate()?;
+    let pins = EngineRegistryPins {
+        intrinsics: expected.intrinsics.clone(),
+        codecs: expected.codecs.clone(),
+        directives: expected.directives.clone(),
+        capabilities: expected.capabilities.clone(),
+        reflection: expected.reflection.clone(),
+    };
+    let actual = compiled.engine_schema_manifest(expected.engine_contract, pins)?;
+    let digest = expected.digest();
+    if actual != *expected {
+        return Err(Error::EngineSchemaMismatch {
+            expected: digest,
+            actual: actual.digest(),
+        });
+    }
+    Ok(digest)
 }
 
 struct Name {
@@ -351,34 +505,71 @@ struct Name {
 struct ActionHandle {
     name: Name,
     variant: String,
+    payload: Option<types::Codec>,
+    wire_codec: Option<String>,
 }
 
-fn actions(names: Vec<Name>) -> Result<Vec<ActionHandle>, Error> {
+fn actions(
+    blueprint: &UiBlueprint,
+    graph: &fret_data::schema::TypeGraph,
+    codecs: &mut types::Codecs<'_>,
+    overrides: &BTreeMap<String, String>,
+    names: Vec<Name>,
+) -> Result<Vec<ActionHandle>, Error> {
+    let declarations: BTreeMap<_, _> = blueprint
+        .declarations("action")
+        .filter_map(|node| Some((node.arg(0)?.as_str()?, node)))
+        .collect();
     let mut used = BTreeMap::new();
     names
         .into_iter()
         .map(|name| {
-            let mut variant = String::new();
-            for word in name.ident.split('_').filter(|word| !word.is_empty()) {
-                let (first, rest) = word.split_at(1);
-                variant.push_str(&first.to_ascii_uppercase());
-                variant.push_str(rest);
-            }
-            if variant.starts_with(|ch: char| ch.is_ascii_digit()) {
-                variant.insert_str(0, "Binding");
-            } else if variant == "Self" {
+            let declaration = declarations.get(name.source.as_str());
+            let alias = declaration
+                .and_then(|node| node.arg(0)?.annotation.as_deref())
+                .filter(|_| !overrides.contains_key(&name.source));
+            let mut variant = pascal_case(alias.unwrap_or(&name.ident));
+            if variant == "Self" {
                 variant.push_str("Action");
             }
             unique(&mut used, "action variant", &name.source, &variant)?;
-            Ok(ActionHandle { name, variant })
+            let payload = declaration
+                .and_then(|node| graph.declaration_type(node.span))
+                .map(|id| codecs.codec(id))
+                .transpose()?;
+            Ok(ActionHandle {
+                name,
+                variant,
+                payload,
+                wire_codec: declaration
+                    .and_then(|node| node.prop("@codec")?.as_str())
+                    .map(str::to_owned),
+            })
         })
         .collect()
+}
+
+fn pascal_case(name: &str) -> String {
+    let mut ident = String::new();
+    for word in name
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        let (first, rest) = word.split_at(1);
+        ident.push_str(&first.to_ascii_uppercase());
+        ident.push_str(rest);
+    }
+    if ident.is_empty() || ident.starts_with(|ch: char| ch.is_ascii_digit()) {
+        ident.insert_str(0, "Binding");
+    }
+    ident
 }
 
 fn names(
     names: BTreeSet<&str>,
     overrides: Option<&BTreeMap<String, String>>,
     kind: &'static str,
+    edition: RustEdition,
 ) -> Result<Vec<Name>, Error> {
     if let Some(overrides) = overrides {
         validate_overrides(overrides, &names, kind)?;
@@ -392,6 +583,7 @@ fn names(
                 source,
                 overrides.and_then(|map| map.get(source)),
                 kind,
+                edition,
                 &mut used,
             )
         })
@@ -403,10 +595,11 @@ fn name(
     hint: &str,
     rename: Option<&String>,
     kind: &'static str,
+    edition: RustEdition,
     used: &mut BTreeMap<String, String>,
 ) -> Result<Name, Error> {
     let ident = match rename {
-        Some(ident) if is_identifier(ident) => ident.clone(),
+        Some(ident) if is_identifier(ident, edition) => ident.clone(),
         Some(ident) => {
             return Err(Error::InvalidIdentifier {
                 kind,
@@ -415,9 +608,9 @@ fn name(
             });
         }
         None if kind == "path" && source.starts_with('$') => {
-            default_identifier(&format!("token {hint}"))
+            default_identifier(&format!("token {hint}"), edition)
         }
-        None => default_identifier(hint),
+        None => default_identifier(hint, edition),
     };
     unique(used, kind, source, &ident)?;
     let constant = ident.to_ascii_uppercase();
@@ -459,7 +652,7 @@ fn validate_overrides(
     Ok(())
 }
 
-fn default_identifier(name: &str) -> String {
+fn default_identifier(name: &str, edition: RustEdition) -> String {
     let ident = name
         .split(|ch: char| !ch.is_ascii_alphanumeric())
         .filter(|part| !part.is_empty())
@@ -472,19 +665,20 @@ fn default_identifier(name: &str) -> String {
     if ident.starts_with(|ch: char| ch.is_ascii_digit()) {
         return format!("binding_{ident}");
     }
-    if !is_identifier(&ident) {
+    if !is_identifier(&ident, edition) {
         return format!("{ident}_");
     }
     ident
 }
 
-fn is_identifier(ident: &str) -> bool {
-    ident != "gen"
+fn is_identifier(ident: &str, edition: RustEdition) -> bool {
+    !(ident == "gen" && edition >= RustEdition::E2024)
         && ident.bytes().any(|byte| byte.is_ascii_alphanumeric())
         && ident
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-        && syn::parse_str::<syn::Ident>(ident).is_ok()
+        && (syn::parse_str::<syn::Ident>(ident).is_ok()
+            || edition == RustEdition::E2015 && matches!(ident, "async" | "await" | "dyn"))
 }
 
 #[cfg(all(test, unix))]
@@ -507,6 +701,7 @@ mod tests {
         let generated = Generated {
             code: "new output".into(),
             dependencies: Vec::new(),
+            manifest: BindingManifest::default(),
         };
 
         assert!(generated.write_if_changed(&output).unwrap());

@@ -1,7 +1,13 @@
-extern relay bool read-only=#true
-action request_relay
+@fret(1)
+
+extern readonly relay: Bool = "relay"
+action request_relay() = "request_relay"
 template Instrument {
-    toggle value="{relay}" on-change=request_relay {
-        text "Relay" part=trigger
+    toggle {
+        value: relay
+        on change => emit request_relay()
+        text @part(trigger) {
+            value: "Relay"
+        }
     }
 }

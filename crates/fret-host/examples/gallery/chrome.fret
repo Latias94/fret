@@ -1,49 +1,80 @@
-import "@fret-ui/app/components/button.fret" as=app
+@fret(1)
 
-style ".showcase-bar" {
-    width "100%"
-    min-height 48
-    flex-shrink 0
-    align-items center
-    justify-content space-between
-    gap $app::space.sm
-    padding $app::space.sm
-    padding-start $app::space.lg
-    padding-end $app::space.lg
-    bg $app::surface.raised
-    border-bottom-width 1
-    border-color $app::border.subtle
+import "@fret-ui/app/components/button.fret" as app
+extern readonly status: String? = "showcase.status"
+extern readonly current_theme: String? = "showcase.theme"
+action change_view(String) = "showcase.view"
+action change_direction() = "showcase.dir"
+action change_theme(String) = "showcase.theme"
+style (.showcase-bar) {
+    width: 100%
+    min-height: 48px
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "space-between"
+    gap: $(app::space.sm)
+    padding: $(app::space.sm)
+    padding-start: $(app::space.lg)
+    padding-end: $(app::space.lg)
+    bg: $(app::surface.raised)
+    border-bottom-width: 1
+    border-color: $(app::border.subtle)
 }
-style ".showcase-group" { align-items center; gap $app::space.xs; }
-style ".showcase-status" {
-    width 0
-    min-width 0
-    flex-grow 1
-    color $app::text.muted
-    font-family $app::font.ui
-    font-size $app::font.size-sm
-    wrap #false
-    text-overflow ellipsis
-    text-align end
+style (.showcase-group) {
+    align-items: "center"
+    gap: $(app::space.xs)
 }
-
+style (.showcase-status) {
+    width: 0px
+    min-width: 0px
+    flex-grow: 1
+    color: $(app::text.muted)
+    font-family: $(app::font.ui)
+    font-size: $(app::font.size-sm)
+    wrap: false
+    text-overflow: "ellipsis"
+    text-align: "end"
+}
 export template ShowcaseBar {
-    param view
-    box id=showcase-bar class=showcase-bar {
-        box class=showcase-group role=navigation aria-label="Registry view" {
-            use app::Button id=nav-app test-id=nav-app size=sm label="App" selected="{view == 'app'}" \
-                variant="{view == 'app' ? 'secondary' : 'ghost'}" action="showcase.view" payload="app"
-            use app::Button id=nav-studio test-id=nav-studio size=sm label="Studio" selected="{view == 'studio'}" \
-                variant="{view == 'studio' ? 'secondary' : 'ghost'}" action="showcase.view" payload="studio"
-            use app::Button id=nav-dual test-id=nav-dual size=sm label="Dual" selected="{view == 'dual'}" \
-                variant="{view == 'dual' ? 'secondary' : 'ghost'}" action="showcase.view" payload="dual"
+    param view: "app" | "studio" | "dual" | "story"
+    row &showcase_bar {
+        class: "showcase-bar"
+        row {
+            class: "showcase-group"
+            role: "navigation"
+            aria-label: "Registry view"
+            app::Button &nav_app(test_id: "nav-app", size: sm, label: "App", selected: view == "app", variant: view == "app" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_view("app")
+            }
+            app::Button &nav_studio(test_id: "nav-studio", size: sm, label: "Studio", selected: view == "studio", variant: view == "studio" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_view("studio")
+            }
+            app::Button &nav_dual(test_id: "nav-dual", size: sm, label: "Dual", selected: view == "dual", variant: view == "dual" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_view("dual")
+            }
         }
-        text id=showcase-status class=showcase-status value="{showcase.status}" role=status aria-live=polite
-        box class=showcase-group role=group aria-label="Appearance" {
-            use app::Button id=dir-toggle test-id=dir-toggle size=sm label="{$locale.dir == 'rtl' ? 'RTL' : 'LTR'}" variant=ghost action="showcase.dir"
-            use app::Button id=theme-dark test-id=theme-dark size=sm label="Dark" variant="{showcase.theme == 'dark' ? 'secondary' : 'ghost'}" action="showcase.theme" payload="dark"
-            use app::Button id=theme-light test-id=theme-light size=sm label="Light" variant="{showcase.theme == 'light' ? 'secondary' : 'ghost'}" action="showcase.theme" payload="light"
-            use app::Button id=theme-hc test-id=theme-hc size=sm label="High contrast" variant="{showcase.theme == 'high-contrast' ? 'secondary' : 'ghost'}" action="showcase.theme" payload="high-contrast"
+        text &showcase_status {
+            class: "showcase-status"
+            value: status ?? ""
+            role: "status"
+            aria-live: "polite"
+        }
+        row {
+            class: "showcase-group"
+            role: "group"
+            aria-label: "Appearance"
+            app::Button &dir_toggle(test_id: "dir-toggle", size: sm, label: $(locale.dir) == "rtl" ? "RTL" : "LTR", variant: ghost) {
+                on activate => emit change_direction()
+            }
+            app::Button &theme_dark(test_id: "theme-dark", size: sm, label: "Dark", variant: current_theme == "dark" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_theme("dark")
+            }
+            app::Button &theme_light(test_id: "theme-light", size: sm, label: "Light", variant: current_theme == "light" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_theme("light")
+            }
+            app::Button &theme_hc(test_id: "theme-hc", size: sm, label: "High contrast", variant: current_theme == "high-contrast" ? app::ButtonVariant::secondary : app::ButtonVariant::ghost) {
+                on activate => emit change_theme("high-contrast")
+            }
         }
     }
 }

@@ -54,7 +54,7 @@ presentation through `softbuffer` on native desktop or Canvas2D in the browser. 
 
 | Layer | Crates and assets |
 | --- | --- |
-| Retained runtime | `fret-core` owns the structure-of-arrays `UiTree`, layout, text, input and semantics. `fret-data` compiles KDL v2 `.fret` files, bindings and themes. |
+| Retained runtime | `fret-core` owns the structure-of-arrays `UiTree`, layout, text, input and semantics. `fret-data` compiles `@fret(1)` documents, bindings and themes. |
 | Controls and workbench subsystems | `fret-base` provides headless controls and virtualization. `fret-canvas`, `fret-inspector` and `fret-devtools` handle specialized workflows. The optional hostless `fret-dockspace` kit adapts `dockspace` to Fret panes. |
 | Rendering | `fret-render` defines the shared `DrawList`. `fret-wgpu` records into caller-owned passes with a cap of five built-in WGSL files. `fret-cpu` rasterizes into caller-owned pixel buffers. |
 | Optional integrations | `fret-a11y` projects semantics to AccessKit. `fret-host` supplies a native `winit` shell. [Companion kits](kits/README.md) provide assets, testing, binding generation and more. |

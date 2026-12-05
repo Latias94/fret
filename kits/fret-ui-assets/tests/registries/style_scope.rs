@@ -8,41 +8,68 @@ fn private_rules_follow_authored_nodes_through_wrappers_and_slots() {
     pack.replace(
         "container.fret",
         r#"
-        style ".scoped" { width 20; }
-        export template Container {
-            box class=scoped id=shell ...rest { slot default id=content; }
+        @fret(1)
+
+        style (.scoped) {
+            width: 20px
         }
-    "#
+        export template Container {
+            forward root: Props<Paint>
+            box &shell ...root {
+                key: "shell"
+                class: "scoped"
+                slot default @key("content")
+            }
+        }
+        "#
         .into(),
     );
     pack.replace(
         "component.fret",
         r#"
+        @fret(1)
+
         import "container.fret"
-        style ".scoped" { width 40; }
-        style ".forwarded" { height 24; }
+        style (.scoped) {
+            width: 40px
+        }
+        style (.forwarded) {
+            height: 24px
+        }
         export template Component {
-            use Container ...rest {
-                slot default id=container-contents {
-                    box class=scoped id=authored
-                    slot default id=callers-content
+            forward root: Props<Paint>
+            Container ...root {
+                slot default @key("container-contents") {
+                    box &authored {
+                        key: "authored"
+                        class: "scoped"
+                    }
+                    slot default @key("callers-content")
                 }
             }
         }
-    "#
+        "#
         .into(),
     );
     pack.replace(
         "scopes.fret",
         r#"
+        @fret(1)
+
         import "component.fret"
-        style ".scoped" { width 60; }
+        style (.scoped) {
+            width: 60px
+        }
         template Fixture {
-            use Component id=component class=forwarded opacity=0.5 {
-                box class=scoped id=caller
+            Component &component {
+                root { class: "forwarded"; opacity: 0.5 }
+                box &caller {
+                    key: "caller"
+                    class: "scoped"
+                }
             }
         }
-    "#
+        "#
         .into(),
     );
     let tester =
@@ -73,7 +100,7 @@ fn app_select_and_command_results_keep_their_chrome() {
         false,
     );
     let tree = &tester.tree;
-    let trigger = keyed(&tester, "select-trigger");
+    let trigger = keyed(&tester, "select_trigger");
     let style = tree.style(trigger).unwrap();
     assert_eq!(style.justify_content, JustifyContent::SPACE_BETWEEN);
     assert_eq!(style.background, token(&tester, "$surface.input"));
@@ -84,7 +111,7 @@ fn app_select_and_command_results_keep_their_chrome() {
         tree.bounds(keyed(&tester, "select")).unwrap().width
     );
     assert!(
-        tree.bounds(keyed(&tester, "select-value")).unwrap().x
+        tree.bounds(keyed(&tester, "select_value")).unwrap().x
             > tree.bounds(trigger).unwrap().x + 1.0
     );
 
@@ -123,12 +150,16 @@ fn studio_panel_headers_keep_their_layout_and_palette() {
         );
         let tree = &tester.tree;
         let snapshot = tester.snapshot();
+        let mount = tester.mounted().unwrap();
         for panel in ["outliner", "asset-browser", "console"] {
-            let [header] = Finder::Key("header")
-                .within(Finder::Key(panel))
-                .find(&snapshot)
+            let [panel_root] = snapshot
+                .nodes
+                .iter()
+                .filter_map(|node| (mount.part(node.id) == Some(panel)).then_some(node.id))
+                .collect::<Vec<_>>()
                 .try_into()
                 .unwrap();
+            let header = tree.find_by_key(panel_root, "header").unwrap();
             let title = tree.children(header)[0];
             let header_style = tree.style(header).unwrap();
             let title_style = tree.style(title).unwrap();
@@ -181,18 +212,24 @@ fn studio_log_details_align_with_the_message_column() {
     let tester = mount_studio_component(
         "components/log_console",
         r#"
-        use LogRow id=ltr entry="{entry}"
-        use LogRow id=rtl entry="{entry}" direction=rtl
-        use LogRow id=plain
+        LogRow &ltr(entry: entry)
+        box {
+            direction: "rtl"
+            LogRow &rtl(entry: entry)
+        }
+        LogRow &plain()
         "#,
         store,
     );
     let tree = &tester.tree;
-    let [ltr, rtl, plain] = tree
-        .children(keyed(&tester, "component-fixture"))
+    let [ltr, rtl_wrapper, plain] = tree
+        .children(keyed(&tester, "component_fixture"))
         .try_into()
         .unwrap();
-    for (key, row) in [("ltr", ltr), ("rtl", rtl)] {
+    let [rtl] = tree.children(rtl_wrapper) else {
+        panic!("expected one RTL log row");
+    };
+    for (key, row) in [("ltr", ltr), ("rtl", *rtl)] {
         let bounds = |part| tree.bounds(tree.find_by_key(row, part).unwrap()).unwrap();
         let message = bounds("message");
         let detail = bounds("detail");

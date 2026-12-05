@@ -17,31 +17,58 @@ use smol_str::SmolStr;
 #[test]
 fn schema_accepts_w2b_visuals_typography_and_editor_options() {
     let module = parse_blueprint(
-        r##"
-        tokens { editor-ink "#336699"; }
-        style ".panel" {
-            color-matrix "grayscale(1) saturate(0.5) hue-rotate(90deg) sepia(0.8) brightness(1.2) contrast(1.1)"
-            backdrop-saturation 0.5
+        r#"
+        @fret(1)
+
+        @tokens {
+            editor-ink: #336699
         }
-        style ".label" {
-            overflow-wrap anywhere
-            word-break keep-all
-            white-space pre-line
-            word-spacing "2px"
-            font-width "75%"
-            text-overflow middle-ellipsis
-            visible-chars 3
-            visible-ratio 0.5
-            visible-chars-mode before-shaping
-            text-effect "wave(4, 0.5, 6)"
+        style (.panel) {
+            color-matrix: "grayscale(1) saturate(0.5) hue-rotate(90deg) sepia(0.8) brightness(1.2) contrast(1.1)"
+            backdrop-saturation: 0.5
+        }
+        style (.label) {
+            overflow-wrap: "anywhere"
+            word-break: "keep-all"
+            white-space: "pre-line"
+            word-spacing: 2px
+            font-width: 75%
+            text-overflow: "middle-ellipsis"
+            visible-chars: 3
+            visible-ratio: 0.5
+            visible-chars-mode: "before-shaping"
+            text-effect: "wave(4, 0.5, 6)"
         }
         template Main {
-            box class=panel
-            nine_slice nine-slice-x=tile nine-slice-y=tile-fit omit-center=#true radial-fill=0.25 radial-start-angle="90deg" radial-clockwise=#false
-            text "Status" class=label
-            text-input "Filter" select-all-on-focus=#true deselect-on-focus-loss=#false middle-mouse-paste=#true max-length=12 caret-blink-ms=#null ime-purpose=search caret-color=$editor-ink selection-color=$editor-ink placeholder-color=$editor-ink
+            box {
+                class: "panel"
+            }
+            nine_slice {
+                nine-slice-x: "tile"
+                nine-slice-y: "tile-fit"
+                omit-center: true
+                radial-fill: 0.25
+                radial-start-angle: "90deg"
+                radial-clockwise: false
+            }
+            text {
+                value: "Status"
+                class: "label"
+            }
+            text_input {
+                value: "Filter"
+                select-all-on-focus: true
+                deselect-on-focus-loss: false
+                middle-mouse-paste: true
+                max-length: 12
+                caret-blink-ms: null
+                ime-purpose: "search"
+                caret-color: $(editor-ink)
+                selection-color: $(editor-ink)
+                placeholder-color: $(editor-ink)
+            }
         }
-        "##,
+        "#,
     )
     .unwrap()
     .compile(&[])
@@ -57,27 +84,27 @@ fn invalid_w2b_literals_report_the_property_and_source_span() {
         ("box", "filter", "\"brightness(2)contrast(1)\""),
         ("box", "filter", "\"hue-rotate(NaNdeg)\""),
         ("box", "backdrop-saturation", "-0.5"),
-        ("sprite", "nine-slice-x", "repeat"),
+        ("sprite", "nine-slice-x", "\"repeat\""),
         ("sprite", "omit-center", "1"),
         ("sprite", "radial-fill", "1.1"),
         ("sprite", "radial-start-angle", "\"2px\""),
         ("sprite", "radial-clockwise", "1"),
-        ("text", "overflow-wrap", "break-all"),
-        ("text", "word-break", "anywhere"),
-        ("text", "white-space", "collapse"),
+        ("text", "overflow-wrap", "\"break-all\""),
+        ("text", "word-break", "\"anywhere\""),
+        ("text", "white-space", "\"collapse\""),
         ("text", "word-spacing", "\"25%\""),
         ("text", "font-width", "0"),
         ("text", "text-overflow", "1"),
         ("text", "visible-chars", "1.5"),
         ("text", "visible-ratio", "1e100"),
-        ("text", "visible-chars-mode", "grapheme"),
+        ("text", "visible-chars-mode", "\"grapheme\""),
         ("text", "text-effect", "\"wave(2, NaN, 3)\""),
-        ("text", "caret-color", "bogus"),
+        ("text", "caret-color", "\"bogus\""),
         ("text_input", "max-length", "-1"),
         ("text_input", "caret-blink-ms", "4294967296"),
-        ("text_input", "ime-purpose", "invalid"),
+        ("text_input", "ime-purpose", "\"invalid\""),
     ] {
-        let source = format!("template Main {{ {tag} {property}={value}; }}");
+        let source = format!("@fret(1)\ntemplate Main {{ {tag} {{ {property}: {value} }} }}");
         match parse_blueprint(&source).unwrap().compile(&[]) {
             Ok(module) => assert!(
                 module
@@ -98,12 +125,25 @@ fn invalid_w2b_literals_report_the_property_and_source_span() {
 #[test]
 fn filter_alias_cascades_and_filter_functions_apply_left_to_right() {
     let source = parse_blueprint(
-        r##"
-        style ".glass" { filter "sepia(1)"; }
-        template Main {
-            box key=glass class=glass width=40 height=40 bg="#ffffff" backdrop-blur=6 backdrop-saturation="{saturation}" color-matrix="{chain}"
+        r#"
+        @fret(1)
+
+        style (.glass) {
+            filter: "sepia(1)"
         }
-        "##,
+        template Main {
+            box &glass {
+                key: "glass"
+                class: "glass"
+                width: 40px
+                height: 40px
+                bg: #ffffff
+                backdrop-blur: 6
+                backdrop-saturation: saturation
+                color-matrix: chain
+            }
+        }
+        "#,
     )
     .unwrap();
     let mut tree = UiTree::new();
@@ -161,12 +201,24 @@ fn filter_alias_cascades_and_filter_functions_apply_left_to_right() {
     assert_eq!(tree.backdrop_saturation(glass), 0.0);
 
     let revised = parse_blueprint(
-        r##"
-        style ".glass" { filter "sepia(1)"; }
-        template Main {
-            box key=glass class=glass width=40 height=40 bg="#ffffff" backdrop-blur=6 color-matrix=none
+        r#"
+        @fret(1)
+
+        style (.glass) {
+            filter: "sepia(1)"
         }
-        "##,
+        template Main {
+            box &glass {
+                key: "glass"
+                class: "glass"
+                width: 40px
+                height: 40px
+                bg: #ffffff
+                backdrop-blur: 6
+                color-matrix: "none"
+            }
+        }
+        "#,
     )
     .unwrap();
     patch_blueprint(&mut tree, &mut store, &mut mounted, revised).unwrap();
@@ -179,13 +231,28 @@ fn filter_alias_cascades_and_filter_functions_apply_left_to_right() {
 fn sprite_styles_use_top_origin_and_update_groups_from_bindings() {
     let source = parse_blueprint(
         r#"
-        style "nine_slice" {
-            nine-slice-y tile-fit
-            omit-center #true
+        @fret(1)
+
+        style (nine_slice) {
+            nine-slice-y: "tile-fit"
+            omit-center: true
         }
         template Main {
-            sprite width=32 height=32 texture="{atlas}" radial-fill="{amount}" radial-start-angle="{start}" radial-clockwise="{clockwise}"
-            nine_slice width=32 height=32 texture="{atlas}" nine-slice="{insets}" nine-slice-x="{horizontal}"
+            sprite {
+                width: 32px
+                height: 32px
+                texture: atlas
+                radial-fill: amount
+                radial-start-angle: start
+                radial-clockwise: clockwise
+            }
+            nine_slice {
+                width: 32px
+                height: 32px
+                texture: atlas
+                nine-slice: insets
+                nine-slice-x: horizontal
+            }
         }
         "#,
     )
@@ -257,29 +324,45 @@ fn sprite_styles_use_top_origin_and_update_groups_from_bindings() {
 #[test]
 fn text_styles_bind_reveal_and_effect_and_resolve_lexical_editor_colors() {
     let source = parse_blueprint(
-        r##"
-        tokens { editor-ink "#336699"; }
-        theme high-contrast { editor-ink "#ffffff"; }
-        style ".label" {
-            overflow-wrap anywhere
-            word-break keep-all
-            white-space pre-line
-            word-spacing "-2px"
-            font-width "75%"
-            text-overflow middle-ellipsis
-            visible-ratio 0.5
-            visible-chars-mode before-shaping
+        r#"
+        @fret(1)
+
+        @tokens {
+            editor-ink: #336699
         }
-        style ".editor" {
-            caret-color $editor-ink
-            selection-color $editor-ink
-            placeholder-color $editor-ink
+        theme high_contrast {
+            @tokens {
+                editor-ink: #ffffff
+            }
+        }
+        style (.label) {
+            overflow-wrap: "anywhere"
+            word-break: "keep-all"
+            white-space: "pre-line"
+            word-spacing: -2px
+            font-width: 75%
+            text-overflow: "middle-ellipsis"
+            visible-ratio: 0.5
+            visible-chars-mode: "before-shaping"
+        }
+        style (.editor) {
+            caret-color: $(editor-ink)
+            selection-color: $(editor-ink)
+            placeholder-color: $(editor-ink)
         }
         template Main {
-            text "Status" class=label visible-chars="{count}" text-effect="{effect}"
-            text-area "Filter" class=editor
+            text {
+                value: "Status"
+                class: "label"
+                visible-chars: count
+                text-effect: effect
+            }
+            text_area {
+                value: "Filter"
+                class: "editor"
+            }
         }
-        "##,
+        "#,
     )
     .unwrap();
     let mut tree = UiTree::new();
@@ -323,7 +406,7 @@ fn text_styles_bind_reveal_and_effect_and_resolve_lexical_editor_colors() {
         [Some(Color::from_srgb8(0x33, 0x66, 0x99, 0xff)); 3]
     );
     mounted
-        .set_themes(&mut tree, &mut store, ["high-contrast".into()])
+        .set_themes(&mut tree, &mut store, ["high_contrast".into()])
         .unwrap();
     assert_eq!(editor_colors(&tree), [Some(Color::WHITE); 3]);
 
@@ -352,10 +435,28 @@ fn text_styles_bind_reveal_and_effect_and_resolve_lexical_editor_colors() {
 fn text_input_options_reach_retained_edit_config() {
     let source = parse_blueprint(
         r#"
+        @fret(1)
+
         template Main {
-            text-input "Filter" select-all-on-focus=#true deselect-on-focus-loss=#false middle-mouse-paste=#true max-length=12 caret-blink-ms=#null ime-purpose=search
-            text_area "Notes" primary-enter-submit=#true clear-on-escape=#true
-            text_input "Amount" caret-blink-ms=0 ime-purpose=decimal
+            text_input {
+                value: "Filter"
+                select-all-on-focus: true
+                deselect-on-focus-loss: false
+                middle-mouse-paste: true
+                max-length: 12
+                caret-blink-ms: null
+                ime-purpose: "search"
+            }
+            text_area {
+                value: "Notes"
+                primary-enter-submit: true
+                clear-on-escape: true
+            }
+            text_input {
+                value: "Amount"
+                caret-blink-ms: 0
+                ime-purpose: "decimal"
+            }
         }
         "#,
     )

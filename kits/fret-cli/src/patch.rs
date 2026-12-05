@@ -7,13 +7,15 @@ use std::{
 };
 
 use fret_data::{
-    PatchOp, SandboxLimits, SandboxPolicy, UiBlueprint,
+    BlueprintDraft, SandboxLimits, SandboxPolicy, UiBlueprint,
     asset::{AssetProvider, AssetStatus, AssetUri, LoadOutcome, load_blueprint},
 };
 use fret_tooling::{
     Source, SourceOverlay,
-    patch::{PatchError, baseline_version, plan_patch_in_scope},
-    sha256,
+    catalog::{TagScope, standard_descriptor_catalog},
+    patch::{PatchBatch, PatchImport, PatchSnapshot, plan_patch_checked, preview_patch_impact},
+    semantic::DocumentIndex,
+    sha256, standard_tags,
 };
 use serde_json::{Value, json};
 
@@ -27,7 +29,7 @@ use crate::{
     utf8,
 };
 
-pub(super) const USAGE: &str = "Usage: fret patch <entry.fret> --ops <ops.json|-> [--sandbox|--commit] [--baseline <version>] \\
+pub(super) const USAGE: &str = "Usage: fret patch <entry.fret> [--ops <protocol-2-batch.json|->] [--sandbox|--commit] [--baseline <version>] [--approval <digest>] \\
 [--writable <file>]... [--data mock.json] [--preview-out|-o|--output|--out <out.png>] [--format human|json] \\
 [--entry <template>] [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
 
@@ -35,8 +37,9 @@ pub(super) const USAGE: &str = "Usage: fret patch <entry.fret> --ops <ops.json|-
 pub(super) struct Options<'a> {
     pub input: &'a Path,
     pub sources: &'a Sources,
-    pub ops: &'a [PatchOp],
+    pub batch: Option<&'a PatchBatch>,
     pub baseline: Option<&'a str>,
+    pub approval: Option<&'a str>,
     pub writable: &'a [PathBuf],
     pub commit: bool,
     pub draft: Option<&'a BTreeMap<String, Source>>,
@@ -58,6 +61,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let mut data = None;
     let mut mode = None;
     let mut baseline = None;
+    let mut approval = None;
     let mut writable = Vec::new();
     let mut output = None;
     let mut json_format = false;
@@ -76,6 +80,9 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             Some("--data") => set_once(&mut data, PathBuf::from(next(&mut args, &arg)?), "--data")?,
             Some("--baseline") => {
                 set_once(&mut baseline, utf8(next(&mut args, &arg)?)?, "--baseline")?
+            }
+            Some("--approval") => {
+                set_once(&mut approval, utf8(next(&mut args, &arg)?)?, "--approval")?
             }
             Some("--writable") => writable.push(PathBuf::from(next(&mut args, &arg)?)),
             Some("--sandbox" | "--commit") => set_once(&mut mode, arg == "--commit", "patch mode")?,
@@ -104,7 +111,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
         }
     }
     let input = input.ok_or(USAGE)?;
-    let ops = read_ops(ops.as_deref().ok_or(USAGE)?)?;
+    let batch = ops.as_deref().map(read_ops).transpose()?;
     preview.data = data
         .as_deref()
         .map(|path| -> CliResult<_> {
@@ -129,8 +136,9 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let result = execute(Options {
         input: &input,
         sources: &sources,
-        ops: &ops,
+        batch: batch.as_ref(),
         baseline: baseline.as_deref(),
+        approval: approval.as_deref(),
         writable: &writable,
         commit: mode.unwrap_or(false),
         draft: None,
@@ -146,6 +154,12 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
             result.baseline
         );
         println!("{}", serde_json::to_string_pretty(&result.report["diff"])?);
+        if !result.report["impact"].is_null() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result.report["impact"])?
+            );
+        }
         if !result.success {
             println!(
                 "{}",
@@ -158,11 +172,17 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
 
 pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
     if options.commit
-        && (options.baseline.is_none() || options.writable.is_empty() || options.draft.is_some())
+        && (options.batch.is_none()
+            || options.approval.is_none()
+            || options.writable.is_empty()
+            || options.draft.is_some())
     {
-        return Err("--commit requires --baseline and at least one --writable file".into());
+        return Err("--commit requires --ops, --approval and at least one --writable file".into());
     }
-    if options.ops.len() > SandboxLimits::default().max_patch_ops_per_batch {
+    if options
+        .batch
+        .is_some_and(|batch| batch.ops.len() > SandboxLimits::default().max_patch_ops_per_batch)
+    {
         return Err("patch batch exceeds the maximum operation count".into());
     }
     let (files, input) = options.sources.resolve(options.input)?;
@@ -171,7 +191,8 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
     let mut provider = files.provider()?;
     let disk = load(&mut *provider, &uri)?;
     let backing = backing_paths(&files, &disk);
-    let baseline = workspace_baseline(&disk, &backing);
+    let disk_snapshot = snapshot(&files, &*provider, &uri, &disk, &backing)?;
+    let baseline = disk_snapshot.baseline();
     if options
         .baseline
         .is_some_and(|expected| expected != baseline)
@@ -240,28 +261,57 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
             .into());
         }
     }
-    let plan = plan_patch_in_scope(blueprint, options.ops, |uri| {
-        if !permitted.contains(uri) {
-            return Err(PatchError::ReadOnly(uri.into()));
+    let candidate_snapshot;
+    let snapshot = if options.draft.is_some() {
+        candidate_snapshot = snapshot(&files, &existing, &uri, blueprint, &backing)?;
+        &candidate_snapshot
+    } else {
+        &disk_snapshot
+    };
+    let empty_batch = PatchBatch {
+        protocol: 2,
+        baseline: snapshot.baseline(),
+        ops: Vec::new(),
+    };
+    let plan = plan_patch_checked(
+        snapshot,
+        options.batch.unwrap_or(&empty_batch),
+        &standard_tags(),
+    )?;
+    for name in plan.drafts.keys() {
+        let name = name.as_str();
+        if !permitted.contains(name) {
+            return Err(format!("read-only patch source {name}").into());
         }
-        let path = sources[uri];
+        let path = sources[name];
         if let Some((&alias, _)) = sources
             .iter()
-            .find(|(name, candidate)| **name != uri && **candidate == path)
+            .find(|(other, candidate)| **other != name && **candidate == path)
         {
-            return Err(PatchError::AliasedSource {
-                uri: uri.into(),
-                alias: alias.into(),
-            });
+            return Err(format!("aliased patch source {name}: {alias}").into());
         }
-        Ok(())
-    })?;
+    }
+    if options.commit && options.approval != plan.approval.as_deref() {
+        return Err("patch approval does not match the baseline and operation batch".into());
+    }
     let mut before_options = options.preview.clone();
     before_options.png = false;
-    let before =
-        preview::preview_blueprint(&mut existing, &uri, blueprint, &before_options)?.report;
+    let (before, baseline_mount) =
+        preview::preview_patch_baseline(&mut existing, &uri, blueprint, &before_options)?;
+    let impact = baseline_mount
+        .filter(|_| !plan.drafts.is_empty())
+        .map(|mount| {
+            let bindgen = fret_bindgen::Options::default();
+            preview_patch_impact(snapshot, &plan, mount, |module| {
+                fret_bindgen::abi_signatures(module, &bindgen).map_err(|error| error.to_string())
+            })
+            .map_or_else(
+                |error| json!({"error": error.to_string()}),
+                |report| json!(report),
+            )
+        });
     current.extend(
-        plan.sources
+        plan.drafts
             .iter()
             .map(|(uri, source)| (uri.clone(), source.clone())),
     );
@@ -270,10 +320,11 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
         sources: &current,
     };
     // The preview uses isolated tree and store instances with no host action handlers.
+    let candidate = BlueprintDraft::new(load(&mut overlay, &uri)?);
     let after = preview::preview_draft(
         &mut overlay,
         &uri,
-        plan.draft(),
+        &candidate,
         &options.preview,
         &SandboxPolicy::trusted(),
         None,
@@ -284,8 +335,8 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
         publish_preview(path, png)?;
     }
     if success && options.commit {
-        let mut writes = Vec::with_capacity(plan.sources.len());
-        for (name, edited) in &plan.sources {
+        let mut writes = Vec::with_capacity(plan.drafts.len());
+        for (name, edited) in &plan.drafts {
             let path = sources
                 .get(name.as_str())
                 .ok_or("patch target is not a workspace file")?
@@ -312,9 +363,19 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
             || {
                 let (fresh_files, fresh_input) = fresh_sources()?;
                 let fresh_uri = fresh_files.project_uri(&fresh_input)?;
-                let fresh = load(&mut *fresh_files.provider()?, &fresh_uri)
+                let mut fresh_provider = fresh_files.provider()?;
+                let fresh = load(&mut *fresh_provider, &fresh_uri)
                     .map_err(|error| format!("stale patch baseline: {error}"))?;
-                if workspace_baseline(&fresh, &backing_paths(&fresh_files, &fresh)) != baseline {
+                if self::snapshot(
+                    &fresh_files,
+                    &*fresh_provider,
+                    &fresh_uri,
+                    &fresh,
+                    &backing_paths(&fresh_files, &fresh),
+                )?
+                .baseline()
+                    != baseline
+                {
                     return Err("stale patch baseline: entry or imported source changed".into());
                 }
                 Ok(())
@@ -322,17 +383,29 @@ pub(super) fn execute(options: Options<'_>) -> CliResult<ResultReport> {
             || {
                 let (fresh_files, _) = fresh_sources()?;
                 verify_read_only_sources(&fresh_files, &disk, &backing, |uri| {
-                    plan.sources.contains_key(uri)
+                    plan.drafts.contains_key(uri)
                 })
             },
         )?;
     }
     let diff = preview::diff(&before, &after.report);
+    let next_baseline = self::snapshot(
+        &files,
+        &overlay,
+        &uri,
+        candidate.source(),
+        &backing_paths(&files, candidate.source()),
+    )?
+    .baseline();
     let report = json!({
-        "baseline": baseline,
+        "protocol": 2,
+        "baseline": plan.baseline,
+        "draft_baseline": next_baseline,
+        "approval": plan.approval,
         "status": if !success { "failed" } else if options.commit { "committed" } else { "sandboxed" },
         "sources": current.keys().collect::<Vec<_>>(),
         "diff": diff,
+        "impact": impact,
         "preview": after.report,
     });
     Ok(ResultReport {
@@ -357,16 +430,78 @@ fn backing_paths(files: &Files, blueprint: &UiBlueprint) -> BackingPaths {
         .collect()
 }
 
-fn workspace_baseline(blueprint: &UiBlueprint, backing: &BackingPaths) -> String {
-    let mut version = baseline_version(blueprint).into_bytes();
-    for dependency in &blueprint.dependencies {
-        let bytes = backing[&dependency.uri]
-            .as_deref()
-            .map_or(&[][..], |path| path.as_os_str().as_encoded_bytes());
-        version.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        version.extend_from_slice(bytes);
+fn snapshot(
+    files: &Files,
+    provider: &dyn AssetProvider,
+    entry: &AssetUri,
+    blueprint: &UiBlueprint,
+    backing: &BackingPaths,
+) -> CliResult<PatchSnapshot> {
+    let mut snapshot = PatchSnapshot {
+        entry: entry.to_string(),
+        catalog: standard_descriptor_catalog(),
+        ..PatchSnapshot::default()
+    };
+    let lock = files
+        .root()
+        .join(fret_tooling::registry_lock::FRET_LOCK_FILE);
+    match read_source(files.root(), &lock) {
+        Ok(bytes) => {
+            snapshot.context.lock_digests.insert(
+                fret_tooling::registry_lock::FRET_LOCK_FILE.into(),
+                sha256(&bytes),
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
-    sha256(&version)
+    for dependency in &blueprint.dependencies {
+        let uri = &dependency.uri;
+        if snapshot.sources.contains_key(uri.as_str()) {
+            continue;
+        }
+        let text = std::str::from_utf8(
+            blueprint
+                .source_snapshot(dependency.file_id)
+                .ok_or("missing patch source snapshot")?
+                .bytes(),
+        )?;
+        snapshot
+            .sources
+            .insert(uri.to_string(), Source::new(uri.as_str(), text));
+        if let Some(path) = backing[uri].as_deref() {
+            snapshot
+                .context
+                .package_uris
+                .insert(uri.to_string(), sha256(path.as_os_str().as_encoded_bytes()));
+        }
+        let mut scope = TagScope {
+            package: uri.package_id().unwrap_or_default().to_owned(),
+            ..Default::default()
+        };
+        for import in DocumentIndex::new(uri.as_str(), text).imports() {
+            let target = provider
+                .package_roots()
+                .resolve_ref(uri, &fret_data::asset::AssetRef::new(&import.path)?)?;
+            let package = target.package_id().unwrap_or_default();
+            snapshot.context.ordered_imports.push(PatchImport {
+                from: uri.to_string(),
+                document: target.to_string(),
+                package: package.to_owned(),
+                alias: import.alias.clone(),
+            });
+            scope
+                .import_packages
+                .insert(import.path.clone(), package.to_owned());
+            if let Some(alias) = &import.alias {
+                scope.aliases.insert(alias.clone(), package.to_owned());
+            } else if !package.is_empty() {
+                scope.imports.push(package.to_owned());
+            }
+        }
+        snapshot.tag_scopes.insert(uri.to_string(), scope);
+    }
+    Ok(snapshot)
 }
 
 fn verify_read_only_sources(
@@ -431,7 +566,7 @@ fn load(provider: &mut dyn AssetProvider, uri: &AssetUri) -> CliResult<UiBluepri
     }
 }
 
-fn read_ops(path: &Path) -> CliResult<Vec<PatchOp>> {
+fn read_ops(path: &Path) -> CliResult<PatchBatch> {
     let bytes = if path == Path::new("-") {
         read_json(io::stdin().lock())?
     } else {
@@ -461,9 +596,9 @@ mod tests {
             let root = temp.path().canonicalize().unwrap();
             let entry = root.join("entry.fret");
             let editable = root.join("editable.fret");
-            let entry_bytes = b"import \"editable.fret\"\nimport \"@test/read-only/label.fret\"\ntemplate Main { text \"A\"; }\n";
-            let editable_bytes = b"state editable 1\n";
-            let label = b"export template Label { text \"read only\"; }\n";
+            let entry_bytes = b"@fret(1)\nimport \"editable.fret\"\nimport \"@test/read-only/label.fret\"\ntemplate Main { text(\"A\"); }\n";
+            let editable_bytes = b"@fret(1)\nstate editable: Int = 1\n";
+            let label = b"@fret(1)\nexport template Label { text(\"read only\"); }\n";
             fs::write(&entry, entry_bytes).unwrap();
             fs::write(&editable, editable_bytes).unwrap();
             for name in ["original", "alternate"] {
@@ -480,8 +615,8 @@ mod tests {
             let uri = files.project_uri(&entry).unwrap();
             let before = load(&mut *files.provider().unwrap(), &uri).unwrap();
             let backing = backing_paths(&files, &before);
-            let entry_after = b"template Main { text \"B\"; }\n";
-            let editable_after = b"state editable 2\n";
+            let entry_after = b"@fret(1)\ntemplate Main { text(\"B\"); }\n";
+            let editable_after = b"@fret(1)\nstate editable: Int = 2\n";
             let writes = vec![
                 Write {
                     path: entry.clone(),

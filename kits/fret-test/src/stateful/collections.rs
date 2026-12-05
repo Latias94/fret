@@ -49,12 +49,17 @@ impl VariableList {
             })
             .collect();
         let segments = SegmentTree::new(model.iter().map(|row| row.size).collect()).unwrap();
-        let source = r#"
-            template ListRow {
-                state label ""
-                text id=list_label text="{label}" font-size=10
-            }
-        "#;
+        let source = r#"@fret(1)
+
+template ListRow {
+    state label: String = ""
+    text {
+        key: "list_label"
+        text: label
+        font-size: 10px
+    }
+}
+"#;
         let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
         let mut list = Self {
             next: model.len() as u32,
@@ -394,16 +399,29 @@ pub(super) struct VirtualTree {
 
 impl VirtualTree {
     pub(super) fn new(ui: &mut FretTester) -> Self {
-        let source = r#"
-            template TreeLine {
-                state row_key ""
-                state label ""
-                box id=tree_item width=164 height=20 part=item {
-                    text id=tree_label text="{label}" width=90 font-size=12
-                    text_input id=tree_editor part=input width=70 height=20 font-size=12
-                }
-            }
-        "#;
+        let source = r#"@fret(1)
+
+template TreeLine {
+    state row_key: String = ""
+    state label: String = ""
+    box &tree_item @part(item) {
+        key: "tree_item"
+        width: 164px
+        height: 20px
+        text {
+            key: "tree_label"
+            text: label
+            width: 90px
+            font-size: 12px
+        }
+        text_input &tree_editor @part(input) {
+            width: 70px
+            height: 20px
+            font-size: 12px
+        }
+    }
+}
+"#;
         let module = parse_blueprint(source).unwrap().compile(&[]).unwrap();
         let control = ui.base.control(node(ui, "outline")).unwrap();
         let outline = Self {

@@ -1,6 +1,6 @@
 use super::{
     ActiveInputDevice, CaptureIntercept, ChangeSource, CommitPolicy, CueTrigger, HitFilter,
-    InputEvent, InputPath, InputResponse, KeyCode, KeyStroke, NavDirection, SeatId,
+    InputEvent, InputPath, InputResponse, KeyCode, KeyStroke, NavDirection, RoutingReason, SeatId,
 };
 use crate::EventKind;
 use crate::{
@@ -139,10 +139,11 @@ impl UiTree {
         })
     }
 
-    pub(super) fn global_shortcuts_allowed(&self, root: NodeId) -> bool {
-        !self
-            .interactive_layers(root)
-            .any(|layer| layer.block_shortcuts || layer.kind == LayerKind::Modal)
+    pub(super) fn global_shortcuts_allowed(&self, root: NodeId, target: Option<NodeId>) -> bool {
+        !self.interactive_layers(root).any(|layer| {
+            self.layer_matches_mount(layer, target)
+                && (layer.block_shortcuts || layer.kind == LayerKind::Modal)
+        })
     }
 
     fn shortcut_editor(&self, root: NodeId, seat: SeatId) -> Option<NodeId> {
@@ -175,7 +176,7 @@ impl UiTree {
     accessors! {
         /// Reports whether the surface needs first refusal on keyboard input.
         pub fn wants_keyboard(&self, root: NodeId) -> bool = self.pending_key_chord().is_some_and(|pending| pending.surface == root)
-            || [self.layer_input_scope(root),
+            || [self.layer_input_scope_for(root, self.focused()),
             self.focused().filter(|&id| self.is_text_editing(id) || self.interactive_viewport(id)
                 || self.is_text_input(id) && self.selection_edit(id).is_some()
                 || self.routed_ancestors(root, id).any(|node| self.has_control_keys(node) || self.styles.flags[node].scrolls()))]
@@ -210,7 +211,7 @@ impl UiTree {
         true
     }
 
-    pub(super) fn dispatch_keys(
+    pub(super) fn dispatch_keys<const TRACE: bool>(
         &mut self,
         root: NodeId,
         event: InputEvent,
@@ -223,13 +224,22 @@ impl UiTree {
         let primary = seat == SeatId::PRIMARY;
         let available = self.is_available(root);
         let window_focused = self.window_has_focus(root);
+        if TRACE {
+            self.trace_hit_path(root, self.focused_for_seat(seat));
+        }
         if matches!(event, KeyDown { .. } | KeyUp { .. }) && !(available && window_focused) {
+            if TRACE {
+                self.trace_decision(RoutingReason::WindowInactive, Some(root), None);
+            }
             return InputResponse::default();
         }
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
             self.set_input_modifiers(stroke.modifiers);
         }
         if let Some(response) = self.route_ime_ownership(root, &event) {
+            if TRACE {
+                self.trace_decision(RoutingReason::ImePreedit, response.target, response.target);
+            }
             return response;
         }
         if self.owns_dismiss_key(root, &event) {
@@ -264,6 +274,12 @@ impl UiTree {
         if let Some(id) = target.or(scope).or(Some(root)).filter(|&id| allowed(id)) {
             self.route(root, id, path);
         }
+        if TRACE
+            && target.is_none()
+            && let Some(scope) = scope
+        {
+            self.trace_decision(RoutingReason::ModalTrap, Some(scope), path.first().copied());
+        }
         let editor = target
             .filter(|_| primary)
             .and_then(|id| self.selection_edit(id));
@@ -274,6 +290,9 @@ impl UiTree {
             && matches!(event, KeyDown { .. } | KeyUp { .. })
             && let Some(intercepted) = self.capture_route(path, CaptureIntercept::KEY, source)
         {
+            if TRACE {
+                self.trace_decision(RoutingReason::Capture, Some(intercepted), Some(intercepted));
+            }
             if matches!(event, KeyDown { .. }) {
                 self.cancel_key_chord(root);
             }
@@ -322,9 +341,23 @@ impl UiTree {
                 accepted
             }
             _ if cancel => {
-                let overlay = match self.top_dismissal_layer(root, DismissReason::Escape) {
-                    Some(layer) if layer.kind.is_popover() && !layer.dismiss_on_escape => {
-                        self.active_modal(root)
+                let overlay =
+                    self.top_dismissal_layer(root, DismissReason::Escape, target.or(scope));
+                let protected_child = overlay.is_some_and(|layer| {
+                    layer.kind.is_popover()
+                        && !layer.dismiss_on_escape
+                        && layer.parent_layer.is_some()
+                });
+                let overlay = match overlay {
+                    Some(layer)
+                        if layer.kind.is_popover()
+                            && !layer.dismiss_on_escape
+                            && !protected_child =>
+                    {
+                        target
+                            .or(scope)
+                            .and_then(|node| self.active_modal_for(root, node))
+                            .or_else(|| self.active_modal(root))
                     }
                     overlay => overlay,
                 };
@@ -339,12 +372,30 @@ impl UiTree {
                         && layer.needs_dismiss_receipt()
                         && (self.is_within(editor, layer.root) || layer.anchor == Some(editor))
                 });
+                let mount = target
+                    .or(scope)
+                    .and_then(|node| self.mount_scope(node))
+                    .filter(|_| self.active_modal(root).is_none());
                 let interrupted = primary
-                    && ((self.drag_surface() == Some(root) && self.cancel_drag())
-                        || available && self.cancel_key_chord(root)
-                        || self.clear_pointers(root, true)
+                    && ((self.drag_surface() == Some(root)
+                        && self.drag_session().is_some_and(|drag| {
+                            mount.is_none_or(|mount| self.mount_scope(drag.source()) == Some(mount))
+                        })
+                        && self.cancel_drag())
+                        || available && self.cancel_key_chord_for_mount(root, mount)
+                        || if let Some(mount) = mount {
+                            self.cancel_mount_pointers(root, mount)
+                        } else {
+                            self.clear_pointers(root, true)
+                        }
                         || !editor_overlay
                             && editing.is_some_and(|id| self.cancel_text_draft(id, source)));
+                if !interrupted
+                    && (primary && self.dismiss_visible_tooltip(root, target.or(scope))
+                        || protected_child)
+                {
+                    return InputResponse::routed(target, true);
+                }
                 let dismiss = dismiss.filter(|_| !interrupted);
                 if let Some(layer) = dismiss.filter(|layer| layer.needs_dismiss_receipt()) {
                     let consumed = self.dismiss_layer(layer, DismissReason::Escape, source, seat);
@@ -469,19 +520,25 @@ impl UiTree {
                             && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)
                             && owns_text_key.is_none()
                             && selectable.is_some_and(|id| self.edit_text_key(root, id, &stroke))
-                        || self.scroll_key(path, &stroke))
+                        || matches!(
+                            stroke.key,
+                            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
+                        ) && self.scroll_key(path, &stroke))
                 {
                     true
                 } else {
                     let plain = !stroke.modifiers.shortcut();
                     match (&stroke.key, plain, editing) {
                         (Tab, true, _) => {
-                            if let Some(menu) = self.top_interactive_overlay(root).filter(|menu| {
-                                menu.kind == crate::behaviors::LayerKind::Menu
-                                    && menu.managed_dismissal
-                                    && target
-                                        .is_none_or(|node| self.layer_contains_hit(*menu, node))
-                            }) {
+                            if let Some(menu) = self
+                                .top_interactive_overlay_for(root, target.or(scope))
+                                .filter(|menu| {
+                                    menu.kind == crate::behaviors::LayerKind::Menu
+                                        && menu.managed_dismissal
+                                        && target
+                                            .is_none_or(|node| self.layer_contains_hit(*menu, node))
+                                })
+                            {
                                 self.input.control_key = Some(menu.root);
                                 true
                             } else {
@@ -498,12 +555,16 @@ impl UiTree {
                                 || owns_text_key.is_none()
                                     && selectable
                                         .is_some_and(|id| self.edit_text_key(root, id, &stroke))
+                                || !stroke.modifiers.shift && self.scroll_key(path, &stroke)
                         }
-                        (
-                            Enter | KeyCode::NumpadEnter | Space | KeyCode::GamepadSouth,
-                            true,
-                            None,
-                        ) if !repeat => activate(self),
+                        (Space, true, None) if !repeat => {
+                            activate(self) || self.scroll_key(path, &stroke)
+                        }
+                        (Enter | KeyCode::NumpadEnter | KeyCode::GamepadSouth, true, None)
+                            if !repeat =>
+                        {
+                            activate(self)
+                        }
                         _ => {
                             let handled = self.bubble(path, &EventKind::KeyDown, source)
                                 | (owns_text_key.is_none()

@@ -55,6 +55,49 @@ fn contains(damage: DamageRegion, [x, y]: [f32; 2]) -> bool {
 }
 
 #[test]
+fn signed_ring_damage_covers_escaped_ink_without_unsigned_padding() {
+    for (offset, escaped_point) in [(-6.0, [47.0, 30.0]), (-12.0, [43.0, 30.0])] {
+        let mut tree = UiTree::new();
+        let root = panel(&mut tree, None, SURFACE, Color::WHITE);
+        let clip = panel(
+            &mut tree,
+            Some(root),
+            Rect::new(0.0, 0.0, 40.0, 64.0),
+            Color::TRANSPARENT,
+        );
+        tree.node_mut(clip)
+            .unwrap()
+            .edit_style(|style| style.clip_children = true)
+            .unwrap();
+        let ring = panel(
+            &mut tree,
+            Some(clip),
+            Rect::new(24.0, 20.0, 22.0, 22.0),
+            Color::TRANSPARENT,
+        );
+        let mut frame = Frame::default();
+        assert!(frame.extract(&tree, root).is_full());
+        tree.node_mut(ring)
+            .unwrap()
+            .edit_style(|style| {
+                style.decoration = Some(QuadDecoration {
+                    ring_width: 8.0,
+                    ring_offset: offset,
+                    ring_color: Color::BLACK,
+                    ..Default::default()
+                });
+            })
+            .unwrap();
+        let added = frame.extract(&tree, root);
+        assert!(contains(added, escaped_point), "{added:?}");
+        assert!(!contains(added, [54.0, 30.0]), "{added:?}");
+        assert!(frame.extract(&tree, root).is_empty());
+        assert!(tree.remove_subtree(ring));
+        assert_eq!(frame.extract(&tree, root), added);
+    }
+}
+
+#[test]
 fn local_changes_report_old_and_new_bounds_and_removals() {
     let mut tree = UiTree::new();
     let root = panel(&mut tree, None, SURFACE, Color::WHITE);

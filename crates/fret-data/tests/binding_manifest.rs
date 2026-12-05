@@ -16,14 +16,24 @@ fn manifests(source: &str) -> [BlueprintManifest; 2] {
 }
 
 #[test]
-fn overridden_bindings_are_absent_from_manifest_permissions() {
+fn overridden_root_reads_are_absent_from_manifest_permissions() {
     let source = r#"
-        template Field { text_input bind:value="{hidden.inner}" ...rest; }
-        template Wrapper { use Field bind:value="{hidden.wrapper}" ...rest; }
+        @fret(1)
+
+        template Field {
+            forward root: Props<Paint>
+            box ...root {
+                opacity: hidden.inner
+            }
+        }
+        template Wrapper {
+            forward root: Props<Paint>
+            Field ...root
+        }
         template Main {
-            text_input bind:value="{hidden.direct}" label="Literal"
-            use Wrapper value="{model.label}"
-            use Wrapper bind:value="{hidden.caller}" value="Literal"
+            Field { root { opacity: 0.5 } }
+            Wrapper { root { opacity: model.label } }
+            Wrapper { root { opacity: 0.75 } }
         }
     "#;
     for manifest in manifests(source) {
@@ -53,48 +63,81 @@ fn overridden_bindings_are_absent_from_manifest_permissions() {
 #[test]
 fn forwarding_keeps_the_winners_scope_and_stops_at_the_component_boundary() {
     let source = r#"
+        @fret(1)
+
         template Field {
-            text_input value="Default" ...rest
-            box { text_input bind:value="{model.nested}" ...rest; }
+            param inout! value: String
+            text_input {
+                value <=> value
+            }
+            box {
+                text_input {
+                    value <=> model.nested
+                }
+            }
         }
-        template Wrapper { use Field value="Wrapper" ...rest; }
-        template Main { use Wrapper bind:value="{model.caller}"; }
+        template Wrapper {
+            param inout! value: String
+            Field(value <=> value)
+        }
+        template Main {
+            Wrapper(value <=> model.caller)
+        }
     "#;
     for manifest in manifests(source) {
-        assert_eq!(
-            names(&manifest.read_paths),
-            ["model.caller", "model.nested"]
-        );
-        assert_eq!(
-            names(&manifest.write_paths),
-            ["model.caller", "model.nested"]
-        );
+        for paths in [&manifest.read_paths, &manifest.write_paths] {
+            let mut names = names(paths);
+            names.sort_unstable();
+            assert_eq!(names, ["model.caller", "model.nested"]);
+        }
     }
 }
 
 #[test]
 fn parameter_manifest_records_only_the_winning_argument_and_binding_direction() {
     let source = r#"
+        @fret(1)
+
         template Field {
-            param value: string = "Default"
-            text_input value="{value}" ...rest
+            param inout value: String = "Default"
+            text_input {
+                default-value: "Default"
+                value <=>? value
+            }
         }
-        template Wrapper { use Field bind:value="{old.inner}" ...rest; }
-        template Passthrough { param value; use Field value="{value}" ...rest; }
-        template Override { param value; use Field value="{value}" value="{document.fixed}" ...rest; }
+        template Wrapper {
+            param inout value: String? = null
+            state original: String = "Wrapper default"
+            Field(value <=>? (value ?? original))
+        }
+        template Passthrough {
+            param inout! value: String
+            Field(value <=> value)
+        }
+        template Override {
+            param inout value: String
+            Field(value: document.fixed)
+        }
         template Main {
-            use Field bind:value="{old.direct}" value="ok"
-            use Wrapper bind:value="{old.caller}" value="ok"
-            use Wrapper value="{old.replaced}" bind:value="{document.name}" commit=enter
-            use Field value="{document.preview}"
-            use Passthrough bind:value="{document.passed}"
-            use Passthrough bind:value="{old.passed}" value="ok"
-            use Override bind:value="{document.unused}"
+            Wrapper(value: "ok")
+            Wrapper(value <=> document.name using enter)
+            Field(value: document.preview)
+            Passthrough(value <=> document.passed)
+            Field(value: "ok")
+            Override(value: document.unused)
         }
     "#;
     for manifest in manifests(source) {
-        let mut reads = names(&manifest.read_paths);
-        reads.sort_unstable();
+        let external_names = |paths: &[ManifestEntry]| {
+            let mut names: Vec<_> = paths
+                .iter()
+                .filter(|entry| !entry.instance_local)
+                .map(|entry| entry.name.clone())
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        let reads = external_names(&manifest.read_paths);
         assert_eq!(
             reads,
             [
@@ -105,8 +148,7 @@ fn parameter_manifest_records_only_the_winning_argument_and_binding_direction() 
                 "document.unused",
             ]
         );
-        let mut writes = names(&manifest.write_paths);
-        writes.sort_unstable();
+        let writes = external_names(&manifest.write_paths);
         assert_eq!(writes, ["document.name", "document.passed"]);
     }
 
@@ -117,16 +159,11 @@ fn parameter_manifest_records_only_the_winning_argument_and_binding_direction() 
         .unwrap()
         .manifest_all()
         .unwrap();
-    for paths in [&all.read_paths, &all.write_paths] {
-        // The standalone Wrapper can use its own default, but its overridden
-        // caller arguments are never active.
-        assert!(!names(paths).iter().any(|name| {
-            matches!(
-                *name,
-                "old.direct" | "old.caller" | "old.replaced" | "old.passed"
-            )
-        }));
-    }
+    assert!(
+        all.write_paths
+            .iter()
+            .any(|path| path.name == "original" && path.instance_local)
+    );
 
     let namespace = MountId("mod.editor".into());
     let mut policy = SandboxPolicy::for_mount(namespace.clone());
@@ -155,16 +192,29 @@ fn parameter_manifest_records_only_the_winning_argument_and_binding_direction() 
 #[test]
 fn caller_slots_record_the_write_source_even_in_a_hidden_branch() {
     let source = r#"
-        template Leaf { param target: string = ""; text_input bind:value="{target}"; }
-        template Shell { param target: string = ""; slot editor field="{target}"; }
-        template Main {
-            state field: string = "local"
-            if "false" {
-                use Shell target="{model.name}" {
-                    slot editor { use Leaf target="{field}"; }
-                }
+@fret(1)
+
+extern name: String = "model.name"
+template Leaf {
+    param inout target: String = ""
+    text_input {
+        value <=> target
+    }
+}
+template Shell {
+    param inout target: String = ""
+    slot editor(field: target)
+}
+template Main {
+    state field: String = "local"
+    if (false) {
+        Shell(target <=> name) {
+            slot editor {
+                Leaf(target <=> field)
             }
         }
+    }
+}
     "#;
     for manifest in manifests(source) {
         let [write] = manifest.write_paths.as_slice() else {
@@ -174,7 +224,7 @@ fn caller_slots_record_the_write_source_even_in_a_hidden_branch() {
         assert!(!write.instance_local);
         assert_eq!(
             &source[write.span.start..write.span.start + write.span.len],
-            r#"target="{model.name}""#
+            "name"
         );
     }
 
@@ -205,15 +255,29 @@ fn caller_slots_record_the_write_source_even_in_a_hidden_branch() {
 #[test]
 fn template_state_keeps_its_origin_through_arguments_and_slot_exports() {
     let source = r#"
-        template Leaf { param target: string = ""; text_input bind:value="{target}"; }
-        template Shell { param source: string = ""; slot editor field="{source}"; }
-        template Owner {
-            state draft: string = "local"
-            use Shell source="{draft}" {
-                slot editor { use Leaf target="{field}"; }
-            }
+@fret(1)
+
+template Leaf {
+    param inout target: String = ""
+    text_input {
+        value <=> target
+    }
+}
+template Shell {
+    param inout source: String = ""
+    slot editor(field: source)
+}
+template Owner {
+    state draft: String = "local"
+    Shell(source <=> draft) {
+        slot editor {
+            Leaf(target <=> field)
         }
-        template Main { use Owner; }
+    }
+}
+template Main {
+    Owner()
+}
     "#;
     for manifest in manifests(source) {
         assert_eq!(names(&manifest.write_paths), ["draft"]);
@@ -223,7 +287,7 @@ fn template_state_keeps_its_origin_through_arguments_and_slot_exports() {
         assert!(write.instance_local);
         assert_eq!(
             &source[write.span.start..write.span.start + write.span.len],
-            r#"source="{draft}""#
+            "draft"
         );
         assert!(
             manifest
@@ -249,17 +313,27 @@ fn template_state_keeps_its_origin_through_arguments_and_slot_exports() {
 #[test]
 fn distinct_channel_writes_keep_the_callers_canonical_base_path() {
     let source = r#"
-        extern "model.position" vec3
-        extern "model.position.x" float
+        @fret(1)
+
+        extern model_position: Vec3 = "model.position"
+        extern model_position_x: Number = "model.position.x"
         template Field {
-            param target: vec3
-            text_input bind:value="{target[0]}"
-            text_input bind:value="{target.y}"
-            text "{target[2] + 1}"
+            param inout target: Vec3
+            text_input {
+                value <=> target[0]
+            }
+            text_input {
+                value <=> target.y
+            }
+            text {
+                value: target[2] + 1
+            }
         }
         template Main {
-            use Field target="{model.position}"
-            text_input bind:value="{model.position.x}"
+            Field(target <=> model_position)
+            text_input {
+                value <=> model_position_x
+            }
         }
     "#;
     for manifest in manifests(source) {
@@ -284,5 +358,34 @@ fn distinct_channel_writes_keep_the_callers_canonical_base_path() {
                     .any(|path| { path.name == "model.position" && path.channel == Some(channel) })
             );
         }
+    }
+}
+
+#[test]
+fn output_references_keep_their_host_dependencies_without_requesting_a_host_handle() {
+    let source = r#"@fret(1)
+extern title: String = "model.title"
+template Child {
+    out caption: String = title
+}
+template Main {
+    Child &summary
+    text { value: &summary.caption }
+}
+"#;
+    for manifest in manifests(source) {
+        assert!(
+            manifest
+                .read_paths
+                .iter()
+                .any(|path| path.name == "model.title")
+        );
+        assert!(
+            manifest
+                .read_paths
+                .iter()
+                .all(|path| path.name != "&summary.caption")
+        );
+        assert!(manifest.write_paths.is_empty());
     }
 }

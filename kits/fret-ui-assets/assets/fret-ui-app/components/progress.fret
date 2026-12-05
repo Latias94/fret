@@ -1,115 +1,218 @@
-import "@fret-ui/icons/index.fret" as=icons
+@fret(1)
 
-keyframes app-progress-travel {
-    at 0 { origin-x 0; }
-    at 1 { origin-x 1; }
+import "@fret-ui/icons/index.fret" as icons
+keyframes app_progress_travel {
+    from {
+        origin-x: 0
+    }
+    to {
+        origin-x: 1
+    }
 }
-keyframes app-spinner-turn {
-    at 0 { rotation 0; }
-    at 1 { rotation 6.283185; }
+keyframes app_spinner_turn {
+    from {
+        rotation: 0
+    }
+    to {
+        rotation: 6.283185
+    }
 }
-
-style ".app-progress" { width "100%"; flex-direction column; gap $space.xs; pointer-filter ignore-tree; }
-style ".app-progress-header" { align-items center; justify-content space-between; gap $space.sm; }
-style ".app-progress-label" {
-    color $text.primary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-weight 500
+style (.app-progress) {
+    width: 100%
+    flex-direction: "column"
+    gap: $(space.xs)
+    pointer-filter: "ignore-tree"
 }
-style ".app-progress-reading" {
-    color $text.secondary
-    font-family $font.ui
-    font-size $font.size-sm
-    font-variant-numeric tabular
-    wrap #false
+style (.app-progress-header) {
+    align-items: "center"
+    justify-content: "space-between"
+    gap: $(space.sm)
 }
-style ".app-progress-track" {
-    width "100%"
-    height 6
-    bg $surface.elevated
-    border-width 1
-    border-color $border.subtle
-    radius $radius.pill
-    clip-children #true
+style (.app-progress-label) {
+    min-width: 0px
+    wrap: false
+    text-overflow: "ellipsis"
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-weight: 500
 }
-style ".app-progress-fill" {
-    width "100%"
-    height "100%"
-    bg $accent.brand
-    radius $radius.pill
-    origin-x 0
-    transition scale-x "120ms" ease-out
+style (.app-progress-reading) {
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-variant-numeric: "tabular"
+    wrap: false
 }
-style ".app-progress-fill:rtl" { origin-x 1; }
-style ".app-progress-fill.indeterminate" { animation app-progress-travel "900ms" ease-in-out iterations=infinite direction=alternate; }
-style ".app-meter-fill[data-quality='suboptimal']" { bg $status.warning-solid; }
-style ".app-meter-fill[data-quality='least-optimal']" { bg $status.danger-solid; }
-style ".app-spinner" { align-items center; gap $space.sm; align-self start; pointer-filter ignore-tree; }
-style ".app-spinner-icon" { animation app-spinner-turn "850ms" linear iterations=infinite; }
-
+style (.app-progress-track) {
+    width: 100%
+    height: 6px
+    bg: $(surface.elevated)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.pill)
+    clip-children: true
+}
+style (.app-progress-fill) {
+    width: 100%
+    height: 100%
+    bg: $(accent.brand)
+    radius: $(radius.pill)
+    origin-x: 0
+    @transition(scale-x, 120.0ms, "ease-out")
+}
+style (.app-progress-fill:rtl) {
+    origin-x: 1
+}
+style (.app-progress-fill.indeterminate) {
+    @animation(
+        track: "app-progress-travel",
+        frames: "app_progress_travel",
+        duration: 900.0ms,
+        curve: "ease-in-out",
+        iterations: "infinite",
+        direction: "alternate"
+    )
+}
+style (.app-meter-fill[data-quality="suboptimal"]) {
+    bg: $(status.warning-solid)
+}
+style (.app-meter-fill[data-quality="least-optimal"]) {
+    bg: $(status.danger-solid)
+}
+style (.app-spinner) {
+    align-items: "center"
+    gap: $(space.sm)
+    align-self: "start"
+    pointer-filter: "ignore-tree"
+}
+style (.app-spinner-icon) {
+    @animation(
+        track: "app-spinner-turn",
+        frames: "app_spinner_turn",
+        duration: 850.0ms,
+        curve: "linear",
+        iterations: "infinite"
+    )
+}
 export template ProgressBar {
-    param value #null
-    param label: string = "Progress"
-    param busy_label: string = "In progress"
-    param show_value: bool = #true
-
-    tokens { progress.percent "{clamp(value ?? 0, 0, 100):.0}%"; }
-    box id=progress-bar part=root class=app-progress role=progressbar aria-valuenow="{value}" \
-        aria-label="{label}{value == null && label != '' ? ': ' : ''}{value == null ? busy_label : ''}" ...rest {
-        box id=progress-header class=app-progress-header when="{label != '' || show_value}" {
-            text id=progress-label part=label class=app-progress-label value="{label}" when="{label != ''}"
-            text id=progress-value part=value class=app-progress-reading value="{value == null ? busy_label : $progress.percent}" when="{show_value}"
+    param value: Number? = null
+    param label: String = "Progress"
+    param busy_label: String = "In progress"
+    param show_value: Bool = true
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    @tokens {
+        progress.percent: f"{clamp(value ?? 0, 0, 100):.0}%"
+    }
+    box &progress_bar export @part(root) ...root {
+        key: "progress_bar"
+        class: "app-progress"
+        role: "progressbar"
+        aria-valuenow: value
+        aria-label: f"{label}{value == null && label != "" ? ": " : ""}{value == null ? busy_label : ""}"
+        if (label != "" || show_value) {
+            box &progress_header {
+                class: "app-progress-header"
+                if (label != "") {
+                    text &progress_label @part(label) {
+                        class: "app-progress-label"
+                        value: label
+                    }
+                }
+                if (show_value) {
+                    text &progress_value @part(value) {
+                        class: "app-progress-reading"
+                        value: value == null ? busy_label : $(progress.percent)
+                    }
+                }
+            }
         }
-        box id=progress-track part=track class=app-progress-track {
-            box id=progress-fill part=fill class=app-progress-fill class:indeterminate="{value == null}" \
-                scale-x="{value == null ? 0.32 : clamp(value, 0, 100) / 100}"
+        box &progress_track @part(track) {
+            class: "app-progress-track"
+            box &progress_fill @part(fill) @class(indeterminate, value == null) {
+                class: "app-progress-fill"
+                scale-x: value == null ? 0.32 : clamp(value, 0, 100) / 100
+            }
         }
     }
 }
-
 export template Progress {
-    param value #null
-    param label: string = "Progress"
-    param busy_label: string = "In progress"
-    param show_value: bool = #true
-
-    use ProgressBar value="{value}" label="{label}" busy_label="{busy_label}" show_value="{show_value}" ...rest
+    param value: Number? = null
+    param label: String = "Progress"
+    param busy_label: String = "In progress"
+    param show_value: Bool = true
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    ProgressBar(value: value, label: label, busy_label: busy_label, show_value: show_value) ...root
 }
-
 export template Spinner {
-    param label: string = "Loading"
-    param size: float = 16
-    param show_label: bool = #false
-
-    box id=spinner part=root class=app-spinner role=status aria-live=polite aria-label="{label}" ...rest {
-        box id=spinner-rotation class=app-spinner-icon {
-            use icons::Icon id=spinner-icon part=icon path=$icons::icon.refresh size="{size}" color=$accent.brand
+    param label: String = "Loading"
+    param size: Number = 16
+    param show_label: Bool = false
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    box &spinner export @part(root) ...root {
+        class: "app-spinner"
+        role: "status"
+        aria-live: "polite"
+        aria-label: label
+        box &spinner_rotation {
+            class: "app-spinner-icon"
+            icons::Icon &spinner_icon(
+                path: $(icons::icon.refresh),
+                size: size,
+                color: $(accent.brand),
+            )
         }
-        text id=spinner-label part=label class=app-progress-label value="{label}" when="{show_label}"
+        if (show_label) {
+            text &spinner_label @part(label) {
+                class: "app-progress-label"
+                value: label
+            }
+        }
     }
 }
-
 export template Meter {
-    param value required=#true
-    param label "Meter"
-    param min 0
-    param max 100
-    param low "{min}"
-    param high "{max}"
-    param optimum #null
-    param show_value #true
-    param invalid_reading "Unavailable"
-    param value_text #null
-
-    meter id=meter part=root class=app-progress labelled-by="#meter-label" value="{value}" min="{min}" max="{max}" \
-        low="{low}" high="{high}" optimum="{optimum}" invalid-reading="{invalid_reading}" value-text="{value_text}" ...rest {
-        box id=meter-header class=app-progress-header {
-            text id=meter-label part=label class=app-progress-label value="{label}"
-            text "" id=meter-value part=value class=app-progress-reading when="{show_value}"
+    param value: Number
+    param label: String = "Meter"
+    param min: Int = 0
+    param max: Int = 100
+    param low: Number = min
+    param high: Number = max
+    param optimum: Number? = null
+    param show_value: Bool = true
+    param invalid_reading: String = "Unavailable"
+    param value_text: String? = null
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    meter &meter @part(root) ...root {
+        key: "meter"
+        class: "app-progress"
+        labelled-by: "#meter_label"
+        value: value
+        min: min
+        max: max
+        low: low
+        high: high
+        optimum: optimum
+        invalid-reading: invalid_reading
+        value-text: value_text
+        box &meter_header {
+            class: "app-progress-header"
+            text &meter_label {
+                key: "meter_label"
+                class: "app-progress-label"
+                value: label
+            }
+            if (show_value) {
+                text &meter_value @part(value) {
+                    value: ""
+                    class: "app-progress-reading"
+                }
+            }
         }
-        box id=meter-track part=track class=app-progress-track {
-            box id=meter-fill part=fill class="app-progress-fill app-meter-fill"
+        box &meter_track {
+            class: "app-progress-track"
+            box &meter_fill @part(fill) {
+                class: "app-progress-fill app-meter-fill"
+            }
         }
     }
 }

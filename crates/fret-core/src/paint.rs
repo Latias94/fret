@@ -4,16 +4,17 @@ use std::cmp::Reverse;
 
 use fret_render::DrawCmd::{PopClip, PopLayer, PopTransform, PushClip, PushLayer};
 use fret_render::{
-    Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, DamageRegion, DrawCmd,
+    Affine2d, BlendMode, BorderWidths, BoxShadow, ClipBox, ClipShape, Color, DamageRegion, DrawCmd,
     DrawList, Icon, Isolation, PixelSnap, QuadDecoration, QuadPaint, Rect, TexturePaint,
 };
 use rustc_hash::FxHashMap;
 
+use crate::behaviors::{Layer, LayerKind};
 use crate::semantics::SemanticsFlags;
 use crate::spatial::TransformSpace;
 use crate::text::TextLayoutCache;
 use crate::tree::{TreeId, style::VisualStyle};
-use crate::{NodeId, NodeKind, SurfaceMapping, UiTree};
+use crate::{NodeId, NodeKind, PseudoState, SurfaceMapping, UiTree};
 
 mod damage;
 mod isolation;
@@ -326,9 +327,7 @@ fn extract(
         && styles.paint_borders.is_empty()
         && styles.decorations.is_empty()
         && styles.backdrop_blurs.is_empty());
-    let mut scrim = tree
-        .active_modal(root)
-        .filter(|layer| layer.scrim_color.a > 0.0 || layer.backdrop_blur > 0.0);
+    let mut scrim = modal_scrim(tree, root, None);
     let mut ctx = PaintContext {
         opacity: 1.0,
         clip: mapped_clip,
@@ -394,9 +393,34 @@ fn extract(
             index = end;
             continue;
         }
-        if let Some(layer) = scrim.filter(|layer| layer.root == id)
-            && let Some(bounds) = tree.placement_viewport(root)
+        let local_scrim = preview_root
+            .is_none()
+            .then(|| {
+                let mount = tree.layer_local_extent(id)?;
+                let modal = modal_scrim(tree, root, Some(id))?;
+                (modal.root == id).then_some((modal, mount))
+            })
+            .flatten();
+        if let Some((layer, bounds, panel_clip)) = scrim
+            .filter(|layer| layer.root == id)
+            .and_then(|layer| Some((layer, tree.placement_viewport(root)?, None)))
+            .or_else(|| {
+                let (layer, mount) = local_scrim?;
+                if tree.portal_modal_panel(id).is_some() {
+                    let (visible, world, clip) = tree.portal_modal_area(id)?;
+                    return Some((layer, visible, Some((world, clip))));
+                }
+                let bounds = tree
+                    .mount_interaction_bounds(mount)?
+                    .intersection(tree.placement_viewport(root)?)?;
+                Some((layer, bounds, None))
+            })
         {
+            if let Some((world, clip)) = panel_clip {
+                out.push_transform(world.matrix());
+                out.push(PushClip(ClipShape::Box(clip)));
+                out.push(PopTransform);
+            }
             if layer.backdrop_blur.is_finite() && layer.backdrop_blur > 0.0 {
                 out.push(DrawCmd::BackdropBlur {
                     bounds,
@@ -415,9 +439,45 @@ fn extract(
                     opacity: 1.0,
                 });
             }
+            if panel_clip.is_some() {
+                out.push(PopClip);
+            }
             if let Some(damage) = damage.as_mut() {
                 damage.mark(PaintKey::Scrim(id), out);
             }
+        }
+        if preview_root.is_none() && tree.portal_host(id).is_some() {
+            let Some((world, panel_clip)) =
+                tree.portal_space(id).filter(|_| tree.portal_is_live(id))
+            else {
+                index = end;
+                continue;
+            };
+            let Some(viewport) = tree.placement_viewport(root) else {
+                index = end;
+                continue;
+            };
+            out.push(PushClip(ClipShape::Box(ClipBox::rect(viewport))));
+            out.push_transform(world.matrix());
+            if let Some(clip) = panel_clip {
+                out.push(PushClip(ClipShape::Box(clip)));
+            }
+            scopes.push(PaintScope {
+                end,
+                pops: [false, true, false, false, false, false],
+                parent: ctx,
+                overlay: None,
+            });
+            scopes.push(PaintScope {
+                end,
+                pops: [false, panel_clip.is_some(), false, false, false, true],
+                parent: ctx,
+                overlay: None,
+            });
+            ctx.world = world;
+            ctx.clip = Some(ctx.clip.map_or(viewport, |clip| {
+                clip.intersection(viewport).unwrap_or_default()
+            }));
         }
         let flags = styles.flags[id];
         let opacity = ctx.opacity * paint_opacity(flags.opacity);
@@ -434,10 +494,11 @@ fn extract(
             [false; 2]
         };
         let clips = clip_axes != [false; 2];
-        let path = has_clip_paths.then(|| styles.clip_paths.get(id)).flatten();
+        let path = has_clip_paths.then(|| styles.box_clip_path(id)).flatten();
         let layout_origin = Some([bounds.x, bounds.y]);
         let color_matrix = has_color_matrices.then(|| tree.color_matrix(id)).flatten();
         if plain_geometry
+            && ctx.world == TransformSpace::IDENTITY
             && !clips
             && path.is_none()
             && ctx.clip.is_none()
@@ -707,6 +768,67 @@ fn overlay_bounds(overlay: Option<&dyn PaintOverlay>, node: NodeId, bounds: Rect
         .filter(|&rect| isolation::has_area(rect))
 }
 
+// Resolve one scrim per interaction extent, using the paint lifetime of each modal.
+// A transitioning upper modal crossfades the lower scrim in premultiplied color.
+fn modal_scrim(tree: &UiTree, surface: NodeId, target: Option<NodeId>) -> Option<Layer> {
+    if !tree.is_available(surface) {
+        return None;
+    }
+    let mut result: Option<Layer> = None;
+    for mut layer in tree.surface_layers(surface).filter(|layer| {
+        if layer.kind != LayerKind::Modal {
+            return false;
+        }
+        let eligibility = tree.eligibility(layer.root);
+        let exiting = tree.pseudo_state(layer.root).contains(PseudoState::EXITING);
+        (eligibility.is_interaction_branch()
+            && tree.interaction_mount_live(layer.root)
+            && tree.portal_is_live(layer.root)
+            || exiting && eligibility.is_painted())
+            && match target {
+                None => tree.layer_local_extent(layer.root).is_none(),
+                Some(id) => {
+                    tree.layer_local_extent(layer.root).is_some()
+                        && tree.layer_matches_mount(*layer, Some(id))
+                        && tree.layer_applies_with_global_scope(surface, *layer)
+                }
+            }
+    }) {
+        let presence = paint_opacity(tree.styles.flags[layer.root].opacity)
+            * paint_opacity(layer.scrim_opacity);
+        if presence < 1.0 {
+            let lower_color = result.map_or(Color::TRANSPARENT, |lower| lower.scrim_color);
+            let upper = layer.scrim_color;
+            let lower_weight = lower_color.a * (1.0 - presence);
+            let upper_weight = upper.a * presence;
+            let alpha = lower_weight + upper_weight;
+            let clamped_alpha = paint_opacity(alpha);
+            layer.scrim_color = if lower_weight == 0.0 {
+                Color {
+                    a: clamped_alpha,
+                    ..upper
+                }
+            } else if upper_weight == 0.0 {
+                Color {
+                    a: clamped_alpha,
+                    ..lower_color
+                }
+            } else {
+                Color::from_linear(
+                    (lower_color.r * lower_weight + upper.r * upper_weight) / alpha,
+                    (lower_color.g * lower_weight + upper.g * upper_weight) / alpha,
+                    (lower_color.b * lower_weight + upper.b * upper_weight) / alpha,
+                    clamped_alpha,
+                )
+            };
+            let lower_blur = result.map_or(0.0, |lower| lower.backdrop_blur);
+            layer.backdrop_blur = lower_blur * (1.0 - presence) + layer.backdrop_blur * presence;
+        }
+        result = Some(layer);
+    }
+    result.filter(|layer| layer.scrim_color.a > 0.0 || layer.backdrop_blur > 0.0)
+}
+
 fn paint_opacity(opacity: f32) -> f32 {
     0.0_f32.max(opacity).min(1.0)
 }
@@ -728,6 +850,16 @@ impl<'a> PaintStyle<'a> {
             backdrop_blur: styles.backdrop_blurs.get(id).copied().unwrap_or_default(),
         }
     }
+
+    fn quad_outsets(&self) -> (f32, Option<f32>) {
+        self.decoration.map_or((0.0, None), |decoration| {
+            quad_outsets(
+                [decoration.ring_width, decoration.ring_offset],
+                decoration.ring_color.a,
+                &decoration.shadows,
+            )
+        })
+    }
 }
 
 fn paints_quad(style: &PaintStyle<'_>) -> bool {
@@ -748,31 +880,20 @@ fn paints_backdrop(tree: &UiTree, id: NodeId, radius: f32) -> bool {
 }
 
 fn quad_outset(style: &PaintStyle<'_>) -> f32 {
-    let Some(decoration) = style.decoration else {
-        return 0.0;
-    };
-    let (shadow, ring) = quad_outsets(
-        [decoration.ring_width, decoration.ring_offset],
-        decoration.ring_color.a,
-        &decoration.shadows,
-    );
-    shadow.max(ring)
+    let (shadow, ring) = style.quad_outsets();
+    shadow.max(ring.unwrap_or(0.0))
 }
 
-fn quad_outsets(ring: [f32; 2], ring_alpha: f32, shadows: &[BoxShadow]) -> (f32, f32) {
+fn quad_outsets(ring: [f32; 2], ring_alpha: f32, shadows: &[BoxShadow]) -> (f32, Option<f32>) {
     let finite = |value: f32| {
         if (12.0 * value).is_finite() {
-            value.max(0.0)
+            value
         } else {
             0.0
         }
     };
     let [width, offset] = ring.map(finite);
-    let ring = if ring_alpha > 0.0 && width > 0.0 {
-        offset + width
-    } else {
-        0.0
-    };
+    let ring = (ring_alpha > 0.0 && width > 0.0).then_some((offset + width).max(0.0));
     let shadow = shadows
         .iter()
         .take(fret_render::MAX_BOX_SHADOWS)
@@ -940,7 +1061,12 @@ fn paint_node(
         NodeKind::Custom {
             material,
             vertex_count,
-        } if material.0 != 0 => {
+        } if material.0 != 0
+            && tree
+                .material_paint_leases
+                .get(id)
+                .is_none_or(|lease| lease.permits(material)) =>
+        {
             let payload = tree
                 .material_parameters
                 .get(id)

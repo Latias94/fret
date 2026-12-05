@@ -9,14 +9,31 @@ use fret_core::{
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
 const FORM: &str = r#"
-action save
+@fret(1)
+
+action save() = "save"
 template Editor {
-    form id=form on-submit=save width=320 flex-direction=column {
-        field id=title bind:value="{title}" commit=enter valid=#true flex-direction=column {
-            text_input id=editor part=input height=32
-            text "" id=feedback part=error role=alert height=24
+    form &form { key: "form";
+        on submit => emit save()
+        width: 320px
+        flex-direction: "column"
+        field &title { key: "title";
+            value <=> title using enter
+            valid: true
+            flex-direction: "column"
+            text_input &editor @part(input) { key: "editor";
+                height: 32px
+            }
+            text &feedback @part(error) { key: "feedback";
+                value: ""
+                role: "alert"
+                height: 24px
+            }
         }
-        box id=save part=trigger height=32 aria-label="Save"
+        box &save @part(trigger) { key: "save";
+            height: 32px
+            aria-label: "Save"
+        }
     }
 }
 "#;
@@ -92,8 +109,9 @@ impl Harness {
     }
 
     fn submit_actions(&mut self) -> usize {
-        self.tree
-            .drain_actions()
+        self.store
+            .drain_actions(&mut self.tree)
+            .iter()
             .filter(|action| matches!(action, UiAction::Trigger { .. }))
             .count()
     }
@@ -103,6 +121,39 @@ fn duplicate() -> WriteRejection {
     WriteRejection {
         code: "duplicate".into(),
         message: "This title is already taken.".into(),
+    }
+}
+
+#[test]
+fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline() {
+    let mut ui = Harness::with_source(&FORM.replace("value <=> title using enter", "").replace(
+        "key: \"editor\";",
+        "key: \"editor\"; secret: true; value: \"abc\";",
+    ));
+    ui.layout();
+    let editor = ui.node("editor");
+    let root = ui.node("title");
+    let field = ui.field();
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    let receipt = ui
+        .runtime
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    for (text, dirty) in [("xyz", Some("true")), ("abc", None)] {
+        assert!(ui.tree.set_text_selection_utf16(editor, [0, 3]));
+        assert!(ui.dispatch(InputEvent::TextCommit(text.into())).consumed);
+        assert_eq!(ui.tree.state_attr(root, "data-dirty"), dirty);
+        assert_eq!(ui.tree.state_attr(root, "data-validating"), None);
+        assert!(
+            !ui.runtime
+                .resolve_field_validation(&mut ui.tree, receipt, Ok(()))
+        );
+        let public = format!(
+            "{:?}",
+            ui.tree.snapshot(fret_core::observe::SnapshotMode::Public)
+        );
+        assert!(!public.contains("abc") && !public.contains("xyz"));
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
     }
 }
 
@@ -171,9 +222,9 @@ fn same_value_commit_preserves_pending_validation_and_blocks_form_submit() {
 
 #[test]
 fn nested_editor_rebind_rejects_pending_validation_for_identical_values() {
-    let source = FORM.replace(" bind:value=\"{title}\" commit=enter", "").replace(
-        "text_input id=editor part=input height=32",
-        "box part=input { drag_number id=amount bind:value=\"{amount}\" { text_input id=editor part=input height=32; } }",
+    let source = FORM.replace("value <=> title using enter", "").replace(
+        "text_input &editor @part(input) { key: \"editor\";\n                height: 32px\n            }",
+        "box @part(input) { drag_number &amount { key: \"amount\"; value <=> amount; text_input &editor @part(input) { key: \"editor\"; height: 32px } } }",
     );
     let mut ui = Harness::with_source(&source);
     let field = ui.field();
@@ -187,7 +238,7 @@ fn nested_editor_rebind_rejects_pending_validation_for_identical_values() {
             &mut ui.tree,
             &mut ui.store,
             &mut ui.mount,
-            parse_blueprint(&source.replace("{amount}", "{other_amount}")).unwrap(),
+            parse_blueprint(&source.replace("<=> amount", "<=> other_amount")).unwrap(),
         )
         .unwrap();
     assert_eq!(ui.node("editor"), editor);
@@ -286,7 +337,7 @@ fn validation_drops_out_of_order_results_after_value_change_rebind_and_unmount()
         .unwrap();
     let path = ui.store.path("alternate");
     assert!(ui.store.set(path, UiValue::from("Another title")));
-    let rebound = FORM.replace("{title}", "{alternate}");
+    let rebound = FORM.replace("<=> title", "<=> alternate");
     ui.runtime
         .reload(
             &mut ui.tree,
@@ -351,6 +402,71 @@ fn cancelling_a_text_draft_invalidates_its_pending_validation() {
     assert!(
         !ui.runtime
             .resolve_field_validation(&mut ui.tree, pending, Err(duplicate()))
+    );
+}
+
+#[test]
+fn field_error_appends_to_authored_description_and_preserves_tooltip_edge() {
+    let mut ui = Harness::with_source(
+        r##"
+        @fret(1)
+        template Editor {
+            field &title { key: "title";
+                value <=> title
+                valid: true
+                text &hint { key: "hint"; value: "Use an existing name" }
+                text_input &editor @part(input) { key: "editor"; described-by: "#hint" }
+                text &feedback @part(error) { key: "feedback"; value: "" }
+                text &tooltip { key: "tooltip"; value: "Extra context" }
+            }
+        }
+        "##,
+    );
+    let field = ui.field();
+    let editor = ui.node("editor");
+    let hint = ui.node("hint");
+    let error = ui.node("feedback");
+    let tooltip = ui.node("tooltip");
+    ui.tree
+        .set_control_description_anchor(tooltip, Some(editor));
+    let pending = ui
+        .runtime
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    assert!(
+        ui.runtime
+            .resolve_field_validation(&mut ui.tree, pending, Err(duplicate()))
+    );
+    assert!(
+        ui.tree
+            .semantic_node(editor)
+            .unwrap()
+            .described_by_targets()
+            .eq([hint, error, tooltip])
+    );
+
+    let pending = ui
+        .runtime
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    assert!(
+        ui.runtime
+            .resolve_field_validation(&mut ui.tree, pending, Ok(()))
+    );
+    assert!(
+        ui.tree
+            .semantic_node(editor)
+            .unwrap()
+            .described_by_targets()
+            .eq([hint, tooltip])
+    );
+    ui.tree.set_control_description_anchor(tooltip, None);
+    assert!(
+        ui.tree
+            .semantic_node(editor)
+            .unwrap()
+            .described_by_targets()
+            .eq([hint])
     );
 }
 

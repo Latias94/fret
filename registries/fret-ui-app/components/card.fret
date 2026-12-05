@@ -1,132 +1,168 @@
-layer "reset" "base" "components" "overrides"
+@fret(1)
 
-layer "base" {
-    style ".app-panel-surface" {
-        min-width 0
-        flex-direction column
-        padding $space.lg
-        bg $surface.raised
-        border-width 1
-        border-color $border.subtle
-        radius $radius.lg
-        background-clip $surface.clip
-        box-shadow $shadow.control
-        pointer-filter ignore-self
+layer base {
+    style (.app-panel-surface) {
+        min-width: 0px
+        flex-direction: "column"
+        padding: $(space.lg)
+        bg: $(surface.raised)
+        border-width: 1
+        border-color: $(border.subtle)
+        radius: $(radius.lg)
+        background-clip: $(surface.clip)
+        box-shadow: $(shadow.control)
+        pointer-filter: "ignore-self"
     }
 }
-
-layer "components" {
-    style ".app-card" { gap $space.lg; }
-    style ".app-card-frame" { gap $space.md; }
-    style ".app-frame-panel" { gap $space.md; }
-    style ".app-frame" {
-        min-width 0
-        flex-direction column
-        gap $space.xs
-        padding $space.xs
-        bg $surface.elevated
-        border-width 1
-        border-color $border.subtle
-        radius $radius.xl
-        background-clip $surface.clip
-        pointer-filter ignore-self
-    }
-    style ".app-frame-header" { padding-x $space.md; padding-y $space.sm; }
-    style ".app-card-header" { flex-direction column; gap $space.xs; }
-    style ".app-card-body" { flex-direction column; gap $space.md; }
-    style ".app-card-footer" { align-items center; justify-content end; flex-wrap wrap; gap $space.sm; }
-    style ".app-card-title" {
-        color $text.primary
-        font-family $font.ui
-        font-size $font.size-lg
-        font-weight 600
-        letter-spacing -0.2
-        overflow-wrap anywhere
-    }
-    style ".app-card-description" {
-        color $text.secondary
-        font-family $font.ui
-        font-size $font.size-md
-        overflow-wrap anywhere
-    }
+style (.app-card) {
+    gap: $(space.lg)
 }
-
+style (.app-card-frame) {
+    gap: $(space.md)
+}
+style (.app-frame-panel) {
+    gap: $(space.md)
+}
+style (.app-frame) {
+    min-width: 0px
+    flex-direction: "column"
+    gap: $(space.xs)
+    padding: $(space.xs)
+    bg: $(surface.elevated)
+    border-width: 1
+    border-color: $(border.subtle)
+    radius: $(radius.xl)
+    background-clip: $(surface.clip)
+    pointer-filter: "ignore-self"
+}
+style (.app-frame-header) {
+    padding-x: $(space.md)
+    padding-y: $(space.sm)
+}
+style (.app-card-header) {
+    flex-direction: "column"
+    gap: $(space.xs)
+}
+style (.app-card-title) {
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-lg)
+    font-weight: 600
+    letter-spacing: -0.2px
+    overflow-wrap: "anywhere"
+}
+style (.app-card-description) {
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    overflow-wrap: "anywhere"
+}
 template FrameHeading {
-    param title ""
-    param description ""
-    if "{title != ''}" id=frame-has-title {
-        text id=frame-title part=title class=app-card-title value="{title}" role=heading
+    param title: String = ""
+    param description: String = ""
+    if (title != "") {
+        text &frame_title @part(title) {
+            class: "app-card-title"
+            value: title
+            role: "heading"
+        }
     }
-    if "{description != ''}" id=frame-has-description {
-        text id=frame-description part=description class=app-card-description value="{description}"
+    if (description != "") {
+        text &frame_description @part(description) {
+            class: "app-card-description"
+            value: description
+        }
     }
 }
-
 export template Frame {
-    param title ""
-    param description ""
-    box id=frame part=root class=app-frame ...rest {
-        if "{title != '' || description != '' || has_slot('header')}" id=frame-has-header {
-            box id=frame-header part=header class="app-card-header app-frame-header" {
-                slot header id=slot-header {
-                    use FrameHeading title="{title}" description="{description}"
+    param title: String = ""
+    param description: String = ""
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    col &frame export @part(root) ...root {
+        class: "app-frame"
+        if (title != "" || description != "" || has_slot("header")) {
+            box &frame_header @part(header) {
+                class: "app-card-header app-frame-header"
+                slot header {
+                    FrameHeading(title: title, description: description)
                 }
             }
         }
-        slot default id=slot-default
+        slot default
     }
 }
-
 export template FramePanel {
-    box id=frame-panel part=panel class="app-panel-surface app-frame-panel" ...rest {
-        slot default id=slot-default
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    col &frame_panel @part(panel) ...root {
+        class: "app-panel-surface app-frame-panel"
+        slot default
     }
 }
-
 export template CardFrame {
-    param title ""
-    param description ""
-    box id=card-frame part=root class="app-panel-surface app-card-frame" ...rest {
-        if "{title != '' || description != '' || has_slot('header')}" id=card-frame-has-header {
-            box id=card-frame-header part=header class=app-card-header {
-                slot header id=slot-header {
-                    use FrameHeading title="{title}" description="{description}"
+    param title: String = ""
+    param description: String = ""
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    col &card_frame export @part(root) ...root {
+        class: "app-panel-surface app-card-frame"
+        if (title != "" || description != "" || has_slot("header")) {
+            box &card_frame_header @part(header) {
+                class: "app-card-header"
+                slot header {
+                    FrameHeading(title: title, description: description)
                 }
             }
         }
-        slot default id=slot-default
-        if "{has_slot('footer')}" id=card-frame-has-footer {
-            box id=card-frame-footer part=footer class=app-card-footer {
-                slot footer id=slot-footer
+        slot default
+        if (has_slot("footer")) {
+            row &card_frame_footer @part(footer) {
+                align-items: "center"
+                justify-content: "end"
+                flex-wrap: "wrap"
+                gap: $(space.sm)
+                slot footer
             }
         }
     }
 }
-
 export template Card {
-    param title ""
-    param description ""
-    box id=card part=root class="app-panel-surface app-card" ...rest {
-        if "{title != '' || description != '' || has_slot('header')}" id=card-has-header {
-            box id=card-header part=header class=app-card-header {
-                slot header id=slot-header {
-                    if "{title != ''}" id=card-has-title {
-                        text id=card-title part=title class=app-card-title value="{title}"
+    param title: String = ""
+    param description: String = ""
+    forward root: Props<Layout, Paint, Typography, Motion, A11y>
+    col &card export @part(root) ...root {
+        key: "card"
+        class: "app-panel-surface app-card"
+        if (title != "" || description != "" || has_slot("header")) {
+            box &card_header @part(header) {
+                class: "app-card-header"
+                slot header {
+                    if (title != "") {
+                        text &card_title export @part(title) @part(title) {
+                            class: "app-card-title"
+                            value: title
+                        }
                     }
-                    if "{description != ''}" id=card-has-description {
-                        text id=card-description part=description class=app-card-description value="{description}"
+                    if (description != "") {
+                        text &card_description @part(description) {
+                            class: "app-card-description"
+                            value: description
+                        }
                     }
                 }
             }
         }
-        if "{has_slot('default')}" id=card-has-body {
-            box id=card-body part=body class=app-card-body {
-                slot default id=slot-default
+        if (has_slot("default")) {
+            col &card_body @part(body) {
+                gap: $(space.md)
+                slot default
             }
         }
-        if "{has_slot('footer')}" id=card-has-footer {
-            box id=card-footer part=footer class=app-card-footer {
-                slot footer id=slot-footer
+        if (has_slot("footer")) {
+            row &card_footer export @part(footer) @part(footer) {
+                align-items: "center"
+                justify-content: "end"
+                flex-wrap: "wrap"
+                gap: $(space.sm)
+                slot footer
             }
         }
     }

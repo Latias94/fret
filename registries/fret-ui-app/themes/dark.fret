@@ -1,96 +1,91 @@
-tokens {
-    surface.base "#121212"
-    surface.raised "#181818"
-    surface.elevated "#202020"
-    surface.overlay "#222222"
-    surface.input "#151515"
-    surface.hover "#282828"
-    surface.pressed "#333333"
-    surface.clip "border-box"
-    slider.track "#303030"
+@fret(1)
 
-    text.primary "#F5F5F5"
-    text.secondary "#C8C8C8"
-    text.muted "#9E9E9E"
-    text.disabled "#8A8A8A"
-    text.on-accent "#121212"
-    text.placeholder $text.muted
-    text.selection "#F5F5F51A"
-    text.caret $text.primary
-
-    accent.primary "#F5F5F5"
-    accent.hover "#E0E0E0"
-    accent.active "#CCCCCC"
-    accent.subtle "#2C2C2C"
-    accent.brand $accent.primary
-
+@tokens {
+    export surface.base: Color = #121212
+    export surface.raised: Color = #181818
+    export surface.elevated: Color = #202020
+    export surface.overlay: Color = #222222
+    export surface.input: Color = #151515
+    export surface.hover: Color = #282828
+    export surface.pressed: Color = #333333
+    export surface.clip: String = "border-box"
+    export slider.track: Color = #303030
+    export text.primary: Color = #F5F5F5
+    export text.secondary: Color = #C8C8C8
+    export text.muted: Color = #9E9E9E
+    export text.disabled: Color = #8A8A8A
+    export text.on-accent: Color = #121212
+    export text.placeholder: Color = $(text.muted)
+    export text.selection: Color = #F5F5F51A
+    export text.caret: Color = $(text.primary)
+    export accent.primary: Color = #F5F5F5
+    export accent.hover: Color = #E0E0E0
+    export accent.active: Color = #CCCCCC
+    export accent.subtle: Color = #2C2C2C
+    export accent.brand: Color = $(accent.primary)
     // The mid-gray source keeps both decorative borders soft over the dark surface ladder.
-    border.subtle "#A3A3A30E"
-    border.default "#A3A3A316"
-    border.strong "#858585"
-    border.focus "#B5B5B5"
-
-    status.info "#8BBDFF"
-    status.info-ink $status.info
-    status.info-tint "#1B293B"
-    status.info-solid "#8BBDFF"
-    status.info-on-solid "#0B1728"
-    status.success "#74DBA3"
-    status.success-ink $status.success
-    status.success-tint "#1B3027"
-    status.success-solid "#64C891"
-    status.success-on-solid "#102017"
-    status.warning "#F6CB70"
-    status.warning-ink $status.warning
-    status.warning-tint "#382C18"
-    status.warning-solid "#E5B854"
-    status.warning-on-solid "#201707"
-    status.danger "#FF9393"
-    status.danger-ink $status.danger
-    status.danger-tint "#3A2425"
-    status.danger-solid "#F87171"
-    status.danger-on-solid "#260C0C"
-
+    export border.subtle: Color = #A3A3A30E
+    export border.default: Color = #A3A3A316
+    export border.strong: Color = #858585
+    export border.focus: Color = #B5B5B5
+    export status.info: Color = #8BBDFF
+    export status.info-ink: Color = $(status.info)
+    export status.info-tint: Color = #1B293B
+    export status.info-solid: Color = #8BBDFF
+    export status.info-on-solid: Color = #0B1728
+    export status.success: Color = #74DBA3
+    export status.success-ink: Color = $(status.success)
+    export status.success-tint: Color = #1B3027
+    export status.success-solid: Color = #64C891
+    export status.success-on-solid: Color = #102017
+    export status.warning: Color = #F6CB70
+    export status.warning-ink: Color = $(status.warning)
+    export status.warning-tint: Color = #382C18
+    export status.warning-solid: Color = #E5B854
+    export status.warning-on-solid: Color = #201707
+    export status.danger: Color = #FF9393
+    export status.danger-ink: Color = $(status.danger)
+    export status.danger-tint: Color = #3A2425
+    export status.danger-solid: Color = #F87171
+    export status.danger-on-solid: Color = #260C0C
     // The full-coverage inner highlight stays within #2F2F2F on dark control fills.
-    rim.highlight "#6060600A"
-    shadow.overlay "#00000080"
-    shadow.control "inset 0 1 #6060600A"
-    shadow.overlay-recipe "inset 0 1 #6060600A, 0 12 28 #00000080, 0 2 6 #00000038"
-    shadow.solid "inset 0 1 #FFFFFF44, inset 0 -1 #00000020, 0 2 4 #00000065"
-    shadow.pressed "inset 0 1 #00000038"
-    scrim.modal "#00000099"
-    overlay.blur 8
-
-    control.height 32
-    control.height-xs 24
-    control.height-sm 28
-    control.height-md 32
-    control.height-lg 36
-    control.height-xl 40
-    control.row-height 28
-    control.disabled-fill-mix 0.22
-    space.hairline 1
-    space.xs 4
-    space.sm 8
-    space.md 12
-    space.lg 16
-    space.xl 24
-    radius.xs 4
-    radius.sm 6
-    radius.md 8
-    radius.lg 10
-    radius.xl 14
-    radius.2xl 16
-    radius.pill 999
-
-    font.ui "Inter Variable, Inter, Noto Sans, system-ui, sans-serif"
-    font.mono "JetBrains Mono, ui-monospace, monospace"
-    font.size-2xs 11
-    font.size-xs 12
-    font.size-sm 13
-    font.size-md 14
-    font.size-lg 16
-    font.size-xl 18
-    font.size-2xl 20
-    font.size-3xl 24
+    export rim.highlight: Color = #6060600A
+    export shadow.overlay: Color = #00000080
+    export shadow.control: String = "inset 0 1 #6060600A"
+    export shadow.overlay-recipe: String = "inset 0 1 #6060600A, 0 12 28 #00000080, 0 2 6 #00000038"
+    export shadow.solid: String = "inset 0 1 #FFFFFF44, inset 0 -1 #00000020, 0 2 4 #00000065"
+    export shadow.pressed: String = "inset 0 1 #00000038"
+    export scrim.modal: Color = #00000099
+    export overlay.blur: Int = 8
+    export control.height: Int = 32
+    export control.height-xs: Int = 24
+    export control.height-sm: Int = 28
+    export control.height-md: Int = 32
+    export control.height-lg: Int = 36
+    export control.height-xl: Int = 40
+    export control.row-height: Int = 28
+    export control.disabled-fill-mix: Number = 0.22
+    export space.hairline: Int = 1
+    export space.xs: Int = 4
+    export space.sm: Int = 8
+    export space.md: Int = 12
+    export space.lg: Int = 16
+    export space.xl: Int = 24
+    export radius.xs: Int = 4
+    export radius.sm: Int = 6
+    export radius.md: Int = 8
+    export radius.lg: Int = 10
+    export radius.xl: Int = 14
+    export radius["2xl"]: Int = 16
+    export radius.pill: Int = 999
+    export font.ui: String = "Inter Variable, Inter, Noto Sans, system-ui, sans-serif"
+    export font.mono: String = "JetBrains Mono, ui-monospace, monospace"
+    export font.size-2xs: Int = 11
+    export font.size-xs: Int = 12
+    export font.size-sm: Int = 13
+    export font.size-md: Int = 14
+    export font.size-lg: Int = 16
+    export font.size-xl: Int = 18
+    export font.size-2xl: Int = 20
+    export font.size-3xl: Int = 24
 }
