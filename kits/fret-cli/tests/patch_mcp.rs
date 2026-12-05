@@ -439,6 +439,14 @@ fn mcp_exposes_five_tools_and_rolls_back_sequential_draft_batches() {
     );
     let second_preview = &responses[4]["result"]["structuredContent"];
     assert!(second_preview["semantics"].to_string().contains("Second"));
+    assert_eq!(second_preview["oracle"]["schema_version"], 1);
+    assert!(
+        second_preview["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["rule_id"] == "FRT-RT-008")
+    );
     assert_eq!(
         responses[5]["result"]["structuredContent"]["status"],
         "rolled_back"

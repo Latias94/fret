@@ -271,6 +271,15 @@ class BoundaryReportTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("fret-lsp -> helper -> fret-cpu", stderr)
 
+    def test_headless_tooling_has_no_transitive_png_codec(self):
+        chain = "0 fret-tooling v1.0.0\n1 helper v1.0.0\n2 png v1.0.0\n"
+        status, _, stderr, _ = self.report(trees={
+            ("fret-tooling", "all"): chain,
+            ("fret-tooling", "wasm32-unknown-unknown"): chain,
+        })
+        self.assertEqual(status, 1)
+        self.assertIn("fret-tooling -> helper -> png", stderr)
+
     def test_closures_ignore_features_enabled_by_other_workspace_members(self):
         for manifest, root, other, forbidden in (
             ("Cargo.toml", "fret-core", "fret-host", "wgpu"),
@@ -284,7 +293,7 @@ class BoundaryReportTests(unittest.TestCase):
                 self.assertEqual(status, 0, stderr)
                 self.assertEqual(
                     {command[command.index("--package") + 1] for command in commands if command[1] == "tree"},
-                    check_boundaries.MINIMAL_ROOTS | {"fret-lsp"},
+                    check_boundaries.MINIMAL_ROOTS | {"fret-lsp", "fret-tooling"},
                 )
 
     def test_closures_do_not_join_mutually_exclusive_target_edges(self):

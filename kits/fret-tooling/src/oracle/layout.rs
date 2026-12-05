@@ -1,0 +1,578 @@
+use fret_core::{
+    NodeId, NodeKind, NodeStyle, UiTree,
+    layout::{AvailableSpace, Direction, Display, LayoutDirection, Length, ViewportMetrics},
+    semantics::{SemanticsFlags, SemanticsRole},
+    text::{TextBoxTrim, TextContent, TextLayoutCache, TextOverflow, TextStyle},
+};
+use fret_data::{DataStore, UiBlueprint, UiValue, patch::MountedBlueprint};
+use fret_render::Rect;
+
+use super::{CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict};
+use crate::RelatedSpan;
+
+const TOLERANCE: f32 = 0.01;
+
+/// Existing callers differ in whether an empty layout-only box needs an extent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutPolicy {
+    Preview,
+    AllBoxes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutIssueKind {
+    InvalidRect,
+    ZeroWidth,
+    ZeroHeight,
+    ChildOverflow { container: NodeId },
+    TextTruncation,
+    ConcentricRadius { container: NodeId },
+}
+
+#[derive(Debug)]
+pub struct LayoutIssue {
+    pub node: NodeId,
+    pub kind: LayoutIssueKind,
+    pub finding: OracleFinding,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum LayoutPosition {
+    Root,
+    Layer(usize),
+    Child { parent: NodeId, index: usize },
+}
+
+#[derive(Debug)]
+pub struct LayoutNode {
+    pub node: NodeId,
+    pub position: LayoutPosition,
+    pub bounds: Option<Rect>,
+}
+
+#[derive(Debug, Default)]
+pub struct LayoutInspection {
+    pub nodes: Vec<LayoutNode>,
+    pub issues: Vec<LayoutIssue>,
+    pub text_scale: Option<OracleFinding>,
+}
+
+/// Retained source metadata is optional for surfaces created directly in Rust.
+#[derive(Debug, Clone, Copy)]
+pub struct LayoutSource<'a> {
+    pub store: &'a DataStore,
+    pub mount: &'a MountedBlueprint,
+    /// Used to resolve the source URI of imported spans.
+    pub blueprint: Option<&'a UiBlueprint>,
+    pub uri: &'a str,
+}
+
+impl LayoutSource<'_> {
+    fn related(self, node: NodeId, property: Option<&str>, message: &str) -> Option<RelatedSpan> {
+        let span = property
+            .and_then(|prop| self.mount.property_source(node, prop))
+            .or_else(|| self.mount.source_span(node))?;
+        let snapshot = self
+            .blueprint
+            .and_then(|blueprint| blueprint.source_snapshot(span.file_id));
+        if span.file_id != 0 && snapshot.is_none() {
+            return None;
+        }
+        Some(RelatedSpan::at(snapshot, span, self.uri, message))
+    }
+}
+
+#[derive(Debug)]
+pub struct LayoutInput<'a> {
+    pub tree: &'a UiTree,
+    pub root: NodeId,
+    pub source: Option<LayoutSource<'a>>,
+    pub text: &'a mut TextLayoutCache,
+    pub root_font_size: f32,
+    pub scale_factor: f32,
+    /// Root text scale relative to the fixture's unscaled root font.
+    pub text_scale: f32,
+    pub policy: LayoutPolicy,
+}
+
+#[derive(Clone, Copy)]
+struct Visit {
+    node: NodeId,
+    position: LayoutPosition,
+    clip_depth: usize,
+    intentional_zero: [bool; 2],
+    direction: Direction,
+    alert: bool,
+    inspect: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Clip {
+    node: NodeId,
+    bounds: Rect,
+    axes: [bool; 2],
+    intentional: [bool; 2],
+}
+
+pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
+    let LayoutInput {
+        tree,
+        root,
+        source,
+        text,
+        root_font_size,
+        scale_factor,
+        text_scale,
+        policy,
+    } = input;
+    let root_font_size = if root_font_size.is_finite() && root_font_size > 0.0 {
+        root_font_size
+    } else {
+        ViewportMetrics::new([0.0; 2]).root_font_size
+    };
+    let visit = |node, position| Visit {
+        node,
+        position,
+        clip_depth: 0,
+        intentional_zero: [false; 2],
+        direction: tree.root_direction(),
+        alert: false,
+        inspect: true,
+    };
+    let mut pending: Vec<_> = tree
+        .surface_layers(root)
+        .enumerate()
+        .map(|(index, layer)| visit(layer.root, LayoutPosition::Layer(index)))
+        .collect();
+    pending.reverse();
+    pending.push(visit(root, LayoutPosition::Root));
+    let mut clips = Vec::new();
+    let mut result = LayoutInspection::default();
+    let (mut scalable, mut fixed) = (0, 0);
+    while let Some(Visit {
+        node,
+        position,
+        clip_depth,
+        intentional_zero,
+        direction,
+        alert,
+        inspect,
+    }) = pending.pop()
+    {
+        clips.truncate(clip_depth);
+        let flags = tree.semantic_flags(node);
+        if !tree.eligibility(node).is_painted()
+            || policy == LayoutPolicy::Preview
+                && flags.intersects(SemanticsFlags::AGENT_HIDDEN | SemanticsFlags::DEBUG_OVERLAY)
+        {
+            continue;
+        }
+        let Some(style) = tree.style(node) else {
+            continue;
+        };
+        let direction = match style.direction {
+            LayoutDirection::Inherit => direction,
+            LayoutDirection::Ltr => Direction::Ltr,
+            LayoutDirection::Rtl => Direction::Rtl,
+        };
+        let role = tree.authored_semantics(node).map(|semantic| semantic.role);
+        let alert = alert || role == Some(SemanticsRole::Alert);
+        let reveals = [style.reveal_width, style.reveal_height];
+        let inspect = inspect && style.opacity > 0.0 && !reveals.contains(&Some(0.0));
+        if !inspect && policy == LayoutPolicy::AllBoxes {
+            continue;
+        }
+        let bounds = tree.visual_bounds(node).or_else(|| tree.bounds(node));
+        result.nodes.push(LayoutNode {
+            node,
+            position,
+            bounds,
+        });
+        let axes = tree.clip_axes(node);
+        let scroll = tree.scroll_axes(node);
+        let intentional = std::array::from_fn(|axis| scroll[axis] || reveals[axis].is_some());
+        let mut zero_axes = intentional_zero;
+        if inspect && style.display != Display::Contents {
+            let mut issue = |kind, measurements| {
+                result
+                    .issues
+                    .push(layout_issue(tree, source, node, kind, measurements));
+            };
+            if let Some(rect) = bounds.filter(|rect| valid_rect(*rect)) {
+                let local = tree.local_bounds(node).unwrap_or(rect);
+                let collapsed = [local.width <= 0.0, local.height <= 0.0];
+                let dimensions = [style.width, style.height];
+                let tag = source.and_then(|source| source.mount.tag(node));
+                let expects_size = policy == LayoutPolicy::AllBoxes
+                    || !matches!(tree.kind(node), Some(NodeKind::Box))
+                    || tag.is_some_and(|tag| tag != "host_slot" && !tree.children(node).is_empty());
+                for (axis, kind) in [LayoutIssueKind::ZeroWidth, LayoutIssueKind::ZeroHeight]
+                    .into_iter()
+                    .enumerate()
+                {
+                    zero_axes[axis] = collapsed[axis]
+                        && (intentional_zero[axis] || explicit_zero(dimensions[axis]));
+                    if expects_size && collapsed[axis] && !zero_axes[axis] {
+                        issue(kind, Measurements::Geometry { bounds, clip: None });
+                    }
+                }
+                if !collapsed.contains(&true) {
+                    if let Some(clip) = clipping_ancestor(rect, &clips) {
+                        issue(
+                            LayoutIssueKind::ChildOverflow {
+                                container: clip.node,
+                            },
+                            Measurements::Geometry {
+                                bounds,
+                                clip: Some(clip.bounds),
+                            },
+                        );
+                    }
+                    if let LayoutPosition::Child { parent, .. } = position
+                        && let Some(measurements) =
+                            concentric_radius(tree, parent, &style, tree.bounds(node))
+                    {
+                        issue(
+                            LayoutIssueKind::ConcentricRadius { container: parent },
+                            measurements,
+                        );
+                    }
+                    if !flags.contains(SemanticsFlags::SECRET)
+                        && !reveals.into_iter().flatten().any(|ratio| ratio < 1.0)
+                        && let Some(content) = tree.kind(node).and_then(NodeKind::text_content)
+                        && !match content {
+                            TextContent::Plain(value) => value,
+                            TextContent::Rich(value) => &value.text,
+                        }
+                        .trim()
+                        .is_empty()
+                    {
+                        let default = TextStyle::default();
+                        let text_style = tree.text_style(node).unwrap_or(&default);
+                        if matches!(text_style.font_size, Length::Rem(size) if size > 0.0) {
+                            scalable += 1;
+                        } else {
+                            fixed += 1;
+                        }
+                        let overflow = source.and_then(|source| {
+                            source
+                                .mount
+                                .active_prop(source.store, node, "text-overflow")
+                        });
+                        if let Some(measurements) = text_loss(
+                            tree,
+                            text,
+                            node,
+                            content,
+                            text_style,
+                            overflow.as_ref(),
+                            (role, alert, direction),
+                            (root_font_size, scale_factor),
+                        ) {
+                            issue(LayoutIssueKind::TextTruncation, measurements);
+                        }
+                    }
+                }
+            } else {
+                issue(
+                    LayoutIssueKind::InvalidRect,
+                    Measurements::Geometry {
+                        bounds: None,
+                        clip: None,
+                    },
+                );
+            }
+        }
+        let inspect = inspect && !(0..2).any(|axis| axes[axis] && zero_axes[axis]);
+        if axes.contains(&true)
+            && let Some(boxes) = tree.box_model(node)
+        {
+            clips.push(Clip {
+                node,
+                bounds: boxes.padding,
+                axes,
+                intentional,
+            });
+        }
+        let first = pending.len();
+        pending.extend(
+            tree.children(node)
+                .iter()
+                .copied()
+                .filter(|&child| !tree.layers().is_layer_root(child))
+                .enumerate()
+                .map(|(index, child)| Visit {
+                    node: child,
+                    position: LayoutPosition::Child {
+                        parent: node,
+                        index,
+                    },
+                    clip_depth: clips.len(),
+                    intentional_zero: zero_axes,
+                    direction,
+                    alert,
+                    inspect,
+                }),
+        );
+        pending[first..].reverse();
+    }
+    if text_scale > 1.0 && fixed > 0 && scalable == 0 {
+        result.text_scale = Some(
+            OracleFinding::new(
+                "non-scalable-px-font-token",
+                OracleVerdict::NeedsReview,
+                OracleStatus::Measured,
+                "All sampled text uses fixed font sizes at the requested root text scale",
+                Measurements::TextScale {
+                    factor: text_scale,
+                    scalable,
+                    fixed,
+                },
+            )
+            .limited(CoverageLimit::NonScalablePxFonts),
+        );
+    }
+    result
+}
+
+fn layout_issue(
+    tree: &UiTree,
+    source: Option<LayoutSource<'_>>,
+    node: NodeId,
+    kind: LayoutIssueKind,
+    measurements: Measurements,
+) -> LayoutIssue {
+    use LayoutIssueKind::*;
+    let (rule, message, property, container, status) = match kind {
+        InvalidRect => (
+            "invalid_rect",
+            "the node has missing or invalid geometry",
+            None,
+            None,
+            OracleStatus::Enforced,
+        ),
+        ZeroWidth => (
+            "zero_width",
+            "the node has no layout extent on this axis",
+            Some("width"),
+            None,
+            OracleStatus::Enforced,
+        ),
+        ZeroHeight => (
+            "zero_height",
+            "the node has no layout extent on this axis",
+            Some("height"),
+            None,
+            OracleStatus::Enforced,
+        ),
+        ChildOverflow { container } => (
+            "clipped_child",
+            "node exceeds the clipping box",
+            None,
+            Some(container),
+            OracleStatus::Enforced,
+        ),
+        TextTruncation => (
+            "truncated_text",
+            "shaped text exceeds the content box or line limit",
+            Some("text-overflow"),
+            None,
+            OracleStatus::Enforced,
+        ),
+        ConcentricRadius { container } => (
+            "FRT-RT-006",
+            "child corner does not fit the rounded parent contour",
+            Some("radius"),
+            Some(container),
+            OracleStatus::Measured,
+        ),
+    };
+    let mut finding =
+        OracleFinding::new(rule, OracleVerdict::Fail, status, message, measurements).at(tree, node);
+    if let Some(source) = source {
+        finding
+            .related_spans
+            .extend(source.related(node, property, "Inspected node"));
+        if let Some(container) = container {
+            finding.related_spans.extend(source.related(
+                container,
+                Some("clip-children"),
+                "Clipping container",
+            ));
+        }
+    }
+    LayoutIssue {
+        node,
+        kind,
+        finding,
+    }
+}
+
+fn valid_rect(rect: Rect) -> bool {
+    [rect.x, rect.y, rect.width, rect.height]
+        .into_iter()
+        .all(f32::is_finite)
+        && rect.width >= 0.0
+        && rect.height >= 0.0
+}
+
+fn explicit_zero(length: Length) -> bool {
+    matches!(
+        length,
+        Length::Px(0.0)
+            | Length::Percent(0.0)
+            | Length::Rem(0.0)
+            | Length::Vw(0.0)
+            | Length::Vh(0.0)
+            | Length::Vmin(0.0)
+            | Length::Vmax(0.0)
+    )
+}
+
+fn edges(rect: Rect) -> [[f32; 2]; 2] {
+    [
+        [rect.x, rect.x + rect.width],
+        [rect.y, rect.y + rect.height],
+    ]
+}
+
+fn clipping_ancestor(rect: Rect, clips: &[Clip]) -> Option<Clip> {
+    let mut visible = edges(rect);
+    for &clip in clips.iter().rev() {
+        let bounds = edges(clip.bounds);
+        for axis in 0..2 {
+            if clip.axes[axis] && clip.intentional[axis] {
+                visible[axis][0] = visible[axis][0].max(bounds[axis][0]);
+                visible[axis][1] = visible[axis][1].min(bounds[axis][1]);
+                if visible[axis][0] >= visible[axis][1] {
+                    return None;
+                }
+            }
+        }
+        if (0..2).any(|axis| {
+            clip.axes[axis]
+                && !clip.intentional[axis]
+                && (visible[axis][0] < bounds[axis][0] - TOLERANCE
+                    || visible[axis][1] > bounds[axis][1] + TOLERANCE)
+        }) {
+            return Some(clip);
+        }
+    }
+    None
+}
+
+fn concentric_radius(
+    tree: &UiTree,
+    parent: NodeId,
+    child: &NodeStyle,
+    child_bounds: Option<Rect>,
+) -> Option<Measurements> {
+    // A transparent label or layout wrapper has no painted corner to compare.
+    if child.background.a <= 0.0
+        && child.border_color.a <= 0.0
+        && child
+            .decoration
+            .as_ref()
+            .is_none_or(|d| d.gradient.is_none())
+    {
+        return None;
+    }
+    let parent_style = tree.style(parent)?;
+    if !parent_style.clip_children {
+        return None;
+    }
+    let bounds = tree.bounds(parent)?;
+    let child_bounds = child_bounds?;
+    let limits = |style: &NodeStyle, bounds: Rect| {
+        let c = style.corners;
+        let limit = bounds.width.min(bounds.height) * 0.5;
+        [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+            .map(|corner| corner.clamp(0.0, limit))
+    };
+    let parents = limits(&parent_style, bounds);
+    let children = limits(child, child_bounds);
+    // Local bounds are in the layout surface coordinate space, before visual transforms.
+    let inset = [
+        child_bounds.x - bounds.x,
+        (bounds.x + bounds.width) - (child_bounds.x + child_bounds.width),
+        child_bounds.y - bounds.y,
+        (bounds.y + bounds.height) - (child_bounds.y + child_bounds.height),
+    ];
+    for (corner, (horizontal, vertical)) in [(0, 2), (1, 2), (1, 3), (0, 3)].into_iter().enumerate()
+    {
+        let outer = parents[corner];
+        let inner = children[corner];
+        let offsets = [inset[horizontal], inset[vertical]].map(|value| value.max(0.0));
+        if offsets[0].max(offsets[1]) >= outer {
+            continue;
+        }
+        let inset = offsets[0].min(offsets[1]);
+        let flush_square = inner == 0.0 && inset <= TOLERANCE;
+        let max_radius = (outer - inset).max(0.0);
+        if outer > 0.0 && (inner > max_radius + TOLERANCE || flush_square) {
+            return Some(Measurements::ConcentricRadius {
+                outer,
+                inner,
+                inset,
+                corner,
+            });
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_loss(
+    tree: &UiTree,
+    text: &mut TextLayoutCache,
+    node: NodeId,
+    content: TextContent<'_>,
+    style: &TextStyle,
+    overflow: Option<&UiValue>,
+    (role, alert, direction): (Option<SemanticsRole>, bool, Direction),
+    (root_font_size, scale): (f32, f32),
+) -> Option<Measurements> {
+    let edit = tree.text_edit(node);
+    if edit.is_some_and(|edit| edit.config().is_some() || edit.is_editing()) {
+        return None;
+    }
+    if !alert
+        && (style.text_overflow != TextOverflow::Clip
+            || overflow.and_then(UiValue::as_str) == Some("clip"))
+    {
+        return None;
+    }
+    let bounds = tree.content_bounds(node)?;
+    let available = [bounds.width, bounds.height];
+    let locale = tree.root_locale().map(Into::into);
+    let mut style = style.resolve(direction, locale.as_ref(), root_font_size);
+    style.text_overflow = TextOverflow::Clip;
+    let max_lines = style.max_lines.take().filter(|_| edit.is_none());
+    let optical_button = style.text_box_trim == TextBoxTrim::Auto
+        && tree.children(node).is_empty()
+        && role == Some(SemanticsRole::Button);
+    let lines = if optical_button || max_lines.is_some() {
+        let actual = text.semantic_lines(tree, node).count();
+        if optical_button && actual == 1 {
+            style.text_box_trim = TextBoxTrim::CapAlphabetic;
+        }
+        max_lines.map(|limit| [actual, limit.get() as usize])
+    } else {
+        None
+    };
+    let (width, height) = text.measure_intrinsic(
+        (tree.id(), node),
+        content,
+        style,
+        AvailableSpace::Definite(bounds.width),
+        scale,
+    );
+    (lines.is_some_and(|[actual, limit]| actual > limit)
+        || width > bounds.width + TOLERANCE
+        || height > bounds.height + TOLERANCE)
+        .then_some(Measurements::Text {
+            available,
+            measured: [width, height],
+            lines,
+        })
+}

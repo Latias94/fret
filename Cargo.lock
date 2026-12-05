@@ -1408,8 +1408,28 @@ dependencies = [
  "fret-core",
  "fret-data",
  "fret-render",
+ "fret-tooling",
  "thiserror 2.0.21",
  "ttf-noto-sans",
+]
+
+[[package]]
+name = "fret-tooling"
+version = "0.2.0"
+dependencies = [
+ "fret-base",
+ "fret-core",
+ "fret-data",
+ "fret-devtools",
+ "fret-grid",
+ "fret-inspector",
+ "fret-render",
+ "fret-syntax",
+ "fret-table",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3476,6 +3496,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
 ]
 
 [[package]]
