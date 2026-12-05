@@ -12,14 +12,14 @@ use fret_data::{
     patch::MountedBlueprint,
     schema::{PartId, PartPlacement, PropSpec, PropType},
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::{BaseRuntime, input::RoutedInput, next_roving, orientation, roving_keys, within};
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlProjector, ControlSpec, ControlState, EditKey, PartCardinality as Count, PortDelta,
-    PortKind,
+    PortKind, RowKey,
     controls::Behavior,
     projector::{Projection, activatable, activation},
     registry::{INDICATOR, INPUT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
@@ -93,7 +93,6 @@ const CHECKED: P = P::CHECKED.union(P::INDETERMINATE).union(P::INVALID);
 const ON_OFF: P = P::CHECKED.union(P::INVALID);
 const BOOL: ControlPortSpec = ControlPortSpec::value(PortKind::Bool);
 const VALUE: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
-const KEY: ControlPortSpec = ControlPortSpec::value(PortKind::String);
 
 pub(crate) const BUTTON: ControlSpec = ControlSpec {
     tag: "base_button",
@@ -188,11 +187,11 @@ pub(crate) const RADIO_GROUP: ControlSpec = ControlSpec {
     tag: "radio_group",
     kind: ControlKind::RadioGroup,
     parts: &RADIO_PARTS,
-    ports: &value_ports(KEY),
+    ports: &value_ports(VALUE),
     schema_parts: &schema_parts(RADIO_PARTS),
     properties: &[
-        KEY.value_properties()[0],
-        KEY.value_properties()[1],
+        VALUE.value_properties()[0],
+        VALUE.value_properties()[1],
         ORIENTATION,
         PropSpec::new("activation", PropType::Enum(&["automatic", "manual"])),
         ENTER,
@@ -250,7 +249,8 @@ pub(crate) struct Choices {
     enter_activates: bool,
     focus_order: Vec<NodeId>,
     duplicates: FxHashSet<NodeId>,
-    item_keys: Vec<smol_str::SmolStr>,
+    pub(crate) keys: FxHashMap<NodeId, RowKey>,
+    item_keys: Vec<RowKey>,
     last_switch: bool,
     loading: bool,
     space_press: Option<SpacePress>,
@@ -408,6 +408,7 @@ impl Choices {
             enter_activates: kind == ControlKind::Switch,
             focus_order: Vec::new(),
             duplicates: FxHashSet::default(),
+            keys: FxHashMap::default(),
             item_keys: Vec::new(),
             last_switch: false,
             space_press: None,
@@ -467,9 +468,8 @@ impl Choices {
                 let mut previous = None;
                 (self.allow_empty || !items.is_empty() || self.item_keys.is_empty())
                     && items.iter().all(|item| {
-                        let Some(index) = item
-                            .as_str()
-                            .and_then(|key| self.item_keys.iter().position(|known| known == key))
+                        let Some(index) = RowKey::from_value(item)
+                            .and_then(|key| self.item_keys.iter().position(|known| known == &key))
                         else {
                             return false;
                         };
@@ -480,15 +480,14 @@ impl Choices {
             }),
             _ if self.multiple => value
                 .as_list()
-                .is_some_and(|items| items.iter().all(|item| item.as_str().is_some())),
+                .is_some_and(|items| items.iter().all(|item| RowKey::from_value(item).is_some())),
             ControlKind::ToggleGroup => {
-                value
-                    .as_str()
-                    .is_some_and(|key| self.item_keys.iter().any(|known| known == key))
+                RowKey::from_value(value)
+                    .is_some_and(|key| self.item_keys.iter().any(|known| known == &key))
                     || (self.allow_empty || self.item_keys.is_empty()) && *value == UiValue::Null
             }
             ControlKind::RadioGroup => {
-                matches!(value, UiValue::Str(_) | UiValue::Null)
+                RowKey::from_value(value).is_some() || *value == UiValue::Null
             }
             _ => false,
         }
@@ -542,8 +541,11 @@ impl Choices {
             }
     }
 
-    fn items<'a>(&'a self, control: &'a ControlState) -> impl Iterator<Item = (NodeId, &'a str)> {
-        items(control).filter(|(node, _)| !self.duplicates.contains(node))
+    fn items<'a>(
+        &'a self,
+        control: &'a ControlState,
+    ) -> impl Iterator<Item = (NodeId, &'a RowKey)> {
+        items(self, control).filter(|(node, _)| !self.duplicates.contains(node))
     }
 
     fn normalize(&self, tree: &UiTree, control: &ControlState) -> Option<UiValue> {
@@ -556,15 +558,15 @@ impl Choices {
                 let keys = selection_keys(value);
                 let mut selected: Vec<_> = self
                     .items(control)
-                    .filter(|(_, key)| keys.contains(key))
-                    .map(|(_, key)| UiValue::from(key))
+                    .filter(|(_, key)| keys.contains(*key))
+                    .map(|(_, key)| key.to_value())
                     .collect();
                 if selected.is_empty() && !self.allow_empty {
                     let first = self
                         .items(control)
                         .find(|(node, _)| tree.is_available(*node));
                     if let Some((_, key)) = first.or_else(|| self.items(control).next()) {
-                        selected.push(UiValue::from(key));
+                        selected.push(key.to_value());
                     }
                 }
                 let next = if self.multiple {
@@ -613,36 +615,43 @@ impl Choices {
                     return None;
                 }
                 let current = selection_keys(current);
-                if keys.iter().all(|key| current.contains(key)) {
+                if keys.iter().all(|key| current.contains(*key)) {
                     let keys: FxHashSet<_> = keys.into_iter().collect();
-                    selected.retain(|value| value.as_str().is_none_or(|key| !keys.contains(key)));
+                    selected.retain(|value| {
+                        RowKey::from_value(value).is_none_or(|key| !keys.contains(&key))
+                    });
                 } else {
                     let mut current = current;
                     selected.extend(
                         keys.into_iter()
-                            .filter(|key| current.insert(key))
-                            .map(UiValue::from),
+                            .filter(|key| current.insert((*key).clone()))
+                            .map(RowKey::to_value),
                     );
                 }
             } else {
-                let key = item_key(control, target)?;
-                if values.iter().any(|value| value.as_str() == Some(key)) {
+                let key = item_key(self, control, target)?;
+                if values
+                    .iter()
+                    .any(|value| RowKey::from_value(value).as_ref() == Some(key))
+                {
                     if self.kind == ControlKind::ToggleGroup
                         && !self.allow_empty
-                        && values.iter().all(|value| value.as_str() == Some(key))
+                        && values
+                            .iter()
+                            .all(|value| RowKey::from_value(value).as_ref() == Some(key))
                     {
                         return None;
                     }
-                    selected.retain(|value| value.as_str() != Some(key));
+                    selected.retain(|value| RowKey::from_value(value).as_ref() != Some(key));
                 } else {
-                    selected.push(UiValue::from(key));
+                    selected.push(key.to_value());
                 }
             }
             return Some(UiValue::from(selected));
         }
-        let key = item_key(control, target)?;
-        if current.as_str() != Some(key) {
-            return Some(UiValue::from(key));
+        let key = item_key(self, control, target)?;
+        if RowKey::from_value(current).as_ref() != Some(key) {
+            return Some(key.to_value());
         }
         (self.kind == ControlKind::ToggleGroup && self.allow_empty).then_some(UiValue::Null)
     }
@@ -703,11 +712,16 @@ impl Choices {
         if self.kind != ControlKind::CheckboxGroup {
             self.project_state(&mut root, check);
         }
-        if let Some(key) =
-            items(control).find_map(|(node, key)| self.duplicates.contains(&node).then_some(key))
+        if let Some(key) = items(self, control)
+            .find_map(|(node, key)| self.duplicates.contains(&node).then_some(key))
         {
             root.pseudo.insert(P::INVALID);
-            root.attr("data-duplicate-item-key", key);
+            let label = match key {
+                RowKey::String(value) => value.clone(),
+                RowKey::Int(value) => smol_str::format_smolstr!("{value}"),
+                RowKey::Uint(value) => smol_str::format_smolstr!("{value}"),
+            };
+            root.attr("data-duplicate-item-key", label);
         }
         let standalone = self.kind == ControlKind::Button && control.part(TRIGGER).is_none();
         if !standalone && self.kind != ControlKind::Button {
@@ -788,7 +802,9 @@ impl Choices {
                         let active =
                             std::iter::successors(tree.parent(node), |&node| tree.parent(node))
                                 .take_while(|&node| node != control.root)
-                                .find_map(|node| item_key(control, node).map(|key| (node, key)))
+                                .find_map(|node| {
+                                    item_key(self, control, node).map(|key| (node, key))
+                                })
                                 .is_some_and(|(node, key)| {
                                     !self.duplicates.contains(&node) && selected.contains(key)
                                 });
@@ -817,11 +833,11 @@ impl Choices {
                 );
                 continue;
             }
-            let key = control
+            let key = self
                 .keys
                 .get(&node)
                 .filter(|_| !self.duplicates.contains(&node));
-            let checked = key.is_some_and(|key| selected.contains(key.as_str()));
+            let checked = key.is_some_and(|key| selected.contains(key));
             let mut projection = Projection {
                 pseudo: control.projected_state(),
                 ..Default::default()
@@ -904,29 +920,35 @@ impl Choices {
     }
 }
 
-fn item_key(control: &ControlState, target: NodeId) -> Option<&str> {
+fn item_key<'a>(
+    choices: &'a Choices,
+    control: &ControlState,
+    target: NodeId,
+) -> Option<&'a RowKey> {
     control
         .parts
         .iter()
         .any(|binding| binding.node == target && binding.owner.part == ITEM)
-        .then(|| control.keys.get(&target))
+        .then(|| choices.keys.get(&target))
         .flatten()
-        .map(|key| key.as_str())
 }
 
-fn items(control: &ControlState) -> impl Iterator<Item = (NodeId, &str)> {
+fn items<'a>(
+    choices: &'a Choices,
+    control: &'a ControlState,
+) -> impl Iterator<Item = (NodeId, &'a RowKey)> {
     control
         .parts
         .iter()
         .filter(|binding| binding.owner.part == ITEM)
-        .filter_map(|binding| Some((binding.node, control.keys.get(&binding.node)?.as_str())))
+        .filter_map(|binding| Some((binding.node, choices.keys.get(&binding.node)?)))
 }
 
-fn selection_keys(value: &UiValue) -> FxHashSet<&str> {
+fn selection_keys(value: &UiValue) -> FxHashSet<RowKey> {
     if let Some(values) = value.as_list() {
-        values.iter().filter_map(UiValue::as_str).collect()
+        values.iter().filter_map(RowKey::from_value).collect()
     } else {
-        value.as_str().into_iter().collect()
+        RowKey::from_value(value).into_iter().collect()
     }
 }
 
@@ -1046,7 +1068,7 @@ impl BaseRuntime {
                     .iter()
                     .filter(|binding| binding.owner.part == ITEM)
                 {
-                    if let Some(key) = control.keys.get(&binding.node) {
+                    if let Some(key) = choices.keys.get(&binding.node) {
                         if !keys.insert(key) {
                             choices.duplicates.insert(binding.node);
                         } else if choices.kind == ControlKind::ToggleGroup {
@@ -1133,7 +1155,7 @@ impl BaseRuntime {
                         .unwrap_or(node);
                     Some(focus)
                 } else {
-                    (control.keys.contains_key(&node) && !choices.duplicates.contains(&node))
+                    (choices.keys.contains_key(&node) && !choices.duplicates.contains(&node))
                         .then_some(node)
                 }
             });

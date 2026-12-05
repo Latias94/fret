@@ -186,11 +186,15 @@ fn runtime_field_validation_moves_the_danger_style_to_the_frame() {
 fn number_frame_uses_danger_halo_and_disabled_steps_are_muted() {
     let mut ui = mount(
         "dark",
-        "",
         r#"
-        NumberField(value: 5)
-        NumberField(value: 0)
-        NumberField(value: 100)
+        state mid: Number = 5
+        state low: Number = 0
+        state high: Number = 100
+        "#,
+        r#"
+        NumberField(value <=> mid)
+        NumberField(value <=> low)
+        NumberField(value <=> high)
         "#,
         240.0,
     );

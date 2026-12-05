@@ -1243,9 +1243,17 @@ impl Range {
                     Orientation::Horizontal => CursorIcon::EwResize,
                     Orientation::Vertical => CursorIcon::NsResize,
                 };
+                let authored = tree.style(part).and_then(|style| style.cursor);
+                let interaction_cursor = if !adjustable {
+                    authored.map(|_| CursorIcon::Default)
+                } else if authored.is_some() {
+                    None
+                } else {
+                    Some(cursor)
+                };
                 let _ = tree
                     .node_mut(part)
-                    .and_then(|mut node| node.set_cursor(adjustable.then_some(cursor)));
+                    .and_then(|mut node| node.set_cursor(interaction_cursor));
                 keys_for_axis(axis) | ControlKeys::EDGES | ControlKeys::ENTER
             }
             Model::Bar(_) | Model::Area(_) => {

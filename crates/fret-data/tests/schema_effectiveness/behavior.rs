@@ -223,7 +223,14 @@ fn semantics(coverage: &mut Coverage) {
     let private = scene.tree.semantic_node(scene.find("private")).unwrap();
     assert!(private.flags.contains(SemanticsFlags::SECRET), "secret");
     assert_eq!(private.value, None);
-    assert!(private.properties.is_none());
+    let private_properties = private.properties.unwrap();
+    assert_eq!(private_properties.required, Some(true));
+    assert_eq!(private_properties.error_message, Some(scene.find("hint")));
+    assert_eq!(private_properties.valuetext, None);
+    assert_eq!(private_properties.busy, None);
+    assert_eq!(private_properties.sort_direction, None);
+    assert_eq!(private_properties.keyshortcuts, None);
+    assert_eq!(private_properties.current, None);
 
     coverage.general(&["aria-hidden"]);
     let mut scene = Fixture::new(

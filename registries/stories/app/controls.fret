@@ -7,6 +7,7 @@ import "@fret-ui/app/index.fret"
 import "@fret-ui/app/themes/light.fret"
 
 state name: String = "Atlas"
+state workspace: RowKey = "atlas"
 state checked: List<RowKey> = ["atlas"]
 state selected: List<RowKey> = ["atlas"]
 state enabled: Bool = false
@@ -21,7 +22,7 @@ export template Story {
         bg: $(surface.base)
         Input(label: "Project name", value <=> name)
         InputGroup(prefix_text: "Workspace")
-        Autocomplete(items: choices, value <=> name, label: "Workspace")
+        Autocomplete(items: choices, value <=> workspace, label: "Workspace")
         CheckboxGroup(items: choices, selected <=> checked)
         RangeSlider(value: [25, 75])
         Stepper(steps: [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }], current: "atlas")

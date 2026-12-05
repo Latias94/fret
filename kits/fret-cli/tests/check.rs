@@ -56,7 +56,7 @@ fn base_control_descriptors_drive_validation_generation_and_schema() {
             "checked",
             "data-state",
         ),
-        ("tabs", "string", "tab", "tab", "selected", "data-active"),
+        ("tabs", "value", "tab", "tab", "selected", "data-active"),
         (
             "drag_number",
             "number",

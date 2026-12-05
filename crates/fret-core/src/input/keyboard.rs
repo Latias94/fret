@@ -643,6 +643,9 @@ impl UiTree {
                                         .is_some_and(|id| self.edit_text_key(root, id, &stroke)));
                             accepts_text =
                                 editing.is_some_and(|id| self.is_text_editing(id)) && !handled;
+                            if accepts_text && let Some(id) = editing {
+                                self.resume_text_ime(root, id);
+                            }
                             handled || editing.is_some() && plain
                         }
                     }

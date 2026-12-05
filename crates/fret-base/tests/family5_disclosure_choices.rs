@@ -920,6 +920,7 @@ fn switch_and_check_parent_project_only_canonical_editable_values() {
     let parent = ui.node("checks_hit");
     ui.focus("check_first");
     ui.key(KeyCode::Space, false);
+    ui.key(KeyCode::Space, true);
     assert!(
         ui.tree
             .pseudo_state(parent)
@@ -933,6 +934,7 @@ fn switch_and_check_parent_project_only_canonical_editable_values() {
             .contains(PseudoState::INDETERMINATE)
     );
     ui.key(KeyCode::Space, false);
+    ui.key(KeyCode::Space, true);
     assert!(ui.tree.pseudo_state(parent).contains(PseudoState::CHECKED));
     assert!(
         !ui.tree
@@ -1155,6 +1157,7 @@ fn replay_choices(ops: &[ChoiceUiOp]) -> Result<(), &'static str> {
             ChoiceUiOp::ToggleMember(index) => {
                 ui.focus(members[index]);
                 ui.key(KeyCode::Space, false);
+                ui.key(KeyCode::Space, true);
                 hold = None;
                 if index < 2 || !read_only {
                     checked[index] = !checked[index];
@@ -1167,6 +1170,7 @@ fn replay_choices(ops: &[ChoiceUiOp]) -> Result<(), &'static str> {
             ChoiceUiOp::ToggleCheckParent => {
                 ui.focus("checks_hit");
                 ui.key(KeyCode::Space, false);
+                ui.key(KeyCode::Space, true);
                 hold = None;
                 let writable = &mut checked[..if read_only { 2 } else { 3 }];
                 let next = !writable.iter().all(|checked| *checked);

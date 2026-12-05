@@ -49,6 +49,11 @@ records! {
 }
 
 impl TextEditState {
+    pub(super) fn bump_ime_epoch(&mut self) {
+        self.ime_epoch = self.ime_epoch.saturating_add(1);
+        self.ime_commit = ImeCommitState::Idle;
+    }
+
     pub(super) fn retire_ime_commit(&mut self) {
         self.ime_epoch = self.ime_epoch.saturating_add(1);
         self.ime_commit = ImeCommitState::Retired;
@@ -186,7 +191,7 @@ impl UiTree {
         if pending_commit && cleared {
             edit.ime_commit = ImeCommitState::Pending;
         } else if !pending_commit && (cleared || edit.ime_commit == ImeCommitState::Pending) {
-            edit.retire_ime_commit();
+            edit.bump_ime_epoch();
         }
         if cleared {
             edit.history.stop_coalescing();

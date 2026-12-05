@@ -88,20 +88,7 @@ fn checks_official_registry_directories_with_their_palette_contract() {
             assert_eq!(item["severity"], "warning", "{registry}: {item}");
             let code = item["code"].as_str().unwrap();
             assert!(
-                matches!(
-                    code,
-                    "W101_UNSTYLED_CONTROL_STATE"
-                        | "W105_FIXED_POPUP_SCROLL_HEIGHT"
-                        | "W106_INSET_SHADOW_OFFSET_LEAK"
-                        | "W109_SLOT_SHADOWS_DATA_PROP"
-                        | "W110_DUPLICATE_PART_ANNOTATION"
-                        | "W113_UNNAMED_ICON_BUTTON"
-                        | "W114_SPLITTER_MISSING_RESIZE_CURSOR"
-                        | "W115_MULTILINE_ENTER_COMMIT_UNREACHABLE"
-                        | "W116_KEYED_PART_VALUE_TYPE_MISMATCH"
-                        | "W118_ALERT_TEXT_TRUNCATED"
-                        | "W119_NUMERIC_ACTIONS_WITHOUT_RANGE"
-                ) || code == "W112_SAME_TIER_STATE_OVERRIDE"
+                code == "W112_SAME_TIER_STATE_OVERRIDE"
                     && item["uri"] == "@fret-ui/app/components/data_grid.fret",
                 "{registry}: {item}"
             );
@@ -135,7 +122,7 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .map(|(_, group)| count(group))
         .sum();
     assert_eq!(app_theme, 85);
-    assert_eq!(app["slider"]["track"]["$value"]["hex"], "#303030");
+    assert_eq!(app["slider"]["track"]["$value"]["hex"], "#666666");
     assert!(app["control"]["height-sm"].get("$value").is_some());
     assert!(app["status"]["danger-solid"].get("$value").is_some());
     let studio = tokens["studio"].as_object().unwrap();

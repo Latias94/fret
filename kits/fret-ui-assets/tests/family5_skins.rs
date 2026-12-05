@@ -879,23 +879,44 @@ fn tabs_replay(source: &str, ops: &[UiOp]) -> Result<(), &'static str> {
             UiOp::Traverse(backward) => {
                 let before = node(&ui, "before");
                 let after = node(&ui, "after");
-                let (start, end) = if backward {
-                    (after, before)
+                let active_panel = if removed {
+                    part(&ui, "tabs", "panel", "c")
                 } else {
-                    (before, after)
+                    panel
                 };
-                focus(&mut ui, start);
-                tab(&mut ui, backward);
-                let stop = ui.tree.focused();
-                if stop != Some(first)
-                    && stop != Some(last)
-                    && (stop != Some(middle) || blocked || removed)
-                {
-                    return Err("tab traversal did not enter an enabled header");
-                }
-                tab(&mut ui, backward);
-                if ui.tree.focused() != Some(end) {
-                    return Err("strip has more than one sequential tab stop");
+                let is_enabled_header = |stop| {
+                    stop == Some(first)
+                        || stop == Some(last)
+                        || (stop == Some(middle) && !blocked && !removed)
+                };
+                if backward {
+                    focus(&mut ui, after);
+                    tab(&mut ui, true);
+                    if ui.tree.focused() != Some(active_panel) {
+                        return Err("backward tab traversal did not enter the active static panel");
+                    }
+                    tab(&mut ui, true);
+                    if !is_enabled_header(ui.tree.focused()) {
+                        return Err("tab traversal did not enter an enabled header");
+                    }
+                    tab(&mut ui, true);
+                    if ui.tree.focused() != Some(before) {
+                        return Err("strip has more than one sequential tab stop");
+                    }
+                } else {
+                    focus(&mut ui, before);
+                    tab(&mut ui, false);
+                    if !is_enabled_header(ui.tree.focused()) {
+                        return Err("tab traversal did not enter an enabled header");
+                    }
+                    tab(&mut ui, false);
+                    if ui.tree.focused() != Some(active_panel) {
+                        return Err("strip has more than one sequential tab stop");
+                    }
+                    tab(&mut ui, false);
+                    if ui.tree.focused() != Some(after) {
+                        return Err("tab traversal did not exit the active static panel");
+                    }
                 }
             }
         }
@@ -1133,10 +1154,20 @@ fn disclosures_replay_expanded_state_and_read_only_visual_projection() {
                 let entry = native.node(&ui, trigger);
                 assert_eq!(entry.role(), Role::Button);
                 assert_eq!(entry.data().is_expanded(), Some(open));
-                assert_eq!(
-                    ui.tree.state_attr(mark, "data-visual-open"),
-                    open.then_some("true")
-                );
+                if multiple || source == INDEPENDENT {
+                    assert_eq!(
+                        ui.tree.state_attr(mark, "data-visual-open"),
+                        open.then_some("true")
+                    );
+                } else {
+                    ui.pump(Duration::from_millis(250)).unwrap();
+                    let angle = ui.tree.transform(mark).map_or(0.0, |t| t.rotation);
+                    let expected = if open { std::f32::consts::PI } else { 0.0 };
+                    assert!(
+                        (angle - expected).abs() < 0.05,
+                        "angle={angle} expected={expected}"
+                    );
+                }
                 if open {
                     let content = part(&ui, root, "content", key);
                     assert_eq!(entry.data().controls(), [access_id(&ui, content)]);

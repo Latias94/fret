@@ -225,7 +225,7 @@ export template Combobox {
 // Option ids are committed for selections. Free text is committed verbatim.
 export template Autocomplete {
     param items: List<ChoiceItem>
-    param inout value: String
+    param inout value: RowKey
     param label: String = "Search"
     param placeholder: String = "Start typing"
     param results_height: Int = 140

@@ -151,6 +151,7 @@ impl ControlState {
     pub fn part_key(&self, node: NodeId) -> Option<&str> {
         match &self.behavior {
             Behavior::Tabs(tabs) => tabs.keys.get(&node)?.as_str(),
+            Behavior::Choices(choices) => choices.keys.get(&node)?.as_str(),
             _ => self.keys.get(&node).map(SmolStr::as_str),
         }
     }
@@ -840,6 +841,8 @@ impl BaseRuntime {
         if let Behavior::Tabs(tabs) = &mut control.behavior {
             tabs.keys.remove(&node);
             crate::controls::tabs::clear_part_focus(tree, node, owner.part);
+        } else if let Behavior::Choices(choices) = &mut control.behavior {
+            choices.keys.remove(&node);
         }
         self.owners.remove(&node);
         if let Some(projector) = &self.projector {
@@ -963,6 +966,21 @@ impl BaseRuntime {
                 tabs.keys.insert(node, key);
             } else {
                 tabs.keys.remove(&node);
+            }
+            return true;
+        }
+        if let Behavior::Choices(choices) = &mut control.behavior {
+            let key = value
+                .as_ref()
+                .and_then(RowKey::from_value)
+                .or_else(|| tree.key(node).map(RowKey::from));
+            if choices.keys.get(&node) == key.as_ref() {
+                return false;
+            }
+            if let Some(key) = key {
+                choices.keys.insert(node, key);
+            } else {
+                choices.keys.remove(&node);
             }
             return true;
         }

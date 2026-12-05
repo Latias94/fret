@@ -3755,6 +3755,13 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     let warnings = Finder::Label("Show Warnings").find(&tester.snapshot());
     assert!(tester.tree.set_focus_in(tester.root(), warnings[0]));
     key(&mut tester, KeyCode::Space);
+    tester.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke {
+            physical_key: None,
+            key: KeyCode::Space,
+            modifiers: Default::default(),
+        },
+    });
     tester.pump(Duration::ZERO).unwrap();
     assert!(Finder::Key("message").find(&tester.snapshot()).is_empty());
 
@@ -3763,6 +3770,13 @@ fn studio_log_console_filters_rows_and_exports_virtual_body_state() {
     tester.dispatch(InputEvent::TextCommit("Active".into()));
     assert!(tester.tree.set_focus_in(tester.root(), warnings[1]));
     key(&mut tester, KeyCode::Space);
+    tester.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke {
+            physical_key: None,
+            key: KeyCode::Space,
+            modifiers: Default::default(),
+        },
+    });
     tester.pump(Duration::ZERO).unwrap();
     let projection = keyed(&tester, "projection");
     assert_eq!(tester.tree.parent(projection), Some(external));

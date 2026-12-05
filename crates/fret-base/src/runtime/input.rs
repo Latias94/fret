@@ -49,7 +49,7 @@ pub struct SemanticDispatch {
 struct MiddleTabPress {
     credential: (ControlId, NodeId, u64),
     surface: NodeId,
-    key: smol_str::SmolStr,
+    key: crate::RowKey,
 }
 
 impl SemanticDispatch {
@@ -759,12 +759,14 @@ impl BaseRuntime {
             {
                 self.tab_close_presses.insert(pointer, press);
                 tabs.press_keys
-                    .insert(pointer, (surface, header, tab.key.clone()));
+                    .insert(pointer, (surface, header, tab.row_key.clone()));
             }
             return false;
         }
         previous.is_some_and(|previous| {
-            previous.credential == press && previous.surface == surface && previous.key == tab.key
+            previous.credential == press
+                && previous.surface == surface
+                && previous.key == tab.row_key
         }) && self
             .request_tab_close(tree, surface, id, target, seat, source)
             .is_some()

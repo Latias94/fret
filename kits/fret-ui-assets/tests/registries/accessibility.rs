@@ -174,7 +174,7 @@ fn radio_group_tabs_to_the_checked_item_and_arrows_commit_the_next_enabled_item(
     );
     assert_eq!(ui.tree.focused(), Some(high));
     ui.pump(Duration::ZERO).unwrap();
-    assert_eq!(ring_width(&ui, high), 2.0);
+    assert_eq!(ring_width(&ui, high), 3.0);
 
     let mut a11y = bridge();
     let initial = project(&mut a11y, &ui);

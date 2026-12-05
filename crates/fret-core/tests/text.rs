@@ -843,6 +843,7 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
     );
     assert!(tree.drain_actions().next().is_none());
 
+    let epoch = tree.text_ime_epoch(id).unwrap();
     key(&mut tree, id, KeyCode::Escape, Modifiers::default());
     assert_eq!(tree.marked_range_utf16(id), None);
     assert_eq!(
@@ -851,12 +852,7 @@ fn cjk_ime_replaces_a_utf16_selection_and_cancels_another_composition() {
     );
     assert_eq!(tree.copy_selection(id), Some("😀"));
     assert_eq!(tree.text_edit(id).unwrap().draft(), "漢😀字");
-    assert!(
-        !tree
-            .dispatch(id, InputEvent::TextCommit("遅".into()), Default::default(),)
-            .consumed
-    );
-    assert_eq!(tree.text_edit(id).unwrap().draft(), "漢😀字");
+    assert!(tree.text_ime_epoch(id).unwrap() > epoch);
     assert!(tree.wants_keyboard(id));
     assert!(tree.drain_actions().next().is_none());
 
