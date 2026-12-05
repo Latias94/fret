@@ -35,7 +35,8 @@ style (.app-scroll-area-track.horizontal) {
     height: 8px
 }
 style (.app-scroll-area-track:hover) {
-    bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(slider.track) : $(border.subtle)
+    // The hovered track needs contrast against both the surface and the idle thumb.
+    bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? mix($(surface.base), $(text.muted), 0.57) : $(border.subtle)
 }
 style (.app-scroll-area-thumb) {
     hit-slop: 8px

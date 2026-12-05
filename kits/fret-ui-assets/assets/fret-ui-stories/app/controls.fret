@@ -4,13 +4,14 @@
 @story("app.controls")
 
 import "@fret-ui/app/index.fret"
-import "@fret-ui/app/themes/light.fret"
+import "_themes.fret"
 
 state name: String = "Atlas"
 state workspace: RowKey = "atlas"
 state checked: List<RowKey> = ["atlas"]
 state selected: List<RowKey> = ["atlas"]
 state enabled: Bool = false
+state range: List<Number> = [25, 75]
 state choices: List<ChoiceItem> = [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }]
 action save()
 
@@ -24,7 +25,7 @@ export template Story {
         InputGroup(prefix_text: "Workspace")
         Autocomplete(items: choices, value <=> workspace, label: "Workspace")
         CheckboxGroup(items: choices, selected <=> checked)
-        RangeSlider(value: [25, 75])
+        RangeSlider(value <=> range)
         Stepper(steps: [{ id: "atlas", label: "Atlas" }, { id: "orion", label: "Orion" }], current: "atlas")
         Toggle(checked <=> enabled, label: "Show guides")
         ToggleGroup(items: choices, selected <=> selected)

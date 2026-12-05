@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, UiAction,
+    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, NodeStyle, PseudoState, SeatId,
+    UiAction,
     input::{PointerButton, PointerId, PointerPhase},
     layout::ViewportMetrics,
     semantics::SemanticsRole,
@@ -138,7 +139,7 @@ fn release(ui: &mut FretTester, point: [f32; 2]) {
 }
 
 #[test]
-fn slider_track_contrasts_on_both_surfaces_and_pressed_hc_thumb_keeps_its_edge() {
+fn slider_track_contrasts_on_all_surfaces_and_pressed_hc_thumb_keeps_its_edge() {
     for palette in PALETTES {
         let mut ui = mount(
             palette,
@@ -154,11 +155,15 @@ fn slider_track_contrasts_on_both_surfaces_and_pressed_hc_thumb_keeps_its_edge()
         let thumb = keyed(&ui, "slider_thumb");
         let fill = keyed(&ui, "slider_fill");
         assert_eq!(ui.tree.bounds(track).unwrap().height, 5.0);
-        for surface in [token(&ui, "$surface.base"), token(&ui, "$surface.raised")] {
-            assert!(
-                contrast(style(&ui, track).background, surface) >= 3.0,
-                "{palette}"
-            );
+        let minimum = if palette == "high-contrast" { 7.0 } else { 3.0 };
+        for surface in [
+            "$surface.base",
+            "$surface.raised",
+            "$surface.elevated",
+            "$surface.overlay",
+        ] {
+            let ratio = contrast(style(&ui, track).background, token(&ui, surface));
+            assert!(ratio >= minimum, "{palette}/{surface}: {ratio:.3}:1");
         }
         ui.hover(&Finder::Key("slider_thumb"), true).unwrap();
         settle(&mut ui);
@@ -247,6 +252,121 @@ fn selected_segments_and_checked_toggles_stay_distinct_through_pointer_feedback(
 }
 
 #[test]
+fn checked_toggles_and_segments_keep_a_distinct_indicator_with_keyboard_focus() {
+    for palette in PALETTES {
+        let mut ui = mount(
+            palette,
+            r#"state segment: RowKey? = "selected""#,
+            r#"
+            Toggle(label: "Checked toggle", checked: true)
+            Toggle(label: "Unchecked toggle", checked: false)
+            SegmentedControl(selected <=> segment, activation: "manual", items: [
+                { id: "selected", label: "Selected segment" },
+                { id: "other", label: "Unselected segment" },
+            ])
+            "#,
+            DataStore::new(),
+        );
+        let checked_toggle = find(
+            &ui,
+            Finder::Key("toggle_trigger").and(Finder::Label("Checked toggle")),
+        );
+        let unchecked_toggle = find(
+            &ui,
+            Finder::Key("toggle_trigger").and(Finder::Label("Unchecked toggle")),
+        );
+        let selected = labelled_part(&ui, "segment_caption", "Selected segment");
+        let unselected = labelled_part(&ui, "segment_caption", "Unselected segment");
+        let focus = token(&ui, "$border.focus");
+        let hc = palette == "high-contrast";
+        key(&mut ui, KeyCode::Tab);
+        for (checked, unchecked) in [(checked_toggle, unchecked_toggle), (selected, unselected)] {
+            for (node, is_checked) in [(checked, true), (unchecked, false)] {
+                assert!(
+                    ui.tree
+                        .navigate_focus_for_seat(ui.root(), SeatId::PRIMARY, node)
+                );
+                settle(&mut ui);
+                let state = ui.tree.pseudo_state(node);
+                assert!(state.contains(PseudoState::FOCUS_VISIBLE));
+                assert_eq!(state.contains(PseudoState::CHECKED), is_checked);
+                let painted = style(&ui, node);
+                let decoration = painted.decoration.unwrap();
+                assert_eq!(painted.border_color, focus);
+                assert_eq!(decoration.ring_width, if hc { 2.0 } else { 3.0 });
+                assert_eq!(decoration.ring_offset, 0.0);
+                assert_eq!(
+                    decoration.ring_color,
+                    focus.modulate_alpha(if hc { 1.0 } else { 0.24 })
+                );
+                assert_eq!(
+                    decoration.shadows.iter().any(|mark| {
+                        mark.inset
+                            && mark.spread >= 2.0
+                            && mark.color.a == 1.0
+                            && contrast(mark.color, painted.background) >= 3.0
+                    }),
+                    is_checked,
+                    "{palette}/{node:?}"
+                );
+            }
+        }
+        key(&mut ui, KeyCode::Arrow(NavDirection::Left));
+        assert_eq!(ui.tree.focused(), Some(selected));
+        key(&mut ui, KeyCode::Arrow(NavDirection::Right));
+        settle(&mut ui);
+        assert_eq!(ui.tree.focused(), Some(unselected));
+        assert!(
+            ui.tree
+                .pseudo_state(selected)
+                .contains(PseudoState::CHECKED)
+        );
+        assert!(
+            !ui.tree
+                .pseudo_state(unselected)
+                .contains(PseudoState::CHECKED)
+        );
+    }
+}
+
+#[test]
+fn invalid_destructive_button_adds_a_contrasting_focus_border_inside_the_danger_halo() {
+    for palette in PALETTES {
+        let mut ui = mount(
+            palette,
+            "",
+            r#"Button(label: "Delete", variant: destructive, aria_invalid: true)"#,
+            DataStore::new(),
+        );
+        let button = keyed(&ui, "button");
+        let resting = style(&ui, button);
+        let danger = token(&ui, "$status.danger");
+        assert_eq!(resting.border_color, danger);
+        key(&mut ui, KeyCode::Tab);
+        settle(&mut ui);
+        assert!(
+            ui.tree
+                .pseudo_state(button)
+                .contains(PseudoState::FOCUS_VISIBLE)
+        );
+        let focused = style(&ui, button);
+        let halo = focused.decoration.unwrap();
+        let hc = palette == "high-contrast";
+        assert_eq!(focused.background, resting.background);
+        assert_eq!(focused.border_color.a, 1.0);
+        for adjacent in [resting.border_color, focused.background] {
+            let ratio = contrast(focused.border_color, adjacent);
+            assert!(ratio >= 3.0, "{palette}: {ratio:.3}:1");
+        }
+        assert_eq!(halo.ring_width, if hc { 2.0 } else { 3.0 });
+        assert_eq!(
+            halo.ring_color,
+            danger.modulate_alpha(if hc { 1.0 } else { 0.24 })
+        );
+    }
+}
+
+#[test]
 fn value_controls_draw_the_same_focus_edge_and_halo() {
     for palette in PALETTES {
         let mut ui = mount(
@@ -267,7 +387,7 @@ fn value_controls_draw_the_same_focus_edge_and_halo() {
             Checkbox(checked: false, aria_invalid: true)
             CheckboxGroup(items: [{ id: "option", label: "Group choice" }], selected <=> choices, aria_invalid: true)
             RadioGroup(items: [{ id: "option", label: "Radio choice" }], selected <=> selected, aria_invalid: true)
-            SegmentedControl(items: [{ id: "option", label: "Segment choice" }], selected <=> selected)
+            SegmentedControl(items: [{ id: "other", label: "Segment choice" }])
             Slider(value <=> value)
             "#,
             DataStore::new(),
@@ -412,6 +532,42 @@ fn checkbox_and_radio_markers_center_on_the_first_line_and_groups_wrap() {
             assert!(
                 ui.tree.bounds(row).unwrap().height >= 40.0,
                 "{direction}/{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn disabled_checkbox_group_items_keep_a_visible_checked_indicator() {
+    for palette in PALETTES {
+        let ui = mount(
+            palette,
+            "",
+            r#"CheckboxGroup(selected: ["checked"], items: [
+                { id: "checked", label: "Checked", disabled: true },
+                { id: "unchecked", label: "Unchecked", disabled: true },
+            ])"#,
+            DataStore::new(),
+        );
+        for (label, checked) in [("Checked", true), ("Unchecked", false)] {
+            let item = find(
+                &ui,
+                Finder::Role(SemanticsRole::CheckBox).and(Finder::Label(label)),
+            );
+            let state = ui.tree.pseudo_state(item);
+            assert!(state.contains(PseudoState::DISABLED));
+            assert_eq!(state.contains(PseudoState::CHECKED), checked);
+            let style = style(&ui, item);
+            assert_eq!(
+                style.decoration.is_some_and(|decoration| {
+                    decoration.shadows.iter().any(|mark| {
+                        mark.inset
+                            && mark.spread >= 2.0
+                            && contrast(mark.color, style.background) >= 3.0
+                    })
+                }),
+                checked,
+                "{palette}/{label}"
             );
         }
     }

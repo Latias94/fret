@@ -2299,18 +2299,28 @@ fn app_high_contrast_separates_slider_fill_track_and_card() {
     assert!(fill.width > 0.0 && fill.width < track.width);
     let card = visual_qa::quad(&tester, bounds("card")).0;
     let painted_track = visual_qa::quad(&tester, track).0;
-    let painted_fill = visual_qa::quad(&tester, fill).0;
+    let (painted_fill, _, fill_paint) = visual_qa::quad(&tester, fill);
     assert_eq!(painted_fill, Color::WHITE);
     let track_contrast = contrast_over(painted_track, card);
     assert!(
-        track_contrast >= 3.0,
+        track_contrast >= 7.0,
         "track over card: {track_contrast:.2}:1"
     );
-    let fill_contrast = contrast_over(painted_fill, composite_over(painted_track, card));
-    assert!(
-        fill_contrast >= 3.0,
-        "fill over track: {fill_contrast:.2}:1"
-    );
+    let decoration = tester
+        .draw_list()
+        .decoration(fill_paint.unwrap().decoration.unwrap())
+        .unwrap();
+    let [edge] = decoration.shadows else {
+        panic!("expected one stroke separating the filled and unfilled track");
+    };
+    assert!(edge.inset && edge.spread == 1.0 && edge.blur == 0.0);
+    for background in [painted_fill, composite_over(painted_track, card)] {
+        let edge_contrast = contrast_over(edge.color, background);
+        assert!(
+            edge_contrast >= 3.0,
+            "track separator: {edge_contrast:.2}:1"
+        );
+    }
 }
 
 #[test]

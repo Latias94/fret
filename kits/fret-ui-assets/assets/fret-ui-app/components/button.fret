@@ -190,6 +190,9 @@ export style (.app-button:is(:invalid, .invalid):focus-visible:not(:disabled)) {
     border-color: $(status.danger)
     ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)
 }
+export style (.app-button:is([variant=destructive], .app-button-variant-destructive):is(:invalid, .invalid):focus-visible:not(:disabled)) {
+    border-color: $(status.danger-on-solid)
+}
 export style (.app-button:disabled) {
     bg: mix($(accent.primary), $(surface.input), $(control.disabled-fill-mix))
     border-color: mix($(accent.primary), $(surface.input), $(control.disabled-fill-mix))

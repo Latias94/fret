@@ -1,8 +1,10 @@
 use std::{f32::consts::PI, time::Duration};
 
-use fret_base::{PartId, WriteRejection};
+use fret_base::{PartId, WriteOutcome, WriteRejection};
 use fret_core::{
-    InputEvent, NodeId, PointerButton, PointerId, PseudoState, input::PointerPhase,
+    EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
+    PseudoState, UiAction,
+    input::{PointerPhase, ShortcutPlatform},
     layout::ViewportMetrics,
 };
 use fret_data::SurfaceEnvironment;
@@ -69,6 +71,88 @@ fn contrast(a: f32, b: f32) -> f32 {
 }
 
 #[test]
+fn text_area_enter_inserts_a_newline_and_primary_enter_commits_and_submits() {
+    for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
+        let mut ui = mount(
+            "light",
+            r#"state notes: String = "Draft"
+            action save(String) = "save""#,
+            r#"
+            Form {
+                TextArea(value <=> notes, commit: "enter")
+                on submit => emit save(notes)
+            }
+            "#,
+            240.0,
+        );
+        ui.tree.set_shortcut_platform(platform);
+        let editor = keyed(&ui, "text_area");
+        assert!(ui.tree.set_focus_in(ui.root(), editor));
+        let enter = |modifiers| InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Enter, modifiers),
+            repeat: false,
+        };
+        assert!(ui.dispatch(enter(Default::default())).consumed);
+        ui.pump(Duration::ZERO).unwrap();
+        let draft = ui.tree.text_edit(editor).unwrap().draft().to_owned();
+        assert_eq!(draft.matches('\n').count(), 1, "{platform:?}");
+        let notes = ui.mounted().unwrap().namespace().qualify("notes");
+        let notes = ui.store.find_path(&notes).unwrap();
+        assert_eq!(ui.store.get(notes).unwrap().as_str(), Some("Draft"));
+        assert!(ui.take_output().actions.is_empty());
+
+        assert!(ui.dispatch(enter(platform.primary_modifiers())).consumed);
+        ui.pump(Duration::ZERO).unwrap();
+        assert_eq!(ui.store.get(notes).unwrap().as_str(), Some(draft.as_str()));
+        let output = ui.take_output();
+        assert!(
+            matches!(output.actions.as_slice(), [
+            UiAction::Trigger { action, payload: Some(value), .. }
+        ] if ui.store.action_interner().resolve(*action) == Some("save")
+            && value.as_str() == Some(draft.as_str())),
+            "{platform:?}: {:?}",
+            output.actions
+        );
+    }
+}
+
+#[test]
+fn dark_read_only_editors_preserve_selection_contrast_and_distinct_fill() {
+    let ui = mount(
+        "dark",
+        "",
+        r#"
+        Input(read_only: true, value: "Read only")
+        Input(value: "Editable")
+        TextArea(read_only: true, value: "Read only")
+        TextArea(value: "Editable")
+        "#,
+        240.0,
+    );
+    for (editor_key, frame_key) in [("input", "input_frame"), ("text_area", "text_area_frame")] {
+        let [editor, editable] = descendants(&ui, editor_key).try_into().unwrap();
+        let [frame, editable_frame] = descendants(&ui, frame_key).try_into().unwrap();
+        assert!(
+            ui.tree
+                .pseudo_state(editor)
+                .contains(PseudoState::READ_ONLY)
+        );
+        let background = ui.tree.style(frame).unwrap().background;
+        assert_ne!(
+            background,
+            ui.tree.style(editable_frame).unwrap().background
+        );
+        let ink = ui.tree.style(editor).unwrap().text_color;
+        let selection = ui.tree.text_style(editor).unwrap().selection_color.unwrap();
+        let selection_bg =
+            luminance(selection) * selection.a + luminance(background) * (1.0 - selection.a);
+        let ratio = contrast(luminance(ink), selection_bg);
+        assert!(ratio >= 4.5, "{editor_key}: {ratio:.3}:1");
+        assert_eq!(ink, ui.tree.style(editable).unwrap().text_color);
+    }
+}
+
+#[test]
 fn field_and_text_area_errors_grow_and_allow_copying() {
     let ui = mount(
         "light",
@@ -90,6 +174,26 @@ fn field_and_text_area_errors_grow_and_allow_copying() {
     }
     for key in ["field_label", "text_area_label"] {
         assert!(!ui.tree.is_text_selectable(keyed(&ui, key)));
+    }
+}
+
+#[test]
+fn visible_descriptions_are_selectable_and_labels_are_not() {
+    let ui = mount(
+        "light",
+        "",
+        r#"
+        Input(value: "", description: "Instructions for the name")
+        TextArea(value: "", description: "Instructions for the notes")
+        "#,
+        240.0,
+    );
+    for (hint, label) in [
+        ("field_hint", "field_label"),
+        ("text_area_hint", "text_area_label"),
+    ] {
+        assert!(ui.tree.is_text_selectable(keyed(&ui, hint)));
+        assert!(!ui.tree.is_text_selectable(keyed(&ui, label)));
     }
 }
 
@@ -255,6 +359,75 @@ fn number_frame_uses_danger_halo_and_disabled_steps_are_muted() {
             ui.tree.style(disabled).unwrap().text_color
         );
     }
+}
+
+#[test]
+fn number_field_renders_one_selectable_rejection_message() {
+    let mut ui = mount(
+        "dark",
+        "extern amount: Number",
+        "NumberField(value <=> amount)",
+        240.0,
+    );
+    let amount = ui.store.find_path("amount").unwrap();
+    assert!(ui.store.set(amount, 5.into()));
+    ui.pump(Duration::ZERO).unwrap();
+    ui.click(&Finder::Key("number_increase"), true).unwrap();
+    let output = ui.take_output();
+    let write = output.actions.iter().find(|action| {
+        matches!(action, UiAction::SetPath { path, phase: EditPhase::Commit, .. } if *path == amount)
+    }).expect("a numeric step should commit a host write");
+    let message = "The quantity is unavailable";
+    assert!(ui.acknowledge_base_write(
+        write,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "invalid".into(),
+            message: message.into(),
+        })
+    ));
+    ui.pump(Duration::ZERO).unwrap();
+
+    let [error] = ui.tree.children(keyed(&ui, "field_error")) else {
+        panic!("expected a single Field error node");
+    };
+    let messages: Vec<_> = ui
+        .tree
+        .node_ids()
+        .filter(|&node| matches!(ui.tree.kind(node), Some(NodeKind::Text(text)) if text == message))
+        .collect();
+    assert_eq!(messages, [*error]);
+    assert!(ui.tree.bounds(*error).unwrap().height > 0.0);
+    assert!(ui.tree.is_text_selectable(*error));
+}
+
+#[test]
+fn search_hover_keeps_the_focus_border_with_a_direct_high_contrast_import() {
+    let mut ui = mount("high-contrast", "", r#"SearchInput(query: "")"#, 240.0);
+    let environment = SurfaceEnvironment::new(ViewportMetrics::new([240.0, 720.0]), 1.0, 1.0);
+    ui.store
+        .set_surface_environment(&ui.tree, ui.root(), environment);
+    ui.pump(Duration::ZERO).unwrap();
+    let editor = keyed(&ui, "search_input");
+    let frame = ui.tree.parent(editor).unwrap();
+    assert!(ui.tree.set_focus_in(ui.root(), editor));
+    ui.pump(Duration::ZERO).unwrap();
+    let focused = ui.tree.style(frame).unwrap();
+    let ring = focused.decoration.unwrap();
+    assert_eq!(ring.ring_width, 2.0);
+    assert_eq!(ring.ring_color, focused.border_color);
+    assert_eq!(ring.ring_color.a, 1.0);
+
+    ui.hover(&Finder::Key("search_input"), true).unwrap();
+    ui.pump(Duration::from_millis(100)).unwrap();
+    assert!(
+        ui.tree
+            .pseudo_state(frame)
+            .contains(PseudoState::HOVERED | PseudoState::FOCUS_WITHIN)
+    );
+    assert_eq!(
+        ui.tree.style(frame).unwrap().border_color,
+        focused.border_color
+    );
 }
 
 #[test]

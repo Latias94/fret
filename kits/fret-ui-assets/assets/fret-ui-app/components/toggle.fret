@@ -47,6 +47,10 @@ style (.app-toggle:focus-visible:not(:disabled)) {
     ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
     @transition(border-color, 0.0ms, "linear")
 }
+style (.app-toggle:checked:focus-visible:not(:disabled)) {
+    inset-shadow-color: $(accent.primary)
+    inset-shadow-spread: 2px
+}
 style (.app-toggle:is(:invalid, .invalid):focus-visible:not(:disabled)) {
     border-color: $(status.danger)
     ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)

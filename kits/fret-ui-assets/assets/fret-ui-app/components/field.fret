@@ -116,9 +116,9 @@ export style (.app-input-group:hover:not(:disabled)) {
 export style (.app-input-group:is(:focus-within, :focus-visible):not(:disabled)) {
     border-color: $(border.focus)
     box-shadow: "none"
-    ring-width: $(env.high-contrast) == true ? 2 : 3
+    ring-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 3
     ring-offset: 0
-    ring-color: $(env.high-contrast) == true ? $(border.focus) : alpha($(border.focus), 0.24)
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
     @transition(border-color, 0.0ms, "linear")
 }
 export style (.app-field-control:invalid) {
@@ -144,13 +144,10 @@ export style (.app-input-group:is(.invalid, :invalid, [data-visual-invalid])) {
     @transition(border-color, 0.0ms, "linear")
 }
 export style (.app-input-group:is(.invalid, :invalid, [data-visual-invalid]):is(:focus-within, :focus-visible):not(:disabled)) {
-    ring-color: $(env.high-contrast) == true ? $(status.danger) : alpha($(status.danger), 0.24)
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)
 }
 style (.app-input-group.read-only) {
     bg: mix($(surface.input), $(surface.hover), 0.65)
-}
-style (.app-field-control:read-only) {
-    color: $(text.secondary)
 }
 export style (.app-input-group:disabled) {
     bg: $(surface.raised)
@@ -200,6 +197,7 @@ export template Field {
             key: "field_hint"
             class: "app-field-hint app-field-feedback"
             value: description != "" ? description : error
+            selectable: true
         }
         col &field_error @part(error) {
             key: "field_error"
@@ -334,11 +332,6 @@ export template NumberField {
                         }
                     }
                     slot suffix
-                }
-                text &number_feedback @part(feedback) {
-                    class: "app-field-hint invalid"
-                    value: ""
-                    selectable: true
                 }
             }
         }

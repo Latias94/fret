@@ -9,7 +9,7 @@
     export surface.hover: Color = #282828
     export surface.pressed: Color = #333333
     export surface.clip: String = "border-box"
-    export slider.track: Color = #666666
+    export slider.track: Color = #6C6C6C
     export text.primary: Color = #F5F5F5
     export text.secondary: Color = #C8C8C8
     export text.muted: Color = #9E9E9E
