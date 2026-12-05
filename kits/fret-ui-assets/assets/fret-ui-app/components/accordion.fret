@@ -1,5 +1,7 @@
 @fret(1)
 
+import "@fret-ui/icons/index.fret" as icons
+
 export struct AccordionItem {
     id: RowKey
     label: String
@@ -26,7 +28,7 @@ style (.app-accordion-toggle) {
     align-items: "center"
     justify-content: "space-between"
     gap: $(space.md)
-    radius: $(radius.sm)
+    radius: $(radius.xs)
     cursor: "pointer"
     @transition(bg, 80.0ms, "ease-out")
 }
@@ -34,7 +36,7 @@ style (.app-accordion-toggle:hover:not(:disabled)) {
     bg: $(surface.hover)
 }
 style (.app-accordion-toggle:active:not(:disabled)) {
-    bg: $(surface.pressed)
+    bg: $(env.high-contrast) == true ? mix($(surface.raised), $(accent.primary), 0.085) : $(surface.pressed)
     @transition(bg, 0.0ms, "linear")
 }
 style (.app-accordion-toggle:focus-visible) {
@@ -61,19 +63,27 @@ style (.app-accordion-icon) {
     width: 16px
     height: 16px
     flex-shrink: 0
-    color: $(text.muted)
     pointer-filter: "ignore-tree"
+    rotation: 0deg
+    @transition(rotation, 200ms, "ease-out")
 }
-style (.app-accordion-icon:disabled) {
-    color: $(text.disabled)
+style (.app-accordion-icon.expanded) {
+    rotation: 180deg
 }
-style (.app-accordion-expanded) {
+// The per-section multi-selection projection drives paint effects only.
+style (.app-accordion-icon.multi-glyph) {
+    @transition(opacity, 200ms, "ease-out")
+}
+style (.app-accordion-icon.multi-glyph.expanded) {
+    position: "absolute"
+    inset-top: 0px
+    inset-start: 0px
     opacity: 0
 }
-style (.app-accordion-expanded[data-visual-open]) {
+style (.app-accordion-icon.multi-glyph.expanded[data-visual-open]) {
     opacity: 1
 }
-style (.app-accordion-collapsed[data-visual-open]) {
+style (.app-accordion-icon.multi-glyph.collapsed[data-visual-open]) {
     opacity: 0
 }
 style (.app-accordion-body) {
@@ -103,7 +113,7 @@ template AppAccordionFrame {
         multiple: multiple
         collapsible: collapsible
         reveal-duration: ($(env.reduced-motion) == true) ? 0 : reveal_duration
-        slot default
+        slot default(selection: &accordion_sections.value)
     }
 }
 // The toggle event reports a key in single mode and a list of keys in multiple mode.
@@ -125,7 +135,7 @@ export template Accordion {
             heading_level: heading_level,
         ) ...root {
             on toggle(selection) => emit self::toggle(selection)
-            slot default {
+            slot default(selection) {
                 slot sections {
                     for section in (items) key (section.id) {
                         box &accordion_section @part(section) {
@@ -145,23 +155,24 @@ export template Accordion {
                                     }
                                     box &accordion_mark @part(indicator) {
                                         key: "accordion_mark"
-                                        width: 16px
-                                        height: 16px
-                                        flex-shrink: 0
-                                        pointer-filter: "ignore-tree"
-                                        icon &accordion_glyph @visual-from(&accordion_toggle, open) {
-                                            key: "accordion_glyph"
-                                            path: "m6 9 6 6 6-6"
-                                            stroke-width: 2
-                                            class: "app-accordion-icon app-accordion-collapsed"
-                                        }
-                                        icon @visual-from(&accordion_toggle, open) {
-                                            position: "absolute"
-                                            inset-start: 0px
-                                            inset-top: 0px
-                                            path: "m6 15 6-6 6 6"
-                                            stroke-width: 2
-                                            class: "app-accordion-icon app-accordion-expanded"
+                                        class: "app-accordion-icon"
+                                        let color = section.disabled == true ? $(text.disabled) : $(text.muted)
+                                        if (multiple) {
+                                            box &collapsed_glyph @visual-from(&accordion_toggle, open) {
+                                                key: "accordion_glyph"
+                                                class: "app-accordion-icon multi-glyph collapsed"
+                                                icons::Icon(path: $(icons::icon.chevron-down), color: color)
+                                            }
+                                            box &expanded_glyph @visual-from(&accordion_toggle, open) {
+                                                class: "app-accordion-icon multi-glyph expanded"
+                                                icons::Icon(path: $(icons::icon.chevron-down), color: color)
+                                            }
+                                        } else {
+                                            box &accordion_glyph @class(expanded, selection == section.id) {
+                                                key: "accordion_glyph"
+                                                class: "app-accordion-icon"
+                                                icons::Icon(path: $(icons::icon.chevron-down), color: color)
+                                            }
                                         }
                                     }
                                 }
@@ -201,33 +212,15 @@ export template Collapsible {
             class: "app-accordion-toggle"
             aria-label: label
             slot trigger {
-                box &collapsible_toggle {
-                    class: "app-accordion-toggle"
-                    aria-label: label
-                    text &collapsible_title {
-                        class: "app-accordion-title"
-                        value: label
-                        pointer-filter: "ignore-tree"
-                    }
-                    box &collapsible_mark {
-                        width: 16px
-                        height: 16px
-                        flex-shrink: 0
-                        pointer-filter: "ignore-tree"
-                        icon @visual-from(&trigger_anchor_1, open) {
-                            path: "m6 9 6 6 6-6"
-                            stroke-width: 2
-                            class: "app-accordion-icon app-accordion-collapsed"
-                        }
-                        icon @visual-from(&trigger_anchor_1, open) {
-                            position: "absolute"
-                            inset-start: 0px
-                            inset-top: 0px
-                            path: "m6 15 6-6 6 6"
-                            stroke-width: 2
-                            class: "app-accordion-icon app-accordion-expanded"
-                        }
-                    }
+                text &collapsible_title {
+                    class: "app-accordion-title"
+                    value: label
+                    pointer-filter: "ignore-tree"
+                }
+                box &collapsible_mark @class(expanded, &collapsible.open == true) {
+                    key: "collapsible_mark"
+                    class: "app-accordion-icon"
+                    icons::Icon(path: $(icons::icon.chevron-down), color: $(text.muted))
                 }
             }
         }

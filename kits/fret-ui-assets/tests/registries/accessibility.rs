@@ -426,7 +426,7 @@ fn progress_and_alerts_publish_numeric_values_and_explicit_live_priority() {
 }
 
 #[test]
-fn text_area_commits_on_blur_and_shows_a_ring_only_for_keyboard_focus() {
+fn text_area_commits_on_blur_and_shows_an_outer_ring_for_pointer_and_keyboard_focus() {
     let mut store = DataStore::new();
     let notes = store.path("notes");
     assert!(store.set(notes, "original".into()));
@@ -449,7 +449,7 @@ fn text_area_commits_on_blur_and_shows_a_ring_only_for_keyboard_focus() {
     ui.click(&Finder::Key("text_area"), true).unwrap();
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.focused(), Some(editor));
-    assert_eq!(ring_width(&ui, frame), 0.0);
+    assert_eq!(ring_width(&ui, frame), 3.0);
     assert_eq!(ring_width(&ui, editor), 0.0);
     assert!(
         ui.tree
@@ -479,14 +479,6 @@ fn text_area_commits_on_blur_and_shows_a_ring_only_for_keyboard_focus() {
     );
     ui.pump(Duration::ZERO).unwrap();
     assert_eq!(ui.tree.focused(), Some(editor));
-    assert!(
-        ui.tree
-            .style(editor)
-            .unwrap()
-            .decoration
-            .unwrap()
-            .shadows
-            .iter()
-            .any(|shadow| shadow.inset && shadow.spread == 2.0)
-    );
+    assert_eq!(ring_width(&ui, frame), 3.0);
+    assert_eq!(ring_width(&ui, editor), 0.0);
 }

@@ -22,12 +22,9 @@ layer base {
         overflow-wrap: "anywhere"
     }
     style (.app-field-feedback) {
-        height: 18px
-        min-height: 18px
+        width: 100%
+        min-width: 0px
         flex-shrink: 0
-        wrap: false
-        text-overflow: "ellipsis"
-        clip-children: true
     }
     style (.app-field-feedback.error-description) {
         position: "absolute"
@@ -76,6 +73,17 @@ layer base {
     export style (.app-field-control.numeric) {
         font-variant-numeric: "tabular"
     }
+    style (.app-input-affix) {
+        color: $(text.secondary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+    }
+    style (.app-number-step-icon) {
+        width: 14px
+        height: 14px
+        color: $(text.secondary)
+        pointer-filter: "ignore-tree"
+    }
     style (.app-number-step) {
         width: $(control.height-xs)
         height: $(control.height-xs)
@@ -105,7 +113,7 @@ style (.app-field-hint[data-visual-disabled]) {
 export style (.app-input-group:hover:not(:disabled)) {
     border-color: mix($(border.strong), $(border.focus), 0.24)
 }
-export style (.app-input-group:focus-within:not(:disabled)) {
+export style (.app-input-group:is(:focus-within, :focus-visible):not(:disabled)) {
     border-color: $(border.focus)
     box-shadow: "none"
     ring-width: $(env.high-contrast) == true ? 2 : 3
@@ -127,31 +135,22 @@ style (.app-number-step:focus-visible:not(:disabled)) {
     inset-shadow-color: $(border.focus)
     inset-shadow-spread: 2px
 }
-export style (.app-input-group.invalid) {
+style (.app-number-step:disabled, .app-number-step-icon:disabled, .app-input-affix:disabled) {
+    color: $(text.disabled)
+}
+export style (.app-input-group:is(.invalid, :invalid, [data-visual-invalid])) {
     border-color: $(status.danger)
     box-shadow: "none"
     @transition(border-color, 0.0ms, "linear")
 }
-export style (.app-input-group:invalid) {
-    border-color: $(status.danger)
-    box-shadow: "none"
-    @transition(border-color, 0.0ms, "linear")
-}
-export style (.app-input-group.invalid:focus-within:not(:disabled)) {
-    border-color: $(status.danger)
-    box-shadow: "none"
-    ring-width: $(env.high-contrast) == true ? 2 : 3
-    ring-offset: 0
+export style (.app-input-group:is(.invalid, :invalid, [data-visual-invalid]):is(:focus-within, :focus-visible):not(:disabled)) {
     ring-color: $(env.high-contrast) == true ? $(status.danger) : alpha($(status.danger), 0.24)
-    @transition(border-color, 0.0ms, "linear")
 }
-export style (.app-input-group:invalid:focus-within:not(:disabled)) {
-    border-color: $(status.danger)
-    box-shadow: "none"
-    ring-width: $(env.high-contrast) == true ? 2 : 3
-    ring-offset: 0
-    ring-color: $(env.high-contrast) == true ? $(status.danger) : alpha($(status.danger), 0.24)
-    @transition(border-color, 0.0ms, "linear")
+style (.app-input-group.read-only) {
+    bg: mix($(surface.input), $(surface.hover), 0.65)
+}
+style (.app-field-control:read-only) {
+    color: $(text.secondary)
 }
 export style (.app-input-group:disabled) {
     bg: $(surface.raised)
@@ -209,6 +208,7 @@ export template Field {
             slot error {
                 text &field_error_text @part(error-text) {
                     class: "app-field-hint app-field-feedback invalid"
+                    selectable: true
                 }
             }
         }
@@ -216,12 +216,23 @@ export template Field {
 }
 export template InputGroup {
     param invalid: Bool = false
+    param prefix_text: String = ""
+    param suffix_text: String = ""
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &input_group export @part(frame) @part(frame) @class(invalid, invalid) ...root {
+        key: "input_group"
         class: "app-input-group"
-        slot prefix
+        slot prefix {
+            if (prefix_text != "") {
+                text(prefix_text) { class: "app-input-affix" }
+            }
+        }
         slot default
-        slot suffix
+        slot suffix {
+            if (suffix_text != "") {
+                text(suffix_text) { class: "app-input-affix" }
+            }
+        }
     }
 }
 export template Input {
@@ -242,8 +253,10 @@ export template Input {
         required: required, required_message: required_message,
     ) ...root {
         slot default(label_ref, description_ref, invalid) {
-            InputGroup &input_frame(invalid: invalid) {
-                slot prefix(relay: true)
+            box &input_frame @part(frame) @visual-from(&input, invalid) @class(invalid, invalid) @class(read-only, read_only) {
+                key: "input_frame"
+                class: "app-input-group"
+                slot prefix
                 text_input &input @part(input) @class(numeric, numeric) {
                     key: "input"
                     class: "app-field-control"
@@ -255,7 +268,7 @@ export template Input {
                     read-only: read_only
                     autofocus: autofocus
                 }
-                slot suffix(relay: true)
+                slot suffix
             }
         }
     }
@@ -263,13 +276,15 @@ export template Input {
 export template NumberField {
     param label: String = "Amount"
     param description: String = ""
+    param error: String = ""
+    param disabled: Bool = false
     param inout value: Number
     param min: Int = 0
     param max: Int = 100
     param step: Int = 1
     param unit: String? = null
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    Field &number_field(label: label, description: description) ...root {
+    Field &number_field(label: label, description: description, error: error, disabled: disabled) ...root {
         slot default(label_ref, description_ref, invalid) {
             drag_number &number {
                 value <=>? value
@@ -280,23 +295,22 @@ export template NumberField {
                 focusable: false
                 flex-direction: "column"
                 gap: $(space.xs)
-                InputGroup &number_frame() {
-                    slot prefix {
-                        slot prefix
-                        button &number_decrease @part(decrease) {
-                            key: "number_decrease"
-                            class: "app-number-step"
-                            aria-label: t(
-                                "fret-ui-app-number-field-decrease",
-                                args: { label: label },
-                                fallback: "Decrease value",
-                            )
-                            icon {
-                                path: "M5 11 H19 V13 H5 Z"
-                                width: 14px
-                                height: 14px
-                                color: $(text.secondary)
-                            }
+                box &number_frame @visual-from(&field, invalid) @class(invalid, invalid) {
+                    key: "number_frame"
+                    class: "app-input-group"
+                    slot prefix
+                    button &number_decrease @part(decrease) {
+                        key: "number_decrease"
+                        class: "app-number-step"
+                        disabled: &number.value != null && (&number.value ?? min) <= min
+                        aria-label: t(
+                            "fret-ui-app-number-field-decrease",
+                            args: { label: label },
+                            fallback: "Decrease value",
+                        )
+                        icon {
+                            path: "M5 11 H19 V13 H5 Z"
+                            class: "app-number-step-icon"
                         }
                     }
                     text &number_input @part(input) {
@@ -305,28 +319,26 @@ export template NumberField {
                         labelled-by: label_ref
                         described-by: description_ref
                     }
-                    slot suffix {
-                        button &number_increase @part(increase) {
-                            key: "number_increase"
-                            class: "app-number-step"
-                            aria-label: t(
-                                "fret-ui-app-number-field-increase",
-                                args: { label: label },
-                                fallback: "Increase value",
-                            )
-                            icon {
-                                path: "M5 11 H11 V5 H13 V11 H19 V13 H13 V19 H11 V13 H5 Z"
-                                width: 14px
-                                height: 14px
-                                color: $(text.secondary)
-                            }
+                    button &number_increase @part(increase) {
+                        key: "number_increase"
+                        class: "app-number-step"
+                        disabled: &number.value != null && (&number.value ?? max) >= max
+                        aria-label: t(
+                            "fret-ui-app-number-field-increase",
+                            args: { label: label },
+                            fallback: "Increase value",
+                        )
+                        icon {
+                            path: "M5 11 H11 V5 H13 V11 H19 V13 H13 V19 H11 V13 H5 Z"
+                            class: "app-number-step-icon"
                         }
-                        slot suffix
                     }
+                    slot suffix
                 }
                 text &number_feedback @part(feedback) {
                     class: "app-field-hint invalid"
                     value: ""
+                    selectable: true
                 }
             }
         }
