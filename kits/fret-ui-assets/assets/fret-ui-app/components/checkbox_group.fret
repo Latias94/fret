@@ -8,12 +8,14 @@ style (.app-checkbox-group) {
     gap: $(space.xs)
 }
 style (.app-checkbox-group-items) {
+    max-width: 100%
     min-width: 0px
     flex-direction: "column"
     align-items: "start"
     gap: $(space.xs)
 }
 style (.app-checkbox-group-item) {
+    max-width: 100%
     min-width: 0px
     min-height: $(control.row-height)
     align-items: "center"
@@ -48,10 +50,19 @@ style (.app-checkbox-group-item:indeterminate) {
     bg: $(accent.subtle)
     border-style: "dashed"
 }
-style (.app-checkbox-group-item:focus-visible) {
-    ring-width: 2
-    ring-offset: 1
-    ring-color: $(border.focus)
+style (.app-checkbox-group-item:is(:invalid, .invalid, [data-visual-invalid]):not(:disabled)) {
+    border-color: alpha($(status.danger), 0.8)
+}
+style (.app-checkbox-group-item:focus-visible:not(:disabled)) {
+    border-color: $(border.focus)
+    ring-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 3
+    ring-offset: 0
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
+    @transition(border-color, 0.0ms, "linear")
+}
+style (.app-checkbox-group-item:is(:invalid, .invalid, [data-visual-invalid]):focus-visible:not(:disabled)) {
+    border-color: $(status.danger)
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)
 }
 style (.app-checkbox-group-item:disabled) {
     bg: $(surface.elevated)
@@ -64,12 +75,17 @@ style (.app-checkbox-group-label) {
     font-size: $(font.size-sm)
     font-weight: 500
     vertical-align: "center"
-    text-box-trim: "cap-alphabetic"
-    text-overflow: "ellipsis"
-    wrap: false
+    padding-y: $(space.xs) - $(space.hairline)
+    line-height: "1.538462x"
+    overflow-wrap: "anywhere"
+    selectable: false
 }
 style (.app-checkbox-group-label:checked) {
     color: $(text.on-accent)
+}
+style (.app-checkbox-group-item:checked:is(:invalid, .invalid, [data-visual-invalid]):focus-visible:not(:disabled)) {
+    bg: mix($(status.danger-tint), $(accent.primary), 0.10)
+    color: $(text.primary)
 }
 style (.app-checkbox-group-label:disabled) {
     color: $(text.disabled)
@@ -80,6 +96,7 @@ export template CheckboxGroup {
     param label: String = "Options"
     param select_all_label: String = ""
     param disabled: Bool = false
+    param aria_invalid: Bool = false
     event change(List<RowKey>)
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     if ((len(items) ?? 0) > 0) {
@@ -87,23 +104,26 @@ export template CheckboxGroup {
             key: "checkbox_group"
             class: "app-checkbox-group"
             aria-label: label
+            aria-invalid: aria_invalid
             value <=>? selected
             on change(value) => emit self::change(value ?? [])
             disabled: disabled
             if (select_all_label != "") {
-                text &checkbox_group_all @part(trigger) {
+                text &checkbox_group_all @part(trigger) @visual-from(&checkbox_group, invalid) @class(invalid, aria_invalid) {
                     key: "checkbox_group_all"
                     class: "app-checkbox-group-item app-checkbox-group-label"
                     value: select_all_label
+                    aria-invalid: aria_invalid
                 }
             }
             box &checkbox_group_items {
                 class: "app-checkbox-group-items"
                 for item in (items) key (item.id) {
-                    text &checkbox_group_item @part(item) {
+                    text &checkbox_group_item @part(item) @visual-from(&checkbox_group, invalid) @class(invalid, aria_invalid) {
                         class: "app-checkbox-group-item app-checkbox-group-label"
                         item-key: item.id
                         value: item.label
+                        aria-invalid: aria_invalid
                         disabled: item.disabled == true
                     }
                 }

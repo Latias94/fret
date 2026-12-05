@@ -20,12 +20,16 @@ style (.app-radio-options[data-orientation="vertical"]) {
     flex-direction: "column"
 }
 style (.app-radio-option) {
+    max-width: 100%
     min-height: $(control.row-height)
     min-width: 0px
     gap: $(space.sm)
     padding-start: $(space.xs)
     padding-end: $(space.sm)
-    align-items: "center"
+    align-items: "start"
+    padding-y: $(space.xs) - $(space.hairline)
+    border-width: 1
+    border-color: transparent
     bg: alpha($(surface.raised), 0)
     radius: $(radius.sm)
     cursor: "pointer"
@@ -38,14 +42,31 @@ style (.app-radio-option:active) {
     bg: $(accent.subtle)
     @transition(bg, 0.0ms, "linear")
 }
-style (.app-radio-option:focus-visible) {
-    ring-width: 2
-    ring-offset: 1
-    ring-color: $(border.focus)
+style (.app-radio-option:is(:invalid, .invalid, [data-visual-invalid]):not(:disabled)) {
+    border-color: alpha($(status.danger), 0.8)
+}
+style (.app-radio-option:focus-visible:not(:disabled)) {
+    border-color: $(border.focus)
+    ring-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 3
+    ring-offset: 0
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
+    @transition(border-color, 0.0ms, "linear")
+}
+style (.app-radio-option:is(:invalid, .invalid, [data-visual-invalid]):focus-visible:not(:disabled)) {
+    border-color: $(status.danger)
+    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)
 }
 style (.app-radio-option:disabled) {
     bg: alpha($(surface.raised), 0)
     cursor: "auto"
+}
+style (.app-radio-marker-line) {
+    width: 16px
+    height: 1.25rem
+    min-height: 16px
+    flex-shrink: 0
+    align-items: "center"
+    pointer-filter: "ignore-tree"
 }
 style (.app-radio-marker) {
     width: 16px
@@ -83,9 +104,9 @@ style (.app-radio-caption) {
     color: $(text.primary)
     font-family: $(font.ui)
     font-size: $(font.size-md)
-    text-box-trim: "cap-alphabetic"
-    text-overflow: "ellipsis"
-    wrap: false
+    line-height: "1.428571x"
+    overflow-wrap: "anywhere"
+    selectable: false
     pointer-filter: "ignore-tree"
 }
 style (.app-radio-caption:disabled) {
@@ -93,12 +114,14 @@ style (.app-radio-caption:disabled) {
 }
 export template RadioGroup {
     param items: List<ChoiceItem>
-    param inout selected: String?
+    param inout selected: RowKey?
     param label: String = "Options"
     param orientation: String = "vertical"
     param activation: String = "automatic"
     param enter_activates: Bool = false
     param disabled: Bool = false
+    param aria_invalid: Bool = false
+    event change(RowKey)
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     box &radio_group export @part(root) ...root {
         class: "app-radio-group"
@@ -113,24 +136,30 @@ export template RadioGroup {
                 key: "radio_options"
                 class: "app-radio-options"
                 labelled-by: "#radio_group_label"
+                aria-invalid: aria_invalid
                 orientation: orientation
                 activation: activation
                 enter-activates: enter_activates
                 value <=>? selected
+                on change(value) => emit self::change(value)
                 for item in (items) key (item.id) {
-                    box &radio_option @part(item) {
+                    box &radio_option @part(item) @visual-from(&radio_options, invalid) @class(invalid, aria_invalid) {
                         key: "radio_option"
                         class: "app-radio-option"
                         item-key: item.id
                         labelled-by: "#radio_caption"
+                        aria-invalid: aria_invalid
                         disabled: item.disabled == true
-                        box &radio_marker @part(indicator) {
-                            class: "app-radio-marker"
-                            pointer-filter: "ignore-tree"
-                            box &radio_dot @part(dot) {
-                                key: "radio_dot"
-                                class: "app-radio-dot"
+                        box {
+                            class: "app-radio-marker-line"
+                            box &radio_marker @part(indicator) {
+                                class: "app-radio-marker"
                                 pointer-filter: "ignore-tree"
+                                box &radio_dot @part(dot) {
+                                    key: "radio_dot"
+                                    class: "app-radio-dot"
+                                    pointer-filter: "ignore-tree"
+                                }
                             }
                         }
                         text &radio_caption {
