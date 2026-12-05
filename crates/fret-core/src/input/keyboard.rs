@@ -341,8 +341,7 @@ impl UiTree {
                 accepted
             }
             _ if cancel => {
-                let overlay =
-                    self.top_dismissal_layer(root, DismissReason::Escape, target.or(scope));
+                let (overlay, menu_tooltip) = self.escape_dismissal_layers(root, target.or(scope));
                 let protected_child = overlay.is_some_and(|layer| {
                     layer.kind.is_popover()
                         && !layer.dismiss_on_escape
@@ -390,13 +389,18 @@ impl UiTree {
                         }
                         || !editor_overlay
                             && editing.is_some_and(|id| self.cancel_text_draft(id, source)));
-                if !interrupted
-                    && (primary && self.dismiss_visible_tooltip(root, target.or(scope))
-                        || protected_child)
-                {
-                    return InputResponse::routed(target, true);
-                }
                 let dismiss = dismiss.filter(|_| !interrupted);
+                if !interrupted {
+                    let closes_menu = dismiss.is_some_and(|layer| layer.kind == LayerKind::Menu);
+                    if let Some(tooltip) = menu_tooltip.filter(|_| closes_menu) {
+                        self.dismiss_layer(tooltip, DismissReason::Escape, source, seat);
+                    }
+                    let tooltip_closed =
+                        primary && self.dismiss_visible_tooltip(root, target.or(scope));
+                    if protected_child || tooltip_closed && !closes_menu {
+                        return InputResponse::routed(target, true);
+                    }
+                }
                 if let Some(layer) = dismiss.filter(|layer| layer.needs_dismiss_receipt()) {
                     let consumed = self.dismiss_layer(layer, DismissReason::Escape, source, seat);
                     if consumed && let KeyDown { ref stroke, .. } = event {
@@ -533,7 +537,7 @@ impl UiTree {
                             if let Some(menu) = self
                                 .top_interactive_overlay_for(root, target.or(scope))
                                 .filter(|menu| {
-                                    menu.kind == crate::behaviors::LayerKind::Menu
+                                    menu.kind == LayerKind::Menu
                                         && menu.managed_dismissal
                                         && target
                                             .is_none_or(|node| self.layer_contains_hit(*menu, node))

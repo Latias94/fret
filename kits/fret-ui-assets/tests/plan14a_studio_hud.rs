@@ -2019,7 +2019,7 @@ fn two_submenu_levels_route_keyboard_and_restore_focus() {
             key(&mut ui, KeyCode::Arrow(NavDirection::Down));
         }
         assert_eq!(ui.tree.focused(), Some(snap));
-        key(&mut ui, KeyCode::Enter);
+        key(&mut ui, KeyCode::Space);
         let checkbox = ui.base.control(snap).unwrap();
         assert_eq!(
             ui.base.state(checkbox).unwrap().accepted_value(),
@@ -2030,9 +2030,15 @@ fn two_submenu_levels_route_keyboard_and_restore_focus() {
             [("choose".into(), Some("snap".into()), SeatId::PRIMARY)]
         );
         assert_eq!(layer_count(&ui), 3);
-        for _ in 0..3 {
-            key(&mut ui, KeyCode::Escape);
-        }
+        key(&mut ui, KeyCode::Enter);
+        assert_eq!(
+            ui.base.state(checkbox).unwrap().accepted_value(),
+            &UiValue::Bool(false)
+        );
+        assert_eq!(
+            triggers(&mut ui),
+            [("choose".into(), Some("snap".into()), SeatId::PRIMARY)]
+        );
         assert_eq!(layer_count(&ui), 0);
         assert_eq!(ui.tree.focused(), Some(launcher));
         a11y.update(&ui);
@@ -2065,7 +2071,11 @@ fn tall_submenu_scrolls_to_last_enabled_item_and_rejects_unsupported_branches() 
     let items = rows([branch(
         "more",
         "More",
-        rows([branch("tools", "Tools", rows(leaves))]),
+        rows([branch(
+            "tools",
+            "Tools",
+            rows([branch("deep", "Deep", rows(leaves))]),
+        )]),
     )]);
     let mut ui = mount(
         imports,
@@ -2076,6 +2086,7 @@ fn tall_submenu_scrolls_to_last_enabled_item_and_rejects_unsupported_branches() 
     let launcher = labelled(&ui, "Commands");
     assert!(ui.tree.set_focus_in(ui.root(), launcher));
     key(&mut ui, KeyCode::Enter);
+    key(&mut ui, KeyCode::Arrow(NavDirection::Right));
     key(&mut ui, KeyCode::Arrow(NavDirection::Right));
     key(&mut ui, KeyCode::Arrow(NavDirection::Right));
     let panel = ui.tree.layers().paint_order().last().unwrap().root;

@@ -352,6 +352,7 @@ fn trackpad_reacquires_after_cancel_blur_and_unavailable_target() {
                 Default::default(),
             );
             assert_eq!(tree.scroll_offset(root), [0.0; 2], "{change}");
+            tree.tick_caret(0.2);
             let _ = tree.dispatch(
                 root,
                 trackpad(ScrollPhase::Moved, 12.0, point),
@@ -1450,7 +1451,7 @@ fn trackpad_start_over_outer_viewport_survives_moving_into_inner_viewport() {
 }
 
 #[test]
-fn nonoverflowing_popup_tombstones_phased_wheel_until_each_terminal_phase() {
+fn nonoverflowing_popup_tombstones_phased_wheel_through_momentum_handoff() {
     use fret_core::behaviors::{Layer, LayerKind};
 
     for kind in [LayerKind::Modal, LayerKind::Popover, LayerKind::Menu] {
@@ -1493,6 +1494,19 @@ fn nonoverflowing_popup_tombstones_phased_wheel_until_each_terminal_phase() {
                         .consumed
                 );
                 assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+            }
+            if terminal == ScrollPhase::Ended {
+                tree.tick_caret(0.03);
+                assert!(
+                    tree.dispatch(
+                        root,
+                        trackpad(ScrollPhase::Moved, 6.0, outside),
+                        Default::default()
+                    )
+                    .consumed
+                );
+                assert_eq!(tree.scroll_offset(root), [0.0; 2]);
+                tree.tick_caret(0.2);
             }
             let _ = tree.dispatch(
                 root,
@@ -1570,12 +1584,19 @@ fn closing_overlay_after_ended_keeps_only_the_short_momentum_handoff() {
         let rect = tree.visual_bounds(popup).unwrap();
         let inside = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
         let outside = [135.0, 25.0];
-        for (phase, delta) in [(ScrollPhase::Started, 8.0), (ScrollPhase::Ended, 0.0)] {
-            assert!(
-                tree.dispatch(root, trackpad(phase, delta, inside), Default::default())
-                    .consumed
-            );
-        }
+        assert!(
+            tree.dispatch(
+                root,
+                trackpad(ScrollPhase::Started, 8.0, inside),
+                Default::default()
+            )
+            .consumed
+        );
+        let _ = tree.dispatch(
+            root,
+            trackpad(ScrollPhase::Ended, 0.0, outside),
+            Default::default(),
+        );
         assert!(tree.close_layer(popup));
         layout(&mut tree);
         assert!(
@@ -1597,6 +1618,62 @@ fn closing_overlay_after_ended_keeps_only_the_short_momentum_handoff() {
             .consumed
         );
         assert_eq!(tree.scroll_offset(root), [0.0, 7.0]);
+    }
+}
+
+#[test]
+fn retired_menu_keeps_implied_scroll_and_momentum_off_the_page_until_a_new_gesture() {
+    use fret_core::behaviors::{Layer, LayerKind};
+
+    for overflowing in [false, true] {
+        for (restart, delta, moved, idle) in [
+            (ScrollPhase::Started, 5.0, false, 0.0),
+            (ScrollPhase::Moved, 5.0, true, 0.0),
+            (ScrollPhase::Moved, -5.0, false, 0.0),
+            (ScrollPhase::Moved, 5.0, false, 0.2),
+        ] {
+            let mut tree = UiTree::new();
+            let root = viewport(&mut tree, 200.0, 200.0);
+            tree.spawn_child(root, NodeKind::Box, box_size(200.0, 350.0))
+                .unwrap();
+            let popup = viewport(&mut tree, 90.0, 80.0);
+            if overflowing {
+                tree.spawn_child(popup, NodeKind::Box, box_size(90.0, 180.0))
+                    .unwrap();
+            }
+            tree.open_layer(root, Layer::new(popup, LayerKind::Menu))
+                .unwrap();
+            layout(&mut tree);
+            assert!(tree.set_scroll_offset(root, [0.0, 20.0]));
+            let rect = tree.visual_bounds(popup).unwrap();
+            let point = [rect.x + rect.width / 2.0, rect.y + rect.height / 2.0];
+            let send = |tree: &mut UiTree, phase, delta, point| {
+                tree.dispatch(root, trackpad(phase, delta, point), Default::default())
+            };
+            assert!(send(&mut tree, ScrollPhase::Moved, 9.0, point).consumed);
+            assert_eq!(
+                tree.scroll_offset(popup)[1],
+                if overflowing { 9.0 } else { 0.0 }
+            );
+            assert!(tree.retire_layer(popup));
+            for (phase, delta) in [
+                (ScrollPhase::Moved, 7.0),
+                (ScrollPhase::Ended, 0.0),
+                (ScrollPhase::Moved, 3.0),
+            ] {
+                tree.tick_caret(0.03);
+                assert!(send(&mut tree, phase, delta, point).consumed);
+                assert_eq!(tree.scroll_offset(root), [0.0, 20.0]);
+            }
+            tree.tick_caret(idle);
+            let point = if moved {
+                [point[0] + 3.0, point[1]]
+            } else {
+                point
+            };
+            assert!(send(&mut tree, restart, delta, point).consumed);
+            assert_eq!(tree.scroll_offset(root), [0.0, 20.0 + delta]);
+        }
     }
 }
 

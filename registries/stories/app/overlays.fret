@@ -4,10 +4,11 @@
 @story("app.overlays")
 
 import "@fret-ui/app/index.fret"
-import "@fret-ui/app/themes/light.fret"
+import "_themes.fret"
 
 state alert_open: Bool = false
 state toast_open: Bool = true
+state selection: RowKey = "None"
 state commands: List<CommandItem> = [
     { id: "save", label: "Save draft" },
     { id: "export", label: "Export" },
@@ -21,13 +22,20 @@ export template Story {
         bg: $(surface.base)
         AlertDialog(open <=> alert_open, title: "Remove draft?")
         CommandPalette(open: true, presentation: "embedded", items: commands)
-        ContextMenu(items: [{ id: "save", label: "Save draft" }, { id: "export", label: "Export" }]) {
+        ContextMenu(label: "Project actions", items: [
+            { id: "save", label: "Save draft" },
+            { id: "export", label: "Export" },
+            { id: "view", label: "View", items: [{ id: "zoom", label: "Zoom" }] },
+            { id: "remove", label: "Remove draft", variant: "destructive" },
+        ]) {
+            on select(key) => set selection = key
             slot default {
                 Button(label: "Project actions")
             }
-            slot items {
-                Submenu(item: { id: "view", label: "View", items: [{ id: "zoom", label: "Zoom" }] })
-            }
+        }
+        text(f"Last action: {selection}") {
+            color: $(text.primary)
+            font-family: $(font.ui)
         }
         ToastViewport
         Toast(open: toast_open, title: "Draft saved")

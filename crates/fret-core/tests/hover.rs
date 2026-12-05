@@ -3,8 +3,9 @@ use fret_core::behaviors::{Curve, Layer, LayerKind, MotionProperty, TransitionSp
 use fret_core::input::PointerPhase;
 use fret_core::layout::{Display, FlexDirection, LayoutPass, Length, Overflow, ViewportMetrics};
 use fret_core::{
-    ActionId, CursorIcon, InputEvent, NodeId, NodeKind, NodeStyle, PointerButton, PointerFilter,
-    PointerId, PseudoState, Transform2d, UiAction, UiTree,
+    ActionId, CursorIcon, DispatchOptions, FocusMode, InputEvent, NodeId, NodeKind, NodeStyle,
+    PointerButton, PointerFilter, PointerId, PseudoState, ScrollPhase, Transform2d, UiAction,
+    UiTree,
 };
 use fret_render::{BorderWidths, Color, Rect};
 
@@ -132,6 +133,68 @@ fn wheel_updates_stationary_hover_cursor_and_only_changed_ancestry() {
         })
         .collect::<Vec<_>>();
     assert_eq!(actions, [ActionId(11), ActionId(12)]);
+}
+
+#[test]
+fn stationary_menu_hover_tracks_filtered_scroll_without_moving_focus() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let panel = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| {
+            style.width = Length::Px(50.0);
+            style.height = Length::Px(20.0);
+            style.overflow_y = Overflow::Scroll;
+            style.flex_direction = FlexDirection::Column;
+        }),
+    );
+    let [first, second, third] = [(); 3].map(|()| {
+        tree.spawn_child(
+            panel,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(50.0);
+                style.height = Length::Px(20.0);
+                style.flex_shrink = 0.0;
+                style.focus_mode = FocusMode::All;
+            }),
+        )
+        .unwrap()
+    });
+    tree.open_layer(surface, layer(panel, LayerKind::Menu))
+        .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([80.0, 60.0])));
+    assert!(tree.set_focus_for_seat(surface, fret_core::SeatId::PRIMARY, first));
+    let bounds = tree.visual_bounds(panel).unwrap();
+    let point = [bounds.x + 5.0, bounds.y + 5.0];
+    let filter = |id, _| id != third;
+    let options = DispatchOptions {
+        hit_filter: Some(&filter),
+        ..Default::default()
+    };
+    let _ = tree.dispatch(
+        surface,
+        PointerPhase::Move([0.0; 2]).at(MOUSE, point),
+        options,
+    );
+    assert_eq!(tree.pointer_hit_in(surface, MOUSE), Some(first));
+
+    let scroll = PointerPhase::TrackpadScroll([0.0, 20.0], Default::default(), ScrollPhase::Moved);
+    assert!(
+        tree.dispatch(surface, scroll.at(MOUSE, point), options)
+            .consumed
+    );
+    assert_eq!(tree.pointer_hit_in(surface, MOUSE), Some(second));
+    assert!(hovered(&tree, second) && !hovered(&tree, first));
+    assert_eq!(tree.focused(), Some(first));
+
+    assert!(tree.set_scroll_offset(panel, [0.0, 40.0]));
+    tree.reconcile_active_pointer_hover();
+    assert_eq!(tree.pointer_hit_in(surface, MOUSE), None);
+    assert!(!hovered(&tree, second) && !hovered(&tree, third));
+    tree.reconcile_pointer_hover_with_hit_filter(surface, Some(&filter));
+    assert_eq!(tree.pointer_hit_in(surface, MOUSE), Some(panel));
+    assert_eq!(tree.focused(), Some(first));
 }
 
 #[test]

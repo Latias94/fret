@@ -7,7 +7,7 @@ use slotmap::SparseSecondaryMap;
 use super::OverscrollBehavior;
 use crate::{
     EventKind, NodeId, PointerId, RoutingReason, ScrollDecision, UiTree, behaviors::Interaction,
-    tree::update_sparse,
+    input::ScrollPhase, tree::update_sparse,
 };
 
 const DECAY: f32 = 7.5;
@@ -86,6 +86,8 @@ struct WheelGesture {
     sequence: WheelSequence,
     idle_left: f32,
     last_input: f64,
+    point: Option<[f32; 2]>,
+    direction: Option<(usize, bool)>,
 }
 
 impl WheelGesture {
@@ -97,6 +99,8 @@ impl WheelGesture {
             sequence,
             idle_left: sequence.timeout(),
             last_input: now,
+            point: None,
+            direction: None,
         }
     }
 
@@ -109,6 +113,24 @@ impl WheelGesture {
     fn expired(&self, now: f64) -> bool {
         now - self.last_input >= f64::from(self.sequence.timeout())
     }
+
+    fn remember_sample(&mut self, point: [f32; 2], direction: Option<(usize, bool)>) {
+        self.point = Some(point);
+        self.direction = direction.or(self.direction);
+    }
+
+    fn continues_from(&self, point: [f32; 2], direction: Option<(usize, bool)>) -> bool {
+        self.point
+            .is_none_or(|[x, y]| (point[0] - x).hypot(point[1] - y) <= 0.001)
+            && direction
+                .zip(self.direction)
+                .is_none_or(|(next, previous)| next == previous)
+    }
+}
+
+fn wheel_direction(delta: [f32; 2]) -> Option<(usize, bool)> {
+    let axis = usize::from(delta[1].abs() > delta[0].abs());
+    (delta[axis] != 0.0).then_some((axis, delta[axis] > 0.0))
 }
 
 impl ScrollTrack {
@@ -147,10 +169,10 @@ impl ScrollMotion {
 
     pub(crate) fn running(&self) -> bool {
         self.tracks.values().any(|track| !track.held)
-            || self
-                .wheel_gestures
-                .values()
-                .any(|gesture| gesture.sequence == WheelSequence::Implied)
+            || self.wheel_gestures.values().any(|gesture| {
+                gesture.sequence == WheelSequence::Implied
+                    && !matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_))
+            })
     }
 }
 
@@ -567,6 +589,56 @@ impl UiTree {
         }
     }
 
+    pub(crate) fn remember_smooth_wheel_sample(
+        &mut self,
+        root: NodeId,
+        pointer: PointerId,
+        point: [f32; 2],
+        delta: [f32; 2],
+    ) {
+        if let Some(gesture) = self.scroll_motion.wheel_gestures.get_mut(&(root, pointer)) {
+            gesture.remember_sample(point, wheel_direction(delta));
+        }
+    }
+
+    pub(crate) fn consume_retired_wheel(
+        &mut self,
+        root: NodeId,
+        pointer: PointerId,
+        point: [f32; 2],
+        delta: [f32; 2],
+        phase: ScrollPhase,
+    ) -> Option<NodeId> {
+        let now = self.input_time();
+        let owner = (root, pointer);
+        let gesture = self.scroll_motion.wheel_gestures.get_mut(&owner)?;
+        let WheelLock::SwallowingUntilEnded(id) = gesture.lock else {
+            return None;
+        };
+        let direction = wheel_direction(delta);
+        if phase == ScrollPhase::Cancelled {
+            self.scroll_motion.wheel_gestures.remove(&owner);
+            return Some(id);
+        }
+        if gesture.sequence != WheelSequence::Phased
+            && (gesture.expired(now)
+                || phase == ScrollPhase::Moved && !gesture.continues_from(point, direction))
+        {
+            self.scroll_motion.wheel_gestures.remove(&owner);
+            return None;
+        }
+        // The finger phase ends before momentum starts. Keep swallowing compatible samples
+        // while they arrive within the idle window, without reviving the retired target.
+        let sequence = if phase == ScrollPhase::Ended {
+            WheelSequence::Handoff
+        } else {
+            gesture.sequence
+        };
+        gesture.remember_sample(point, direction);
+        gesture.refresh(sequence, now);
+        Some(id)
+    }
+
     pub(crate) fn set_wheel_origin(
         &mut self,
         root: NodeId,
@@ -574,7 +646,19 @@ impl UiTree {
         origin: Option<NodeId>,
         boundary: Option<NodeId>,
     ) {
-        if let Some(gesture) = self.scroll_motion.wheel_gestures.get_mut(&(root, pointer)) {
+        let now = self.input_time();
+        let owner = (root, pointer);
+        let gesture = if boundary.is_some() {
+            Some(
+                self.scroll_motion
+                    .wheel_gestures
+                    .entry(owner)
+                    .or_insert_with(|| WheelGesture::new(WheelSequence::Implied, now)),
+            )
+        } else {
+            self.scroll_motion.wheel_gestures.get_mut(&owner)
+        };
+        if let Some(gesture) = gesture {
             gesture.origin = origin;
             gesture.boundary = boundary;
         }
@@ -590,7 +674,10 @@ impl UiTree {
             .scroll_motion
             .wheel_gestures
             .get(&owner)
-            .is_some_and(|gesture| gesture.expired(self.input_time()))
+            .is_some_and(|gesture| {
+                !matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_))
+                    && gesture.expired(self.input_time())
+            })
         {
             self.finish_smooth_wheel(root, pointer, false);
         }
@@ -613,7 +700,10 @@ impl UiTree {
             return false;
         };
         let Some((id, _)) = gesture.lock.target() else {
-            if retain_for_handoff && gesture.boundary.is_some() {
+            if retain_for_handoff
+                && (gesture.boundary.is_some()
+                    || matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_)))
+            {
                 if gesture.sequence != WheelSequence::Handoff {
                     gesture.refresh(WheelSequence::Handoff, self.input_time());
                 }
@@ -653,16 +743,12 @@ impl UiTree {
         let Some(gesture) = self.scroll_motion.wheel_gestures.get_mut(&owner) else {
             return;
         };
-        if gesture.sequence == WheelSequence::Implied {
-            self.cancel_smooth_wheel(owner.0, owner.1);
-        } else {
-            let previous = gesture.lock.target();
-            gesture.lock = WheelLock::SwallowingUntilEnded(retired);
-            gesture.origin = None;
-            gesture.boundary = None;
-            if let Some((id, _)) = previous {
-                self.stop_owned_scroll_motion(owner, id);
-            }
+        let previous = gesture.lock.target();
+        gesture.lock = WheelLock::SwallowingUntilEnded(retired);
+        gesture.origin = None;
+        gesture.boundary = None;
+        if let Some((id, _)) = previous {
+            self.stop_owned_scroll_motion(owner, id);
         }
     }
 

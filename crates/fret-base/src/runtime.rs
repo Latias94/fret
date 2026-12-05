@@ -213,6 +213,7 @@ pub struct BaseRuntime {
     radials: FxHashMap<PointerId, ControlId>,
     radial_aims: FxHashMap<(NodeId, SeatId), SmallVec<[ControlId; 1]>>,
     menu_bar_presses: FxHashMap<(NodeId, PointerId), menus::MenuBarPress>,
+    menu_pointer_focus: Option<menus::MenuPointerFocus>,
     range_drags: FxHashMap<PointerId, ControlId>,
     ranges: FxHashSet<ControlId>,
     pooled_trees: FxHashSet<ControlId>,
@@ -730,10 +731,20 @@ impl BaseRuntime {
             }
             match control.behavior {
                 Behavior::Menus(ref mut menu) => {
+                    let focus = control
+                        .parts
+                        .iter()
+                        .find(|part| part.owner.part == crate::registry::TRIGGER)
+                        .is_some_and(|part| {
+                            ["focus-mode", "focusable"]
+                                .into_iter()
+                                .any(|prop| mount.active_prop(store, part.node, prop).is_some())
+                        });
                     menu.configure_context_anchor(
                         tree,
                         root,
                         mount.active_prop(store, root, "anchor"),
+                        focus,
                     );
                     menu.configure_select_args(
                         std::iter::once(root).chain(control.parts.iter().map(|part| part.node)),
@@ -750,6 +761,7 @@ impl BaseRuntime {
                 _ => {}
             }
             self.sync_port(tree, store, mount, id, delta.sessions_reset.contains(&root));
+            self.sync_menu_radio(tree, store, id, false);
             self.queue_value_output(id);
             self.project(tree, id);
         }

@@ -425,6 +425,598 @@ impl Ui {
     }
 }
 
+fn controlled_bar_source() -> String {
+    SOURCE
+        .replace("menu &first @part(entry) {", "menu &first @part(entry) { open: first_open; on open-change(open) => emit open_changed(open)")
+        .replace("menu &edit @part(entry) {", "menu &edit @part(entry) { open: edit_open ?? false; on open-change(open) => emit open_changed(open)")
+}
+
+#[test]
+fn menubar_supersedes_pending_opens_and_honors_a_live_sibling_close_veto() {
+    let source = controlled_bar_source();
+    for newer_first in [false, true] {
+        let mut ui = Ui::new(&source);
+        ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+        let old = ui.receipt("first", true);
+        ui.activate("edit_trigger", SeatId::PRIMARY).unwrap();
+        let new = ui.receipt("edit", true);
+        if newer_first {
+            assert!(ui.acknowledge(new, true, 1));
+            assert!(!ui.acknowledge(old, true, 1));
+        } else {
+            assert!(!ui.acknowledge(old, true, 1));
+            assert!(ui.acknowledge(new, true, 1));
+        }
+        assert!(ui.open("edit_panel") && !ui.open("first_panel"));
+        ui.key(KeyCode::Arrow(NavDirection::Left));
+        let close = ui.receipt("edit", false);
+        assert!(ui.acknowledge(close, true, 2));
+        assert!(ui.open("edit_panel") && !ui.open("first_panel"));
+        assert!(ui.take_receipt("first", true).is_none());
+    }
+}
+
+#[test]
+fn simultaneous_external_menubar_opens_admit_one_interactive_branch() {
+    let mut ui = Ui::new(&controlled_bar_source());
+    ui.set("first_open", true);
+    ui.set("edit_open", true);
+    ui.pump(0);
+    assert_ne!(ui.open("first_panel"), ui.open("edit_panel"));
+    let (active, candidate, active_panel, candidate_panel) = if ui.open("first_panel") {
+        ("first", "edit", "first_panel", "edit_panel")
+    } else {
+        ("edit", "first", "edit_panel", "first_panel")
+    };
+    let item = ui.node(if active == "first" { "check" } else { "one" });
+    assert!(ui.tree.set_focus_in(ui.root(), item));
+    ui.key(KeyCode::Arrow(NavDirection::Right));
+    let close = ui.receipt(active, false);
+    assert!(ui.acknowledge(close, true, 3));
+    assert!(ui.open(active_panel) && !ui.open(candidate_panel));
+    assert!(ui.take_receipt(candidate, true).is_none());
+}
+
+#[test]
+fn readonly_open_menu_leaves_tab_escape_and_the_outside_pointer_available() {
+    let source = SOURCE.replace(
+        "menu &first @part(entry) {",
+        "menu &first @part(entry) { open: first_open",
+    );
+    let mut ui = Ui::new(&source);
+    let root = ui.root();
+    assert!(ui.tree.set_focus_in(root, ui.node("before")));
+    ui.set("first_open", true);
+    ui.pump(0);
+    assert!(ui.open("first_panel"));
+    assert_eq!(ui.tree.focused(), Some(ui.node("before")));
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("first_trigger")));
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("after")));
+    ui.key(KeyCode::Escape);
+    click_at(&mut ui, "before", PointerId::Mouse, PointerButton::Primary);
+    assert_eq!(ui.tree.focused(), Some(ui.node("before")));
+    assert!(ui.open("first_panel"));
+}
+
+fn click_at(ui: &mut Ui, key: &str, id: PointerId, button: PointerButton) {
+    let point = ui.center(key);
+    ui.dispatch(InputEvent::PointerDown { id, button, point });
+    ui.dispatch(InputEvent::PointerUp { id, button, point });
+}
+
+#[test]
+fn checkbox_activation_closes_only_for_enter_or_an_explicit_override() {
+    for (key, override_value, closed) in [
+        (Some(KeyCode::Enter), None, true),
+        (Some(KeyCode::NumpadEnter), None, true),
+        (Some(KeyCode::Space), None, false),
+        (None, None, false),
+        (Some(KeyCode::Enter), Some(false), false),
+        (Some(KeyCode::Space), Some(true), true),
+        (None, Some(true), true),
+    ] {
+        let source = override_value.map_or_else(
+            || SOURCE.to_owned(),
+            |value| {
+                SOURCE.replace(
+                    "menu_item_checkbox &check @part(entry) {",
+                    &format!("menu_item_checkbox &check @part(entry) {{ close-on-select: {value}"),
+                )
+            },
+        );
+        let mut ui = Ui::new(&source);
+        ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+        ui.pump(0);
+        if let Some(key) = key {
+            assert!(ui.tree.set_focus_in(ui.root(), ui.node("check")));
+            ui.key(key);
+        } else {
+            click_at(&mut ui, "check", PointerId::Mouse, PointerButton::Primary);
+        }
+        assert_eq!(ui.value("check"), &UiValue::Bool(true));
+        assert_eq!(!ui.open("first_panel"), closed);
+    }
+}
+
+#[test]
+fn controlled_checkbox_closes_on_acceptance_and_stays_open_on_veto() {
+    let source = SOURCE.replace("menu_item_checkbox &check @part(entry) {", "menu_item_checkbox &check @part(entry) { value: first_open; on change(value) => emit radio_changed(value)");
+    let mut ui = Ui::new(&source);
+    ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    assert!(ui.tree.set_focus_in(ui.root(), ui.node("check")));
+    ui.key(KeyCode::Enter);
+    let vetoed = ui.receipt("check", true);
+    assert!(ui.open("first_panel"));
+    assert!(ui.acknowledge(vetoed, false, 1));
+    assert!(ui.open("first_panel"));
+    assert_eq!(ui.value("check"), &UiValue::Bool(false));
+    ui.key(KeyCode::NumpadEnter);
+    let accepted = ui.receipt("check", true);
+    assert!(ui.open("first_panel"));
+    assert!(ui.acknowledge(accepted, true, 2));
+    assert!(!ui.open("first_panel"));
+    assert_eq!(ui.value("check"), &UiValue::Bool(true));
+}
+
+#[test]
+fn radio_enter_on_selected_item_closes_and_group_writes_back_the_loser() {
+    let source = SOURCE
+        .replace("value: one", "value <=> one")
+        .replace("value: two", "value <=> two");
+    let mut ui = Ui::new(&source);
+    ui.set("one", true);
+    ui.set("two", false);
+    ui.pump(0);
+    ui.activate("edit_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    assert!(ui.tree.set_focus_in(ui.root(), ui.node("one")));
+    ui.key(KeyCode::Enter);
+    assert!(!ui.open("edit_panel"));
+    ui.activate("edit_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    assert!(ui.tree.set_focus_in(ui.root(), ui.node("two")));
+    ui.key(KeyCode::Space);
+    let key = ui
+        .base
+        .state(ui.base.control(ui.node("two")).unwrap())
+        .unwrap()
+        .edit_key()
+        .unwrap();
+    ui.set("two", true);
+    assert!(ui.acknowledge(key, true, 10));
+    let one = ui.store.path("one");
+    let two = ui.store.path("two");
+    assert_eq!(ui.store.get(one), Some(&UiValue::Bool(false)));
+    assert_eq!(ui.store.get(two), Some(&UiValue::Bool(true)));
+    assert_eq!(ui.value("one"), &UiValue::Bool(false));
+    assert!(ui.open("edit_panel"));
+}
+
+#[test]
+fn context_target_preserves_child_tab_stop_and_ignores_primary_activation() {
+    let source = SOURCE.replace("aria-label: \"Scene\"", "aria-label: \"Scene\"; button &child { key: \"child\"; value: \"Child\"; width: 100px; height: 45px }");
+    let mut ui = Ui::new(&source);
+    assert!(ui.tree.set_focus_in(ui.root(), ui.node("after")));
+    ui.key(KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(ui.node("child")));
+    let target = ui.node("context_trigger");
+    assert_ne!(
+        ui.tree.semantic_node(target).unwrap().role,
+        SemanticsRole::Button
+    );
+    assert!(
+        !ui.tree
+            .semantic_node(target)
+            .unwrap()
+            .actions
+            .contains(SemanticsActions::ACTIVATE)
+    );
+    for key in [KeyCode::Enter, KeyCode::Space] {
+        ui.key(key);
+        assert!(!ui.open("context_panel"));
+    }
+    for pointer in [PointerId::Mouse, PointerId::Touch(1)] {
+        click_at(&mut ui, "child", pointer, PointerButton::Primary);
+        assert!(!ui.open("context_panel"));
+    }
+    assert!(ui.tree.set_focus_in(ui.root(), ui.node("child")));
+    ui.key(KeyCode::ContextMenu);
+    assert!(ui.open("context_panel"));
+    let panel = ui.tree.semantic_node(ui.node("context_panel")).unwrap();
+    assert_eq!(panel.labelled_by, Some(target));
+}
+
+#[test]
+fn menubar_press_drag_switch_waits_for_slop_and_selects_in_the_new_panel() {
+    let source = SOURCE
+        .replace(
+            "menu_item_radio &two @part(entry)",
+            "menu_item_checkbox &two @part(entry)",
+        )
+        .replace("value: two", "default-value: false");
+    let mut ui = Ui::new(&source);
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let edit = ui.tree.visual_bounds(ui.node("edit_trigger")).unwrap();
+    let y = edit.y + edit.height * 0.5;
+    ui.dispatch(InputEvent::PointerDown {
+        id,
+        button,
+        point: [edit.x - 1.0, y],
+    });
+    ui.pump(0);
+    assert!(ui.open("first_panel"));
+    ui.dispatch(InputEvent::PointerMove {
+        id,
+        point: [edit.x + 1.0, y],
+        delta: [2.0, 0.0],
+    });
+    assert!(ui.open("first_panel") && !ui.open("edit_panel"));
+    ui.hover("edit_trigger");
+    ui.pump(0);
+    assert!(ui.open("edit_panel") && !ui.open("first_panel"));
+    assert_eq!(
+        ui.tree.pointer_capture(id).unwrap().target,
+        ui.node("edit_panel")
+    );
+    assert_eq!(
+        ui.tree.state_attr(ui.node("edit_panel"), "data-instant"),
+        Some("group")
+    );
+    ui.hover("two");
+    ui.dispatch(InputEvent::PointerUp {
+        id,
+        button,
+        point: ui.center("two"),
+    });
+    assert_eq!(ui.value("two"), &UiValue::Bool(true));
+    assert!(ui.open("edit_panel"));
+}
+
+#[test]
+fn disabled_root_or_trigger_is_skipped_and_invalidates_pending_open() {
+    for name in ["first", "first_trigger"] {
+        let mut ui = Ui::new(&controlled_bar_source());
+        let trigger = ui.node("first_trigger");
+        assert!(ui.tree.set_focus_in(ui.root(), trigger));
+        ui.key(KeyCode::Arrow(NavDirection::Up));
+        let pending = ui.receipt("first", true);
+        ui.tree
+            .set_pseudo_state(ui.node(name), PseudoState::DISABLED, true);
+        assert!(ui.acknowledge(pending, true, 1));
+        assert!(!ui.open("first_panel"));
+        let edit = ui.node("edit_trigger");
+        assert!(ui.tree.set_focus_in(ui.root(), edit));
+        ui.key(KeyCode::Arrow(NavDirection::Right));
+        assert_eq!(ui.tree.focused(), Some(edit));
+    }
+}
+
+#[test]
+fn initial_focus_direction_skips_disabled_endpoints_after_a_rejected_open() {
+    let source = controlled_bar_source().replace(
+        "aria-label: \"Recent\"",
+        "aria-label: \"Recent\"; disabled: true",
+    );
+    let mut ui = Ui::new(&source);
+    let trigger = ui.node("first_trigger");
+    assert!(ui.tree.set_focus_in(ui.root(), trigger));
+    ui.key(KeyCode::Arrow(NavDirection::Up));
+    let rejected = ui.receipt("first", true);
+    assert!(ui.acknowledge(rejected, false, 1));
+    ui.key(KeyCode::Arrow(NavDirection::Down));
+    let open = ui.receipt("first", true);
+    assert!(ui.acknowledge(open, true, 2));
+    assert_eq!(ui.tree.focused(), Some(ui.node("check")));
+    ui.key(KeyCode::Escape);
+    let close = ui.receipt("first", false);
+    assert!(ui.acknowledge(close, false, 3));
+    assert_eq!(ui.tree.focused(), Some(trigger));
+    ui.key(KeyCode::Arrow(NavDirection::Up));
+    let open = ui.receipt("first", true);
+    assert!(ui.acknowledge(open, true, 4));
+    assert_eq!(ui.tree.focused(), Some(ui.node("check")));
+}
+
+#[test]
+fn tab_continues_past_the_bar_when_the_invoker_is_disabled_during_close() {
+    let mut ui = Ui::new(&controlled_bar_source());
+    assert!(ui.tree.set_focus_in(ui.root(), ui.node("before")));
+    ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+    let open = ui.receipt("first", true);
+    assert!(ui.acknowledge(open, true, 1));
+    ui.key(KeyCode::Tab);
+    let close = ui.receipt("first", false);
+    ui.tree
+        .set_pseudo_state(ui.node("first_trigger"), PseudoState::DISABLED, true);
+    assert!(ui.acknowledge(close, false, 2));
+    assert_eq!(ui.tree.focused(), Some(ui.node("after")));
+}
+
+#[test]
+fn right_click_replaces_an_in_flight_context_switch_and_dismisses_on_blank_space() {
+    let source = SOURCE.replace("context_menu &context {", "context_menu &context { open: first_open; on open-change(open) => emit open_changed(open)")
+        .replace("if (dial_visible) {", r#"
+            context_menu {
+                height: 50px
+                box @part(trigger) { key: "b_zone"; width: 200px; height: 50px }
+                box @part(content) { key: "b_popup"; width: 80px; height: 30px }
+            }
+            context_menu {
+                height: 50px
+                box @part(trigger) { key: "c_zone"; width: 200px; height: 50px }
+                box @part(content) { key: "c_popup"; width: 80px; height: 30px }
+            }
+            if (dial_visible) {"#);
+    let mut ui = Ui::new(&source);
+    let id = PointerId::Mouse;
+    let button = PointerButton::Secondary;
+    click_at(&mut ui, "context_trigger", id, button);
+    let open = ui.receipt("context", true);
+    assert!(ui.acknowledge(open, true, 1));
+    click_at(&mut ui, "b_zone", id, button);
+    let close = ui.receipt("context", false);
+    click_at(&mut ui, "c_zone", id, button);
+    assert!(ui.acknowledge(close, false, 2));
+    assert!(ui.open("c_popup") && !ui.open("b_popup") && !ui.open("context_panel"));
+    let point = [740.0, 450.0];
+    ui.dispatch(InputEvent::PointerDown { id, button, point });
+    assert!(!ui.open("c_popup"));
+}
+
+#[test]
+fn pointer_leave_times_out_hover_submenus_and_preserves_keyboard_submenus() {
+    for from_hover in [false, true] {
+        let mut ui = Ui::new(SOURCE);
+        ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+        ui.pump(0);
+        if from_hover {
+            ui.hover("second_trigger");
+            ui.pump(200);
+        } else {
+            ui.key(KeyCode::Arrow(NavDirection::Right));
+            ui.pump(0);
+        }
+        assert!(ui.open("second_panel"));
+        ui.dispatch(InputEvent::PointerLeave {
+            id: PointerId::Mouse,
+        });
+        ui.pump(75);
+        assert!(ui.open("second_panel"));
+        ui.hover("third_trigger");
+        ui.pump(100);
+        assert!(ui.open("second_panel"));
+        ui.dispatch(InputEvent::PointerLeave {
+            id: PointerId::Mouse,
+        });
+        ui.pump(200);
+        assert_eq!(ui.open("second_panel"), !from_hover);
+        assert!(ui.open("first_panel"));
+    }
+}
+
+#[test]
+fn blur_cancels_a_pending_pointer_open_receipt() {
+    let mut ui = Ui::new(&controlled_bar_source());
+    let id = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    ui.dispatch(InputEvent::PointerDown {
+        id,
+        button,
+        point: ui.center("first_trigger"),
+    });
+    let open = ui.receipt("first", true);
+    ui.dispatch(InputEvent::WindowFocus(false));
+    assert!(!ui.acknowledge(open, true, 1));
+    assert!(ui.tree.pointer_capture(id).is_none());
+    assert!(!ui.open("first_panel"));
+}
+
+#[test]
+fn controlled_submenu_siblings_share_the_parent_presentation_intent() {
+    let source = SOURCE.replace("menu &second @part(entry) {", "menu &second @part(entry) { open: second_open; on open-change(open) => emit open_changed(open)")
+        .replace("menu_item_checkbox &check @part(entry) {", r#"
+            menu &alternate @part(entry) {
+                key: "alternate"
+                open: edit_open ?? false
+                on open-change(open) => emit open_changed(open)
+                box @part(trigger) { key: "alternate_trigger"; width: 132px; height: 32px }
+                box @part(content) { key: "alternate_panel"; width: 132px; height: 32px }
+            }
+            menu_item_checkbox &check @part(entry) {"#);
+    let mut ui = Ui::new(&source);
+    ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    ui.activate("second_trigger", SeatId::PRIMARY).unwrap();
+    let earlier = ui.receipt("second", true);
+    ui.activate("alternate_trigger", SeatId::PRIMARY).unwrap();
+    let latest = ui.receipt("alternate", true);
+    assert!(ui.acknowledge(latest, true, 1));
+    assert!(!ui.acknowledge(earlier, true, 1));
+    assert!(ui.open("alternate_panel") && !ui.open("second_panel"));
+    ui.hover("second_trigger");
+    ui.pump(200);
+    let close = ui.receipt("alternate", false);
+    assert!(ui.acknowledge(close, true, 2));
+    assert!(ui.open("alternate_panel") && !ui.open("second_panel"));
+    assert!(ui.take_receipt("second", true).is_none());
+}
+
+#[test]
+fn filtered_submenu_hover_cannot_open_on_a_timer_or_a_late_receipt() {
+    let source = SOURCE.replace("menu &second @part(entry) {", "menu &second @part(entry) { open: second_open; on open-change(open) => emit open_changed(open)");
+    let mut ui = Ui::new(&source);
+    ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    let surface = ui.root();
+    let trigger = ui.node("second_trigger");
+    let event = InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        point: ui.center("second_trigger"),
+        delta: [0.0; 2],
+    };
+    let filter = |node, _| node != trigger;
+    let options = fret_core::input::DispatchOptions {
+        hit_filter: Some(&filter),
+        ..Default::default()
+    };
+    ui.base
+        .dispatch(&mut ui.tree, &mut ui.store, surface, event.clone(), options);
+    ui.pump(200);
+    assert!(ui.take_receipt("second", true).is_none());
+    ui.dispatch(event.clone());
+    ui.pump(200);
+    let pending = ui.receipt("second", true);
+    ui.base
+        .dispatch(&mut ui.tree, &mut ui.store, surface, event, options);
+    assert!(!ui.acknowledge(pending, true, 1));
+    assert!(!ui.open("second_panel"));
+}
+
+#[test]
+fn context_keyboard_anchor_and_portaled_panel_use_the_invokers_rtl_direction() {
+    let mut ui = Ui::new(&SOURCE.replace(
+        "key: \"context_trigger\"",
+        "key: \"context_trigger\"; direction: \"rtl\"",
+    ));
+    let root = ui.root();
+    let trigger = ui.node("context_trigger");
+    let bounds = ui.tree.visual_bounds(trigger).unwrap();
+    assert!(ui.tree.set_focus_in(root, trigger));
+    ui.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Function(10),
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        ),
+        repeat: false,
+    });
+    ui.pump(0);
+    let panel = ui.node("context_panel");
+    let layer = ui
+        .tree
+        .surface_layers(root)
+        .find(|layer| layer.root == panel)
+        .unwrap();
+    assert_eq!(
+        layer.placement_target,
+        Some(PlacementTarget::Point([
+            bounds.x + bounds.width,
+            bounds.y + bounds.height
+        ]))
+    );
+    assert_eq!(
+        ui.tree.style(panel).unwrap().direction,
+        fret_core::layout::LayoutDirection::Rtl
+    );
+    let positioned = ui.tree.visual_bounds(panel).unwrap();
+    assert_eq!(positioned.x + positioned.width, bounds.x + bounds.width);
+}
+
+#[test]
+fn window_blur_dismisses_a_context_submenu_chain_inside_a_dialog() {
+    let source = r#"
+        @fret(1)
+        template Main {
+            box {
+                dialog {
+                    default-open: true
+                    box @part(content) {
+                        key: "modal"; width: 360px; height: 240px
+                        context_menu {
+                            box @part(trigger) { key: "context_trigger"; width: 100px; height: 30px }
+                            box @part(content) {
+                                key: "context_panel"; width: 130px; height: 30px
+                                menu @part(entry) {
+                                    box @part(trigger) { key: "child_trigger"; width: 130px; height: 30px }
+                                    box @part(content) { key: "child_panel"; width: 100px; height: 30px }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    "#;
+    let mut ui = Ui::new(source);
+    assert!(ui.open("modal"));
+    click_at(
+        &mut ui,
+        "context_trigger",
+        PointerId::Mouse,
+        PointerButton::Secondary,
+    );
+    ui.pump(0);
+    assert!(ui.open("context_panel"));
+    ui.activate("child_trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    assert!(ui.open("child_panel"));
+    ui.dispatch(InputEvent::WindowFocus(false));
+    assert!(ui.open("modal"));
+    assert!(!ui.open("context_panel") && !ui.open("child_panel"));
+}
+
+#[test]
+fn stationary_scroll_reconciles_mouse_highlight_without_claiming_keyboard_focus() {
+    let source = r#"
+        @fret(1)
+        template Main {
+            box {
+                menu {
+                    box @part(trigger) { key: "trigger"; width: 120px; height: 32px }
+                    box @part(content) {
+                        key: "panel"; width: 120px; height: 65px
+                        scroll_view {
+                            key: "scroller"; width: 120px; height: 65px; scroll-axis: "vertical"
+                            box {
+                                width: 120px; height: 128px; flex-shrink: 0; flex-direction: "column"
+                                menu_item @part(entry) { key: "one"; width: 120px; height: 32px; flex-shrink: 0 }
+                                menu_item @part(entry) { key: "two"; width: 120px; height: 32px; flex-shrink: 0 }
+                                menu_item @part(entry) { key: "three"; width: 120px; height: 32px; flex-shrink: 0 }
+                                menu_item @part(entry) { key: "four"; width: 120px; height: 32px; flex-shrink: 0 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    "#;
+    let mut ui = Ui::new(source);
+    ui.activate("trigger", SeatId::PRIMARY).unwrap();
+    ui.pump(0);
+    ui.hover("one");
+    assert_eq!(ui.tree.focused(), Some(ui.node("one")));
+    let point = ui.center("one");
+    assert_eq!(
+        ui.tree.pointer_hit_in(ui.root(), PointerId::Mouse),
+        Some(ui.node("one"))
+    );
+    let wheel = |delta| InputEvent::Wheel {
+        id: PointerId::Mouse,
+        point,
+        delta: [0.0, delta],
+        modifiers: Modifiers::default(),
+    };
+    ui.dispatch(wheel(32.0));
+    ui.pump(450);
+    assert_eq!(ui.tree.scroll_offset(ui.node("scroller")), [0.0, 32.0]);
+    assert_eq!(
+        ui.tree.pointer_hit_in(ui.root(), PointerId::Mouse),
+        Some(ui.node("two"))
+    );
+    assert_eq!(ui.tree.focused(), Some(ui.node("two")));
+    ui.key(KeyCode::Arrow(NavDirection::Down));
+    assert_eq!(ui.tree.focused(), Some(ui.node("three")));
+    ui.dispatch(wheel(-32.0));
+    ui.pump(450);
+    assert_eq!(ui.tree.focused(), Some(ui.node("three")));
+}
+
 #[test]
 fn mouse_hover_opens_three_levels_and_wheel_still_scrolls_the_deep_panel() {
     let mut ui = Ui::new(SOURCE);
@@ -1233,7 +1825,12 @@ fn standalone_menu_drag_selects_but_an_immediate_release_keeps_it_open() {
             }
         }
     "#;
-    for (drag, elapsed, selected) in [(false, 50, false), (false, 200, true), (true, 50, true)] {
+    for (drag, return_to_origin, elapsed, selected) in [
+        (false, false, 50, false),
+        (false, false, 200, false),
+        (true, false, 50, true),
+        (false, true, 50, true),
+    ] {
         let mut ui = Ui::new(source);
         let id = PointerId::Mouse;
         let button = PointerButton::Primary;
@@ -1253,6 +1850,15 @@ fn standalone_menu_drag_selects_but_an_immediate_release_keeps_it_open() {
             assert!(ui.tree.update_open_layer(surface, layer).is_ok());
             point
         };
+        if return_to_origin {
+            for at in [[point[0] + 120.0, point[1]], point] {
+                ui.dispatch(InputEvent::PointerMove {
+                    id,
+                    point: at,
+                    delta: [0.0; 2],
+                });
+            }
+        }
         ui.pump(elapsed);
         assert_eq!(ui.tree.hit_test(ui.root(), point), Some(ui.node("item")));
         ui.dispatch(InputEvent::PointerUp { id, button, point });
@@ -1368,7 +1974,7 @@ fn bar_press_drag_and_context_relocation_never_activate_the_wrong_item() {
             .show_context_menu(&mut ui.tree, &mut ui.store, root, SeatId::PRIMARY, request)
     );
     ui.pump(0);
-    for offset in [-30.0, 32.0] {
+    for (offset, expected) in [(-30.0, -30.0), (32.0, -30.0), (-52.0, -52.0)] {
         let [x, y] = ui.center("context_trigger");
         let point = [x + offset, y];
         ui.dispatch(InputEvent::PointerDown {
@@ -1387,7 +1993,10 @@ fn bar_press_drag_and_context_relocation_never_activate_the_wrong_item() {
             .surface_layers(root)
             .find(|layer| layer.kind == LayerKind::Menu)
             .unwrap();
-        assert_eq!(layer.placement_target, Some(PlacementTarget::Point(point)));
+        assert_eq!(
+            layer.placement_target,
+            Some(PlacementTarget::Point([x + expected, y]))
+        );
     }
 }
 

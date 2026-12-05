@@ -1,6 +1,6 @@
-use accesskit::{NodeId as AccessId, Role, Toggled, TreeId};
-use accesskit_consumer::Tree;
-use fret_a11y::{Accessibility, GraftTarget};
+use accesskit::{Action, ActionRequest, NodeId as AccessId, Role, Toggled, TreeId, TreeUpdate};
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use fret_a11y::{Accessibility, ActionResult, GraftTarget};
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, TreeRow, TreeViewSkin};
 use fret_core::{
     ChangeSource, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, SeatId, UiTree,
@@ -9,6 +9,14 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
+
+struct IgnoreChanges;
+impl TreeChangeHandler for IgnoreChanges {
+    fn node_added(&mut self, _: &NodeRef) {}
+    fn node_removed(&mut self, _: &NodeRef) {}
+    fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+    fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+}
 
 const PAPER_MACHINE: &str = r#"
 @fret(1)
@@ -370,9 +378,13 @@ impl Cabinet {
     }
 
     fn consumer(&mut self) -> Tree {
-        self.layout();
         let mut bridge = Accessibility::default();
         bridge.set_active(true);
+        Tree::new(self.publish(&mut bridge), true)
+    }
+
+    fn publish(&mut self, bridge: &mut Accessibility) -> TreeUpdate {
+        self.layout();
         let [update]: [_; 1] = bridge
             .update(
                 &self.tree,
@@ -385,7 +397,7 @@ impl Cabinet {
             )
             .try_into()
             .unwrap();
-        Tree::new(update, true)
+        update
     }
 }
 
@@ -432,16 +444,7 @@ fn replacement_skin_preserves_choices_ranges_and_combobox_active_descendant() {
 
 #[test]
 fn pressed_buttons_update_the_live_consumer_without_republishing_plain_buttons() {
-    use accesskit_consumer::{NodeRef, TreeChangeHandler};
     use fret_core::semantics::SemanticsRole;
-
-    struct IgnoreChanges;
-    impl TreeChangeHandler for IgnoreChanges {
-        fn node_added(&mut self, _: &NodeRef) {}
-        fn node_removed(&mut self, _: &NodeRef) {}
-        fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
-        fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
-    }
 
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -589,6 +592,42 @@ fn replacement_skin_projects_modal_layers_safe_focus_and_disabled_menu_entries()
     assert_eq!(
         consumer.state().focus().unwrap().locate().0,
         ui.access_id("keep_invoice")
+    );
+}
+
+#[test]
+fn roving_focus_publishes_a_disabled_menu_item_without_activation() {
+    let mut ui = Cabinet::new();
+    ui.activate("inventory_trigger");
+    let flagged = ui.node("flagged");
+    assert!(ui.tree.set_focus_in(ui.mount.root(), flagged));
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let initial = ui.publish(&mut bridge);
+    assert_eq!(initial.focus, ui.access_id("flagged"));
+    let mut consumer = Tree::new(initial, true);
+
+    ui.key(KeyCode::Arrow(NavDirection::Up));
+    assert_eq!(ui.tree.focused(), Some(ui.node("archived")));
+    let archived = ui.access_id("archived");
+    let delta = ui.publish(&mut bridge);
+    assert_eq!(delta.focus, archived);
+    consumer.update_and_process_changes(delta, &mut IgnoreChanges);
+    let item = consumer.state().focus().unwrap();
+    assert_eq!(item.locate().0, archived);
+    assert!(item.is_disabled());
+    assert!(!item.data().supports_action(Action::Click));
+    assert_eq!(
+        bridge.action(
+            &mut ui.tree,
+            ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: archived,
+                data: None,
+            },
+        ),
+        ActionResult::Ignored
     );
 }
 

@@ -54,7 +54,7 @@ impl ControlProjector {
         part: Option<PartId>,
         projection: Projection,
     ) {
-        self.apply(tree, spec.projections, node, part, projection);
+        self.project_rules(tree, node, spec.projections, part, projection);
     }
 
     /// Applies the declared rule for the root (`None`) or named part.
@@ -67,14 +67,14 @@ impl ControlProjector {
         part: Option<PartId>,
         projection: Projection,
     ) -> bool {
-        parts.owns_part(tree, node, part) && self.apply(tree, rules, node, part, projection)
+        parts.owns_part(tree, node, part) && self.project_rules(tree, node, rules, part, projection)
     }
 
-    fn apply(
+    pub(crate) fn project_rules(
         &self,
         tree: &mut UiTree,
-        rules: &[ProjectionSpec],
         node: NodeId,
+        rules: &[ProjectionSpec],
         part: Option<PartId>,
         mut projection: Projection,
     ) -> bool {

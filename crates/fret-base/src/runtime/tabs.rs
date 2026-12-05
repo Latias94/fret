@@ -593,6 +593,7 @@ impl BaseRuntime {
         self.sync_choice_credentials(tree);
         self.sync_accessibility_tab_focus(tree);
         self.sync_overlay_anchors(tree, None);
+        self.reconcile_menu_pointer_focus(tree);
         let indicators: smallvec::SmallVec<[_; 4]> = self.indicators.iter().copied().collect();
         for id in indicators {
             self.sync_indicator(tree, id);

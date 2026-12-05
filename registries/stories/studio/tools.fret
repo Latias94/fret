@@ -8,6 +8,17 @@ import "@fret-ui/studio/components/devtools.fret"
 import "@fret-ui/studio/themes/dark.fret"
 import "@fret-ui/icons/index.fret" as icons
 
+theme light {
+    import "@fret-ui/studio/themes/light.fret"
+}
+theme dark {
+    import "@fret-ui/studio/themes/dark.fret"
+}
+theme high_contrast {
+    import "@fret-ui/studio/themes/high-contrast.fret"
+}
+
+state selection: RowKey = "None"
 state palette_open: Bool = false
 state query: String = ""
 state commands: List<CommandItem> = [
@@ -21,7 +32,12 @@ export template Story {
         padding: 16px
         gap: 10px
         bg: $(surface.frame)
-        MenuBar(menus: [{ id: "file", label: "File", items: [{ id: "save", label: "Save scene" }, { id: "export", label: "Export" }] }])
+        MenuBar(menus: [
+            { id: "file", label: "File", items: [{ id: "save", label: "Save scene" }, { id: "export", label: "Export" }] },
+            { id: "edit", label: "Edit", items: [{ id: "duplicate", label: "Duplicate" }, { id: "remove", label: "Remove", variant: "destructive" }] },
+        ]) {
+            on select(key) => set selection = key
+        }
         Breadcrumb(items: [{ id: "assets", label: "Assets" }, { id: "models", label: "Models" }])
         box {
             gap: 8px
@@ -33,13 +49,30 @@ export template Story {
             query <=> query,
             commands: commands,
         )
-        ContextMenu(items: [{ id: "save", label: "Save scene" }, { id: "export", label: "Export" }]) {
+        ContextMenu(label: "Asset actions", items: [
+            { id: "save", label: "Save scene" },
+            { id: "export", label: "Export" },
+            { id: "view", label: "View", items: [{ id: "zoom", label: "Zoom" }] },
+        ]) {
+            on select(key) => set selection = key
+            slot target {
+                IconButton(label: "Asset actions", icon: $(icons::icon.pin))
+            }
+        }
+        ContextMenu(label: "View submenu") {
+            on select(key) => set selection = key
             slot trigger {
-                text("Asset actions")
+                text("View")
             }
             slot items {
-                Submenu(item: { id: "view", label: "View", items: [{ id: "zoom", label: "Zoom" }] })
+                Submenu(item: { id: "view", label: "View", items: [{ id: "zoom", label: "Zoom" }] }) {
+                    on select(key) => set selection = key
+                }
             }
+        }
+        text(f"Last action: {selection}") {
+            color: $(text.primary)
+            font-family: $(font.ui)
         }
         SplitPanel {
             root { height: 120px }

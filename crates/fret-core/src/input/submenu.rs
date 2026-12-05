@@ -9,6 +9,7 @@ use crate::{
 };
 
 const EDGE_PADDING: f32 = 8.0;
+const BRIDGE_TOLERANCE: f32 = 4.0;
 const JITTER: f32 = 1.0;
 const REST_SECONDS: f32 = 0.3;
 
@@ -44,15 +45,16 @@ impl SafeCorridor {
         if !self.is_active() {
             return false;
         }
-        let Some((axis, edge, low, high)) = self.edge(bounds, side) else {
+        let Some((axis, edge, low, high, bridge_padding)) = self.edge(bounds, side) else {
             return false;
         };
         let cross = 1 - axis;
         let progress = (point[axis] - self.apex[axis]) / (edge - self.apex[axis]);
         let start = self.apex[cross];
+        let low = (start - bridge_padding) * (1.0 - progress) + low * progress;
+        let high = (start + bridge_padding) * (1.0 - progress) + high * progress;
         if !(0.0..=1.0).contains(&progress)
-            || !(start + (low - start) * progress..=start + (high - start) * progress)
-                .contains(&point[cross])
+            || !(low..=high).contains(&point[cross])
             || (point[axis] - edge).abs() > (from[axis] - edge).abs() + JITTER
         {
             return false;
@@ -71,7 +73,11 @@ impl SafeCorridor {
         }
     }
 
-    fn edge(self, bounds: Rect, side: Option<PlacementSide>) -> Option<(usize, f32, f32, f32)> {
+    fn edge(
+        self,
+        bounds: Rect,
+        side: Option<PlacementSide>,
+    ) -> Option<(usize, f32, f32, f32, f32)> {
         let [[x, width], [y, height]] = [[bounds.x, bounds.width], [bounds.y, bounds.height]];
         if width <= 0.0 || height <= 0.0 {
             return None;
@@ -85,19 +91,33 @@ impl SafeCorridor {
         };
         let axes = [[x, width], [y, height]];
         let [start, size] = axes[axis];
-        let edge = if self.apex[axis] <= start {
+        let apex = self.apex[axis];
+        // Give a flush or slightly overlapping submenu edge a short approach in its opening direction.
+        let bridge = match side {
+            Some(PlacementSide::Right) if (start - apex).abs() < BRIDGE_TOLERANCE => {
+                Some(apex + BRIDGE_TOLERANCE)
+            }
+            Some(PlacementSide::Left) if (start + size - apex).abs() < BRIDGE_TOLERANCE => {
+                Some(apex - BRIDGE_TOLERANCE)
+            }
+            _ => None,
+        };
+        let edge = if let Some(bridge) = bridge {
+            bridge
+        } else if apex < start {
             start
-        } else if self.apex[axis] >= start + size {
+        } else if apex > start + size {
             start + size
         } else {
             return None;
         };
         let [low, size] = axes[1 - axis];
-        (edge != self.apex[axis]).then_some((
+        Some((
             axis,
             edge,
             low - EDGE_PADDING,
             low + size + EDGE_PADDING,
+            bridge.map_or(0.0, |_| BRIDGE_TOLERANCE),
         ))
     }
 }
@@ -215,7 +235,7 @@ impl UiTree {
         pointer: PointerId,
         point: [f32; 2],
         shield: NodeId,
-    ) -> Option<NodeId> {
+    ) -> Option<(NodeId, NodeId)> {
         let group = self.layers.menu_group(shield)?;
         let position = *self
             .input
@@ -239,7 +259,7 @@ impl UiTree {
         hover
             .geometry
             .advance(bounds, side, position.point, point)
-            .then_some(anchor)
+            .then_some((anchor, hover.layer))
     }
 
     /// Probes the active menu's trigger branch when its shield blocks a pointer move.
@@ -379,7 +399,9 @@ impl UiTree {
                 continue;
             }
             let hit = if position.filtered {
-                hover.raw_hit
+                hover
+                    .raw_hit
+                    .filter(|&hit| self.filtered_hit_still_visible(hit, position.point))
             } else {
                 self.hit_test(position.root, position.point)
             };
@@ -399,7 +421,10 @@ impl UiTree {
     }
 
     /// Takes a settled submenu hover after the caller advances time and lays out the tree.
-    pub fn take_rested_submenu_hover(&mut self) -> Option<(NodeId, NodeId, ChangeSource)> {
+    /// An empty hit means the pointer settled outside an eligible target.
+    pub fn take_rested_submenu_hover_update(
+        &mut self,
+    ) -> Option<(NodeId, Option<NodeId>, ChangeSource)> {
         while let Some(index) = self
             .input
             .pointer_positions
@@ -408,10 +433,18 @@ impl UiTree {
         {
             let position = self.input.pointer_positions[index];
             let hover = self.input.pointer_positions[index].corridor.take()?;
-            if self.safe_corridor_valid(position, hover)
-                && let Some(hit) = position.hit
-            {
-                return Some((position.root, hit, position.id.source()));
+            if self.safe_corridor_valid(position, hover) {
+                return Some((position.root, position.hit, position.id.source()));
+            }
+        }
+        None
+    }
+
+    /// Takes the next settled submenu hover with a target.
+    pub fn take_rested_submenu_hover(&mut self) -> Option<(NodeId, NodeId, ChangeSource)> {
+        while let Some((surface, hit, source)) = self.take_rested_submenu_hover_update() {
+            if let Some(hit) = hit {
+                return Some((surface, hit, source));
             }
         }
         None

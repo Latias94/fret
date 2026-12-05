@@ -56,7 +56,7 @@ impl Typeahead {
         let repeated = text != " "
             && text.chars().count() == 1
             && self.query.chars().count() == 1
-            && lowercase_chars(&self.query).eq(lowercase_chars(text));
+            && fold_case(&self.query) == fold_case(text);
         self.start_after_current = self.query.is_empty() || repeated;
         if !repeated {
             self.query.push_str(text);
@@ -79,11 +79,9 @@ impl Typeahead {
         let start = current
             .filter(|&index| index < len)
             .map_or(0, |index| index + usize::from(self.start_after_current));
+        let query = fold_case(&self.query);
         (start..len).chain(0..start).find(|&index| {
-            label(index).is_some_and(|label| {
-                let mut label = lowercase_chars(label.as_ref());
-                lowercase_chars(&self.query).all(|ch| label.next() == Some(ch))
-            })
+            label(index).is_some_and(|label| fold_case(label.as_ref()).starts_with(&query))
         })
     }
 
@@ -129,8 +127,13 @@ impl Typeahead {
     }
 }
 
-fn lowercase_chars(text: &str) -> impl Iterator<Item = char> + '_ {
-    text.chars().flat_map(char::to_lowercase)
+fn fold_case(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if lower.contains(['ς', 'ß']) {
+        lower.replace('ς', "σ").replace('ß', "ss")
+    } else {
+        lower
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +156,25 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn unicode_case_folding_matches_prefixes_and_cycles_equivalent_keys() {
+        let labels = ["Σίγμα", "ςτοά", "Straße", "İstanbul"];
+        let mut matcher = Typeahead::default();
+        assert!(matcher.push(Duration::ZERO, "Σ"));
+        assert_eq!(matcher.find(4, None, |index| Some(labels[index])), Some(0));
+        assert!(matcher.push(Duration::from_millis(10), "ς"));
+        assert_eq!(
+            matcher.find(4, Some(0), |index| Some(labels[index])),
+            Some(1)
+        );
+        matcher.clear();
+        assert!(matcher.push(Duration::ZERO, "STRASSE"));
+        assert_eq!(matcher.find(4, None, |index| Some(labels[index])), Some(2));
+        matcher.clear();
+        assert!(matcher.push(Duration::ZERO, "İS"));
+        assert_eq!(matcher.find(4, None, |index| Some(labels[index])), Some(3));
     }
 
     #[test]

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use fret_base::{BaseRuntime, ControlEvent, ControlInput};
 use fret_core::{
     ChangeSource, DispatchOptions, Modifiers, NodeId, PointerId, PseudoState, SeatId, UiTree,
-    behaviors::Animation,
-    input::PointerPhase,
+    behaviors::{Animation, PlacementSide, PlacementTarget},
+    input::{PointerPhase, ScrollPhase},
     layout::{LayoutPass, ViewportMetrics},
 };
 use fret_data::{DataStore, parse_blueprint, patch::MountedBlueprint};
@@ -215,27 +215,59 @@ fn selecting_a_leaf_plays_each_exit_while_unmount_terminates_them() {
 
 #[test]
 fn wheel_in_middle_submenu_gap_preserves_the_open_chain() {
+    assert_wheel_stays_in_menu_chain(PlacementSide::Right);
+    assert_wheel_stays_in_menu_chain(PlacementSide::Left);
+}
+
+fn assert_wheel_stays_in_menu_chain(expected_side: PlacementSide) {
     let mut chain = MenuChain::open();
     let surface = chain.mount.root();
     let panels = chain.panels();
+    if expected_side == PlacementSide::Left {
+        let mut first = chain
+            .tree
+            .surface_layers(surface)
+            .find(|layer| layer.root == panels[0])
+            .unwrap();
+        first.placement_target = Some(PlacementTarget::Point([320.0, 32.0]));
+        assert!(chain.tree.update_open_layer(surface, first).unwrap());
+        let mut third = chain
+            .tree
+            .surface_layers(surface)
+            .find(|layer| layer.root == panels[2])
+            .unwrap();
+        third.placement.as_mut().unwrap().side = PlacementSide::Left;
+        assert!(chain.tree.update_open_layer(surface, third).unwrap());
+    }
     let mut middle = chain
         .tree
         .surface_layers(surface)
         .find(|layer| layer.root == panels[1])
         .unwrap();
-    middle.placement.as_mut().unwrap().gap = 28.0;
+    let placement = middle.placement.as_mut().unwrap();
+    placement.side = PlacementSide::Right;
+    placement.gap = 28.0;
     middle.dismiss_on_wheel = true;
     assert!(chain.tree.update_open_layer(surface, middle).unwrap());
     chain.layout();
+    assert_eq!(
+        chain.tree.layer_placement(panels[1]).unwrap().side,
+        expected_side
+    );
 
     let trigger = chain.node("second_trigger");
     let trigger_bounds = chain.tree.visual_bounds(trigger).unwrap();
     let panel_bounds = chain.tree.visual_bounds(panels[1]).unwrap();
-    let aim = [
-        trigger_bounds.x + trigger_bounds.width - 1.0,
-        trigger_bounds.y + 12.0,
-    ];
-    let gap = [aim[0].midpoint(panel_bounds.x), aim[1]];
+    let (anchor_x, panel_x) = if expected_side == PlacementSide::Left {
+        (trigger_bounds.x + 1.0, panel_bounds.x + panel_bounds.width)
+    } else {
+        (
+            trigger_bounds.x + trigger_bounds.width - 1.0,
+            panel_bounds.x,
+        )
+    };
+    let aim = [anchor_x, trigger_bounds.y + 12.0];
+    let gap = [anchor_x.midpoint(panel_x), aim[1]];
     assert_eq!(chain.tree.hit_test(surface, gap), None);
     let scroller = chain.node("scroller");
     let scroll_content = chain.node("scroll_content");
@@ -245,12 +277,27 @@ fn wheel_in_middle_submenu_gap_preserves_the_open_chain() {
         ..Default::default()
     };
     for (phase, point, target) in [
-        (PointerPhase::Move([0.0; 2]), aim, trigger),
-        (PointerPhase::Move([0.0; 2]), gap, trigger),
+        (PointerPhase::Move([0.0; 2]), aim, Some(trigger)),
+        (PointerPhase::Move([0.0; 2]), gap, Some(trigger)),
         (
             PointerPhase::Wheel([0.0, 28.0], Modifiers::default()),
             gap,
-            scroller,
+            None,
+        ),
+        (
+            PointerPhase::TrackpadScroll([0.0; 2], Modifiers::default(), ScrollPhase::Started),
+            gap,
+            None,
+        ),
+        (
+            PointerPhase::TrackpadScroll([0.0, 16.0], Modifiers::default(), ScrollPhase::Moved),
+            gap,
+            None,
+        ),
+        (
+            PointerPhase::TrackpadScroll([0.0; 2], Modifiers::default(), ScrollPhase::Ended),
+            gap,
+            None,
         ),
     ] {
         let response = chain.controls.dispatch(
@@ -260,9 +307,10 @@ fn wheel_in_middle_submenu_gap_preserves_the_open_chain() {
             phase.at(PointerId::Mouse, point),
             options,
         );
-        assert_eq!(response.target, Some(target));
+        assert!(response.consumed);
+        assert_eq!(response.target, target);
+        assert_eq!(chain.tree.scroll_offset(scroller), [0.0; 2]);
     }
-    assert_eq!(chain.tree.scroll_offset(scroller), [0.0, 28.0]);
     chain.layout();
     assert!(chain.tree.pointer_hovers(PointerId::Mouse, trigger));
     assert!(
