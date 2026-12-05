@@ -671,22 +671,24 @@ impl UiTree {
             return self.route_pointer::<TRACE>(root, event, path, filters);
         };
         let mut settled = scroll_phase == ScrollPhase::Started && self.begin_smooth_wheel(root, id);
-        if let Some(retired) = self.wheel_tombstone(root, id) {
+        let delta = wheel_delta(phase).unwrap_or_default();
+        if let Some(retired) = self.consume_retired_wheel(root, id, point, delta, scroll_phase) {
             if TRACE {
                 self.trace_decision(RoutingReason::SwallowingUntilEnded, Some(retired), None);
             }
-            if matches!(scroll_phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
-                self.cancel_smooth_wheel(root, id);
-            }
             return InputResponse::routed(None, true);
         }
-        let route = scroll_phase != ScrollPhase::Cancelled
-            && wheel_delta(phase).is_some_and(|delta| delta != [0.0; 2]);
+        let route = scroll_phase != ScrollPhase::Cancelled && delta != [0.0; 2];
         let mut response = if route {
             self.route_pointer::<TRACE>(root, event, path, filters)
         } else {
             let (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
-            let boundary = self.overlay_wheel_boundary(hit, shield);
+            let gap = shield
+                .filter(|_| hit.is_none())
+                .and_then(|menu| self.menu_corridor_gap_at(root, id, point, menu));
+            let boundary = gap
+                .map(|(_, layer)| layer)
+                .or_else(|| self.overlay_wheel_boundary(hit, shield));
             if TRACE {
                 let reason = if boundary.is_some() {
                     RoutingReason::OverlayBoundary
@@ -695,7 +697,13 @@ impl UiTree {
                 };
                 self.trace_decision(reason, boundary, None);
             }
-            if scroll_phase == ScrollPhase::Started && !control_wheel(phase) {
+            if !control_wheel(phase)
+                && (scroll_phase == ScrollPhase::Started
+                    || scroll_phase == ScrollPhase::Moved && gap.is_some())
+            {
+                if scroll_phase == ScrollPhase::Moved {
+                    let _ = self.take_wheel_origin(root, id);
+                }
                 self.set_wheel_origin(root, id, hit, boundary);
             }
             InputResponse::routed(None, shield.is_some() || boundary.is_some())
@@ -710,6 +718,9 @@ impl UiTree {
             ScrollPhase::Ended => settled |= self.finish_smooth_wheel(root, id, true),
             ScrollPhase::Cancelled => settled |= self.cancel_smooth_wheel(root, id),
             _ => {}
+        }
+        if !control_wheel(phase) {
+            self.remember_smooth_wheel_sample(root, id, point, delta);
         }
         response.consumed |= settled;
         response
@@ -822,12 +833,25 @@ impl UiTree {
         let corridor_hit = wheel
             .filter(|_| capture.is_none() && previous.is_some_and(|p| p.corridor.is_some()))
             .map(|_| self.dispatch_hit::<TRACE>(root, point, filters.hit));
-        let mut gap_anchor = match corridor_hit {
-            Some((None, Some(menu))) => self.menu_corridor_gap_at(root, id, point, menu),
-            _ => None,
-        };
+        if let Some((None, Some(menu))) = corridor_hit
+            && let Some((anchor, layer)) = self.menu_corridor_gap_at(root, id, point, menu)
+        {
+            if smooth {
+                let _ = self.take_wheel_origin(root, id);
+                self.set_wheel_origin(root, id, None, Some(layer));
+            }
+            if filters.hover != HoverTracking::Preserve {
+                if !track_position {
+                    self.remember_pointer(root, id, point, filters.hit.is_some());
+                }
+                self.hover_at(root, id, point, Some(anchor));
+            }
+            if TRACE {
+                self.trace_decision(RoutingReason::OverlayBoundary, Some(layer), None);
+            }
+            return InputResponse::routed(None, true);
+        }
         if smooth
-            && gap_anchor.is_none()
             && let Some(delta) = wheel
             && let Some(route) = self.smooth_wheel_route(root, id, delta)
         {
@@ -875,7 +899,7 @@ impl UiTree {
                             }),
                         );
                     }
-                    self.route_wheel::<TRACE>(root, event, &path[1..], delta, false)
+                    self.route_wheel::<TRACE>(root, event, &path[1..], delta)
                         || self.overlay_wheel_boundary(Some(target), None).is_some()
                 }
             };
@@ -884,9 +908,13 @@ impl UiTree {
         let source = id.source();
         let (mut hit, mut shield) =
             corridor_hit.unwrap_or_else(|| self.dispatch_hit::<TRACE>(root, point, filters.hit));
-        if smooth {
+        if let TrackpadScroll(_, _, phase) = phase
+            && smooth
+        {
             let (origin, boundary) = self.take_wheel_origin(root, id);
-            if let Some(retired) = self.wheel_tombstone(root, id) {
+            if let Some(retired) =
+                self.consume_retired_wheel(root, id, point, wheel.unwrap_or_default(), phase)
+            {
                 if TRACE {
                     self.trace_decision(RoutingReason::SwallowingUntilEnded, Some(retired), None);
                 }
@@ -895,7 +923,6 @@ impl UiTree {
             if let Some(origin) = origin {
                 hit = Some(origin);
                 shield = boundary;
-                gap_anchor = None;
             } else if let Some(boundary) = boundary
                 && !hit.is_some_and(|hit| self.is_within(hit, boundary))
             {
@@ -904,10 +931,6 @@ impl UiTree {
                     self.trace_decision(RoutingReason::OverlayBoundary, Some(boundary), None);
                 }
                 return InputResponse::routed(None, true);
-            }
-            if matches!(phase, TrackpadScroll(_, _, ScrollPhase::Started)) {
-                let boundary = self.overlay_wheel_boundary(hit, shield);
-                self.set_wheel_origin(root, id, None, boundary);
             }
         }
         let safe_hover = if matches!(phase, Move(_)) && capture.is_none() {
@@ -1012,21 +1035,20 @@ impl UiTree {
             }
         } else if wheel_event
             && !control_wheel(phase)
-            && gap_anchor.is_none()
             && capture.is_none()
             && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, true)
         {
             self.dismiss_layer(layer, DismissReason::Wheel, source, SeatId::PRIMARY);
             (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
         }
-        if gap_anchor.is_some() {
-            hit = underlay;
-        }
-        let wheel_boundary = if wheel_event && gap_anchor.is_none() {
+        let wheel_boundary = if wheel_event {
             self.overlay_wheel_boundary(hit, shield)
         } else {
             None
         };
+        if smooth && wheel_boundary.is_some() {
+            self.set_wheel_origin(root, id, None, wheel_boundary);
+        }
         let capture = capture.filter(|capture| {
             wheel_boundary.is_none_or(|boundary| self.is_within(capture.target, boundary))
         });
@@ -1044,6 +1066,12 @@ impl UiTree {
             if let Down(button) = phase {
                 self.break_click_sequence_in(root);
                 self.suppress(id, button);
+            }
+            if matches!(phase, Move(_)) && filters.hover != HoverTracking::Preserve {
+                if !track_position {
+                    self.remember_pointer(root, id, point, filters.hit.is_some());
+                }
+                self.hover_at(root, id, point, None);
             }
             return InputResponse::routed(None, true);
         }
@@ -1079,7 +1107,7 @@ impl UiTree {
             let hover = if releases {
                 hit.filter(|_| !touch)
             } else {
-                gap_anchor.or(target)
+                target
             };
             self.hover_at(root, id, point, hover);
         }
@@ -1121,13 +1149,8 @@ impl UiTree {
                     }
                     return InputResponse::routed(Some(intercepted), true);
                 }
-                response.consumed |= self.route_wheel::<TRACE>(
-                    root,
-                    event,
-                    &path[enabled..],
-                    delta,
-                    gap_anchor.is_some(),
-                );
+                response.consumed |=
+                    self.route_wheel::<TRACE>(root, event, &path[enabled..], delta);
             } else if matches!(phase, Down(PointerButton::Primary)) {
                 if TRACE {
                     self.trace_decision(RoutingReason::Ineligible, Some(disabled), None);
@@ -1174,7 +1197,7 @@ impl UiTree {
             return response;
         }
         let viewport = self.interactive_viewport(target);
-        if gap_anchor.is_none() && !self.can_interact_in(root, target, Interaction::Pointer) {
+        if !self.can_interact_in(root, target, Interaction::Pointer) {
             if TRACE {
                 self.trace_decision(RoutingReason::Ineligible, Some(target), None);
             }
@@ -1310,13 +1333,9 @@ impl UiTree {
             );
         }
         response.consumed |= match phase {
-            Wheel(..) | TrackpadScroll(..) => self.route_wheel::<TRACE>(
-                root,
-                event,
-                path,
-                wheel.unwrap_or_default(),
-                gap_anchor.is_some(),
-            ),
+            Wheel(..) | TrackpadScroll(..) => {
+                self.route_wheel::<TRACE>(root, event, path, wheel.unwrap_or_default())
+            }
             Down(PointerButton::Secondary)
                 if path.iter().any(|&node| {
                     self.trigger_context_menu_for_target(node, target, source, Some(point))
@@ -1364,7 +1383,6 @@ impl UiTree {
         event: PointerInput,
         path: &[NodeId],
         mut delta: [f32; 2],
-        corridor_gap: bool,
     ) -> bool {
         let PointerInput {
             id: pointer, phase, ..
@@ -1396,13 +1414,12 @@ impl UiTree {
         if TRACE && let Some(index) = blocked {
             self.trace_decision(RoutingReason::PointerFilter, Some(path[index]), None);
         }
-        let trackpad = matches!(phase, PointerPhase::TrackpadScroll(..));
-        if trackpad && !corridor_gap {
+        if matches!(phase, PointerPhase::TrackpadScroll(..)) {
             return self.route_smooth_wheel::<TRACE>(root, pointer, path, delta) || claims_scroll;
         }
         let mut consumed = false;
         let folded = [delta[1], 0.0];
-        let may_fold = !trackpad && delta[0] == 0.0 && delta[1] != 0.0;
+        let may_fold = delta[0] == 0.0 && delta[1] != 0.0;
         let mut horizontal = None;
         for &hit in path {
             let id = self.wheel_scroll_target(hit);

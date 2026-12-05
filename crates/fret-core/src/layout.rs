@@ -48,6 +48,22 @@ pub struct ArrowLayout {
     pub edge: PlacementSide,
 }
 
+pub(crate) struct AnchorGeometry {
+    pub(crate) bounds: Rect,
+    pub(crate) unclipped_width: f32,
+    pub(crate) rtl: bool,
+}
+
+impl AnchorGeometry {
+    pub(crate) fn new(bounds: Rect, visible: Option<Rect>, rtl: bool) -> Self {
+        Self {
+            bounds: visible.unwrap_or(bounds),
+            unclipped_width: bounds.width,
+            rtl,
+        }
+    }
+}
+
 /// Resolved CSS boxes in surface coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxModel {
@@ -392,14 +408,26 @@ impl UiTree {
                 layer,
                 viewport,
                 [natural.width, natural.height],
+                scratch.direction(root).is_rtl(),
                 |anchor| {
                     if !self.anchor_presents_on(surface, anchor)
                         || unavailable.contains(&scratch.root_of(anchor))
                     {
                         return None;
                     }
-                    Some((
-                        scratch.visual_bounds(self, anchor, &projections)?,
+                    let bounds = scratch.visual_bounds(self, anchor, &projections)?;
+                    let visible = if self.visual_bounds(anchor) == Some(bounds) {
+                        self.bounds(anchor)
+                            .and_then(|bounds| self.visible_anchor_rect(anchor, bounds, viewport))
+                    } else {
+                        // Fresh anchor bounds can still use the retained ancestor clip envelope.
+                        bounds
+                            .intersection(viewport)
+                            .and_then(|bounds| bounds.intersection(self.clip_in_surface(anchor)?))
+                    };
+                    Some(AnchorGeometry::new(
+                        bounds,
+                        visible,
                         scratch.direction(anchor).is_rtl(),
                     ))
                 },

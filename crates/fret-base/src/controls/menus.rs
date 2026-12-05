@@ -4,12 +4,16 @@ use fret_core::{
     ChangeReason, ChangeSource, CommandContext, FocusMode, InputEvent, NodeId, PointerId,
     PseudoState as P, SeatId, UiTree,
     behaviors::{
-        FocusScope, Interaction, Layer, LayerKind, Placement, PlacementSide, PlacementTarget,
+        FocusScope, Interaction, Layer, LayerKind, Placement, PlacementSide, PlacementSize,
+        PlacementTarget,
     },
     input::{
         ControlKeys, EventKind, HitFilter, KeyCode, NavDirection, PointerButton, PointerCapture,
     },
-    semantics::{HasPopup, Orientation, SemanticsActions as A, SemanticsRole as R},
+    layout::LayoutDirection,
+    semantics::{
+        HasPopup, Orientation, SemanticsActions as A, SemanticsFlags as F, SemanticsRole as R,
+    },
 };
 use fret_data::{
     DataStore, SandboxTags, UiValue,
@@ -54,6 +58,8 @@ const POPUP_PARTS: [ControlPartSpec; 4] = [
 const GROUP_PARTS: [ControlPartSpec; 1] = [ControlPartSpec::new(ITEM.0, Count::OneOrMore)];
 const ITEM_STATE: &[&str] = &["data-state", "data-invalid", "data-disabled"];
 const OPEN_STATE: &[&str] = &["data-state", "data-orientation"];
+const PANEL_STATE: &[&str] = &["data-state", "data-orientation", "data-instant"];
+const CLOSE_ON_SELECT: PropSpec = PropSpec::new("close-on-select", PropType::Bool);
 const MENU_KEYS: ControlKeys = ControlKeys::VERTICAL
     .union(ControlKeys::HORIZONTAL)
     .union(ControlKeys::EDGES)
@@ -74,7 +80,7 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
     focus_owner: Some(TRIGGER),
     active_descendant_target: None,
     keyed_parts: &[ITEM],
-    visual_outputs: OPEN_STATE,
+    visual_outputs: PANEL_STATE,
     parked_input_keepalive: false,
     properties: &[
         OPEN.value_properties()[0],
@@ -89,7 +95,7 @@ pub(crate) const MENU: ControlSpec = ControlSpec {
             P::OPEN.union(P::INVALID),
             OPEN_STATE,
         ),
-        project(Some(CONTENT), R::Menu, P::empty(), OPEN_STATE),
+        project(Some(CONTENT), R::Menu, P::empty(), PANEL_STATE),
         project(Some(ITEM), R::MenuItem, P::empty(), ITEM_STATE),
     ],
 };
@@ -129,7 +135,7 @@ pub(crate) const MENU_ITEM: ControlSpec = ControlSpec {
     parts: &[],
     schema_parts: &[],
     ports: &[action_port("select")],
-    properties: &[],
+    properties: &[CLOSE_ON_SELECT],
     projections: &[project(None, R::MenuItem, P::empty(), ITEM_STATE)],
     focus_owner: None,
     active_descendant_target: None,
@@ -143,7 +149,11 @@ pub(crate) const MENU_ITEM_CHECKBOX: ControlSpec = ControlSpec {
     ports: &value_ports(CHECKED),
     parts: &CHECK_PARTS,
     schema_parts: &schema_parts(CHECK_PARTS),
-    properties: &CHECKED.value_properties(),
+    properties: &[
+        CHECKED.value_properties()[0],
+        CHECKED.value_properties()[1],
+        CLOSE_ON_SELECT,
+    ],
     projections: &[
         project(
             None,
@@ -163,6 +173,7 @@ pub(crate) const MENU_ITEM_RADIO: ControlSpec = ControlSpec {
         CHECKED.value_properties()[0],
         CHECKED.value_properties()[1],
         PropSpec::new("group", PropType::Text),
+        CLOSE_ON_SELECT,
     ],
     projections: &[
         project(
@@ -206,6 +217,9 @@ struct MenuOpening {
     target: NodeId,
     point: Option<[f32; 2]>,
     context: Option<Arc<CommandContext>>,
+    focus: MenuInitialFocus,
+    instant: bool,
+    hovered: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -230,8 +244,11 @@ pub(crate) struct Menus {
     presentation: u64,
     closing: bool,
     opening: Option<MenuOpening>,
-    first_from_end: bool,
+    close_on_select: Option<bool>,
+    selected_close: Option<(EditKey, bool, MenuSelection)>,
+    active_child: Option<ControlId>,
     hover: Option<MenuHover>,
+    hover_leave: Option<MenuLeave>,
     context_hold: Option<ContextHold>,
     parent: Option<ControlId>,
     children: SmallVec<[ControlId; 4]>,
@@ -239,6 +256,7 @@ pub(crate) struct Menus {
     pending_open: Option<PendingMenuOpen>,
     context_anchor: Option<Option<NodeId>>,
     context_point: Option<[f32; 2]>,
+    context_authored_focus: bool,
     select_args: FxHashMap<NodeId, UiValue>,
     focus_order: SmallVec<[NodeId; 12]>,
     composite_trigger: bool,
@@ -263,8 +281,11 @@ impl Menus {
             presentation: 0,
             closing: false,
             opening: None,
-            first_from_end: false,
+            close_on_select: None,
+            selected_close: None,
+            active_child: None,
             hover: None,
+            hover_leave: None,
             context_hold: None,
             parent: None,
             children: SmallVec::new(),
@@ -272,6 +293,7 @@ impl Menus {
             pending_open: None,
             context_anchor: None,
             context_point: None,
+            context_authored_focus: false,
             select_args: FxHashMap::default(),
             focus_order: SmallVec::new(),
             composite_trigger: false,
@@ -290,6 +312,7 @@ impl Menus {
         if self.kind == ControlKind::ContextMenu {
             self.context_point = prop("placement-point").as_vec2();
         }
+        self.close_on_select = prop("close-on-select").as_bool();
         self.group = prop(if self.popup() { "menu-group" } else { "group" })
             .as_str()
             .map(SmolStr::new)
@@ -308,8 +331,10 @@ impl Menus {
         tree: &UiTree,
         root: NodeId,
         value: Option<UiValue>,
+        authored_focus: bool,
     ) {
         if self.kind == ControlKind::ContextMenu {
+            self.context_authored_focus = authored_focus;
             self.context_anchor = value.as_ref().and_then(UiValue::as_str).map(|name| {
                 let key = name.strip_prefix('#')?;
                 tree.find_by_key(root, key)
@@ -431,7 +456,7 @@ impl Menus {
         } else if self.kind == ControlKind::ContextMenu && control.part(TRIGGER).is_none() {
             root.semantics
                 .actions
-                .set(A::SHOW_CONTEXT_MENU, control.writable());
+                .set(A::SHOW_CONTEXT_MENU, control.writable() && !control.secret);
         } else if self.kind == ControlKind::RadialMenu {
             root.semantics.active_descendant = self.radial_target(
                 tree,
@@ -466,46 +491,79 @@ impl Menus {
             entry.pseudo.set(P::OPEN, self.open.presented);
             entry.semantics.controls.extend(control.part(CONTENT));
             entry.semantics.has_popup = Some(HasPopup::Menu);
-            if control.writable() && !disabled(tree, trigger) {
-                entry.semantics.actions = A::ACTIVATE;
-                entry
-                    .semantics
-                    .actions
-                    .set(A::SHOW_CONTEXT_MENU, self.kind == ControlKind::ContextMenu);
-            }
-            entry.semantics.focus_when_disabled = self.composite_trigger;
-            activation(
-                tree,
-                trigger,
-                if self.composite_trigger && !self.focus_order.contains(&trigger) {
-                    FocusMode::Click
-                } else {
-                    FocusMode::All
-                },
-                BAR_KEYS | Typeahead::KEYS,
-            );
-            let spec = if self.composite_trigger {
-                &COMPOSITE_TRIGGER
+            if self.kind == ControlKind::ContextMenu {
+                let role = tree
+                    .authored_semantics(trigger)
+                    .map_or(R::Auto, |node| node.role);
+                entry.semantics.actions.set(
+                    A::SHOW_CONTEXT_MENU,
+                    control.writable() && !control.secret && !disabled(tree, trigger),
+                );
+                if control
+                    .parts
+                    .iter()
+                    .any(|part| part.node == trigger && part.owner.part == TRIGGER)
+                    && !tree.has_control_semantic_action(trigger, A::ACTIVATE)
+                {
+                    let authored_focus = self.context_authored_focus
+                        || tree.style(trigger).is_some_and(|style| {
+                            style.focus_mode != FocusMode::None || style.tab_index.is_some()
+                        });
+                    tree.set_control_focus_mode(
+                        trigger,
+                        (!authored_focus && tree.children(trigger).is_empty())
+                            .then_some(FocusMode::All),
+                    );
+                }
+                let rules = [project(
+                    Some(TRIGGER),
+                    role,
+                    P::OPEN.union(P::INVALID),
+                    OPEN_STATE,
+                )];
+                projector.project_rules(tree, trigger, &rules, Some(TRIGGER), entry);
             } else {
-                control.spec
-            };
-            projector.project(tree, spec, trigger, Some(TRIGGER), entry);
+                if control.writable() && !control.secret && !disabled(tree, trigger) {
+                    entry.semantics.actions = A::ACTIVATE;
+                }
+                entry.semantics.focus_when_disabled = self.composite_trigger;
+                activation(
+                    tree,
+                    trigger,
+                    if self.composite_trigger && !self.focus_order.contains(&trigger) {
+                        FocusMode::Click
+                    } else {
+                        FocusMode::All
+                    },
+                    BAR_KEYS | Typeahead::KEYS,
+                );
+                let spec = if self.composite_trigger {
+                    &COMPOSITE_TRIGGER
+                } else {
+                    control.spec
+                };
+                projector.project(tree, spec, trigger, Some(TRIGGER), entry);
+            }
         }
         if let Some(content) = control.part(CONTENT) {
-            projector.project(
-                tree,
-                control.spec,
-                content,
-                Some(CONTENT),
-                Projection {
-                    state: Some(if self.open.presented {
-                        "open"
-                    } else {
-                        "closed"
-                    }),
-                    ..Default::default()
-                },
-            );
+            let mut panel = Projection {
+                state: Some(if self.open.presented {
+                    "open"
+                } else {
+                    "closed"
+                }),
+                ..Default::default()
+            };
+            if tree.authored_semantics(content).is_none_or(|authored| {
+                authored.label.as_deref().is_none_or(str::is_empty)
+                    && authored.labelled_by_targets().next().is_none()
+            }) {
+                panel.semantics.labelled_by = control.part(TRIGGER);
+            }
+            if self.open.presented && self.opening.as_ref().is_some_and(|opening| opening.instant) {
+                panel.attr("data-instant", "group");
+            }
+            projector.project(tree, control.spec, content, Some(CONTENT), panel);
         }
     }
 }
@@ -559,7 +617,6 @@ impl BaseRuntime {
     }
 
     pub(super) fn sync_menus(&mut self, tree: &mut UiTree, id: ControlId) {
-        self.sync_menu_radio(tree, id, false);
         let control = &self.controls[id];
         if !matches!(control.behavior, Behavior::Menus(_)) {
             return;
@@ -596,7 +653,10 @@ impl BaseRuntime {
             return;
         };
         let accepted_open = control.accepted == UiValue::Bool(true);
-        let should_open = !menu.detached && (menu.closing || accepted_open);
+        let sibling_busy = owner
+            .and_then(|owner| self.active_menu_child(tree, owner))
+            .is_some_and(|active| active != id);
+        let should_open = !menu.detached && !sibling_busy && (menu.closing || accepted_open);
         let previous_parent = menu.parent;
         let previous_trigger = menu.trigger;
         let retiring = menu.popup()
@@ -646,6 +706,27 @@ impl BaseRuntime {
                     .and_then(|trigger| tree.context_menu_point(surface, trigger))
             });
         let seat = opening.map_or(SeatId::PRIMARY, |entry| entry.seat);
+        let focus = opening.map_or(MenuInitialFocus::FirstEnabled, |entry| entry.focus);
+        let occlude = parent.map_or(control.writable() && !control.secret, |parent| {
+            tree.surface_layers(surface)
+                .any(|layer| layer.root == parent && layer.occlude)
+        });
+        let direction_source = opening
+            .map(|entry| entry.target)
+            .or(trigger)
+            .or(anchor)
+            .unwrap_or(root);
+        let rtl = rtl(tree, direction_source);
+        if should_open && let Some(content) = content {
+            let direction = if rtl {
+                LayoutDirection::Rtl
+            } else {
+                LayoutDirection::Ltr
+            };
+            if let Ok(mut node) = tree.node_mut(content) {
+                let _ = node.edit_style(|style| style.direction = direction);
+            }
+        }
         let held: SmallVec<[_; 1]> = self
             .menu_bar_presses
             .iter()
@@ -668,6 +749,9 @@ impl BaseRuntime {
         menu.trigger = trigger;
         if !accepted_open {
             menu.detached = false;
+        } else if sibling_busy {
+            // An external open value cannot preempt a sibling's pending receipt or presentation.
+            menu.detached = true;
         }
         if menu.popup() {
             menu.composite_trigger = owner.is_some();
@@ -707,6 +791,7 @@ impl BaseRuntime {
                 }
                 menu.typeahead.clear();
                 menu.hover = None;
+                menu.hover_leave = None;
                 self.timed.remove(&id);
             } else if !was_open {
                 menu.open.set_requested_open(true);
@@ -718,26 +803,26 @@ impl BaseRuntime {
                 if available
                     && parent.is_none_or(|parent| tree.layer_surface(parent) == Some(surface))
                 {
-                    let first = if menu.first_from_end {
-                        items.last()
-                    } else {
-                        items.first()
-                    }
-                    .copied();
-                    menu.first_from_end = false;
                     let layer = Layer::new(content, LayerKind::Menu).with(|layer| {
                         layer.anchor = anchor;
                         layer.parent_layer = parent;
+                        layer.occlude = occlude;
+                        layer.prefer_anchor_focus_on_close = parent.is_some();
                         layer.managed_dismissal = true;
                         layer.safe_corridor = parent.is_some();
                         layer.hide_when_detached = anchor.is_some();
-                        layer.dismiss_on_escape = true;
-                        layer.dismiss_on_backdrop = true;
-                        layer.initial_focus = first;
+                        layer.dismiss_on_escape = occlude;
+                        layer.dismiss_on_backdrop = occlude;
+                        layer.dismiss_on_blur = occlude;
+                        layer.placement_size = if parent.is_some() {
+                            PlacementSize::FIT_AVAILABLE_CROSS
+                        } else {
+                            PlacementSize::FIT_AVAILABLE_MAIN
+                        };
                         layer.placement =
                             (anchor.is_some() || point.is_some()).then(|| Placement {
                                 side: if parent.is_some() {
-                                    if rtl(tree, root) {
+                                    if rtl {
                                         PlacementSide::Left
                                     } else {
                                         PlacementSide::Right
@@ -756,35 +841,41 @@ impl BaseRuntime {
                     if menu.open.presented {
                         menu.presentation = menu.presentation.wrapping_add(1);
                     }
-                    if menu.open.presented
-                        && let Some(first) = first
-                        && !tree.set_focus_for_seat(surface, seat, first)
-                    {
-                        for &item in &items {
-                            if tree.set_focus_for_seat(surface, seat, item) {
-                                break;
-                            }
-                        }
+                    if menu.open.presented && occlude {
+                        focus.apply(tree, surface, seat, &items);
                     }
                 }
             } else {
                 menu.open.set_requested_open(true);
                 menu.open.set_presented(true);
-                if menu.kind == ControlKind::ContextMenu {
+                {
                     let layer = tree
                         .surface_layers(surface)
                         .find(|layer| layer.root == content);
                     if let Some(mut layer) = layer {
-                        layer.anchor = anchor;
-                        layer.placement_target = point.map(PlacementTarget::Point);
-                        layer.placement = (anchor.is_some() || point.is_some())
-                            .then_some(layer.placement.unwrap_or_default());
+                        if menu.kind == ControlKind::ContextMenu {
+                            layer.anchor = anchor;
+                            layer.placement_target = point.map(PlacementTarget::Point);
+                            layer.placement = (anchor.is_some() || point.is_some())
+                                .then_some(layer.placement.unwrap_or_default());
+                        }
+                        layer.occlude = occlude;
+                        layer.dismiss_on_escape = occlude;
+                        layer.dismiss_on_backdrop = occlude;
+                        layer.dismiss_on_blur = occlude;
                         let _ = tree.update_open_layer(surface, layer);
                     }
                 }
             }
         }
-        if menu.open.presented && anchor.is_some() {
+        let presented = menu.open.presented;
+        if presented
+            && let Some(owner) = owner
+            && let Behavior::Menus(parent) = &mut self.controls[owner].behavior
+        {
+            parent.active_child = Some(id);
+        }
+        if presented && anchor.is_some() {
             self.anchored_overlays.insert(id);
         } else {
             self.anchored_overlays.remove(&id);
@@ -881,6 +972,9 @@ impl BaseRuntime {
             && let Behavior::Menus(menu) = &mut parent.behavior
         {
             menu.children.retain(|child| *child != id);
+            if menu.active_child == Some(id) {
+                menu.active_child = None;
+            }
         }
     }
 
@@ -968,12 +1062,19 @@ impl BaseRuntime {
         target: NodeId,
         seat: SeatId,
         source: ChangeSource,
+        enter: bool,
     ) -> Option<EditKey> {
         let control = self.controls.get(id)?;
         let Behavior::Menus(menu) = &control.behavior else {
             return None;
         };
+        if menu.kind == ControlKind::ContextMenu && control.part(TRIGGER) == Some(target) {
+            return None;
+        }
         if menu.popup() && control.part(TRIGGER) == Some(target) {
+            if !control.writable() || control.secret {
+                return None;
+            }
             if menu.open.presented {
                 return self.close_menu(
                     tree,
@@ -1001,23 +1102,65 @@ impl BaseRuntime {
                     open: true,
                     completion: None,
                     hover: None,
+                    focus: MenuInitialFocus::FirstEnabled,
+                    instant: false,
                 },
             );
         }
         if menu.checkable() {
             let checked =
                 menu.kind == ControlKind::MenuItemRadio || control.accepted != UiValue::Bool(true);
-            return self.handle(
+            if !control.writable()
+                || control.port.is_secret(store)
+                || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
+            {
+                return None;
+            }
+            let selection = menu
+                .close_on_select
+                .unwrap_or(enter)
+                .then(|| {
+                    let menu = self.enclosing_menu(tree, control.root)?;
+                    let id = self.top_menu(tree, menu)?;
+                    let Behavior::Menus(popup) = &self.controls[id].behavior else {
+                        return None;
+                    };
+                    Some(MenuSelection {
+                        id,
+                        presentation: popup.presentation,
+                        surface,
+                        seat,
+                        source,
+                    })
+                })
+                .flatten();
+            if checked
+                && menu.kind == ControlKind::MenuItemRadio
+                && control.accepted == UiValue::Bool(true)
+            {
+                return self.close_menu_selection(tree, store, selection);
+            }
+            let key = self.begin_edit(
                 tree,
-                store,
-                surface,
-                ControlInput {
+                id,
+                crate::EditOrigin {
                     target,
+                    surface,
                     seat,
                     source,
-                    event: ControlEvent::Commit(UiValue::Bool(checked)),
                 },
-            );
+                ChangeReason::Programmatic,
+            )?;
+            let control = &mut self.controls[id];
+            if let Behavior::Menus(menu) = &mut control.behavior {
+                menu.selected_close = selection.map(|selection| (key, checked, selection));
+            }
+            control.draft.as_mut()?.set_absolute(UiValue::Bool(checked));
+            let submitted = self.submit(tree, store, id);
+            if submitted.is_none() {
+                self.finish_menu_write(tree, key, false);
+            }
+            return submitted;
         }
         if menu.kind == ControlKind::RadialMenu {
             let sector = if target == control.root {
@@ -1075,11 +1218,21 @@ impl BaseRuntime {
         } else {
             self.enclosing_menu(tree, control.root)
         };
-        let close = self.close_menu_chain(tree, store, popup, surface, seat, source);
+        let close = menu
+            .close_on_select
+            .unwrap_or(true)
+            .then(|| self.close_menu_chain(tree, store, popup, surface, seat, source))
+            .flatten();
         result.or(close)
     }
 
-    fn sync_menu_radio(&mut self, tree: &mut UiTree, id: ControlId, activated: bool) {
+    pub(super) fn sync_menu_radio(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        activated: bool,
+    ) {
         let control = &self.controls[id];
         let Behavior::Menus(menu) = &control.behavior else {
             return;
@@ -1163,6 +1316,20 @@ impl BaseRuntime {
                 }
             }
             let control = &self.controls[member];
+            if value == UiValue::Bool(false) && !control.port.is_secret(store) {
+                match control
+                    .port
+                    .write_route(store, self.transactional_row_source)
+                {
+                    Some(crate::port::WriteRoute::LocalPath(path)) => {
+                        let _ = store.commit_local_value(path, value.clone());
+                    }
+                    Some(crate::port::WriteRoute::HostPath(path)) => {
+                        let _ = store.set(path, value.clone());
+                    }
+                    _ => {}
+                }
+            }
             if control.accepted != value {
                 self.publish_value(member, value, control.revision(), control.change_source());
                 if let Some(projector) = &self.projector {
@@ -1208,20 +1375,27 @@ impl BaseRuntime {
     pub(super) fn menu_value_accepted(
         &mut self,
         tree: &mut UiTree,
+        store: &mut DataStore,
         key: EditKey,
-        _source: ChangeSource,
     ) {
         let id = key.control;
         let pending = match &mut self.controls[id].behavior {
-            Behavior::Menus(menu) => menu
-                .pending_open
-                .take_if(|pending| pending.key == key)
-                .zip(menu.opening.as_ref().map(|opening| opening.surface)),
+            Behavior::Menus(menu) => menu.pending_open.take_if(|pending| pending.key == key).zip(
+                menu.opening
+                    .as_ref()
+                    .map(|opening| (opening.surface, opening.target)),
+            ),
             _ => None,
         };
-        if let Some((pending, surface)) = pending {
-            if pending
-                .parent
+        if let Some((pending, (surface, target))) = pending {
+            if !self.menu_trigger_enabled(tree, id, target)
+                || pending.owner.is_some_and(|(owner, identity)| {
+                    let Some(group) = self.controls.get(owner) else { return true; };
+                    tree.semantics_id(group.root) != identity
+                        || self.enclosing_menu(tree, self.controls[id].root) != Some(owner)
+                        || !matches!(&group.behavior, Behavior::Menus(menu) if menu.active_child == Some(id))
+                })
+                || pending.parent
                 .is_some_and(|parent| !self.valid_menu_parent(tree, surface, parent))
                 || pending.hover.is_some_and(|hover| {
                     !self.valid_menu_hover(tree, hover)
@@ -1245,7 +1419,39 @@ impl BaseRuntime {
                 menu.detached = false;
             }
         }
-        self.sync_menu_radio(tree, id, true);
+        self.sync_menu_radio(tree, store, id, true);
+        let checked = self.controls[id].accepted.as_bool();
+        let selection = match &mut self.controls[id].behavior {
+            Behavior::Menus(menu) => menu
+                .selected_close
+                .take_if(|(pending, _, _)| *pending == key)
+                .and_then(|(_, expected, selection)| {
+                    (checked == Some(expected)).then_some(selection)
+                }),
+            _ => None,
+        };
+        self.close_menu_selection(tree, store, selection);
+    }
+
+    fn close_menu_selection(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        selection: Option<MenuSelection>,
+    ) -> Option<EditKey> {
+        let selection = selection?;
+        if !matches!(&self.controls.get(selection.id)?.behavior, Behavior::Menus(menu) if menu.presentation == selection.presentation)
+        {
+            return None;
+        }
+        self.close_menu_chain(
+            tree,
+            store,
+            Some(selection.id),
+            selection.surface,
+            selection.seat,
+            selection.source,
+        )
     }
 
     fn close_menu_chain(
@@ -1288,8 +1494,8 @@ impl BaseRuntime {
         id: ControlId,
         mut close: MenuClose,
     ) -> Option<EditKey> {
-        let root = self.open_menu_content(tree, id)?;
-        let mut branch = SmallVec::<[NodeId; 4]>::from_slice(&[root]);
+        let branch_root = self.open_menu_content(tree, id)?;
+        let mut branch = SmallVec::<[NodeId; 4]>::from_slice(&[branch_root]);
         for layer in tree.surface_layers(close.surface) {
             if layer.kind == LayerKind::Menu
                 && layer
@@ -1306,7 +1512,7 @@ impl BaseRuntime {
             let Behavior::Menus(menu) = &control.behavior else {
                 return None;
             };
-            if menu.closing || !control.writable() || control.port.is_secret(store) {
+            if menu.closing {
                 return None;
             }
             close.steps.push(MenuLayer {
@@ -1357,23 +1563,84 @@ impl BaseRuntime {
         }
         let Some(step) = close.steps.get(close.settled).copied() else {
             let focus_revision = tree.focus_revision_for_seat(close.seat);
+            let mut handoff = None;
+            let instant = if let Some(MenuAfter::Switch {
+                target: Some(target),
+                pointer,
+            }) = &close.after
+            {
+                if let (MenuSwitchScope::Bar(bar), Some(pointer), Some(previous)) =
+                    (target.scope, *pointer, close.steps.last())
+                {
+                    let gesture = (close.surface, pointer);
+                    if self.menu_bar_presses.get(&gesture).is_some_and(|press| {
+                        press.bar == Some(bar)
+                            && press.menu == previous.id
+                            && press.armed
+                            && tree
+                                .pointer_capture(pointer)
+                                .is_some_and(|capture| capture.target == press.capture)
+                    }) {
+                        handoff = self
+                            .menu_bar_presses
+                            .remove(&gesture)
+                            .map(|press| (pointer, press));
+                    }
+                }
+                true
+            } else {
+                false
+            };
             for step in &close.steps {
-                if let Behavior::Menus(menu) = &mut self.controls[step.id].behavior {
+                let control = &mut self.controls[step.id];
+                let can_close = control.writable() && !control.port.is_secret(store);
+                if let Behavior::Menus(menu) = &mut control.behavior {
                     menu.closing = false;
+                    menu.detached |= !can_close;
+                }
+                if close.reason == ChangeReason::Escape {
+                    tree.prefer_layer_invoker_focus_on_close(step.root);
                 }
             }
             if let Some(attempt) = close.dismiss {
                 let _ = tree.resolve_dismiss_attempt(attempt, true);
             }
             for step in close.steps {
+                if instant {
+                    let _ = tree.close_layer(step.root);
+                    // This is an accepted controller close, not external anchor detachment.
+                    self.anchored_overlays.remove(&step.id);
+                }
                 self.project(tree, step.id);
             }
             match close.after {
                 Some(MenuAfter::Switch {
                     target: Some(target),
                     ..
-                }) => self.perform_menu_switch(tree, store, target, true),
-                Some(MenuAfter::FocusHovered(hover)) if self.valid_sibling_hover(tree, hover) => {
+                }) => {
+                    if let Some((pointer, mut press)) = handoff
+                        && tree.semantics_id(target.trigger) == target.trigger_identity
+                        && let Some(owner) = self.part_owner(target.trigger)
+                        && self.menu_trigger_enabled(tree, owner.control, target.trigger)
+                        && tree.capture_pointer(PointerCapture {
+                            id: pointer,
+                            target: target.trigger,
+                            button: PointerButton::Primary,
+                            pointer_lock: false,
+                            cancel_on_escape: true,
+                        })
+                    {
+                        press.menu = owner.control;
+                        press.trigger = target.trigger;
+                        press.identity = target.trigger_identity;
+                        press.capture = target.trigger;
+                        press.panel = None;
+                        self.menu_bar_presses
+                            .insert((close.surface, pointer), press);
+                    }
+                    self.perform_menu_switch(tree, store, target, true);
+                }
+                Some(MenuAfter::FocusHovered(hover)) if self.valid_menu_hover(tree, hover) => {
                     let _ = tree.set_focus_for_seat(close.surface, close.seat, hover.target);
                 }
                 Some(MenuAfter::Reposition {
@@ -1405,24 +1672,18 @@ impl BaseRuntime {
                         Some(point),
                     );
                 }
-                Some(MenuAfter::Tab {
-                    trigger,
-                    backwards,
-                    focus_revision: requested,
-                }) if focus_revision == requested
-                    && tree.window_has_focus(close.surface)
-                    && trigger.is_none_or(|(trigger, identity)| {
-                        tree.semantics_id(trigger) == identity
-                            && tree.set_focus_for_seat(close.surface, close.seat, trigger)
-                    }) =>
-                {
-                    let _ = tree.tab_focus(close.surface, backwards);
+                Some(MenuAfter::Tab(tab)) => {
+                    self.continue_menu_tab(tree, close.surface, close.seat, tab, focus_revision)
                 }
                 _ => {}
             }
             return None;
         };
-        if self.controls[step.id].accepted == UiValue::Bool(false) {
+        let control = &self.controls[step.id];
+        if control.accepted == UiValue::Bool(false)
+            || !control.writable()
+            || control.port.is_secret(store)
+        {
             close.settled += 1;
             return self.continue_menu_close(tree, store, close);
         }
@@ -1439,6 +1700,8 @@ impl BaseRuntime {
                 open: false,
                 completion: Some(close),
                 hover: None,
+                focus: MenuInitialFocus::None,
+                instant: false,
             },
         )
     }
@@ -1447,6 +1710,18 @@ impl BaseRuntime {
         if let Some(attempt) = close.dismiss {
             let _ = tree.resolve_dismiss_attempt(attempt, false);
         }
+        let detached_tab = match close.after {
+            Some(MenuAfter::Tab(tab))
+                if close
+                    .steps
+                    .last()
+                    .is_some_and(|step| tree.layer_surface(step.root).is_none())
+                    && tab.live_trigger(tree).is_none() =>
+            {
+                Some(tab)
+            }
+            _ => None,
+        };
         for step in close.steps {
             if let Some(control) = self.controls.get_mut(step.id)
                 && let Behavior::Menus(menu) = &mut control.behavior
@@ -1455,6 +1730,43 @@ impl BaseRuntime {
                 menu.closing = false;
                 self.project(tree, step.id);
             }
+        }
+        if let Some(tab) = detached_tab {
+            self.continue_menu_tab(
+                tree,
+                close.surface,
+                close.seat,
+                tab,
+                tree.focus_revision_for_seat(close.seat),
+            );
+        }
+    }
+
+    fn continue_menu_tab(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        tab: MenuTab,
+        revision: u64,
+    ) {
+        let trigger = tab.live_trigger(tree);
+        if !tree.window_has_focus(surface)
+            || revision != tab.focus_revision
+                && (trigger.is_some()
+                    || tree.focus_intent_revision_for_seat(seat) != tab.intent_revision)
+        {
+            return;
+        }
+        self.settle_logical_focus(tree);
+        let anchor = trigger.or_else(|| {
+            tab.bar
+                .and_then(|bar| self.controls.get(bar).map(|control| control.root))
+        });
+        if let Some(anchor) = anchor {
+            let _ = tree.tab_focus_from(surface, anchor, tab.backwards);
+        } else {
+            let _ = tree.tab_focus(surface, tab.backwards);
         }
     }
 
@@ -1466,16 +1778,15 @@ impl BaseRuntime {
         mut intent: MenuIntent,
     ) -> Option<EditKey> {
         let control = self.controls.get(id)?;
-        let parent = intent
+        let owner = intent
             .open
-            .then(|| self.menu_parent_generation(tree, id))
+            .then(|| self.enclosing_menu(tree, control.root))
             .flatten();
+        let parent = owner.and_then(|_| self.menu_parent_generation(tree, id));
         if intent.open
-            && self
-                .enclosing_menu(tree, control.root)
-                .is_some_and(|owner| {
-                    self.controls[owner].spec.kind != ControlKind::MenuBar && parent.is_none()
-                })
+            && owner.is_some_and(|owner| {
+                self.controls[owner].spec.kind != ControlKind::MenuBar && parent.is_none()
+            })
         {
             return None;
         }
@@ -1487,7 +1798,7 @@ impl BaseRuntime {
         }
         if !control.writable()
             || control.port.is_secret(store)
-            || intent.open && tree.pseudo_state(control.root).contains(P::DISABLED)
+            || intent.open && !self.menu_trigger_enabled(tree, id, intent.target)
         {
             if let Some(close) = intent.completion.take() {
                 self.abort_menu_close(tree, close);
@@ -1520,6 +1831,13 @@ impl BaseRuntime {
             }
             return None;
         };
+        let owner = owner.map(|owner| {
+            let group = &mut self.controls[owner];
+            if let Behavior::Menus(menu) = &mut group.behavior {
+                menu.active_child = Some(id);
+            }
+            (owner, tree.semantics_id(group.root))
+        });
         let control = &mut self.controls[id];
         let Behavior::Menus(menu) = &mut control.behavior else {
             return None;
@@ -1528,6 +1846,7 @@ impl BaseRuntime {
             menu.pending_open = Some(PendingMenuOpen {
                 key,
                 parent,
+                owner,
                 hover: intent.hover,
             });
             menu.opening = Some(MenuOpening {
@@ -1538,6 +1857,9 @@ impl BaseRuntime {
                 context: tree
                     .capture_command_context(intent.surface, intent.seat, Some(intent.target))
                     .map(Arc::new),
+                focus: intent.focus,
+                instant: intent.instant,
+                hovered: intent.hover.is_some(),
             });
         }
         menu.completion = intent.completion.map(|completion| (key, completion));
@@ -1559,14 +1881,22 @@ impl BaseRuntime {
         id: ControlId,
         intent: MenuIntent,
     ) -> Option<EditKey> {
-        if let Some(parent) = self.enclosing_menu(tree, self.controls[id].root) {
+        if !self.controls[id].writable()
+            || self.controls[id].port.is_secret(store)
+            || !self.menu_trigger_enabled(tree, id, intent.target)
+        {
+            return None;
+        }
+        if let Some(parent) = self.enclosing_menu(tree, self.controls[id].root)
+            && let Some(previous) = self
+                .active_menu_child(tree, parent)
+                .filter(|&previous| previous != id)
+        {
             let is_bar = self.controls[parent].spec.kind == ControlKind::MenuBar;
-            let sibling = if is_bar {
-                self.bar_popup(tree, parent)
+            if self.open_menu_content(tree, previous).is_none() {
+                self.cancel(tree, previous, true);
+                self.project(tree, previous);
             } else {
-                self.open_child_menu(tree, intent.surface, parent)
-            };
-            if let Some(previous) = sibling.filter(|&previous| previous != id) {
                 let scope = if is_bar {
                     MenuSwitchScope::Bar(parent)
                 } else {
@@ -1584,12 +1914,36 @@ impl BaseRuntime {
                         seat: intent.seat,
                         source: intent.source,
                         hover: intent.hover,
+                        focus: intent.focus,
+                        point: intent.point,
                     },
                     intent.hover.map(|hover| hover.pointer),
                 );
             }
         }
         self.write_menu(tree, store, id, intent)
+    }
+
+    fn active_menu_child(&self, tree: &UiTree, owner: ControlId) -> Option<ControlId> {
+        let Behavior::Menus(parent) = &self.controls.get(owner)?.behavior else {
+            return None;
+        };
+        let id = parent.active_child?;
+        let child = self.controls.get(id)?;
+        (self.enclosing_menu(tree, child.root) == Some(owner)
+            && (self.open_menu_content(tree, id).is_some()
+                || matches!(&child.behavior, Behavior::Menus(menu) if menu.pending_open.is_some())))
+        .then_some(id)
+    }
+
+    fn menu_trigger_enabled(&self, tree: &UiTree, id: ControlId, target: NodeId) -> bool {
+        let control = &self.controls[id];
+        [Some(control.root), control.part(TRIGGER), Some(target)]
+            .into_iter()
+            .flatten()
+            .all(|node| {
+                tree.kind(node).is_some() && !tree.semantic_flags(node).contains(F::DISABLED)
+            })
     }
 
     fn open_child_menu(
@@ -1695,6 +2049,8 @@ impl BaseRuntime {
         let Behavior::Menus(menu) = &mut self.controls.get_mut(key.control)?.behavior else {
             return None;
         };
+        menu.selected_close
+            .take_if(|(pending, _, _)| *pending == key);
         if menu
             .pending_open
             .as_ref()
@@ -1728,6 +2084,32 @@ impl BaseRuntime {
         event: &InputEvent,
         filter: Option<&HitFilter<'_>>,
     ) {
+        if let InputEvent::PointerMove { id, point, .. } = *event
+            && let Some(press) = self.menu_bar_presses.get_mut(&(surface, id))
+        {
+            press.armed |= press.moved(point);
+        }
+        if matches!(
+            event,
+            InputEvent::Wheel { .. } | InputEvent::TrackpadScroll { .. }
+        ) && self
+            .menu_pointer_focus
+            .is_some_and(|focus| focus.surface == surface)
+        {
+            if filter.is_some() {
+                tree.reconcile_pointer_hover_with_hit_filter(surface, filter);
+            }
+            self.reconcile_menu_pointer_focus(tree);
+        }
+        if matches!(
+            event,
+            InputEvent::KeyDown { .. } | InputEvent::Navigate { .. } | InputEvent::TextCommit(_)
+        ) && self
+            .menu_pointer_focus
+            .is_some_and(|focus| focus.surface == surface)
+        {
+            self.menu_pointer_focus = None;
+        }
         let invalid: SmallVec<[_; 4]> = self
             .active_edits
             .iter()
@@ -1748,10 +2130,10 @@ impl BaseRuntime {
                     InputEvent::PointerLeave { id }
                     | InputEvent::PointerCancel { id }
                     | InputEvent::PointerDown { id, .. } => id == hover.pointer,
-                    InputEvent::PointerMove { id, point, .. } if id == hover.pointer => {
+                    InputEvent::PointerMove { id, .. } if id == hover.pointer => {
                         !self.valid_menu_hover(tree, hover)
                             || tree
-                                .hit_test_with(surface, point, filter)
+                                .pointer_hit_in(surface, id)
                                 .and_then(|hit| self.current_menu_item(tree, hit))
                                 != Some((hover.parent.id, hover.target))
                     }
@@ -1768,8 +2150,12 @@ impl BaseRuntime {
             && (tree.pointer_capture(id).is_none()
                 || self.menu_bar_press(tree, surface, id).is_some())
         {
-            let hit = tree.hit_test_with(surface, point, filter);
-            self.update_menu_hover(tree, surface, id, hit, Some(point));
+            let hit = if tree.pointer_capture(id).is_none() {
+                tree.pointer_hit_in(surface, id)
+            } else {
+                tree.hit_test_with(surface, point, filter)
+            };
+            self.update_menu_hover(tree, surface, id, hit);
         } else if matches!(
             event,
             InputEvent::PointerMove { .. }
@@ -1779,6 +2165,11 @@ impl BaseRuntime {
                 | InputEvent::WindowFocus(false)
         ) {
             self.cancel_menu_hover(surface, event.pointer_id());
+            if let InputEvent::PointerLeave { id } = *event
+                && tree.pointer_hover_eligible(id)
+            {
+                self.update_menu_hover(tree, surface, id, None);
+            }
         }
         let (pointer, point) = match *event {
             InputEvent::PointerMove { id, point, .. }
@@ -1859,7 +2250,7 @@ impl BaseRuntime {
                 })
             {
                 menu.hover = None;
-                return false;
+                return menu.hover_leave.is_some();
             }
             true
         });
@@ -1892,8 +2283,10 @@ impl BaseRuntime {
         surface: NodeId,
         pointer: PointerId,
         hit: Option<NodeId>,
-        point: Option<[f32; 2]>,
     ) {
+        self.menu_pointer_focus = None;
+        self.schedule_menu_hover_leaves(tree, surface, pointer, hit);
+        let raw_hit = hit;
         let hit = hit.and_then(|hit| self.current_menu_item(tree, hit));
         self.timed.retain(|&id| {
             let Some(control) = self.controls.get_mut(id) else {
@@ -1906,9 +2299,6 @@ impl BaseRuntime {
                     .is_some_and(|hover| hover.surface == surface && hover.pointer == pointer)
             {
                 if hit == menu.hover.as_ref().map(|hover| (id, hover.target)) {
-                    if let Some(hover) = &mut menu.hover {
-                        hover.point = point;
-                    }
                     return true;
                 }
                 menu.hover = None;
@@ -1928,8 +2318,15 @@ impl BaseRuntime {
         if protected {
             return;
         }
-        if child.is_none() || next.is_some() {
-            let _ = tree.set_focus_for_seat(surface, SeatId::PRIMARY, target);
+        if (child.is_none() || next.is_some())
+            && tree.set_focus_for_seat(surface, SeatId::PRIMARY, target)
+        {
+            self.menu_pointer_focus = Some(MenuPointerFocus {
+                surface,
+                pointer,
+                hit: raw_hit,
+                focus_revision: tree.focus_revision_for_seat(SeatId::PRIMARY),
+            });
         }
         if next == child {
             return;
@@ -1947,7 +2344,6 @@ impl BaseRuntime {
         menu.hover = Some(MenuHover {
             surface,
             pointer,
-            point,
             target,
             identity: tree.semantics_id(target),
             parent: MenuLayer {
@@ -1959,6 +2355,80 @@ impl BaseRuntime {
             remaining: SUBMENU_DELAY,
         });
         tree.request_anim_frame(target);
+    }
+
+    fn schedule_menu_hover_leaves(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        pointer: PointerId,
+        hit: Option<NodeId>,
+    ) {
+        let panels: SmallVec<[_; 4]> = tree
+            .surface_layers(surface)
+            .filter(|layer| {
+                layer.kind == LayerKind::Menu
+                    && layer.parent_layer.is_some()
+                    && !tree.pseudo_state(layer.root).contains(P::EXITING)
+            })
+            .filter_map(|layer| {
+                self.part_owner(layer.root)
+                    .map(|owner| (owner.control, layer.root))
+            })
+            .collect();
+        for (id, panel) in panels {
+            let keep_open = self.hit_in_hovered_branch(tree, id, surface, panel, hit);
+            let control = &mut self.controls[id];
+            let Behavior::Menus(menu) = &mut control.behavior else {
+                continue;
+            };
+            if !menu.opening.as_ref().is_some_and(|opening| opening.hovered) || menu.closing {
+                continue;
+            }
+            if keep_open {
+                menu.hover_leave = None;
+            } else if menu.hover_leave.is_none() && self.timed.insert(tree, id, control.root) {
+                menu.hover_leave = Some(MenuLeave {
+                    surface,
+                    pointer,
+                    presentation: menu.presentation,
+                    remaining: SUBMENU_DELAY,
+                });
+                tree.request_anim_frame(panel);
+            }
+        }
+    }
+
+    fn hit_in_hovered_branch(
+        &self,
+        tree: &UiTree,
+        id: ControlId,
+        surface: NodeId,
+        panel: NodeId,
+        hit: Option<NodeId>,
+    ) -> bool {
+        hit.is_some_and(|hit| {
+            let within = |ancestor| {
+                std::iter::successors(Some(hit), |&node| tree.parent(node))
+                    .any(|node| node == ancestor)
+            };
+            if within(panel) || self.controls[id].part(TRIGGER).is_some_and(within) {
+                return true;
+            }
+            let mut root = tree
+                .surface_layers(surface)
+                .rfind(|layer| within(layer.root));
+            while let Some(layer) = root {
+                if layer.root == panel {
+                    return true;
+                }
+                root = layer.parent_layer.and_then(|parent| {
+                    tree.surface_layers(surface)
+                        .find(|layer| layer.root == parent)
+                });
+            }
+            false
+        })
     }
 
     fn submenu_hover_target(
@@ -1987,28 +2457,34 @@ impl BaseRuntime {
             && tree.window_has_focus(hover.surface)
             && tree.pointer_hover_eligible(hover.pointer)
             && tree.pointer_capture(hover.pointer).is_none()
-            && hover.point.map_or_else(
-                || tree.pointer_hovers(hover.pointer, hover.target),
-                |point| {
-                    tree.hit_test(hover.surface, point)
-                        .and_then(|hit| self.current_menu_item(tree, hit))
-                        == Some((hover.parent.id, hover.target))
-                },
-            )
-    }
-
-    fn valid_sibling_hover(&self, tree: &UiTree, hover: MenuHover) -> bool {
-        self.valid_menu_hover(tree, hover)
             && tree
                 .pointer_hit_in(hover.surface, hover.pointer)
                 .and_then(|hit| self.current_menu_item(tree, hit))
                 == Some((hover.parent.id, hover.target))
     }
 
+    pub(super) fn reconcile_menu_pointer_focus(&mut self, tree: &mut UiTree) {
+        let Some(owner) = self.menu_pointer_focus else {
+            return;
+        };
+        if tree.focus_revision_for_seat(SeatId::PRIMARY) != owner.focus_revision
+            || !tree.window_has_focus(owner.surface)
+            || !tree.pointer_hover_eligible(owner.pointer)
+            || tree.pointer_capture(owner.pointer).is_some()
+        {
+            self.menu_pointer_focus = None;
+            return;
+        }
+        let hit = tree.pointer_hit_in(owner.surface, owner.pointer);
+        if hit != owner.hit {
+            self.update_menu_hover(tree, owner.surface, owner.pointer, hit);
+        }
+    }
+
     pub(super) fn advance_menu_corridors(&mut self, tree: &mut UiTree) {
-        while let Some((surface, hit, source)) = tree.take_rested_submenu_hover() {
+        while let Some((surface, hit, source)) = tree.take_rested_submenu_hover_update() {
             if source == ChangeSource::Mouse {
-                self.update_menu_hover(tree, surface, PointerId::Mouse, Some(hit), None);
+                self.update_menu_hover(tree, surface, PointerId::Mouse, hit);
             }
         }
     }
@@ -2054,15 +2530,50 @@ impl BaseRuntime {
                 return;
             }
         }
-        if self.open_menu_content(tree, id).is_none() {
+        let Some(panel) = self.open_menu_content(tree, id) else {
             self.timed.remove(&id);
             return;
+        };
+        if let Behavior::Menus(menu) = &mut self.controls[id].behavior
+            && let Some(mut leave) = menu.hover_leave.take()
+        {
+            leave.remaining = leave.remaining.saturating_sub(elapsed);
+            if leave.presentation == menu.presentation
+                && tree.window_has_focus(leave.surface)
+                && tree.pointer_hover_eligible(leave.pointer)
+                && !self.hit_in_hovered_branch(
+                    tree,
+                    id,
+                    leave.surface,
+                    panel,
+                    tree.pointer_hit_in(leave.surface, leave.pointer),
+                )
+            {
+                if leave.remaining.is_zero() {
+                    self.close_menu(
+                        tree,
+                        store,
+                        id,
+                        MenuClose {
+                            surface: leave.surface,
+                            source: leave.pointer.source(),
+                            reason: ChangeReason::Blur,
+                            ..MenuClose::default()
+                        },
+                    );
+                } else if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
+                    menu.hover_leave = Some(leave);
+                    tree.request_anim_frame(panel);
+                }
+            }
         }
         let Behavior::Menus(menu) = &self.controls[id].behavior else {
             return;
         };
         let Some(mut hover) = menu.hover else {
-            self.timed.remove(&id);
+            if menu.hover_leave.is_none() {
+                self.timed.remove(&id);
+            }
             return;
         };
         let next = self.submenu_hover_target(tree, hover.surface, id, hover.target);
@@ -2071,7 +2582,7 @@ impl BaseRuntime {
             self.valid_menu_hover(tree, hover)
         } else {
             child.is_some_and(|child| self.controls[child].part(TRIGGER) != Some(hover.target))
-                && self.valid_sibling_hover(tree, hover)
+                && self.valid_menu_hover(tree, hover)
         };
         hover.remaining = hover.remaining.saturating_sub(elapsed);
         let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
@@ -2083,7 +2594,9 @@ impl BaseRuntime {
             return;
         }
         menu.hover = None;
-        self.timed.remove(&id);
+        if menu.hover_leave.is_none() {
+            self.timed.remove(&id);
+        }
         if !valid {
             return;
         }
@@ -2105,6 +2618,8 @@ impl BaseRuntime {
                     open: true,
                     completion: None,
                     hover: Some(hover),
+                    focus: MenuInitialFocus::FirstEnabled,
+                    instant: false,
                 },
             );
         } else if let Some(child) = child {
@@ -2148,12 +2663,21 @@ impl BaseRuntime {
             active = parent;
         }
         let previous = self.part_owner(active.root)?.control;
+        if self
+            .menu_bar_presses
+            .get(&(surface, pointer))
+            .is_some_and(|press| press.bar.is_some() && !press.armed)
+        {
+            return None;
+        }
         let hit = tree.menu_bar_hit_test(surface, top.root, point, filter)?;
         let (next, trigger) = self.target(tree, hit)?;
         if previous == next
             || self.controls[next].part(TRIGGER) != Some(trigger)
             || !tree.eligibility(trigger).is_focus_eligible()
+            || !self.menu_trigger_enabled(tree, next, trigger)
             || !self.controls[next].writable()
+            || self.controls[next].secret
         {
             return None;
         }
@@ -2178,6 +2702,8 @@ impl BaseRuntime {
                 seat,
                 source: pointer.source(),
                 hover: None,
+                focus: MenuInitialFocus::FirstEnabled,
+                point: None,
             },
         ))
     }
@@ -2200,7 +2726,34 @@ impl BaseRuntime {
             && self.enclosing_menu(tree, previous.root).is_none()
     }
 
+    fn cancel_blurred_menu_intents(&mut self, tree: &mut UiTree, surface: NodeId) {
+        let pending: SmallVec<[_; 4]> = self.active_edits.iter().copied().filter(|&id| {
+            let control = &self.controls[id];
+            matches!(&control.behavior, Behavior::Menus(menu)
+                if menu.pending_open.is_some() && menu.opening.as_ref().is_some_and(|opening| opening.surface == surface))
+                && control.draft.as_ref().is_some_and(|draft| matches!(draft.source, ChangeSource::Mouse | ChangeSource::Touch | ChangeSource::Pen | ChangeSource::Ray3D))
+        }).collect();
+        for id in pending {
+            self.cancel(tree, id, true);
+            self.project(tree, id);
+        }
+        let passive: SmallVec<[_; 4]> = tree
+            .surface_layers(surface)
+            .filter(|layer| layer.kind == LayerKind::Menu && !layer.occlude)
+            .filter_map(|layer| self.part_owner(layer.root).map(|owner| owner.control))
+            .collect();
+        for id in passive {
+            if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
+                menu.detached = true;
+                self.project(tree, id);
+            }
+        }
+    }
+
     pub(super) fn route_menus(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        if matches!(input.event, InputEvent::WindowFocus(false)) {
+            self.cancel_blurred_menu_intents(input.tree, input.surface);
+        }
         let seat = input.event.seat();
         let source = input.source();
         if let Some(handled) = self.route_radial(input) {
@@ -2234,13 +2787,15 @@ impl BaseRuntime {
                     seat,
                     source,
                     reason: ChangeReason::Blur,
-                    after: Some(MenuAfter::Tab {
+                    after: Some(MenuAfter::Tab(MenuTab {
                         trigger: self.controls[top]
                             .part(TRIGGER)
                             .map(|node| (node, input.tree.semantics_id(node))),
+                        bar: self.menu_bar_for(input.tree, top),
                         backwards: stroke.modifiers.shift,
                         focus_revision: input.tree.focus_revision_for_seat(seat),
-                    }),
+                        intent_revision: input.tree.focus_intent_revision_for_seat(seat),
+                    })),
                     ..MenuClose::default()
                 },
             );
@@ -2326,28 +2881,13 @@ impl BaseRuntime {
             {
                 return true;
             }
-            let backwards = key == KeyCode::Arrow(NavDirection::Up);
-            if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
-                menu.first_from_end = backwards;
-            }
+            let focus = if key == KeyCode::Arrow(NavDirection::Up) {
+                MenuInitialFocus::LastEnabled
+            } else {
+                MenuInitialFocus::FirstEnabled
+            };
             if self.open_menu_content(input.tree, id).is_some() {
-                let items = self.menu_items(id);
-                let key = if backwards {
-                    KeyCode::End
-                } else {
-                    KeyCode::Home
-                };
-                if let Some(first) = next_roving(
-                    input.tree,
-                    input.surface,
-                    seat,
-                    items,
-                    None,
-                    &key,
-                    Orientation::Vertical,
-                ) {
-                    let _ = input.tree.set_focus_for_seat(input.surface, seat, first);
-                }
+                focus.apply(input.tree, input.surface, seat, &self.menu_items(id));
             } else {
                 self.open_menu(
                     input.tree,
@@ -2362,6 +2902,8 @@ impl BaseRuntime {
                         open: true,
                         completion: None,
                         hover: None,
+                        focus,
+                        instant: false,
                     },
                 );
             }
@@ -2406,6 +2948,10 @@ impl BaseRuntime {
                             .tree
                             .style(node)
                             .is_some_and(|style| style.tab_index.unwrap_or_default() >= 0)
+                        && self.part_owner(node).is_none_or(|owner| {
+                            owner.part != TRIGGER
+                                || self.menu_trigger_enabled(input.tree, owner.control, node)
+                        })
                         && input.tree.interaction_root(node) == input.surface
                         && menu_scope_eligible(input.tree, node, input.surface)
                 })
@@ -2464,47 +3010,56 @@ impl BaseRuntime {
         let tree = &mut *input.tree;
         let surface = input.surface;
         let seat = input.event.seat();
-        let Some((previous, next, target)) = (|| {
-            let top = tree.surface_layers(surface).rfind(|layer| {
+        let Some(top) = tree
+            .surface_layers(surface)
+            .rfind(|layer| {
                 layer.occlude
                     && tree.eligibility(layer.root).is_focus_eligible()
                     && tree.layer_applies_at(layer.root, point)
-            })?;
-            if top.kind != LayerKind::Menu {
-                return None;
-            }
-            let previous = self.top_menu(tree, self.part_owner(top.root)?.control)?;
-            let active = &self.controls[previous];
-            if active.spec.kind != ControlKind::ContextMenu {
-                return None;
-            }
-            let trigger = active.part(TRIGGER).unwrap_or(active.root);
-            let target = tree
-                .hit_test_with(trigger, point, input.hit_filter)
-                .or_else(|| {
-                    if input.target.is_none() {
-                        tree.menu_bar_hit_test(surface, top.root, point, input.hit_filter)
-                    } else {
-                        None
-                    }
-                })?;
-            let next = self.context_menu_at(tree, target)?;
-            (self.controls[next].writable()
-                && !self.controls[next].port.is_secret(input.store)
-                && visible_menu_bounds(tree, surface, target)
-                    .is_some_and(|bounds| bounds.contains(point[0], point[1]))
-                && !tree
-                    .semantic_flags(target)
-                    .contains(fret_core::semantics::SemanticsFlags::DISABLED))
-            .then_some((previous, next, target))
-        })() else {
+            })
+            .filter(|layer| layer.kind == LayerKind::Menu)
+        else {
             return false;
         };
+        let Some(previous) = self
+            .part_owner(top.root)
+            .and_then(|owner| self.top_menu(tree, owner.control))
+        else {
+            return false;
+        };
+        if self.controls[previous].spec.kind != ControlKind::ContextMenu {
+            return false;
+        }
+        if tree.surface_layers(surface).any(|layer| {
+            layer.kind == LayerKind::Menu
+                && self
+                    .part_owner(layer.root)
+                    .and_then(|owner| self.top_menu(tree, owner.control))
+                    == Some(previous)
+                && tree
+                    .hit_test_with(layer.root, point, input.hit_filter)
+                    .is_some()
+        }) {
+            return true;
+        }
         let source = input
             .event
             .pointer_id()
             .map_or(ChangeSource::Programmatic, PointerId::source);
-        if next == previous {
+        let next = tree
+            .menu_bar_hit_test(surface, top.root, point, input.hit_filter)
+            .and_then(|target| {
+                let menu = self.context_menu_at(tree, target)?;
+                (self.controls[menu].writable()
+                    && !self.controls[menu].port.is_secret(input.store)
+                    && self.menu_trigger_enabled(tree, menu, target)
+                    && visible_menu_bounds(tree, surface, target)
+                        .is_some_and(|bounds| bounds.contains(point[0], point[1])))
+                .then_some((menu, target))
+            });
+        if let Some((menu, target)) = next
+            && menu == previous
+        {
             return self.invoke_context_menu(
                 tree,
                 input.store,
@@ -2515,7 +3070,24 @@ impl BaseRuntime {
                 Some(point),
             );
         }
-        let identity = tree.semantics_id(target);
+        let after = next.map(|(menu, target)| MenuAfter::Context {
+            menu,
+            target,
+            identity: tree.semantics_id(target),
+            point,
+        });
+        for id in self.active_edits.iter().copied() {
+            if let Behavior::Menus(menu) = &mut self.controls[id].behavior
+                && let Some((_, close)) = &mut menu.completion
+                && close.surface == surface
+                && close.steps.last().is_some_and(|step| step.id == previous)
+                && (matches!(close.after, Some(MenuAfter::Context { .. }))
+                    || close.reason == ChangeReason::OutsidePress)
+            {
+                close.after = after;
+                return true;
+            }
+        }
         self.close_menu(
             tree,
             input.store,
@@ -2524,17 +3096,12 @@ impl BaseRuntime {
                 surface,
                 seat,
                 source,
-                reason: ChangeReason::TriggerToggle,
-                after: Some(MenuAfter::Context {
-                    menu: next,
-                    target,
-                    identity,
-                    point,
-                }),
+                reason: ChangeReason::OutsidePress,
+                after,
                 ..MenuClose::default()
             },
-        )
-        .is_some()
+        );
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2562,14 +3129,24 @@ impl BaseRuntime {
         {
             return false;
         }
-        if !self.controls[id].writable() {
+        if !self.controls[id].writable()
+            || self.controls[id].port.is_secret(store)
+            || !self.menu_trigger_enabled(tree, id, target)
+        {
             return false;
         }
         let Some(point) = point
             .filter(|point| point.iter().all(|value| value.is_finite()))
             .or_else(|| {
                 let bounds = visible_menu_bounds(tree, surface, target)?;
-                Some([bounds.x, bounds.y + bounds.height])
+                Some([
+                    if rtl(tree, target) {
+                        bounds.x + bounds.width
+                    } else {
+                        bounds.x
+                    },
+                    bounds.y + bounds.height,
+                ])
             })
         else {
             return false;
@@ -2583,6 +3160,9 @@ impl BaseRuntime {
                 context: tree
                     .capture_command_context(surface, seat, Some(target))
                     .map(Arc::new),
+                focus: MenuInitialFocus::FirstEnabled,
+                instant: false,
+                hovered: false,
             };
             if let Some(child) = self.open_child_menu(tree, surface, id) {
                 self.close_menu(
@@ -2606,7 +3186,7 @@ impl BaseRuntime {
             }
             return self.reposition_context_menu(tree, id, opening);
         }
-        self.write_menu(
+        self.open_menu(
             tree,
             store,
             id,
@@ -2619,6 +3199,8 @@ impl BaseRuntime {
                 open: true,
                 completion: None,
                 hover: None,
+                focus: MenuInitialFocus::FirstEnabled,
+                instant: false,
             },
         )
         .is_some()
@@ -2803,7 +3385,6 @@ impl BaseRuntime {
                 }
                 press.capture = content;
                 press.panel = Some((id, presentation));
-                press.presented_at = Typeahead::input_time(tree);
                 return true;
             }
             live.is_some_and(|capture| capture.target == press.capture)
@@ -2825,6 +3406,12 @@ impl BaseRuntime {
             } if input.tree.pointer_hover_eligible(pointer) => {
                 let (id, trigger) = self.target(input.tree, input.target?)?;
                 let bar = self.enclosing_menu(input.tree, self.controls[id].root);
+                if self.controls[id].spec.kind != ControlKind::Menu
+                    || !self.controls[id].writable()
+                    || self.controls[id].secret
+                {
+                    return None;
+                }
                 let eligible = match bar {
                     Some(bar) => self.controls[bar].spec.kind == ControlKind::MenuBar,
                     None => {
@@ -2857,7 +3444,7 @@ impl BaseRuntime {
                         capture: trigger,
                         panel: None,
                         origin: point,
-                        presented_at: Duration::ZERO,
+                        armed: false,
                     },
                 );
                 self.activate_menus(
@@ -2868,6 +3455,7 @@ impl BaseRuntime {
                     trigger,
                     input.event.seat(),
                     input.source(),
+                    false,
                 );
                 Some(true)
             }
@@ -2877,16 +3465,13 @@ impl BaseRuntime {
                 ..
             } => {
                 let press = self.menu_bar_presses.remove(&gesture)?;
-                let moved = (point[0] - press.origin[0]).hypot(point[1] - press.origin[1]) >= 5.0;
-                let settled = press.bar.is_none()
-                    && Typeahead::input_time(input.tree).saturating_sub(press.presented_at)
-                        >= Duration::from_millis(180);
+                let armed = press.armed || press.moved(point);
                 if input
                     .capture_before
                     .is_some_and(|capture| capture.target == press.capture)
                     && input.target == Some(press.capture)
                     && input.tree.semantics_id(press.trigger) == press.identity
-                    && (moved || settled)
+                    && armed
                     && let Some((opened, generation)) = press.panel
                     && matches!(&self.controls[opened].behavior, Behavior::Menus(menu)
                         if menu.presentation == generation)
@@ -2896,10 +3481,7 @@ impl BaseRuntime {
                             .hit_test_with(input.surface, point, input.hit_filter)
                     && let Some((panel, item)) = self.current_menu_item(input.tree, hit)
                     && release_allows_target(input.tree, point, item, input.hit_filter)
-                    && match press.bar {
-                        Some(bar) => self.menu_bar_for(input.tree, panel) == Some(bar),
-                        None => self.top_menu(input.tree, panel) == Some(opened),
-                    }
+                    && self.top_menu(input.tree, panel) == Some(opened)
                 {
                     let seat = input.event.seat();
                     let source = input.source();
@@ -3009,11 +3591,8 @@ impl BaseRuntime {
     }
 
     fn bar_popup(&self, tree: &UiTree, bar: ControlId) -> Option<ControlId> {
-        self.controls[bar]
-            .parts
-            .iter()
-            .filter_map(|part| self.control(part.node))
-            .find(|&id| self.open_menu_content(tree, id).is_some())
+        self.active_menu_child(tree, bar)
+            .filter(|&id| self.open_menu_content(tree, id).is_some())
     }
 
     fn open_menu_content(&self, tree: &UiTree, id: ControlId) -> Option<NodeId> {
@@ -3047,6 +3626,8 @@ impl BaseRuntime {
             seat: input.event.seat(),
             source: input.source(),
             hover: None,
+            focus: MenuInitialFocus::FirstEnabled,
+            point: None,
         };
         if let Some(id) = previous {
             if self.controls[id].part(TRIGGER) == Some(next) {
@@ -3109,6 +3690,8 @@ impl BaseRuntime {
             seat,
             source,
             hover,
+            focus,
+            point,
         } = switch;
         let valid = match scope {
             MenuSwitchScope::Bar(bar) => {
@@ -3137,8 +3720,9 @@ impl BaseRuntime {
                 self.controls[owner.control].spec.kind,
                 ControlKind::Menu | ControlKind::ContextMenu
             )
+            && self.menu_trigger_enabled(tree, owner.control, trigger)
         {
-            self.write_menu(
+            self.open_menu(
                 tree,
                 store,
                 owner.control,
@@ -3147,10 +3731,12 @@ impl BaseRuntime {
                     target: trigger,
                     seat,
                     source,
-                    point: None,
+                    point,
                     open: true,
                     completion: None,
                     hover,
+                    focus,
+                    instant: true,
                 },
             );
         }
@@ -3382,6 +3968,7 @@ impl BaseRuntime {
                 target,
                 seat,
                 pointer.source(),
+                false,
             );
         }
         Some(true)
@@ -3553,12 +4140,53 @@ struct MenuIntent {
     open: bool,
     completion: Option<MenuClose>,
     hover: Option<MenuHover>,
+    focus: MenuInitialFocus,
+    instant: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum MenuInitialFocus {
+    #[default]
+    FirstEnabled,
+    LastEnabled,
+    None,
+}
+
+impl MenuInitialFocus {
+    fn apply(self, tree: &mut UiTree, surface: NodeId, seat: SeatId, items: &[NodeId]) {
+        if matches!(self, Self::None) {
+            return;
+        }
+        let last = matches!(self, Self::LastEnabled);
+        let ordered = || {
+            (0..items.len()).map(|index| items[if last { items.len() - 1 - index } else { index }])
+        };
+        for include_disabled in [false, true] {
+            for item in ordered() {
+                if (include_disabled || !tree.semantic_flags(item).contains(F::DISABLED))
+                    && tree.set_focus_for_seat(surface, seat, item)
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MenuSelection {
+    id: ControlId,
+    presentation: u64,
+    surface: NodeId,
+    seat: SeatId,
+    source: ChangeSource,
 }
 
 #[derive(Debug)]
 struct PendingMenuOpen {
     key: EditKey,
     parent: Option<MenuLayer>,
+    owner: Option<(ControlId, u64)>,
     hover: Option<MenuHover>,
 }
 
@@ -3582,6 +4210,28 @@ struct MenuLayer {
     parent: Option<(ControlId, u64)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MenuTab {
+    trigger: Option<(NodeId, u64)>,
+    bar: Option<ControlId>,
+    backwards: bool,
+    focus_revision: u64,
+    intent_revision: u64,
+}
+
+impl MenuTab {
+    fn live_trigger(self, tree: &UiTree) -> Option<NodeId> {
+        let (node, identity) = self.trigger?;
+        (tree.kind(node).is_some()
+            && tree.semantics_id(node) == identity
+            && !tree
+                .semantic_flags(node)
+                .intersects(F::DISABLED | F::HIDDEN)
+            && tree.focus_mode(node) != FocusMode::None)
+            .then_some(node)
+    }
+}
+
 #[derive(Debug)]
 enum MenuAfter {
     FocusHovered(MenuHover),
@@ -3589,11 +4239,7 @@ enum MenuAfter {
         target: Option<MenuTarget>,
         pointer: Option<PointerId>,
     },
-    Tab {
-        trigger: Option<(NodeId, u64)>,
-        backwards: bool,
-        focus_revision: u64,
-    },
+    Tab(MenuTab),
     Reposition {
         menu: ControlId,
         opening: MenuOpening,
@@ -3620,7 +4266,7 @@ fn release_allows_target(
     })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum MenuSwitchScope {
     Bar(ControlId),
     Branch(MenuLayer),
@@ -3634,10 +4280,17 @@ enum MenuSwitchScope {
 struct MenuHover {
     surface: NodeId,
     pointer: PointerId,
-    point: Option<[f32; 2]>,
     target: NodeId,
     identity: u64,
     parent: MenuLayer,
+    remaining: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MenuLeave {
+    surface: NodeId,
+    pointer: PointerId,
+    presentation: u64,
     remaining: Duration,
 }
 
@@ -3661,7 +4314,21 @@ pub(super) struct MenuBarPress {
     capture: NodeId,
     panel: Option<(ControlId, u64)>,
     origin: [f32; 2],
-    presented_at: Duration,
+    armed: bool,
+}
+
+impl MenuBarPress {
+    fn moved(&self, point: [f32; 2]) -> bool {
+        (point[0] - self.origin[0]).hypot(point[1] - self.origin[1]) >= 5.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MenuPointerFocus {
+    surface: NodeId,
+    pointer: PointerId,
+    hit: Option<NodeId>,
+    focus_revision: u64,
 }
 
 #[derive(Debug, Default)]
@@ -3729,4 +4396,6 @@ struct MenuTarget {
     seat: SeatId,
     source: ChangeSource,
     hover: Option<MenuHover>,
+    focus: MenuInitialFocus,
+    point: Option<[f32; 2]>,
 }

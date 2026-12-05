@@ -305,6 +305,9 @@ impl UiTree {
         /// Changes when this seat's focus target changes or is explicitly reselected.
         pub fn focus_revision_for_seat(&self, seat: SeatId) -> u64 =
             self.focus.seats.get(seat).map_or(0, |focus| focus.revision);
+        /// Changes when focus is explicitly moved, excluding lifecycle restoration.
+        pub fn focus_intent_revision_for_seat(&self, seat: SeatId) -> u64 =
+            self.focus.seats.get(seat).map_or(0, |focus| focus.intent_revision);
         pub fn focus_cause(&self) -> FocusCause = self.focus.seats.primary.cause;
         pub fn focus_visible(&self) -> bool = self.focus_visible_for_seat(SeatId::PRIMARY);
         pub fn focus_visible_for_seat(&self, seat: SeatId) -> bool =
@@ -647,6 +650,9 @@ impl UiTree {
         let changed = old != id;
         if changed || matches!(cause, FocusCause::Programmatic | FocusCause::Accessibility) {
             focus.revision = focus.revision.wrapping_add(1);
+            if cause != FocusCause::Restored {
+                focus.intent_revision = focus.intent_revision.wrapping_add(1);
+            }
         }
         if changed || cause != FocusCause::Navigated {
             focus.manifold = None;
@@ -885,6 +891,18 @@ impl UiTree {
         let next = self.tab_candidate(scope, current, backwards, trap, seat, &eligible);
         self.navigate_to(root, seat, next) || trap
     }
+    /// Advances sequential focus relative to a live position such as a roving group root.
+    pub fn tab_focus_from(&mut self, root: NodeId, anchor: NodeId, backwards: bool) -> bool {
+        let seat = SeatId::PRIMARY;
+        let (scope, _, trap) = self.navigation(root, seat);
+        if !self.is_within(anchor, scope) {
+            return self.tab_focus(root, backwards);
+        }
+        let eligible = |id| self.can_interact_in(root, id, Interaction::Focus);
+        let next = self.tab_candidate(scope, Some(anchor), backwards, trap, seat, &eligible);
+        self.navigate_to(root, seat, next) || trap
+    }
+
     fn nearest_focus(
         &self,
         available: impl Fn(NodeId) -> bool,

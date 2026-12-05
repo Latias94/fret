@@ -38,6 +38,7 @@ pub(super) struct SeatFocus {
     pub surface: Option<NodeId>,
     pub cause: FocusCause,
     pub revision: u64,
+    pub intent_revision: u64,
     pub visible: bool,
     pub engaged: bool,
     pub device: ActiveInputDevice,

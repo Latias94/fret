@@ -173,6 +173,18 @@ impl BaseRuntime {
         input: ControlInput,
         reason: ChangeReason,
     ) -> Option<EditKey> {
+        self.handle_with_activation(tree, store, surface, input, reason, false)
+    }
+
+    fn handle_with_activation(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        surface: NodeId,
+        input: ControlInput,
+        reason: ChangeReason,
+        enter: bool,
+    ) -> Option<EditKey> {
         if !self.owns(tree, store) {
             return None;
         }
@@ -248,7 +260,8 @@ impl BaseRuntime {
                         .activate_disclosure(tree, store, surface, id, target, seat, source);
                 }
                 Behavior::Menus(_) => {
-                    return self.activate_menus(tree, store, surface, id, target, seat, source);
+                    return self
+                        .activate_menus(tree, store, surface, id, target, seat, source, enter);
                 }
                 Behavior::Layers(_) => {
                     return self.activate_layers(tree, store, surface, id, target, seat, source);
@@ -636,7 +649,7 @@ impl BaseRuntime {
             && !self.is_authored_palette_option(tree, target)
         {
             response.consumed |= self
-                .handle(
+                .handle_with_activation(
                     tree,
                     store,
                     surface,
@@ -646,6 +659,8 @@ impl BaseRuntime {
                         seat,
                         event: ControlEvent::Activate,
                     },
+                    ChangeReason::Programmatic,
+                    confirm,
                 )
                 .is_some();
         }

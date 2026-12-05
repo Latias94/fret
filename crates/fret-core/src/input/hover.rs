@@ -158,7 +158,11 @@ impl UiTree {
                 if capture.is_some() {
                     continue;
                 }
-                self.hover_at(root, id, point, position.hit);
+                let hit = position.hit.filter(|&hit| {
+                    self.is_corridor_menu_anchor(root, id, hit)
+                        || self.filtered_hit_still_visible(hit, point)
+                });
+                self.hover_at(root, id, point, hit);
                 continue;
             }
             let hit = self.layer_hit::<false>(root, point, filter).0;
@@ -181,6 +185,22 @@ impl UiTree {
                 self.hover_at(root, id, point, hit);
             }
         }
+    }
+
+    pub(super) fn filtered_hit_still_visible(&self, hit: NodeId, point: [f32; 2]) -> bool {
+        self.eligibility(hit).is_pointer_hittable()
+            && self.is_available(hit)
+            && self.bounds(hit).is_some_and(|mut bounds| {
+                if let Some(&slop) = self.styles.hit_slops.get(hit) {
+                    let slop = self.resolve_hit_slop(hit, slop, bounds);
+                    bounds.x -= slop.left;
+                    bounds.y -= slop.top;
+                    bounds.width += slop.left + slop.right;
+                    bounds.height += slop.top + slop.bottom;
+                }
+                self.visible_rect(hit, bounds)
+                    .is_some_and(|visible| visible.contains(point[0], point[1]))
+            })
     }
 
     pub(super) fn remember_pointer(
@@ -322,7 +342,8 @@ impl UiTree {
                 .any(|(pointer, path)| *pointer == id && path.contains(&target))
     }
 
-    /// Returns the latest routed hit after pointer intent handling, including disabled targets.
+    /// Returns the latest accepted hover hit, including disabled targets and corridor anchors.
+    /// Dispatch and hover reconciliation update this hit after scrolling or layout changes.
     pub fn pointer_hit_in(&self, root: NodeId, id: PointerId) -> Option<NodeId> {
         self.input
             .pointer_positions

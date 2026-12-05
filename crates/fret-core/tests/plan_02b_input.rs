@@ -123,6 +123,32 @@ fn safe_corridor_pads_the_near_edge_and_expires_after_stationary_jitter() {
 }
 
 #[test]
+fn safe_corridor_bridges_touching_and_slightly_overlapping_submenus() {
+    let bounds = Rect::new(60.0, 10.0, 40.0, 20.0);
+    for (side, edge, direction) in [
+        (PlacementSide::Right, bounds.x, 1.0),
+        (PlacementSide::Left, bounds.x + bounds.width, -1.0),
+    ] {
+        for overlap in [0.0, 2.0] {
+            let apex = [edge + overlap * direction, 15.0];
+            let mut corridor = SafeCorridor::new(apex);
+            assert!(corridor.advance(bounds, Some(side), apex, [apex[0], 18.0]));
+            let toward = [apex[0] + 2.0 * direction, 21.0];
+            assert!(corridor.advance(bounds, Some(side), apex, toward));
+            let away = [apex[0] - 2.0 * direction, 21.0];
+            assert!(!corridor.advance(bounds, Some(side), toward, away));
+        }
+        let deep_overlap = [edge + 12.0 * direction, 15.0];
+        assert!(!SafeCorridor::new(deep_overlap).advance(
+            bounds,
+            Some(side),
+            deep_overlap,
+            [deep_overlap[0] + direction, 16.0],
+        ));
+    }
+}
+
+#[test]
 fn anchored_interactive_layers_retain_then_release_anchor_hover_in_the_gap() {
     for kind in [
         LayerKind::Popover,
@@ -270,7 +296,7 @@ fn closing_a_filtered_corridor_clears_its_cached_anchor_hit() {
 }
 
 #[test]
-fn middle_menu_corridor_routes_only_scroll_to_the_filtered_underlay() {
+fn middle_menu_corridor_keeps_all_scroll_off_the_filtered_underlay() {
     let mut tree = UiTree::new();
     let surface = box_at(
         &mut tree,
@@ -293,7 +319,13 @@ fn middle_menu_corridor_routes_only_scroll_to_the_filtered_underlay() {
         Rect::new(0.0, 0.0, 400.0, 360.0),
         FocusMode::All,
     );
-    tree.set_event_actions(content, &[(EventKind::Click, ActionId(1))]);
+    tree.set_event_actions(
+        content,
+        &[
+            (EventKind::Click, ActionId(1)),
+            (EventKind::Wheel, ActionId(2)),
+        ],
+    );
     let mut parent = None;
     let mut anchor = None;
     let mut middle_trigger = None;
@@ -355,19 +387,19 @@ fn middle_menu_corridor_routes_only_scroll_to_the_filtered_underlay() {
             PointerPhase::Wheel([0.0, 24.0], Modifiers::default()),
             gap,
             &blocked,
-            Some(surface),
+            None,
         ),
         (
             PointerPhase::Wheel([0.0, 24.0], Modifiers::default()),
             gap,
             &filter,
-            Some(underlay),
+            None,
         ),
         (
             PointerPhase::TrackpadScroll([0.0, 16.0], Modifiers::default(), ScrollPhase::Started),
             gap,
             &filter,
-            Some(underlay),
+            None,
         ),
     ] {
         let response = tree.dispatch(
@@ -379,12 +411,8 @@ fn middle_menu_corridor_routes_only_scroll_to_the_filtered_underlay() {
             },
         );
         assert_eq!(response.target, target);
-        let expected = match phase {
-            PointerPhase::Wheel(..) if target == Some(underlay) => 24.0,
-            PointerPhase::TrackpadScroll(..) => 40.0,
-            _ => 0.0,
-        };
-        assert_eq!(tree.scroll_offset(underlay)[1], expected);
+        assert!(response.consumed);
+        assert_eq!(tree.scroll_offset(underlay), [0.0; 2]);
         assert!(tree.pointer_hovers(PointerId::Mouse, trigger));
         assert!(panels.iter().all(|&panel| tree.layers().contains(panel)));
     }
@@ -393,6 +421,9 @@ fn middle_menu_corridor_routes_only_scroll_to_the_filtered_underlay() {
         mouse(&mut tree, surface, moved, inside).target,
         Some(tree.children(panels[1])[0])
     );
+    assert!(mouse(&mut tree, surface, moved, gap).consumed);
+    assert_eq!(tree.pointer_hit_in(surface, PointerId::Mouse), None);
+    assert!(!tree.pointer_hovers(PointerId::Mouse, tree.children(panels[1])[0]));
     for phase in [
         PointerPhase::Down(PointerButton::Primary),
         PointerPhase::Up(PointerButton::Primary),
@@ -400,6 +431,66 @@ fn middle_menu_corridor_routes_only_scroll_to_the_filtered_underlay() {
         assert!(mouse(&mut tree, surface, phase, gap).consumed);
     }
     assert!(tree.drain_actions().next().is_none());
+}
+
+#[test]
+fn rested_menu_corridor_delivers_filtered_blank_hit_once() {
+    let mut tree = UiTree::new();
+    let root = box_at(
+        &mut tree,
+        None,
+        Rect::new(0.0, 0.0, 200.0, 120.0),
+        FocusMode::None,
+    );
+    let trigger = box_at(
+        &mut tree,
+        Some(root),
+        Rect::new(0.0, 0.0, 30.0, 20.0),
+        FocusMode::All,
+    );
+    let panel = box_at(
+        &mut tree,
+        None,
+        Rect::new(0.0, 0.0, 60.0, 30.0),
+        FocusMode::All,
+    );
+    let metrics = ViewportMetrics::new([200.0, 120.0]);
+    tree.layout(LayoutPass::new(metrics));
+    let filter = |node, _| node == trigger;
+    let options = DispatchOptions {
+        hit_filter: Some(&filter),
+        ..Default::default()
+    };
+    let moved = PointerPhase::Move([0.0; 2]);
+    let pointer = PointerId::Mouse;
+    let _ = tree.dispatch(root, moved.at(pointer, [29.0, 10.0]), options);
+    tree.open_layer(
+        root,
+        Layer::new(panel, LayerKind::Menu).with(|layer| {
+            layer.anchor = Some(trigger);
+            layer.safe_corridor = true;
+            layer.placement = Some(Placement {
+                side: PlacementSide::Right,
+                gap: 28.0,
+                ..Default::default()
+            });
+        }),
+    )
+    .unwrap();
+    tree.layout(LayoutPass::new(metrics));
+    let point = [45.0, 10.0];
+    assert_eq!(
+        tree.dispatch(root, moved.at(pointer, point), options)
+            .target,
+        Some(trigger)
+    );
+    let _ = tree.tick_animations(0.31);
+    assert_eq!(tree.pointer_hit_in(root, pointer), None);
+    assert_eq!(
+        tree.take_rested_submenu_hover_update(),
+        Some((root, None, ChangeSource::Mouse))
+    );
+    assert_eq!(tree.take_rested_submenu_hover_update(), None);
 }
 
 #[test]

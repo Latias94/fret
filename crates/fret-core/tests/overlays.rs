@@ -704,6 +704,154 @@ fn fit_flips_then_measures_at_the_anchor_width_and_available_height() {
     assert_eq!(measured_widths, [Some(160.0), Some(112.0)]);
 }
 
+#[test]
+fn fit_caps_menu_scrollports_without_stretching_short_content() {
+    for (side, fit, cap) in [
+        (
+            PlacementSide::Below,
+            PlacementSize::FIT_AVAILABLE_MAIN,
+            75.0,
+        ),
+        (
+            PlacementSide::Right,
+            PlacementSize::FIT_AVAILABLE_CROSS,
+            120.0,
+        ),
+    ] {
+        for content_height in [24.0_f32, 180.0] {
+            let mut tree = UiTree::new();
+            let (surface, anchor, menu) =
+                placement_fixture(&mut tree, Rect::new(55.0, 30.0, 40.0, 20.0), [60.0, 0.0]);
+            tree.node_mut(menu)
+                .unwrap()
+                .edit_style(|style| {
+                    style.height = Length::Auto;
+                    style.flex_direction = FlexDirection::Column;
+                })
+                .unwrap();
+            let scrollport = tree
+                .spawn_child(
+                    menu,
+                    NodeKind::Box,
+                    NodeStyle::default().with(|style| {
+                        style.flex_direction = FlexDirection::Column;
+                        style.overflow_y = Overflow::Scroll;
+                    }),
+                )
+                .unwrap();
+            tree.spawn_child(
+                scrollport,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.height = Length::Px(content_height);
+                    style.flex_shrink = 0.0;
+                }),
+            )
+            .unwrap();
+            tree.open_layer(
+                surface,
+                layer(menu, LayerKind::Menu).with(|layer| {
+                    layer.anchor = Some(anchor);
+                    layer.placement = Some(Placement {
+                        side,
+                        margin: 10.0,
+                        gap: 5.0,
+                        adjustments: Fit::SLIDE_Y,
+                        ..Placement::default()
+                    });
+                    layer.placement_size = fit;
+                }),
+            )
+            .unwrap();
+            tree.layout(LayoutPass::new(ViewportMetrics::new([220.0, 140.0])));
+
+            let placed = tree.layer_placement(menu).unwrap();
+            let height = content_height.min(cap);
+            assert_eq!(placed.side, side);
+            assert_eq!(placed.available_size[1], cap);
+            assert_eq!(placed.bounds.height, height);
+            assert_eq!(tree.local_bounds(scrollport).unwrap().height, height);
+            assert_eq!(tree.scroll_limit(scrollport)[1], content_height - height);
+        }
+    }
+}
+
+#[test]
+fn clipped_anchor_changes_flip_and_available_space_but_keeps_its_width() {
+    use fret_core::layout::Position;
+
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let scroller = tree
+        .spawn_child(
+            surface,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.position = Position::Absolute;
+                style.inset.start = Length::Px(20.0);
+                style.inset.top = Length::Px(60.0);
+                style.width = Length::Px(120.0);
+                style.height = Length::Px(50.0);
+                style.overflow_x = Overflow::Scroll;
+                style.overflow_y = Overflow::Scroll;
+            }),
+        )
+        .unwrap();
+    let content = tree
+        .spawn_child(
+            scroller,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(200.0);
+                style.height = Length::Px(200.0);
+                style.flex_shrink = 0.0;
+            }),
+        )
+        .unwrap();
+    let anchor = tree
+        .spawn_child(
+            content,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.width = Length::Px(90.0);
+                style.height = Length::Px(90.0);
+            }),
+        )
+        .unwrap();
+    let popup = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.height = Length::Px(70.0)),
+    );
+    let pass = || LayoutPass::new(ViewportMetrics::new([240.0, 140.0]));
+    tree.layout(pass());
+    assert!(tree.set_scroll_offset(scroller, [20.0, 40.0]));
+    assert_eq!(
+        tree.visual_bounds(anchor),
+        Some(Rect::new(0.0, 20.0, 90.0, 90.0))
+    );
+    tree.open_layer(
+        surface,
+        layer(popup, LayerKind::Menu).with(|layer| {
+            layer.anchor = Some(anchor);
+            layer.hide_when_detached = true;
+            layer.placement = Some(Placement {
+                gap: 5.0,
+                ..Placement::default()
+            });
+            layer.placement_size =
+                PlacementSize::MATCH_ANCHOR_WIDTH | PlacementSize::FIT_AVAILABLE_MAIN;
+        }),
+    )
+    .unwrap();
+    tree.layout(pass());
+
+    let placed = tree.layer_placement(popup).unwrap();
+    assert_eq!(placed.side, PlacementSide::Above);
+    assert_eq!(placed.anchor_point, [20.0, 60.0]);
+    assert_eq!(placed.available_size, [240.0, 55.0]);
+    assert_eq!(placed.bounds, Rect::new(20.0, 0.0, 90.0, 55.0));
+}
+
 fn placement_fixture(
     tree: &mut UiTree,
     anchor: Rect,
@@ -733,6 +881,53 @@ fn placement_fixture(
         }),
     );
     (surface, trigger, popup)
+}
+
+#[test]
+fn point_alignment_uses_panel_direction_inside_mixed_direction_surfaces() {
+    use fret_core::layout::{Direction, LayoutDirection};
+
+    for (surface_direction, panel_direction, start_x, end_x) in [
+        (Direction::Ltr, LayoutDirection::Rtl, 60.0, 120.0),
+        (Direction::Rtl, LayoutDirection::Ltr, 120.0, 60.0),
+    ] {
+        let mut tree = UiTree::new();
+        tree.set_root_language(surface_direction, None);
+        let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let popup = tree.spawn(
+            NodeKind::Box,
+            NodeStyle::default().with(|style| {
+                style.direction = panel_direction;
+                style.width = Length::Px(60.0);
+                style.height = Length::Px(20.0);
+            }),
+        );
+        for (align, x, data_align) in [
+            (PlacementAlign::Start, start_x, "start"),
+            (PlacementAlign::End, end_x, "end"),
+        ] {
+            tree.open_layer(
+                surface,
+                layer(popup, LayerKind::Menu).with(|layer| {
+                    layer.placement_target = Some(PlacementTarget::Point([120.0, 40.0]));
+                    layer.placement = Some(Placement {
+                        align,
+                        ..Placement::default()
+                    });
+                }),
+            )
+            .unwrap();
+            tree.layout(LayoutPass::new(ViewportMetrics::new([240.0, 140.0])));
+
+            let placed = tree.layer_placement(popup).unwrap();
+            assert_eq!(placed.bounds, Rect::new(x, 40.0, 60.0, 20.0));
+            assert_eq!(placed.anchor_point, [120.0, 40.0]);
+            assert_eq!(placed.align, align);
+            assert_eq!(placed.arrow, None);
+            assert_eq!(tree.state_attr(popup, "data-align"), Some(data_align));
+            assert!(tree.close_layer(popup));
+        }
+    }
 }
 
 #[test]

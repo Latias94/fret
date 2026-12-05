@@ -1309,7 +1309,7 @@ impl BaseRuntime {
         }
         if current {
             self.collection_accepted(tree, key);
-            self.menu_value_accepted(tree, key, source);
+            self.menu_value_accepted(tree, store, key);
         }
         if let Some(switch) = self.finish_menu_write(tree, key, closed) {
             self.project(tree, key.control);

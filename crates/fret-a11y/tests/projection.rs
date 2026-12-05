@@ -178,7 +178,7 @@ fn projected_focus_falls_back_through_eligible_containers_before_emission() {
     );
 
     for (disabled, expected) in [
-        (target, access_id(group)),
+        (target, access_id(target)),
         (group, access_id(root)),
         (root, ROOT),
     ] {

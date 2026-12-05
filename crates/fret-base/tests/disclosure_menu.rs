@@ -636,7 +636,7 @@ fn controlled_menu_bar_completes_arrow_switches_after_the_close_receipt() {
 }
 
 #[test]
-fn menu_bar_arrows_skip_exiting_popups() {
+fn menu_bar_arrows_retire_the_previous_panel_without_exit_overlap() {
     let mut ui = controlled_menus();
     let root = ui.mount.root();
     let tools = ui.node("tools_items");
@@ -650,11 +650,12 @@ fn menu_bar_arrows_skip_exiting_popups() {
     assert!(ui.key(right.clone(), Modifiers::default()));
     let closing = ui.open_request("tools", false);
     ui.acknowledge(closing, false, 2);
-    assert_eq!(ui.tree.layer_surface(tools), Some(root));
-    assert!(ui.tree.pseudo_state(tools).contains(PseudoState::EXITING));
+    assert_eq!(ui.tree.layer_surface(tools), None);
+    assert!(!ui.tree.pseudo_state(tools).contains(PseudoState::EXITING));
     let opening = ui.open_request("plants", true);
     ui.acknowledge(opening, true, 3);
     assert_eq!(ui.tree.layer_surface(plants), Some(root));
+    assert_eq!(ui.tree.state_attr(plants, "data-instant"), Some("group"));
 
     assert!(ui.key(right, Modifiers::default()));
     let closing = ui.open_request("plants", false);

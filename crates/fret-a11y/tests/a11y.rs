@@ -1722,6 +1722,206 @@ fn detached_modal_enters_and_leaves_the_native_root() {
 }
 
 #[test]
+fn submenu_layers_follow_their_logical_menu_item_in_incremental_updates() {
+    use fret_core::{
+        Transform2d,
+        behaviors::{Placement, PlacementTarget},
+        layout::{LayoutPass, Length, ViewportMetrics},
+        semantics::ControlSemantics,
+    };
+
+    let mut tree = UiTree::new();
+    let root = spawn_box(&mut tree);
+    let dialog = spawn_box(&mut tree);
+    let menu = spawn_box(&mut tree);
+    let trigger = spawn_box(&mut tree);
+    let submenu = spawn_box(&mut tree);
+    let item = spawn_input(&mut tree, submenu, "submenu item");
+    tree.append_child(menu, trigger).unwrap();
+    tree.append_child(trigger, submenu).unwrap();
+    tree.park_layer(submenu).unwrap();
+    let set_role = |tree: &mut UiTree, id, role| {
+        tree.node_mut(id)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::new(role).with(|sem| {
+                if id == trigger {
+                    sem.controls = vec![submenu];
+                }
+            })))
+            .unwrap();
+    };
+    set_role(&mut tree, menu, SemanticsRole::Menu);
+    set_role(&mut tree, submenu, SemanticsRole::Menu);
+    set_role(&mut tree, trigger, SemanticsRole::MenuItem);
+    for id in [dialog, menu, trigger, submenu] {
+        tree.node_mut(id)
+            .unwrap()
+            .edit_style(|style| {
+                style.width = Length::Px(80.0);
+                style.height = Length::Px(60.0);
+            })
+            .unwrap();
+    }
+    tree.node_mut(trigger)
+        .unwrap()
+        .set_transform(Transform2d {
+            scale: [2.0, 2.0],
+            ..Default::default()
+        })
+        .unwrap();
+    tree.open_layer(root, Layer::new(dialog, LayerKind::Modal))
+        .unwrap();
+    tree.open_layer(
+        root,
+        Layer::new(menu, LayerKind::Menu).with(|layer| layer.parent_layer = Some(dialog)),
+    )
+    .unwrap();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut text = TextLayoutCache::new();
+    let viewport = ViewportMetrics::new([320.0, 240.0]);
+    tree.layout(LayoutPass::new(viewport));
+    let initial = update(&mut bridge, &tree, root, &mut text);
+    let window = window_id(&initial);
+    let mut consumer = Tree::new(initial, true);
+    let submenu_layer = Layer::new(submenu, LayerKind::Menu).with(|layer| {
+        layer.parent_layer = Some(menu);
+        layer.anchor = Some(trigger);
+        layer.placement = Some(Placement::default());
+        layer.placement_target = Some(PlacementTarget::Point([120.0, 80.0]));
+        layer.initial_focus = Some(item);
+    });
+    tree.open_layer(root, submenu_layer).unwrap();
+    tree.layout(LayoutPass::new(viewport));
+
+    let opened = update(&mut bridge, &tree, root, &mut text);
+    assert_eq!(opened.focus, access_id(item));
+    assert_eq!(
+        node(&opened, window).children(),
+        [dialog, menu].map(access_id)
+    );
+    assert_eq!(
+        node(&opened, access_id(trigger)).children(),
+        [access_id(submenu)]
+    );
+    assert_eq!(
+        node(&opened, access_id(trigger)).controls(),
+        [access_id(submenu)]
+    );
+    consumer.update_and_process_changes(opened, &mut IgnoreChanges);
+    let popup = consumer
+        .state()
+        .node_by_tree_local_id(access_id(submenu), TreeId::ROOT)
+        .unwrap();
+    assert_eq!(popup.parent().unwrap().locate().0, access_id(trigger));
+    let rect = tree.visual_bounds(submenu).unwrap();
+    assert_eq!(
+        popup.bounding_box(),
+        Some(fret_a11y::accesskit::Rect::new(
+            f64::from(rect.x),
+            f64::from(rect.y),
+            f64::from(rect.x + rect.width),
+            f64::from(rect.y + rect.height),
+        ))
+    );
+
+    set_role(&mut tree, trigger, SemanticsRole::Group);
+    let reparented = update(&mut bridge, &tree, root, &mut text);
+    assert_eq!(reparented.focus, access_id(item));
+    assert!(!contains(&reparented, item));
+    consumer.update_and_process_changes(reparented, &mut IgnoreChanges);
+    let popup = consumer
+        .state()
+        .node_by_tree_local_id(access_id(submenu), TreeId::ROOT)
+        .unwrap();
+    assert_eq!(popup.parent().unwrap().locate().0, access_id(menu));
+
+    set_role(&mut tree, trigger, SemanticsRole::MenuItem);
+    let restored = update(&mut bridge, &tree, root, &mut text);
+    consumer.update_and_process_changes(restored, &mut IgnoreChanges);
+
+    tree.set_control_semantics(
+        trigger,
+        Some(ControlSemantics {
+            role: SemanticsRole::MenuItem,
+            aria_disabled: true,
+            controls: vec![submenu],
+            ..Default::default()
+        }),
+    );
+    assert_eq!(tree.focused(), Some(item));
+    let disabled_ancestor = update(&mut bridge, &tree, root, &mut text);
+    assert_eq!(disabled_ancestor.focus, access_id(menu));
+    consumer.update_and_process_changes(disabled_ancestor, &mut IgnoreChanges);
+
+    assert!(tree.close_layer(submenu));
+    let closed = update(&mut bridge, &tree, root, &mut text);
+    assert!(node(&closed, access_id(trigger)).children().is_empty());
+    assert!(node(&closed, access_id(trigger)).controls().is_empty());
+    consumer.update_and_process_changes(closed, &mut IgnoreChanges);
+    assert!(
+        consumer
+            .state()
+            .node_by_tree_local_id(access_id(submenu), TreeId::ROOT)
+            .is_none()
+    );
+}
+
+#[test]
+fn static_separator_projects_horizontal_without_adjustment_actions() {
+    let mut tree = UiTree::new();
+    let separator = spawn_box(&mut tree);
+    let semantics = |role| {
+        SemanticsNode::new(role).with(|sem| {
+            sem.actions = SemanticsActions::SET_VALUE
+                | SemanticsActions::INCREMENT
+                | SemanticsActions::DECREMENT;
+            sem.numeric = Some(SemanticsNumeric {
+                value: 4.0,
+                min: 0.0,
+                max: 10.0,
+                step: 1.0,
+            });
+        })
+    };
+    tree.node_mut(separator)
+        .unwrap()
+        .set_semantics(Some(semantics(SemanticsRole::Separator)))
+        .unwrap();
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut text = TextLayoutCache::new();
+    let initial = update(&mut bridge, &tree, separator, &mut text);
+    let projected = node(&initial, access_id(separator));
+    assert_eq!(projected.role(), Role::Splitter);
+    assert_eq!(
+        projected.orientation(),
+        Some(fret_a11y::accesskit::Orientation::Horizontal)
+    );
+    assert_eq!(projected.numeric_value(), None);
+    for (action, data) in [
+        (Action::SetValue, Some(ActionData::NumericValue(5.0))),
+        (Action::Increment, None),
+        (Action::Decrement, None),
+    ] {
+        assert!(!projected.supports_action(action));
+        assert_eq!(
+            bridge.action(&mut tree, request(separator, action, data)),
+            ActionResult::Ignored
+        );
+    }
+
+    tree.node_mut(separator)
+        .unwrap()
+        .set_semantics(Some(semantics(SemanticsRole::Splitter)))
+        .unwrap();
+    let delta = update(&mut bridge, &tree, separator, &mut text);
+    let splitter = node(&delta, access_id(separator));
+    assert_eq!(splitter.numeric_value(), Some(4.0));
+    assert!(splitter.supports_action(Action::Increment));
+}
+
+#[test]
 fn splits_visual_lines_into_grapheme_runs_and_round_trips_selection() {
     let value = format!("{} e\u{301} {} 👩‍🚀\r\n猫", "a".repeat(251), "x".repeat(10));
     let mut tree = UiTree::new();

@@ -1,6 +1,9 @@
 use smallvec::{SmallVec, smallvec};
 
-use crate::{ChangeSource, NodeId, SeatId, UiTree, behaviors::Interaction};
+use crate::{
+    ChangeSource, NodeId, SeatId, UiTree,
+    behaviors::{FocusCause, Interaction},
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum LayerClose {
@@ -143,7 +146,7 @@ impl UiTree {
                     .filter_map(|(seat, id)| self.is_within(id, root).then_some(seat))
                     .collect();
                 for seat in seats {
-                    self.clear_focus_for_seat(seat);
+                    self.focus_in(surface, seat, None, FocusCause::Restored);
                 }
                 self.retire_node_input(root);
                 self.tooltip_layer_closed(surface, root);
