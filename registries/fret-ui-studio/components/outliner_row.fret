@@ -28,14 +28,14 @@ style (.studio-outliner-row:selected) {
 style (.studio-outliner-row:selected:hover) {
     bg: mix($(accent.subtle), $(surface.hover), 0.35)
 }
-style (.studio-outliner-row:focus-visible) {
-    ring-width: 2
-    ring-offset: 1
-    ring-color: $(border.focus)
-}
-style (.studio-outliner-row[data-active="true"]) {
+style (.studio-outliner-row[data-active="true"]:not(:focus-visible)) {
     ring-width: 1
     ring-offset: -1
+    ring-color: $(border.focus)
+}
+style (.studio-outliner-row:focus-visible) {
+    ring-width: 2
+    ring-offset: -2
     ring-color: $(border.focus)
 }
 style (.studio-outliner-row[data-drop-zone="inside"]) {

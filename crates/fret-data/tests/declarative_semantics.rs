@@ -618,6 +618,59 @@ fn authored_context_layer_uses_the_trigger_point_and_modal_scrim_is_surface_size
 }
 
 #[test]
+fn change_bound_editor_keeps_preedit_on_flush_and_retires_it_on_external_update() {
+    let source = r#"
+        @fret(1)
+        template Main {
+            text_input &editor { value <=> value using change }
+        }
+    "#;
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let value = store.key::<SmolStr>("value");
+    assert!(store.set_typed(value, "old".into()));
+    let mut mounted = mount(source, &mut tree, &mut store);
+    let root = mounted.root();
+    let [editor] = children(&tree, root);
+    tree.set_focus(Some(editor));
+    assert!(tree.set_text_selection_utf16(editor, [0, 3]));
+    assert!(
+        tree.dispatch(
+            root,
+            InputEvent::ImePreedit {
+                text: "界".into(),
+                selection_utf16: None,
+            },
+            Default::default()
+        )
+        .consumed
+    );
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert!(
+        !tree
+            .node_mut(editor)
+            .unwrap()
+            .apply_property("value", &UiValue::from("old"))
+    );
+    assert!(tree.marked_range_utf16(editor).is_some());
+    assert_eq!(tree.text_edit(editor).unwrap().draft(), "界");
+
+    assert!(store.set_typed(value, "new from host".into()));
+    mounted.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.text_edit(editor).unwrap().draft(), "new from host");
+    assert_eq!(tree.marked_range_utf16(editor), None);
+    assert!(
+        !tree
+            .dispatch(
+                root,
+                InputEvent::TextCommit("遅".into()),
+                Default::default()
+            )
+            .consumed
+    );
+}
+
+#[test]
 fn authored_editor_hints_disclosure_and_live_regions_update_and_reset() {
     let source = r#"
         @fret(1)

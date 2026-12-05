@@ -29,6 +29,21 @@ impl BaseRuntime {
             stroke,
             repeat: false,
         } = input.event
+            && !input.composing
+            && stroke.primary_letter_for(input.tree.shortcut_platform(), b'w')
+            && let Some(focus) = input.target
+            && input.tree.focused_for_seat(seat) == Some(focus)
+            && let Some((id, target)) = self.tab_close_shortcut_target(input.tree, focus)
+        {
+            let source = input.source();
+            return self
+                .request_tab_close(input.tree, input.surface, id, target, seat, source)
+                .is_some();
+        }
+        if let InputEvent::KeyDown {
+            stroke,
+            repeat: false,
+        } = input.event
             && stroke.key == KeyCode::Delete
             && let Some(target) = input.tree.input_control_key()
             && let Some(owner) = self.part_owner(target)
@@ -151,6 +166,31 @@ impl BaseRuntime {
         }) && self
             .request_tab_close(input.tree, input.surface, id, target, seat, input.source())
             .is_some()
+    }
+
+    fn tab_close_shortcut_target(
+        &self,
+        tree: &UiTree,
+        focus: NodeId,
+    ) -> Option<(ControlId, NodeId)> {
+        successors(Some(focus), |&node| tree.parent(node)).find_map(|node| {
+            let owner = self.part_owner(node)?;
+            let Behavior::Tabs(tabs) = &self.controls[owner.control].behavior else {
+                return None;
+            };
+            let target = match owner.part {
+                TAB | CLOSE => node,
+                PANEL => {
+                    let selected = tabs.selected.as_ref()?;
+                    tabs.tabs
+                        .iter()
+                        .find(|tab| tab.panel == Some(node) && &tab.row_key == selected)?
+                        .header
+                }
+                _ => return None,
+            };
+            Some((owner.control, target))
+        })
     }
 
     fn select_focused_tab(
@@ -521,6 +561,7 @@ impl BaseRuntime {
         let seat = SeatId::PRIMARY;
         if control.edit_key().is_some()
             || !control.writable()
+            || !control.accepts_edit(value)
             || !tree.can_interact_for_seat(surface, seat, root, Interaction::Edit)
         {
             return None;
@@ -717,6 +758,7 @@ impl BaseRuntime {
         self.sync_accessibility_tab_focus(tree);
         self.sync_overlay_anchors(tree, None);
         self.reconcile_menu_pointer_focus(tree);
+        self.sync_paused_toasts(tree);
         let indicators: smallvec::SmallVec<[_; 4]> = self.indicators.iter().copied().collect();
         for id in indicators {
             self.sync_indicator(tree, id);

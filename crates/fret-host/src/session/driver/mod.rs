@@ -35,53 +35,95 @@ pub(super) struct Driver<A> {
     pub(super) gpu_recovery: GpuRecovery,
 }
 
-impl HostSession {
-    fn accessibility_blocked(&mut self, id: HostWindowId, event: &AccessEventKind) -> bool {
-        let surface_has_modal = |surface| {
-            self.surfaces
-                .get(&surface)
-                .is_some_and(|(ui, _)| ui.tree.active_modal_for(ui.root, ui.root).is_some())
-        };
-        let owns_modal = |id| {
-            self.windows.get(&id).is_some_and(|window| {
-                !window.retiring
-                    && (window.active.is_some_and(surface_has_modal)
-                        || id == HostWindowId::PRIMARY
-                            && self.dock.as_ref().is_some_and(|dock| {
-                                dock.presented.as_ref().is_some_and(|frame| {
-                                    frame
-                                        .panes
-                                        .panes()
-                                        .iter()
-                                        .any(|pane| surface_has_modal(dock.surface(pane.item)))
-                                })
-                            }))
-            })
-        };
-        accessibility_blocked_by_modal(
-            id,
-            event,
-            &mut self.modal_lock_window_id,
-            self.windows.keys().copied(),
-            owns_modal,
-        )
+#[derive(Clone, Copy)]
+struct ModalInputLock {
+    window: HostWindowId,
+    pane: Option<SurfaceId>,
+}
+
+impl ModalInputLock {
+    fn blocks_window(self, window: HostWindowId, popup_owner: Option<HostWindowId>) -> bool {
+        self.window != window && popup_owner != Some(self.window)
+    }
+
+    fn blocks_pane(self, window: HostWindowId, target: Option<SurfaceId>) -> bool {
+        self.window == window && self.pane.is_some_and(|pane| Some(pane) != target)
     }
 }
 
-fn accessibility_blocked_by_modal(
-    id: HostWindowId,
-    event: &AccessEventKind,
-    lock: &mut Option<HostWindowId>,
-    windows: impl Iterator<Item = HostWindowId>,
-    owns_modal: impl Fn(HostWindowId) -> bool,
-) -> bool {
-    if !matches!(event, AccessEventKind::ActionRequested(_)) {
-        return false;
+impl HostSession {
+    fn surface_has_modal(&self, surface: SurfaceId) -> bool {
+        self.surfaces
+            .get(&surface)
+            .is_some_and(|(ui, _)| ui.tree.active_modal_for(ui.root, ui.root).is_some())
     }
-    if lock.is_none_or(|owner| !owns_modal(owner)) {
-        *lock = windows.filter(|&id| owns_modal(id)).min();
+
+    fn dock_modal_pane(&self) -> Option<SurfaceId> {
+        let dock = self.dock.as_ref()?;
+        let frame = dock.presented.as_ref()?;
+        let active = self.windows.get(&HostWindowId::PRIMARY)?.active;
+        active
+            .filter(|&surface| dock.placement(surface).is_some() && self.surface_has_modal(surface))
+            .or_else(|| {
+                frame
+                    .panes
+                    .panes()
+                    .iter()
+                    .map(|pane| dock.surface(pane.item))
+                    .find(|&surface| self.surface_has_modal(surface))
+            })
     }
-    lock.is_some_and(|owner| owner != id)
+
+    fn window_modal(&self, id: HostWindowId) -> Option<ModalInputLock> {
+        let window = self.windows.get(&id).filter(|window| !window.retiring)?;
+        let pane = if id == HostWindowId::PRIMARY && self.dock.is_some() {
+            Some(self.dock_modal_pane()?)
+        } else if window
+            .active
+            .is_some_and(|surface| self.surface_has_modal(surface))
+        {
+            None
+        } else {
+            return None;
+        };
+        (window.window.is_minimized() != Some(true)).then_some(ModalInputLock { window: id, pane })
+    }
+
+    fn modal_input_lock(&mut self) -> Option<ModalInputLock> {
+        let lock = self
+            .modal_lock_window_id
+            .and_then(|id| self.window_modal(id))
+            .or_else(|| {
+                self.windows
+                    .keys()
+                    .filter_map(|&id| self.window_modal(id))
+                    .min_by_key(|lock| lock.window)
+            });
+        self.modal_lock_window_id = lock.map(|lock| lock.window);
+        lock
+    }
+
+    fn modal_blocks_window(&mut self, id: HostWindowId) -> bool {
+        self.modal_input_lock().is_some_and(|lock| {
+            lock.blocks_window(
+                id,
+                self.windows
+                    .get(&id)
+                    .and_then(|window| window.popup_owner()),
+            )
+        })
+    }
+
+    fn modal_blocks_target(&mut self, id: HostWindowId, surface: Option<SurfaceId>) -> bool {
+        self.modal_input_lock().is_some_and(|lock| {
+            let window = self.windows.get(&id);
+            lock.blocks_window(id, window.and_then(|window| window.popup_owner()))
+                || lock.blocks_pane(
+                    id,
+                    surface.or_else(|| window.and_then(|window| window.active)),
+                )
+        })
+    }
 }
 
 pub(super) fn drain_actions(
@@ -607,7 +649,9 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                 let Some(&id) = self.session.native.get(&event.window_id) else {
                     return;
                 };
-                if self.session.accessibility_blocked(id, &event.window_event) {
+                if matches!(event.window_event, AccessEventKind::ActionRequested(_))
+                    && self.session.modal_blocks_window(id)
+                {
                     return;
                 }
                 if id == HostWindowId::PRIMARY
@@ -637,6 +681,9 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
                             let Some(surface) = target else {
                                 return;
                             };
+                            if self.session.modal_blocks_target(id, Some(surface)) {
+                                return;
+                            }
                             let focus = request.action == accesskit::Action::Focus;
                             let host = &mut self.session;
                             let bridge =
@@ -748,51 +795,23 @@ mod workspace_tests {
     }
 
     #[test]
-    fn sibling_accesskit_actions_require_the_modal_lock_owner() {
-        use accesskit::{Action, ActionRequest, NodeId, TreeId};
-
+    fn modal_input_allows_only_the_owner_pane_and_owned_native_popups() {
         let owner = HostWindowId::PRIMARY;
         let sibling = HostWindowId(2);
-        let event = AccessEventKind::ActionRequested(ActionRequest {
-            action: Action::Click,
-            target_tree: TreeId::ROOT,
-            target_node: NodeId(1),
-            data: None,
-        });
-        let mut lock = None;
-        let windows = [sibling, owner];
-        let owns_modal = |id| id == owner;
-
-        assert!(accessibility_blocked_by_modal(
-            sibling,
-            &event,
-            &mut lock,
-            windows.into_iter(),
-            owns_modal,
-        ));
-        assert_eq!(lock, Some(owner));
-        assert!(!accessibility_blocked_by_modal(
-            owner,
-            &event,
-            &mut lock,
-            windows.into_iter(),
-            owns_modal,
-        ));
-        assert!(!accessibility_blocked_by_modal(
-            sibling,
-            &AccessEventKind::InitialTreeRequested,
-            &mut lock,
-            windows.into_iter(),
-            owns_modal,
-        ));
-        assert!(!accessibility_blocked_by_modal(
-            sibling,
-            &event,
-            &mut lock,
-            windows.into_iter(),
-            |_| false,
-        ));
-        assert_eq!(lock, None);
+        let popup = HostWindowId(3);
+        let pane = SurfaceId(7);
+        let lock = ModalInputLock {
+            window: owner,
+            pane: Some(pane),
+        };
+        assert!(lock.blocks_window(sibling, None));
+        assert!(lock.blocks_window(popup, Some(sibling)));
+        assert!(!lock.blocks_window(popup, Some(owner)));
+        assert!(!lock.blocks_window(owner, None));
+        assert!(!lock.blocks_pane(popup, Some(SurfaceId(8))));
+        assert!(lock.blocks_pane(owner, Some(SurfaceId(8))));
+        assert!(lock.blocks_pane(owner, None));
+        assert!(!lock.blocks_pane(owner, Some(pane)));
     }
 
     #[test]

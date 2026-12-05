@@ -161,6 +161,44 @@ fn every_catalog_story_compiles_mounts_and_uses_its_exact_source() {
     }
 }
 
+#[test]
+fn controls_story_drags_the_range_and_switches_palettes() {
+    let mut provider = BuiltinAssetProvider::new();
+    let catalog = StoryCatalog::discover(provider.story_sources()).unwrap();
+    let story = catalog.get("app.controls").unwrap();
+    let mut ui = mount(load(&mut provider, story), story);
+    let track = ui.tree.find_by_key(ui.root(), "slider_track").unwrap();
+    let lower = ui.tree.find_by_key(track, "slider_thumb").unwrap();
+    let before = ui.tree.bounds(lower).unwrap();
+    ui.drag(&Finder::Key("slider_thumb"), [80.0, 0.0], true)
+        .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+    assert!(ui.tree.bounds(lower).unwrap().x > before.x);
+    let range = ui.mounted().unwrap().namespace().qualify("range");
+    let range = ui
+        .store
+        .get(ui.store.find_path(&range).unwrap())
+        .unwrap()
+        .as_list()
+        .unwrap();
+    assert!(range[0].as_f64().unwrap() > 25.0);
+    assert_eq!(range[1].as_f64(), Some(75.0));
+
+    let mut colors = Vec::new();
+    for theme in ["light", "dark", "high_contrast"] {
+        ui.with_mount(|tree, store, _, mount| mount.set_themes(tree, store, [theme.into()]))
+            .unwrap()
+            .unwrap();
+        ui.pump(Duration::ZERO).unwrap();
+        let color = ui.tree.style(track).unwrap().background;
+        assert!(
+            !colors.contains(&color),
+            "{theme} should repaint the slider track"
+        );
+        colors.push(color);
+    }
+}
+
 fn trigger(ui: &mut FretTester, finder: Finder<'_>) -> (fret_core::ActionId, Option<UiValue>) {
     ui.click(&finder, true).unwrap();
     ui.take_output()

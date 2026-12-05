@@ -509,30 +509,32 @@ impl InspectorController {
         Ok(None)
     }
 
-    /// Settles an explicit channel request against the latest accepted snapshot. A receipt
+    /// Settles a one-shot channel request against the latest accepted snapshot. A receipt
     /// advances that snapshot before the next request is handled, even within one action drain.
-    pub(crate) fn apply_value_request(
+    pub(crate) fn apply_edit_request(
         &mut self,
         path: &SmolStr,
         channel: Option<VectorChannel>,
-        value: UiValue,
+        mode: EditMode,
         sink: &mut dyn TransactionSink,
     ) -> Result<EditReceipt, WriteRejection> {
-        let draft = self.new_draft(path, None, EditMode::Absolute(value));
+        let draft = self.new_draft(path, None, mode);
         let receipt = sink.apply(self.field_edit(path, channel, &draft)?)?;
         if let Some(field) = self.fields.get_mut(path) {
             let accepted: HashMap<_, _> = receipt
                 .applied
                 .changes
                 .iter()
-                .filter_map(|change| match &change.after {
-                    EditValue::Field(value) => Some((change.target, value)),
-                    _ => None,
-                })
+                .map(|change| (change.target, &change.after))
                 .collect();
             for sample in &mut field.samples {
-                if let Some(value) = accepted.get(&sample.id) {
-                    sample.value = Ok((*value).clone());
+                match accepted.get(&sample.id).copied() {
+                    Some(EditValue::Field(value)) => sample.value = Ok(value.clone()),
+                    Some(EditValue::Override(Some(value))) => {
+                        sample.local_override = Some(Some(value.clone()));
+                        sample.value = Ok(value.clone());
+                    }
+                    _ => {}
                 }
             }
         }

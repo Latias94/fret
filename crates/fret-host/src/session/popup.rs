@@ -106,6 +106,12 @@ pub(super) struct PopupWindow {
     pub(super) dpi_resize_pending: bool,
 }
 
+impl PopupWindow {
+    pub(super) fn owner(&self) -> HostWindowId {
+        self.request.owner
+    }
+}
+
 #[derive(Debug)]
 struct InTreePopup {
     surface: SurfaceId,

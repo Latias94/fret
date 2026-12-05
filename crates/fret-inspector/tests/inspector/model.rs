@@ -1,7 +1,6 @@
 use super::*;
-use fret_inspector::{InspectorModel, ModelInspectorParts};
 
-const SKIN: &str = r#"@fret(1)
+pub(super) const SKIN: &str = r#"@fret(1)
 extern readonly selection: InspectorModel = "selection"
 action edit(InspectorEditRequest) = "edit"
 template Main {

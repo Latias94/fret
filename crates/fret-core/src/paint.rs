@@ -775,13 +775,6 @@ fn modal_scrims(tree: &UiTree, surface: NodeId) -> SmallVec<[ModalScrim; 4]> {
                 };
                 (bounds, None)
             } else {
-                // Shaped extents need a complementary clip to replace an underlying scrim.
-                if scrims.iter().any(|scrim: &ModalScrim| {
-                    scrim.extent.is_none()
-                        && (scrim.layer.scrim_color.a > 0.0 || scrim.layer.backdrop_blur > 0.0)
-                }) {
-                    continue;
-                }
                 (bounds, Some((world, clip)))
             }
         } else {
@@ -793,8 +786,18 @@ fn modal_scrims(tree: &UiTree, surface: NodeId) -> SmallVec<[ModalScrim; 4]> {
             };
             (bounds, None)
         };
-        let presence = paint_opacity(tree.styles.flags[layer.root].opacity)
+        let mut presence = paint_opacity(tree.styles.flags[layer.root].opacity)
             * paint_opacity(layer.scrim_opacity);
+        if panel_clip.is_some() {
+            presence *= scrims
+                .iter()
+                .filter(|scrim: &&ModalScrim| {
+                    scrim.extent.is_none()
+                        && (scrim.layer.scrim_color.a > 0.0 || scrim.layer.backdrop_blur > 0.0)
+                })
+                .map(|scrim| 1.0 - scrim.presence)
+                .product::<f32>();
+        }
         if presence > 0.0 {
             scrims.push(ModalScrim {
                 layer,
@@ -896,7 +899,7 @@ fn paint_modal_scrim(tree: &UiTree, stack: &[ModalScrim], out: &mut DrawList) ->
                 corners: Default::default(),
                 radius,
                 opacity: 1.0,
-                saturation: tree.backdrop_saturation(scrim.layer.root),
+                saturation: 1.0 + (tree.backdrop_saturation(scrim.layer.root) - 1.0) * weight,
             });
         }
         if fill.a > 0.0 {

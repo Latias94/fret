@@ -85,6 +85,8 @@ records! {
         pub sort_direction: Option<SortDirection>,
         pub keyshortcuts: Option<SmolStr>,
         pub current: Option<AriaCurrent>,
+        /// Total columns of a table or grid, including unrealized columns.
+        pub column_count: Option<usize>,
     }
     #[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
     /// A byte range in one source document.
@@ -524,6 +526,7 @@ impl SemanticsProperties {
             self.keyshortcuts = Some(keyshortcuts.clone());
         }
         self.current = control.current.or(self.current);
+        self.column_count = control.column_count.or(self.column_count);
     }
 }
 
@@ -762,8 +765,11 @@ impl UiTree {
             self.can_interact_in(root, id, intent) && self.semantic_node(id).is_some_and(|node| node.actions.contains(action))
         };
         #[must_use]
-        pub fn activate_semantic(&mut self, root: NodeId, id: NodeId) -> bool = self.semantic_action_allowed(root, id, A::ACTIVATE)
-            && self.trigger(id, &EventKind::Click, ChangeSource::Programmatic);
+        pub fn activate_semantic(&mut self, root: NodeId, id: NodeId) -> bool = {
+            if !self.semantic_action_allowed(root, id, A::ACTIVATE) { return false; }
+            self.dismiss_tooltip_on_activation(root, id);
+            self.trigger(id, &EventKind::Click, ChangeSource::Programmatic)
+        };
         pub(crate) fn set_semantics(&mut self, id: NodeId, semantics: Option<SemanticsNode>) -> () = {
             let current = self.authored_semantics(id);
             if self.kind(id).is_none() || current == semantics.as_ref() { return; }

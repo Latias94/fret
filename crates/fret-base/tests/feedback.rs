@@ -8,7 +8,7 @@ use fret_core::{
     ChangeSource, InputEvent, KeyCode, KeyStroke, NodeId, PointerButton, PointerId, PseudoState,
     SeatId, UiAction, UiTree,
     behaviors::PlacementTarget,
-    layout::{LayoutPass, ViewportMetrics},
+    layout::{LayoutPass, Length, ViewportMetrics},
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
@@ -1418,6 +1418,89 @@ fn a_hover_paused_toast_sleeps_until_pointer_leave_resumes_its_countdown() {
     );
     assert!(!ui.surface_frame(750).motion_busy);
     assert!(ui.runtime.toast_presentations(viewport).next().is_none());
+}
+
+#[test]
+fn layout_sync_resumes_a_toast_after_direct_or_accessibility_focus_leaves() {
+    for accessibility in [false, true] {
+        let skin = &SKINS[0];
+        let mut ui = Harness::new(skin);
+        let viewport = ui.control(skin.toasts);
+        let duration = Duration::from_secs(1);
+        let toast = ui.push(viewport, Toast::new("Countdown", Some(duration)));
+        let card = ui.toast(viewport, toast).node.unwrap();
+        ui.focus(ui.card_part(viewport, card, "toast-dismiss"));
+        assert!(!ui.surface_frame(0).motion_busy);
+        let _ = ui.tree.take_anim_frame_request();
+        assert!(!ui.surface_frame(5_000).motion_busy);
+        assert!(!ui.tree.has_anim_frame_request());
+        assert_eq!(
+            ui.toast(viewport, toast).timer,
+            ToastTimer::Paused(duration)
+        );
+
+        let outside = ui.part(ui.control(skin.dialog), "trigger");
+        if accessibility {
+            assert!(ui.tree.set_accessibility_focus(ui.root(), outside));
+        } else {
+            ui.tree.set_focus(Some(outside));
+        }
+        assert_eq!(ui.tree.focused(), Some(outside));
+        assert!(ui.surface_frame(5_000).motion_busy);
+        assert_eq!(
+            ui.toast(viewport, toast).timer,
+            ToastTimer::Running(duration)
+        );
+        assert!(ui.tree.take_anim_frame_request());
+        assert!(!ui.surface_frame(1_000).motion_busy);
+        assert!(ui.runtime.toast_presentations(viewport).next().is_none());
+    }
+}
+
+#[test]
+fn layout_sync_resumes_a_toast_when_it_moves_away_from_a_stationary_pointer() {
+    let skin = &SKINS[0];
+    let mut ui = Harness::new(skin);
+    let viewport = ui.control(skin.toasts);
+    let root = ui.runtime.state(viewport).unwrap().node();
+    let duration = Duration::from_secs(1);
+    let toast = ui.push(viewport, Toast::new("Countdown", Some(duration)));
+    let card = ui.toast(viewport, toast).node.unwrap();
+    ui.move_pointer(ui.point(card));
+    let _ = ui.tree.take_anim_frame_request();
+    assert!(!ui.surface_frame(0).motion_busy);
+    assert_eq!(
+        ui.toast(viewport, toast).timer,
+        ToastTimer::Paused(duration)
+    );
+
+    assert!(
+        ui.tree
+            .node_mut(root)
+            .unwrap()
+            .apply_property("margin-left", &UiValue::Length(Length::Px(240.0)))
+    );
+    assert!(ui.surface_frame(5_000).motion_busy);
+    assert_eq!(
+        ui.toast(viewport, toast).timer,
+        ToastTimer::Running(duration)
+    );
+    assert!(ui.tree.take_anim_frame_request());
+    assert!(!ui.surface_frame(1_000).motion_busy);
+    assert!(ui.runtime.toast_presentations(viewport).next().is_none());
+
+    let persistent = ui.push(viewport, Toast::new("Persistent", None));
+    ui.move_pointer(ui.point(ui.toast(viewport, persistent).node.unwrap()));
+    let _ = ui.tree.take_anim_frame_request();
+    assert!(
+        ui.tree
+            .node_mut(root)
+            .unwrap()
+            .apply_property("margin-left", &UiValue::Length(Length::Px(0.0)))
+    );
+    assert!(!ui.surface_frame(5_000).motion_busy);
+    assert!(!ui.tree.has_anim_frame_request());
+    assert_eq!(ui.toast(viewport, persistent).timer, ToastTimer::Persistent);
 }
 
 #[test]

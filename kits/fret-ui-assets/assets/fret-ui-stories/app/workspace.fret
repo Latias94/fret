@@ -224,6 +224,7 @@ export template WorkspacePage {
                             description: "Create a snapshot for review.",
                             confirm_label: "Export",
                             request_open: true,
+                            request_close: true,
                             request_dismiss: true,
                             show_cancel: true,
                             show_confirm: true,

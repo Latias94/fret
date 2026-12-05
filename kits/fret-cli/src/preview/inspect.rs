@@ -7,8 +7,8 @@ use fret_core::{NodeId, NodeKind, UiTree, text::TextLayoutCache};
 use fret_data::{DataStore, UiBlueprint, patch::MountedBlueprint};
 use fret_render::Rect;
 use fret_tooling::oracle::{
-    LayoutInput, LayoutIssueKind, LayoutPolicy, LayoutPosition, LayoutSource, inspect_layout,
-    public_key,
+    LayoutInput, LayoutIssueKind, LayoutPolicy, LayoutPosition, LayoutSource, OracleVerdict,
+    inspect_layout, public_key,
 };
 use serde::Serialize;
 
@@ -133,7 +133,9 @@ pub(super) fn collect_layout(
             TextTruncation => Some("truncated_text"),
             ConcentricRadius { .. } => None,
         };
-        if let Some(kind) = kind {
+        if let Some(kind) = kind
+            && issue.finding.verdict == OracleVerdict::Fail
+        {
             let message = match issue.kind {
                 ChildOverflow { container } => format!(
                     "{} at {:?}",
@@ -141,14 +143,16 @@ pub(super) fn collect_layout(
                 ),
                 _ => issue.finding.message.clone(),
             };
-            report.fail(
+            report.fail_oracle(
                 Phase::Layout,
                 kind,
                 message,
                 locations.get(&issue.node).cloned(),
+                issue.finding,
             );
+        } else {
+            report.record_oracle(issue.finding);
         }
-        report.record_oracle(issue.finding);
     }
     if let Some(finding) = inspection.text_scale {
         report.record_oracle(finding);

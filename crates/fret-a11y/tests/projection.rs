@@ -989,7 +989,7 @@ fn modal_scope_blocks_stale_background_requests_and_keeps_its_descendant_overlay
     assert!(tree.close_layer(unrelated));
     tree.open_layer(root, Layer::new(unrelated, LayerKind::Popover))
         .unwrap();
-    assert!(tree.can_interact_in(
+    assert!(!tree.can_interact_in(
         root,
         unrelated_button,
         fret_core::behaviors::Interaction::Activate
@@ -1444,6 +1444,53 @@ fn collection_members_inherit_counts_from_their_nearest_container() {
         .unwrap();
     assert_eq!(table.data().row_count(), Some(13));
     assert_eq!(table.data().column_count(), None);
+}
+
+#[test]
+fn explicit_column_counts_survive_empty_or_unmounted_rows() {
+    for role in [R::Grid, R::Table] {
+        let mut tree = UiTree::new();
+        let root = box_node(&mut tree, None);
+        let table = box_node(&mut tree, Some(root));
+        tree.node_mut(table)
+            .unwrap()
+            .set_semantics(Some(SemanticsNode::new(role).with(|node| {
+                node.size_of_set = Some(12);
+                node.properties_mut().column_count = Some(8);
+            })))
+            .unwrap();
+        let mut projection = Projection::new(TreeId::ROOT);
+        let mut consumer = Tree::new(projection.update(&mut tree, root), true);
+        let columns = |consumer: &Tree| {
+            consumer
+                .state()
+                .node_by_tree_local_id(access_id(table), TreeId::ROOT)
+                .unwrap()
+                .data()
+                .column_count()
+        };
+        assert_eq!(columns(&consumer), Some(8));
+
+        let row = box_node(&mut tree, Some(table));
+        tree.node_mut(row)
+            .unwrap()
+            .set_semantics(Some(
+                SemanticsNode::new(R::Row).with(|node| node.size_of_set = Some(4)),
+            ))
+            .unwrap();
+        replay(&mut consumer, projection.update(&mut tree, root));
+        assert_eq!(columns(&consumer), Some(8));
+
+        let mut semantic = ControlSemantics {
+            role,
+            ..Default::default()
+        };
+        semantic.properties_mut().column_count = Some(10);
+        tree.set_control_semantics(table, Some(semantic));
+        assert!(tree.remove_subtree(row));
+        replay(&mut consumer, projection.update(&mut tree, root));
+        assert_eq!(columns(&consumer), Some(10));
+    }
 }
 
 #[test]

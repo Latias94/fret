@@ -69,6 +69,10 @@ style (.app-checkbox-group-item:disabled) {
     border-color: $(border.default)
     cursor: "auto"
 }
+style (.app-checkbox-group-item:checked:disabled) {
+    inset-shadow-color: $(text.disabled)
+    inset-shadow-spread: 2px
+}
 style (.app-checkbox-group-label) {
     color: $(text.primary)
     font-family: $(font.ui)

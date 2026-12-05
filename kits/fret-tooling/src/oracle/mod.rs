@@ -1,20 +1,27 @@
 //! Read-only QA for settled headless surfaces. Callers supply their own frame clock and assets.
 
+pub mod baseline;
+mod geometry;
 mod layout;
+mod text_scale;
 mod visual;
 mod wake;
 
+pub use geometry::inspect_geometry;
 pub use layout::{
     LayoutInput, LayoutInspection, LayoutIssue, LayoutIssueKind, LayoutNode, LayoutPolicy,
     LayoutPosition, LayoutSource, inspect_layout,
 };
+pub use text_scale::{TextScaleSample, inspect_text_scale};
 pub use visual::{FocusBaseline, inspect_focus, inspect_resting_border};
-pub use wake::{WakeAttribution, WakeObservation, inspect_idle, inspect_wake_pair};
+pub use wake::{WakeAttribution, WakeObservation, inspect_idle, inspect_wake_pair, wake_finding};
 
 use fret_core::{NodeId, UiTree, semantics::SemanticsFlags};
 use fret_render::Rect;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
+use self::baseline::{AuditBaseline, AuditBaselineMatch, AuditDate};
 use crate::{Applicability, RelatedSpan};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -56,8 +63,18 @@ pub enum CoverageLimit {
 pub struct OracleRepro {
     pub viewport: [u32; 2],
     pub theme: String,
+    #[serde(default = "one")]
+    pub text_scale: f32,
+    #[serde(default)]
+    pub warmup_frames: u32,
+    #[serde(default)]
+    pub sampled_frames: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,6 +115,12 @@ pub enum Measurements {
         scalable: usize,
         fixed: usize,
     },
+    TextScalePair {
+        physical_ppem: Vec<[f32; 2]>,
+        expected_sizes: usize,
+        new_overlap: Option<Rect>,
+        layout_failures: usize,
+    },
     Constraints {
         guards: Vec<String>,
     },
@@ -119,6 +142,16 @@ pub struct OracleFinding {
     pub repro: Option<OracleRepro>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_limit: Option<CoverageLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineEvidence {
+    pub owner: String,
+    pub rationale: String,
+    pub expires: String,
+    pub expired: bool,
 }
 
 impl OracleFinding {
@@ -146,6 +179,7 @@ impl OracleFinding {
             measurements,
             repro: None,
             coverage_limit: None,
+            baseline: None,
         }
     }
 
@@ -158,6 +192,27 @@ impl OracleFinding {
     fn limited(mut self, limit: CoverageLimit) -> Self {
         self.coverage_limit = Some(limit);
         self
+    }
+
+    pub fn accessibility_failure(
+        rule: &str,
+        message: &str,
+        tree: &UiTree,
+        node: Option<NodeId>,
+    ) -> Self {
+        let mut finding = Self::new(
+            rule,
+            OracleVerdict::Fail,
+            OracleStatus::Enforced,
+            message,
+            Measurements::Constraints {
+                guards: vec!["accessibility_projection".into()],
+            },
+        );
+        if let Some(node) = node {
+            finding = finding.at(tree, node);
+        }
+        finding
     }
 }
 
@@ -190,12 +245,7 @@ impl Default for OracleReport {
 
 impl OracleReport {
     pub fn push(&mut self, finding: OracleFinding) {
-        use OracleVerdict::*;
-        self.verdict = match (self.verdict, finding.verdict, finding.status) {
-            (Fail, _, _) | (_, Fail, OracleStatus::Enforced) => Fail,
-            (NeedsReview, _, _) | (_, NeedsReview | Fail, _) => NeedsReview,
-            _ => Pass,
-        };
+        self.verdict = combined_verdict(self.verdict, &finding);
         self.findings.push(finding);
     }
 
@@ -226,5 +276,51 @@ impl OracleReport {
 
     pub fn failed(&self) -> bool {
         self.verdict == OracleVerdict::Fail
+    }
+
+    /// Applies exact file/story waivers while retaining raw failures as evidence.
+    pub fn apply_baseline(
+        &mut self,
+        baseline: &AuditBaseline,
+        file: &str,
+        story: Option<&str>,
+        today: AuditDate,
+    ) -> BTreeSet<String> {
+        let mut waived = BTreeSet::new();
+        self.verdict = OracleVerdict::Pass;
+        for finding in &mut self.findings {
+            finding.baseline = None;
+            if finding.verdict == OracleVerdict::Fail
+                && finding.status == OracleStatus::Enforced
+                && finding.rule_id != "cannot_satisfy_constraints"
+                && let Some(entry) = baseline.lookup(&finding.rule_id, file, story, today)
+            {
+                let (entry, expired) = match entry {
+                    AuditBaselineMatch::Active(entry) => (entry, false),
+                    AuditBaselineMatch::Expired(entry) => (entry, true),
+                };
+                finding.baseline = Some(BaselineEvidence {
+                    owner: entry.owner.clone(),
+                    rationale: entry.rationale.clone(),
+                    expires: entry.expires.to_string(),
+                    expired,
+                });
+                if !expired {
+                    waived.insert(finding.rule_id.clone());
+                    continue;
+                }
+            }
+            self.verdict = combined_verdict(self.verdict, finding);
+        }
+        waived
+    }
+}
+
+fn combined_verdict(verdict: OracleVerdict, finding: &OracleFinding) -> OracleVerdict {
+    use OracleVerdict::*;
+    match (verdict, finding.verdict, finding.status) {
+        (Fail, _, _) | (_, Fail, OracleStatus::Enforced) => Fail,
+        (NeedsReview, _, _) | (_, NeedsReview | Fail, _) => NeedsReview,
+        _ => Pass,
     }
 }

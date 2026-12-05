@@ -69,6 +69,10 @@ style (.app-segments-item:focus-visible:not(:disabled)) {
     ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
     @transition(border-color, 0.0ms, "linear")
 }
+style (.app-segments-item:checked:focus-visible:not(:disabled)) {
+    inset-shadow-color: $(accent.primary)
+    inset-shadow-spread: 2px
+}
 style (.app-segments-item:is(:invalid, .invalid, [data-visual-invalid]):focus-visible:not(:disabled)) {
     border-color: $(status.danger)
     ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)
@@ -91,6 +95,7 @@ export template SegmentedControl {
     param items: List<ChoiceItem>
     param inout selected: RowKey? = null
     param label: String = "View"
+    param activation: String = "automatic"
     param disabled: Bool = false
     param aria_invalid: Bool = false
     event change(RowKey)
@@ -100,6 +105,7 @@ export template SegmentedControl {
         radio_group &segmented_control @part(root) ...root {
             class: "app-segments"
             orientation: "horizontal"
+            activation: activation
             aria-label: label
             aria-invalid: aria_invalid
             value <=>? selected

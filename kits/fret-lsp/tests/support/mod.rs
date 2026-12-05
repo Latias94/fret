@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tower_lsp_server::ls_types::Uri;
@@ -23,6 +25,7 @@ pub struct Session {
     io: BufReader<DuplexStream>,
     id: u64,
     pending: Vec<Value>,
+    message_timeout: Duration,
 }
 
 impl Session {
@@ -51,6 +54,7 @@ impl Session {
             io: BufReader::new(client),
             id: 0,
             pending: Vec::new(),
+            message_timeout: Duration::from_secs(10),
         };
         let init = session
             .request(
@@ -67,12 +71,17 @@ impl Session {
         session
     }
 
+    pub fn with_message_timeout(mut self, timeout: Duration) -> Self {
+        self.message_timeout = timeout;
+        self
+    }
+
     async fn send(&mut self, value: Value) {
         self.io.write_all(&wire::frame(&value)).await.unwrap();
     }
 
     async fn read(&mut self) -> Value {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(self.message_timeout, async {
             let mut len = None;
             loop {
                 let mut header = String::new();

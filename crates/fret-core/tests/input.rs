@@ -2,7 +2,7 @@ use fret_core::EventKind;
 use fret_core::behaviors::{Layer, LayerKind};
 use fret_core::input::{
     ContextTag, CueId, CueSpec, CueTrigger, CursorIcon, HapticKind, KeyBinding, KeyChord, KeyCode,
-    KeyStroke, Modifiers, PointerCapture,
+    KeyStroke, Modifiers, PointerCapture, PointerPhase,
 };
 use fret_core::{
     ActionId, ActionInterner, ActiveInputDevice, ChangeSource, CommitPolicy, EditPhase, InputEvent,
@@ -2041,9 +2041,13 @@ fn active_popover_editor_wants_keys_above_an_unavailable_modal_and_keeps_its_tra
             ..Default::default()
         }),
     );
-    for (id, kind) in [(modal, LayerKind::Modal), (popover, LayerKind::Popover)] {
-        tree.open_layer(root, Layer::new(id, kind)).unwrap();
-    }
+    tree.open_layer(root, Layer::new(modal, LayerKind::Modal))
+        .unwrap();
+    tree.open_layer(
+        root,
+        Layer::new(popover, LayerKind::Popover).with(|layer| layer.anchor = Some(behind)),
+    )
+    .unwrap();
     assert!(!tree.wants_keyboard(root));
     assert!(tree.set_focus_in(root, editor));
     assert!(tree.is_text_editing(editor) && tree.wants_keyboard(root));
@@ -2179,6 +2183,31 @@ fn passive_hud_wheel_and_non_primary_buttons_pass_through_without_blurring() {
         Default::default(),
     );
     assert_eq!(tree.focused(), None);
+}
+
+#[test]
+fn pointer_leave_clears_pressed_pseudo_until_the_pointer_moves_back_inside() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let button = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 20.0));
+    tree.set_click_action(button, Some(ActionId(35)));
+    let mouse = PointerId::Mouse;
+    let dispatch = |tree: &mut UiTree, event| tree.dispatch(root, event, Default::default());
+    let active = |tree: &UiTree| tree.pseudo_state(button).contains(PseudoState::ACTIVE);
+    dispatch(&mut tree, down(mouse, 5.0, 5.0));
+    assert!(active(&tree));
+    dispatch(&mut tree, InputEvent::PointerLeave { id: mouse });
+    assert!(!active(&tree));
+    assert_eq!(tree.pointer_capture(mouse).unwrap().target, button);
+    dispatch(&mut tree, PointerPhase::Move([0.0; 2]).at(mouse, [5.0; 2]));
+    assert!(active(&tree));
+    dispatch(&mut tree, InputEvent::PointerLeave { id: mouse });
+    dispatch(
+        &mut tree,
+        PointerPhase::Up(PointerButton::Primary).at(mouse, [f32::NAN; 2]),
+    );
+    assert!(tree.pointer_capture(mouse).is_none());
+    assert!(tree.pending_actions().is_empty());
 }
 
 #[test]

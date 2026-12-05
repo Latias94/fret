@@ -27,6 +27,7 @@ export template GalleryCommandPalette {
             position: show_trigger ? "relative" : "absolute"
             width: show_trigger ? "auto" : 0
             height: show_trigger ? "auto" : 0
+            flex-shrink: 0
         }
         on dismiss => emit showcase_palette_dismiss()
         slot trigger {
@@ -36,6 +37,7 @@ export template GalleryCommandPalette {
                     variant: outline,
                     size: sm,
                 ) {
+                    root { min-width: 11rem; flex-shrink: 0 }
                     on activate => emit showcase_palette_open()
                     slot prefix {
                         icons::Icon(path: $(icons::icon.search), size: 14, color: $(text.secondary))

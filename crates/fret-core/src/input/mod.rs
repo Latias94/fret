@@ -1363,6 +1363,8 @@ impl UiTree {
                         .find(|capture| capture.surface == root && capture.spec.id == id)
                     {
                         capture.point = None;
+                        let capture = *capture;
+                        self.refresh_press_path(capture);
                     }
                     self.forget_pointer_in(root, id);
                     if self.drag_surface() == Some(root) && self.pointer_drag(id).is_some() {
@@ -1393,7 +1395,7 @@ impl UiTree {
             self.reconcile_active_pointer_hover();
         }
         if window_refocused {
-            self.cancel_tooltip(root);
+            self.suppress_restored_tooltips(root);
         } else if cancel_tooltip && !response.ime_owned {
             let new_focus = self
                 .focused_for_seat(seat)

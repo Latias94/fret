@@ -80,19 +80,10 @@ fn checks_official_registry_directories_with_their_palette_contract() {
     for registry in ["registries/fret-ui-app", "registries/fret-ui-studio"] {
         let output = fret(&["check", registry, "--builtin", "--format=json"]);
         let diagnostics: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
-        if registry == "registries/fret-ui-studio" {
-            assert!(diagnostics.is_empty(), "{registry}: {diagnostics:#?}");
-            continue;
-        }
-        for item in diagnostics {
-            assert_eq!(item["severity"], "warning", "{registry}: {item}");
-            let code = item["code"].as_str().unwrap();
-            assert!(
-                code == "W112_SAME_TIER_STATE_OVERRIDE"
-                    && item["uri"] == "@fret-ui/app/components/data_grid.fret",
-                "{registry}: {item}"
-            );
-        }
+        assert!(
+            diagnostics.is_empty(),
+            "{registry}: expected zero static diagnostics, got {diagnostics:?}"
+        );
     }
 }
 
@@ -122,7 +113,7 @@ fn exports_all_coexistence_dark_tokens_with_builtin_assets() {
         .map(|(_, group)| count(group))
         .sum();
     assert_eq!(app_theme, 85);
-    assert_eq!(app["slider"]["track"]["$value"]["hex"], "#666666");
+    assert_eq!(app["slider"]["track"]["$value"]["hex"], "#6c6c6c");
     assert!(app["control"]["height-sm"].get("$value").is_some());
     assert!(app["status"]["danger-solid"].get("$value").is_some());
     let studio = tokens["studio"].as_object().unwrap();

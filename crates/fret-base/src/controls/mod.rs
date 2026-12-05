@@ -102,7 +102,7 @@ impl Behavior {
             Self::Tabs(tabs) => tabs
                 .tabs
                 .first()
-                .map_or(UiValue::Null, |tab| UiValue::from(tab.key.as_str())),
+                .map_or(UiValue::Null, |tab| tab.row_key.to_value()),
             Self::DragNumber(number) => number.value(0.0),
             Self::Choices(choices) => choices.default_value(),
             Self::Form(form) => form.default_value(),
@@ -127,7 +127,10 @@ impl Behavior {
     pub fn accepts(&self, value: &UiValue) -> bool {
         match self {
             Self::Toggle => matches!(value, UiValue::Bool(_) | UiValue::Null),
-            Self::Tabs(_) => matches!(value, UiValue::Str(_) | UiValue::Null),
+            Self::Tabs(_) => matches!(
+                value,
+                UiValue::Null | UiValue::Str(_) | UiValue::I64(_) | UiValue::U64(_)
+            ),
             Self::DragNumber(number) => number.accepts(value),
             Self::Choices(choices) => choices.accepts(value),
             Self::Form(form) => form.accepts(value),

@@ -5,7 +5,7 @@ import "@fret-ui/icons/index.fret" as icons
 style (.app-search-input) {
     @transition(border-color, 80.0ms, "ease-out")
 }
-style (.app-search-input:hover) {
+style (.app-search-input:hover:not(:focus-within)) {
     border-color: $(border.strong)
 }
 style (.app-search-input:disabled) {

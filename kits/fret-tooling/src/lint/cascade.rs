@@ -3,7 +3,7 @@ use fret_data::{
 };
 use fret_syntax::{SyntaxKind as K, SyntaxNode, ast, decode_string_literal};
 
-use super::{has_class, literal_bool, text};
+use super::{descendants, has_class, literal_bool, text};
 use crate::semantic::index::{child, key, trimmed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,7 +34,10 @@ impl Atom {
             // Disabling a node cancels its press capture and clears :active.
             (Self::State(a), Self::State(b)) => matches!(
                 (a.as_str(), b.as_str()),
-                ("active", "disabled") | ("disabled", "active")
+                ("active", "disabled")
+                    | ("disabled", "active")
+                    | ("starting", "ending")
+                    | ("ending", "starting")
             ),
             (Self::Attribute(a, Some(one)), Self::Attribute(b, Some(two))) => a == b && one != two,
             _ => false,
@@ -93,6 +96,11 @@ impl Atom {
             Self::State(_) => M::Possible,
         }
     }
+
+    fn is_presence(&self) -> bool {
+        matches!(self, Self::State(state) if matches!(state.as_str(), "starting" | "ending" | "exiting" | "open"))
+            || matches!(self, Self::Attribute(name, _) if name == "data-state")
+    }
 }
 
 fn definite(matches: bool) -> Match {
@@ -115,8 +123,8 @@ fn atoms_match(atoms: &[Atom], node: &BlueprintNode) -> Match {
 pub(super) struct Selector {
     endpoint: Option<(String, String)>,
     positive: Vec<Atom>,
+    any_of: Vec<Vec<Vec<Atom>>>,
     excluded: Vec<Vec<Atom>>,
-    unknown: bool,
     refined: bool,
 }
 
@@ -170,12 +178,13 @@ impl Selector {
                     }
                 }
                 "is" => {
-                    let mut arms = alternatives();
-                    let first = arms.next()?;
-                    if arms.next().is_none() {
-                        self.positive.extend(flat_atoms(&first)?);
+                    let mut arms = alternatives()
+                        .map(|arm| flat_atoms(&arm))
+                        .collect::<Option<Vec<_>>>()?;
+                    if arms.len() == 1 {
+                        self.positive.append(&mut arms[0]);
                     } else {
-                        self.unknown = true;
+                        self.any_of.push(arms);
                     }
                 }
                 _ => return None,
@@ -204,11 +213,30 @@ impl Selector {
         })
     }
 
+    pub(super) fn presence_poses(&self) -> impl Iterator<Item = Self> + '_ {
+        std::iter::once(self.clone()).chain(self.any_of.iter().enumerate().flat_map(
+            move |(group, arms)| {
+                arms.iter()
+                    .filter(|arm| arm.iter().any(Atom::is_presence))
+                    .filter_map(move |arm| {
+                        let mut pose = self.clone();
+                        pose.any_of.remove(group);
+                        pose.positive.extend(arm.iter().cloned());
+                        pose.conditions_possible(&[]).then_some(pose)
+                    })
+            },
+        ))
+    }
+
     pub(super) fn without_presence(&self) -> Self {
         let mut result = self.clone();
-        result.positive.retain(|atom| !matches!(atom,
-            Atom::State(state) if matches!(state.as_str(), "starting" | "ending" | "exiting" | "open")
-        ) && !matches!(atom, Atom::Attribute(name, _) if name == "data-state"));
+        result.positive.retain(|atom| !atom.is_presence());
+        result.any_of.retain_mut(|arms| {
+            for arm in &mut *arms {
+                arm.retain(|atom| !atom.is_presence());
+            }
+            !arms.iter().any(Vec::is_empty)
+        });
         result
     }
 
@@ -220,6 +248,14 @@ impl Selector {
             }
             result = result.min(Match::Possible);
         }
+        for arms in &self.any_of {
+            let matched = arms
+                .iter()
+                .map(|arm| atoms_match(arm, node))
+                .max()
+                .unwrap_or(Match::Never);
+            result = result.min(matched);
+        }
         for excluded in &self.excluded {
             result = result.min(match atoms_match(excluded, node) {
                 Match::Certain => Match::Never,
@@ -227,15 +263,15 @@ impl Selector {
                 Match::Never => Match::Certain,
             });
         }
-        if self.unknown {
-            result.min(Match::Possible)
-        } else {
-            result
-        }
+        result
     }
 
     pub(super) fn matches_on(&self, node: &BlueprintNode) -> bool {
         self.matches(node) == Match::Certain
+    }
+
+    pub(super) fn could_match_on(&self, node: &BlueprintNode) -> bool {
+        self.matches(node) != Match::Never
     }
 
     fn same_target(&self, other: &Self, local: bool) -> bool {
@@ -244,23 +280,32 @@ impl Selector {
         }
         local
             || self.positive.iter().any(|atom| {
-                matches!(atom, Atom::Class(_) | Atom::Handle(_)) && other.positive.contains(atom)
+                matches!(atom, Atom::Tag(_) | Atom::Class(_) | Atom::Handle(_))
+                    && other.positive.contains(atom)
             })
     }
 
     fn intersection(&self, other: &Self) -> Option<Self> {
-        if self.unknown || other.unknown {
-            return None;
-        }
         let mut result = self.clone();
         result.positive.extend(other.positive.iter().cloned());
+        result.any_of.extend(other.any_of.iter().cloned());
         result.excluded.extend(other.excluded.iter().cloned());
-        let impossible = result
-            .positive
-            .iter()
-            .any(|atom| result.positive.iter().any(|other| atom.conflicts(other)))
-            || result.excluded.iter().any(|atoms| result.requires(atoms));
-        (!impossible).then_some(result)
+        (result.conditions_possible(&[])
+            && result
+                .any_of
+                .iter()
+                .all(|arms| arms.iter().any(|arm| result.conditions_possible(arm))))
+        .then_some(result)
+    }
+
+    fn conditions_possible(&self, extra: &[Atom]) -> bool {
+        let positive = || self.positive.iter().chain(extra);
+        !positive().any(|atom| positive().any(|other| atom.conflicts(other)))
+            && !self.excluded.iter().any(|atoms| {
+                atoms
+                    .iter()
+                    .all(|atom| positive().any(|other| other.implies(atom)))
+            })
     }
 
     fn requires(&self, atoms: &[Atom]) -> bool {
@@ -269,10 +314,19 @@ impl Selector {
             .all(|atom| self.positive.iter().any(|required| required.implies(atom)))
     }
 
+    fn data_active(&self) -> bool {
+        self.positive
+            .iter()
+            .any(|atom| matches!(atom, Atom::Attribute(name, Some(value)) if name == "data-active" && value == "true"))
+    }
+
     pub(super) fn implies(&self, other: &Self) -> bool {
-        !other.unknown
-            && (other.endpoint.is_none() || other.endpoint == self.endpoint)
+        (other.endpoint.is_none() || other.endpoint == self.endpoint)
             && self.requires(&other.positive)
+            && other
+                .any_of
+                .iter()
+                .all(|arms| self.any_of.contains(arms) || arms.iter().any(|arm| self.requires(arm)))
             && other.excluded.iter().all(|atoms| {
                 atoms.iter().any(|atom| {
                     self.positive
@@ -287,6 +341,12 @@ impl Selector {
     }
 
     fn losing_state(&self, later: &Self) -> Option<&'static str> {
+        if self.data_active() && later.state("focus-visible") && !later.data_active() {
+            return Some(r#"[data-active="true"]"#);
+        }
+        if self.state("focus-visible") && later.data_active() && !later.state("focus-visible") {
+            return Some(":focus-visible");
+        }
         if ["hover", "open", "selected"]
             .into_iter()
             .any(|state| later.state(state))
@@ -303,9 +363,13 @@ impl Selector {
                 )
             })
         {
-            for state in ["disabled", "active", "drag-over"] {
+            for (state, selector) in [
+                ("disabled", ":disabled"),
+                ("active", ":active"),
+                ("drag-over", ":drag-over"),
+            ] {
                 if self.state(state) && !later.state(state) {
-                    return Some(state);
+                    return Some(selector);
                 }
             }
         }
@@ -313,7 +377,7 @@ impl Selector {
             && later.state("active")
             && self.requires(&later.positive)
             && !later.requires(&self.positive))
-        .then_some("active")
+        .then_some(":active")
     }
 }
 
@@ -411,6 +475,7 @@ fn rules(nodes: &[BlueprintNode]) -> Vec<Rule<'_>> {
 pub(super) struct StyleIndex<'a> {
     shared: Vec<Rule<'a>>,
     themed: Vec<Vec<Rule<'a>>>,
+    nodes: Vec<&'a BlueprintNode>,
 }
 
 impl<'a> StyleIndex<'a> {
@@ -421,13 +486,14 @@ impl<'a> StyleIndex<'a> {
                 .declarations("theme")
                 .map(|theme| rules(&theme.children))
                 .collect(),
+            nodes: descendants(&blueprint.declarations).collect(),
         }
     }
 
     pub(super) fn collisions(&self) -> impl Iterator<Item = Collision<'a>> + '_ {
         std::iter::once(&self.shared)
             .chain(&self.themed)
-            .flat_map(|rules| collisions(rules, None))
+            .flat_map(|rules| collisions(rules, None, &self.nodes))
     }
 
     pub(super) fn for_node(&self, node: &'a BlueprintNode) -> NodeStyles<'a, '_> {
@@ -449,7 +515,7 @@ type Rank = (u8, u8, bool, usize);
 
 impl<'a> NodeStyles<'a, '_> {
     pub(super) fn collisions(&self) -> Vec<Collision<'a>> {
-        collisions(&self.local, Some(self.node))
+        collisions(&self.local, Some(self.node), &[])
     }
 
     fn matching<'view, T: Copy + 'view>(
@@ -533,9 +599,7 @@ impl<'a> NodeStyles<'a, '_> {
         let candidates = || {
             self.matching(|rule| positive_transition(rule.node, name))
                 .filter_map(|(rank, matches, animated, selector)| {
-                    if !pose.unknown && !selector.unknown && selector.intersection(pose).is_none() {
-                        return None;
-                    }
+                    selector.intersection(pose)?;
                     let certain =
                         matches == Match::Certain || (rank.1 != 1 && pose.implies(selector));
                     Some((rank, certain, animated))
@@ -580,18 +644,25 @@ pub(super) struct Collision<'a> {
     pub(super) properties: Vec<&'static str>,
 }
 
-fn collisions<'a>(rules: &[Rule<'a>], owner: Option<&BlueprintNode>) -> Vec<Collision<'a>> {
-    const PAINT: [(&str, &str); 3] = [
-        ("background", "bg"),
-        ("text-color", "color"),
-        ("border-color", "border-color"),
+fn collisions<'a>(
+    rules: &[Rule<'a>],
+    owner: Option<&BlueprintNode>,
+    nodes: &[&BlueprintNode],
+) -> Vec<Collision<'a>> {
+    const PAINT: [(&str, &str, bool); 6] = [
+        ("background", "bg", false),
+        ("text-color", "color", false),
+        ("border-color", "border-color", false),
+        ("ring-width", "ring-width", true),
+        ("ring-offset", "ring-offset", true),
+        ("ring-color", "ring-color", true),
     ];
     let mut results = Vec::new();
-    for (order, later) in rules
-        .iter()
-        .enumerate()
-        .filter(|(_, rule)| PAINT.iter().any(|(name, _)| rule.property(name).is_some()))
-    {
+    for (order, later) in rules.iter().enumerate().filter(|(_, rule)| {
+        PAINT
+            .iter()
+            .any(|(name, _, _)| rule.property(name).is_some())
+    }) {
         for earlier in rules[..order].iter().filter(|rule| {
             rule.layer == later.layer
                 && (rule.node.span.file_id == later.node.span.file_id || rule.node.exported)
@@ -614,8 +685,10 @@ fn collisions<'a>(rules: &[Rule<'a>], owner: Option<&BlueprintNode>) -> Vec<Coll
                     }) {
                         continue;
                     }
-                    for (name, display) in PAINT {
-                        if property_hits.contains(&display)
+                    for (name, display, focus_ring) in PAINT {
+                        if (focus_ring
+                            && !matches!(losing, r#"[data-active="true"]"# | ":focus-visible"))
+                            || property_hits.contains(&display)
                             || owner.is_some_and(|node| {
                                 node.tag != "use" && fixed_property(node, name).is_some()
                             })
@@ -625,6 +698,22 @@ fn collisions<'a>(rules: &[Rule<'a>], owner: Option<&BlueprintNode>) -> Vec<Coll
                                 .is_some_and(|(left, right)| left.value != right.value)
                         {
                             continue;
+                        }
+                        if owner.is_none() && overlap.endpoint.is_none() {
+                            let mut matching = nodes
+                                .iter()
+                                .copied()
+                                .filter(|node| {
+                                    super::style_visible(earlier.node, node)
+                                        && super::style_visible(later.node, node)
+                                        && overlap.matches(node) != Match::Never
+                                })
+                                .peekable();
+                            if matching.peek().is_some()
+                                && matching.all(|node| fixed_property(node, name).is_some())
+                            {
+                                continue;
+                            }
                         }
                         if rules.iter().enumerate().any(|(index, rule)| {
                             (rule.layer > later.layer

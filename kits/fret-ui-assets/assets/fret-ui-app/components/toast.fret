@@ -137,6 +137,13 @@ style (.app-toast-card-message) {
     max-lines: 4
     text-overflow: "ellipsis"
 }
+style (.app-toast-card-message[data-tone="neutral"]) { color: $(text.primary) }
+style (.app-toast-card-message[data-tone="info"]) { color: $(status.info-ink) }
+style (.app-toast-card-message[data-tone="success"]) { color: $(status.success-ink) }
+style (.app-toast-card-message[data-tone="warning"]) { color: $(status.warning-ink) }
+style (.app-toast-card-message[data-tone="danger"], .app-toast-card-message[data-urgent="true"]) {
+    color: $(status.danger-ink)
+}
 style (.app-toast-dismiss[button-variant=ghost]) {
     width: $(control.height-xs)
     flex-shrink: 0

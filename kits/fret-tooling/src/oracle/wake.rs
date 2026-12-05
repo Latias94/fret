@@ -19,6 +19,8 @@ pub struct WakeObservation {
     pub repainted: bool,
     /// Includes caller-owned controller and choreography work.
     pub motion_busy: bool,
+    #[serde(default)]
+    pub pending_layout_feedback: bool,
 }
 
 impl WakeObservation {
@@ -40,29 +42,74 @@ impl WakeObservation {
             sources,
             repainted,
             motion_busy,
+            pending_layout_feedback: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_layout_feedback(mut self, pending: bool) -> Self {
+        self.pending_layout_feedback = pending;
+        self
+    }
+
+    pub fn is_quiet(&self) -> bool {
+        !self.repainted && !self.has_work()
+    }
+
+    pub fn active_redraw(&self) -> bool {
+        self.repainted && self.has_work()
+    }
+
+    fn has_work(&self) -> bool {
+        self.motion_busy
+            || self.pending_layout_feedback
+            || self
+                .sources
+                .iter()
+                .any(|entry| entry.source != WakeSourceKind::CaretBlink)
     }
 
     fn has(&self, source: WakeSourceKind) -> bool {
         self.sources.iter().any(|entry| entry.source == source)
     }
+
+    fn has_only_bounded_motion(&self) -> bool {
+        use WakeSourceKind::*;
+        let mut bounded = false;
+        for source in &self.sources {
+            match source.source {
+                Animation | Transition | LayoutTransition | Entrance | Exit | TooltipTimer
+                | ShortcutTimer | SafeCorridorTimer | ScrollMotion => bounded = true,
+                CaretBlink | ExternalFrameRequest => {}
+                _ => return false,
+            }
+        }
+        bounded
+    }
 }
 
 pub fn inspect_idle(previous: &WakeObservation, idle: WakeObservation) -> OracleFinding {
     use OracleVerdict::*;
-    let (verdict, message) = if previous.has(WakeSourceKind::ExternalFrameRequest)
+    let bounded_motion = previous.has_only_bounded_motion() && idle.has_only_bounded_motion();
+    let (verdict, message) = if previous.pending_layout_feedback && idle.pending_layout_feedback {
+        (
+            Fail,
+            "Layout feedback continued to schedule work past the settling budget",
+        )
+    } else if !bounded_motion
+        && previous.has(WakeSourceKind::ExternalFrameRequest)
         && idle.has(WakeSourceKind::ExternalFrameRequest)
     {
         (
             Fail,
             "Consecutive frames requested another redraw after warmup",
         )
-    } else if idle.motion_busy
-        || idle
-            .sources
-            .iter()
-            .any(|entry| entry.source != WakeSourceKind::CaretBlink)
-    {
+    } else if !bounded_motion && previous.motion_busy && idle.motion_busy {
+        (
+            Fail,
+            "Motion continued to schedule redraw past the settling budget",
+        )
+    } else if idle.has_work() {
         (
             NeedsReview,
             "The surface still has scheduled work after the settling budget",
@@ -101,12 +148,9 @@ pub fn inspect_wake_pair(
     previous_idle: &WakeObservation,
     idle: WakeObservation,
 ) {
-    let mut finding = inspect_idle(previous_idle, idle);
-    let active_works = active.repainted && (active.motion_busy || !active.sources.is_empty());
+    let active_works = active.active_redraw();
+    let finding = wake_finding(Some(active), previous_idle, idle);
     let failed = finding.verdict == OracleVerdict::Fail;
-    if let Measurements::Wake { active: sample, .. } = &mut finding.measurements {
-        *sample = Some(active);
-    }
     report.push(finding);
     if failed || !active_works {
         report.cannot_satisfy(
@@ -114,4 +158,16 @@ pub fn inspect_wake_pair(
             "The fixture must redraw while active and settle when idle",
         );
     }
+}
+
+pub fn wake_finding(
+    active: Option<WakeObservation>,
+    previous_idle: &WakeObservation,
+    idle: WakeObservation,
+) -> OracleFinding {
+    let mut finding = inspect_idle(previous_idle, idle);
+    if let Measurements::Wake { active: sample, .. } = &mut finding.measurements {
+        *sample = active;
+    }
+    finding
 }

@@ -261,9 +261,9 @@ fn wheel_chains_through_nested_viewports_and_implied_trackpad_bounce_settles() {
 }
 
 #[test]
-fn trackpad_stays_on_the_inner_viewport_at_its_edge_even_when_the_cursor_leaves_it() {
+fn trackpad_chains_unused_delta_to_the_outer_viewport_without_rehit() {
     for (initial_phase, reduced) in [(ScrollPhase::Started, false), (ScrollPhase::Moved, true)] {
-        let (mut tree, root, inner, row) = nested_viewports(OverscrollBehavior::Auto);
+        let (mut tree, root, inner, _) = nested_viewports(OverscrollBehavior::Auto);
         tree.set_reduced_motion(reduced);
         for (phase, delta, point) in [
             (initial_phase, 24.0, [20.0, 20.0]),
@@ -274,8 +274,7 @@ fn trackpad_stays_on_the_inner_viewport_at_its_edge_even_when_the_cursor_leaves_
             assert!(response.consumed);
         }
         assert_eq!(tree.scroll_offset(inner), [0.0, 30.0]);
-        assert_eq!(tree.scroll_offset(root), [0.0, 0.0]);
-        assert_eq!(tree.visual_bounds(row).unwrap().y < -30.0, !reduced);
+        assert_eq!(tree.scroll_offset(root), [0.0, 39.0]);
 
         let _ = tree.dispatch(
             root,
@@ -283,7 +282,6 @@ fn trackpad_stays_on_the_inner_viewport_at_its_edge_even_when_the_cursor_leaves_
             Default::default(),
         );
         let _ = tree.tick_animations(1.0);
-        assert_eq!(tree.visual_bounds(row).unwrap().y, -30.0);
         assert!(!tree.has_active_animations());
     }
 }
@@ -551,8 +549,8 @@ fn locked_trackpad_trace_separates_geometry_from_ownership_and_containment() {
     for (behavior, reason, decision) in [
         (
             OverscrollBehavior::Auto,
-            RoutingReason::LockedScrollBoundary,
-            ScrollDecision::LockedBoundary,
+            RoutingReason::Scrolled,
+            ScrollDecision::Scrolled,
         ),
         (
             OverscrollBehavior::Contain,
@@ -590,9 +588,19 @@ fn locked_trackpad_trace_separates_geometry_from_ownership_and_containment() {
         assert_eq!(route.hit_path.first(), Some(&hit));
         assert!(!route.hit_path.contains(&inner));
         assert_eq!(route.gesture_owner, Some(inner));
-        assert_eq!(route.final_target, Some(inner));
+        let expected_target = if behavior == OverscrollBehavior::Auto {
+            root
+        } else {
+            inner
+        };
+        assert_eq!(route.final_target, Some(expected_target));
         assert_eq!(route.reason, reason);
-        assert_eq!(route.scroll_candidates[0].axes[1], Some(decision));
+        assert!(
+            route
+                .scroll_candidates
+                .iter()
+                .any(|candidate| candidate.axes[1] == Some(decision))
+        );
     }
 }
 
@@ -1670,6 +1678,59 @@ fn closing_overlay_after_ended_keeps_only_the_short_momentum_handoff() {
             .consumed
         );
         assert_eq!(tree.scroll_offset(root), [0.0, 7.0]);
+    }
+}
+
+#[test]
+fn a_blurred_panes_overlay_owns_the_raw_momentum_tail_even_with_shift() {
+    use fret_core::behaviors::{Layer, LayerKind};
+
+    for blur in [false, true] {
+        let (mut tree, root, _, _) = nested_viewports(OverscrollBehavior::Auto);
+        let popup = viewport(&mut tree, 90.0, 80.0);
+        tree.append_child(root, popup).unwrap();
+        tree.open_layer(
+            root,
+            Layer::new(popup, LayerKind::Popover).with(|layer| {
+                layer.dismiss_on_escape = true;
+                layer.dismiss_on_blur = true;
+            }),
+        )
+        .unwrap();
+        layout(&mut tree);
+        let rect = tree.visual_bounds(popup).unwrap();
+        let point = [rect.x + 5.0, rect.y + 5.0];
+        for (phase, delta) in [(ScrollPhase::Started, 8.0), (ScrollPhase::Ended, 0.0)] {
+            let _ = tree.dispatch(root, trackpad(phase, delta, point), Default::default());
+        }
+        let dismiss = if blur {
+            InputEvent::WindowFocus(false)
+        } else {
+            InputEvent::KeyDown {
+                stroke: fret_core::KeyStroke::logical(
+                    fret_core::KeyCode::Escape,
+                    Modifiers::default(),
+                ),
+                repeat: false,
+            }
+        };
+        let _ = tree.dispatch(root, dismiss, Default::default());
+        assert!(!tree.layers().contains(popup));
+        let _ = tree.dispatch(root, InputEvent::WindowFocus(true), Default::default());
+        let tail = PointerPhase::TrackpadScroll(
+            [0.0, 10.0],
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ScrollPhase::Moved,
+        );
+        assert!(
+            tree.dispatch(root, tail.at(PointerId::Mouse, point), Default::default())
+                .consumed
+        );
+        assert!(tree.has_retired_wheel_gesture(root, PointerId::Mouse));
+        assert_eq!(tree.scroll_offset(root), [0.0; 2]);
     }
 }
 

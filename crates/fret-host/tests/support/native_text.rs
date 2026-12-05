@@ -297,6 +297,58 @@ fn native_escape_after_a_preedit_clear_and_redraw_retires_the_pending_commit() {
 }
 
 #[test]
+fn native_ime_disabled_keeps_the_forwarded_confirm_key_owned() {
+    for os in ["windows", "linux", "macos"] {
+        let (mut ui, mut text) = editor();
+        let node = ui.root;
+        let surface = SurfaceId::ROOT;
+        let submit = fret_core::ActionId(1);
+        ui.tree
+            .set_event_actions(node, &[(fret_core::EventKind::Submit, submit)]);
+        let mut cache = ImeCache::default();
+        cache.sync_target(
+            ImeTarget::current(surface, &ui),
+            ui.tree.ime_query(node, &mut text),
+            SurfaceCoordinates::new([240, 60], 1.0, 1.0).mapping(),
+            |_| (),
+        );
+        assert!(cache.accepts_event(&Ime::Enabled));
+        for event in [
+            Ime::Preedit("かな".into(), None),
+            Ime::Preedit(String::new(), None),
+            Ime::Commit("仮名".into()),
+        ] {
+            assert!(cache.accepts_event(&event));
+            surface_input(&mut ui, &ime_input(event).unwrap(), |_| None);
+        }
+        assert!(cache.accepts_event(&Ime::Disabled));
+        cache.disable_editor(cache.target.unwrap(), &mut ui, os);
+
+        let stroke = KeyStroke::logical(KeyCode::Enter, Default::default());
+        let enter = InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        };
+        let response = surface_input(&mut ui, &enter, |_| None);
+        assert_eq!(response.ime_owned, os != "macos", "{os}");
+        let submits = |action: &fret_core::UiAction| matches!(action, fret_core::UiAction::Trigger { action, .. } if *action == submit);
+        assert_eq!(
+            ui.tree.drain_actions().any(|action| submits(&action)),
+            os == "macos",
+            "{os}"
+        );
+        if os != "macos" {
+            assert!(surface_input(&mut ui, &InputEvent::KeyUp { stroke }, |_| None).ime_owned);
+            assert!(!surface_input(&mut ui, &enter, |_| None).ime_owned);
+            assert!(
+                ui.tree.drain_actions().any(|action| submits(&action)),
+                "{os}"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_ime_restores_the_same_candidate_area_after_refocus() {
     let (mut ui, mut text) = editor();
     assert!(ui.tree.set_text_selection_utf16(ui.root, [2, 5]));

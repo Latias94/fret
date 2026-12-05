@@ -253,7 +253,6 @@ pub(crate) struct Choices {
     item_keys: Vec<RowKey>,
     last_switch: bool,
     loading: bool,
-    space_press: Option<SpacePress>,
     press_binding: PressBinding,
     hold_duration: Duration,
     cancel_threshold: f32,
@@ -291,7 +290,8 @@ enum HoldInput {
 }
 
 #[derive(Debug)]
-struct SpacePress {
+pub(super) struct SpacePress {
+    control: ControlId,
     surface: NodeId,
     target: NodeId,
     identity: u64,
@@ -411,7 +411,6 @@ impl Choices {
             keys: FxHashMap::default(),
             item_keys: Vec::new(),
             last_switch: false,
-            space_press: None,
             loading: false,
             press_binding: PressBinding::default(),
             hold_duration: Duration::from_millis(600),
@@ -1127,12 +1126,15 @@ impl BaseRuntime {
                 let _ = tree.release_pointer_capture(capture.id, capture.target);
             }
         }
-        if choices.hold.is_some_and(|hold| !hold.live(tree, control))
-            || choices
-                .space_press
-                .as_ref()
-                .is_some_and(|press| !press.held(tree, control))
+        if self
+            .button_space
+            .as_ref()
+            .is_some_and(|press| press.control == id && !press.held(tree, control))
         {
+            self.retire_button_space(tree, id);
+            return;
+        }
+        if choices.hold.is_some_and(|hold| !hold.live(tree, control)) {
             self.end_hold(tree, id);
             return;
         }
@@ -1187,6 +1189,14 @@ impl BaseRuntime {
     }
 
     pub(in crate::runtime) fn sync_choice_credentials(&mut self, tree: &mut UiTree) {
+        if let Some(press) = &self.button_space
+            && !self
+                .controls
+                .get(press.control)
+                .is_some_and(|control| press.held(tree, control))
+        {
+            self.retire_button_space(tree, press.control);
+        }
         let cancelled: SmallVec<[_; 2]> = self
             .timed
             .iter()
@@ -1197,10 +1207,6 @@ impl BaseRuntime {
                     return false;
                 };
                 choices.hold.is_some_and(|hold| !hold.live(tree, control))
-                    || choices
-                        .space_press
-                        .as_ref()
-                        .is_some_and(|press| !press.held(tree, control))
             })
             .collect();
         for id in cancelled {
@@ -1208,6 +1214,27 @@ impl BaseRuntime {
             if let (Some(projector), Some(control)) = (&self.projector, self.controls.get(id)) {
                 control.behavior.project(projector, tree, control);
             }
+        }
+    }
+
+    pub(super) fn retire_button_space(&mut self, tree: &mut UiTree, id: ControlId) {
+        if let Some(press) = self.button_space.take_if(|press| press.control == id) {
+            tree.cancel_control_space_press(press.target);
+        }
+    }
+
+    /// Settles an intercepted key release without running the controller's activation route.
+    pub fn cancel_intercepted_key_release(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        stroke: &KeyStroke,
+    ) {
+        if tree.cancel_control_space_on_key_up(surface, stroke)
+            && let Some(press) = &self.button_space
+            && press.surface == surface
+        {
+            self.retire_button_space(tree, press.control);
         }
     }
 
@@ -1234,7 +1261,37 @@ impl BaseRuntime {
             }
             return true;
         }
+        let escape = matches!(
+            event,
+            InputEvent::Cancel { .. }
+                | InputEvent::KeyDown {
+                    stroke: KeyStroke {
+                        key: KeyCode::Escape,
+                        ..
+                    },
+                    ..
+                }
+        );
         let mut consumed_cancel = false;
+        if let Some(press) = &self.button_space
+            && press.surface == surface
+        {
+            let control = &self.controls[press.control];
+            let explicit = escape
+                && seat == SeatId::PRIMARY
+                && input
+                    .before
+                    .is_none_or(|focus| tree.same_interaction_mount(focus, control.root));
+            let releasing = matches!(event, InputEvent::KeyUp { .. })
+                && tree.input_control_key() == Some(press.target);
+            if explicit
+                || input.composing
+                || !(press.held(tree, control) || releasing && press.live(tree, control))
+            {
+                consumed_cancel = explicit;
+                self.retire_button_space(tree, press.control);
+            }
+        }
         let cancelled: SmallVec<[_; 2]> = self
             .timed
             .iter()
@@ -1247,39 +1304,16 @@ impl BaseRuntime {
                     return false;
                 };
                 let hold = choices.hold.filter(|hold| hold.surface == surface);
-                let space = choices
-                    .space_press
-                    .as_ref()
-                    .filter(|press| press.surface == surface);
-                let escape = matches!(
-                    event,
-                    InputEvent::Cancel { .. }
-                        | InputEvent::KeyDown {
-                            stroke: KeyStroke {
-                                key: KeyCode::Escape,
-                                ..
-                            },
-                            ..
-                        }
-                );
                 let outside_mount = escape
                     && input
                         .before
                         .is_some_and(|focus| !tree.same_interaction_mount(focus, control.root));
                 let explicit = !outside_mount
-                    && (hold.is_some_and(|hold| {
+                    && hold.is_some_and(|hold| {
                         hold.cancelled_by(tree, event, choices.cancel_threshold)
-                    }) || space.is_some() && seat == SeatId::PRIMARY && escape);
+                    });
                 consumed_cancel |= explicit;
-                explicit
-                    || hold.is_some_and(|hold| !hold.live(tree, control))
-                    || space.is_some_and(|press| {
-                        let releasing = matches!(event, InputEvent::KeyUp { .. })
-                            && tree.input_control_key() == Some(press.target);
-                        input.composing
-                            || !(press.held(tree, control)
-                                || releasing && press.live(tree, control))
-                    })
+                explicit || hold.is_some_and(|hold| !hold.live(tree, control))
             })
             .collect();
         for &id in &cancelled {
@@ -1312,7 +1346,7 @@ impl BaseRuntime {
             InputEvent::KeyDown { stroke, repeat } if stroke.key == KeyCode::Space => {
                 (stroke, true, *repeat)
             }
-            InputEvent::KeyUp { stroke } if stroke.key == KeyCode::Space => (stroke, false, false),
+            InputEvent::KeyUp { stroke } => (stroke, false, false),
             _ => return false,
         };
         let Some(target) = tree.input_control_key() else {
@@ -1368,10 +1402,7 @@ impl BaseRuntime {
             }
             return true;
         }
-        let control = &mut self.controls[id];
-        let generation = control.generation;
-        let action = press_target(control, target);
-        let Behavior::Choices(choices) = &mut control.behavior else {
+        let Behavior::Choices(choices) = &control.behavior else {
             return false;
         };
         if down {
@@ -1379,23 +1410,19 @@ impl BaseRuntime {
                 && !choices.loading
                 && tree.begin_control_space_press(surface, target, stroke)
             {
-                if self.timed.insert(tree, id, control.root) {
-                    choices.space_press = Some(SpacePress {
-                        surface,
-                        target,
-                        identity: tree.semantics_id(target),
-                        generation,
-                        action,
-                        binding_version: choices.press_binding.version,
-                    });
-                } else {
-                    tree.cancel_control_space_press(target);
-                }
+                self.button_space = Some(SpacePress {
+                    control: id,
+                    surface,
+                    target,
+                    identity: tree.semantics_id(target),
+                    generation: control.generation,
+                    action: press_target(control, target),
+                    binding_version: choices.press_binding.version,
+                });
             }
             return true;
         }
-        let press = choices.space_press.take();
-        self.timed.remove(&id);
+        let press = self.button_space.take_if(|press| press.control == id);
         if press.is_some_and(|press| press.live(tree, control)) {
             let seat = SeatId::PRIMARY;
             let source = ChangeSource::Keyboard;
@@ -1655,19 +1682,15 @@ impl BaseRuntime {
 
     fn end_hold(&mut self, tree: &mut UiTree, id: ControlId) {
         self.timed.remove(&id);
-        if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
-            if let Some(press) = choices.space_press.take() {
-                tree.cancel_control_space_press(press.target);
-            }
-            if let Some(Hold {
+        if let Behavior::Choices(choices) = &mut self.controls[id].behavior
+            && let Some(Hold {
                 input: HoldInput::Pointer { id, .. },
                 target,
                 ..
             }) = choices.hold.take()
-                && tree.pointer_press_count(id).is_none()
-            {
-                let _ = tree.release_pointer_capture(id, target);
-            }
+            && tree.pointer_press_count(id).is_none()
+        {
+            let _ = tree.release_pointer_capture(id, target);
         }
     }
 
@@ -1683,13 +1706,6 @@ impl BaseRuntime {
             return;
         };
         let Some(mut hold) = choices.hold else {
-            if choices
-                .space_press
-                .as_ref()
-                .is_some_and(|press| press.held(tree, control))
-            {
-                return;
-            }
             self.end_hold(tree, id);
             return;
         };

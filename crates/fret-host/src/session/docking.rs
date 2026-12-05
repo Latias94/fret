@@ -2,20 +2,24 @@ use std::collections::{HashMap, HashSet};
 
 use dockspace::geometry::{LogicalRect, LogicalSize};
 use dockspace::host::{
-    LogicalHost, LogicalPaintOutcome, SurfaceDisplayList, SurfaceMeasurer, SurfaceMetrics,
+    LogicalHost, LogicalPaintOutcome, SurfaceDisplayList, SurfaceDisplayStep, SurfaceMeasurer,
+    SurfaceMetrics,
 };
 use dockspace::model::{
-    DockAnchor, DockPlacement, DockspaceLayout, ItemId, SurfaceId as DockSurfaceId,
+    DockAnchor, DockPlacement, DockspaceAxis, DockspaceLayout, ItemId, SurfaceId as DockSurfaceId,
 };
 use dockspace::policy::DockPolicy;
 use dockspace::runtime::{
     DockspaceSession, DockspaceSubmittedAction, HostInputOutcome,
     close::DockspaceClosePlan,
-    paint::{SurfacePresentationResult, SurfaceUnavailableReason},
+    paint::{DockspaceReceiverRole, SurfacePresentationResult, SurfaceUnavailableReason},
     persistence::DockspaceDocumentBootstrap,
     pointer::PointerId as DockPointerId,
 };
-use fret_core::text::{ResolvedTextStyle, TextLayoutCache};
+use fret_core::{
+    CursorIcon,
+    text::{ResolvedTextStyle, TextLayoutCache},
+};
 use fret_dockspace::{
     FretSurfaceMeasurer, PaneCapture, PanePlacement, PresentedPaneMap, TabTextNodes,
 };
@@ -66,6 +70,37 @@ pub(super) struct DockContainer {
 pub(super) struct DockPresentation {
     pub(super) panes: PresentedPaneMap,
     pub(super) mapping: SurfaceMapping,
+    resize_handles: Vec<(DockspaceReceiverRole, LogicalRect, CursorIcon)>,
+}
+
+impl DockPresentation {
+    pub(super) fn resize_cursor(
+        &self,
+        role: DockspaceReceiverRole,
+        bounds: LogicalRect,
+    ) -> Option<CursorIcon> {
+        self.resize_handles
+            .iter()
+            .rfind(|(handle, rect, _)| *handle == role && *rect == bounds)
+            .map(|(_, _, cursor)| *cursor)
+    }
+}
+
+fn dock_resize_cursor(horizontal: bool, vertical: bool) -> Option<CursorIcon> {
+    match (horizontal, vertical) {
+        (true, true) => Some(CursorIcon::Move),
+        (true, false) => Some(CursorIcon::ColResize),
+        (false, true) => Some(CursorIcon::RowResize),
+        (false, false) => None,
+    }
+}
+
+#[test]
+fn splitter_cursor_tracks_resize_axes_not_divider_orientation() {
+    assert_eq!(dock_resize_cursor(true, false), Some(CursorIcon::ColResize));
+    assert_eq!(dock_resize_cursor(false, true), Some(CursorIcon::RowResize));
+    assert_eq!(dock_resize_cursor(true, true), Some(CursorIcon::Move));
+    assert_eq!(dock_resize_cursor(false, false), None);
 }
 
 fn policy() -> DockPolicy {
@@ -327,6 +362,26 @@ impl DockContainer {
             self.presented = Some(DockPresentation {
                 panes: PresentedPaneMap::from_display_list(display, artifact),
                 mapping,
+                resize_handles: display
+                    .steps()
+                    .iter()
+                    .filter_map(|step| match step {
+                        SurfaceDisplayStep::Splitter(splitter) if splitter.operable => Some((
+                            DockspaceReceiverRole::Splitter,
+                            splitter.hit_bounds,
+                            dock_resize_cursor(
+                                splitter.axis == DockspaceAxis::Horizontal,
+                                splitter.axis == DockspaceAxis::Vertical,
+                            )?,
+                        )),
+                        SurfaceDisplayStep::SplitterJunction(junction) => Some((
+                            DockspaceReceiverRole::SplitterJunction,
+                            junction.hit_bounds,
+                            dock_resize_cursor(junction.has_horizontal, junction.has_vertical)?,
+                        )),
+                        _ => None,
+                    })
+                    .collect(),
             });
         }
         Ok((accepted, report.repaint_surfaces().contains(&DOCK_SURFACE)))

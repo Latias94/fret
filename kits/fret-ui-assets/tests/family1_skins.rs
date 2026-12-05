@@ -197,7 +197,7 @@ const INSPECTOR: &str = r#"
 import "@fret-ui/studio/themes/dark.fret"
 import "@fret-ui/studio/components/workbench_inspector.fret"
 template Main {
-    PropertyInspector()
+    PropertyInspector(row_status: { mass: { overridden: true, keyframed: true } })
 }
 "#;
 
@@ -619,5 +619,14 @@ fn studio_numeric_row_is_focusable_and_distinguishes_driven_from_read_only() {
                 Some("Driven Mass")
             );
         }
+        let animation = replay.node(&ui, "animation-status");
+        assert_eq!(
+            animation.data().label(),
+            Some(if driven {
+                "Mass: Driven"
+            } else {
+                "Mass: Animated"
+            })
+        );
     }
 }

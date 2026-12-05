@@ -725,11 +725,22 @@ struct Rows {
     drag: Option<RowDrag>,
     window: Vec<usize>,
     last_viewport: Option<(f64, f64, f64)>,
+    failed_window: Option<FailedWindow>,
+    model_revision: u64,
     dirty: bool,
     pending_scroll: Option<f64>,
     binding_layout: FxHashMap<RowKey, (SlotToken, u64)>,
     string_row_key: bool,
     sticky: Option<StickyParent>,
+}
+
+#[derive(Debug)]
+struct FailedWindow {
+    viewport: (f64, f64, f64),
+    capacity: usize,
+    model_revision: u64,
+    pinned: SmallVec<[usize; 2]>,
+    focus_sequence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1154,6 +1165,7 @@ impl TreeView {
 
     fn invalidate_rows(&mut self) {
         if let Some(rows) = &mut self.rows {
+            rows.model_revision = rows.model_revision.wrapping_add(1);
             rows.dirty = true;
         }
     }
@@ -1524,6 +1536,8 @@ impl Rows {
             drag: None,
             window: Vec::new(),
             last_viewport: None,
+            failed_window: None,
+            model_revision: 0,
             dirty: true,
             pending_scroll: None,
             binding_layout: FxHashMap::default(),
@@ -1595,6 +1609,24 @@ impl Rows {
         .then_some(parts)
     }
 
+    fn pinned_indices(
+        &self,
+        tree: &UiTree,
+        model: &Model,
+        rename: Option<&Rename>,
+    ) -> SmallVec<[usize; 2]> {
+        let mut pinned = SmallVec::new();
+        pinned.extend(rename.and_then(|rename| model.focus_index(&rename.key)));
+        pinned.extend(self.live.iter().filter_map(|(key, parts)| {
+            tree.drag_source_active(parts.item)
+                .then(|| model.focus_index(key))
+                .flatten()
+        }));
+        pinned.sort_unstable();
+        pinned.dedup();
+        pinned
+    }
+
     fn plan(
         &self,
         tree: &UiTree,
@@ -1606,13 +1638,7 @@ impl Rows {
     ) -> Result<VirtualPlan, TreeViewError> {
         let (native, extent, _) = self.viewport(tree, row_height);
         let frame = axis.begin_frame(scroll.unwrap_or(native), extent, ScrollAnchor::Start);
-        let mut pins = SmallVec::<[usize; 2]>::new();
-        pins.extend(rename.and_then(|rename| model.focus_index(&rename.key)));
-        pins.extend(self.live.iter().filter_map(|(key, parts)| {
-            tree.drag_source_active(parts.item)
-                .then(|| model.focus_index(key))
-                .flatten()
-        }));
+        let pins = self.pinned_indices(tree, model, rename);
         let capacity = self
             .skin
             .capacity
@@ -2185,8 +2211,7 @@ impl BaseRuntime {
         key: &str,
         seat: SeatId,
     ) -> bool {
-        RowKey::from_focus_key(key)
-            .is_some_and(|key| self.focus_tree_item_by_key(tree, surface, id, &key, seat))
+        self.focus_tree_item_by_key(tree, surface, id, &RowKey::from(key), seat)
     }
 
     pub fn focus_tree_item_by_key(
@@ -2285,8 +2310,7 @@ impl BaseRuntime {
         key: &str,
         seat: SeatId,
     ) -> bool {
-        RowKey::from_focus_key(key)
-            .is_some_and(|key| self.rename_tree_row_by_key(tree, store, surface, id, &key, seat))
+        self.rename_tree_row_by_key(tree, store, surface, id, &RowKey::from(key), seat)
     }
 
     pub fn rename_tree_row_by_key(
@@ -2350,10 +2374,8 @@ impl BaseRuntime {
         view.focus_requests.retain(|request| {
             request.is_current(tree, root) && view.model.focus_index(&request.key).is_some()
         });
-        let reveal = view
-            .focus_requests
-            .first()
-            .and_then(|request| view.model.focus_index(&request.key));
+        let focus = view.focus_requests.first();
+        let reveal = focus.and_then(|request| view.model.focus_index(&request.key));
         let axis = view.axis()?;
         if let Some(rows) = &mut view.rows {
             let previous_scroll = rows.pending_scroll;
@@ -2382,8 +2404,23 @@ impl BaseRuntime {
                 view.rename.as_ref(),
             ) {
                 rows.pending_scroll = previous_scroll;
+                if let TreeViewError::Pool(VirtualRowPoolError::Capacity(capacity)) = &error {
+                    rows.failed_window = Some(FailedWindow {
+                        viewport: rows.viewport(tree, view.row_height),
+                        capacity: *capacity,
+                        model_revision: rows.model_revision,
+                        pinned: rows.pinned_indices(tree, &view.model, view.rename.as_ref()),
+                        focus_sequence: focus.map(|request| request.sequence),
+                    });
+                    if self.update_tree_hover(tree, id) {
+                        self.project(tree, id);
+                    }
+                } else {
+                    rows.failed_window = None;
+                }
                 return Err(error);
             }
+            rows.failed_window = None;
             for node in previous
                 .into_iter()
                 .filter(|node| !rows.by_node.contains_key(node))
@@ -2443,24 +2480,39 @@ impl BaseRuntime {
 
     fn tree_view_needs_layout(&self, tree: &UiTree, id: ControlId) -> bool {
         self.tree_view(id).is_some_and(|view| {
-            view.focus_requests.first().is_some()
-                || view.rename.as_ref().is_some_and(|rename| {
-                    tree.focused_for_seat(rename.seat) != Some(rename.editor)
-                        || !view.rename_is_eligible(tree, self.controls[id].root, rename)
-                })
-                || view
-                    .pending_skin
-                    .as_ref()
-                    .is_some_and(|pending| pending.should_retry(tree, view.row_height))
+            let root = self.controls[id].root;
+            let focus = view.focus_requests.first();
+            view.rename.as_ref().is_some_and(|rename| {
+                !view.rename_is_eligible(tree, root, rename)
+                    || (tree.focused_for_seat(rename.seat) != Some(rename.editor)
+                        && tree.marked_range_utf16(rename.editor).is_none())
+            }) || view
+                .pending_skin
+                .as_ref()
+                .is_some_and(|pending| pending.should_retry(tree, view.row_height))
                 || view.rows.as_ref().is_some_and(|rows| {
-                    rows.dirty
+                    if rows
+                        .drag
+                        .as_ref()
+                        .is_some_and(|drag| !drag.is_current(tree, &rows.pool))
+                        || (view.hover.is_some() && tree.drag_session().is_none())
+                    {
+                        return true;
+                    }
+                    if let Some(failed) = &rows.failed_window {
+                        // Keep dirty rows and queued reveals for the next viable window.
+                        return failed.viewport != rows.viewport(tree, view.row_height)
+                            || rows.skin.capacity != Some(failed.capacity)
+                            || failed.model_revision != rows.model_revision
+                            || failed.focus_sequence != focus.map(|request| request.sequence)
+                            || focus.is_some_and(|request| !request.is_current(tree, root))
+                            || failed.pinned
+                                != rows.pinned_indices(tree, &view.model, view.rename.as_ref());
+                    }
+                    focus.is_some()
+                        || rows.dirty
                         || rows.pending_scroll.is_some()
                         || rows.last_viewport != Some(rows.viewport(tree, view.row_height))
-                        || rows
-                            .drag
-                            .as_ref()
-                            .is_some_and(|drag| !drag.is_current(tree, &rows.pool))
-                        || (view.hover.is_some() && tree.drag_session().is_none())
                 })
         })
     }

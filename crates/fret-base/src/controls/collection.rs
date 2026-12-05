@@ -393,7 +393,7 @@ pub struct Collection {
     anchor: Option<usize>,
     pending_anchor: Option<(EditKey, UiValue)>,
     free_text: Option<SmolStr>,
-    pending_text: Option<(EditKey, SmolStr, bool)>,
+    pending_text: Option<(EditKey, Option<SmolStr>)>,
     active: Option<usize>,
     keyboard_hover: Option<[f32; 2]>,
     reveals: FxHashMap<SeatId, CollectionReveal>,
@@ -865,7 +865,10 @@ impl Collection {
     }
 
     fn selected_index(&self, value: &UiValue) -> Option<usize> {
-        if self.kind == ControlKind::Autocomplete && self.free_text.as_deref() == value.as_str() {
+        if self.kind == ControlKind::Autocomplete
+            && let Some(text) = self.free_text.as_deref()
+            && value.as_str() == Some(text)
+        {
             return None;
         }
         row_keys(value).find_map(|key| {
@@ -2309,14 +2312,13 @@ impl BaseRuntime {
         {
             collection.anchor = collection.focus_index(&anchor);
         }
-        if let Some((_, text, free)) = collection
+        if let Some((_, free_text)) = collection
             .pending_text
-            .take_if(|(pending, _, _)| *pending == key)
+            .take_if(|(pending, _)| *pending == key)
         {
             collection.querying = false;
-            collection.free_text = (free
-                && control.value_state.accepted.as_str() == Some(text.as_str()))
-            .then_some(text);
+            collection.free_text = free_text
+                .filter(|text| control.value_state.accepted.as_str() == Some(text.as_str()));
         }
         collection.sync_selection(&control.value_state.accepted);
         if collection.popup() && !collection.multiple {
@@ -2736,10 +2738,9 @@ impl BaseRuntime {
                     .get(anchor)
                     .map(|item| (key, item.key.clone()));
             }
-            if collection.kind == ControlKind::Autocomplete
-                && let Some(text) = value.as_str()
-            {
-                collection.pending_text = Some((key, text.into(), selection.is_none()));
+            if collection.kind == ControlKind::Autocomplete {
+                let free_text = value.as_str().filter(|_| selection.is_none());
+                collection.pending_text = Some((key, free_text.map(SmolStr::new)));
             }
         }
         let draft = self.controls[id].draft.as_mut()?;
@@ -3229,27 +3230,34 @@ impl BaseRuntime {
                 return false;
             };
             if collection.kind == ControlKind::Autocomplete && !collection.explicit_highlight {
-                self.submit_autocomplete_text(
-                    input.tree,
-                    input.store,
-                    input.surface,
-                    id,
-                    target,
-                    seat,
-                    source,
-                );
-            } else if let Some(index) = collection.active {
-                self.choose_collection_item(
-                    input.tree,
-                    input.store,
-                    input.surface,
-                    seat,
-                    source,
-                    id,
-                    index,
-                    None,
-                );
-            } else if palette {
+                return self
+                    .submit_autocomplete_text(
+                        input.tree,
+                        input.store,
+                        input.surface,
+                        id,
+                        target,
+                        seat,
+                        source,
+                    )
+                    .is_some();
+            }
+            if let Some(index) = collection.active {
+                return self
+                    .choose_collection_item(
+                        input.tree,
+                        input.store,
+                        input.surface,
+                        seat,
+                        source,
+                        id,
+                        index,
+                        None,
+                    )
+                    .is_some()
+                    || palette;
+            }
+            if palette {
                 let _ = input.tree.trigger_for_seat(
                     target,
                     &fret_core::input::EventKind::Submit,
@@ -3257,7 +3265,7 @@ impl BaseRuntime {
                     seat,
                 );
             }
-            return true;
+            return palette;
         }
         if input.tree.input_control_key() != Some(target) || (editable && modifiers.shift) {
             return false;

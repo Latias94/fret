@@ -37,6 +37,7 @@ enum PointerPressKind {
 struct DismissPress {
     root: NodeId,
     generation: u64,
+    issued: bool,
     blocked: bool,
     through: Option<(NodeId, u64, Press)>,
 }
@@ -70,6 +71,15 @@ fn wheel_delta(phase: PointerPhase) -> Option<[f32; 2]> {
     })
 }
 
+fn raw_trackpad_delta(phase: PointerPhase) -> [f32; 2] {
+    match phase {
+        PointerPhase::TrackpadScroll(delta, ..) => {
+            delta.map(|step| if step.is_finite() { step } else { 0.0 })
+        }
+        _ => [0.0; 2],
+    }
+}
+
 fn control_wheel(phase: PointerPhase) -> bool {
     matches!(phase, PointerPhase::Wheel(_, modifiers) | PointerPhase::TrackpadScroll(_, modifiers, _) if modifiers.ctrl)
 }
@@ -92,6 +102,27 @@ impl UiTree {
     /// Whether a retired target still owns precise wheel samples on this surface.
     pub fn has_retired_wheel_gesture(&self, root: NodeId, pointer: PointerId) -> bool {
         self.wheel_tombstone(root, pointer).is_some()
+    }
+
+    /// Retains layer ownership of a precise wheel sample handled by an embedded controller.
+    pub fn track_consumed_wheel(&mut self, root: NodeId, event: &InputEvent, target: NodeId) {
+        let Some(PointerInput { id, phase, point }) = event.pointer() else {
+            return;
+        };
+        let PointerPhase::TrackpadScroll(_, modifiers, scroll_phase) = phase else {
+            return;
+        };
+        if modifiers.ctrl || !matches!(scroll_phase, ScrollPhase::Started | ScrollPhase::Moved) {
+            return;
+        }
+        if scroll_phase == ScrollPhase::Started {
+            self.begin_smooth_wheel(root, id);
+        }
+        if let Some(boundary) = self.overlay_wheel_boundary(Some(target), None) {
+            self.set_wheel_origin(root, id, None, Some(boundary));
+            self.refresh_smooth_wheel(root, id);
+        }
+        self.remember_smooth_wheel_sample(root, id, point, raw_trackpad_delta(phase));
     }
 
     /// Reports whether pointer dispatch should handle an outside wheel dismissal
@@ -128,12 +159,13 @@ impl UiTree {
             .is_some()
     }
 
-    /// Reports whether an intentional outside pointer press is pending dismissal for `root`.
+    /// Reports whether a held outside press has armed or already requested dismissal.
     pub fn has_pending_outside_press(&self, root: NodeId) -> bool {
-        self.input
-            .outside_presses
-            .iter()
-            .any(|press| matches!(press.kind, PointerPressKind::Dismiss(dismiss) if dismiss.root == root))
+        let generation = self.layer_open_generation(root);
+        self.input.outside_presses.iter().any(|press| {
+            matches!(press.kind, PointerPressKind::Dismiss(dismiss)
+                if dismiss.root == root && Some(dismiss.generation) == generation)
+        })
     }
 
     /// Takes the accepted start of a middle click after Core routes its release.
@@ -509,7 +541,7 @@ impl UiTree {
         self.set_pseudo_state(node, PseudoState::ACTIVE, active);
     }
 
-    fn refresh_press_path(&mut self, capture: Capture) {
+    pub(super) fn refresh_press_path(&mut self, capture: Capture) {
         let Some(press) = capture.press else {
             return;
         };
@@ -831,14 +863,15 @@ impl UiTree {
             return self.route_pointer::<TRACE>(root, event, path, filters);
         };
         let mut settled = scroll_phase == ScrollPhase::Started && self.begin_smooth_wheel(root, id);
-        let delta = wheel_delta(phase).unwrap_or_default();
-        if let Some(retired) = self.consume_retired_wheel(root, id, point, delta, scroll_phase) {
+        let raw_delta = raw_trackpad_delta(phase);
+        if let Some(retired) = self.consume_retired_wheel(root, id, point, raw_delta, scroll_phase)
+        {
             if TRACE {
                 self.trace_decision(RoutingReason::SwallowingUntilEnded, Some(retired), None);
             }
             return InputResponse::routed(None, true);
         }
-        let route = scroll_phase != ScrollPhase::Cancelled && delta != [0.0; 2];
+        let route = scroll_phase != ScrollPhase::Cancelled && raw_delta != [0.0; 2];
         let mut response = if route {
             self.route_pointer::<TRACE>(root, event, path, filters)
         } else {
@@ -880,7 +913,7 @@ impl UiTree {
             _ => {}
         }
         if !control_wheel(phase) {
-            self.remember_smooth_wheel_sample(root, id, point, delta);
+            self.remember_smooth_wheel_sample(root, id, point, raw_delta);
         }
         response.consumed |= settled;
         response
@@ -1054,7 +1087,7 @@ impl UiTree {
             }
             let consumed = match route {
                 WheelRoute::Locked(_) => {
-                    self.apply_routed_smooth_wheel::<TRACE>(root, id, target, delta, true);
+                    self.chain_smooth_wheel::<TRACE>(root, id, target, delta, true);
                     true
                 }
                 WheelRoute::Exhausted(_) => {
@@ -1109,7 +1142,7 @@ impl UiTree {
         {
             let (origin, boundary) = self.take_wheel_origin(root, id);
             if let Some(retired) =
-                self.consume_retired_wheel(root, id, point, wheel.unwrap_or_default(), phase)
+                self.consume_retired_wheel(root, id, point, raw_trackpad_delta(event.phase), phase)
             {
                 if TRACE {
                     self.trace_decision(RoutingReason::SwallowingUntilEnded, Some(retired), None);
@@ -1155,7 +1188,8 @@ impl UiTree {
                 ..
             }) = outside_press
         {
-            if surface == root
+            if !press.issued
+                && surface == root
                 && self.layer_open_generation(press.root) == Some(press.generation)
                 && let Some(layer) = self.outside_dismissal_layer(root, dismissal_hit, point, false)
                 && layer.root == press.root
@@ -1209,6 +1243,7 @@ impl UiTree {
                         kind: PointerPressKind::Dismiss(DismissPress {
                             root: layer.root,
                             generation,
+                            issued: false,
                             blocked,
                             through,
                         }),
@@ -1225,7 +1260,23 @@ impl UiTree {
                     return InputResponse::routed(None, true);
                 }
             } else {
-                self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY);
+                if let Some(generation) = self.layer_open_generation(layer.root)
+                    && self.dismiss_layer(layer, DismissReason::Backdrop, source, SeatId::PRIMARY)
+                    && self.layer_open_generation(layer.root) == Some(generation)
+                {
+                    self.input.outside_presses.push(PointerPress {
+                        pointer: id,
+                        button,
+                        surface: root,
+                        kind: PointerPressKind::Dismiss(DismissPress {
+                            root: layer.root,
+                            generation,
+                            issued: true,
+                            blocked: false,
+                            through: None,
+                        }),
+                    });
+                }
                 (hit, shield) = self.dispatch_hit::<TRACE>(root, point, filters.hit);
                 if Self::blocks_outside_press(root, layer, hit, shield) {
                     if TRACE {

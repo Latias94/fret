@@ -2219,7 +2219,7 @@ template Main {
 }
 
 #[test]
-fn mounted_text_input_gates_reads_and_applies_each_commit_policy() {
+fn mounted_text_input_defers_reads_for_blur_and_enter_and_applies_each_commit_policy() {
     use fret_core::UiAction;
 
     for (name, after_edit, after_blur, after_enter) in [
@@ -2256,7 +2256,9 @@ template Main {{ text_input {{ value <=> label using {name} }} button {{ value: 
             },
             Default::default(),
         );
-        let _ = store.set(path, UiValue::Str("外部".into()));
+        if name != "change" {
+            let _ = store.set(path, UiValue::Str("外部".into()));
+        }
         mounted.flush(&mut tree, &mut store).unwrap();
         assert_eq!(tree.text_edit(input).unwrap().draft(), "初中文");
         assert!(store.drain_actions(&mut tree).is_empty());

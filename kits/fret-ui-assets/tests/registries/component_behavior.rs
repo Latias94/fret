@@ -770,6 +770,8 @@ fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
             let hovered = quad(&tester, bounds).0;
             if target == "segment" {
                 assert_ne!(hovered, resting, "{theme}/{target}");
+            } else if target == "tab" && theme == "high-contrast" {
+                assert_ne!(hovered, token(&tester, "$surface.elevated"));
             } else {
                 assert_eq!(
                     hovered,
@@ -785,7 +787,9 @@ fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
             let pressed = quad(&tester, bounds).0;
             assert_eq!(pressed_frame.elapsed, hovered_frame.elapsed);
             assert_ne!(pressed, hovered, "{theme}/{target}: delayed press");
-            if target != "segment" {
+            if target == "tab" && theme == "high-contrast" {
+                assert!(contrast_over(token(&tester, "$text.primary"), pressed) >= 7.0);
+            } else if target != "segment" {
                 let pressed_token = if target == "password_submit" {
                     "$surface.raised"
                 } else {
@@ -802,7 +806,31 @@ fn segments_tabs_and_password_submit_paint_press_without_advancing_time() {
         tester.pump(Duration::ZERO).unwrap();
         let segment = keyed(&tester, "segment");
         assert_eq!(tester.tree.focused(), Some(segment));
-        assert!(ring_width(&tester, segment) >= 2.0);
+        assert!(
+            tester
+                .tree
+                .pseudo_state(segment)
+                .contains(PseudoState::CHECKED | PseudoState::FOCUS_VISIBLE)
+        );
+        let (fill, _, paint) = quad(&tester, tester.tree.visual_bounds(segment).unwrap());
+        let decoration = tester
+            .draw_list()
+            .decoration(paint.unwrap().decoration.unwrap())
+            .unwrap();
+        assert_eq!(
+            decoration.ring_width,
+            if theme == "high-contrast" { 2.0 } else { 3.0 }
+        );
+        assert_eq!(decoration.ring_offset, 0.0);
+        assert!(
+            decoration.shadows.iter().any(|mark| {
+                mark.inset
+                    && mark.blur == 0.0
+                    && mark.spread >= 2.0
+                    && contrast_over(mark.color, fill) >= 3.0
+            }),
+            "{theme}"
+        );
     }
 }
 

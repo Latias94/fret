@@ -6,7 +6,7 @@ use fret_base::{
 use fret_core::{
     CursorIcon, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
     NodeId, PointerButton, PointerId, PseudoState, ScrollPhase, SeatId, UiAction, UiTree,
-    layout::{LayoutPass, ViewportMetrics},
+    layout::{LayoutPass, Length, ViewportMetrics},
     semantics::{Orientation, SemanticActionRequest, SemanticsActions, SemanticsRole},
     text::TextLayoutCache,
 };
@@ -1040,6 +1040,67 @@ fn standalone_scrollbar_uses_virtual_metrics_and_nonoverflowing_axes_are_not_tab
     assert_eq!(ui.state("strip").accepted_value(), &UiValue::F64(140.0));
     assert!(ui.semantic("carriage", SemanticsActions::DECREMENT, None));
     assert_eq!(ui.state("strip").accepted_value(), &UiValue::F64(100.0));
+}
+
+#[test]
+fn scroll_area_viewport_enters_tab_order_only_with_overflow_on_an_active_axis() {
+    let mut ui = Surface::new(
+        r#"
+@fret(1)
+template Orrery {
+    col {
+        button { key: "before"; value: "Before" }
+        scroll_area &area {
+            width: 160px
+            height: 80px
+            scroll_view @part(viewport) {
+                key: "viewport"
+                scroll-axis: "both"
+                width: 160px
+                height: 80px
+                box { key: "content"; width: 80px; height: 40px; flex-shrink: 0 }
+            }
+        }
+        button { key: "after"; value: "After" }
+    }
+}
+"#,
+        &[],
+    );
+    let viewport = ui.node("viewport");
+    let content = ui.node("content");
+    for (axis, [width, height], overflow) in [
+        ("both", [80.0, 40.0], false),
+        ("both", [240.0, 40.0], true),
+        ("vertical", [240.0, 40.0], false),
+        ("vertical", [240.0, 120.0], true),
+        ("both", [80.0, 40.0], false),
+    ] {
+        let _ = ui
+            .tree
+            .node_mut(viewport)
+            .unwrap()
+            .apply_property("scroll-axis", &axis.into());
+        assert_eq!(ui.tree.scroll_axes(viewport), [axis == "both", true]);
+        let mut node = ui.tree.node_mut(content).unwrap();
+        let _ = node.apply_property("width", &UiValue::Length(Length::Px(width)));
+        let _ = node.apply_property("height", &UiValue::Length(Length::Px(height)));
+        ui.layout();
+        assert_eq!(
+            ui.tree.focus_mode(viewport),
+            if overflow {
+                fret_core::FocusMode::All
+            } else {
+                fret_core::FocusMode::None
+            },
+        );
+        ui.focus("before");
+        assert!(ui.key(KeyCode::Tab, Modifiers::default()));
+        assert_eq!(
+            ui.tree.focused(),
+            Some(if overflow { viewport } else { ui.node("after") })
+        );
+    }
 }
 
 #[test]

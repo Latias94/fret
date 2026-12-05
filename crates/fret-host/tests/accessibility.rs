@@ -566,6 +566,63 @@ fn native_text_replacements_commit_and_invalidate_field_feedback() {
 }
 
 #[test]
+fn native_number_field_set_value_commits_text_and_numeric_requests_as_edits() {
+    for data in [ActionData::Value("7".into()), ActionData::NumericValue(7.0)] {
+        let mut surface = HostedAccessibility::new(
+            r#"
+            field &field { key: "field"
+                box @part(input) {
+                    drag_number &number { key: "number"
+                        default-value: 4
+                        min: 0
+                        max: 10
+                        text_input &editor @part(input) { key: "editor"; width: 160px; height: 28px }
+                    }
+                }
+            }
+        "#,
+        );
+        let field = surface.node("field");
+        let editor = surface.node("editor");
+        let field_control = surface.ui.controls.control(field).unwrap();
+        let number = surface.ui.controls.control(surface.node("number")).unwrap();
+        assert_eq!(
+            surface.ui.controls.state(number).unwrap().accepted_value(),
+            &UiValue::I64(4)
+        );
+        let validation = surface
+            .ui
+            .controls
+            .begin_field_validation(&mut surface.ui.tree, field_control)
+            .unwrap();
+        surface.publish();
+
+        surface.send(editor, Action::SetValue, Some(data));
+
+        assert_eq!(
+            surface
+                .ui
+                .controls
+                .state(number)
+                .unwrap()
+                .accepted_value()
+                .as_f64(),
+            Some(7.0)
+        );
+        assert_eq!(surface.ui.tree.text_edit(editor).unwrap().draft(), "7");
+        assert_eq!(
+            surface.ui.tree.state_attr(field, "data-dirty"),
+            Some("true")
+        );
+        assert!(!surface.ui.controls.resolve_field_validation(
+            &mut surface.ui.tree,
+            validation,
+            Ok(())
+        ));
+    }
+}
+
+#[test]
 fn native_select_click_delivers_the_closing_trigger_and_option_actions_once() {
     let mut surface = HostedAccessibility::with_actions(
         "action toggle_options()\naction pick_two()",

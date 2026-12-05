@@ -183,6 +183,8 @@ layer components {
         color: $(status.danger)
         font-family: $(font.ui)
         font-size: $(font.size-sm)
+        white-space: "pre-wrap"
+        overflow-wrap: "anywhere"
     }
     style (.workbench-channel-label) {
         min-width: 10px
@@ -203,6 +205,7 @@ template WorkbenchChannel {
     param channel: InspectorChannel
     param field_label: String
     param edit_request: Action<InspectorEditRequest>?
+    param reason_ref: NodeRef?
 
     let reading: Consensus<Number> = channel.value
     let caption: String = match (reading) {
@@ -211,7 +214,6 @@ template WorkbenchChannel {
         Mixed => "Mixed",
         Unavailable(reason) => reason,
     }
-    let read_only_reason: String = channel.read_only_reason ?? ""
     let channel_label: String = channel.label == "" ? field_label : f"{field_label} {channel.label}"
     row {
         gap: $(space.sm)
@@ -239,6 +241,7 @@ template WorkbenchChannel {
                     key: "input"
                     class: "workbench-number-input"
                     aria-label: channel_label
+                    described-by: reason_ref
                     placeholder: caption
                 }
             }
@@ -258,20 +261,12 @@ template WorkbenchChannel {
                     key: "input"
                     class: "workbench-number-input workbench-channel-reading"
                     aria-label: channel_label
+                    described-by: reason_ref
                     aria-valuetext: caption
                     placeholder: caption
                     read-only: true
                     text-box-trim: "none"
-                    tooltip: read_only_reason
                 }
-            }
-        }
-        if (channel.driven) {
-            text("Driven") {
-                key: "keyframe"
-                class: "workbench-channel-label"
-                role: "status"
-                aria-label: f"Driven {channel_label}"
             }
         }
     }
@@ -281,10 +276,12 @@ template WorkbenchScalar {
     param scalar: InspectorScalar
     param label: String
     param edit_request: Action<InspectorEditRequest>?
+    param reason_ref: NodeRef?
 
     if (scalar.kind == "number") {
         WorkbenchChannel(channel: { id: scalar.id, label: "", value: scalar.number, driven: scalar.driven,
-            editable: scalar.editable, read_only_reason: scalar.read_only_reason }, field_label: label, edit_request: edit_request)
+            editable: scalar.editable, read_only_reason: scalar.read_only_reason },
+            field_label: label, edit_request: edit_request, reason_ref: reason_ref)
     } else if (scalar.kind == "boolean") {
         checkbox &scalar_checkbox {
             value: match (scalar.boolean) { Same(value) => value, _ => null }
@@ -293,7 +290,12 @@ template WorkbenchScalar {
             box @part(trigger) {
                 class: "studio-inspector-checkbox"
                 aria-label: label
-                if (match (scalar.boolean) { Same(value) => value, _ => false }) {
+                described-by: reason_ref
+                if (match (scalar.boolean) { Mixed => true, _ => false }) {
+                    icons::Icon(path: $(icons::icon.minus), size: 12, color: $(text.on-accent)) {
+                        root { pointer-filter: "ignore-tree" }
+                    }
+                } else if (match (scalar.boolean) { Same(value) => value, _ => false }) {
                     icons::Icon(path: $(icons::icon.check), size: 12, color: $(text.on-accent)) {
                         root { pointer-filter: "ignore-tree" }
                     }
@@ -309,6 +311,7 @@ template WorkbenchScalar {
             box @part(trigger) {
                 class: "workbench-input"
                 aria-label: label
+                described-by: reason_ref
                 text(match (scalar.text) { Same(value) => value, SameNull => "Unset", Mixed => "Mixed", Unavailable(reason) => reason })
             }
             col @part(content) {
@@ -332,6 +335,7 @@ template WorkbenchScalar {
                 class: "workbench-input"
                 text-box-trim: "none"
                 aria-label: label
+                described-by: reason_ref
                 read-only: !scalar.editable
                 placeholder: match (scalar.text) { Same(value) => "", SameNull => "Unset", Mixed => "Mixed", Unavailable(reason) => reason }
             }
@@ -339,8 +343,16 @@ template WorkbenchScalar {
     }
 }
 
+// Optional host metadata keyed by the string ID of each reflected row.
+export struct InspectorRowStatus {
+    overridden: Bool = false
+    keyframed: Bool = false
+    reason: String? = null
+}
+
 template WorkbenchInspector {
     param model: InspectorModel
+    param row_status: Map<InspectorRowStatus>? = null
     param edit_request: Action<InspectorEditRequest>? = null
     param pinned: Bool = false
     param feedback: String = ""
@@ -395,17 +407,55 @@ template WorkbenchInspector {
                 }
                 for row in (&property_inspector.rows) key (row.id) {
                     if (contains(lower(row.label), lower(trim(query)))) {
-                        PropertyRow(label: row.label, label_width: 30%, label_max_width: 116px, reflow: len(row.channels) > 1) {
-                            slot control {
+                        let channel_count: Int = len(row.channels)
+                        let scalar_mixed: Bool = match (row.scalar.kind) {
+                            "number" => match (row.scalar.number) { Mixed => true, _ => false },
+                            "boolean" => match (row.scalar.boolean) { Mixed => true, _ => false },
+                            "enum" | "text" => match (row.scalar.text) { Mixed => true, _ => false },
+                            _ => false,
+                        }
+                        let status: InspectorRowStatus? = row_status[row.id]
+                        let first_channel: InspectorChannel? = channel_count > 0 ? row.channels[0] : null
+                        let first: Consensus<Number>? = first_channel.value
+                        let second: Consensus<Number>? = channel_count > 1 ? row.channels[1].value : null
+                        let third: Consensus<Number>? = channel_count > 2 ? row.channels[2].value : null
+                        let fourth: Consensus<Number>? = channel_count > 3 ? row.channels[3].value : null
+                        let channel_mixed: Bool = (
+                            match (first) { Mixed => true, _ => false } ||
+                            match (second) { Mixed => true, _ => false } ||
+                            match (third) { Mixed => true, _ => false } ||
+                            match (fourth) { Mixed => true, _ => false }
+                        )
+                        let unavailable_reason: String = match (row.scalar.kind) {
+                            "number" => match (row.scalar.number) { Unavailable(message) => message, _ => "" },
+                            "boolean" => match (row.scalar.boolean) { Unavailable(message) => message, _ => "" },
+                            "enum" | "text" => match (row.scalar.text) { Unavailable(message) => message, _ => "" },
+                            _ => "",
+                        }
+                        let driven: Bool = row.scalar.driven || (first_channel.driven ?? false)
+                        let keyframed: Bool = status.keyframed ?? false
+                        PropertyRow(
+                            label: row.label,
+                            label_width: 30%,
+                            label_max_width: 116px,
+                            reflow: channel_count > 1,
+                            read_only: channel_count > 0 ? !row.channels[0].editable : !row.scalar.editable,
+                            overridden: status.overridden ?? false,
+                            keyframed: keyframed,
+                            keyframe_state: driven ? KeyframeState::driven : (keyframed ? KeyframeState::keyed : KeyframeState::none),
+                            mixed: scalar_mixed || channel_mixed,
+                            reason: status.reason ?? row.scalar.read_only_reason ?? first_channel.read_only_reason ?? unavailable_reason,
+                        ) {
+                            slot control(reason_ref) {
                                 col {
                                     width: 100%
                                     if (row.scalar.kind != "unavailable") {
-                                        WorkbenchScalar(scalar: row.scalar, label: row.label, edit_request: edit_request)
-                                    } else if (len(row.channels) == 0) {
+                                        WorkbenchScalar(scalar: row.scalar, label: row.label, edit_request: edit_request, reason_ref: reason_ref)
+                                    } else if (channel_count == 0) {
                                         text("Unavailable") { class: "workbench-channel-reading" }
                                     }
                                     for channel in (row.channels) key (channel.id) @bounded(max: 4) {
-                                        WorkbenchChannel(channel: channel, field_label: row.label, edit_request: edit_request)
+                                        WorkbenchChannel(channel: channel, field_label: row.label, edit_request: edit_request, reason_ref: reason_ref)
                                     }
                                 }
                             }
@@ -415,20 +465,24 @@ template WorkbenchInspector {
             }
         }
         if (feedback != "") {
-            text(feedback) { class: "workbench-error" }
+            text(feedback) {
+                class: "workbench-error"
+                selectable: true
+            }
         }
     }
 }
 
 export template PropertyInspector {
     param model: InspectorModel = { document: 0u64, targets: [] }
+    param row_status: Map<InspectorRowStatus>? = null
     param edit_request: Action<InspectorEditRequest>? = null
     param pinned: Bool = false
     param feedback: String = ""
     event pin()
     forward root: Props<Layout, Paint, A11y>
 
-    WorkbenchInspector(model: model, edit_request: edit_request, pinned: pinned, feedback: feedback) export @part(sections = sections) ...root {
+    WorkbenchInspector(model: model, row_status: row_status, edit_request: edit_request, pinned: pinned, feedback: feedback) export @part(sections = sections) ...root {
         on pin => emit self::pin()
     }
 }

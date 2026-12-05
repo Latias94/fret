@@ -31,11 +31,13 @@ impl TextEditState {
             original.clone_from(&text);
         }
         let replaced = self.draft != text;
-        if !replaced && !self.composing() && self.ime_commit != ImeCommitState::Pending {
+        let composition = self.composition.take();
+        let had_composition = composition.is_some();
+        if !replaced && !had_composition && self.ime_commit != ImeCommitState::Pending {
             return false;
         }
         let mut selection = self.selection_state();
-        if let Some(composition) = self.composition.take() {
+        if let Some(composition) = composition {
             selection = composition.selection;
             self.retire_ime_commit();
         } else if self.ime_commit == ImeCommitState::Pending {
@@ -47,8 +49,10 @@ impl TextEditState {
             selection = EditSelection::at(text.len());
         }
         self.restore_selection(selection);
-        if replaced {
+        if replaced || had_composition {
             self.history.clear();
+        }
+        if replaced {
             self.content_revision = self.content_revision.saturating_add(1);
             self.draft = text;
         }

@@ -610,12 +610,19 @@ impl Deck {
                     next.semantics.label = Some(card.toast.message.clone());
                 }
                 MESSAGE => {
-                    if let Some(card) = card
-                        && !matches!(tree.kind(node), Some(NodeKind::Text(text)) if *text == card.toast.message)
-                    {
-                        let _ = tree
-                            .node_mut(node)
-                            .and_then(|mut node| node.set_text(card.toast.message.clone()));
+                    if let Some(tone) = entry.and_then(|(_, entry)| entry.tone.as_ref()) {
+                        next.attr("data-tone", tone.as_str());
+                    }
+                    if let Some(card) = card {
+                        if card.toast.urgent {
+                            next.attr("data-urgent", "true");
+                        }
+                        if !matches!(tree.kind(node), Some(NodeKind::Text(text)) if *text == card.toast.message)
+                        {
+                            let _ = tree
+                                .node_mut(node)
+                                .and_then(|mut node| node.set_text(card.toast.message.clone()));
+                        }
                     }
                 }
                 TOAST_ACTION | TOAST_DISMISS => {
@@ -1072,6 +1079,11 @@ impl BaseRuntime {
                 tree.request_anim_frame(root);
             }
         }
+        if deck.paused && !deck.suspended && deck.countdowns().next().is_some() {
+            self.paused_toasts.insert(id);
+        } else {
+            self.paused_toasts.remove(&id);
+        }
         if deck.needs_frames() {
             self.timed.schedule_toast_deck(id);
         } else {
@@ -1079,7 +1091,24 @@ impl BaseRuntime {
         }
     }
 
+    pub(super) fn sync_paused_toasts(&mut self, tree: &mut UiTree) {
+        let mut resumed: SmallVec<[_; 4]> = self
+            .paused_toasts
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.toast_deck(id)
+                    .is_some_and(|deck| !deck.should_pause(tree, self.controls[id].root))
+            })
+            .collect();
+        resumed.sort_unstable();
+        for id in resumed {
+            self.project(tree, id);
+        }
+    }
+
     pub(super) fn retire_feedback(&mut self, tree: &mut UiTree, id: ControlId) {
+        self.paused_toasts.remove(&id);
         tree.set_outside_dismiss_exempt(self.controls[id].root, false);
         if let Some(deck) = self.toast_deck_mut(id) {
             cancel_swipe(tree, &mut deck.swipe);

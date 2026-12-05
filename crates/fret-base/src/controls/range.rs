@@ -492,7 +492,7 @@ struct Split {
     minimum: [f64; 2],
     maximum: [Option<f64>; 2],
     reset: f64,
-    extent: f64,
+    extent: Option<f64>,
     backwards: bool,
     accepted: Option<(u32, f64)>,
     collapsed: bool,
@@ -524,14 +524,15 @@ impl Split {
     }
 
     fn scaled_minima(&self) -> Option<(f64, [f64; 2])> {
+        let extent = self.extent?;
         let [first, second] = self.minimum;
-        if first + second <= self.extent {
+        if first + second <= extent {
             return None;
         }
         let largest = first.max(second);
         let ratio = (first / largest) / (first / largest + second / largest);
-        let first = self.extent * ratio;
-        Some((ratio, [first, self.extent - first]))
+        let first = extent * ratio;
+        Some((ratio, [first, extent - first]))
     }
 
     fn domain(&self, step: f64) -> Domain {
@@ -540,18 +541,18 @@ impl Split {
             max: 1.0,
             step,
         };
-        if self.extent <= 0.0 {
+        let Some(extent) = self.extent else {
             return domain;
-        }
+        };
         if let Some((ratio, _)) = self.scaled_minima() {
             domain.min = ratio;
             domain.max = ratio;
+        } else if extent == 0.0 {
+            domain.max = domain.min;
         } else {
-            let [first_max, second_max] = self.maximum.map(|max| max.unwrap_or(self.extent));
-            domain.min =
-                (self.minimum[0].max(self.extent - second_max) / self.extent).clamp(0.0, 1.0);
-            domain.max =
-                (first_max.min(self.extent - self.minimum[1]) / self.extent).clamp(domain.min, 1.0);
+            let [first_max, second_max] = self.maximum.map(|max| max.unwrap_or(extent));
+            domain.min = (self.minimum[0].max(extent - second_max) / extent).clamp(0.0, 1.0);
+            domain.max = (first_max.min(extent - self.minimum[1]) / extent).clamp(domain.min, 1.0);
         }
         domain
     }
@@ -941,26 +942,14 @@ impl Range {
                         node.edit_style(|style| style.flex_direction = direction)
                     });
                 }
-                if let Some(handle) = part(HANDLE) {
-                    if tree
+                if let Some(handle) = part(HANDLE)
+                    && tree
                         .style(handle)
                         .is_some_and(|style| style.flex_shrink != 0.0)
-                    {
-                        let _ = tree
-                            .node_mut(handle)
-                            .and_then(|mut node| node.edit_style(|style| style.flex_shrink = 0.0));
-                    }
-                    if let (Some(container), Some(handle)) =
-                        (tree.content_bounds(root), tree.bounds(handle))
-                    {
-                        let extent = segment(container, self.axis)[1];
-                        let gap = tree
-                            .style(root)
-                            .map_or(0.0, |style| resolve_length(style.gap, extent));
-                        split.extent = f64::from(
-                            (extent - segment(handle, self.axis)[1] - 2.0 * gap).max(0.0),
-                        );
-                    }
+                {
+                    let _ = tree
+                        .node_mut(handle)
+                        .and_then(|mut node| node.edit_style(|style| style.flex_shrink = 0.0));
                 }
                 split.backwards = self.axis == Orientation::Horizontal && rtl(tree, root);
                 let ratio = split.numeric(self.step, scalar(value).unwrap_or(0.5)).value;
@@ -1154,7 +1143,14 @@ impl Range {
             }
             Model::Area(axes) => {
                 if let Some(viewport) = control.part(VIEWPORT) {
-                    self.project_viewport(projector, tree, control, viewport, combined_edges(axes));
+                    let overflow = combined_edges(axes);
+                    let focus = if overflow.contains(&true) {
+                        FocusMode::All
+                    } else {
+                        FocusMode::None
+                    };
+                    tree.set_control_focus_mode(viewport, Some(focus));
+                    self.project_viewport(projector, tree, control, viewport, overflow);
                 }
                 for (index, &axis) in AXES.iter().enumerate() {
                     self.project_bar(
@@ -1492,7 +1488,7 @@ impl Range {
     ) -> Option<TrackGeometry> {
         let node = self.track(control, target)?;
         let (start, travel) = match &self.model {
-            Model::Split(split) => (0.0, split.extent),
+            Model::Split(split) => (0.0, split.extent?),
             Model::Area(_) if node == target.node => {
                 let track =
                     self.viewport_track(tree, control, control.part(VIEWPORT)?, node, target.axis)?;
@@ -2026,6 +2022,26 @@ impl BaseRuntime {
         ranges.sort_unstable();
         tree.with_layout_feedback(|tree| {
             for id in ranges {
+                let control = &mut self.controls[id];
+                let root = control.root;
+                let handle = control.part(HANDLE);
+                if let Behavior::Range(range) = &mut control.behavior
+                    && let Model::Split(split) = &mut range.model
+                {
+                    // Before the first layout, Core's bounds contain default zero rectangles.
+                    split.extent = tree
+                        .content_bounds(root)
+                        .zip(handle.and_then(|handle| tree.bounds(handle)))
+                        .map(|(container, handle)| {
+                            let extent = segment(container, range.axis)[1];
+                            let gap = tree
+                                .style(root)
+                                .map_or(0.0, |style| resolve_length(style.gap, extent));
+                            f64::from(
+                                (extent - segment(handle, range.axis)[1] - 2.0 * gap).max(0.0),
+                            )
+                        });
+                }
                 self.project(tree, id);
             }
         });

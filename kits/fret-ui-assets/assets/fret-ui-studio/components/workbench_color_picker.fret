@@ -13,8 +13,7 @@ import "color_picker_popover.fret"
 layer components {
     style (.studio-hdr-popup) {
         width: 304px
-        max-width: --available - width ?? 304
-        max-height: --available - height
+        flex-direction: "column"
         bg: $(surface.overlay)
         inset-shadow-color: $(rim.highlight)
         inset-shadow-spread: 1px
@@ -28,6 +27,8 @@ layer components {
     style (.studio-hdr-content) {
         width: 100%
         min-width: 0px
+        min-height: 0px
+        flex-shrink: 1
         padding: $(space.lg)
         flex-direction: "column"
         gap: $(space.sm)
@@ -85,12 +86,9 @@ layer components {
         clip-children: true
         cursor: "ew-resize"
     }
-    style (.studio-hdr-track:focus-visible) {
-        ring-width: 1
-        ring-color: $(border.focus)
-    }
-    style (.studio-hdr-plane:focus-visible) {
-        ring-width: 1
+    style (.studio-hdr-track:focus-visible, .studio-hdr-plane:focus-visible) {
+        ring-width: 2
+        ring-offset: 1
         ring-color: $(border.focus)
     }
     style (.studio-hdr-cursor) {
@@ -263,7 +261,7 @@ export template WorkbenchColorPicker {
             dismiss-on-backdrop: true
             hide-when-detached: true
             on dismiss => emit editor_inspector_color_dismissed()
-            box &color_picker_content {
+            scroll_view &color_picker_content {
                 class: "studio-hdr-content"
                 focusable: false
                 scroll-axis: "vertical"

@@ -272,7 +272,7 @@ impl ProjectionPass<'_> {
         None
     }
 
-    fn column_count(&mut self, table: NodeId) -> Option<usize> {
+    fn column_count_from_rows(&mut self, table: NodeId) -> Option<usize> {
         let mut pending: Vec<_> = self.tree.children(table).iter().rev().copied().collect();
         while let Some(id) = pending.pop() {
             if self.scope.root_set.contains(&id)
@@ -842,7 +842,8 @@ impl Accessibility {
             let scrollable = tree.node_scrolls(id);
             let mut node = project_node(tree, id, &semantic);
             if matches!(node.role(), Role::Table | Role::Grid)
-                && let Some(columns) = pass.column_count(id)
+                && node.column_count().is_none()
+                && let Some(columns) = pass.column_count_from_rows(id)
             {
                 node.set_column_count(columns);
             }
@@ -1601,6 +1602,14 @@ fn project_node(tree: &UiTree, id: NodeId, semantic: &SemanticsNode) -> Node {
         if matches!(role, Role::Table | Role::Grid) {
             node.set_row_count(size);
         }
+    }
+    if matches!(role, Role::Table | Role::Grid)
+        && let Some(columns) = semantic
+            .properties
+            .as_ref()
+            .and_then(|props| props.column_count)
+    {
+        node.set_column_count(columns);
     }
     if let Some(index) = semantic
         .position_in_set

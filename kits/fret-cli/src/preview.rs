@@ -10,6 +10,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use fret_base::BaseRuntime;
@@ -23,6 +24,7 @@ use fret_data::{
     sandbox::{BlueprintDraft, SandboxPolicy},
 };
 use fret_render::{Color, DrawList, Rect, UiSurface};
+use fret_tooling::oracle::baseline::{AUDIT_BASELINE_FILE_NAME, AuditBaseline, AuditDate};
 use fret_tooling::oracle::{self, OracleFinding, OracleReport, OracleRepro, OracleVerdict};
 use fret_tooling::patch::PatchPreview;
 use fret_tooling::{Diagnostic, Severity, check_error, standard_tags};
@@ -117,6 +119,10 @@ pub(super) struct PreviewReport {
     semantics: BTreeMap<String, inspect::SemanticNode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cpu: Option<CpuReport>,
+    #[serde(skip)]
+    text_sample: Option<oracle::TextScaleSample>,
+    #[serde(skip)]
+    story: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -128,7 +134,7 @@ enum Status {
     Limited,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Phase {
     Static,
@@ -191,6 +197,10 @@ struct Issue {
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     node: Option<NodeLocation>,
+    #[serde(skip)]
+    oracle: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    waived: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -220,6 +230,8 @@ impl PreviewReport {
             layout: BTreeMap::new(),
             semantics: BTreeMap::new(),
             cpu: None,
+            text_sample: None,
+            story: None,
         })
     }
 
@@ -249,7 +261,49 @@ impl PreviewReport {
             kind,
             message: message.into(),
             node,
+            oracle: false,
+            waived: false,
         });
+    }
+
+    fn fail_oracle(
+        &mut self,
+        phase: Phase,
+        rule: &'static str,
+        message: impl Into<String>,
+        node: Option<NodeLocation>,
+        finding: OracleFinding,
+    ) {
+        debug_assert_eq!(finding.rule_id, rule);
+        self.fail(phase, rule, message, node);
+        self.issues
+            .last_mut()
+            .expect("issue was just recorded")
+            .oracle = true;
+        self.record_oracle(finding);
+    }
+
+    fn apply_baseline(&mut self, baseline: &AuditBaseline, file: &str, today: AuditDate) {
+        let waived = self
+            .oracle
+            .apply_baseline(baseline, file, self.story.as_deref(), today);
+        for issue in &mut self.issues {
+            issue.waived = issue.oracle && waived.contains(issue.kind);
+        }
+        for phase in [Phase::Layout, Phase::Semantics] {
+            if self
+                .issues
+                .iter()
+                .any(|issue| issue.phase == phase && issue.waived)
+                && !self
+                    .issues
+                    .iter()
+                    .any(|issue| issue.phase == phase && !issue.waived)
+            {
+                *self.phases.status(phase) = Status::Passed;
+            }
+        }
+        self.apply_coverage();
     }
 
     fn limit(
@@ -296,6 +350,9 @@ impl PreviewReport {
             writeln!(out, "{diagnostic}")?;
         }
         for issue in &self.issues {
+            if issue.waived {
+                continue;
+            }
             write!(out, "{} {}", issue.phase.name(), issue.kind)?;
             if let Some(node) = &issue.node {
                 write!(out, " {node}")?;
@@ -316,6 +373,18 @@ impl PreviewReport {
                     "oracle {} {:?} — {}",
                     finding.rule_id, finding.verdict, finding.message
                 )?;
+                if let Some(baseline) = &finding.baseline {
+                    let label = if baseline.expired {
+                        "expired waiver"
+                    } else {
+                        "waived"
+                    };
+                    writeln!(
+                        out,
+                        "  {label} ({}, {}) — {}",
+                        baseline.owner, baseline.expires, baseline.rationale
+                    )?;
+                }
             }
         }
         if let Some(cpu) = &self.cpu {
@@ -480,6 +549,11 @@ fn preview_candidate(
     let mut report = PreviewReport::new(uri, options)?;
     let tags = standard_tags();
     let blueprint = candidate.source();
+    report.story = blueprint
+        .source_snapshot(0)
+        .and_then(|source| std::str::from_utf8(source.bytes()).ok())
+        .and_then(|source| fret_tooling::stories::parse_story_header(source).ok())
+        .map(|header| header.id);
     let (compiled, diagnostics) = crate::check::inspect_blueprint(blueprint, provider, &tags);
     let has_errors = diagnostics
         .iter()
@@ -491,14 +565,57 @@ fn preview_candidate(
                 Ok(manifest) => {
                     report.entry = Some(entry.to_owned());
                     report.phases.static_check = Status::Passed;
-                    render_entry(
+                    let check_text_scale = options.text_scale == 2.0;
+                    let mut unscaled = None;
+                    if check_text_scale {
+                        let control_options = PreviewOptions {
+                            text_scale: 1.0,
+                            png: false,
+                            ..options.clone()
+                        };
+                        let mut control = PreviewReport::new(uri, &control_options)?;
+                        control.entry.clone_from(&report.entry);
+                        render_entry(
+                            &mut control,
+                            &candidate,
+                            &compiled,
+                            &manifest,
+                            &control_options,
+                            None,
+                            true,
+                        )?;
+                        unscaled = control.text_sample;
+                    }
+                    let png = render_entry(
                         &mut report,
-                        candidate,
+                        &candidate,
                         &compiled,
                         &manifest,
                         options,
                         patch_mount,
-                    )?
+                        check_text_scale,
+                    )?;
+                    if let (Some(unscaled), Some(scaled)) = (unscaled, report.text_sample.take()) {
+                        let layout_failures = report
+                            .issues
+                            .iter()
+                            .filter(|issue| issue.phase == Phase::Layout)
+                            .count();
+                        let mut finding =
+                            oracle::inspect_text_scale(&unscaled, &scaled, layout_failures);
+                        let mut repro = report.fixture.oracle_repro();
+                        repro.steps.push(
+                            "Present a separate 1× control fixture before checking 2×".into(),
+                        );
+                        finding.repro = Some(repro);
+                        report.record_oracle(finding);
+                    } else if check_text_scale && report.phases.mount == Status::Passed {
+                        report.oracle.limit(
+                            oracle::CoverageLimit::SurfaceUnavailable,
+                            "The 1× control fixture could not be presented for comparison",
+                        );
+                    }
+                    png
                 }
                 Err(error) => {
                     report.blueprint_error(Phase::Static, &error, &tags);
@@ -531,6 +648,11 @@ fn preview_candidate(
             "Host data, localization, or controllers limit the inspected fixture",
         );
     }
+    for finding in &mut report.oracle.findings {
+        finding
+            .repro
+            .get_or_insert_with(|| report.fixture.oracle_repro());
+    }
     Ok(PreviewResult { report, png })
 }
 
@@ -560,11 +682,12 @@ fn entry_name<'a>(
 
 fn render_entry(
     report: &mut PreviewReport,
-    candidate: Candidate<'_>,
+    candidate: &Candidate<'_>,
     compiled: &Arc<CompiledModule>,
     manifest: &BlueprintManifest,
     options: &PreviewOptions,
     patch_mount: Option<&mut Option<PatchPreview>>,
+    capture_text_scale: bool,
 ) -> CliResult<Option<Vec<u8>>> {
     let mut tree = UiTree::new();
     let mut store = DataStore::new();
@@ -593,7 +716,7 @@ fn render_entry(
             policy,
             namespace,
         } => {
-            mount.namespace = namespace;
+            mount.namespace.clone_from(namespace);
             match draft.mount_with_tags(&mut tree, &mut store, entry, mount, policy, tags) {
                 Ok(mounted) => Ok(mounted),
                 Err(issues) => {
@@ -644,14 +767,15 @@ fn render_entry(
         mounted: &mut mounted,
         input,
     };
-    let (previous, idle) = match probe.settle(warmup) {
+    let settled = match probe.settle(warmup) {
         Ok(samples) => samples,
         Err(error) => {
             report.blueprint_error(Phase::Mount, &error, tags);
             return Ok(None);
         }
     };
-    report.record_oracle(oracle::inspect_idle(&previous, idle));
+    report.fixture.sampled_frames = settled.sampled_frames;
+    report.record_oracle(settled.wake);
     if let Some(key) = &options.resting_border {
         if let Some(finding) = probe.runtime.tree.find_by_key(root, key).and_then(|node| {
             oracle::inspect_resting_border(probe.runtime.tree, node, Color::TRANSPARENT)
@@ -667,23 +791,33 @@ fn render_entry(
     if options.focus.is_some() || options.probe_first_focus {
         let baseline =
             oracle::FocusBaseline::capture(probe.runtime.tree, probe.runtime.tree.node_ids());
-        let focused = probe.focus(options.focus.as_deref());
+        let focused = match probe.focus(options.focus.as_deref()) {
+            Ok(focused) => focused,
+            Err(error) => {
+                report.blueprint_error(Phase::Mount, &error, tags);
+                return Ok(None);
+            }
+        };
         if focused {
-            let (previous, idle) = match probe.settle(warmup) {
+            let settled = match probe.settle(warmup) {
                 Ok(samples) => samples,
                 Err(error) => {
                     report.blueprint_error(Phase::Mount, &error, tags);
                     return Ok(None);
                 }
             };
+            report.fixture.sampled_frames = settled.sampled_frames;
             let repro = OracleRepro {
                 steps: vec![
-                    "Move keyboard focus to the target".into(),
+                    options.focus.as_ref().map_or_else(
+                        || "Move keyboard focus using Tab".into(),
+                        |key| format!("Move keyboard focus to {key:?} using Tab"),
+                    ),
                     "Advance the surface to settlement".into(),
                 ],
                 ..report.fixture.oracle_repro()
             };
-            let mut finding = oracle::inspect_idle(&previous, idle);
+            let mut finding = settled.wake;
             finding.repro = Some(repro.clone());
             report.record_oracle(finding);
             let evidence = oracle::inspect_focus(
@@ -706,6 +840,16 @@ fn render_entry(
         }
     }
     report.phases.mount = Status::Passed;
+    if capture_text_scale {
+        report.text_sample = Some(oracle::TextScaleSample::capture(
+            &tree,
+            root,
+            &mut text,
+            &draw_list,
+            viewport.root_font_size,
+            options.scale,
+        ));
+    }
     let missing = fixture::missing_host_data(manifest, &store, &mock);
     fixture::report_limits(report, &missing, &locale);
     let locations = inspect::collect_layout(
@@ -721,6 +865,9 @@ fn render_entry(
             text_scale: options.text_scale,
         },
     );
+    for finding in oracle::inspect_geometry(&tree, root, &base) {
+        report.record_oracle(finding);
+    }
     inspect::collect_accessibility(
         report,
         &tree,
@@ -793,7 +940,7 @@ pub(super) fn run_with_defaults(
                 options.theme = match utf8(value()?)?.as_str() {
                     "light" => PreviewTheme::Light,
                     "dark" => PreviewTheme::Dark,
-                    "high-contrast" => PreviewTheme::HighContrast,
+                    "high-contrast" | "high_contrast" => PreviewTheme::HighContrast,
                     _ => return Err("expected --theme light, dark, or high-contrast".into()),
                 };
             }
@@ -823,8 +970,16 @@ pub(super) fn run_with_defaults(
     options.png = output.is_some();
     let (files, input) = sources.resolve(&input)?;
     let uri = files.project_uri(&input)?;
+    let baseline = if check {
+        load_audit_baseline(&files, &uri)?
+    } else {
+        None
+    };
     let mut provider = files.into_provider()?;
     let PreviewResult { mut report, png } = preview_uri(&mut *provider, &uri, &options)?;
+    if let Some((baseline, file, today)) = baseline {
+        report.apply_baseline(&baseline, &file, today);
+    }
     if let (Some(path), Some(bytes)) = (output, png) {
         fs::write(path, bytes)?;
     }
@@ -842,6 +997,37 @@ pub(super) fn run_with_defaults(
     })
 }
 
+fn load_audit_baseline(
+    files: &crate::files::Files,
+    uri: &AssetUri,
+) -> CliResult<Option<(AuditBaseline, String, AuditDate)>> {
+    let Some(path) = files.disk_path(uri) else {
+        return Ok(None);
+    };
+    let Ok(relative) = path.strip_prefix(files.root()) else {
+        return Ok(None);
+    };
+    let Some(file) = relative.to_str() else {
+        return Ok(None);
+    };
+    let path = files.root().join(AUDIT_BASELINE_FILE_NAME);
+    let bytes = match crate::files::read_source(files.root(), &path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{AUDIT_BASELINE_FILE_NAME}: {error}").into()),
+    };
+    let baseline = AuditBaseline::parse(std::str::from_utf8(&bytes)?)
+        .map_err(|error| format!("{AUDIT_BASELINE_FILE_NAME}: {error}"))?;
+    let today = AuditDate::from_unix_days(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86_400,
+    )?;
+    Ok(Some((
+        baseline,
+        file.replace(std::path::MAIN_SEPARATOR, "/"),
+        today,
+    )))
+}
+
 fn read_mock(path: &Path) -> CliResult<Value> {
     let file = fs::File::open(path)?;
     serde_json::from_reader(io::BufReader::new(file))
@@ -857,6 +1043,7 @@ fn logical_size(input: &str) -> CliResult<[u32; 2]> {
 
 #[cfg(test)]
 mod tests {
+    use fret_core::NodeKind;
     use fret_data::{
         asset::{AssetBytes, MemoryAssetProvider},
         parse_blueprint,
@@ -865,6 +1052,68 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn overlay_story_switches_imported_background_and_text_tokens() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let sources = Sources {
+            root: Some(root),
+            builtin: true,
+            ..Sources::default()
+        };
+        let (files, input) = sources
+            .resolve(Path::new("registries/stories/app/overlays.fret"))
+            .unwrap();
+        let uri = files.project_uri(&input).unwrap();
+        let mut assets = files.into_provider().unwrap();
+        let LoadOutcome::Ready(blueprint) = load_blueprint(&mut *assets, &uri).unwrap() else {
+            panic!("official story should load");
+        };
+        let compiled = blueprint.clone().compile(&standard_tags()).unwrap();
+        let viewport = ViewportMetrics::new([720.0, 760.0]);
+        for (theme, background, text) in [
+            (PreviewTheme::Light, "#FAFAFA", "#1F1F1F"),
+            (PreviewTheme::Dark, "#121212", "#F5F5F5"),
+            (PreviewTheme::HighContrast, "#000000", "#FFFFFF"),
+        ] {
+            let options = PreviewOptions {
+                theme,
+                size: [720, 760],
+                ..PreviewOptions::default()
+            };
+            let fixture = Fixture::new(&options).unwrap();
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            let mut mounted = compiled
+                .mount(
+                    &mut tree,
+                    &mut store,
+                    "Story",
+                    MountOptions {
+                        environment: EnvironmentScope::Initial(fixture.environment(viewport)),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            fixture
+                .apply_named_themes(&blueprint, &mut mounted, &mut tree, &mut store)
+                .unwrap();
+            let caption = tree.node_ids().find(|&node| {
+                matches!(tree.kind(node), Some(NodeKind::Text(label)) if label.starts_with("Last action:"))
+            }).unwrap();
+            let stage = tree.parent(caption).unwrap();
+            assert_eq!(
+                tree.style(stage).unwrap().background,
+                Color::from_hex(background).unwrap(),
+                "{theme:?}"
+            );
+            assert_eq!(
+                tree.style(caption).unwrap().text_color,
+                Color::from_hex(text).unwrap(),
+                "{theme:?}"
+            );
+        }
+    }
 
     #[test]
     fn preview_diff_tracks_overlay_geometry_and_names_without_publishing() {

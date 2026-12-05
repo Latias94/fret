@@ -137,6 +137,107 @@ fn an_interactive_tooltip_keeps_its_layer_when_its_body_is_pressed() {
 }
 
 #[test]
+fn touching_a_focusable_tooltip_button_completes_its_click_without_mouse_hover() {
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    let (anchor, content) = tooltip(&mut tree, root, 24.0);
+    let button = box_at(
+        &mut tree,
+        Some(content),
+        Rect::new(0.0, 0.0, 40.0, 16.0),
+        true,
+    );
+    tree.set_event_actions(button, &[(EventKind::Click, ActionId(7))]);
+    let mut spec = Tooltip::new(content);
+    spec.interactive = true;
+    tree.set_tooltip(anchor, Some(spec)).unwrap();
+
+    assert!(key(&mut tree, root, KeyCode::Tab, false).consumed);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([140.0, 100.0])));
+    let bounds = tree.visual_bounds(button).unwrap();
+    let point = [bounds.x + 5.0, bounds.y + 5.0];
+    let pointer = PointerId::Touch(1);
+    let button_press = PointerButton::Primary;
+    let down = PointerPhase::Down(button_press).at(pointer, point);
+    assert_eq!(
+        tree.dispatch(root, down, Default::default()).target,
+        Some(button)
+    );
+    assert_eq!(tree.focused(), Some(button));
+    tree.layout(LayoutPass::new(ViewportMetrics::new([140.0, 100.0])));
+    let _ = tree.tick_animations(0.5);
+    let _ = tree.tick_tooltips(root, 0.5);
+    assert!(tree.layers().contains(content));
+    let up = PointerPhase::Up(button_press).at(pointer, point);
+    let _ = tree.dispatch(root, up, Default::default());
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger {
+            action: ActionId(7),
+            ..
+        }]
+    ));
+
+    tree.set_focus(None);
+    assert!(tree.tick_tooltips(root, 0.0));
+    assert!(!tree.layers().contains(content));
+}
+
+#[test]
+fn semantic_click_and_gamepad_confirm_dismiss_the_triggers_tooltip() {
+    use fret_core::{ActiveInputDevice, SeatId};
+
+    for semantic in [false, true] {
+        let mut tree = UiTree::new();
+        let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+        let (anchor, content) = tooltip(&mut tree, root, 24.0);
+        tree.set_event_actions(anchor, &[(EventKind::Click, ActionId(7))]);
+        assert!(key(&mut tree, root, KeyCode::Tab, false).consumed);
+        assert!(tree.layers().contains(content));
+        if semantic {
+            assert!(tree.activate_semantic(root, anchor));
+        } else {
+            assert!(
+                tree.dispatch(
+                    root,
+                    InputEvent::Confirm {
+                        device: ActiveInputDevice::Gamepad,
+                        seat: SeatId::PRIMARY
+                    },
+                    Default::default()
+                )
+                .consumed
+            );
+        }
+        assert!(matches!(
+            tree.pending_actions(),
+            [UiAction::Trigger {
+                action: ActionId(7),
+                ..
+            }]
+        ));
+        assert!(!tree.tick_tooltips(root, 1.0));
+        assert!(!tree.layers().contains(content));
+    }
+}
+
+#[test]
+fn an_already_warm_group_marks_a_zero_delay_tooltip_as_instant() {
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    let (_, left_tip) = tooltip(&mut tree, root, 12.0);
+    let (right, right_tip) = tooltip(&mut tree, root, 46.0);
+    let mut spec = Tooltip::new(right_tip);
+    spec.dwell_seconds = 0.0;
+    tree.set_tooltip(right, Some(spec)).unwrap();
+    let _ = hover(&mut tree, root, [25.0, 20.0]);
+    assert!(tree.tick_tooltips(root, 0.5));
+    assert!(tree.layers().contains(left_tip));
+    let _ = hover(&mut tree, root, [58.0, 20.0]);
+    assert_eq!(tree.state_attr(right_tip, "data-instant"), Some("group"));
+}
+
+#[test]
 fn window_refocus_does_not_show_the_keyboard_focused_tooltip_again() {
     let mut tree = UiTree::new();
     let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
@@ -167,6 +268,39 @@ fn window_refocus_does_not_show_the_keyboard_focused_tooltip_again() {
         assert!(!tree.tick_tooltips(root, 1.0));
         assert!(!tree.layers().contains(left_tip));
     }
+}
+
+#[test]
+fn window_refocus_suppresses_tooltips_from_multiple_seats() {
+    use fret_core::{ActiveInputDevice, NavDirection, SeatId};
+
+    let mut tree = UiTree::new();
+    let root = box_at(&mut tree, None, Rect::new(0.0, 0.0, 140.0, 100.0), false);
+    let (left, left_tip) = tooltip(&mut tree, root, 12.0);
+    let (right, right_tip) = tooltip(&mut tree, root, 46.0);
+    let auxiliary = SeatId(1);
+    let _ = key(&mut tree, root, KeyCode::Tab, false);
+    let _ = tree.dispatch(
+        root,
+        InputEvent::Navigate {
+            direction: NavDirection::Right,
+            device: ActiveInputDevice::Gamepad,
+            seat: auxiliary,
+        },
+        Default::default(),
+    );
+    assert!(tree.navigate_focus_for_seat(root, auxiliary, right));
+    assert_eq!(tree.focused(), Some(left));
+    assert!(tree.focus_visible_for_seat(auxiliary));
+    for focused in [false, true] {
+        let _ = tree.dispatch(root, InputEvent::WindowFocus(focused), Default::default());
+    }
+    let _ = tree.tick_tooltips(root, 1.0);
+    assert!(!tree.layers().contains(left_tip));
+    assert!(!tree.layers().contains(right_tip));
+    tree.clear_focus_for_seat(SeatId::PRIMARY);
+    let _ = tree.tick_tooltips(root, 1.0);
+    assert!(!tree.layers().contains(right_tip));
 }
 
 #[test]

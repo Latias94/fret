@@ -63,6 +63,7 @@ layer components {
     style (.studio-scrub-handle) {
         width: 24px
         flex-shrink: 0
+        cursor: "ew-resize"
         border-end-width: 1
         border-color: $(border.subtle)
         font-family: $(font.ui)
@@ -112,10 +113,11 @@ layer components {
         border-color: $(axis.z.ink)
     }
     style (.studio-scrub-handle[axis="w"]:active) {
-        border-color: $(axis.w.base)
+        border-color: $(axis.w.ink)
     }
     style (.studio-scrub-handle:disabled) {
         color: $(text.disabled)
+        cursor: "auto"
     }
     style (.studio-scrub-input) {
         width: 0px
@@ -231,6 +233,7 @@ export template ScrubNumber {
             text &feedback @part(feedback) {
                 value: ""
                 class: "studio-scrub-feedback"
+                selectable: true
             }
         }
     }

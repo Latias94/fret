@@ -6,6 +6,11 @@ style (.studio-asset-grid) {
     flex-direction: "column"
     bg: $(surface.raised)
 }
+style (.studio-asset-listbox:focus-visible) {
+    ring-width: 1px
+    ring-offset: 0px
+    ring-color: $(border.focus)
+}
 style (.studio-asset-viewport) {
     width: 100%
     min-width: 0px
@@ -57,7 +62,7 @@ style (.studio-asset-card:selected:active) {
     bg: mix($(accent.subtle), $(surface.pressed), 0.6)
     border-color: $(accent.text)
 }
-style (.studio-asset-card:focus-visible) {
+style (.studio-asset-card:is(:focus-visible, [data-active="true"])) {
     inset-shadow-color: $(border.focus)
     inset-shadow-spread: 2px
 }
@@ -108,9 +113,12 @@ export template AssetGrid {
     param sticky_headers: Bool = true
     param virtual: Bool = false
     param content_height: Int = 0
+    param multiple: Bool = false
+    param inout selection: Value? = null
     param empty: Bool = false
     param empty_label: String = "No assets"
     event context_menu()
+    event select(Value?)
     forward root: Props<Layout, Paint, A11y>
     col &asset_browser @part(asset-browser) ...root {
         class: "studio-asset-grid"
@@ -126,22 +134,30 @@ export template AssetGrid {
             slot tools
         }
         if (virtual) {
-            scroll_view &assets_scroll @part(grid) {
-                key: "assets-scroll"
-                role: "listbox"
-                labelled-by: "#title"
-                scroll-axis: "vertical"
+            listbox &assets_listbox @part(grid) {
+                key: "assets-listbox"
+                class: "studio-asset-listbox"
                 width: 100%
-                height: view_height
-                bg: $(surface.track)
-                border-color: $(border.focus)
-                overscroll-behavior: "contain"
-                box &assets_content {
-                    key: "assets-content"
+                labelled-by: "#title"
+                multiple: multiple
+                value <=>? selection
+                on change(key) => emit self::select(key)
+                scroll_view &assets_scroll {
+                    key: "assets-scroll"
+                    focusable: false
+                    scroll-axis: "vertical"
                     width: 100%
-                    height: content_height
-                    flex-shrink: 0
-                    slot default
+                    height: view_height
+                    bg: $(surface.track)
+                    border-color: $(border.focus)
+                    overscroll-behavior: "contain"
+                    host_slot &assets_content @part(content) {
+                        key: "assets-content"
+                        width: 100%
+                        height: content_height
+                        flex-shrink: 0
+                        slot default
+                    }
                 }
             }
         } else {
@@ -179,8 +195,9 @@ export template AssetTile {
     param drag_preview: String? = null
     event select(RowKey)
     forward root: Props<Layout, Paint, A11y>
-    button &tile @part(tile) ...root {
+    button &tile @part(option) ...root {
         key: "tile"
+        item-key: asset_key
         class: "studio-asset-card"
         role: "option"
         selected: selected

@@ -87,6 +87,8 @@ export template Breadcrumb {
                     key: "current"
                     class: "studio-breadcrumb-label"
                     value: item.label
+                    height: $(density.row)
+                    vertical-align: "center"
                 }
             } else {
                 button &segment @part(segment) {

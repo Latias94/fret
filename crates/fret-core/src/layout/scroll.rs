@@ -423,11 +423,100 @@ impl UiTree {
             .entry(owner)
             .or_insert_with(|| WheelGesture::new(WheelSequence::Implied, now))
             .lock = WheelLock::Target(id, axis);
-        self.apply_routed_smooth_wheel::<TRACE>(root, pointer, id, delta, false);
+        self.chain_smooth_wheel::<TRACE>(root, pointer, id, delta, false);
         true
     }
 
-    pub(crate) fn apply_routed_smooth_wheel<const TRACE: bool>(
+    pub(crate) fn chain_smooth_wheel<const TRACE: bool>(
+        &mut self,
+        root: NodeId,
+        pointer: PointerId,
+        mut id: NodeId,
+        mut delta: [f32; 2],
+        mut latched: bool,
+    ) {
+        let mut chaining = false;
+        loop {
+            let axes = self.styles.flags[id].scroll_axes();
+            let overshoot = self
+                .scroll_motion
+                .tracks
+                .get(&id)
+                .map_or([0.0; 2], |track| {
+                    if track.wheel == Some((root, pointer)) {
+                        track.overshoot
+                    } else {
+                        [0.0; 2]
+                    }
+                });
+            let offset = self.scroll_offset(id);
+            let limit = self.scroll_limit(id);
+            let contained = self.contained_scroll_axes(id, delta);
+            let unused: [f32; 2] = std::array::from_fn(|axis| {
+                if contained[axis] {
+                    return 0.0;
+                }
+                if !axes[axis] {
+                    return if chaining { delta[axis] } else { 0.0 };
+                }
+                if limit[axis] == 0.0 {
+                    return delta[axis];
+                }
+                let unwind = if delta[axis] * overshoot[axis] < 0.0 {
+                    delta[axis]
+                        .abs()
+                        .min(overshoot[axis].abs())
+                        .copysign(delta[axis])
+                } else {
+                    0.0
+                };
+                let step = delta[axis] - unwind;
+                let room = if step > 0.0 {
+                    limit[axis].max(0.0) - offset[axis]
+                } else {
+                    offset[axis] - limit[axis].min(0.0)
+                };
+                (step.abs() - room).max(0.0).copysign(step)
+            });
+            let mut next = None;
+            let mut residual = [0.0; 2];
+            if unused != [0.0; 2] && id != root && !self.styles.flags[id].stops_scroll_bubble() {
+                for ancestor in self.ancestors(id).skip(1) {
+                    if self.valid_smooth_wheel_target(root, ancestor) {
+                        let ancestor_axes = self.styles.flags[ancestor].scroll_axes();
+                        let contains = self.contained_scroll_axes(ancestor, unused);
+                        for axis in 0..2 {
+                            if ancestor_axes[axis]
+                                && unused[axis] != 0.0
+                                && (contains[axis]
+                                    || self.scroll_can_move(ancestor, axis, unused[axis]))
+                            {
+                                next.get_or_insert(ancestor);
+                                residual[axis] = unused[axis];
+                            }
+                        }
+                    }
+                    if ancestor == root
+                        || self.styles.flags[ancestor].stops_scroll_bubble()
+                        || residual == unused
+                    {
+                        break;
+                    }
+                }
+            }
+            let local = std::array::from_fn(|axis| delta[axis] - residual[axis]);
+            self.apply_routed_smooth_wheel::<TRACE>(root, pointer, id, local, latched);
+            let Some(ancestor) = next else {
+                break;
+            };
+            id = ancestor;
+            delta = residual;
+            latched = true;
+            chaining = true;
+        }
+    }
+
+    fn apply_routed_smooth_wheel<const TRACE: bool>(
         &mut self,
         root: NodeId,
         pointer: PointerId,
@@ -498,13 +587,13 @@ impl UiTree {
             .any(|(enabled, step)| enabled && step != 0.0)
         {
             self.scroll_motion.wheel_gestures.get_mut(&owner)?.lock = WheelLock::Unlocked;
-            self.stop_owned_scroll_motion(owner, id);
+            self.retire_scroll_tracks(|_, _, track| track.wheel == Some(owner));
             return None;
         }
         let limit = self.scroll_limit(id);
         if !(0..2).any(|axis| axes[axis] && delta[axis] != 0.0 && limit[axis] != 0.0) {
             self.scroll_motion.wheel_gestures.get_mut(&owner)?.lock = WheelLock::Unlocked;
-            self.stop_owned_scroll_motion(owner, id);
+            self.retire_scroll_tracks(|_, _, track| track.wheel == Some(owner));
             return Some(WheelRoute::Exhausted(id));
         }
         Some(WheelRoute::Locked(id))
@@ -704,65 +793,44 @@ impl UiTree {
         let Some(mut gesture) = self.scroll_motion.wheel_gestures.remove(&owner) else {
             return false;
         };
-        let Some((id, _)) = gesture.lock.target() else {
-            if retain_for_handoff
-                && (gesture.boundary.is_some()
-                    || matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_)))
-            {
-                if gesture.sequence != WheelSequence::Handoff {
-                    gesture.refresh(WheelSequence::Handoff, self.input_time());
-                }
-                self.scroll_motion.wheel_gestures.insert(owner, gesture);
-            }
-            return false;
-        };
-        if retain_for_handoff {
+        if retain_for_handoff
+            && (gesture.lock.target().is_some()
+                || gesture.boundary.is_some()
+                || matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_)))
+        {
             if gesture.sequence != WheelSequence::Handoff {
                 gesture.refresh(WheelSequence::Handoff, self.input_time());
             }
             self.scroll_motion.wheel_gestures.insert(owner, gesture);
         }
-        let Some(track) = self
+        let mut released = false;
+        for track in self
             .scroll_motion
             .tracks
-            .get_mut(&id)
+            .values_mut()
             .filter(|track| track.wheel == Some(owner))
-        else {
-            return false;
-        };
-        track.wheel = None;
-        track.release([0.0; 2]);
-        true
+        {
+            track.wheel = None;
+            track.release([0.0; 2]);
+            released = true;
+        }
+        released
     }
 
     pub(crate) fn cancel_smooth_wheel(&mut self, root: NodeId, pointer: PointerId) -> bool {
         let owner = (root, pointer);
-        self.scroll_motion
-            .wheel_gestures
-            .remove(&owner)
-            .and_then(|gesture| gesture.lock.target())
-            .is_some_and(|(id, _)| self.stop_owned_scroll_motion(owner, id))
+        self.scroll_motion.wheel_gestures.remove(&owner);
+        self.retire_scroll_tracks(|_, _, track| track.wheel == Some(owner))
     }
 
     fn retire_wheel_gesture(&mut self, owner: WheelOwner, retired: NodeId) {
         let Some(gesture) = self.scroll_motion.wheel_gestures.get_mut(&owner) else {
             return;
         };
-        let previous = gesture.lock.target();
         gesture.lock = WheelLock::SwallowingUntilEnded(retired);
         gesture.origin = None;
         gesture.boundary = None;
-        if let Some((id, _)) = previous {
-            self.stop_owned_scroll_motion(owner, id);
-        }
-    }
-
-    fn stop_owned_scroll_motion(&mut self, owner: WheelOwner, id: NodeId) -> bool {
-        self.scroll_motion
-            .tracks
-            .get(&id)
-            .is_some_and(|track| track.wheel == Some(owner))
-            && self.stop_scroll_motion(id)
+        self.retire_scroll_tracks(|_, _, track| track.wheel == Some(owner));
     }
 
     pub(crate) fn retire_wheel_targets_in(&mut self, root: NodeId, subtree: bool) {
@@ -951,6 +1019,29 @@ impl UiTree {
         self.scroll_motion
             .wheel_gestures
             .retain(|&(surface, _), _| surface != root);
+        self.stop_surface_scroll_tracks(root)
+    }
+
+    pub(crate) fn blur_surface_scroll(&mut self, root: NodeId) -> bool {
+        let retired: smallvec::SmallVec<[_; 4]> = self
+            .scroll_motion
+            .wheel_gestures
+            .iter()
+            .filter_map(|(&owner, gesture)| (owner.0 == root).then_some((owner, gesture.boundary?)))
+            .collect();
+        let stopped = self.stop_surface_scroll_tracks(root);
+        for (owner, boundary) in retired {
+            self.retire_wheel_gesture(owner, boundary);
+        }
+        self.scroll_motion
+            .wheel_gestures
+            .retain(|&(surface, _), gesture| {
+                surface != root || matches!(gesture.lock, WheelLock::SwallowingUntilEnded(_))
+            });
+        stopped
+    }
+
+    fn stop_surface_scroll_tracks(&mut self, root: NodeId) -> bool {
         self.retire_scroll_tracks(|tree, id, track| {
             track.wheel.is_some_and(|(surface, _)| surface == root)
                 || tree.is_within(id, root)

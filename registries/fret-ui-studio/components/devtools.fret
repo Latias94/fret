@@ -11,7 +11,7 @@ action fret_devtools_store_page(String) = "fret.devtools.store-page"
 action fret_devtools_toggle_branch() = "fret.devtools.toggle-branch"
 action fret_devtools_toggle_overlay(String) = "fret.devtools.toggle-overlay"
 action fret_devtools_toggle_pseudo(String) = "fret.devtools.toggle-pseudo"
-action fret_devtools_view(String) = "fret.devtools.view"
+action fret_devtools_view(RowKey) = "fret.devtools.view"
 layer components {
     style (.studio-devtools) {
         width: 100%
@@ -75,8 +75,16 @@ layer components {
     }
     style (.studio-devtools-tab) {
         height: $(density.chrome)
+        flex-shrink: 0
         border-bottom-width: 2
         radius: 0
+    }
+    style (.studio-devtools-tab-label) {
+        color: $(text.primary)
+        font-family: $(font.ui)
+        font-size: $(font.size-sm)
+        text-box-trim: "cap-alphabetic"
+        wrap: false
     }
     style (.studio-devtools-button:hover) {
         bg: $(surface.hover)
@@ -137,6 +145,10 @@ layer components {
         min-height: 0px
         flex-grow: 1
         flex-direction: "column"
+    }
+    style (.studio-devtools-view:focus-visible) {
+        inset-shadow-color: $(border.focus)
+        inset-shadow-spread: 2px
     }
     style (.studio-devtools-scroll) {
         width: 100%
@@ -212,6 +224,14 @@ layer components {
         font-family: $(font.mono)
         font-size: $(font.size-sm)
     }
+    style (.studio-devtools-detail-line, .studio-devtools-readout) {
+        min-width: 0px
+        max-width: 100%
+        selectable: true
+        wrap: true
+        white-space: "pre-wrap"
+        overflow-wrap: "anywhere"
+    }
     style (.studio-devtools-winner) {
         color: $(status.success)
     }
@@ -228,7 +248,7 @@ layer components {
     }
 }
 export template DevTools {
-    state view: String = "elements"
+    state view: RowKey = "elements"
     state elements: Value = null
     state element_query: String = ""
     state cascade: Value = null
@@ -250,50 +270,95 @@ export template DevTools {
         gpu-color: $(status.success)
         box {
             class: "studio-devtools-tabs"
-            box &devtools_tabs {
-                key: "devtools_tabs"
+            tabs &tabs {
+                key: "devtools-tab-controller"
                 class: "studio-devtools-tablist"
-                role: "tablist"
-                aria-label: "DevTools"
-                button &devtools_tab_elements {
-                    key: "devtools-tab-elements"
-                    class: "studio-devtools-button studio-devtools-tab"
-                    role: "tab"
-                    label: "Elements"
-                    selected: view == "elements"
-                    on click => emit fret_devtools_view("elements")
-                }
-                button &devtools_tab_cascade {
-                    key: "devtools-tab-cascade"
-                    class: "studio-devtools-button studio-devtools-tab"
-                    role: "tab"
-                    label: "Cascade"
-                    selected: view == "cascade"
-                    on click => emit fret_devtools_view("cascade")
-                }
-                button &devtools_tab_store {
-                    key: "devtools-tab-store"
-                    class: "studio-devtools-button studio-devtools-tab"
-                    role: "tab"
-                    label: "Store"
-                    selected: view == "store"
-                    on click => emit fret_devtools_view("store")
-                }
-                button &devtools_tab_events {
-                    key: "devtools-tab-events"
-                    class: "studio-devtools-button studio-devtools-tab"
-                    role: "tab"
-                    label: "Events"
-                    selected: view == "events"
-                    on click => emit fret_devtools_view("events")
-                }
-                button &devtools_tab_perf {
-                    key: "devtools-tab-perf"
-                    class: "studio-devtools-button studio-devtools-tab"
-                    role: "tab"
-                    label: "Perf"
-                    selected: view == "perf"
-                    on click => emit fret_devtools_view("perf")
+                value <=> view
+                row &devtools_tabs @part(strip) {
+                    key: "devtools_tabs"
+                    class: "studio-devtools-tablist"
+                    role: "tablist"
+                    aria-label: "DevTools"
+                    box &devtools_tab_elements @part(tab) {
+                        key: "devtools-tab-elements"
+                        item-key: "elements"
+                        class: "studio-devtools-button studio-devtools-tab"
+                        role: "tab"
+                        aria-label: "Elements"
+                        selected: view == "elements"
+                        on click => {
+                            set view = "elements"
+                            emit fret_devtools_view("elements")
+                        }
+                        text("Elements") {
+                            class: "studio-devtools-tab-label"
+                            pointer-filter: "ignore-tree"
+                        }
+                    }
+                    box &devtools_tab_cascade @part(tab) {
+                        key: "devtools-tab-cascade"
+                        item-key: "cascade"
+                        class: "studio-devtools-button studio-devtools-tab"
+                        role: "tab"
+                        aria-label: "Cascade"
+                        selected: view == "cascade"
+                        on click => {
+                            set view = "cascade"
+                            emit fret_devtools_view("cascade")
+                        }
+                        text("Cascade") {
+                            class: "studio-devtools-tab-label"
+                            pointer-filter: "ignore-tree"
+                        }
+                    }
+                    box &devtools_tab_store @part(tab) {
+                        key: "devtools-tab-store"
+                        item-key: "store"
+                        class: "studio-devtools-button studio-devtools-tab"
+                        role: "tab"
+                        aria-label: "Store"
+                        selected: view == "store"
+                        on click => {
+                            set view = "store"
+                            emit fret_devtools_view("store")
+                        }
+                        text("Store") {
+                            class: "studio-devtools-tab-label"
+                            pointer-filter: "ignore-tree"
+                        }
+                    }
+                    box &devtools_tab_events @part(tab) {
+                        key: "devtools-tab-events"
+                        item-key: "events"
+                        class: "studio-devtools-button studio-devtools-tab"
+                        role: "tab"
+                        aria-label: "Events"
+                        selected: view == "events"
+                        on click => {
+                            set view = "events"
+                            emit fret_devtools_view("events")
+                        }
+                        text("Events") {
+                            class: "studio-devtools-tab-label"
+                            pointer-filter: "ignore-tree"
+                        }
+                    }
+                    box &devtools_tab_perf @part(tab) {
+                        key: "devtools-tab-perf"
+                        item-key: "perf"
+                        class: "studio-devtools-button studio-devtools-tab"
+                        role: "tab"
+                        aria-label: "Perf"
+                        selected: view == "perf"
+                        on click => {
+                            set view = "perf"
+                            emit fret_devtools_view("perf")
+                        }
+                        text("Perf") {
+                            class: "studio-devtools-tab-label"
+                            pointer-filter: "ignore-tree"
+                        }
+                    }
                 }
             }
             box {
@@ -317,9 +382,11 @@ export template DevTools {
             }
         }
         box @part(elements) {
+            key: "devtools-panel-elements"
             class: "studio-devtools-view"
+            display: view == "elements" ? "flex" : "none"
             role: "tabpanel"
-            aria-label: "Elements"
+            labelled-by: &devtools_tab_elements
             box {
                 class: "studio-devtools-tools"
                 text_input &devtools_find_node {
@@ -330,7 +397,7 @@ export template DevTools {
                     ime-purpose: "search"
                 }
                 text {
-                    class: "studio-devtools-caption studio-devtools-note studio-devtools-mono"
+                    class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
                     value: f"{elements.count ?? 0} nodes"
                 }
             }
@@ -451,14 +518,17 @@ export template DevTools {
             }
         }
         box @part(cascade) {
+            key: "devtools-panel-cascade"
             class: "studio-devtools-view"
+            display: view == "cascade" ? "flex" : "none"
             role: "tabpanel"
-            aria-label: "Cascade"
+            labelled-by: &devtools_tab_cascade
+            focusable: true
             scroll_view &devtools_cascade_list {
                 class: "studio-devtools-scroll"
                 if (cascade.available != true) {
                     text {
-                        class: "studio-devtools-row studio-devtools-caption studio-devtools-note"
+                        class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-readout"
                         value: "Select an authored node in Elements."
                     }
                 }
@@ -466,7 +536,7 @@ export template DevTools {
                     box {
                         class: "studio-devtools-group"
                         text {
-                            class: "studio-devtools-row studio-devtools-heading studio-devtools-caption studio-devtools-mono"
+                            class: "studio-devtools-row studio-devtools-heading studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                             value: property.property
                         }
                         for rule in (property.declarations) key (rule.id) {
@@ -474,16 +544,16 @@ export template DevTools {
                                 class: "studio-devtools-group"
                                 padding-start: $(space.md)
                                 text @class(studio-devtools-winner, rule.winner) {
-                                    class: "studio-devtools-row studio-devtools-caption"
+                                    class: "studio-devtools-row studio-devtools-caption studio-devtools-readout"
                                     value: f"{rule.winner ? "Winner" : rule.matches ? "Overridden" : "Unmatched"} / {rule.selector ?? "Inline"}"
                                 }
                                 text {
-                                    class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
+                                    class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
                                     value: f"{rule.layer ?? "components"}  {rule.tier ?? "inline"}  {rule.source != null ? f"{rule.source.file_id ?? ""} {rule.source.start ?? ""}+{rule.source.length ?? ""}" : ""}"
                                 }
                                 for token in (rule.tokens) key (token.id) {
                                     text {
-                                        class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
+                                        class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
                                         value: token.redacted ? "Redacted token" : token.name ?? token.id
                                     }
                                 }
@@ -494,9 +564,11 @@ export template DevTools {
             }
         }
         box @part(store) {
+            key: "devtools-panel-store"
             class: "studio-devtools-view"
+            display: view == "store" ? "flex" : "none"
             role: "tabpanel"
-            aria-label: "Store and dependencies"
+            labelled-by: &devtools_tab_store
             box {
                 class: "studio-devtools-tools"
                 text_input &devtools_find_path {
@@ -514,7 +586,7 @@ export template DevTools {
                     on click => emit fret_devtools_store_page("previous")
                 }
                 text {
-                    class: "studio-devtools-caption studio-devtools-note studio-devtools-mono"
+                    class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
                     value: f"{store_model.page ?? 1} / {store_model.count ?? 0} paths"
                 }
                 button &devtools_next_page {
@@ -559,44 +631,44 @@ export template DevTools {
                     class: "studio-devtools-scroll"
                     min-height: 44px
                     text {
-                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
+                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                         value: store_model.selected.name ?? "Redacted path"
                     }
                     text {
-                        class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
+                        class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
                         value: f"{store_model.selected.kind ?? "?"} / {store_model.selected.origin} / {store_model.selected.status}"
                     }
                     if (store_model.selected.status == "public") {
                         text {
-                            class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
+                            class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                             value: store_model.selected.value
                         }
                     }
                     if (store_model.issue != null) {
                         text {
-                            class: "studio-devtools-row studio-devtools-caption studio-devtools-error"
+                            class: "studio-devtools-row studio-devtools-caption studio-devtools-error studio-devtools-readout"
                             value: store_model.issue.message
                         }
                     }
                     for edge in (store_model.selected.dependencies) key (edge.id) {
                         text {
-                            class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
+                            class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                             value: f"Uses {edge.name ?? "redacted path"}"
                         }
                     }
                     for edge in (store_model.selected.dependents) key (edge.id) {
                         text {
-                            class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
+                            class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                             value: f"Used by {edge.name ?? "redacted path"}"
                         }
                     }
                     if (len(store_model.selected.subscribers) > 0) {
                         text {
-                            class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
+                            class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
                             value: f"{len(store_model.selected.subscribers)} subscribers"
                         }
                         text {
-                            class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
+                            class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                             value: f"{store_model.selected.subscribers[0].node} / {store_model.selected.subscribers[0].property}  {store_model.selected.subscribers[0].last_invalidation.cause ?? ""}"
                         }
                     }
@@ -604,9 +676,11 @@ export template DevTools {
             }
         }
         box @part(events) {
+            key: "devtools-panel-events"
             class: "studio-devtools-view"
+            display: view == "events" ? "flex" : "none"
             role: "tabpanel"
-            aria-label: "Events"
+            labelled-by: &devtools_tab_events
             box {
                 class: "studio-devtools-tools"
                 role: "toolbar"
@@ -658,7 +732,7 @@ export template DevTools {
             }
             text &devtools_event_count {
                 key: "devtools-event-count"
-                class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
+                class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
                 value: f"{len(events.rows) ?? 0} events · {events.dropped ?? 0} dropped"
             }
             scroll_view &devtools_event_list {
@@ -667,18 +741,18 @@ export template DevTools {
                     box {
                         class: "studio-devtools-row"
                         text {
-                            class: "studio-devtools-caption studio-devtools-note studio-devtools-mono"
+                            class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
                             width: 36px
                             flex-shrink: 0
                             value: event.id
                         }
                         text {
-                            class: "studio-devtools-caption studio-devtools-mono"
+                            class: "studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                             flex-shrink: 0
                             value: event.kind
                         }
                         text {
-                            class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-fill"
+                            class: "studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-fill studio-devtools-readout"
                             value: f"{event.detail.phase ?? event.category}  {(event.detail.redacted ?? false) ? "redacted" : event.detail.action_id ?? event.detail.path ?? event.detail.target ?? event.detail.source ?? ""}"
                         }
                     }
@@ -686,11 +760,14 @@ export template DevTools {
             }
         }
         box @part(perf) {
+            key: "devtools-panel-perf"
             class: "studio-devtools-view"
+            display: view == "perf" ? "flex" : "none"
             role: "tabpanel"
-            aria-label: "Performance"
+            labelled-by: &devtools_tab_perf
+            focusable: true
             text &devtools_perf_status {
-                class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono"
+                class: "studio-devtools-row studio-devtools-caption studio-devtools-note studio-devtools-mono studio-devtools-readout"
                 value: f"{perf.available ? perf.frames : "No"} timing samples"
             }
             box &devtools_perf_plot @part(perf-plot) {
@@ -700,21 +777,21 @@ export template DevTools {
                 class: "studio-devtools-scroll"
                 for series in (perf.series) key (series.id) {
                     text {
-                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
+                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                         value: f"{series.device} / {series.stage}  {series.latest_ms:.2} ms"
                     }
                 }
                 if (perf.counters != null) {
                     text {
-                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
+                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                         value: f"{perf.counters.live_nodes} nodes / {perf.counters.layout_passes} layouts"
                     }
                     text {
-                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
+                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                         value: f"{perf.counters.draw_commands} draws / {perf.counters.glyphs} glyphs"
                     }
                     text {
-                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono"
+                        class: "studio-devtools-row studio-devtools-caption studio-devtools-mono studio-devtools-readout"
                         value: f"{perf.counters.invalidations} invalidations / {perf.counters.input_events} inputs"
                     }
                 }

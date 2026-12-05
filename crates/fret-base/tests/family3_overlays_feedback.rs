@@ -3,7 +3,8 @@ use std::time::Duration;
 use fret_base::{BaseRuntime, ControlId, EditKey, PartId, Toast, WriteOutcome, WriteRejection};
 use fret_core::{
     ChangeReason, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
-    PseudoState, UiTree,
+    PseudoState, UiAction, UiTree,
+    behaviors::DismissReason,
     input::PointerPhase,
     layout::{LayoutPass, ViewportMetrics},
     text::TextLayoutCache,
@@ -409,6 +410,89 @@ fn late_parent_receipt_cannot_replace_a_new_observation() {
 }
 
 #[test]
+fn read_only_modal_requires_an_interactive_close_button() {
+    for (close, expected) in [
+        ("", true),
+        ("disabled: true", false),
+        ("display: \"none\"", false),
+    ] {
+        let mut scene = Scene::new(&format!(
+            r#"
+            @fret(1)
+            extern shown: Bool = "shown"
+            action done() = "done"
+            template Main {{
+                box {{
+                    width: 480px; height: 360px
+                    dialog {{
+                        key: "dialog"; open: shown
+                        dismiss-on-escape: false; dismiss-on-backdrop: false
+                        box @part(content) {{
+                            width: 200px; height: 100px
+                            button @part(close) {{
+                                value: "Close"; on click => emit done()
+                                {close}
+                            }}
+                        }}
+                    }}
+                }}
+            }}
+            "#
+        ));
+        scene.set("shown", true);
+        scene.pump(0);
+        assert_eq!(
+            scene.presented(scene.control("dialog")),
+            expected,
+            "{close}"
+        );
+    }
+}
+
+#[test]
+fn read_only_modal_accepts_a_delegated_backdrop_as_its_only_exit() {
+    let mut scene = Scene::new(
+        r#"
+        @fret(1)
+        extern shown: Bool = "shown"
+        action dismiss() = "dismiss"
+        template Main {
+            box {
+                width: 480px; height: 360px
+                dialog {
+                    key: "dialog"; open: shown
+                    dismiss-on-escape: false; dismiss-on-backdrop: true
+                    box @part(content) {
+                        key: "panel"; width: 200px; height: 100px
+                        on dismiss => emit dismiss()
+                    }
+                }
+            }
+        }
+        "#,
+    );
+    scene.set("shown", true);
+    scene.pump(0);
+    let dialog = scene.control("dialog");
+    let panel = scene.node("panel");
+    assert!(scene.presented(dialog));
+    scene.key(KeyCode::Escape);
+    assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Up(PointerButton::Primary),
+    ] {
+        scene.input(phase.at(PointerId::Mouse, [10.0, 10.0]));
+    }
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    assert!(matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == panel));
+    assert!(scene.presented(dialog));
+    scene.set("shown", false);
+    scene.pump(0);
+    assert!(!scene.presented(dialog));
+}
+
+#[test]
 fn edge_overlays_hold_the_release_until_the_receipt() {
     for (tag, accept) in [("drawer", true), ("sheet", false)] {
         let mut scene = Scene::new(&format!(
@@ -455,18 +539,29 @@ template Main {{
         let panel = scene.node("panel");
         let handle = scene.tree.visual_bounds(scene.node("handle")).unwrap();
         let point = [handle.x + 10.0, handle.y + 10.0];
+        let offset = 117.0;
+        let released_at = [point[0], point[1] + offset];
+        let scrim_opacity = |scene: &Scene| {
+            scene
+                .tree
+                .surface_layers(scene.mount.root())
+                .find(|layer| layer.root == panel)
+                .unwrap()
+                .scrim_opacity
+        };
         let pointer = PointerId::Mouse;
         scene.input(PointerPhase::Down(PointerButton::Primary).at(pointer, point));
-        scene.input(PointerPhase::Move([0.0, 55.0]).at(pointer, [point[0], point[1] + 55.0]));
-        scene.input(
-            PointerPhase::Up(PointerButton::Primary).at(pointer, [point[0], point[1] + 60.0]),
-        );
+        scene.input(PointerPhase::Move([0.0, offset]).at(pointer, released_at));
+        let dragged_opacity = scrim_opacity(&scene);
+        assert!((dragged_opacity - 0.1).abs() < 0.001);
+        scene.input(PointerPhase::Up(PointerButton::Primary).at(pointer, released_at));
+        assert_eq!(scrim_opacity(&scene), dragged_opacity);
         let close = scene.pending();
         scene.pump(200);
         let released = scene.tree.visual_bounds(panel).unwrap();
         assert_eq!(
             scene.tree.state_attr(panel, "data-swipe-offset"),
-            Some("60")
+            Some("117")
         );
         let outcome = if accept {
             WriteOutcome::Accepted {
@@ -845,6 +940,103 @@ template Main {
     }
 }
 "#;
+
+const DELEGATED_POPOVER: &str = r#"
+@fret(1)
+extern shown: Bool = "shown"
+action dismiss() = "dismiss"
+template Main {
+    box {
+        width: 480px; height: 360px; flex-direction: "column"
+        popover {
+            key: "pop"; open: shown
+            button @part(trigger) { key: "trigger"; value: "Launch"; width: 90px; height: 28px }
+            box @part(content) {
+                key: "panel"; width: 120px; height: 40px
+                on dismiss => emit dismiss()
+                button { key: "inside"; value: "Inside"; autofocus: true }
+            }
+        }
+        button {
+            key: "outside"; value: "Outside"; width: 100px; height: 30px
+            position: "absolute"; inset-bottom: 10px
+        }
+    }
+}
+"#;
+
+#[test]
+fn read_only_popover_delegates_focus_leave_to_its_content() {
+    let mut scene = Scene::new(DELEGATED_POPOVER);
+    scene.set("shown", true);
+    scene.pump(0);
+    let panel = scene.node("panel");
+    let popover = scene.control("pop");
+    let inside = scene.node("inside");
+    assert!(scene.tree.set_focus_in(scene.mount.root(), inside));
+    scene.key(KeyCode::Tab);
+    assert_eq!(scene.tree.focused(), Some(scene.node("outside")));
+    let actions = scene.store.drain_actions(&mut scene.tree);
+    assert!(matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == panel));
+    assert!(scene.presented(popover));
+}
+
+#[test]
+fn immediate_outside_press_defers_popover_blur_to_the_host() {
+    for (pointer, policy) in [
+        (PointerId::Touch(1), ""),
+        (PointerId::Mouse, "sloppy-outside-press: true"),
+    ] {
+        let source = DELEGATED_POPOVER.replace("open: shown", &format!("open: shown; {policy}"));
+        let mut scene = Scene::new(&source);
+        scene.set("shown", true);
+        scene.pump(0);
+        let root = scene.mount.root();
+        let popover = scene.control("pop");
+        let panel = scene.node("panel");
+        let outside = scene.node("outside");
+        let inside = scene.node("inside");
+        assert!(scene.tree.set_focus_in(root, inside));
+        let bounds = scene.tree.visual_bounds(outside).unwrap();
+        let point = [
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        ];
+        let event = PointerPhase::Down(PointerButton::Primary).at(pointer, point);
+        let snapshot = scene.base.capture_input(&scene.tree, &event);
+        let mut response = scene.tree.dispatch(root, event.clone(), Default::default());
+        assert_eq!(scene.tree.focused(), Some(outside));
+        assert!(scene.tree.has_pending_outside_press(panel));
+        let attempts: Vec<_> = scene.tree.drain_dismiss_attempts().collect();
+        scene.base.route_host_input(
+            &mut scene.tree,
+            &mut scene.store,
+            root,
+            &event,
+            snapshot,
+            &mut response,
+        );
+        assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+        let [attempt] = attempts.as_slice() else {
+            panic!("expected one immediate dismissal receipt, got {attempts:?}");
+        };
+        assert_eq!(attempt.root, panel);
+        assert_eq!(attempt.reason, DismissReason::Backdrop);
+        assert!(
+            scene
+                .base
+                .dismiss_attempt(&mut scene.tree, &mut scene.store, *attempt)
+        );
+        let actions = scene.store.drain_actions(&mut scene.tree);
+        assert!(
+            matches!(actions.as_slice(), [UiAction::Trigger { source, .. }] if *source == panel)
+        );
+        scene.input(PointerPhase::Up(PointerButton::Primary).at(pointer, point));
+        scene.pump(0);
+        assert!(scene.presented(popover));
+        assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    }
+}
 
 #[test]
 fn anchor_clip_restores_but_recycling_retires_the_opening() {

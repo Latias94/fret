@@ -210,7 +210,7 @@ export template PreviewInspector {
                 text &preview_source_mesh {
                     value: "Built-in"
                     class: "studio-property-readonly"
-                    color: $(text.disabled)
+                    color: $(text.muted)
                 }
             }
         }

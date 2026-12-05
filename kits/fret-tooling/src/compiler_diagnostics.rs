@@ -65,6 +65,8 @@ pub struct Diagnostic {
     pub edits: Vec<TextEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_spans: Vec<RelatedSpan>,
+    #[serde(skip)]
+    related_source_versions: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applicability: Option<Applicability>,
     #[serde(skip)]
@@ -102,6 +104,17 @@ impl Diagnostic {
         serde_json::to_string_pretty(diagnostics)
     }
 
+    /// Content revision for resolving a related span against the corresponding source.
+    pub fn related_span_version(&self, related: &RelatedSpan) -> Option<&str> {
+        if related.uri == self.uri {
+            self.version.as_deref()
+        } else {
+            self.related_source_versions
+                .get(&related.uri)
+                .map(String::as_str)
+        }
+    }
+
     pub fn unresolved(uri: &str, message: impl Into<String>) -> Self {
         Self::new(
             uri,
@@ -129,6 +142,7 @@ impl Diagnostic {
             fix: None,
             edits: Vec::new(),
             related_spans: Vec::new(),
+            related_source_versions: BTreeMap::new(),
             applicability: None,
             line: 1,
             column: 1,
@@ -500,11 +514,15 @@ pub fn check_blueprint(
         .source_snapshot(0)
         .and_then(|source| source.uri())
         .map_or("<source>", |uri| uri.as_str());
+    let skin_contracts = |palettes: &Palettes, types| {
+        let mut diagnostics = crate::lint::skin_contracts(blueprint, uri, tags, palettes, types);
+        pin_related_sources(blueprint, &mut diagnostics);
+        diagnostics
+    };
     let compiled = match blueprint.clone().compile(tags) {
         Ok(compiled) => compiled,
         Err(error) => {
-            let mut diagnostics =
-                crate::lint::skin_contracts(blueprint, uri, tags, &Palettes::new(), None);
+            let mut diagnostics = skin_contracts(&Palettes::new(), None);
             diagnostics.extend(check_error(&error, uri, tags));
             return (None, diagnostics);
         }
@@ -513,8 +531,7 @@ pub fn check_blueprint(
         Ok(palettes) => (palettes, None),
         Err(error) => (Palettes::new(), Some(*error)),
     };
-    let mut diagnostics =
-        crate::lint::skin_contracts(blueprint, uri, tags, &palettes, Some(compiled.type_graph()));
+    let mut diagnostics = skin_contracts(&palettes, Some(compiled.type_graph()));
     diagnostics.extend(palette_error);
     let tokens = palette_tokens(blueprint, &palettes);
     let analysis = compiled.analyze_with_tokens(tokens.iter().map(String::as_str));
@@ -531,6 +548,40 @@ pub fn check_blueprint(
             .flat_map(|error| adapt(error, uri, tags, Severity::Warning)),
     );
     (Some(compiled), diagnostics)
+}
+
+fn pin_related_sources(blueprint: &UiBlueprint, diagnostics: &mut [Diagnostic]) {
+    let mut needed: BTreeSet<_> = diagnostics
+        .iter()
+        .flat_map(|issue| {
+            issue
+                .related_spans
+                .iter()
+                .filter_map(|related| (related.uri != issue.uri).then_some(related.uri.as_str()))
+        })
+        .collect();
+    if needed.is_empty() {
+        return;
+    }
+    let mut revisions = BTreeMap::new();
+    for snapshot in &blueprint.source_snapshots {
+        if let Some(uri) = snapshot.uri().map(|uri| uri.as_str())
+            && needed.remove(uri)
+        {
+            revisions.insert(uri, sha256(snapshot.bytes()));
+        }
+    }
+    for issue in diagnostics {
+        for related in &issue.related_spans {
+            if related.uri != issue.uri
+                && let Some(version) = revisions.get(related.uri.as_str())
+            {
+                issue
+                    .related_source_versions
+                    .insert(related.uri.clone(), version.clone());
+            }
+        }
+    }
 }
 
 pub(crate) type Palettes = BTreeMap<String, [UiBlueprint; 2]>;

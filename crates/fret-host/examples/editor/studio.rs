@@ -159,6 +159,7 @@ impl Studio {
             ("editor.context_point", UiValue::Vec2([0.0; 2])),
             ("editor.context_items", list([])),
             ("editor.active_asset", "".into()),
+            ("editor.grid_selection", list([])),
             ("editor.status", "Scene ready".into()),
             ("editor.asset_kind", UiValue::I64(i64::from(ASSET_DRAG.0))),
         ] {

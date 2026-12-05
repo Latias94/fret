@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use fret_core::{NodeId, TreeId, UiAction, UiTree, value::VectorChannel};
+use fret_core::{EditMode, NodeId, TreeId, UiAction, UiTree, value::VectorChannel};
 use fret_data::{
     DataStore, PathPrivacy, UiValue, ValueKind,
     patch::{CustomTagSpec, MountedBlueprint},
@@ -181,6 +181,7 @@ struct ChannelRoute {
     path: SmolStr,
     channel: Option<VectorChannel>,
     generation: (u64, u64),
+    numeric: bool,
 }
 
 /// Publishes typed rows from a mounted `reflection_inspector` and settles its requests.
@@ -291,6 +292,22 @@ impl ModelInspectorParts {
         action: &UiAction,
         sink: &mut dyn TransactionSink,
     ) -> InspectorAction {
+        self.handle_action_with_mode(controller, tree, store, mount, action, None, sink)
+    }
+
+    /// Preserves the originating controller's relative proposal when a skin forwards
+    /// the displayed numeric value through its change action.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_action_with_mode(
+        &self,
+        controller: &mut InspectorController,
+        tree: &UiTree,
+        store: &DataStore,
+        mount: &MountedBlueprint,
+        action: &UiAction,
+        mode: Option<&EditMode>,
+        sink: &mut dyn TransactionSink,
+    ) -> InspectorAction {
         let UiAction::Trigger {
             source,
             action,
@@ -328,15 +345,16 @@ impl ModelInspectorParts {
         if controller.row_generation(&route.path) != route.generation {
             return InspectorAction::Handled;
         }
-        let value = if route.channel.is_some() {
-            let Some(value) = finite_number(value) else {
-                return InspectorAction::Handled;
-            };
-            value
-        } else {
-            value.clone()
+        let mode = match mode {
+            Some(EditMode::RelativeDelta(delta)) if route.numeric => {
+                delta.is_finite().then_some(EditMode::RelativeDelta(*delta))
+            }
+            _ => route.edit_mode(value),
         };
-        match controller.apply_value_request(&route.path, route.channel, value, sink) {
+        let Some(mode) = mode else {
+            return InspectorAction::Handled;
+        };
+        match controller.apply_edit_request(&route.path, route.channel, mode, sink) {
             Ok(receipt) => InspectorAction::Applied(receipt),
             Err(issue) => InspectorAction::Rejected(issue),
         }
@@ -351,6 +369,17 @@ impl ModelInspectorParts {
             && mount.is_live_node(self.sections)
             && mount.part(self.sections) == Some("sections")
             && within(tree, self.root, self.sections)
+    }
+}
+
+impl ChannelRoute {
+    fn edit_mode(&self, value: &UiValue) -> Option<EditMode> {
+        let value = if self.channel.is_some() {
+            UiValue::F64(finite_number(value)?)
+        } else {
+            value.clone()
+        };
+        Some(EditMode::Absolute(value))
     }
 }
 
@@ -413,6 +442,7 @@ fn project_field(
                         path: path.clone(),
                         channel: Some(channel.channel),
                         generation,
+                        numeric: true,
                     },
                 );
             }
@@ -445,6 +475,7 @@ fn project_field(
                     path: path.clone(),
                     channel: None,
                     generation,
+                    numeric: kind == "number",
                 },
             );
         }
@@ -512,10 +543,10 @@ fn channel_consensus(value: Consensus<UiValue>) -> UiValue {
     }
 }
 
-fn finite_number(value: &UiValue) -> Option<UiValue> {
+fn finite_number(value: &UiValue) -> Option<f64> {
     match value {
-        UiValue::F64(value) if value.is_finite() => Some(UiValue::F64(*value)),
-        UiValue::I64(value) if value.unsigned_abs() <= 1 << 53 => Some(UiValue::F64(*value as f64)),
+        UiValue::F64(value) if value.is_finite() => Some(*value),
+        UiValue::I64(value) if value.unsigned_abs() <= 1 << 53 => Some(*value as f64),
         _ => None,
     }
 }

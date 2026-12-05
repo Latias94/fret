@@ -19,7 +19,7 @@ impl IndicatorPaint {
             (decoration.ring_width > 0.0 && decoration.ring_color.a > 0.0).then_some((
                 decoration.ring_color,
                 decoration.ring_width,
-                decoration.ring_offset.max(0.0),
+                decoration.ring_offset,
             ))
         });
         let widths = tree
@@ -66,6 +66,7 @@ struct Evidence {
     owner: NodeId,
     visible: Rect,
     contrast: Option<f32>,
+    reliable: bool,
 }
 
 /// Checks the focus owner and its routed composite ancestors in the focused frame.
@@ -111,18 +112,18 @@ pub fn inspect_focus(
             continue;
         };
         let active = IndicatorPaint::from_style(tree, owner, &style);
-        let mut consider = |color, visible: Option<Rect>, include_owner| {
+        let mut consider = |color, visible: Option<Rect>, include_owner, reliable| {
             if let Some(visible) = visible {
                 let contrast = background(tree, owner, include_owner, backdrop)
                     .map(|background| contrast_ratio(over(color, background), background));
-                if best
-                    .as_ref()
-                    .is_none_or(|evidence| contrast > evidence.contrast)
-                {
+                if best.as_ref().is_none_or(|evidence| {
+                    (contrast, reliable) > (evidence.contrast, evidence.reliable)
+                }) {
                     best = Some(Evidence {
                         owner,
                         visible,
                         contrast,
+                        reliable,
                     });
                 }
             }
@@ -134,7 +135,12 @@ pub fn inspect_focus(
             // bounds restrict the ring bands in this geometric inspection.
             let inner = bounds.outset(BorderWidths::default(), offset);
             let outer = inner.outset(BorderWidths::default(), width);
-            consider(color, visible_bands(outer, inner, surface), false);
+            consider(
+                color,
+                visible_bands(outer, inner, surface),
+                offset < 0.0,
+                offset >= 0.0 || offset + width <= 0.0,
+            );
         }
         let clipped = |rect: Rect| clipped_box(tree, owner, rect, surface, paint, root);
         if active.border != rest.border
@@ -148,20 +154,20 @@ pub fn inspect_focus(
                 (bounds.height - top - bottom).max(0.0),
             );
             let visible = clipped(bounds).and_then(|clip| visible_bands(bounds, inner, clip));
-            consider(color, visible, true);
+            consider(color, visible, true, true);
         }
         if let Some(decoration) = style.decoration {
             for shadow in decoration.shadows.iter().filter(|shadow| {
                 shadow.inset && shadow.color.a > 0.0 && !resting_shadows.contains(shadow)
             }) {
                 if shadow.spread > 0.0 || shadow.blur > 0.0 || shadow.offset != [0.0; 2] {
-                    consider(shadow.color, clipped(bounds), true);
+                    consider(shadow.color, clipped(bounds), true, false);
                 }
             }
         }
     }
     use OracleVerdict::*;
-    let (verdict, message, measurements) = match best {
+    let (verdict, message, measurements, status) = match best {
         Some(evidence) => {
             let (verdict, message) = match evidence.contrast {
                 Some(ratio) if ratio >= 3.0 => (Pass, "Keyboard focus has a visible indicator"),
@@ -179,6 +185,11 @@ pub fn inspect_focus(
                     visible_bounds: Some(evidence.visible),
                     contrast: evidence.contrast,
                 },
+                if evidence.reliable && evidence.contrast.is_some() {
+                    OracleStatus::Enforced
+                } else {
+                    OracleStatus::Measured
+                },
             )
         }
         None => (
@@ -189,16 +200,11 @@ pub fn inspect_focus(
                 visible_bounds: None,
                 contrast: None,
             },
+            OracleStatus::Measured,
         ),
     };
-    let mut finding = OracleFinding::new(
-        "focus_indicator",
-        verdict,
-        OracleStatus::Measured,
-        message,
-        measurements,
-    )
-    .at(tree, target);
+    let mut finding = OracleFinding::new("focus_indicator", verdict, status, message, measurements)
+        .at(tree, target);
     if verdict == NeedsReview {
         finding.coverage_limit = Some(CoverageLimit::UnknownPaintBackdrop);
     }
@@ -304,7 +310,7 @@ pub fn inspect_resting_border(
         OracleFinding::new(
             "app_resting_border",
             verdict,
-            OracleStatus::Measured,
+            OracleStatus::Enforced,
             "App resting border contrast against its composited fill",
             Measurements::Contrast {
                 ratio: Some(ratio),

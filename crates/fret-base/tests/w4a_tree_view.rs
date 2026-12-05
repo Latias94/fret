@@ -404,8 +404,65 @@ fn only_a_collapsed_branch_arms_the_drag_hover_clock() {
 }
 
 #[test]
+fn rejected_resize_keeps_resident_rows_and_goes_idle_until_viewport_changes() {
+    let mut scene = Scene::new(
+        160.0,
+        8,
+        None,
+        (0..16).map(|i| TreeRow::new_typed(i.to_string(), "Row")),
+    );
+    let token = scene.view().slot_token(&"0".into()).unwrap();
+    let node = scene.view().row_node("0").unwrap();
+    assert_eq!(scene.view().mounted_rows().count(), 8);
+
+    let resize = |scene: &mut Scene, height| {
+        scene.height = height;
+        for node in [scene.outline, scene.viewport] {
+            scene
+                .tree
+                .node_mut(node)
+                .unwrap()
+                .edit_style(|style| style.height = Length::Px(height))
+                .unwrap();
+        }
+        scene.layout();
+    };
+    resize(&mut scene, 180.0);
+    let _ = scene.tree.take_anim_frame_request();
+    for _ in 0..2 {
+        assert!(!scene.frame(Duration::from_millis(16)));
+        assert!(!scene.tree.take_anim_frame_request());
+        assert_eq!(scene.view().mounted_rows().count(), 8);
+        assert_eq!(scene.view().row_node("0"), Some(node));
+        assert!(scene.view().accepts_slot_token(token));
+        assert!(scene.view().row_node("8").is_none());
+    }
+    assert!(matches!(
+        scene
+            .runtime
+            .refresh_tree_view(&mut scene.tree, &mut scene.store, scene.id),
+        Err(fret_base::TreeViewError::Pool(
+            fret_data::VirtualRowPoolError::Capacity(8)
+        ))
+    ));
+
+    resize(&mut scene, 140.0);
+    assert!(!scene.frame(Duration::from_millis(16)));
+    assert!(!scene.tree.take_anim_frame_request());
+    assert_eq!(scene.view().mounted_rows().count(), 7);
+    assert!(scene.view().row_node("7").is_none());
+    assert!(scene.view().accepts_slot_token(token));
+}
+
+#[test]
 fn signed_unsigned_and_string_rows_select_and_rename_without_aliasing() {
-    let keys = [RowKey::Int(1), RowKey::Uint(1), RowKey::from("1")];
+    let keys = [
+        RowKey::Int(1),
+        RowKey::Uint(1),
+        RowKey::from("1"),
+        RowKey::from("\0i1"),
+        RowKey::from("\0u1"),
+    ];
     let mut scene = Scene::new(
         100.0,
         5,
@@ -419,25 +476,43 @@ fn signed_unsigned_and_string_rows_select_and_rename_without_aliasing() {
         assert_eq!(scene.view().row_typed_key(node), Some(&key));
         let path = scene.view().row_path_by_key(&key, "row_key").unwrap();
         assert_eq!(scene.store.get(path), Some(&key.to_value()));
-        assert!(scene.runtime.focus_tree_item_by_key(
-            &mut scene.tree,
-            scene.mount.root(),
-            scene.id,
-            &key,
-            SeatId::PRIMARY,
-        ));
+        let surface = scene.mount.root();
+        assert!(if let Some(key) = key.as_str() {
+            scene
+                .runtime
+                .focus_tree_item(&mut scene.tree, surface, scene.id, key, SeatId::PRIMARY)
+        } else {
+            scene.runtime.focus_tree_item_by_key(
+                &mut scene.tree,
+                surface,
+                scene.id,
+                &key,
+                SeatId::PRIMARY,
+            )
+        });
         scene.layout();
         scene.refresh();
         scene.key(KeyCode::Enter, false);
         assert_eq!(scene.selection(), [key.to_value()]);
-        assert!(scene.runtime.rename_tree_row_by_key(
-            &mut scene.tree,
-            &mut scene.store,
-            scene.mount.root(),
-            scene.id,
-            &key,
-            SeatId::PRIMARY,
-        ));
+        assert!(if let Some(key) = key.as_str() {
+            scene.runtime.rename_tree_row(
+                &mut scene.tree,
+                &mut scene.store,
+                surface,
+                scene.id,
+                key,
+                SeatId::PRIMARY,
+            )
+        } else {
+            scene.runtime.rename_tree_row_by_key(
+                &mut scene.tree,
+                &mut scene.store,
+                surface,
+                scene.id,
+                &key,
+                SeatId::PRIMARY,
+            )
+        });
         scene.dispatch(InputEvent::TextCommit("New name".into()));
         scene.key(KeyCode::Enter, false);
         let actions = scene.store.drain_actions(&mut scene.tree);

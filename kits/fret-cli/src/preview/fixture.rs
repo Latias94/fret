@@ -33,6 +33,8 @@ pub(super) struct Fixture {
     rtl: bool,
     pseudo_l10n: bool,
     pub(super) frames: u32,
+    pub(super) sampled_frames: u32,
+    text_scale: f32,
     step_ms: u32,
 }
 
@@ -75,6 +77,8 @@ impl Fixture {
             pseudo_l10n: options.pseudo_l10n,
             // The follow-up frames also flush bindings that sample the preceding layout.
             frames: 3,
+            sampled_frames: 0,
+            text_scale: options.text_scale,
             step_ms: 16,
         })
     }
@@ -88,6 +92,9 @@ impl Fixture {
         OracleRepro {
             viewport: self.logical_size,
             theme: theme.into(),
+            text_scale: self.text_scale,
+            warmup_frames: self.frames,
+            sampled_frames: self.sampled_frames,
             steps: Vec::new(),
         }
     }
@@ -117,46 +124,61 @@ impl Fixture {
             node.prop("high-contrast")
                 .is_some_and(|prop| matches!(prop.value, PropExpr::Literal(UiValue::Bool(true))))
         };
-        let themes = || {
-            blueprint
-                .declarations("theme")
-                .filter(|node| node.span.file_id == 0)
-        };
         let palette = match self.theme {
             PreviewTheme::Light => "light",
             PreviewTheme::Dark | PreviewTheme::HighContrast => "dark",
         };
-        let has_system_palette = themes()
-            .any(|node| node.prop("color-scheme").and_then(|prop| prop.as_str()) == Some(palette));
-        let named_palette = !has_system_palette
-            && themes().any(|node| {
-                node.arg(0).and_then(|arg| arg.as_str()) == Some(palette)
-                    && node.prop("color-scheme").is_none()
-                    && !is_contrast(node)
-            });
-        let mut overrides = Vec::new();
-        if named_palette {
-            overrides.push(palette.into());
+        let mut scopes = BTreeMap::<_, Vec<_>>::new();
+        for theme in blueprint.declarations("theme") {
+            scopes
+                .entry(blueprint.namespace(theme.span.file_id))
+                .or_default()
+                .push(theme);
         }
-        if matches!(self.theme, PreviewTheme::HighContrast) {
-            let system = themes().find(|node| is_contrast(node));
-            let named = themes().find(|node| {
-                matches!(
-                    node.arg(0).and_then(|arg| arg.as_str()),
-                    Some("high-contrast" | "high_contrast")
-                ) && node.prop("color-scheme").is_none()
+        let qualified = |node: &fret_data::BlueprintNode| {
+            node.arg(0).and_then(|name| name.as_str()).map(|name| {
+                blueprint
+                    .canonical_name(node.span.file_id, name)
+                    .into_owned()
+                    .into()
+            })
+        };
+        let mut palettes = Vec::new();
+        let mut contrast = Vec::new();
+        for scoped in scopes.values() {
+            let themes = || scoped.iter().rev().copied();
+            let system_palette = themes().any(|node| {
+                node.prop("color-scheme").and_then(|prop| prop.as_str()) == Some(palette)
             });
-            // A manually selected palette must still be below the contrast overrides.
-            if let Some(contrast) = system
-                .filter(|_| named_palette)
-                .or_else(|| if system.is_none() { named } else { None })
-                .and_then(|node| node.arg(0)?.as_str())
-            {
-                overrides.push(contrast.into());
+            let named_palette = (!system_palette)
+                .then(|| {
+                    themes().find(|node| {
+                        node.arg(0).and_then(|arg| arg.as_str()) == Some(palette)
+                            && node.prop("color-scheme").is_none()
+                            && !is_contrast(node)
+                    })
+                })
+                .flatten();
+            palettes.extend(named_palette.and_then(qualified));
+            if matches!(self.theme, PreviewTheme::HighContrast) {
+                let system = themes().find(|node| is_contrast(node));
+                let named = themes().find(|node| {
+                    matches!(
+                        node.arg(0).and_then(|arg| arg.as_str()),
+                        Some("high-contrast" | "high_contrast")
+                    ) && node.prop("color-scheme").is_none()
+                });
+                // A manually selected palette must still be below the contrast overrides.
+                let selected = match system {
+                    Some(_) if named_palette.is_some() => system,
+                    None => named,
+                    Some(_) => None,
+                };
+                contrast.extend(selected.and_then(qualified));
             }
         }
-        if !overrides.is_empty() {
-            mounted.set_themes(tree, store, overrides)?;
+        if !palettes.is_empty() || !contrast.is_empty() {
+            mounted.set_themes(tree, store, palettes.into_iter().chain(contrast))?;
         }
         Ok(())
     }

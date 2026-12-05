@@ -1,11 +1,11 @@
 use fret_base::{BaseRuntime, UiSurfaceRuntime};
-use fret_core::{InputEvent, KeyCode, KeyStroke, diagnostics::WakeSourceKind};
+use fret_core::{InputEvent, KeyCode, KeyStroke};
 use fret_data::{
     BlueprintError,
     frame::{SurfaceFrame, SurfaceFrameInput},
     patch::MountedBlueprint,
 };
-use fret_tooling::oracle::WakeObservation;
+use fret_tooling::oracle::{OracleFinding, WakeObservation, wake_finding};
 
 pub(super) struct PreviewProbe<'a> {
     pub(super) runtime: SurfaceFrame<'a>,
@@ -14,23 +14,42 @@ pub(super) struct PreviewProbe<'a> {
     pub(super) input: SurfaceFrameInput,
 }
 
+pub(super) struct Settlement {
+    pub sampled_frames: u32,
+    pub wake: OracleFinding,
+}
+
 impl PreviewProbe<'_> {
+    fn surface_runtime<'a>(
+        runtime: &'a mut SurfaceFrame<'_>,
+        base: &'a mut BaseRuntime,
+    ) -> UiSurfaceRuntime<'a> {
+        UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree: runtime.tree,
+                store: runtime.store,
+                text: runtime.text,
+                paint_cache: runtime.paint_cache,
+                draw_list: runtime.draw_list,
+            },
+            base,
+        )
+    }
+
     fn step(&mut self) -> Result<WakeObservation, BlueprintError> {
         self.runtime.tree.tick_caret(self.input.delta_seconds);
-        let runtime = SurfaceFrame {
-            tree: self.runtime.tree,
-            store: self.runtime.store,
-            text: self.runtime.text,
-            paint_cache: self.runtime.paint_cache,
-            draw_list: self.runtime.draw_list,
-        };
-        let frame =
-            UiSurfaceRuntime::new(runtime, self.base).step(self.input, [&mut *self.mounted])?;
+        let frame = Self::surface_runtime(&mut self.runtime, self.base)
+            .step(self.input, [&mut *self.mounted])?;
         let observed = WakeObservation::capture(
             self.runtime.tree,
             self.input.root,
             frame.repainted,
             frame.motion_busy,
+        )
+        .with_layout_feedback(
+            self.runtime
+                .store
+                .has_pending_layout_feedback(self.runtime.tree, self.input.root),
         );
         // As on-demand hosts do, consume the request after presentation. The
         // observation must keep the request even though the tree no longer does.
@@ -38,57 +57,80 @@ impl PreviewProbe<'_> {
         Ok(observed)
     }
 
-    pub(super) fn settle(
-        &mut self,
-        warmup: u32,
-    ) -> Result<(WakeObservation, WakeObservation), BlueprintError> {
+    pub(super) fn settle(&mut self, warmup: u32) -> Result<Settlement, BlueprintError> {
         const SETTLING_FRAMES: u32 = 120;
-        let mut previous = self.step()?;
-        let mut current = self.step()?;
-        for frame in 2..SETTLING_FRAMES {
-            if frame >= warmup
-                && !current.repainted
-                && !current.motion_busy
-                && current
-                    .sources
-                    .iter()
-                    .all(|source| source.source == WakeSourceKind::CaretBlink)
-            {
-                break;
+        debug_assert!(warmup <= SETTLING_FRAMES - 2);
+        let mut active = None;
+        let mut previous = None;
+        for frame in 1..=SETTLING_FRAMES {
+            let current = self.step()?;
+            if active.is_none() && current.active_redraw() {
+                active = Some(current.clone());
             }
-            previous = current;
-            current = self.step()?;
+            if frame > warmup {
+                if let Some(previous) = previous
+                    && (current.is_quiet() || frame == SETTLING_FRAMES)
+                {
+                    return Ok(Settlement {
+                        sampled_frames: frame - warmup,
+                        wake: wake_finding(active, &previous, current),
+                    });
+                }
+                previous = Some(current);
+            }
         }
-        Ok((previous, current))
+        unreachable!("the settling budget includes two observations after warmup")
     }
 
-    pub(super) fn focus(&mut self, key: Option<&str>) -> bool {
+    pub(super) fn focus(&mut self, key: Option<&str>) -> Result<bool, BlueprintError> {
         let root = self.input.root;
-        let tree = &mut self.runtime.tree;
-        let target = key.and_then(|key| tree.find_by_key(root, key));
+        let target = key.and_then(|key| self.runtime.tree.find_by_key(root, key));
         if key.is_some() && target.is_none() {
-            return false;
+            return Ok(false);
         }
         let mut visited = std::collections::HashSet::new();
         loop {
             let stroke = KeyStroke::logical(KeyCode::Tab, Default::default());
-            let _ = tree.dispatch(
-                root,
+            for event in [
                 InputEvent::KeyDown {
                     stroke: stroke.clone(),
                     repeat: false,
                 },
-                Default::default(),
-            );
-            let _ = tree.dispatch(root, InputEvent::KeyUp { stroke }, Default::default());
-            let Some(current) = tree.focused() else {
-                return false;
-            };
-            if target.is_none_or(|target| current == target) {
-                return tree.focus_visible();
+                InputEvent::KeyUp { stroke },
+            ] {
+                self.base.dispatch(
+                    self.runtime.tree,
+                    self.runtime.store,
+                    root,
+                    event,
+                    Default::default(),
+                );
+                let attempts = self.runtime.tree.take_matching_dismiss_attempts(|attempt| {
+                    self.base
+                        .part_owner(attempt.root)
+                        .is_some_and(|owner| self.base.collection(owner.control).is_some())
+                });
+                for attempt in attempts {
+                    self.base.resolve_collection_dismissal(
+                        self.runtime.tree,
+                        self.runtime.store,
+                        attempt,
+                        true,
+                    );
+                }
             }
-            if !visited.insert(current) {
-                return false;
+            Self::surface_runtime(&mut self.runtime, self.base).flush([&mut *self.mounted])?;
+            let tree = &self.runtime.tree;
+            let current = tree.focused();
+            if current.is_some() && target.is_none_or(|target| current == Some(target)) {
+                return Ok(tree.focus_visible());
+            }
+            let live_layers = tree
+                .surface_layers(root)
+                .filter(|layer| tree.eligibility(layer.root).is_focus_eligible())
+                .count();
+            if !visited.insert((current, live_layers)) {
+                return Ok(false);
             }
         }
     }
@@ -102,6 +144,85 @@ mod tests {
     use fret_tooling::oracle::{OracleVerdict, inspect_idle};
 
     use super::*;
+
+    #[test]
+    fn tab_dismisses_the_open_menu_and_continues_from_its_trigger() {
+        let blueprint = parse_blueprint(
+            r#"@fret(1)
+state open: Bool = false
+template Main {
+    col {
+        menu {
+            open <=> open
+            button("Menu") @part(trigger) { key: "trigger"; width: 80px; height: 24px }
+            col @part(content) {
+                key: "panel"
+                width: 100px
+                menu_item @part(entry) { key: "item"; aria-label: "Item"; height: 24px }
+            }
+        }
+        button("After") { key: "after"; width: 80px; height: 24px }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut base = BaseRuntime::default();
+        let mut mounted = blueprint
+            .compile(fret_base::CONTROL_TAGS)
+            .unwrap()
+            .mount(
+                &mut tree,
+                &mut store,
+                "Main",
+                fret_data::patch::MountOptions {
+                    track_changes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        base.attach(&mut tree, &mut store, &mounted).unwrap();
+        let root = mounted.root();
+        let mut probe = PreviewProbe {
+            runtime: SurfaceFrame {
+                tree: &mut tree,
+                store: &mut store,
+                text: &mut super::super::fixture::text_cache(),
+                paint_cache: &mut PaintCache::new(),
+                draw_list: &mut DrawList::new(),
+            },
+            base: &mut base,
+            mounted: &mut mounted,
+            input: SurfaceFrameInput::new(root, ViewportMetrics::new([240.0, 200.0]), 1.0, 0.016),
+        };
+        probe.settle(3).unwrap();
+        assert!(probe.focus(Some("trigger")).unwrap());
+        let stroke = KeyStroke::logical(KeyCode::Enter, Default::default());
+        for event in [
+            InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false,
+            },
+            InputEvent::KeyUp { stroke },
+        ] {
+            probe.base.dispatch(
+                probe.runtime.tree,
+                probe.runtime.store,
+                root,
+                event,
+                Default::default(),
+            );
+        }
+        probe.settle(3).unwrap();
+        assert!(probe.runtime.tree.surface_layers(root).next().is_some());
+        let item = probe.runtime.tree.find_by_key(root, "item").unwrap();
+        assert_eq!(probe.runtime.tree.focused(), Some(item));
+        assert!(probe.focus(Some("after")).unwrap());
+        probe.settle(3).unwrap();
+        assert!(probe.runtime.tree.surface_layers(root).next().is_none());
+    }
 
     #[test]
     fn samples_frame_requests_before_consuming_them() {
@@ -136,10 +257,6 @@ mod tests {
             inspect_idle(&previous, current).verdict,
             OracleVerdict::Fail
         );
-        let (previous, current) = probe.settle(3).unwrap();
-        assert_eq!(
-            inspect_idle(&previous, current).verdict,
-            OracleVerdict::Pass
-        );
+        assert_eq!(probe.settle(3).unwrap().wake.verdict, OracleVerdict::Pass);
     }
 }

@@ -215,6 +215,17 @@ impl AssetBrowser {
                 Some(UiValue::Object(Arc::new(props)))
             })
             .collect();
+        let selection: Vec<UiValue> = self
+            .grid
+            .selected()
+            .iter()
+            .map(|key| UiValue::from(key.as_str()))
+            .collect();
+        set_value(
+            store,
+            "editor.grid_selection",
+            UiValue::List(selection.into()),
+        );
         set_value(store, "editor.grid_tiles", UiValue::List(tiles));
         Ok(())
     }

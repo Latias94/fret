@@ -196,6 +196,49 @@ fn relayout_preserves_the_tree_view_rename_draft() {
 }
 
 #[test]
+fn plain_button_space_press_stays_idle_and_an_intercepted_release_cancels_it() {
+    use crate::session::input::{surface_input, surface_input_after_intercept};
+    use fret_core::{InputOrigin, KeyCode, KeyStroke, PseudoState};
+
+    let (mut ui, mut app, input) = mount_controls(
+        r#"
+        @fret(1)
+        action pressed()
+        template Main {
+            base_button { on press => emit pressed()
+                box &hit @part(trigger) { key: "hit"; width: 100px; height: 24px }
+            }
+        }
+    "#,
+    );
+    let mut text = TextLayoutCache::new();
+    let hit = ui.tree.find_by_key(ui.root, "hit").unwrap();
+    assert!(ui.tree.set_focus_in(ui.root, hit));
+    let stroke = KeyStroke::logical(KeyCode::Space, Default::default());
+    let down = InputEvent::KeyDown {
+        stroke: stroke.clone(),
+        repeat: false,
+    };
+    let up = InputEvent::KeyUp { stroke };
+    assert!(surface_input(&mut ui, &down, |_| None).consumed);
+    assert!(ui.tree.pseudo_state(hit).contains(PseudoState::ACTIVE));
+    let frame = ui
+        .step_with_app(SURFACE, input, &mut text, &mut app)
+        .unwrap();
+    assert!(!frame.motion_busy);
+    assert!(ui.tree.pseudo_state(hit).contains(PseudoState::ACTIVE));
+
+    assert!(
+        surface_input_after_intercept(&mut ui, &up, InputOrigin::Real, true, |_| None).is_none()
+    );
+    assert!(!ui.tree.pseudo_state(hit).contains(PseudoState::ACTIVE));
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert!(surface_input(&mut ui, &down, |_| None).consumed);
+    assert!(surface_input(&mut ui, &up, |_| None).consumed);
+    assert_eq!(ui.store.drain_actions(&mut ui.tree).len(), 1);
+}
+
+#[test]
 fn on_demand_redraw_keeps_toast_timers_running_until_expiration() {
     let (mut ui, mut app, mut input) = mount_controls(
         r#"

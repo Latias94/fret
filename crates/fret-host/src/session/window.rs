@@ -511,6 +511,16 @@ impl ImeCache {
         self.invalidate_cursor_area();
     }
 
+    fn disable_editor(&mut self, target: ImeTarget, ui: &mut HostedSurface, os: &str) {
+        let _ = ui.tree.discard_text_preedit(ui.root, target.node);
+        if native_ime_consumes_terminating_key(os, &Ime::Disabled) {
+            ui.tree.finish_ime_key_sequence(ui.root);
+        }
+        if let Some(target) = ImeTarget::current(target.surface, ui) {
+            self.native_disabled(target);
+        }
+    }
+
     fn owns_key(
         &mut self,
         surface: SurfaceId,
@@ -550,6 +560,7 @@ records! {
         pub(super) a11y: Accessibility, pub(super) modifiers: NativeModifiers,
         pub(super) semantic_flush: bool,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
+        pub(super) cursor_outside: bool,
         pub(super) mouse_press: Option<PhysicalPosition<f64>>,
         pub(super) trackpad: TrackpadHandoff,
         #[cfg(target_os = "windows")]
@@ -560,7 +571,9 @@ records! {
         pub(super) dock_mapping: Option<SurfaceMapping>,
         pub(super) dock_escape: bool,
         ui_cursor: CursorIcon,
+        pub(super) dock_cursor: Option<CursorIcon>,
         lock_cursor_visible: bool,
+        pub(super) scrub_mapping: Option<SurfaceMapping>,
         pub(super) touches: TouchPositions,
         pub(super) files: FileDrag,
         pub(super) popup: Option<PopupWindow>,
@@ -593,13 +606,15 @@ impl NativeWindow {
                 a11y: Accessibility::default(),
                 semantic_flush: false,
                 modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
-                mouse_press: None, trackpad: TrackpadHandoff::default(),
+                cursor_outside: false, mouse_press: None, trackpad: TrackpadHandoff::default(),
                 #[cfg(target_os = "windows")]
                 fractional_wheel: super::input::FractionalWheelTail::default(),
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
                 pane_placement: None, dock_mapping: None, dock_escape: false,
                 ui_cursor: CursorIcon::Default,
+                dock_cursor: None,
                 lock_cursor_visible: true,
+                scrub_mapping: None,
                 touches: TouchPositions::default(),
                 files: FileDrag::default(),
                 popup: None,
@@ -821,17 +836,40 @@ impl NativeWindow {
             .unwrap_or_else(|| self.coordinates.mapping())
     }
 
+    pub(super) fn popup_owner(&self) -> Option<HostWindowId> {
+        self.popup.as_ref().map(PopupWindow::owner)
+    }
+
     pub(super) fn set_ui_cursor(&mut self, icon: CursorIcon) -> bool {
         if self.ui_cursor == icon {
             return false;
         }
+        let previous = self.effective_cursor();
+        self.ui_cursor = icon;
+        self.sync_cursor(previous);
+        true
+    }
+
+    pub(super) fn set_dock_cursor(&mut self, icon: Option<CursorIcon>) {
+        let previous = self.effective_cursor();
+        self.dock_cursor = icon;
+        self.sync_cursor(previous);
+    }
+
+    fn effective_cursor(&self) -> CursorIcon {
+        self.dock_cursor.unwrap_or(self.ui_cursor)
+    }
+
+    fn sync_cursor(&self, previous: CursorIcon) {
+        let icon = self.effective_cursor();
+        if previous == icon {
+            return;
+        }
         if let Some(cursor) = cursor_icon(icon) {
             self.window.set_cursor(cursor);
         }
-        self.ui_cursor = icon;
         self.window
             .set_cursor_visible(self.lock_cursor_visible && icon != CursorIcon::None);
-        true
     }
 
     pub(super) fn reveal_on_present(&mut self) {
@@ -843,18 +881,30 @@ impl NativeWindow {
         }
     }
 
-    pub(super) fn pointer_lock(&mut self, request: bool, hide_cursor: bool) -> bool {
+    pub(super) fn pointer_lock(
+        &mut self,
+        request: bool,
+        hide_cursor: bool,
+        fallback: PointerCaptureFallback,
+    ) -> bool {
         if !matches!(self.lock, LockOwner::None | LockOwner::FretWidget) {
             return !request;
         }
-        self.set_lock_with_cursor(
-            if request {
-                LockOwner::FretWidget
-            } else {
-                LockOwner::None
-            },
-            hide_cursor,
-        )
+        if !request {
+            self.set_lock(LockOwner::None);
+            return true;
+        }
+        if self.scrub_mapping.is_some() && self.lock == LockOwner::None {
+            return true;
+        }
+        if self.set_lock_with_cursor(LockOwner::FretWidget, hide_cursor) {
+            return true;
+        }
+        if fallback == PointerCaptureFallback::Retain {
+            self.scrub_mapping = Some(self.input_mapping());
+            return true;
+        }
+        false
     }
 
     pub(super) fn set_lock(&mut self, owner: LockOwner) -> bool {
@@ -862,7 +912,8 @@ impl NativeWindow {
     }
 
     fn set_lock_with_cursor(&mut self, owner: LockOwner, hide_widget_cursor: bool) -> bool {
-        apply_cursor_lock(
+        let cursor = self.effective_cursor();
+        let applied = apply_cursor_lock(
             &mut self.lock,
             owner,
             hide_widget_cursor,
@@ -870,9 +921,18 @@ impl NativeWindow {
             |visible| {
                 self.lock_cursor_visible = visible;
                 self.window
-                    .set_cursor_visible(visible && self.ui_cursor != CursorIcon::None);
+                    .set_cursor_visible(visible && cursor != CursorIcon::None);
             },
-        )
+        );
+        if owner == LockOwner::None {
+            self.scrub_mapping = None;
+            if !applied {
+                self.window.set_cursor_visible(true);
+            }
+        } else if owner == LockOwner::FretWidget && applied && self.scrub_mapping.is_none() {
+            self.scrub_mapping = Some(self.input_mapping());
+        }
+        applied
     }
 
     pub(super) fn settle_ime(
@@ -971,11 +1031,7 @@ impl NativeWindow {
                 None
             }
             Ime::Disabled => {
-                let _ = ui.tree.discard_text_preedit(ui.root, target.node);
-                ui.tree.finish_ime_key_sequence(ui.root);
-                if let Some(target) = ImeTarget::current(surface, ui) {
-                    self.ime.native_disabled(target);
-                }
+                self.ime.disable_editor(target, ui, std::env::consts::OS);
                 self.window.request_redraw();
                 None
             }
@@ -1001,6 +1057,12 @@ impl NativeWindow {
 
 fn set_ime_area(window: &Window, [x, y, width, height]: [f64; 4]) {
     window.set_ime_cursor_area(LogicalPosition::new(x, y), LogicalSize::new(width, height));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PointerCaptureFallback {
+    Cancel,
+    Retain,
 }
 
 pub(super) fn apply_cursor_lock(
@@ -1029,11 +1091,31 @@ pub(super) fn apply_cursor_lock(
     } else {
         grab(CursorGrabMode::Locked) || grab(CursorGrabMode::Confined)
     };
-    if grabbed {
+    if grabbed || owner == LockOwner::None {
         set_visible(visible);
         *current = owner;
     }
     grabbed
+}
+
+#[test]
+fn failed_native_cursor_release_still_clears_ownership_and_reveals_the_cursor() {
+    let mut owner = LockOwner::FretWidget;
+    let mut visible = false;
+    let mut grab_modes = Vec::new();
+    assert!(!apply_cursor_lock(
+        &mut owner,
+        LockOwner::None,
+        true,
+        |mode| {
+            grab_modes.push(mode);
+            false
+        },
+        |show| visible = show,
+    ));
+    assert_eq!(grab_modes, [CursorGrabMode::None]);
+    assert_eq!(owner, LockOwner::None);
+    assert!(visible);
 }
 
 pub(super) fn publish_accessibility(
