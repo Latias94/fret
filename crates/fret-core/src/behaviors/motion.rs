@@ -667,10 +667,20 @@ impl Timeline {
         reduced && !self.animation.essential && self.animation.total().is_finite()
     }
 
-    fn held(&self, reduced: bool) -> bool {
+    fn repeats_forever(&self) -> bool {
         self.animation.iterations == AnimationIterations::Infinite
-            && reduced
-            && !self.animation.essential
+    }
+
+    fn held(&self, reduced: bool) -> bool {
+        self.repeats_forever() && reduced && !self.animation.essential
+    }
+
+    fn paint_eligible(&self, tree: &UiTree, id: NodeId, painted: &mut Option<bool>) -> bool {
+        !self.repeats_forever()
+            || *painted.get_or_insert_with(|| {
+                tree.surface_ancestors(id)
+                    .all(|node| tree.eligibility(node).is_painted())
+            })
     }
 
     fn needs_tick(&self, reduced: bool) -> bool {
@@ -834,12 +844,20 @@ impl AnimationPlayer {
             .position(|slot| slot.name.as_deref() == name)
     }
 
-    fn needs_tick(&self, reduced: bool) -> bool {
+    fn waking_timelines<'a>(
+        &'a self,
+        tree: &'a UiTree,
+        id: NodeId,
+    ) -> impl Iterator<Item = &'a Timeline> {
+        let mut painted = None;
         self.timelines
             .iter()
             .filter_map(|slot| slot.timeline.as_ref())
             .chain(self.exit.as_ref())
-            .any(|timeline| timeline.needs_tick(reduced))
+            .filter(move |timeline| {
+                timeline.needs_tick(tree.motion.reduced)
+                    && timeline.paint_eligible(tree, id, &mut painted)
+            })
     }
 
     fn has_timeline(&self) -> bool {
@@ -870,15 +888,26 @@ impl AnimationPlayer {
         true
     }
 
-    fn tick(&mut self, tree: &mut UiTree, id: NodeId, dt: f32, budget: &mut MarkerBudget) -> bool {
+    fn tick(
+        &mut self,
+        tree: &mut UiTree,
+        id: NodeId,
+        dt: f32,
+        budget: &mut MarkerBudget,
+    ) -> (bool, bool) {
         let mut changed = false;
+        let mut busy = false;
+        let mut painted = None;
         let count = self.timelines.len();
         let first = self.marker_next;
         for offset in 0..count {
             let index = (first + offset) % count;
-            if let Some(timeline) = &mut self.timelines[index].timeline {
+            if let Some(timeline) = &mut self.timelines[index].timeline
+                && timeline.paint_eligible(tree, id, &mut painted)
+            {
                 let saturated = budget.saturated();
                 changed |= timeline.tick(tree, id, dt, false, budget);
+                busy = busy || timeline.needs_tick(tree.motion.reduced);
                 if !saturated && budget.saturated() {
                     self.marker_next = (index + 1) % count;
                 }
@@ -886,11 +915,12 @@ impl AnimationPlayer {
         }
         if let Some(exit) = &mut self.exit {
             changed |= exit.tick(tree, id, dt, true, budget);
+            busy = busy || exit.needs_tick(tree.motion.reduced);
             if exit.settled && exit.rate < 0.0 {
                 self.exit = None;
             }
         }
-        changed
+        (changed, busy)
     }
 
     fn compose(&mut self, tree: &mut UiTree, id: NodeId, transitions: &[TransitionTrack]) -> bool {
@@ -1248,14 +1278,8 @@ impl UiTree {
                 add(Exit, Some(id));
             }
             if let Some(player) = &node.player {
-                for timeline in player
-                    .timelines
-                    .iter()
-                    .filter_map(|slot| slot.timeline.as_ref())
-                    .chain(player.exit.as_ref())
-                    .filter(|timeline| timeline.needs_tick(self.motion.reduced))
-                {
-                    let kind = if timeline.animation.iterations == AnimationIterations::Infinite {
+                for timeline in player.waking_timelines(self, id) {
+                    let kind = if timeline.repeats_forever() {
                         RepeatingAnimation
                     } else {
                         Animation
@@ -1322,6 +1346,7 @@ impl UiTree {
         pub fn text_effect_time(&self) -> f32 = self.motion.text_effect_time.as_secs_f32();
         pub fn motion_preference_revision(&self) -> u64 = self.motion.preference_revision;
         /// Reports retained work that needs frame ticks, including caller-driven shortcut timeouts.
+        /// Infinite animations only wake while their branch is eligible for paint.
         pub fn has_active_animations(&self) -> bool = self.scroll_motion.running() || self.has_tooltip_work()
             || self.has_safe_corridor_work()
             || self.has_edge_scroll_work()
@@ -1329,10 +1354,10 @@ impl UiTree {
             || self.keymap_needs_frame()
             || self.has_text_effect_work()
             || self.focus_surface(SeatId::PRIMARY).is_some_and(|root| self.text_selection_scroll_active(root))
-            || self.motion.flips.running() || !self.motion.starting.is_empty() || self.motion.active.iter().any(|id| {
-            let node = &self.motion.nodes[id];
+            || self.motion.flips.running() || !self.motion.starting.is_empty() || self.motion.active.iter().any(|&id| {
+            let node = &self.motion.nodes[&id];
             !node.frozen && (node.exit_phase.is_some() || node.transitions_need_tick()
-                || node.player.as_ref().is_some_and(|player| player.needs_tick(self.motion.reduced)))
+                || node.player.as_ref().is_some_and(|player| player.waking_timelines(self, id).next().is_some()))
         });
         pub fn set_reduced_motion(&mut self, reduced: bool) -> () = {
             if update(&mut self.motion.reduced, reduced) {
@@ -2269,10 +2294,10 @@ impl UiTree {
                     busy |= self.remove_shadow_entry(id, inset);
                 }
             }
-            let mut changed = node
-                .player
-                .as_mut()
-                .is_some_and(|player| player.tick(self, id, dt, &mut budget));
+            let (mut changed, timelines_running) =
+                node.player.as_mut().map_or((false, false), |player| {
+                    player.tick(self, id, dt, &mut budget)
+                });
             let exit_running = node
                 .player
                 .as_ref()
@@ -2299,12 +2324,7 @@ impl UiTree {
             if changed {
                 busy |= node.update_player(self, id);
             }
-            busy |= transitions_running
-                || node.exit_phase.is_some()
-                || node
-                    .player
-                    .as_ref()
-                    .is_some_and(|player| player.needs_tick(reduced));
+            busy |= transitions_running || node.exit_phase.is_some() || timelines_running;
             let keep_active = node.running();
             if node.is_empty() {
                 nodes.remove(&id);

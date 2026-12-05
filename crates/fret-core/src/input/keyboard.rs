@@ -243,6 +243,7 @@ impl UiTree {
 
     pub(crate) fn clear_dismiss_key(&mut self, root: NodeId) {
         self.input.dismiss_keys.retain(|key| key.0 != root);
+        self.clear_space_press_where(|_, surface, _| surface == root);
     }
 
     fn owns_dismiss_key(&mut self, root: NodeId, event: &InputEvent) -> bool {
@@ -294,6 +295,14 @@ impl UiTree {
         if let KeyDown { stroke, .. } | KeyUp { stroke } = &event {
             self.set_input_modifiers(stroke.modifiers);
         }
+        let released_space = match &event {
+            KeyUp { stroke } => self.release_control_space(root, stroke),
+            KeyDown { stroke, .. } if stroke.key == Escape && !stroke.modifiers.shortcut() => {
+                self.clear_space_press_where(|_, surface, _| surface == root);
+                None
+            }
+            _ => None,
+        };
         if let Some(response) = self.route_ime_ownership(root, &event) {
             if TRACE {
                 self.trace_decision(RoutingReason::ImePreedit, response.target, response.target);
@@ -638,6 +647,10 @@ impl UiTree {
                         }
                     }
                 }
+            }
+            KeyUp { .. } if released_space.is_some() => {
+                self.input.control_key = released_space.flatten();
+                true
             }
             KeyUp { stroke } => self.bubble(
                 path,

@@ -381,6 +381,13 @@ impl Harness {
         });
     }
 
+    fn tap_space(&mut self) {
+        self.key(KeyCode::Space);
+        self.dispatch(InputEvent::KeyUp {
+            stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
+        });
+    }
+
     fn pointer(&mut self, key: &str, down: bool) -> [f32; 2] {
         let bounds = self.tree.visual_bounds(self.node(key)).unwrap();
         let point = [
@@ -485,6 +492,11 @@ fn trigger_uses_core_press_and_keyboard_activation_once() {
     assert_eq!(ui.action_count("strike"), 1);
     ui.focus("lever");
     ui.key(KeyCode::Space);
+    assert!(
+        ui.tree
+            .pseudo_state(ui.node("lever"))
+            .contains(PseudoState::ACTIVE)
+    );
     assert_eq!(ui.action_count("strike"), 0);
     let _ = ui.dispatch(InputEvent::KeyUp {
         stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
@@ -541,6 +553,11 @@ template SaveButton {
     assert_eq!(ui.tree.focused(), Some(button));
     assert_eq!(ui.attr("save", "data-loading"), Some("true"));
     assert_eq!(ui.semantics("save").properties.unwrap().busy, Some(true));
+    assert!(
+        ui.semantics("save")
+            .flags
+            .contains(SemanticsFlags::DISABLED)
+    );
     assert!(
         !ui.semantics("save")
             .actions
@@ -743,22 +760,22 @@ fn roving_groups_skip_disabled_items_and_toolbar_remembers_focus() {
     ui.set("route", UiValue::from("harbor"));
     ui.key(KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(ui.node("pin-pad")));
-    ui.key(KeyCode::Space);
-    ui.key(KeyCode::Space);
+    ui.tap_space();
+    ui.tap_space();
     assert_eq!(ui.control("marks").accepted_value(), &list(&["pin"]));
     ui.key(KeyCode::Arrow(NavDirection::Right));
     assert_eq!(ui.tree.focused(), Some(ui.node("flag-pad")));
     assert_eq!(ui.control("marks").accepted_value(), &list(&["pin"]));
-    ui.key(KeyCode::Space);
+    ui.tap_space();
     assert_eq!(
         ui.control("marks").accepted_value(),
         &list(&["pin", "flag"])
     );
     ui.key(KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(ui.node("dot-pad")));
-    ui.key(KeyCode::Space);
+    ui.tap_space();
     assert_eq!(ui.control("marker").accepted_value(), &UiValue::from("dot"));
-    ui.key(KeyCode::Space);
+    ui.tap_space();
     assert_eq!(ui.control("marker").accepted_value(), &UiValue::Null);
     ui.key(KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(ui.node("wrench-pad")));
@@ -768,7 +785,7 @@ fn roving_groups_skip_disabled_items_and_toolbar_remembers_focus() {
     assert_eq!(ui.tree.focused(), Some(ui.node("clamp-pad")));
     ui.key(KeyCode::Arrow(NavDirection::Down));
     assert_eq!(ui.tree.focused(), Some(ui.node("lathe-pad")));
-    ui.key(KeyCode::Space);
+    ui.tap_space();
     assert_eq!(ui.control("lathe").accepted_value(), &UiValue::Bool(true));
     ui.key(KeyCode::Arrow(NavDirection::Up));
     assert_eq!(ui.tree.focused(), Some(ui.node("clamp-pad")));
@@ -779,6 +796,134 @@ fn roving_groups_skip_disabled_items_and_toolbar_remembers_focus() {
     ui.key(KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(ui.node("clamp-pad")));
     assert_eq!(ui.semantics("bench").role, SemanticsRole::Toolbar);
+}
+
+#[test]
+fn disabling_or_removing_a_selected_item_recovers_within_its_roving_group() {
+    for (target, fallback) in [("canal-pad", "forest-pad"), ("pin-pad", "flag-pad")] {
+        for remove in [false, true] {
+            let mut ui = Harness::new(RACK, "SignalRack");
+            ui.focus(target);
+            assert!(ui.semantics(target).flags.contains(SemanticsFlags::CHECKED));
+            let selected = ui.node(target);
+            if remove {
+                assert!(ui.tree.remove_subtree(selected));
+            } else {
+                ui.tree
+                    .set_pseudo_state(selected, PseudoState::DISABLED, true);
+            }
+            let mut remaining = vec![ui.node(fallback)];
+            if target == "canal-pad" {
+                remaining.push(ui.node("harbor-pad"));
+            }
+            assert!(
+                ui.tree
+                    .focused()
+                    .is_some_and(|focus| remaining.contains(&focus))
+            );
+        }
+    }
+}
+
+#[test]
+fn read_only_select_all_reflects_selection_and_keeps_activation_disabled() {
+    let source = RACK.replace("default-value: initial_filters", "value: initial_filters");
+    let mut ui = Harness::new(&source, "SignalRack");
+    assert!(
+        ui.semantics("all-filters")
+            .flags
+            .contains(SemanticsFlags::MIXED)
+    );
+    ui.set("initial_filters", list(&["lime", "ash"]));
+    let all = ui.semantics("all-filters");
+    assert!(all.flags.contains(SemanticsFlags::CHECKED));
+    assert!(!all.actions.contains(SemanticsActions::ACTIVATE));
+}
+
+#[test]
+fn radio_and_segmented_items_project_set_positions_in_authored_order() {
+    let ui = Harness::new(RACK, "SignalRack");
+    for (target, index, count) in [
+        ("canal-pad", 1, 4),
+        ("hill-pad", 2, 4),
+        ("forest-pad", 4, 4),
+        ("pin-pad", 1, 2),
+        ("flag-pad", 2, 2),
+    ] {
+        let node = ui.semantics(target);
+        assert_eq!(
+            (node.position_in_set, node.size_of_set),
+            (Some(index), Some(count))
+        );
+    }
+}
+
+#[test]
+fn choice_space_arms_on_down_and_cancels_even_when_focus_returns_before_up() {
+    let source = RACK.replace("value <=> powered", "default-value: powered");
+    let mut ui = Harness::new(&source, "SignalRack");
+    for (target, other) in [
+        ("wire", "lock"),
+        ("lock", "wire"),
+        ("forest-pad", "wire"),
+        ("lathe-pad", "wire"),
+    ] {
+        ui.focus(target);
+        let node = ui.node(target);
+        let before = ui.semantics(target).flags;
+        let stroke = KeyStroke::logical(KeyCode::Space, Default::default());
+        assert!(
+            ui.dispatch(InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false
+            })
+            .consumed
+        );
+        assert!(ui.tree.pseudo_state(node).contains(PseudoState::ACTIVE));
+        assert_eq!(ui.semantics(target).flags, before);
+        ui.focus(other);
+        assert!(!ui.tree.pseudo_state(node).contains(PseudoState::ACTIVE));
+        ui.focus(target);
+        ui.dispatch(InputEvent::KeyUp {
+            stroke: stroke.clone(),
+        });
+        assert_eq!(ui.semantics(target).flags, before);
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        });
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: true,
+        });
+        assert_eq!(ui.semantics(target).flags, before);
+        assert!(ui.dispatch(InputEvent::KeyUp { stroke }).consumed);
+        assert!(!ui.tree.pseudo_state(node).contains(PseudoState::ACTIVE));
+        if target == "forest-pad" {
+            assert_eq!(ui.action_count("route_change"), 1);
+        } else if target == "lathe-pad" {
+            assert_eq!(ui.control("lathe").accepted_value(), &UiValue::Bool(true));
+        } else {
+            assert!(ui.semantics(target).flags.contains(SemanticsFlags::CHECKED));
+        }
+    }
+}
+
+#[test]
+fn losing_edit_eligibility_retires_space_even_if_restored_before_release() {
+    let mut ui = Harness::new(RACK, "SignalRack");
+    let node = ui.node("lock");
+    ui.focus("lock");
+    ui.key(KeyCode::Space);
+    assert!(ui.tree.pseudo_state(node).contains(PseudoState::ACTIVE));
+    ui.tree.set_pseudo_state(node, PseudoState::READ_ONLY, true);
+    assert!(!ui.tree.pseudo_state(node).contains(PseudoState::ACTIVE));
+    ui.tree
+        .set_pseudo_state(node, PseudoState::READ_ONLY, false);
+    ui.dispatch(InputEvent::KeyUp {
+        stroke: KeyStroke::logical(KeyCode::Space, Default::default()),
+    });
+    assert!(ui.semantics("lock").flags.contains(SemanticsFlags::MIXED));
 }
 
 #[test]

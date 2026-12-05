@@ -6,6 +6,9 @@ use fret_core::{
         Animation, AnimationDirection, AnimationFill, AnimationIterations, AnimationMarker, Curve,
         KeyframeTrack, Layer, LayerKind, MarkerEvent, MotionProperty, TransitionSpec,
     },
+    diagnostics::{WakeSource, WakeSourceKind},
+    layout::Display,
+    semantics::{SemanticsFlags, SemanticsNode},
 };
 
 fn timeline(property: MotionProperty, from: f64, to: f64) -> Animation {
@@ -36,6 +39,111 @@ fn opacity_transition(tree: &mut UiTree, id: NodeId) {
             },
         )],
     );
+}
+
+#[test]
+fn hidden_repeating_animation_stops_waking_and_resumes_from_its_sample() {
+    let mut tree = UiTree::new();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let container = tree
+        .spawn_child(surface, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    let spinner = tree
+        .spawn_child(container, NodeKind::Box, NodeStyle::default())
+        .unwrap();
+    tree.set_animation(
+        spinner,
+        Some(Animation {
+            iterations: AnimationIterations::Infinite,
+            ..timeline(MotionProperty::Opacity, 0.0, 1.0)
+        }),
+    );
+    let wake = WakeSource {
+        kind: WakeSourceKind::RepeatingAnimation,
+        node: Some(spinner),
+    };
+    let set_hidden = |tree: &mut UiTree, target, semantic, hidden: bool| {
+        let mut node = tree.node_mut(target).unwrap();
+        if semantic {
+            node.set_semantics(hidden.then(|| {
+                SemanticsNode::default().with(|semantics| semantics.flags = SemanticsFlags::HIDDEN)
+            }))
+            .unwrap();
+        } else {
+            node.edit_style(|style| {
+                style.display = if hidden { Display::None } else { Display::Flex }
+            })
+            .unwrap();
+        }
+    };
+
+    assert!(tree.tick_animations(0.125));
+    for (target, semantic, sample) in [
+        (spinner, false, 0.125),
+        (container, false, 0.25),
+        (container, true, 0.375),
+    ] {
+        assert!(tree.has_active_animations());
+        assert!(tree.active_wake_sources(surface).contains(&wake));
+        assert_eq!(opacity(&tree, spinner), sample);
+
+        set_hidden(&mut tree, target, semantic, true);
+        assert!(!tree.has_active_animations());
+        assert!(!tree.active_wake_sources(surface).contains(&wake));
+        assert!(tree.animation_running(spinner));
+        tree.clear_dirty();
+        assert!(!tree.tick_animations(10.5));
+        assert!(tree.dirty_nodes().is_empty());
+        assert_eq!(opacity(&tree, spinner), sample);
+
+        set_hidden(&mut tree, target, semantic, false);
+        assert!(tree.has_active_animations());
+        assert!(tree.active_wake_sources(surface).contains(&wake));
+        assert_eq!(opacity(&tree, spinner), sample);
+        assert!(tree.tick_animations(0.125));
+        assert_eq!(opacity(&tree, spinner), sample + 0.125);
+    }
+}
+
+#[test]
+fn a_hidden_repeating_track_does_not_block_a_finite_track_on_the_same_node() {
+    let mut tree = UiTree::new();
+    let node = tree.spawn(
+        NodeKind::Box,
+        NodeStyle::default().with(|style| style.display = Display::None),
+    );
+    set_track(
+        &mut tree,
+        node,
+        "repeat",
+        Some(Animation {
+            iterations: AnimationIterations::Infinite,
+            ..timeline(MotionProperty::Opacity, 0.0, 1.0)
+        }),
+    );
+    set_track(
+        &mut tree,
+        node,
+        "finite",
+        Some(timeline(MotionProperty::TranslateX, 0.0, 20.0)),
+    );
+    tree.clear_dirty();
+
+    assert!(tree.has_active_animations());
+    assert_eq!(
+        tree.active_wake_sources(node),
+        [WakeSource {
+            kind: WakeSourceKind::Animation,
+            node: Some(node),
+        }]
+    );
+    assert!(tree.tick_animations(0.5));
+    assert_eq!(tree.transform(node).unwrap().translate[0], 10.0);
+    assert_eq!(opacity(&tree, node), 0.0);
+    let _ = tree.tick_animations(0.5);
+    assert!(!tree.has_active_animations());
+    assert!(tree.animation_running(node));
+    assert!(!tree.tick_animations(0.5));
 }
 
 #[test]
