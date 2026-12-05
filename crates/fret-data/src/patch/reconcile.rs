@@ -584,6 +584,14 @@ impl MountedBlueprint {
         /// Resolves a local declaration while the instance is live.
         pub fn local_path(&self, instance: InstanceId, name: &str) -> Option<PathId> =
             self.instances.get(instance, name).map(|(_, path)| path);
+        /// Resolves a module-level state or computed path in an authored node's source file.
+        pub fn module_local_path(&self, store: &DataStore, node: NodeId, name: &str) -> Option<PathId> = {
+            self.ensure_mounted(store).ok()?;
+            if !self.is_live_node(node) { return None; }
+            let file = self.source_span(node)?.file_id;
+            let name = self.program.source.local_name(file, name, |key| self.program.local.contains(key))?;
+            store.find_path(&self.namespace.qualify(&name))
+        };
         /// Resolves a local declaration only for an instance owned by `template`.
         pub fn local_path_for(&self, template: &str, instance: InstanceId, name: &str) -> Option<PathId> = {
             (self.instances.owner(instance)? == template).then_some(())?;
@@ -1140,6 +1148,26 @@ impl MountedBlueprint {
             }
         }
         (stats, reversing)
+    }
+
+    pub(super) fn row_theme_overrides(
+        &self,
+        container: NodeId,
+        module: &CompiledModule,
+    ) -> ThemeStack {
+        let mut scoped: ThemeStack = self.nodes[container]
+            .style
+            .theme
+            .names()
+            .map(SmolStr::new)
+            .collect();
+        scoped.reverse();
+        self.theme_overrides
+            .iter()
+            .cloned()
+            .chain(scoped)
+            .filter(|name| module.themes.contains_key(name))
+            .collect()
     }
 
     fn next_theme_stack(

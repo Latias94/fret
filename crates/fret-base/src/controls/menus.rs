@@ -497,7 +497,14 @@ impl Menus {
                 control.spec,
                 content,
                 Some(CONTENT),
-                Projection::default(),
+                Projection {
+                    state: Some(if self.open.presented {
+                        "open"
+                    } else {
+                        "closed"
+                    }),
+                    ..Default::default()
+                },
             );
         }
     }
@@ -1366,6 +1373,9 @@ impl BaseRuntime {
                     target: Some(target),
                     ..
                 }) => self.perform_menu_switch(tree, store, target, true),
+                Some(MenuAfter::FocusHovered(hover)) if self.valid_sibling_hover(tree, hover) => {
+                    let _ = tree.set_focus_for_seat(close.surface, close.seat, hover.target);
+                }
                 Some(MenuAfter::Reposition {
                     menu,
                     opening,
@@ -1918,7 +1928,9 @@ impl BaseRuntime {
         if protected {
             return;
         }
-        let _ = tree.set_focus_for_seat(surface, SeatId::PRIMARY, target);
+        if child.is_none() || next.is_some() {
+            let _ = tree.set_focus_for_seat(surface, SeatId::PRIMARY, target);
+        }
         if next == child {
             return;
         }
@@ -1985,6 +1997,14 @@ impl BaseRuntime {
             )
     }
 
+    fn valid_sibling_hover(&self, tree: &UiTree, hover: MenuHover) -> bool {
+        self.valid_menu_hover(tree, hover)
+            && tree
+                .pointer_hit_in(hover.surface, hover.pointer)
+                .and_then(|hit| self.current_menu_item(tree, hit))
+                == Some((hover.parent.id, hover.target))
+    }
+
     pub(super) fn advance_menu_corridors(&mut self, tree: &mut UiTree) {
         while let Some((surface, hit, source)) = tree.take_rested_submenu_hover() {
             if source == ChangeSource::Mouse {
@@ -2034,10 +2054,10 @@ impl BaseRuntime {
                 return;
             }
         }
-        let Some(content) = self.open_menu_content(tree, id) else {
+        if self.open_menu_content(tree, id).is_none() {
             self.timed.remove(&id);
             return;
-        };
+        }
         let Behavior::Menus(menu) = &self.controls[id].behavior else {
             return;
         };
@@ -2046,8 +2066,13 @@ impl BaseRuntime {
             return;
         };
         let next = self.submenu_hover_target(tree, hover.surface, id, hover.target);
-        let valid = self.valid_menu_hover(tree, hover)
-            && (next.is_some() || !tree.layers().active_descendant_lock(content));
+        let child = self.open_child_menu(tree, hover.surface, id);
+        let valid = if next.is_some() {
+            self.valid_menu_hover(tree, hover)
+        } else {
+            child.is_some_and(|child| self.controls[child].part(TRIGGER) != Some(hover.target))
+                && self.valid_sibling_hover(tree, hover)
+        };
         hover.remaining = hover.remaining.saturating_sub(elapsed);
         let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
             return;
@@ -2082,7 +2107,7 @@ impl BaseRuntime {
                     hover: Some(hover),
                 },
             );
-        } else if let Some(child) = self.open_child_menu(tree, surface, id) {
+        } else if let Some(child) = child {
             self.close_menu(
                 tree,
                 store,
@@ -2092,6 +2117,7 @@ impl BaseRuntime {
                     seat,
                     source,
                     reason: ChangeReason::Blur,
+                    after: Some(MenuAfter::FocusHovered(hover)),
                     ..MenuClose::default()
                 },
             );
@@ -3558,6 +3584,7 @@ struct MenuLayer {
 
 #[derive(Debug)]
 enum MenuAfter {
+    FocusHovered(MenuHover),
     Switch {
         target: Option<MenuTarget>,
         pointer: Option<PointerId>,

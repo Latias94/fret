@@ -15,7 +15,8 @@ style (.studio-dock-line) {
     gap: $(space.lg)
     padding-start: $(space.sm)
     padding-end: $(space.lg)
-    box-shadow: f"inset 0 -1px 0 {$(border.subtle)}"
+    border-bottom-width: 1
+    border-color: $(border.subtle)
 }
 style (.studio-dock-strip) {
     min-width: 0px

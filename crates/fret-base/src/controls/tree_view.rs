@@ -1757,7 +1757,7 @@ impl BaseRuntime {
             return Err(TreeViewError::Unavailable);
         }
         let host = self.tree_view_host(tree, mount, id)?;
-        self.install_tree_view_skin(tree, store, id, host, skin.clone())?;
+        self.install_tree_view_skin(tree, store, Some(mount), id, host, skin.clone())?;
         self.refresh_tree_view(tree, store, id)?;
         self.tree_view_mut(id)
             .ok_or(TreeViewError::Unavailable)?
@@ -1800,6 +1800,7 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
+        mount: Option<&MountedBlueprint>,
         id: ControlId,
         host: RowHost,
         skin: TreeViewSkin,
@@ -1808,7 +1809,12 @@ impl BaseRuntime {
         let axis = view.axis()?;
         let mut rows = Rows::mount(tree, host, skin)?;
         rows.drag_kind = view.drag_kind.or(rows.skin.drag_kind);
-        let initialized = if view.model.visible.is_empty() {
+        let themed = mount.map_or(Ok(()), |mount| {
+            rows.pool.inherit_themes(tree, store, mount, host.content)
+        });
+        let initialized = if let Err(error) = themed {
+            Err(error.into())
+        } else if view.model.visible.is_empty() {
             rows.probe_empty(tree, store)
         } else {
             rows.sync(
@@ -1841,7 +1847,7 @@ impl BaseRuntime {
         skin: TreeViewSkin,
     ) {
         if self
-            .install_tree_view_skin(tree, store, id, host, skin.clone())
+            .install_tree_view_skin(tree, store, None, id, host, skin.clone())
             .is_ok()
         {
             return;
@@ -2335,6 +2341,24 @@ impl BaseRuntime {
             self.try_tree_view_skin(tree, store, id, host, skin);
         }
         let _ = self.refresh_tree_view(tree, store, id);
+    }
+
+    pub(super) fn sync_tree_view_themes(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        mount: &MountedBlueprint,
+    ) {
+        for id in self.pooled_trees.iter().copied() {
+            if let Behavior::TreeView(view) = &mut self.controls[id].behavior
+                && let Some(rows) = &mut view.rows
+                && mount.is_live_node(rows.host.content)
+            {
+                let _ = rows
+                    .pool
+                    .inherit_themes(tree, store, mount, rows.host.content);
+            }
+        }
     }
 
     pub(super) fn retire_tree_view(

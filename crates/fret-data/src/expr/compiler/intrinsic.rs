@@ -4,7 +4,7 @@ use super::super::{
 };
 use fret_core::{ClipPath, layout::Length};
 use fret_render::Color;
-use fret_render::{MAX_CLIP_POLYGON_VERTICES, MAX_GRADIENT_STOPS};
+use fret_render::{MAX_CLIP_POLYGON_VERTICES, MAX_GRADIENT_STOPS, oklab_to_linear_srgb};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{cell::Cell, fmt::Write, mem::discriminant, sync::Arc};
@@ -232,10 +232,10 @@ impl ColorSpace {
         let [a, b, c] = [ops::number(a)?, ops::number(b)?, ops::number(c)?];
         let rgb = match self {
             Self::Linear => [a, b, c],
-            Self::Lab => ops::from_oklab([a, b, c]),
+            Self::Lab => oklab_to_linear_srgb([a, b, c]),
             Self::Lch { radians } => {
                 let hue = if radians { c } else { c.to_radians() };
-                ops::from_oklab([a, b * hue.cos(), b * hue.sin()])
+                oklab_to_linear_srgb([a, b * hue.cos(), b * hue.sin()])
             }
             Self::P3 => {
                 let [r, g, b] = [a, b, c].map(|v| {

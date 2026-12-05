@@ -132,6 +132,7 @@ export template Accordion {
                             class: "app-accordion-section"
                             box &accordion_heading @part(heading) {
                                 box &accordion_toggle @part(trigger) {
+                                    key: "accordion_toggle"
                                     class: "app-accordion-toggle"
                                     item-key: section.id
                                     labelled-by: "#accordion_title"

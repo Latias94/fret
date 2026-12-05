@@ -46,7 +46,7 @@ export template Story {
     WorkspacePage()
 }
 export template WorkspacePage {
-    param selected_render_quality: String? = render_quality
+    param inout selected_render_quality: String? = null
     box &workspace_page {
         key: "workspace_page"
         class: "app-gallery-page"
@@ -157,7 +157,7 @@ export template WorkspacePage {
                 Card &editing_staples(title: t("Review settings", fallback: "Review settings")) {
                     Field &workspace_notes_field(label: "") {
                         TextArea(
-                            value: workspace_notes,
+                            value <=> workspace_notes,
                             label: t("Review notes", fallback: "Review notes"),
                         )
                     }
@@ -188,7 +188,7 @@ export template WorkspacePage {
                 class: "app-gallery-column"
                 CardFrame &recent_exports(title: t("Recent exports", fallback: "Recent exports")) {
                     SearchInput(
-                        query: file_search,
+                        query <=> file_search,
                         label: t("Find exports", fallback: "Find exports"),
                         match_count:(contains("review.png", lower(trim(file_search))) ? 1 : 0) +(contains(
                             "draft.jpeg",
@@ -237,17 +237,17 @@ export template WorkspacePage {
                 Card &choice_staples(title: t("Preview choices", fallback: "Preview choices")) {
                     SegmentedControl &preview_segments(
                         items: [{ id: "overview", label: "Overview" }, { id: "history", label: "History" }],
-                        selected: preview_mode,
+                        selected <=> preview_mode,
                         label: "Preview view",
                     )
                     RadioGroup(
                         items: quality_options ?? [],
-                        selected: selected_render_quality,
+                        selected <=>? (selected_render_quality ?? render_quality),
                         label: "Render quality",
                     )
                     Combobox(
                         items: quality_options ?? [],
-                        value: asset_choice,
+                        value <=> asset_choice,
                         label: "Preview quality",
                     )
                 }

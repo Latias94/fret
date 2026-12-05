@@ -192,6 +192,7 @@ export template Combobox {
                             focusable: false
                             for option in (items) key (option.id) {
                                 box &combobox_option @part(option) {
+                                    key: "combobox_option"
                                     class: "app-combobox-option"
                                     item-key: option.id
                                     aria-label: option.label

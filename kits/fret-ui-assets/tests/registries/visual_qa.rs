@@ -1766,7 +1766,7 @@ fn visual_qa_password_input_symmetric_inset() {
             set_text_ink(&mut ui, submit, Color::TRANSPARENT);
             settle(&mut ui);
             let blank = pixels::capture(&mut gpu, &ui);
-            let (top, bottom) = pixels::changed_points(&painted, &blank).fold(
+            let (top, bottom) = changed_points(&painted.image, &blank.image).fold(
                 (f32::INFINITY, f32::NEG_INFINITY),
                 |(top, bottom), ([x, y], _, _)| {
                     assert!(button.contains(x, y), "{theme}: submit pixels at {x}, {y}");
@@ -1826,6 +1826,7 @@ impl InspectorTargets for InspectorScene {
 fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
     #[cfg(feature = "registry-goldens")]
     let mut gpu = pixels::renderer();
+    let mut cpu = fret_test::golden::CpuGoldenRenderer::default();
     for theme in ["dark", "light"] {
         let mut pack = Pack::read("studio");
         pack.replace(
@@ -1878,6 +1879,7 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
 
         #[cfg(feature = "registry-goldens")]
         let painted = pixels::capture(&mut gpu, &ui);
+        let cpu_painted = cpu.capture(&ui).unwrap();
         let mut cells = Vec::new();
         let mut pending = vec![inspector];
         while let Some(node) = pending.pop() {
@@ -1975,25 +1977,35 @@ fn visual_qa_studio_inspector_zero_overflow_and_visible_controls() {
             }
         }
 
-        #[cfg(feature = "registry-goldens")]
-        {
-            for &(node, _, _, _) in &cells {
-                set_text_ink(&mut ui, node, Color::TRANSPARENT);
-            }
-            settle(&mut ui);
-            let blank = pixels::capture(&mut gpu, &ui);
+        for &(node, _, _, _) in &cells {
+            set_text_ink(&mut ui, node, Color::TRANSPARENT);
+        }
+        settle(&mut ui);
+        let cpu_blank = cpu.capture(&ui).unwrap();
+        let check_pixels = |renderer,
+                            painted: &fret_test::golden::RgbaImage,
+                            blank: &fret_test::golden::RgbaImage| {
             let mut ratios = vec![0.0_f32; cells.len()];
-            for ([x, y], pixel, ground) in pixels::changed_points(&painted, &blank) {
-                let ratio = pixels::contrast_ratio(pixel, ground);
+            for ([x, y], pixel, ground) in changed_points(painted, blank) {
+                let ratio = fret_test::golden::contrast_ratio(pixel, ground);
                 let index = cells
                     .iter()
                     .position(|(_, _, cell, _)| cell.contains(x, y))
-                    .unwrap_or_else(|| panic!("{theme}: ink escaped cells at {x}, {y}"));
+                    .unwrap_or_else(|| panic!("{theme}/{renderer}: ink escaped cells at {x}, {y}"));
                 ratios[index] = ratios[index].max(ratio);
             }
             for ((_, value, _, _), ratio) in cells.iter().zip(ratios) {
-                assert!(ratio >= 4.5, "{theme}/{value}: ink at {ratio:.2}:1");
+                assert!(
+                    ratio >= 4.5,
+                    "{theme}/{renderer}/{value}: ink at {ratio:.2}:1"
+                );
             }
+        };
+        check_pixels("CPU", &cpu_painted.image, &cpu_blank.image);
+        #[cfg(feature = "registry-goldens")]
+        {
+            let blank = pixels::capture(&mut gpu, &ui);
+            check_pixels("GPU", &painted.image, &blank.image);
         }
     }
 }
@@ -2160,7 +2172,7 @@ fn legacy_inspector_projects_text_numeric_controls_and_a_checked_mark() {
             settle(&mut ui);
             let blank = pixels::capture(&mut gpu, &ui);
             let checkbox = visual(&ui, visible);
-            let ratio = pixels::changed_points(&painted, &blank)
+            let ratio = changed_points(&painted.image, &blank.image)
                 .map(|([x, y], pixel, ground)| {
                     assert!(checkbox.contains(x, y));
                     pixels::contrast_ratio(pixel, ground)
@@ -2476,6 +2488,37 @@ fn visual_qa_bad_reload_error_banner_and_recovery() {
     }
 }
 
+fn changed_pixels<'a>(
+    frame: &'a fret_test::golden::RgbaImage,
+    blank: &'a fret_test::golden::RgbaImage,
+) -> impl Iterator<Item = (usize, &'a [u8; 4], &'a [u8; 4])> {
+    assert_eq!(frame.size(), blank.size());
+    let (pixels, _) = frame.bytes().as_chunks::<4>();
+    let (background, _) = blank.bytes().as_chunks::<4>();
+    pixels
+        .iter()
+        .zip(background)
+        .enumerate()
+        .filter_map(|(index, (pixel, background))| {
+            (pixel != background).then_some((index, pixel, background))
+        })
+}
+
+fn changed_points<'a>(
+    frame: &'a fret_test::golden::RgbaImage,
+    blank: &'a fret_test::golden::RgbaImage,
+) -> impl Iterator<Item = ([f32; 2], [u8; 4], [u8; 4])> + 'a {
+    let width = frame.size()[0] as usize;
+    changed_pixels(frame, blank).map(move |(index, pixel, background)| {
+        let point = [(index % width) as f32, (index / width) as f32];
+        (
+            point.map(|coord| (coord + 0.5) / SCALE),
+            *pixel,
+            *background,
+        )
+    })
+}
+
 #[cfg(feature = "registry-goldens")]
 mod pixels {
     use super::{SCALE, SIZE};
@@ -2540,32 +2583,8 @@ mod pixels {
     pub(super) fn changed_pixels<'a>(
         frame: &'a Capture,
         blank: &'a Capture,
-    ) -> impl Iterator<Item = (usize, &'a [u8; 4], &'a [u8; 4])> {
-        assert_eq!(frame.image.size(), blank.image.size());
-        let (pixels, _) = frame.image.bytes().as_chunks::<4>();
-        let (background, _) = blank.image.bytes().as_chunks::<4>();
-        pixels
-            .iter()
-            .zip(background)
-            .enumerate()
-            .filter_map(|(index, (pixel, background))| {
-                (pixel != background).then_some((index, pixel, background))
-            })
-    }
-
-    pub(super) fn changed_points<'a>(
-        frame: &'a Capture,
-        blank: &'a Capture,
-    ) -> impl Iterator<Item = ([f32; 2], [u8; 4], [u8; 4])> + 'a {
-        let width = frame.image.size()[0] as usize;
-        changed_pixels(frame, blank).map(move |(index, pixel, background)| {
-            let point = [(index % width) as f32, (index / width) as f32];
-            (
-                point.map(|coord| (coord + 0.5) / SCALE),
-                *pixel,
-                *background,
-            )
-        })
+    ) -> impl Iterator<Item = (usize, &'a [u8; 4], &'a [u8; 4])> + 'a {
+        super::changed_pixels(&frame.image, &blank.image)
     }
 
     pub(super) fn assert_same_region(first: &Capture, second: &Capture, rect: Rect) {

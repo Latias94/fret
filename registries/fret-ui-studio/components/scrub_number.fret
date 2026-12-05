@@ -121,7 +121,8 @@ layer components {
         flex-grow: 1
         padding-start: $(space.xs)
         padding-end: $(space.sm)
-        radius: 0px
+        border-width: 1
+        radius: $(radius.sm)
         font-family: $(font.mono)
         font-size: $(font.size-sm)
         text-box-trim: "cap-alphabetic"
@@ -137,13 +138,13 @@ layer components {
         padding-x: $(space.xs)
     }
     style (.studio-scrub-input.joined:focus-visible) {
-        inset-shadow-color: $(border.focus)
-        inset-shadow-spread: 1px
+        border-color: $(border.focus)
     }
     style (.studio-scrub-input:invalid) {
         border-color: $(status.danger)
-        inset-shadow-color: $(status.danger)
-        inset-shadow-spread: 1px
+    }
+    style (.studio-scrub-input:invalid:focus-visible, .studio-scrub-input.joined:invalid:focus-visible) {
+        border-color: $(status.danger)
     }
     style (.studio-scrub-input:indeterminate) {
         color: $(text.secondary)

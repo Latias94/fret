@@ -2295,7 +2295,10 @@ impl BaseRuntime {
         if collection.popup() && !collection.open.presented {
             return None;
         }
-        if Some(target) == collection.editor_owner(control)
+        let submit_editor = Some(target) == collection.editor_owner(control)
+            && (!collection.editable()
+                || matches!(source, ChangeSource::Keyboard | ChangeSource::Gamepad));
+        if submit_editor
             && collection.kind == ControlKind::Autocomplete
             && !collection.explicit_highlight
         {
@@ -2303,9 +2306,7 @@ impl BaseRuntime {
         }
         let index = match collection.row_nodes.get(&target).copied() {
             Some(index) if collection.bound_node(tree, index) == Some(target) => index,
-            None if Some(target) == collection.editor_owner(control)
-                && !collection.reveals.contains_key(&seat) =>
-            {
+            None if submit_editor && !collection.reveals.contains_key(&seat) => {
                 let index = collection.active?;
                 if collection.external && collection.bound_node(tree, index).is_none() {
                     return None;

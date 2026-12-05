@@ -184,14 +184,14 @@ struct FieldStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 enum FieldValue {
-    SecretLength(usize),
+    Secret { revision: u64, filled: bool },
     Value(UiValue),
 }
 
 impl FieldValue {
     fn filled(&self) -> bool {
         match self {
-            Self::SecretLength(length) => *length != 0,
+            Self::Secret { filled, .. } => *filled,
             Self::Value(value) => match value {
                 UiValue::Null | UiValue::Bool(false) => false,
                 UiValue::Str(value) => !value.is_empty(),
@@ -786,7 +786,10 @@ impl BaseRuntime {
                 .filter(|edit| edit.config().is_some())
             {
                 if secret {
-                    FieldValue::SecretLength(text.draft().len())
+                    FieldValue::Secret {
+                        revision: text.content_revision(),
+                        filled: !text.draft().is_empty(),
+                    }
                 } else {
                     FieldValue::Value(UiValue::from(text.draft()))
                 }
@@ -872,9 +875,18 @@ impl BaseRuntime {
             }
             field.edited |= changed && (edited || nested_edit);
             if field.baseline.is_none() || changed && !field.edited {
+                if matches!(value, FieldValue::Secret { .. }) {
+                    tree.mark_secret_baseline(editor);
+                }
                 field.baseline = Some(Box::new(value.clone()));
             }
-            field.status.dirty = field.edited && field.baseline.as_deref() != Some(&value);
+            field.status.dirty = field.edited
+                && match value {
+                    FieldValue::Secret { .. } => tree
+                        .text_edit(editor)
+                        .is_some_and(|edit| !edit.matches_secret_baseline()),
+                    FieldValue::Value(_) => field.baseline.as_deref() != Some(&value),
+                };
             field.status.filled = value.filled();
             field.previous = Some(value);
         }

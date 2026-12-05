@@ -125,6 +125,39 @@ fn duplicate() -> WriteRejection {
 }
 
 #[test]
+fn same_length_secret_edits_invalidate_validation_and_can_restore_the_baseline() {
+    let mut ui = Harness::with_source(&FORM.replace("value <=> title using enter", "").replace(
+        "key: \"editor\";",
+        "key: \"editor\"; secret: true; value: \"abc\";",
+    ));
+    ui.layout();
+    let editor = ui.node("editor");
+    let root = ui.node("title");
+    let field = ui.field();
+    assert!(ui.tree.set_focus_in(ui.mount.root(), editor));
+    let receipt = ui
+        .runtime
+        .begin_field_validation(&mut ui.tree, field)
+        .unwrap();
+    for (text, dirty) in [("xyz", Some("true")), ("abc", None)] {
+        assert!(ui.tree.set_text_selection_utf16(editor, [0, 3]));
+        assert!(ui.dispatch(InputEvent::TextCommit(text.into())).consumed);
+        assert_eq!(ui.tree.state_attr(root, "data-dirty"), dirty);
+        assert_eq!(ui.tree.state_attr(root, "data-validating"), None);
+        assert!(
+            !ui.runtime
+                .resolve_field_validation(&mut ui.tree, receipt, Ok(()))
+        );
+        let public = format!(
+            "{:?}",
+            ui.tree.snapshot(fret_core::observe::SnapshotMode::Public)
+        );
+        assert!(!public.contains("abc") && !public.contains("xyz"));
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    }
+}
+
+#[test]
 fn same_value_commit_preserves_pending_validation_and_blocks_form_submit() {
     let mut ui = Harness::new();
     let field = ui.field();

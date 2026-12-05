@@ -460,6 +460,138 @@ fn mouse_hover_opens_three_levels_and_wheel_still_scrolls_the_deep_panel() {
 }
 
 #[test]
+fn hovering_parent_siblings_closes_export_without_activating_them() {
+    let source = SOURCE
+        .replace(
+            "height: 100px\n                    flex-direction",
+            "height: 160px\n                    flex-direction",
+        )
+        .replace(
+            "menu_item_checkbox &check @part(entry) {",
+            r#"
+                    menu_item &plain_sibling @part(entry) {
+                        key: "plain_sibling"; aria-label: "Preview"; width: 132px; height: 32px
+                        on select => emit select_leaf()
+                    }
+                    menu_item_radio &radio_sibling @part(entry) {
+                        key: "radio_sibling"; aria-label: "Vector"; width: 132px; height: 32px
+                    }
+                    menu_item_checkbox &check @part(entry) {"#,
+        )
+        .replace("Remember files", "Include grid")
+        .replace("Recent duplicates", "Unavailable")
+        .replace("Recent\"", "Export\"")
+        .replace("Projects\"", "PNG\"");
+    for target in ["check", "plain_sibling", "radio_sibling", "disabled"] {
+        let mut ui = Ui::new(&source);
+        let panel = ui.node("second_panel");
+        assert_eq!(ui.tree.state_attr(panel, "data-state"), Some("closed"));
+        for key in ["first_trigger", "second_trigger"] {
+            ui.activate(key, SeatId::PRIMARY).unwrap();
+            ui.pump(0);
+        }
+        assert_eq!(ui.tree.state_attr(panel, "data-state"), Some("open"));
+        assert_eq!(ui.tree.focused(), Some(ui.node("third_trigger")));
+        assert!(
+            ui.tree
+                .layers()
+                .active_descendant_lock(ui.node("first_panel"))
+        );
+        ui.store.drain_actions(&mut ui.tree);
+        ui.hover(target);
+        ui.pump(200);
+        assert!(ui.open("first_panel"));
+        assert!(!ui.open("second_panel"), "{target}");
+        assert_eq!(ui.tree.state_attr(panel, "data-state"), Some("closed"));
+        assert_eq!(ui.tree.focused(), Some(ui.node(target)), "{target}");
+        assert_eq!(ui.value("check"), &UiValue::Bool(false));
+        assert_eq!(ui.value("radio_sibling"), &UiValue::Bool(false));
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        if target == "check" {
+            ui.key(KeyCode::Space);
+            assert_eq!(ui.value("check"), &UiValue::Bool(true));
+            assert!(ui.open("first_panel"));
+        }
+        ui.activate("second_trigger", SeatId::PRIMARY).unwrap();
+        ui.pump(0);
+        assert_eq!(ui.tree.state_attr(panel, "data-state"), Some("open"));
+    }
+}
+
+#[test]
+fn diagonal_travel_to_export_keeps_the_submenu_open() {
+    let source = SOURCE.replace(
+        "aria-label: \"Recent\"\n                            width: 132px",
+        "aria-label: \"Export\"\n                            width: 80px",
+    );
+    let mut ui = Ui::new(&source);
+    for trigger in ["first_trigger", "second_trigger"] {
+        ui.activate(trigger, SeatId::PRIMARY).unwrap();
+        ui.pump(0);
+    }
+    let anchor = ui.node("second_trigger");
+    let panel = ui.node("second_panel");
+    let start = ui.tree.visual_bounds(anchor).unwrap();
+    let child = ui.tree.visual_bounds(panel).unwrap();
+    let from = [start.x + start.width - 8.0, start.y + start.height - 2.0];
+    let across = [child.x - 0.5, start.y + start.height + 2.0];
+    assert_eq!(ui.tree.hit_test(ui.root(), across), Some(ui.node("check")));
+    for point in [from, across] {
+        ui.dispatch(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point,
+            delta: [0.0; 2],
+        });
+    }
+    assert!(ui.tree.pointer_hovers(PointerId::Mouse, anchor));
+    ui.pump(200);
+    assert!(ui.open("second_panel"));
+    ui.hover("third_trigger");
+    assert!(ui.open("second_panel"));
+    assert_eq!(ui.value("check"), &UiValue::Bool(false));
+}
+
+#[test]
+fn hover_close_respects_the_controlled_receipt_and_current_pointer() {
+    let source = SOURCE.replace(
+        "menu &second @part(entry) {",
+        "menu &second @part(entry) {\n                open: second_open\n                on open-change(open) => emit open_changed(open)",
+    );
+    for (veto, leave) in [(true, false), (false, false), (false, true)] {
+        let mut ui = Ui::new(&source);
+        ui.activate("first_trigger", SeatId::PRIMARY).unwrap();
+        ui.pump(0);
+        ui.activate("second_trigger", SeatId::PRIMARY).unwrap();
+        let open = ui.receipt("second", true);
+        assert!(ui.acknowledge(open, true, 1));
+        ui.set("second_open", true);
+        ui.pump(0);
+        ui.hover("check");
+        ui.pump(200);
+        let close = ui.receipt("second", false);
+        assert!(ui.open("second_panel"));
+        assert_eq!(ui.tree.focused(), Some(ui.node("third_trigger")));
+        if leave {
+            ui.dispatch(InputEvent::PointerLeave {
+                id: PointerId::Mouse,
+            });
+        }
+        assert!(ui.acknowledge(close, veto, 2));
+        assert!(ui.open("first_panel"));
+        assert_eq!(ui.open("second_panel"), veto);
+        let focused = if veto {
+            "third_trigger"
+        } else if leave {
+            "second_trigger"
+        } else {
+            "check"
+        };
+        assert_eq!(ui.tree.focused(), Some(ui.node(focused)));
+        assert_eq!(ui.value("check"), &UiValue::Bool(false));
+    }
+}
+
+#[test]
 fn controlled_close_waits_for_all_three_receipts_and_rejects_a_stale_one() {
     let source = ["first", "second", "third"]
         .iter()

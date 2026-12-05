@@ -2637,6 +2637,12 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
     };
     let ink = tester.tree.style(*caption).unwrap().text_color;
     assert!(contrast_over(ink, fill) >= 3.0);
+    let secondary = token(&tester, "$text.secondary");
+    let disabled = token(&tester, "$text.disabled");
+    assert!(
+        luminance(ink) > luminance(secondary) && luminance(ink) < luminance(disabled),
+        "caption {ink:?}, secondary {secondary:?}, disabled {disabled:?}"
+    );
     let root = tester.root();
     assert!(!tester.tree.activate_semantic(root, publish));
 
@@ -4330,6 +4336,24 @@ fn studio_gallery_uses_the_requested_palette_inside_the_viewport() {
             background("studio_gallery"),
             background("viewport"),
             "{theme}"
+        );
+    }
+
+    let blueprint = revision(&mut pack, "dark", STUDIO_SIZE, "@fret-ui/studio/", false);
+    let mut tester = mount_gallery(blueprint, STUDIO_SIZE, false);
+    let row = outliner(&tester).row_node("camera").unwrap();
+    let label = tester.tree.find_by_key(row, "label").unwrap();
+    for theme in ["light", "dark", "high-contrast", "light"] {
+        set_gallery_palette(&mut tester, theme);
+        assert_eq!(outliner(&tester).row_node("camera"), Some(row));
+        assert_eq!(tester.tree.find_by_key(row, "label"), Some(label));
+        assert_eq!(
+            tester.tree.style(row).unwrap().background,
+            token(&tester, "$accent.subtle")
+        );
+        assert_eq!(
+            tester.tree.style(label).unwrap().text_color,
+            token(&tester, "$text.primary")
         );
     }
 }

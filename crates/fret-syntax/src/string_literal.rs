@@ -15,7 +15,11 @@ pub fn decode_string_literal(text: &str) -> Option<String> {
         });
         return (valid && !inner.contains(&close)).then(|| inner.to_owned());
     }
-    let mut source = text.strip_prefix('"')?.strip_suffix('"')?;
+    decode_cooked_string_body(text.strip_prefix('"')?.strip_suffix('"')?)
+}
+
+/// Decodes the content of a cooked string, including escapes in format strings.
+pub fn decode_cooked_string_body(mut source: &str) -> Option<String> {
     let mut decoded = String::with_capacity(source.len());
     while !source.is_empty() {
         let mut chars = source.chars();

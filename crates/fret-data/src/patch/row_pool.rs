@@ -13,7 +13,7 @@ use thiserror::Error;
 use super::virtual_adapter::{
     VirtualAdapterError, VirtualItemKey, VirtualOccupancy, VirtualRowLease, VirtualWindowItem,
 };
-use super::{CompiledModule, EnvironmentScope, MountOptions, MountedBlueprint};
+use super::{CompiledModule, EnvironmentScope, MountOptions, MountedBlueprint, ThemeStack};
 use crate::{
     BlueprintError, DataStore, PathId, UiValue,
     expr::PathAccess,
@@ -362,6 +362,7 @@ pub struct VirtualRowPool<K> {
     capacity: usize,
     axis: FlexDirection,
     surface: Option<NodeId>,
+    themes: ThemeStack,
     owner: Option<Owner>,
     slots: Vec<Slot<K>>,
     live: FxHashMap<K, usize>,
@@ -383,6 +384,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             capacity,
             axis: FlexDirection::Column,
             surface: None,
+            themes: ThemeStack::new(),
             owner: None,
             slots: Vec::new(),
             live: FxHashMap::default(),
@@ -400,6 +402,32 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
     pub fn with_presenting_surface(mut self, surface: NodeId) -> Self {
         self.surface = Some(surface);
         self
+    }
+
+    /// Applies the parent's named theme overrides to resident and future slots.
+    pub fn inherit_themes(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        parent: &MountedBlueprint,
+        container: NodeId,
+    ) -> Result<(), VirtualRowPoolError> {
+        if parent.tree_id() != tree.id()
+            || !parent.is_live_node(container)
+            || self
+                .owner
+                .is_some_and(|owner| owner.tree != tree.id() || owner.store != store.id())
+        {
+            return Err(VirtualRowPoolError::ForeignOwner);
+        }
+        let themes = parent.row_theme_overrides(container, &self.module);
+        if self.themes != themes {
+            for slot in &mut self.slots {
+                slot.mount.set_themes(tree, store, themes.iter().cloned())?;
+            }
+            self.themes = themes;
+        }
+        Ok(())
     }
 
     /// Counts mounted slots, including parked slots that are hidden and ready to reuse.
@@ -777,6 +805,9 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
             },
         )?;
         let prepare = (|| {
+            if !self.themes.is_empty() {
+                mount.set_themes(tree, store, self.themes.iter().cloned())?;
+            }
             let defaults = mount
                 .pool_defaults(store)
                 .ok_or(VirtualRowPoolError::DynamicTemplate)?;

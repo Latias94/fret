@@ -40,12 +40,13 @@ layer base {
 }
 export template Gallery {
     param hosted_collections: Bool = false
-    param selected_render_quality: String? = "Balanced"
+    param inout selected_render_quality: String? = null
     param show_palette: Bool = true
     box &app_gallery {
         class: "app-gallery"
         direction: $(locale.dir)
         box &gallery_toolbar {
+            key: "gallery_toolbar"
             class: "app-gallery-bar"
             SegmentedControl &gallery_tabs(
                 items: gallery.sections,
@@ -58,13 +59,15 @@ export template Gallery {
         }
         if (gallery_tab == "workspace") {
             scroll_view &showcase_scroll {
+                key: "showcase_scroll"
                 class: "app-gallery-scroll"
                 aria-label: t("Workspace and settings", fallback: "Workspace and settings")
-                WorkspacePage(selected_render_quality: selected_render_quality)
+                WorkspacePage(selected_render_quality <=>? selected_render_quality)
             }
         }
         if (gallery_tab == "craft") {
             scroll_view &showcase_scroll {
+                key: "showcase_scroll"
                 class: "app-gallery-scroll"
                 aria-label: t("Craft and overlays", fallback: "Craft and overlays")
                 CraftPage()
@@ -72,6 +75,7 @@ export template Gallery {
         }
         if (gallery_tab == "data") {
             scroll_view &showcase_scroll {
+                key: "showcase_scroll"
                 class: "app-gallery-scroll"
                 aria-label: t("Data and collections", fallback: "Data and collections")
                 CollectionsPage(hosted_collections: hosted_collections)

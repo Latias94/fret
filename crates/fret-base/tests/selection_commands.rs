@@ -457,6 +457,35 @@ fn multiple_select_stays_open_and_an_anchor_click_toggles_it() {
 }
 
 #[test]
+fn clicking_open_combobox_search_keeps_focus_and_filters() {
+    for skin in SKINS {
+        for id in [PointerId::Mouse, PointerId::Touch(1), PointerId::Pen(1)] {
+            let mut ui = Harness::skin(skin, "combobox", "");
+            let input = ui.node(skin.editor);
+            ui.focus(skin.editor);
+            assert!(ui.dispatch(InputEvent::TextCommit("C".into())).consumed);
+            ui.layout();
+            assert!(ui.collection(skin).open_state(&ui.tree).presented);
+            assert!(ui.active(input).is_some());
+
+            let bounds = ui.tree.visual_bounds(input).unwrap();
+            let point = [bounds.x + 4.0, bounds.y + 4.0];
+            let button = PointerButton::Primary;
+            ui.dispatch(InputEvent::PointerDown { id, point, button });
+            ui.dispatch(InputEvent::PointerUp { id, point, button });
+            assert!(ui.collection(skin).open_state(&ui.tree).presented, "{id:?}");
+            assert_eq!(ui.tree.focused(), Some(input), "{id:?}");
+            assert!(ui.state(skin).accepted_value().as_str().is_none());
+
+            assert!(ui.tree.set_text_selection_utf16(input, [0, 1]));
+            assert!(ui.dispatch(InputEvent::TextCommit("Cyp".into())).consumed);
+            assert_eq!(ui.collection(skin).filter_query(), "Cyp");
+            assert_eq!(ui.active(input), Some(ui.node(skin.rows[3])));
+        }
+    }
+}
+
+#[test]
 fn editable_collections_keep_physical_focus_and_only_autocomplete_commits_free_text() {
     for skin in SKINS {
         for kind in ["combobox", "autocomplete"] {

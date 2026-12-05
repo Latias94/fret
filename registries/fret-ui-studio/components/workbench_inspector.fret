@@ -182,6 +182,7 @@ layer components {
         font-size: $(font.size-sm)
     }
     style (.workbench-channel-label) {
+        min-width: 10px
         color: $(text.muted)
         font-family: $(font.ui)
         font-size: $(font.size-sm)

@@ -119,6 +119,7 @@ export template RadioGroup {
                 value <=>? selected
                 for item in (items) key (item.id) {
                     box &radio_option @part(item) {
+                        key: "radio_option"
                         class: "app-radio-option"
                         item-key: item.id
                         labelled-by: "#radio_caption"

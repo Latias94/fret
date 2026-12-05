@@ -23,7 +23,7 @@ state drawer_open: Bool = false
 state details_open: Bool = false
 state menu_selection: String = "export"
 state workspace_tab: String = "overview"
-state accordion_expanded: String = "preview"
+state accordion_expanded: Value = "preview"
 state transfer_active: Bool = false
 state include_metadata: Bool = true
 layer base {
@@ -103,7 +103,9 @@ export template CraftPage {
                     Accordion &export_options(
                         items: export_option_items ?? [],
                         expanded: accordion_expanded,
-                    )
+                    ) {
+                        on toggle(selection) => set accordion_expanded = selection ?? false
+                    }
                     Collapsible &more_details(open <=> details_open, label: "Color management") {
                         text {
                             class: "app-gallery-note"

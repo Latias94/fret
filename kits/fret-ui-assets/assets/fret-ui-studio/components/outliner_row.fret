@@ -29,24 +29,27 @@ style (.studio-outliner-row:selected:hover) {
     bg: mix($(accent.subtle), $(surface.hover), 0.35)
 }
 style (.studio-outliner-row:focus-visible) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
+    ring-width: 2
+    ring-offset: 1
+    ring-color: $(border.focus)
 }
 style (.studio-outliner-row[data-active="true"]) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
+    ring-width: 1
+    ring-offset: -1
+    ring-color: $(border.focus)
 }
 style (.studio-outliner-row[data-drop-zone="inside"]) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
+    ring-width: 2
+    ring-offset: -2
+    ring-color: $(border.focus)
 }
 style (.studio-outliner-row[data-drop-zone="before"]) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-offset-y: 1px
+    border-top-width: 1
+    border-color: $(border.focus)
 }
 style (.studio-outliner-row[data-drop-zone="after"]) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-offset-y: -1px
+    border-bottom-width: 1
+    border-color: $(border.focus)
 }
 style (.studio-outliner-fold) {
     height: $(density.row)

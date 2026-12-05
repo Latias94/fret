@@ -753,6 +753,7 @@ impl BaseRuntime {
             self.queue_value_output(id);
             self.project(tree, id);
         }
+        self.sync_tree_view_themes(tree, store, mount);
     }
 
     fn check_owner(&self, tree: &UiTree, store: &DataStore) -> Result<(), BlueprintError> {

@@ -191,35 +191,35 @@ export style (.app-button:disabled) {
     @transition(bg, 0.0ms, "linear")
     @transition(border-color, 0.0ms, "linear")
 }
-export style (.app-button-text:disabled) {
+export style (.app-button-text:disabled, .app-button-caption-disabled) {
     color: mix($(text.on-accent), $(text.disabled), 0.08)
 }
 export style (.app-button[variant=secondary]:disabled, .app-button.app-button-variant-secondary:disabled) {
     bg: mix($(surface.elevated), $(surface.raised), 0.58)
     border-color: alpha($(border.subtle), 0.65)
 }
-export style (.app-button-text[variant=secondary]:disabled, .app-button-text.app-button-variant-secondary:disabled) {
+export style (.app-button-text[variant=secondary]:disabled, .app-button-text.app-button-variant-secondary:disabled, .app-button-caption-disabled[variant=secondary]) {
     color: mix($(text.secondary), $(text.disabled), 0.72)
 }
 export style (.app-button[variant=outline]:disabled, .app-button.app-button-variant-outline:disabled) {
     bg: mix($(surface.input), $(surface.base), 0.58)
     border-color: alpha($(border.default), 0.65)
 }
-export style (.app-button-text[variant=outline]:disabled, .app-button-text.app-button-variant-outline:disabled) {
+export style (.app-button-text[variant=outline]:disabled, .app-button-text.app-button-variant-outline:disabled, .app-button-caption-disabled[variant=outline]) {
     color: mix($(text.secondary), $(text.disabled), 0.72)
 }
 export style (.app-button[variant=ghost]:disabled, .app-button.app-button-variant-ghost:disabled) {
     bg: alpha($(surface.base), 0)
     border-color: alpha($(border.default), 0)
 }
-export style (.app-button-text[variant=ghost]:disabled, .app-button-text.app-button-variant-ghost:disabled) {
+export style (.app-button-text[variant=ghost]:disabled, .app-button-text.app-button-variant-ghost:disabled, .app-button-caption-disabled[variant=ghost]) {
     color: mix($(text.secondary), $(text.disabled), 0.72)
 }
 export style (.app-button[variant=destructive]:disabled, .app-button.app-button-variant-destructive:disabled) {
     bg: mix($(status.danger-solid), $(surface.input), $(control.disabled-fill-mix))
     border-color: mix($(status.danger-solid), $(surface.input), $(control.disabled-fill-mix))
 }
-export style (.app-button-text[variant=destructive]:disabled, .app-button-text.app-button-variant-destructive:disabled) {
+export style (.app-button-text[variant=destructive]:disabled, .app-button-text.app-button-variant-destructive:disabled, .app-button-caption-disabled[variant=destructive]) {
     color: mix($(status.danger-on-solid), $(text.disabled), 0.08)
 }
 // Give icon buttons a label and supply the icon through prefix or suffix.
@@ -229,7 +229,8 @@ template AppButtonCaption {
     param label: String
     param variant: ButtonVariant
     param size: ButtonSize
-    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) {
+    param disabled: Bool
+    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) {
         key: "caption"
         class: "app-button-text app-button-caption"
         value: label
@@ -261,7 +262,7 @@ export template Button {
             on click => emit self::activate()
             slot prefix
             if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
-                AppButtonCaption(label: label, variant: variant, size: size)
+                AppButtonCaption(label: label, variant: variant, size: size, disabled: disabled)
             }
             slot suffix
         }
@@ -281,7 +282,7 @@ export template Button {
             if (hold_ms == null) {
                 slot prefix
                 if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
-                    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) {
+                    text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) {
                         key: "caption"
                         class: "app-button-text app-button-caption"
                         value: label
@@ -335,7 +336,7 @@ template HoldButton {
             test-id: test_id
             slot prefix
             if (size != icon || (!has_slot("prefix") && !has_slot("suffix"))) {
-                text &caption export @part(caption) @fact(variant, variant) @fact(size, size) {
+                text &caption export @part(caption) @fact(variant, variant) @fact(size, size) @class(app-button-caption-disabled, disabled) {
                     key: "caption"
                     class: "app-button-text app-button-caption"
                     value: label

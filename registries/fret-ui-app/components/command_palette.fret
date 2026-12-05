@@ -191,6 +191,7 @@ export template CommandPalette {
                 }
                 if (show_close) {
                     button &command_palette_close @part(close) {
+                        key: "command_palette_close"
                         class: "app-button app-button-text app-button-variant-ghost app-button-size-sm"
                         label: close_label
                         on click => emit self::dismiss()

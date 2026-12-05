@@ -18,7 +18,7 @@ import "@fret-ui/studio/themes/dark.fret"
 extern readonly dock_tabs: List<DockTab>? = "gallery.dock_tabs"
 extern readonly tool_items: List<ToolItem>? = "gallery.tools"
 extern readonly active_tool: RowKey? = "gallery.active_tool"
-extern readonly outliner_selection: List<RowKey>? = "gallery.outliner_selection"
+extern outliner_selection: List<RowKey>? = "gallery.outliner_selection"
 extern readonly tint_swatch: Color? = "gallery.tint"
 extern readonly tint_label: String? = "gallery.tint_label"
 extern readonly log_count: String? = "gallery.log_count"
@@ -231,7 +231,7 @@ export template Gallery {
                 TreeOutliner &scene_objects(
                     key_context: "Outliner",
                     label: "Scene objects",
-                    selection: outliner_selection,
+                    selection <=> outliner_selection,
                     view_height: 96,
                 )
                 AssetGrid &assets(
@@ -382,6 +382,7 @@ export template Gallery {
                         label_width: inspector_label_width,
                         read_only: true,
                         reason: "Imported file",
+                        can_copy: true,
                     ) {
                         on copy => emit fret_ui_studio_property_copy("source")
                         slot control {

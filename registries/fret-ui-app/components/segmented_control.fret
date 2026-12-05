@@ -89,6 +89,7 @@ export template SegmentedControl {
             on change(value) => emit self::change(value)
             disabled: disabled
             box &segment_track {
+                key: "segment_track"
                 class: "app-segments-track"
                 for item in (items) key (item.id) {
                     box &segment @part(item) {

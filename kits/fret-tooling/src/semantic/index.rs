@@ -55,37 +55,6 @@ pub(super) fn selector_name(node: &SyntaxNode) -> Option<String> {
     (!segments.is_empty()).then(|| segments.join("::"))
 }
 
-fn decode_string(text: &str) -> Option<String> {
-    if let Some(raw) = text.strip_prefix('r') {
-        let hashes = raw.bytes().take_while(|&byte| byte == b'#').count();
-        return Some(
-            raw.get(hashes + 1..raw.len().checked_sub(hashes + 1)?)?
-                .to_owned(),
-        );
-    }
-    let mut chars = text.strip_prefix('"')?.strip_suffix('"')?.chars();
-    let mut decoded = String::new();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            decoded.push(c);
-            continue;
-        }
-        decoded.push(match chars.next()? {
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            '"' => '"',
-            '\\' => '\\',
-            'u' if chars.next()? == '{' => {
-                let digits: String = chars.by_ref().take_while(|&c| c != '}').collect();
-                char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?
-            }
-            _ => return None,
-        });
-    }
-    Some(decoded)
-}
-
 fn path_name(node: &SyntaxNode) -> Option<String> {
     // Canonical segment representation keeps a quoted segment containing a dot
     // distinct from two separate segments.
@@ -100,7 +69,7 @@ fn path_name(node: &SyntaxNode) -> Option<String> {
                 segments.push(segment.to_owned());
             }
             SyntaxElement::Token(token) if matches!(token.kind(), K::String | K::Raw) => {
-                segments.push(decode_string(token.text())?);
+                segments.push(fret_syntax::decode_string_literal(token.text())?);
             }
             _ => {}
         }
@@ -408,8 +377,10 @@ impl DocumentIndex {
         else {
             return;
         };
-        if let (Some(path_text), Some(span)) = (decode_string(path.text()), self.span(path.range()))
-        {
+        if let (Some(path_text), Some(span)) = (
+            fret_syntax::decode_string_literal(path.text()),
+            self.span(path.range()),
+        ) {
             self.imports.push(Import {
                 path: path_text,
                 span,
@@ -487,7 +458,7 @@ impl DocumentIndex {
             "anchor" => {
                 if let Some(token) =
                     direct_tokens(&payload).find(|token| matches!(token.kind(), K::String | K::Raw))
-                    && let Some(value) = decode_string(token.text())
+                    && let Some(value) = fret_syntax::decode_string_literal(token.text())
                 {
                     self.symbol(
                         node,

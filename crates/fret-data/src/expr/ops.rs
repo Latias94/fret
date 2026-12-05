@@ -6,7 +6,7 @@ use crate::{
 use ExprOp::*;
 use UiValue::{Bool, F64, I64, Null, Str, U64};
 use fret_core::layout::Length;
-use fret_render::Color;
+use fret_render::{Color, linear_srgb_to_oklab, oklab_to_linear_srgb};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::{mem::discriminant, slice, sync::Arc};
@@ -433,28 +433,6 @@ fn linear_rgb(color: Color) -> [f64; 3] {
     [color.r, color.g, color.b].map(f64::from)
 }
 
-fn to_oklab([red, green, blue]: [f64; 3]) -> [f64; 3] {
-    let long = (0.4122214708 * red + 0.5363325363 * green + 0.0514459929 * blue).cbrt();
-    let medium = (0.2119034982 * red + 0.6806995451 * green + 0.1073969566 * blue).cbrt();
-    let short = (0.0883024619 * red + 0.2817188376 * green + 0.6299787005 * blue).cbrt();
-    [
-        0.2104542553 * long + 0.7936177850 * medium - 0.0040720468 * short,
-        1.9779984951 * long - 2.4285922050 * medium + 0.4505937099 * short,
-        0.0259040371 * long + 0.7827717662 * medium - 0.8086757660 * short,
-    ]
-}
-
-pub(super) fn from_oklab([lightness, green_red, blue_yellow]: [f64; 3]) -> [f64; 3] {
-    let long = (lightness + 0.3963377774 * green_red + 0.2158037573 * blue_yellow).powi(3);
-    let medium = (lightness - 0.1055613458 * green_red - 0.0638541728 * blue_yellow).powi(3);
-    let short = (lightness - 0.0894841775 * green_red - 1.2914855480 * blue_yellow).powi(3);
-    [
-        4.0767416621 * long - 3.3077115913 * medium + 0.2309699292 * short,
-        -1.2684380046 * long + 2.6097574011 * medium - 0.3413193965 * short,
-        -0.0041960863 * long - 0.7034186147 * medium + 1.7076147010 * short,
-    ]
-}
-
 fn mix(from: &UiValue, to: &UiValue, amount: &UiValue) -> Option<Color> {
     let from = color(from)?;
     let to = color(to)?;
@@ -480,11 +458,11 @@ fn mix(from: &UiValue, to: &UiValue, amount: &UiValue) -> Option<Color> {
             ..from
         });
     }
-    let from = to_oklab(linear_rgb(from));
-    let to = to_oklab(linear_rgb(to));
+    let from = linear_srgb_to_oklab(linear_rgb(from));
+    let to = linear_srgb_to_oklab(linear_rgb(to));
     let lab =
         std::array::from_fn(|index| (from[index] * from_weight + to[index] * to_weight) / alpha);
-    let [red, green, blue] = from_oklab(lab).map(|channel| channel as f32);
+    let [red, green, blue] = oklab_to_linear_srgb(lab).map(|channel| channel as f32);
     [red, green, blue]
         .into_iter()
         .all(f32::is_finite)
@@ -500,7 +478,7 @@ fn adjust_lightness(base: &UiValue, amount: &UiValue, darken: bool) -> Option<Co
     }
     let peak = rgb.into_iter().fold(1.0, f64::max);
     let max_lightness = peak.cbrt();
-    let [lightness, green_red, blue_yellow] = to_oklab(rgb);
+    let [lightness, green_red, blue_yellow] = linear_srgb_to_oklab(rgb);
     let delta = if darken { -delta } else { delta };
     let lightness = (lightness + delta).clamp(0.0, max_lightness);
     let [red, green, blue] = gamut_map(
@@ -517,7 +495,8 @@ fn gamut_map(lightness: f64, green_red: f64, blue_yellow: f64) -> [f64; 3] {
     if lightness == 0.0 || lightness == 1.0 {
         return neutral;
     }
-    let rgb_at_chroma = |scale| from_oklab([lightness, green_red * scale, blue_yellow * scale]);
+    let rgb_at_chroma =
+        |scale| oklab_to_linear_srgb([lightness, green_red * scale, blue_yellow * scale]);
     let in_gamut = |rgb: [f64; 3]| {
         rgb.into_iter()
             .all(|channel| (0.0..=1.0).contains(&channel))

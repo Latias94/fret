@@ -336,51 +336,8 @@ fn ident(node: &SyntaxNode) -> Parsed<SyntaxToken> {
 }
 
 pub(crate) fn decode_string(token: &SyntaxToken) -> Parsed<String> {
-    let text = token.text();
-    let invalid = || token_error(token, "invalid string literal");
-    match token.kind() {
-        K::String => {
-            let inner = text
-                .strip_prefix('"')
-                .and_then(|inner| inner.strip_suffix('"'))
-                .ok_or_else(invalid)?;
-            decode_cooked(inner).ok_or_else(invalid)
-        }
-        K::Raw => {
-            let start = text.find('"').ok_or_else(invalid)?;
-            let marks = text.get(1..start).ok_or_else(invalid)?;
-            let inner = text[start + 1..]
-                .strip_suffix(marks)
-                .and_then(|inner| inner.strip_suffix('"'))
-                .ok_or_else(invalid)?;
-            Ok(inner.to_owned())
-        }
-        _ => Err(invalid()),
-    }
-}
-
-fn decode_cooked(mut source: &str) -> Option<String> {
-    let mut decoded = String::with_capacity(source.len());
-    while let Some((prefix, rest)) = source.split_once('\\') {
-        decoded.push_str(prefix);
-        let mut chars = rest.chars();
-        let escape = chars.next()?;
-        source = chars.as_str();
-        decoded.push(match escape {
-            '"' | '\\' => escape,
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'u' => {
-                let (scalar, remaining) = source.strip_prefix('{')?.split_once('}')?;
-                source = remaining;
-                char::from_u32(u32::from_str_radix(scalar, 16).ok()?)?
-            }
-            _ => return None,
-        });
-    }
-    decoded.push_str(source);
-    Some(decoded)
+    fret_syntax::decode_string_literal(token.text())
+        .ok_or_else(|| token_error(token, "invalid string literal"))
 }
 
 pub(crate) fn leaf_literal(node: &SyntaxNode) -> Parsed<Option<UiValue>> {
@@ -845,7 +802,7 @@ where
                             "{{" => text.push('{'),
                             "}}" => text.push('}'),
                             escape => text.push_str(
-                                &decode_cooked(escape)
+                                &fret_syntax::decode_cooked_string_body(escape)
                                     .ok_or_else(|| token_error(&token, "invalid format escape"))?,
                             ),
                         },

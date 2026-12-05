@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::BTreeSet, error::Error};
+use std::{collections::BTreeSet, error::Error};
 
 use fret_data::asset::{AssetRef, AssetUri, PackageRoots};
 use fret_syntax::{
@@ -45,43 +45,6 @@ fn cue_expression(node: SyntaxNode) -> Option<Expr> {
     }
 }
 
-// Decode a complete string token from the recovered expression.
-fn string_literal(text: &str, kind: K) -> Option<Cow<'_, str>> {
-    if kind == K::Raw {
-        let (prefix, inner) = text.split_once('"')?;
-        return Some(Cow::Borrowed(
-            inner
-                .strip_suffix(prefix.strip_prefix('r')?)?
-                .strip_suffix('"')?,
-        ));
-    }
-    let mut text = text.strip_prefix('"')?.strip_suffix('"')?;
-    if !text.contains('\\') {
-        return Some(Cow::Borrowed(text));
-    }
-    let mut decoded = String::with_capacity(text.len());
-    while let Some((prefix, escape)) = text.split_once('\\') {
-        decoded.push_str(prefix);
-        let mut chars = escape.chars();
-        let escape = chars.next()?;
-        text = chars.as_str();
-        decoded.push(match escape {
-            '"' | '\\' => escape,
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'u' => {
-                let (scalar, rest) = text.strip_prefix('{')?.split_once('}')?;
-                text = rest;
-                char::from_u32(u32::from_str_radix(scalar, 16).ok()?)?
-            }
-            _ => return None,
-        });
-    }
-    decoded.push_str(text);
-    Some(Cow::Owned(decoded))
-}
-
 pub fn record_document_cues(
     bytes: &[u8],
     document: &AssetUri,
@@ -108,9 +71,9 @@ pub fn record_document_cues(
             .or_else(|| ast::token(expression.syntax(), K::Raw));
         if let Some(name) = token
             .as_ref()
-            .and_then(|token| string_literal(token.text(), token.kind()))
+            .and_then(|token| fret_syntax::decode_string_literal(token.text()))
         {
-            cues.insert(roots.resolve_ref(document, &AssetRef::new(name.as_ref())?)?);
+            cues.insert(roots.resolve_ref(document, &AssetRef::new(&name)?)?);
         }
     }
     Ok(())

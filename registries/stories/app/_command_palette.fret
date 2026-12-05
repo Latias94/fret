@@ -18,9 +18,10 @@ export template GalleryCommandPalette {
     param show_trigger: Bool = false
     state palette_query: String = ""
     CommandPalette &showcase_command_palette(
-        query: palette_query,
+        query <=> palette_query,
         open: palette_visible ?? false,
         results_height: 160,
+        show_close: true,
     ) {
         root {
             position: show_trigger ? "relative" : "absolute"

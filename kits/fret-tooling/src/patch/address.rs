@@ -242,40 +242,8 @@ fn labels(node: &SyntaxNode) -> impl Iterator<Item = String> + '_ {
             let payload = child(&directive, K::DirectivePayload)?;
             let literal =
                 tokens(&payload).find(|token| matches!(token.kind(), K::String | K::Raw))?;
-            decode_string(literal.text()).map(|name| format!("@{name}"))
+            fret_syntax::decode_string_literal(literal.text()).map(|name| format!("@{name}"))
         }))
-}
-
-fn decode_string(text: &str) -> Option<String> {
-    if let Some(raw) = text.strip_prefix('r') {
-        let (hashes, body) = raw.split_once('"')?;
-        return Some(body.strip_suffix(hashes)?.strip_suffix('"')?.into());
-    }
-    let mut decoded = String::new();
-    let mut chars = text.strip_prefix('"')?.strip_suffix('"')?.chars();
-    while let Some(character) = chars.next() {
-        let cooked = if character == '\\' {
-            match chars.next()? {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '"' => '"',
-                '\\' => '\\',
-                'u' => {
-                    if chars.next()? != '{' {
-                        return None;
-                    }
-                    let hex: String = chars.by_ref().take_while(|&digit| digit != '}').collect();
-                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
-                }
-                _ => return None,
-            }
-        } else {
-            character
-        };
-        decoded.push(cooked);
-    }
-    Some(decoded)
 }
 
 pub(super) fn owner_name(node: &SyntaxNode) -> Option<String> {
