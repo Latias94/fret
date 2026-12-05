@@ -769,8 +769,21 @@ fn replay(source: &'static str, orientation: &str, ops: &[UiOp]) -> Result<(), &
                 }
             }
             UiOp::Context => {
-                let scene =
-                    find(&ui, SemanticsRole::Button, "Scene").ok_or("missing context trigger")?;
+                let scene = ui
+                    .mounted()
+                    .unwrap()
+                    .live_nodes()
+                    .find(|&node| {
+                        ui.tree.semantic_action_allowed(
+                            root,
+                            node,
+                            SemanticsActions::SHOW_CONTEXT_MENU,
+                        ) && ui
+                            .tree
+                            .semantic_node(node)
+                            .is_some_and(|semantic| semantic.label.as_deref() == Some("Scene"))
+                    })
+                    .ok_or("missing context trigger")?;
                 let request = fret_core::semantics::SemanticActionRequest::new(
                     &ui.tree,
                     scene,
@@ -962,4 +975,378 @@ fn official_and_independent_skins_replay_family_controls_in_a_live_accesskit_con
             }
         }
     }
+}
+
+#[test]
+fn studio_context_menu_respects_disabled_single_tab_stop_and_default_target_contrast() {
+    const STUDIO_CUSTOM: &str = r#"
+    @fret(1)
+    import "@fret-ui/studio/components/context_menu.fret" as skin
+    import "@fret-ui/studio/themes/dark.fret"
+    template Main {
+        box {
+            flex-direction: "column"
+            gap: 8px
+            button &before { key: "before"; value: "Before" }
+            skin::ContextMenu(label: "Active Scene", items: [{ id: "save", label: "Save" }]) {
+                slot target {
+                    button &custom { key: "custom"; value: "Custom"; width: 110px; height: 28px }
+                }
+            }
+            skin::ContextMenu(label: "Disabled Scene", disabled: true, items: [{ id: "save", label: "Save" }]) {
+                slot target {
+                    button &blocked { key: "blocked"; value: "Blocked"; width: 110px; height: 28px }
+                }
+            }
+            skin::ContextMenu(label: "Default Target", items: [{ id: "save", label: "Save" }])
+            button &after { key: "after"; value: "After" }
+        }
+    }
+    "#;
+    let mut ui = mount(STUDIO_CUSTOM, "horizontal");
+    let root = ui.root();
+    let [before, custom, blocked, after] = ["before", "custom", "blocked", "after"]
+        .map(|name| ui.tree.find_by_key(root, name).unwrap());
+    assert!(ui.tree.set_focus_in(root, before));
+    key(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(custom));
+    // Disabled ContextMenu subtree is skipped by Tab and blocks right-click opening.
+    let blocked_pt = center(&ui, blocked);
+    ui.dispatch(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        button: PointerButton::Secondary,
+        point: blocked_pt,
+    });
+    ui.dispatch(InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        button: PointerButton::Secondary,
+        point: blocked_pt,
+    });
+    ui.pump(Duration::from_millis(160)).unwrap();
+    assert!(
+        find(&ui, SemanticsRole::Menu, "Disabled Scene").is_none(),
+        "disabled Studio ContextMenu must not open"
+    );
+    key(&mut ui, KeyCode::Tab);
+    let default_target = ui
+        .tree
+        .focused()
+        .expect("default target should be focusable");
+    assert_ne!(default_target, blocked);
+    assert_ne!(default_target, after);
+    let default_text = ui
+        .tree
+        .children(default_target)
+        .iter()
+        .copied()
+        .find(|&child| matches!(ui.tree.kind(child), Some(fret_core::NodeKind::Text(_))))
+        .expect("default target text node");
+    let ink = ui.tree.style(default_text).unwrap().text_color;
+    assert!(
+        ink.r > 0.6 && ink.g > 0.6 && ink.b > 0.6,
+        "Studio dark default context target ink should be bright primary text, got {ink:?}"
+    );
+    key(&mut ui, KeyCode::Tab);
+    assert_eq!(ui.tree.focused(), Some(after));
+
+    assert!(ui.tree.set_focus_in(root, custom));
+    key(&mut ui, KeyCode::ContextMenu);
+    ui.pump(Duration::from_millis(160)).unwrap();
+    assert!(find(&ui, SemanticsRole::Menu, "Active Scene").is_some());
+    key(&mut ui, KeyCode::Escape);
+    ui.pump(Duration::from_millis(160)).unwrap();
+    assert_eq!(ui.tree.focused(), Some(custom));
+}
+
+#[test]
+fn app_and_studio_long_menus_scroll_within_viewport_and_support_65_items_and_nested_submenus() {
+    const LONG_APP_AND_STUDIO: &str = r#"
+    @fret(1)
+    import "@fret-ui/app/components/menu.fret" as app_skin
+    import "@fret-ui/studio/components/context_menu.fret" as studio_skin
+    import "@fret-ui/app/themes/dark.fret"
+    extern app_items: List<app_skin::MenuItem>
+    extern studio_items: List<studio_skin::MenuEntry>
+    template Main {
+        box {
+            width: 100%
+            height: 100%
+            flex-direction: "row"
+            gap: 20px
+            padding: 12px
+            app_skin::Menu(trigger_label: "App Menu", items: app_items)
+            studio_skin::ContextMenu(label: "Studio Menu", items: studio_items) {
+                slot trigger { text("Studio Menu") }
+            }
+        }
+    }
+    "#;
+    let mut assets = Assets {
+        source: Arc::from(LONG_APP_AND_STUDIO.as_bytes()),
+        builtin: BuiltinAssetProvider::default(),
+    };
+    let LoadOutcome::Ready(blueprint) =
+        load_blueprint(&mut assets, &AssetUri::new("family4.fret").unwrap()).unwrap()
+    else {
+        panic!("expected ready blueprint");
+    };
+    let mut store = fret_data::DataStore::new();
+    let app_items: Vec<UiValue> = std::iter::once(UiValue::Object(Arc::new(
+        [
+            ("id".into(), "sec".into()),
+            ("label".into(), "Section".into()),
+            ("kind".into(), "heading".into()),
+        ]
+        .into_iter()
+        .collect(),
+    )))
+    .chain(std::iter::once(UiValue::Object(Arc::new(
+        [
+            ("id".into(), "l1".into()),
+            ("label".into(), "Level 1".into()),
+            (
+                "items".into(),
+                UiValue::List(
+                    vec![UiValue::Object(Arc::new(
+                        [
+                            ("id".into(), "l2".into()),
+                            ("label".into(), "Level 2".into()),
+                            (
+                                "items".into(),
+                                UiValue::List(
+                                    vec![UiValue::Object(Arc::new(
+                                        [
+                                            ("id".into(), "l3".into()),
+                                            ("label".into(), "Level 3 Leaf".into()),
+                                            ("variant".into(), "destructive".into()),
+                                        ]
+                                        .into_iter()
+                                        .collect(),
+                                    ))]
+                                    .into(),
+                                ),
+                            ),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    ))]
+                    .into(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    ))))
+    .chain((0..28).map(|i| {
+        UiValue::Object(Arc::new(
+            [
+                ("id".into(), format!("a-{i}").into()),
+                ("label".into(), format!("App Row {i}").into()),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    }))
+    .collect();
+    let studio_items: Vec<UiValue> = std::iter::once(UiValue::Object(Arc::new(
+        [
+            ("id".into(), "h0".into()),
+            ("label".into(), "Group".into()),
+            ("kind".into(), "heading".into()),
+        ]
+        .into_iter()
+        .collect(),
+    )))
+    .chain(std::iter::once(UiValue::Object(Arc::new(
+        [
+            ("id".into(), "r0".into()),
+            ("label".into(), "Wireframe".into()),
+            ("kind".into(), "radio".into()),
+            ("group".into(), "shade".into()),
+            ("checked".into(), true.into()),
+        ]
+        .into_iter()
+        .collect(),
+    ))))
+    .chain(std::iter::once(UiValue::Object(Arc::new(
+        [
+            ("id".into(), "d0".into()),
+            ("label".into(), "Delete Asset".into()),
+            ("variant".into(), "destructive".into()),
+        ]
+        .into_iter()
+        .collect(),
+    ))))
+    .chain((0..65).map(|i| {
+        UiValue::Object(Arc::new(
+            [
+                ("id".into(), format!("s-{i}").into()),
+                ("label".into(), format!("Studio Entry {i}").into()),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    }))
+    .collect();
+    let p1 = store.path("app_items");
+    assert!(store.set(p1, UiValue::List(app_items.into())));
+    let p2 = store.path("studio_items");
+    assert!(store.set(p2, UiValue::List(studio_items.into())));
+
+    let mut ui = FretTester::mount_with_store(
+        blueprint,
+        "Main",
+        (480.0, 220.0),
+        fret_base::CONTROL_TAGS,
+        store,
+    )
+    .unwrap();
+    ui.pump(Duration::ZERO).unwrap();
+
+    // Open App Menu: verify clamped height + vertical scroll + 3-level nested submenu + :open parent
+    let app_trigger = find(&ui, SemanticsRole::Button, "App Menu").unwrap();
+    let app_pt = center(&ui, app_trigger);
+    ui.dispatch(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: app_pt,
+    });
+    ui.dispatch(InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: app_pt,
+    });
+    ui.pump(Duration::from_millis(160)).unwrap();
+    let app_panel = find(&ui, SemanticsRole::Menu, "App Menu").unwrap();
+    let app_bounds = ui.tree.visual_bounds(app_panel).unwrap();
+    assert!(
+        app_bounds.height <= 220.0,
+        "App menu panel must fit within short viewport, got {app_bounds:?}"
+    );
+    let app_limit = ui.tree.scroll_limit(app_panel);
+    assert!(
+        app_limit[1] > 0.0,
+        "Long App menu must scroll vertically, got limit={app_limit:?}"
+    );
+    let l1 = find(&ui, SemanticsRole::MenuItem, "Level 1").unwrap();
+    let app_row0 = find(&ui, SemanticsRole::MenuItem, "App Row 0").unwrap();
+    let l1_w = ui.tree.visual_bounds(l1).unwrap().width;
+    let row0_w = ui.tree.visual_bounds(app_row0).unwrap().width;
+    assert!(
+        (l1_w - row0_w).abs() < 1.0,
+        "App submenu trigger row must stretch to match sibling option width ({l1_w} vs {row0_w})"
+    );
+    assert!(ui.tree.set_focus_in(ui.root(), l1));
+    key(&mut ui, KeyCode::Arrow(NavDirection::Right));
+    ui.pump(Duration::from_millis(160)).unwrap();
+    assert!(
+        ui.tree.pseudo_state(l1).contains(PseudoState::OPEN),
+        "Open App submenu trigger must carry :open"
+    );
+    let l2 = find(&ui, SemanticsRole::MenuItem, "Level 2").unwrap();
+    key(&mut ui, KeyCode::Arrow(NavDirection::Right));
+    ui.pump(Duration::from_millis(160)).unwrap();
+    assert!(ui.tree.pseudo_state(l2).contains(PseudoState::OPEN));
+    assert!(
+        find(&ui, SemanticsRole::MenuItem, "Level 3 Leaf").is_some(),
+        "App 3-level nested item must mount as a live menu item"
+    );
+    key(&mut ui, KeyCode::Escape);
+    key(&mut ui, KeyCode::Escape);
+    key(&mut ui, KeyCode::Escape);
+    ui.pump(Duration::from_millis(200)).unwrap();
+
+    // Open Studio Menu: verify 65+ items mount, scroll within viewport, radio dot stroke_width == 0
+    let studio_trigger = find(&ui, SemanticsRole::Button, "Studio Menu").unwrap();
+    let st_pt = center(&ui, studio_trigger);
+    ui.dispatch(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: st_pt,
+    });
+    ui.dispatch(InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: st_pt,
+    });
+    ui.pump(Duration::from_millis(160)).unwrap();
+    let studio_panel = find(&ui, SemanticsRole::Menu, "Studio Menu").unwrap();
+    let st_bounds = ui.tree.visual_bounds(studio_panel).unwrap();
+    assert!(
+        st_bounds.height <= 220.0,
+        "Studio menu panel must fit within short viewport, got {st_bounds:?}"
+    );
+    let st_limit = ui.tree.scroll_limit(studio_panel);
+    assert!(
+        st_limit[1] > 0.0,
+        "Long Studio menu must scroll vertically, got limit={st_limit:?}"
+    );
+    assert!(
+        find(&ui, SemanticsRole::MenuItem, "Studio Entry 64").is_some(),
+        "Studio menu must mount 65+ items without a 64-item cap"
+    );
+    let radio = find(&ui, SemanticsRole::MenuItemRadio, "Wireframe")
+        .expect("Studio kind: radio must create MenuItemRadio");
+    let has_filled_radio_dot = ui.mounted().unwrap().live_nodes().any(|node| {
+        std::iter::successors(Some(node), |&n| ui.tree.parent(n)).any(|ancestor| ancestor == radio)
+            && matches!(
+                ui.tree.kind(node),
+                Some(fret_core::NodeKind::Icon(icon))
+                    if icon.paths().iter().any(|path| path.style == fret_render::IconStyle::Fill)
+            )
+    });
+    assert!(
+        has_filled_radio_dot,
+        "Studio MenuItemRadio indicator must render as a filled dot (stroke_width == 0.0)"
+    );
+}
+
+#[test]
+fn studio_menubar_sibling_switch_projects_instant_group_attribute() {
+    const BAR: &str = r#"
+    @fret(1)
+    import "@fret-ui/studio/components/menu_bar.fret"
+    import "@fret-ui/studio/components/context_menu.fret"
+    import "@fret-ui/studio/themes/dark.fret"
+    template Main {
+        box {
+            width: 100%
+            height: 100%
+            MenuBar(menus: [
+                { id: "file", label: "File", items: [{ id: "save", label: "Save" }] },
+                { id: "edit", label: "Edit", items: [{ id: "undo", label: "Undo" }] },
+            ])
+        }
+    }
+    "#;
+    let mut ui = mount(BAR, "horizontal");
+    let file = find(&ui, SemanticsRole::MenuItem, "File").unwrap();
+    let edit = find(&ui, SemanticsRole::MenuItem, "Edit").unwrap();
+    let fp = center(&ui, file);
+    ui.dispatch(InputEvent::PointerDown {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: fp,
+    });
+    ui.dispatch(InputEvent::PointerUp {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        point: fp,
+    });
+    ui.pump(Duration::from_millis(160)).unwrap();
+    assert!(find(&ui, SemanticsRole::Menu, "File").is_some());
+
+    let ep = center(&ui, edit);
+    ui.dispatch(InputEvent::PointerMove {
+        id: PointerId::Mouse,
+        point: ep,
+        delta: [0.0; 2],
+    });
+    ui.pump(Duration::from_millis(32)).unwrap();
+    let edit_panel = find(&ui, SemanticsRole::Menu, "Edit").unwrap();
+    assert_eq!(
+        ui.tree.state_attr(edit_panel, "data-instant"),
+        Some("group"),
+        "Instant MenuBar sibling switch must project data-instant=group"
+    );
 }

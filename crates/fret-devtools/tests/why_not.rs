@@ -230,6 +230,19 @@ fn retired_gesture_owner_remains_the_blocker_through_the_terminal_phase() {
         assert_eq!(input.blocker_layer, None);
         assert!(input.explanation.contains("until it ends"));
     }
+    // Immediate post-Ended ticks stay swallowed during the macOS momentum handoff window.
+    scene.tree.tick_caret(0.03);
+    assert!(
+        scene
+            .tree
+            .dispatch(root, event(ScrollPhase::Moved), Default::default())
+            .consumed
+    );
+    assert_eq!(
+        scene.latest().route.reason,
+        RoutingReason::SwallowingUntilEnded
+    );
+    scene.tree.tick_caret(0.2);
     let _ = scene
         .tree
         .dispatch(root, event(ScrollPhase::Moved), Default::default());

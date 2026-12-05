@@ -14,6 +14,8 @@ layer components {
         border-color: $(border.subtle)
     }
     style (.studio-menu-bar-label) {
+        min-width: 0px
+        text-overflow: "ellipsis"
         font-family: $(font.ui)
         font-size: $(font.size-md)
         font-weight: 500
@@ -22,6 +24,26 @@ layer components {
         wrap: false
         pointer-filter: "ignore-tree"
     }
+    style (.studio-menu-bar-shortcut) {
+        min-width: 0px
+        text-overflow: "ellipsis"
+        text-direction: "ltr"
+        font-family: $(font.mono)
+        font-size: $(font.size-sm)
+        font-variant-numeric: "tabular"
+        wrap: false
+        color: $(text.secondary)
+        pointer-filter: "ignore-tree"
+    }
+    style (.studio-menu-bar-icon) {
+        width: 16px
+        height: 16px
+        flex-shrink: 0
+        color: $(text.secondary)
+        pointer-filter: "ignore-tree"
+    }
+    style (.studio-menu-bar-shortcut:disabled) { color: $(text.disabled) }
+    style (.studio-menu-bar-icon:disabled) { color: $(text.disabled) }
     style (.studio-menu-bar-label:disabled) {
         color: $(text.disabled)
     }
@@ -45,9 +67,22 @@ export template MenuBar {
             ) {
                 on select(key) => emit self::select(key)
                 slot trigger {
+                    if (menu.icon != null) {
+                        icon {
+                            class: "studio-menu-bar-icon"
+                            path: menu.icon
+                            stroke-width: 1.5
+                        }
+                    }
                     text &menu_caption {
                         class: "studio-menu-bar-label"
                         value: menu.label
+                    }
+                    if (menu.shortcut != null) {
+                        text {
+                            class: "studio-menu-bar-shortcut"
+                            value: menu.shortcut
+                        }
                     }
                 }
             }

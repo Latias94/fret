@@ -707,7 +707,10 @@ impl BaseRuntime {
             });
         let seat = opening.map_or(SeatId::PRIMARY, |entry| entry.seat);
         let focus = opening.map_or(MenuInitialFocus::FirstEnabled, |entry| entry.focus);
-        let occlude = parent.map_or(control.writable() && !control.secret, |parent| {
+        let has_dismiss =
+            content.is_some_and(|node| tree.has_node_event(node, &fret_core::EventKind::Dismiss));
+        let dismissible = !control.secret && (control.writable() || has_dismiss);
+        let occlude = parent.map_or(dismissible, |parent| {
             tree.surface_layers(surface)
                 .any(|layer| layer.root == parent && layer.occlude)
         });
@@ -1594,9 +1597,11 @@ impl BaseRuntime {
             for step in &close.steps {
                 let control = &mut self.controls[step.id];
                 let can_close = control.writable() && !control.port.is_secret(store);
+                let delegated = tree.has_node_event(step.root, &fret_core::EventKind::Dismiss);
                 if let Behavior::Menus(menu) = &mut control.behavior {
                     menu.closing = false;
-                    menu.detached |= !can_close;
+                    menu.detached |=
+                        !can_close && !(delegated && close.reason == ChangeReason::Programmatic);
                 }
                 if close.reason == ChangeReason::Escape {
                     tree.prefer_layer_invoker_focus_on_close(step.root);
@@ -2004,6 +2009,20 @@ impl BaseRuntime {
             DismissReason::Blur => (self.top_menu(tree, id).unwrap_or(id), ChangeReason::Blur),
             DismissReason::Wheel => (id, ChangeReason::Wheel),
         };
+        if !self.controls[id].writable()
+            && !self.controls[id].port.is_secret(store)
+            && tree.has_node_event(attempt.root, &fret_core::EventKind::Dismiss)
+        {
+            if tree.resolve_dismiss_attempt(attempt, false) {
+                let _ = tree.trigger_for_seat(
+                    attempt.root,
+                    &fret_core::EventKind::Dismiss,
+                    attempt.source,
+                    attempt.seat,
+                );
+            }
+            return true;
+        }
         if self
             .close_menu(
                 tree,

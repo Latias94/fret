@@ -6,10 +6,12 @@ export struct MenuItem {
     id: RowKey
     label: String = ""
     shortcut: String? = null
+    icon: String? = null
+    variant: String = "default"
     disabled: Bool = false
     checked: Bool? = null
     group: String? = null
-    kind: "item" | "checkbox" | "radio" = "item"
+    kind: "item" | "checkbox" | "radio" | "heading" = "item"
     separator: Bool = false
     items: List<Value>? = null
 }
@@ -22,15 +24,21 @@ style (.app-menu-trigger:open:not(:disabled):not(:active)) {
     bg: $(accent.subtle)
 }
 style (.app-menu-panel) {
-    min-width: 196px
-    max-width: 320px
+    min-width: min(196px, $(env.vw))
+    max-width: min(320px, $(env.vw))
+    min-height: 0px
     padding: $(space.xs)
     gap: $(space.xs) / 2
     radius: $(radius.md)
     overscroll-behavior: "contain"
+    @transition(opacity, 120.0ms, "ease-out")
+    @transition(scale-x, 120.0ms, "ease-out")
+    @transition(scale-y, 120.0ms, "ease-out")
 }
-style (.app-menu-panel[data-side="top"]) {
-    origin-y: 1
+style (.app-menu-panel[data-instant="group"]) {
+    @transition(opacity, 0.0ms, "linear")
+    @transition(scale-x, 0.0ms, "linear")
+    @transition(scale-y, 0.0ms, "linear")
 }
 style (.app-menu-separator) {
     height: 1px
@@ -54,16 +62,33 @@ style (.app-menu-option) {
     justify-content: "space-between"
     flex-shrink: 0
     gap: $(space.md)
-    radius: $(radius.sm)
+    radius: $(radius.xs)
     cursor: "pointer"
     @cue(click, "@fret-ui/app/cues/menu-select", haptic: "light")
-    @transition(bg, 80.0ms, "ease")
+    @transition(bg, 80.0ms, "ease-out")
 }
 style (.app-menu-option.selected) {
     bg: $(accent.subtle)
 }
 style (.app-menu-option:hover) {
     bg: $(surface.hover)
+}
+style (.app-menu-option:open:not(:disabled)) {
+    bg: $(accent.subtle)
+}
+style (.app-menu-option.destructive:hover:not(:disabled)) {
+    bg: $(status.danger-tint)
+}
+style (.app-menu-option.destructive:active:not(:disabled)) {
+    bg: mix($(status.danger-tint), $(status.danger), 0.15)
+}
+style (.app-menu-option:hover:not(:disabled):not(:focus-visible)) {
+    inset-shadow-color: $(border.strong)
+    inset-shadow-spread: $(env.high-contrast) == true ? 1px : 0px
+}
+style (.app-menu-option:active:not(:disabled):not(:focus-visible)) {
+    inset-shadow-color: $(border.strong)
+    inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
 }
 style (.app-menu-option:active) {
     bg: $(surface.pressed)
@@ -86,6 +111,9 @@ style (.app-menu-label) {
     text-overflow: "ellipsis"
     wrap: false
 }
+style (.app-menu-label.destructive) {
+    color: $(status.danger)
+}
 style (.app-menu-label:disabled) {
     color: $(text.disabled)
 }
@@ -99,12 +127,33 @@ style (.app-menu-chevron) {
 style (.app-menu-chevron:disabled) {
     color: $(text.disabled)
 }
+style (.app-menu-caption) {
+    flex-grow: 1
+    min-width: 0px
+    align-items: "center"
+    gap: $(space.xs)
+    pointer-filter: "ignore-tree"
+}
+style (.app-menu-icon) {
+    width: 14px
+    height: 14px
+    flex-shrink: 0
+    color: $(text.secondary)
+}
+style (.app-menu-icon:disabled) {
+    color: $(text.disabled)
+}
 style (.app-menu-accessory) {
+    min-width: 0px
     align-items: "center"
     gap: $(space.xs)
     pointer-filter: "ignore-tree"
 }
 style (.app-menu-shortcut) {
+    min-width: 0px
+    text-overflow: "ellipsis"
+    text-direction: "ltr"
+    font-variant-numeric: "tabular"
     color: $(text.secondary)
     font-family: $(font.mono)
     font-features: "liga=0, calt=0"
@@ -136,10 +185,20 @@ template AppMenuCaption {
     param marked: Bool = false
     param submenu: Bool = false
     param radio: Bool = false
-    text &menu_option_label {
-        class: "app-menu-label"
-        value: item.label
-        pointer-filter: "ignore-tree"
+    box &menu_caption {
+        class: "app-menu-caption"
+        if (item.icon != null && item.icon != "") {
+            icon @part(icon) {
+                class: "app-menu-icon"
+                path: item.icon
+                stroke-width: 1.5
+            }
+        }
+        text &menu_option_label @class(destructive, item.variant == "destructive") {
+            class: "app-menu-label"
+            value: item.label
+            pointer-filter: "ignore-tree"
+        }
     }
     box &menu_accessory @part(accessory) {
         class: "app-menu-accessory"
@@ -160,6 +219,7 @@ template AppMenuCaption {
             icon &menu_mark @part(indicator) {
                 path: "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10"
                 class: "app-menu-check"
+                stroke-width: 0
             }
         } else {
             icon &menu_mark @part(indicator) @class(marked, marked) {
@@ -173,7 +233,7 @@ template AppMenuCaption {
 template AppMenuCheck {
     param item: Value
     event select(RowKey)
-    menu_item_checkbox &menu_check @part(entry) {
+    menu_item_checkbox &menu_check @part(entry) @class(destructive, item.variant == "destructive") {
         key: "menu_check"
         class: "app-menu-option"
         item-key: item.id
@@ -188,7 +248,7 @@ template AppMenuCheck {
 template AppMenuRadio {
     param item: Value
     event select(RowKey)
-    menu_item_radio &menu_radio @part(entry) {
+    menu_item_radio &menu_radio @part(entry) @class(destructive, item.variant == "destructive") {
         class: "app-menu-option"
         item-key: item.id
         aria-label: item.label
@@ -209,6 +269,13 @@ template AppMenuItem {
             key: "menu_separator"
             class: "app-menu-separator"
             role: "separator"
+            aria-orientation: "horizontal"
+        }
+    } else if (item.kind == "heading") {
+        text &menu_heading {
+            class: "app-menu-title"
+            value: item.label
+            flex-shrink: 0
         }
     } else if (item.kind == "radio") {
         AppMenuRadio &menu_radio_entry(item: item) {
@@ -219,7 +286,7 @@ template AppMenuItem {
             on select(key) => emit self::select(key)
         }
     } else {
-        menu_item &menu_option @part(entry) @class(selected, item.id == selected) {
+        menu_item &menu_option @part(entry) @class(selected, item.id == selected) @class(destructive, item.variant == "destructive") {
             key: "menu_option"
             class: "app-menu-option"
             item-key: item.id
@@ -235,8 +302,10 @@ template AppSubmenuFrame {
     param item: Value
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     menu &menu_submenu_entry @part(entry) ...root {
+        flex-direction: "column"
+        flex-shrink: 0
         disabled: item.disabled == true
-        box &menu_submenu @part(trigger) {
+        box &menu_submenu @part(trigger) @class(destructive, item.variant == "destructive") {
             key: "menu_submenu"
             class: "app-menu-option"
             aria-label: item.label
@@ -247,16 +316,18 @@ template AppSubmenuFrame {
         }
         scroll_view &menu_submenu_panel @part(content) {
             key: "menu_submenu_panel"
-            class: "app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored"
+            class: "app-menu-panel app-overlay-surface app-overlay-motion"
             scroll-axis: "vertical"
             overscroll-behavior: "contain"
             focusable: false
+            min-height: 0px
             max-height: max(1, $(env.vh) - 2 * $(space.sm))
             aria-label: item.label
             slot items
         }
     }
 }
+// The DSL expands an acyclic template graph. Slot composition supports deeper custom menus.
 template AppMenuLeaves {
     param items: List<Value>?
     param selected: RowKey?
@@ -268,10 +339,30 @@ template AppMenuLeaves {
                 item-key: child.id
                 aria-label: child.label
                 disabled: true
-                AppMenuCaption(item: child)
+                AppMenuCaption(item: child, submenu: true)
             }
         } else {
-            AppMenuItem &submenu_option(item: child, selected: selected) {
+            AppMenuItem(item: child, selected: selected) {
+                on select(key) => emit self::select(key)
+            }
+        }
+    }
+}
+template AppMenuNestedItems {
+    param items: List<Value>?
+    param selected: RowKey?
+    event select(RowKey)
+    for child in (items) key (child.id) {
+        if (len(child.items) > 0) {
+            AppSubmenuFrame(item: child) {
+                slot items {
+                    AppMenuLeaves(items: child.items, selected: selected) {
+                        on select(key) => emit self::select(key)
+                    }
+                }
+            }
+        } else {
+            AppMenuItem(item: child, selected: selected) {
                 on select(key) => emit self::select(key)
             }
         }
@@ -292,21 +383,15 @@ export template Submenu {
             slot items {
                 for child in (item.items) key (child.id) {
                     if (len(child.items) > 0) {
-                        AppSubmenuFrame &submenu(item: child) {
+                        AppSubmenuFrame(item: child) {
                             slot items {
-                                AppMenuLeaves(
-                                    items: child.items,
-                                    selected: selected,
-                                ) {
+                                AppMenuNestedItems(items: child.items, selected: selected) {
                                     on select(key) => emit self::select(key)
                                 }
                             }
                         }
                     } else {
-                        AppMenuItem &submenu_option(
-                            item: child,
-                            selected: selected,
-                        ) {
+                        AppMenuItem(item: child, selected: selected) {
                             on select(key) => emit self::select(key)
                         }
                     }
@@ -338,6 +423,7 @@ template AppMenuItems {
 export template Menu {
     param items: List<MenuItem>? = null
     param selected: RowKey? = null
+    param inout open: Bool? = null
     param part: "root" | "entry" = "root"
     param title: String = ""
     param trigger_label: String = "Open menu"
@@ -346,6 +432,7 @@ export template Menu {
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     menu &menu @part(name: part) ...root {
         class: "app-menu"
+        open <=>? open
         box &menu_trigger @part(trigger) {
             key: "menu_trigger"
             class: "app-button app-button-text app-menu-trigger app-button-variant-outline"
@@ -363,9 +450,13 @@ export template Menu {
                 }
             }
         }
-        box &menu_panel @part(content) {
+        scroll_view &menu_panel @part(content) {
+            scroll-axis: "vertical"
+            focusable: false
+            min-height: 0px
+            max-height: max(1, $(env.vh) - 2 * $(space.sm))
             overscroll-behavior: "contain"
-            class: "app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored"
+            class: "app-menu-panel app-overlay-surface app-overlay-motion"
             aria-label: title == "" ? trigger_label : title
             on dismiss => emit self::dismiss()
             if (title != "") {
@@ -407,9 +498,13 @@ export template ContextMenu {
         on context-menu => {
             set context_open = true
         }
-        box &context_menu_panel @part(content) {
+        scroll_view &context_menu_panel @part(content) {
+            scroll-axis: "vertical"
+            focusable: false
+            min-height: 0px
+            max-height: max(1, $(env.vh) - 2 * $(space.sm))
             overscroll-behavior: "contain"
-            class: "app-menu-panel app-overlay-surface app-overlay-motion app-overlay-motion-anchored"
+            class: "app-menu-panel app-overlay-surface app-overlay-motion"
             aria-label: label
             on dismiss => emit self::dismiss()
             slot items {

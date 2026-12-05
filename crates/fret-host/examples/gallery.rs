@@ -83,15 +83,6 @@ const STORY_CHROME: &str = r#"
 import "gallery_chrome.fret"
 import "@fret-ui/app/components/toast.fret" as app
 import "@fret-ui/stories/app/_command_palette.fret" as commands
-theme showcase_dark {
-    import "@fret-ui/app/themes/dark.fret" as app_theme
-}
-theme showcase_light {
-    import "@fret-ui/app/themes/light.fret" as app_theme
-}
-theme showcase_high_contrast {
-    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
-}
 style (.story-shell) {
     width: 100vw
     height: 100vh
@@ -1319,10 +1310,27 @@ fn mount_story(
     } else {
         format!(r#"scroll_view &story_scroll {{ class: "story-scroll"; {STORY_ENTRY}() }}"#)
     };
+    let theme_pkg = if story.uri.as_str().contains("/studio/") {
+        "@fret-ui/studio"
+    } else {
+        "@fret-ui/app"
+    };
     let shell = format!(
         r#"@fret(1)
 import {:?}
 {STORY_CHROME}
+theme showcase_dark {{
+    import "@fret-ui/app/themes/dark.fret" as app_theme
+    import "{theme_pkg}/themes/dark.fret"
+}}
+theme showcase_light {{
+    import "@fret-ui/app/themes/light.fret" as app_theme
+    import "{theme_pkg}/themes/light.fret"
+}}
+theme showcase_high_contrast {{
+    import "@fret-ui/app/themes/high-contrast.fret" as app_theme
+    import "{theme_pkg}/themes/high-contrast.fret"
+}}
 template Showcase {{
     box &story_shell {{
         class: "story-shell"
