@@ -147,9 +147,6 @@ fn path(entry: &BlueprintEntry) -> Option<Vec<&str>> {
 
 fn shadows(owner: &BlueprintNode, name: &str) -> bool {
     match owner.tag.as_str() {
-        "for" | "virtual-for" => ["item", "@index"]
-            .into_iter()
-            .any(|key| text(owner.prop(key)) == Some(name)),
         "slot" => owner.entries.iter().any(|entry| {
             entry.name.as_deref().is_some_and(|key| {
                 key == name || key.starts_with("@slot-import:") && entry.as_str() == Some(name)
@@ -176,16 +173,37 @@ fn local_declaration<'a>(owner: &'a BlueprintNode, name: &str) -> Option<&'a Blu
         })
 }
 
-fn declared_value<'a>(owners: &[&'a BlueprintNode], name: &str) -> Option<&'a BlueprintNode> {
-    for owner in owners.iter().rev() {
+enum Binding<'a> {
+    Declaration(&'a BlueprintNode),
+    LoopItem(usize, &'a BlueprintNode),
+    LoopIndex,
+}
+
+fn binding<'a>(owners: &[&'a BlueprintNode], name: &str) -> Option<Binding<'a>> {
+    for (index, owner) in owners.iter().enumerate().rev() {
+        if matches!(owner.tag.as_str(), "for" | "virtual-for") {
+            if text(owner.prop("@index")) == Some(name) {
+                return Some(Binding::LoopIndex);
+            }
+            if text(owner.prop("item")) == Some(name) {
+                return Some(Binding::LoopItem(index, owner));
+            }
+        }
         if shadows(owner, name) {
             return None;
         }
         if let Some(node) = local_declaration(owner, name) {
-            return Some(node);
+            return Some(Binding::Declaration(node));
         }
     }
     None
+}
+
+fn declared_value<'a>(owners: &[&'a BlueprintNode], name: &str) -> Option<&'a BlueprintNode> {
+    match binding(owners, name)? {
+        Binding::Declaration(node) => Some(node),
+        _ => None,
+    }
 }
 
 fn numeric_key<'a>(
@@ -235,6 +253,11 @@ fn key_can_be_numeric(
         return true;
     }
     let Some(path) = path(key) else { return false };
+    if let [name] = path.as_slice()
+        && matches!(binding(owners, name), Some(Binding::LoopIndex))
+    {
+        return true;
+    }
     if let Some(types) = types {
         return value_type(types, owners, &path).is_some_and(|ty| {
             matches!(
@@ -250,31 +273,20 @@ fn key_can_be_numeric(
 
 fn value_type(graph: &TypeGraph, owners: &[&BlueprintNode], path: &[&str]) -> Option<TypeId> {
     let (name, fields) = path.split_first()?;
-    let mut ty = None;
-    for (index, owner) in owners.iter().enumerate().rev() {
-        if matches!(owner.tag.as_str(), "for" | "virtual-for")
-            && text(owner.prop("item")) == Some(name)
-        {
-            ty = if owner.tag == "virtual-for" {
-                graph.declaration_type(owner.span)
-            } else {
-                let list = value_type(graph, &owners[..index], &self::path(owner.prop("in")?)?)?;
-                match non_nullable(graph, list)? {
-                    Type::List(item) => Some(*item),
-                    _ => None,
-                }
+    let mut ty = match binding(owners, name)? {
+        Binding::Declaration(node) => graph.declaration_type(node.span)?,
+        Binding::LoopItem(_, owner) if owner.tag == "virtual-for" => {
+            graph.declaration_type(owner.span)?
+        }
+        Binding::LoopItem(index, owner) => {
+            let list = value_type(graph, &owners[..index], &self::path(owner.prop("in")?)?)?;
+            let Type::List(item) = non_nullable(graph, list)? else {
+                return None;
             };
-            break;
+            *item
         }
-        if shadows(owner, name) {
-            return None;
-        }
-        if let Some(node) = local_declaration(owner, name) {
-            ty = graph.declaration_type(node.span);
-            break;
-        }
-    }
-    let mut ty = ty?;
+        Binding::LoopIndex => return None,
+    };
     for &field in fields {
         ty = match non_nullable(graph, ty)? {
             Type::Map(value) => *value,

@@ -1,5 +1,7 @@
 mod cascade;
 mod keyed;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashSet;
 
@@ -94,7 +96,11 @@ pub(crate) fn skin_contracts(
                 && local.definite_property("aria-orientation").is_some()
                 && explicit_interaction(control, &local))
         {
-            lint.resize_cursor(control, &local);
+            lint.resize_cursor(
+                control,
+                &local,
+                text(local.definite_property("aria-orientation")),
+            );
         }
         lint.multiline_enter(control);
         let Some(spec) = tags.iter().find(|spec| spec.tag == control.tag) else {
@@ -190,9 +196,14 @@ pub(crate) fn skin_contracts(
                 lint.icon_name(part, &local, &index);
             }
             if projection.role == Role::Splitter {
-                lint.resize_cursor(part, &local);
+                let orientation = index.for_node(control);
+                lint.resize_cursor(
+                    part,
+                    &local,
+                    text(orientation.definite_property("orientation")),
+                );
             }
-            if supplies_numeric_range(&control.tag)
+            if supplies_numeric_actions(&control.tag)
                 && matches!(
                     projection.role,
                     Role::Slider | Role::SpinButton | Role::Splitter
@@ -296,7 +307,7 @@ pub(crate) fn skin_contracts(
     }
     for node in descendants(&blueprint.declarations) {
         let local = index.for_node(node);
-        if !supplies_numeric_range(&node.tag) && !numeric_parts.contains(&node.span) {
+        if !supplies_numeric_actions(&node.tag) && !numeric_parts.contains(&node.span) {
             lint.numeric_range(node, &local);
         }
         if local
@@ -305,7 +316,7 @@ pub(crate) fn skin_contracts(
             == Some("alert")
             || has_part(node, "error")
         {
-            lint.alert_text(node, node, &index);
+            lint.alert_text(node, node, &index, &mut HashSet::new());
         }
     }
     for hit in keyed::narrowed_bindings(blueprint, tags, types) {
@@ -590,13 +601,13 @@ impl<'a> SkinLint<'a> {
         let mut item = self.warning(
             collision.later.span,
             "W112_SAME_TIER_STATE_OVERRIDE",
-            format!("this same-tier rule can override `:{}` paint (`{properties}`)", collision.state),
+            format!("this same-tier rule can override `{}` paint (`{properties}`)", collision.state),
             "guard the generic rule against the protected state, or put the higher-priority or combined state last",
         );
         item.related_spans = vec![
             self.related(
                 collision.earlier.span,
-                format!("The intended `:{}` paint is declared here", collision.state),
+                format!("The intended `{}` paint is declared here", collision.state),
             ),
             self.related(collision.later.span, "This rule wins by source order"),
         ];
@@ -611,7 +622,7 @@ impl<'a> SkinLint<'a> {
     ) {
         if not_rendered(node)
             || may_have_name(styles)
-            || icon_only(self.blueprint, index, &node.children, 0) != Some(true)
+            || icon_only(self.blueprint, index, &node.children, false, 0) != Some(true)
         {
             return;
         }
@@ -623,23 +634,44 @@ impl<'a> SkinLint<'a> {
         ));
     }
 
-    fn resize_cursor(&mut self, handle: &BlueprintNode, styles: &NodeStyles<'_, '_>) {
+    fn resize_cursor(
+        &mut self,
+        handle: &BlueprintNode,
+        styles: &NodeStyles<'_, '_>,
+        orientation: Option<&str>,
+    ) {
+        let (cursors, hint): (&[&str], _) = match orientation {
+            Some("horizontal") => (
+                &["ew-resize", "col-resize"],
+                "set `cursor: \"ew-resize\"` or `\"col-resize\"` for horizontal resizing",
+            ),
+            Some("vertical") => (
+                &["ns-resize", "row-resize"],
+                "set `cursor: \"ns-resize\"` or `\"row-resize\"` for vertical resizing",
+            ),
+            _ => (
+                &["ew-resize", "col-resize", "ns-resize", "row-resize"],
+                "set a directional resize cursor (ew-resize or ns-resize) on the handle",
+            ),
+        };
+        let fits_axis = |entry: &BlueprintEntry| match &entry.value {
+            PropExpr::Literal(value) => value
+                .as_str()
+                .is_some_and(|cursor| cursors.contains(&cursor)),
+            _ => true,
+        };
         if not_rendered(handle)
-            || styles.could_supply("cursor", |entry| match &entry.value {
-                PropExpr::Literal(value) => matches!(
-                    value.as_str(),
-                    Some("col-resize" | "row-resize" | "ew-resize" | "ns-resize")
-                ),
-                _ => true,
-            })
+            || styles
+                .definite_property("cursor")
+                .map_or_else(|| styles.could_supply("cursor", fits_axis), fits_axis)
         {
             return;
         }
         self.warn_once(self.warning(
             handle.span,
             "W114_SPLITTER_MISSING_RESIZE_CURSOR",
-            "this splitter handle does not declare a resize cursor",
-            "set a directional resize cursor (ew-resize or ns-resize) on the handle",
+            "this splitter handle lacks a resize cursor that matches its axis",
+            hint,
         ));
     }
 
@@ -656,21 +688,26 @@ impl<'a> SkinLint<'a> {
         {
             return;
         }
+        let primary_enter = literal_bool(node.prop("primary-enter-submit"), true);
+        let commits_on_enter = enter_commit(node);
         if let Some(handler) = node
             .children
             .iter()
             .find(|child| child.tag == "on" && text(child.arg(0)) == Some("submit"))
-            && !has_submit_shortcut(self.blueprint, handler)
+            && !has_submit_shortcut(self.blueprint, handler, primary_enter)
         {
+            let message = if primary_enter && commits_on_enter.is_some() {
+                "this multiline editor consumes Primary+Enter to commit its draft, so that chord is not a keymap submit route"
+            } else {
+                "plain Enter inserts a newline in this multiline editor and does not dispatch `submit`"
+            };
             self.warn(
                 handler.span,
                 "W115_MULTILINE_ENTER_COMMIT_UNREACHABLE",
-                "plain Enter inserts a newline in this multiline editor and does not dispatch `submit`",
-                "bind a text-input-enabled shortcut to the same action, or provide a separate submit button",
+                message,
+                "bind a text-input-enabled shortcut the editor does not consume, or provide a separate submit button",
             );
-        } else if !literal_bool(node.prop("primary-enter-submit"), true)
-            && let Some(entry) = enter_commit(node)
-        {
+        } else if !primary_enter && let Some(entry) = commits_on_enter {
             self.warn(
                 entry.span,
                 "W115_MULTILINE_ENTER_COMMIT_UNREACHABLE",
@@ -705,7 +742,15 @@ impl<'a> SkinLint<'a> {
     }
 
     fn closed_motion(&mut self, part: &BlueprintNode, styles: &NodeStyles<'_, '_>, overlay: bool) {
-        let rules: Vec<_> = styles.matching_rules().collect();
+        let rules: Vec<_> = styles
+            .matching_rules()
+            .flat_map(|(rule, selector)| {
+                selector
+                    .presence_poses()
+                    .filter(|pose| pose.could_match_on(part))
+                    .map(move |pose| (rule, pose))
+            })
+            .collect();
         for (rule, selector) in &rules {
             let phase = if selector.state("ending") {
                 ":ending"
@@ -762,6 +807,7 @@ impl<'a> SkinLint<'a> {
         alert: &'a BlueprintNode,
         node: &'a BlueprintNode,
         index: &StyleIndex<'a>,
+        visited: &mut HashSet<SourceSpan>,
     ) {
         if not_rendered(node) {
             return;
@@ -807,9 +853,15 @@ impl<'a> SkinLint<'a> {
                 self.warn_once(item);
             }
         }
+        if node.tag == "use"
+            && let Some(target) = template_call(self.blueprint, node)
+            && visited.insert(target.span)
+        {
+            self.alert_text(alert, target, index, visited);
+        }
         for child in &node.children {
-            if !matches!(child.tag.as_str(), "style" | "on" | "use") {
-                self.alert_text(alert, child, index);
+            if !matches!(child.tag.as_str(), "style" | "on") {
+                self.alert_text(alert, child, index, visited);
             }
         }
     }
@@ -824,25 +876,23 @@ impl<'a> SkinLint<'a> {
         if not_rendered(node) {
             return;
         }
-        let missing: Vec<_> = ["aria-valuemin", "aria-valuemax", "aria-valuenow"]
-            .into_iter()
-            .filter(|name| {
-                !styles.could_supply(name, |entry| match &entry.value {
-                    PropExpr::Literal(UiValue::F64(value)) => value.is_finite(),
-                    PropExpr::Literal(UiValue::I64(_) | UiValue::U64(_)) => true,
-                    PropExpr::Literal(_) => false,
-                    _ => true,
-                })
-            })
-            .collect();
-        if !missing.is_empty() {
-            self.warn(
-                role.span,
-                "W119_NUMERIC_ACTIONS_WITHOUT_RANGE",
-                format!("custom `{}` does not expose {}", role.as_str().unwrap_or_default(), missing.join(", ")),
-                    "use a slider or drag_number controller to declare the range and project its current value",
-            );
-        }
+        let exposes_value = styles.could_supply("aria-valuenow", |entry| match entry.value {
+            PropExpr::Literal(ref value) => {
+                value.as_f64().is_some_and(f64::is_finite) || value.as_i64().is_some()
+            }
+            _ => true,
+        });
+        let missing = if exposes_value {
+            "exposes a numeric value but has no adjustable actions"
+        } else {
+            "does not expose a numeric range and current value (`aria-valuenow`)"
+        };
+        self.warn(
+            role.span,
+            "W119_NUMERIC_ACTIONS_WITHOUT_RANGE",
+            format!("custom `{}` {missing}", role.as_str().unwrap_or_default()),
+            "use a slider or drag_number controller to project numeric values and adjustable actions",
+        );
     }
 
     fn node(&mut self, node: &'a BlueprintNode) {
@@ -1251,6 +1301,7 @@ fn icon_only<'a>(
     blueprint: &'a UiBlueprint,
     styles: &StyleIndex<'a>,
     children: &'a [BlueprintNode],
+    hidden: bool,
     depth: usize,
 ) -> Option<bool> {
     if depth == 32 {
@@ -1261,18 +1312,20 @@ fn icon_only<'a>(
         if literal_bool(node.prop("when"), false) || text(node.prop("display")) == Some("none") {
             continue;
         }
+        let local = styles.for_node(node);
+        let hidden = hidden || literal_bool(local.definite_property("aria-hidden"), true);
         has_icon |= match node.tag.as_str() {
             "icon" => true,
             "style" | "on" | "let" | "tokens" | "param" | "state" | "computed" | "event"
             | "@root" => false,
             "if" | "else-if" if literal_bool(node.arg(0), false) => false,
             "if" | "else-if" | "else" | "for" | "match" | "match-arm" => {
-                icon_only(blueprint, styles, &node.children, depth + 1)?
+                icon_only(blueprint, styles, &node.children, hidden, depth + 1)?
             }
-            "box" if !may_have_name(&styles.for_node(node)) => {
-                icon_only(blueprint, styles, &node.children, depth + 1)?
+            "box" if !may_have_name(&local) => {
+                icon_only(blueprint, styles, &node.children, hidden, depth + 1)?
             }
-            "text" | "rich_text" | "rich-text" if !may_have_name(&styles.for_node(node)) => false,
+            "text" | "rich_text" | "rich-text" if !may_have_name(&local) => false,
             "use"
                 if node
                     .children
@@ -1280,8 +1333,9 @@ fn icon_only<'a>(
                     .all(|child| matches!(child.tag.as_str(), "style" | "on")) =>
             {
                 let template = template_call(blueprint, node)?;
-                icon_only(blueprint, styles, &template.children, depth + 1)?
+                icon_only(blueprint, styles, &template.children, hidden, depth + 1)?
             }
+            _ if hidden => icon_only(blueprint, styles, &node.children, hidden, depth + 1)?,
             _ => return None,
         };
     }
@@ -1306,7 +1360,11 @@ fn enter_commit(node: &BlueprintNode) -> Option<&BlueprintEntry> {
     }
 }
 
-fn has_submit_shortcut(blueprint: &UiBlueprint, handler: &BlueprintNode) -> bool {
+fn has_submit_shortcut(
+    blueprint: &UiBlueprint,
+    handler: &BlueprintNode,
+    primary_enter: bool,
+) -> bool {
     let [emit] = handler.children.as_slice() else {
         return false;
     };
@@ -1328,21 +1386,32 @@ fn has_submit_shortcut(blueprint: &UiBlueprint, handler: &BlueprintNode) -> bool
                 && binding.prop("context").is_none()
                 && text(binding.arg(0))
                     .and_then(|chord| chord.split_whitespace().next())
-                    .is_some_and(|stroke| {
-                        !matches!(
-                            stroke.to_ascii_lowercase().as_str(),
-                            "enter"
-                                | "return"
-                                | "numpadenter"
-                                | "shift+enter"
-                                | "shift+return"
-                                | "shift+numpadenter"
-                        )
-                    })
+                    .is_some_and(|stroke| !consumed_enter_shortcut(stroke, primary_enter))
         })
 }
 
-fn supplies_numeric_range(tag: &str) -> bool {
+fn consumed_enter_shortcut(stroke: &str, primary_enter: bool) -> bool {
+    let stroke = stroke.to_ascii_lowercase();
+    let mut parts = stroke.rsplit('+');
+    if !matches!(parts.next(), Some("enter" | "return" | "numpadenter")) {
+        return false;
+    }
+    let mut has_primary = false;
+    for part in parts {
+        match part {
+            "shift" => {}
+            "primary" | "ctrl" | "control" | "meta" | "cmd" | "command" | "super"
+                if !has_primary =>
+            {
+                has_primary = true;
+            }
+            _ => return false,
+        }
+    }
+    !has_primary || primary_enter
+}
+
+fn supplies_numeric_actions(tag: &str) -> bool {
     matches!(
         tag,
         "slider" | "number_field" | "drag_number" | "split_pane" | "scroll_bar"

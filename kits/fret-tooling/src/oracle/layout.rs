@@ -1,5 +1,5 @@
 use fret_core::{
-    NodeId, NodeKind, NodeStyle, UiTree,
+    NodeId, NodeKind, NodeStyle, PointerFilter, UiTree,
     layout::{AvailableSpace, Direction, Display, LayoutDirection, Length, ViewportMetrics},
     semantics::{SemanticsFlags, SemanticsRole},
     text::{TextBoxTrim, TextContent, TextLayoutCache, TextOverflow, TextStyle},
@@ -130,10 +130,20 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
     } else {
         ViewportMetrics::new([0.0; 2]).root_font_size
     };
+    let surface_clip = (text_scale == 2.0)
+        .then(|| tree.bounds(root))
+        .flatten()
+        .filter(|rect| valid_rect(*rect))
+        .map(|bounds| Clip {
+            node: root,
+            bounds,
+            axes: [true; 2],
+            intentional: [false; 2],
+        });
     let visit = |node, position| Visit {
         node,
         position,
-        clip_depth: 0,
+        clip_depth: usize::from(surface_clip.is_some()),
         intentional_zero: [false; 2],
         direction: tree.root_direction(),
         alert: false,
@@ -146,7 +156,7 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
         .collect();
     pending.reverse();
     pending.push(visit(root, LayoutPosition::Root));
-    let mut clips = Vec::new();
+    let mut clips: Vec<_> = surface_clip.into_iter().collect();
     let mut result = LayoutInspection::default();
     let (mut scalable, mut fixed) = (0, 0);
     while let Some(Visit {
@@ -203,9 +213,25 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                 let collapsed = [local.width <= 0.0, local.height <= 0.0];
                 let dimensions = [style.width, style.height];
                 let tag = source.and_then(|source| source.mount.tag(node));
+                let kind = tree.kind(node);
+                let empty_label = matches!(kind.and_then(NodeKind::text_content),
+                    Some(TextContent::Plain(value)) if value.trim().is_empty())
+                    && tree.text_edit(node).is_none();
+                // A decorative host projection can have no extent, such as
+                // the guide slot on a depth-zero outliner row.
+                let passive_host_slot_wrapper = style.pointer_filter == PointerFilter::IgnoreTree
+                    && style.background.a == 0.0
+                    && tree.children(node).iter().all(|&child| {
+                        source.is_some_and(|source| source.mount.tag(child) == Some("host_slot"))
+                    });
                 let expects_size = policy == LayoutPolicy::AllBoxes
-                    || !matches!(tree.kind(node), Some(NodeKind::Box))
-                    || tag.is_some_and(|tag| tag != "host_slot" && !tree.children(node).is_empty());
+                    || !empty_label
+                        && (!matches!(kind, Some(NodeKind::Box))
+                            || tag.is_some_and(|tag| {
+                                tag != "host_slot"
+                                    && !tree.children(node).is_empty()
+                                    && !passive_host_slot_wrapper
+                            }));
                 for (axis, kind) in [LayoutIssueKind::ZeroWidth, LayoutIssueKind::ZeroHeight]
                     .into_iter()
                     .enumerate()
@@ -217,7 +243,9 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                     }
                 }
                 if !collapsed.contains(&true) {
-                    if let Some(clip) = clipping_ancestor(rect, &clips) {
+                    if let Some(clip) =
+                        clipping_ancestor(rect, &clips).filter(|clip| clip.node != node)
+                    {
                         issue(
                             LayoutIssueKind::ChildOverflow {
                                 container: clip.node,
@@ -266,7 +294,13 @@ pub fn inspect_layout(input: LayoutInput<'_>) -> LayoutInspection {
                             content,
                             text_style,
                             overflow.as_ref(),
-                            (role, alert, direction),
+                            (
+                                role,
+                                alert
+                                    || text_scale == 2.0
+                                        && matches!(text_style.font_size, Length::Rem(size) if size > 0.0),
+                                direction,
+                            ),
                             (root_font_size, scale_factor),
                         ) {
                             issue(LayoutIssueKind::TextTruncation, measurements);
@@ -387,8 +421,27 @@ fn layout_issue(
             OracleStatus::Measured,
         ),
     };
-    let mut finding =
-        OracleFinding::new(rule, OracleVerdict::Fail, status, message, measurements).at(tree, node);
+    let exiting = matches!(kind, ChildOverflow { container }
+        if tree.is_exiting_subtree(node) || tree.is_exiting_subtree(container));
+    let mut finding = OracleFinding::new(
+        rule,
+        if exiting {
+            OracleVerdict::NeedsReview
+        } else {
+            OracleVerdict::Fail
+        },
+        status,
+        if exiting {
+            "Clipping on an unsettled exiting branch is not a settled layout result"
+        } else {
+            message
+        },
+        measurements,
+    )
+    .at(tree, node);
+    if exiting {
+        finding.coverage_limit = Some(CoverageLimit::UnsettledMotion);
+    }
     if let Some(source) = source {
         finding
             .related_spans
@@ -529,14 +582,14 @@ fn text_loss(
     content: TextContent<'_>,
     style: &TextStyle,
     overflow: Option<&UiValue>,
-    (role, alert, direction): (Option<SemanticsRole>, bool, Direction),
+    (role, requires_full_text, direction): (Option<SemanticsRole>, bool, Direction),
     (root_font_size, scale): (f32, f32),
 ) -> Option<Measurements> {
     let edit = tree.text_edit(node);
     if edit.is_some_and(|edit| edit.config().is_some() || edit.is_editing()) {
         return None;
     }
-    if !alert
+    if !requires_full_text
         && (style.text_overflow != TextOverflow::Clip
             || overflow.and_then(UiValue::as_str) == Some("clip"))
     {

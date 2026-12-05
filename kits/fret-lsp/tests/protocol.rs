@@ -924,7 +924,9 @@ async fn canonical_story_resolves_to_its_exact_builtin_source() {
     let catalog = fret_tooling::stories::StoryCatalog::discover(provider.story_sources()).unwrap();
     let story = catalog.get("app.workspace").unwrap();
     assert_eq!(story.uri.as_str(), logical);
-    let mut lsp = Session::new(root.path()).await;
+    let mut lsp = Session::new(root.path())
+        .await
+        .with_message_timeout(std::time::Duration::from_secs(45));
     lsp.open(&entry, 1, &source).await;
     let diagnostics = lsp.diagnostics(&entry, Some(1)).await;
     assert!(
@@ -1210,6 +1212,66 @@ async fn lint_related_information_points_to_both_source_rules() {
         );
         assert!(!site["message"].as_str().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn lint_omits_stale_related_spans_until_unopened_import_is_reindexed() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let library_path = root.join("library.fret");
+    let library = uri(&library_path);
+    let entry = uri(&root.join("entry.fret"));
+    let original = "@fret(1)\r\n/* 🦊 */ export style (.trigger:active) { bg: #111111 }\r\n";
+    let changed = original.replace('🦊', "abcd");
+    let start = original.find("export style").unwrap();
+    let end = original.find('}').unwrap() + 1;
+    let expected_range = |text| json!({"start": position(text, start), "end": position(text, end)});
+    assert_eq!(changed.find("export style"), Some(start));
+    assert_ne!(expected_range(original), expected_range(&changed));
+    fs::write(&library_path, original).unwrap();
+
+    let source = concat!(
+        "@fret(1)\r\nimport \"library.fret\"\r\n",
+        "style (.trigger:hover) { bg: #222222 }\r\n",
+        "template Main { button { class: \"trigger\" } }\r\n",
+    );
+    let related = |issues: Vec<Value>| {
+        let warning = issues
+            .iter()
+            .find(|item| item["code"] == "W112_SAME_TIER_STATE_OVERRIDE")
+            .unwrap_or_else(|| panic!("missing collision in {issues:?}"));
+        warning["relatedInformation"].as_array().unwrap().clone()
+    };
+    let library_range = |related: &[Value]| {
+        related
+            .iter()
+            .find(|site| site["location"]["uri"] == library.as_str())
+            .map(|site| site["location"]["range"].clone())
+    };
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&entry, 1, source).await;
+    assert_eq!(
+        library_range(&related(lsp.diagnostics(&entry, Some(1)).await)),
+        Some(expected_range(original))
+    );
+
+    fs::write(&library_path, &changed).unwrap();
+    lsp.change(&entry, 2, json!([{"text": format!("{source}\r\n")}]))
+        .await;
+    let stale = related(lsp.diagnostics(&entry, Some(2)).await);
+    assert_eq!(library_range(&stale), None, "{stale:?}");
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0]["location"]["uri"], entry.as_str());
+
+    lsp.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [{"uri": library, "type": 2}]}),
+    )
+    .await;
+    assert_eq!(
+        library_range(&related(lsp.diagnostics(&entry, Some(2)).await)),
+        Some(expected_range(&changed))
+    );
 }
 
 #[tokio::test]

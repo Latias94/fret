@@ -737,6 +737,20 @@ pub(crate) fn lsp_location(project: &Project, location: SymbolLocation) -> Optio
     ))
 }
 
+fn versioned_lsp_location(
+    project: &Project,
+    uri: &str,
+    span: ByteSpan,
+    version: &str,
+) -> Option<Location> {
+    let uri = project.files.package_roots().resolve(uri).ok()?;
+    let source = project.index.source(&uri)?;
+    if source.version() != version {
+        return None;
+    }
+    Some(Location::new(project.uri(&uri)?, range(source, span)?))
+}
+
 fn convert_diagnostic(
     project: &Project,
     uri: &AssetUri,
@@ -763,13 +777,11 @@ fn convert_diagnostic(
     let related_information: Vec<_> = primary
         .into_iter()
         .chain(issue.related_spans.iter().filter_map(|related| {
-            let uri = project.files.package_roots().resolve(&related.uri).ok()?;
-            let location = lsp_location(
+            let location = versioned_lsp_location(
                 project,
-                SymbolLocation {
-                    uri,
-                    span: related.span,
-                },
+                &related.uri,
+                related.span,
+                issue.related_span_version(related)?,
             )?;
             Some(DiagnosticRelatedInformation {
                 location,
@@ -777,15 +789,11 @@ fn convert_diagnostic(
             })
         }))
         .chain(report.related.iter().filter_map(|related| {
-            let uri = project.files.package_roots().resolve(&related.uri).ok()?;
-            let source = project.index.source(&uri)?;
-            (source.version() == related.revision).then_some(())?;
-            let location = lsp_location(
+            let location = versioned_lsp_location(
                 project,
-                SymbolLocation {
-                    uri,
-                    span: related.span.bytes,
-                },
+                &related.uri,
+                related.span.bytes,
+                &related.revision,
             )?;
             Some(DiagnosticRelatedInformation {
                 location,
