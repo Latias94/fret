@@ -21,8 +21,8 @@ pub use catalog::{
     load_descriptor_catalog_json, merge_descriptor_catalogs, standard_descriptor_catalog,
 };
 pub use diagnostics::{
-    Diagnostic, Severity, SourceDiagnostic, apply_fixes, check_blueprint, check_error,
-    projection_diagnostics, source_diagnostics,
+    Applicability, Diagnostic, RelatedSpan, Severity, SourceDiagnostic, apply_fixes,
+    check_blueprint, check_error, projection_diagnostics, source_diagnostics,
 };
 pub use docs::{minimal_skin, symbol_docs};
 pub use format::{FormatError, format_edits, format_source};
