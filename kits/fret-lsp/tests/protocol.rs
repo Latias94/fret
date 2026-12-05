@@ -1175,6 +1175,44 @@ async fn workspace_folder_changes_rebase_imports_and_republish_diagnostics() {
 }
 
 #[tokio::test]
+async fn lint_related_information_points_to_both_source_rules() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
+    let library_path = root.join("library.fret");
+    let library_text = "@fret(1)\r\n/* 🦊 */ export style (.trigger:active) { bg: #111111 }\r\n";
+    fs::write(&library_path, library_text).unwrap();
+    let library = uri(&library_path);
+    let entry = uri(&root.join("entry.fret"));
+    let source = concat!(
+        "@fret(1)\r\nimport \"library.fret\"\r\n",
+        "/* 🦊 */ style (.trigger:hover) { bg: #222222 }\r\n",
+        "template Main { button { class: \"trigger\" } }\r\n",
+    );
+    let mut lsp = Session::new(&root).await;
+    lsp.open(&entry, 1, source).await;
+    let issues = lsp.diagnostics(&entry, Some(1)).await;
+    let warning = issues
+        .iter()
+        .find(|item| item["code"] == "W112_SAME_TIER_STATE_OVERRIDE")
+        .unwrap_or_else(|| panic!("missing collision in {issues:?}"));
+    let related = warning["relatedInformation"].as_array().unwrap();
+    assert_eq!(related.len(), 2);
+    for (site, file, text, rule) in [
+        (&related[0], &library, library_text, "export style"),
+        (&related[1], &entry, source, "style (.trigger:hover)"),
+    ] {
+        let start = text.find(rule).unwrap();
+        let end = start + text[start..].find('}').unwrap() + 1;
+        assert_eq!(site["location"]["uri"], file.as_str());
+        assert_eq!(
+            site["location"]["range"],
+            json!({"start": position(text, start), "end": position(text, end)})
+        );
+        assert!(!site["message"].as_str().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn diagnostics_include_the_shared_skin_contract_lints() {
     let directory = tempfile::tempdir().unwrap();
     let uri = uri(&directory.path().join("skin.fret"));

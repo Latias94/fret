@@ -762,6 +762,20 @@ fn convert_diagnostic(
     });
     let related_information: Vec<_> = primary
         .into_iter()
+        .chain(issue.related_spans.iter().filter_map(|related| {
+            let uri = project.files.package_roots().resolve(&related.uri).ok()?;
+            let location = lsp_location(
+                project,
+                SymbolLocation {
+                    uri,
+                    span: related.span,
+                },
+            )?;
+            Some(DiagnosticRelatedInformation {
+                location,
+                message: related.message.clone(),
+            })
+        }))
         .chain(report.related.iter().filter_map(|related| {
             let uri = project.files.package_roots().resolve(&related.uri).ok()?;
             let source = project.index.source(&uri)?;

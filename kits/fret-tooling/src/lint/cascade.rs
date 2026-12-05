@@ -1,0 +1,658 @@
+use fret_data::{
+    BlueprintEntry, BlueprintNode, PropExpr, UiBlueprint, UiValue, schema::canonical_property,
+};
+use fret_syntax::{SyntaxKind as K, SyntaxNode, ast, decode_string_literal};
+
+use super::{has_class, literal_bool, text};
+use crate::semantic::index::{child, key, trimmed};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Match {
+    Never,
+    Possible,
+    Certain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Atom {
+    Tag(String),
+    Handle(String),
+    Class(String),
+    State(String),
+    Attribute(String, Option<String>),
+}
+
+impl Atom {
+    fn implies(&self, other: &Self) -> bool {
+        self == other
+            || matches!((self, other), (Self::Attribute(a, _), Self::Attribute(b, None)) if a == b)
+    }
+
+    fn conflicts(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Tag(a), Self::Tag(b)) | (Self::Handle(a), Self::Handle(b)) => a != b,
+            // Disabling a node cancels its press capture and clears :active.
+            (Self::State(a), Self::State(b)) => matches!(
+                (a.as_str(), b.as_str()),
+                ("active", "disabled") | ("disabled", "active")
+            ),
+            (Self::Attribute(a, Some(one)), Self::Attribute(b, Some(two))) => a == b && one != two,
+            _ => false,
+        }
+    }
+
+    fn matches(&self, node: &BlueprintNode) -> Match {
+        use Match as M;
+        match self {
+            Self::Tag(name) => definite(node.tag == name),
+            Self::Handle(name) => {
+                definite(text(node.prop("@handle").or_else(|| node.prop("id"))) == Some(name))
+            }
+            Self::Class(name) => {
+                let toggle = node.prop(&format!("class:{name}"));
+                if has_class(node, name) || literal_bool(toggle, true) {
+                    M::Certain
+                } else if toggle.is_some_and(|entry| !literal_bool(Some(entry), false))
+                    || node
+                        .prop("class")
+                        .is_some_and(|entry| !matches!(entry.value, PropExpr::Literal(_)))
+                    || node
+                        .entries
+                        .iter()
+                        .any(|entry| entry.name.is_none() && entry.as_str() == Some("...rest"))
+                {
+                    M::Possible
+                } else {
+                    M::Never
+                }
+            }
+            Self::Attribute(name, expected) => {
+                let authored = node
+                    .prop(&format!("@fact:{name}"))
+                    .or_else(|| node.prop(name));
+                match (authored.map(|entry| &entry.value), expected) {
+                    (Some(_), None) => M::Certain,
+                    (Some(PropExpr::Literal(value)), Some(expected)) => {
+                        let result = value.as_str().map_or_else(
+                            || match value {
+                                UiValue::Bool(flag) => Some(flag.to_string()),
+                                UiValue::Null => Some("null".into()),
+                                _ => None,
+                            },
+                            |value| Some(value.to_owned()),
+                        );
+                        match result {
+                            Some(value) if value == *expected => M::Certain,
+                            Some(_) if !name.starts_with("data-") => M::Never,
+                            _ => M::Possible,
+                        }
+                    }
+                    _ => M::Possible,
+                }
+            }
+            Self::State(_) => M::Possible,
+        }
+    }
+}
+
+fn definite(matches: bool) -> Match {
+    if matches {
+        Match::Certain
+    } else {
+        Match::Never
+    }
+}
+
+fn atoms_match(atoms: &[Atom], node: &BlueprintNode) -> Match {
+    atoms
+        .iter()
+        .map(|atom| atom.matches(node))
+        .min()
+        .unwrap_or(Match::Certain)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Selector {
+    endpoint: Option<(String, String)>,
+    positive: Vec<Atom>,
+    excluded: Vec<Vec<Atom>>,
+    unknown: bool,
+    refined: bool,
+}
+
+impl Selector {
+    fn load(head: Option<&str>, style: &BlueprintNode) -> Option<Self> {
+        let mut result = Self::default();
+        if let Some(head) = head {
+            result.add(head)?;
+        }
+        for nested in style
+            .entries
+            .iter()
+            .filter(|entry| entry.name.as_deref() == Some("@predicates"))
+        {
+            result.add(nested.as_str()?)?;
+            result.refined = true;
+        }
+        Some(result)
+    }
+
+    fn add(&mut self, fragment: &str) -> Option<()> {
+        let parse = fret_syntax::parse_selector(fragment);
+        if !parse.is_ok() {
+            return None;
+        }
+        let root = child(&parse.root(), K::Selector)?;
+        let mut atoms = flat_atoms(&root)?;
+        if let Some(part) = child(&root, K::PartTail) {
+            let owner = atoms
+                .iter()
+                .find_map(|atom| match atom {
+                    Atom::Tag(name) => Some(name.clone()),
+                    Atom::Handle(name) => Some(format!("&{name}")),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            self.endpoint = Some((owner, trimmed(&key(&part)?).0.into()));
+            atoms.retain(|atom| !matches!(atom, Atom::Tag(_) | Atom::Handle(_)));
+        }
+        self.positive.extend(atoms);
+        for predicate in root.children().filter(|node| node.kind() == K::PredFn) {
+            let alternatives = || {
+                predicate
+                    .children()
+                    .filter(|node| node.kind() == K::FlatSelector)
+            };
+            match ast::token(&predicate, K::Ident)?.text() {
+                "not" => {
+                    for alternative in alternatives() {
+                        self.excluded.push(flat_atoms(&alternative)?);
+                    }
+                }
+                "is" => {
+                    let mut arms = alternatives();
+                    let first = arms.next()?;
+                    if arms.next().is_none() {
+                        self.positive.extend(flat_atoms(&first)?);
+                    } else {
+                        self.unknown = true;
+                    }
+                }
+                _ => return None,
+            }
+            self.refined = true;
+        }
+        let indexable = self.endpoint.is_some()
+            || self
+                .positive
+                .iter()
+                .any(|atom| matches!(atom, Atom::Tag(_) | Atom::Class(_) | Atom::Handle(_)));
+        self.refined |=
+            !indexable || self.positive.len() + usize::from(self.endpoint.is_some()) > 1;
+        Some(())
+    }
+
+    pub(super) fn state(&self, name: &str) -> bool {
+        self.positive
+            .iter()
+            .any(|atom| matches!(atom, Atom::State(state) if state == name))
+    }
+
+    pub(super) fn data_state(&self, name: &str) -> bool {
+        self.positive.iter().any(|atom| {
+            matches!(atom, Atom::Attribute(key, Some(value)) if key == "data-state" && value == name)
+        })
+    }
+
+    pub(super) fn without_presence(&self) -> Self {
+        let mut result = self.clone();
+        result.positive.retain(|atom| !matches!(atom,
+            Atom::State(state) if matches!(state.as_str(), "starting" | "ending" | "exiting" | "open")
+        ) && !matches!(atom, Atom::Attribute(name, _) if name == "data-state"));
+        result
+    }
+
+    fn matches(&self, node: &BlueprintNode) -> Match {
+        let mut result = atoms_match(&self.positive, node);
+        if let Some((_, name)) = &self.endpoint {
+            if node.prop(&format!("@export-part:{name}")).is_none() {
+                return Match::Never;
+            }
+            result = result.min(Match::Possible);
+        }
+        for excluded in &self.excluded {
+            result = result.min(match atoms_match(excluded, node) {
+                Match::Certain => Match::Never,
+                Match::Possible => Match::Possible,
+                Match::Never => Match::Certain,
+            });
+        }
+        if self.unknown {
+            result.min(Match::Possible)
+        } else {
+            result
+        }
+    }
+
+    pub(super) fn matches_on(&self, node: &BlueprintNode) -> bool {
+        self.matches(node) == Match::Certain
+    }
+
+    fn same_target(&self, other: &Self, local: bool) -> bool {
+        if self.endpoint.is_some() || other.endpoint.is_some() {
+            return self.endpoint == other.endpoint;
+        }
+        local
+            || self.positive.iter().any(|atom| {
+                matches!(atom, Atom::Class(_) | Atom::Handle(_)) && other.positive.contains(atom)
+            })
+    }
+
+    fn intersection(&self, other: &Self) -> Option<Self> {
+        if self.unknown || other.unknown {
+            return None;
+        }
+        let mut result = self.clone();
+        result.positive.extend(other.positive.iter().cloned());
+        result.excluded.extend(other.excluded.iter().cloned());
+        let impossible = result
+            .positive
+            .iter()
+            .any(|atom| result.positive.iter().any(|other| atom.conflicts(other)))
+            || result.excluded.iter().any(|atoms| result.requires(atoms));
+        (!impossible).then_some(result)
+    }
+
+    fn requires(&self, atoms: &[Atom]) -> bool {
+        atoms
+            .iter()
+            .all(|atom| self.positive.iter().any(|required| required.implies(atom)))
+    }
+
+    pub(super) fn implies(&self, other: &Self) -> bool {
+        !other.unknown
+            && (other.endpoint.is_none() || other.endpoint == self.endpoint)
+            && self.requires(&other.positive)
+            && other.excluded.iter().all(|atoms| {
+                atoms.iter().any(|atom| {
+                    self.positive
+                        .iter()
+                        .any(|positive| positive.conflicts(atom))
+                }) || self.excluded.iter().any(|excluded| {
+                    excluded
+                        .iter()
+                        .all(|atom| atoms.iter().any(|other| other.implies(atom)))
+                })
+            })
+    }
+
+    fn losing_state(&self, later: &Self) -> Option<&'static str> {
+        if ["hover", "open", "selected"]
+            .into_iter()
+            .any(|state| later.state(state))
+            || later.positive.iter().any(|atom| {
+                matches!(atom,
+                    Atom::Class(name) if name == "selected"
+                )
+            })
+            || later.positive.iter().any(|atom| {
+                matches!(atom,
+                    Atom::Attribute(name, Some(value))
+                    if (name == "data-selected" && value == "true")
+                        || (name == "data-state" && value == "selected")
+                )
+            })
+        {
+            for state in ["disabled", "active", "drag-over"] {
+                if self.state(state) && !later.state(state) {
+                    return Some(state);
+                }
+            }
+        }
+        (self.state("active")
+            && later.state("active")
+            && self.requires(&later.positive)
+            && !later.requires(&self.positive))
+        .then_some("active")
+    }
+}
+
+fn flat_atoms(node: &SyntaxNode) -> Option<Vec<Atom>> {
+    let mut atoms = Vec::new();
+    let mut names = Vec::new();
+    for item in node.children() {
+        let name = || key(&item).map(|key| trimmed(&key).0.to_owned());
+        atoms.push(match item.kind() {
+            K::SelectorName => {
+                names.push(ast::token(&item, K::Ident)?.text().to_owned());
+                continue;
+            }
+            K::Ref => Atom::Handle(ast::token(&item, K::Ident)?.text().into()),
+            K::ClassSelector => Atom::Class(name()?),
+            K::StateSelector => Atom::State(name()?),
+            K::Attribute => {
+                let mut tail = item
+                    .children_with_tokens()
+                    .filter(|item| !item.kind().is_trivia())
+                    .skip_while(|item| item.kind() != K::Eq);
+                let expected = if tail.next().is_some() {
+                    let tokens = tail
+                        .take_while(|item| item.kind() != K::RBracket)
+                        .map(|item| item.text().to_owned())
+                        .collect::<String>();
+                    Some(decode_string_literal(&tokens).unwrap_or(tokens))
+                } else {
+                    None
+                };
+                Atom::Attribute(name()?, expected)
+            }
+            K::PredFn | K::PartTail => continue,
+            _ => return None,
+        });
+    }
+    if !names.is_empty() {
+        atoms.push(Atom::Tag(names.join("::")));
+    }
+    Some(atoms)
+}
+
+pub(super) struct Rule<'a> {
+    pub(super) node: &'a BlueprintNode,
+    selectors: Vec<Selector>,
+    layer: u8,
+}
+
+impl<'a> Rule<'a> {
+    fn new(node: &'a BlueprintNode) -> Self {
+        let mut heads = node
+            .entries
+            .iter()
+            .filter(|entry| entry.name.is_none())
+            .peekable();
+        let selectors = if heads.peek().is_some() {
+            heads
+                .filter_map(|head| Selector::load(head.as_str(), node))
+                .collect()
+        } else {
+            Selector::load(None, node).into_iter().collect()
+        };
+        let layer = match text(node.prop("layer")) {
+            Some("reset") => 0,
+            Some("base") => 1,
+            Some("overrides") => 3,
+            _ => 2,
+        };
+        Self {
+            node,
+            selectors,
+            layer,
+        }
+    }
+
+    pub(super) fn property(&self, name: &str) -> Option<&'a BlueprintEntry> {
+        let name = canonical_property("", name);
+        self.node
+            .children
+            .iter()
+            .rev()
+            .find(|prop| canonical_property("", &prop.tag) == name)?
+            .arg(0)
+    }
+}
+
+fn rules(nodes: &[BlueprintNode]) -> Vec<Rule<'_>> {
+    nodes
+        .iter()
+        .filter(|node| node.tag == "style")
+        .map(Rule::new)
+        .collect()
+}
+
+pub(super) struct StyleIndex<'a> {
+    shared: Vec<Rule<'a>>,
+    themed: Vec<Vec<Rule<'a>>>,
+}
+
+impl<'a> StyleIndex<'a> {
+    pub(super) fn new(blueprint: &'a UiBlueprint) -> Self {
+        Self {
+            shared: rules(&blueprint.declarations),
+            themed: blueprint
+                .declarations("theme")
+                .map(|theme| rules(&theme.children))
+                .collect(),
+        }
+    }
+
+    pub(super) fn collisions(&self) -> impl Iterator<Item = Collision<'a>> + '_ {
+        std::iter::once(&self.shared)
+            .chain(&self.themed)
+            .flat_map(|rules| collisions(rules, None))
+    }
+
+    pub(super) fn for_node(&self, node: &'a BlueprintNode) -> NodeStyles<'a, '_> {
+        NodeStyles {
+            index: self,
+            node,
+            local: rules(&node.children),
+        }
+    }
+}
+
+pub(super) struct NodeStyles<'a, 'index> {
+    index: &'index StyleIndex<'a>,
+    node: &'a BlueprintNode,
+    local: Vec<Rule<'a>>,
+}
+
+type Rank = (u8, u8, bool, usize);
+
+impl<'a> NodeStyles<'a, '_> {
+    pub(super) fn collisions(&self) -> Vec<Collision<'a>> {
+        collisions(&self.local, Some(self.node))
+    }
+
+    fn matching<'view, T: Copy + 'view>(
+        &'view self,
+        select: impl Fn(&'view Rule<'a>) -> Option<T> + 'view,
+    ) -> impl Iterator<Item = (Rank, Match, T, &'view Selector)> + 'view {
+        let applicable = |(origin, rule): (u8, &Rule<'a>)| {
+            origin != 0 || rule.node.exported || rule.node.span.file_id == self.node.span.file_id
+        };
+        self.index
+            .shared
+            .iter()
+            .map(|rule| (0, rule))
+            .chain(self.index.themed.iter().flatten().map(|rule| (1, rule)))
+            .chain(self.local.iter().map(|rule| (2, rule)))
+            .filter(move |&pair| applicable(pair))
+            .enumerate()
+            .filter_map(move |(order, (origin, rule))| Some((order, origin, rule, select(rule)?)))
+            .flat_map(move |(order, origin, rule, value)| {
+                rule.selectors.iter().filter_map(move |selector| {
+                    let matches = selector.matches(self.node);
+                    (matches != Match::Never).then_some((
+                        (
+                            rule.layer,
+                            origin,
+                            selector.refined,
+                            if origin == 1 { usize::MAX } else { order },
+                        ),
+                        if origin == 1 {
+                            Match::Possible
+                        } else {
+                            matches
+                        },
+                        value,
+                        selector,
+                    ))
+                })
+            })
+    }
+
+    pub(super) fn matching_rules(&self) -> impl Iterator<Item = (&Rule<'a>, &Selector)> {
+        self.matching(Some)
+            .map(|(_, _, rule, selector)| (rule, selector))
+    }
+
+    pub(super) fn has_fixed_property(&self, name: &str) -> bool {
+        fixed_property(self.node, name).is_some()
+    }
+
+    pub(super) fn could_supply(
+        &self,
+        name: &str,
+        predicate: impl Fn(&BlueprintEntry) -> bool,
+    ) -> bool {
+        if let Some(fixed) = fixed_property(self.node, name) {
+            return predicate(fixed);
+        }
+        self.matching(|rule| rule.property(name))
+            .any(|(_, _, entry, _)| predicate(entry))
+    }
+
+    pub(super) fn definite_property(&self, name: &str) -> Option<&'a BlueprintEntry> {
+        if let Some(fixed) = fixed_property(self.node, name) {
+            return Some(fixed);
+        }
+        let properties = || self.matching(|rule| rule.property(name));
+        let (rank, _, winner, _) = properties()
+            .filter(|(_, matches, _, _)| *matches == Match::Certain)
+            .max_by_key(|(rank, _, _, _)| *rank)?;
+        properties()
+            .all(|(other, _, entry, _)| other <= rank || entry.value == winner.value)
+            .then_some(winner)
+    }
+
+    // Fixed timing wins over style timing. For style rules, use the last ranked
+    // transition whose selectors are guaranteed in the pose under inspection.
+    pub(super) fn has_transition_in_pose(&self, name: &str, pose: &Selector) -> bool {
+        if let Some(animated) = positive_transition(self.node, name) {
+            return animated;
+        }
+        let candidates = || {
+            self.matching(|rule| positive_transition(rule.node, name))
+                .filter_map(|(rank, matches, animated, selector)| {
+                    if !pose.unknown && !selector.unknown && selector.intersection(pose).is_none() {
+                        return None;
+                    }
+                    let certain =
+                        matches == Match::Certain || (rank.1 != 1 && pose.implies(selector));
+                    Some((rank, certain, animated))
+                })
+        };
+        let Some((rank, _, animated)) = candidates()
+            .filter(|(_, certain, _)| *certain)
+            .max_by_key(|(rank, _, _)| *rank)
+        else {
+            return false;
+        };
+        animated && candidates().all(|(other, _, animated)| other <= rank || animated)
+    }
+}
+
+fn positive_transition(node: &BlueprintNode, name: &str) -> Option<bool> {
+    let duration = node
+        .children
+        .iter()
+        .rfind(|node| {
+            node.tag == "transition"
+                && text(node.arg(0)).is_some_and(|prop| canonical_property("", prop) == name)
+        })?
+        .arg(1)?;
+    Some(matches!(duration.value, PropExpr::Literal(UiValue::F64(ms)) if ms > 0.0))
+}
+
+fn fixed_property<'a>(node: &'a BlueprintNode, name: &str) -> Option<&'a BlueprintEntry> {
+    let name = canonical_property(&node.tag, name);
+    node.entries.iter().rev().find(|entry| {
+        entry
+            .name
+            .as_deref()
+            .is_some_and(|key| canonical_property(&node.tag, key) == name)
+    })
+}
+
+pub(super) struct Collision<'a> {
+    pub(super) earlier: &'a BlueprintNode,
+    pub(super) later: &'a BlueprintNode,
+    pub(super) state: &'static str,
+    pub(super) properties: Vec<&'static str>,
+}
+
+fn collisions<'a>(rules: &[Rule<'a>], owner: Option<&BlueprintNode>) -> Vec<Collision<'a>> {
+    const PAINT: [(&str, &str); 3] = [
+        ("background", "bg"),
+        ("text-color", "color"),
+        ("border-color", "border-color"),
+    ];
+    let mut results = Vec::new();
+    for (order, later) in rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| PAINT.iter().any(|(name, _)| rule.property(name).is_some()))
+    {
+        for earlier in rules[..order].iter().filter(|rule| {
+            rule.layer == later.layer
+                && (rule.node.span.file_id == later.node.span.file_id || rule.node.exported)
+        }) {
+            let mut property_hits = Vec::new();
+            let mut state = None;
+            for prior in earlier.selectors.iter().filter(|selector| selector.refined) {
+                for next in later.selectors.iter().filter(|selector| selector.refined) {
+                    let Some(losing) = prior.losing_state(next) else {
+                        continue;
+                    };
+                    if !prior.same_target(next, owner.is_some()) {
+                        continue;
+                    }
+                    let Some(overlap) = prior.intersection(next) else {
+                        continue;
+                    };
+                    if owner.is_some_and(|node| {
+                        node.tag != "use" && overlap.matches(node) == Match::Never
+                    }) {
+                        continue;
+                    }
+                    for (name, display) in PAINT {
+                        if property_hits.contains(&display)
+                            || owner.is_some_and(|node| {
+                                node.tag != "use" && fixed_property(node, name).is_some()
+                            })
+                            || !earlier
+                                .property(name)
+                                .zip(later.property(name))
+                                .is_some_and(|(left, right)| left.value != right.value)
+                        {
+                            continue;
+                        }
+                        if rules.iter().enumerate().any(|(index, rule)| {
+                            (rule.layer > later.layer
+                                || (rule.layer == later.layer && index > order))
+                                && (rule.node.span.file_id == later.node.span.file_id
+                                    || rule.node.exported)
+                                && rule.property(name).is_some()
+                                && rule.selectors.iter().any(|selector| {
+                                    (rule.layer > later.layer || selector.refined)
+                                        && overlap.implies(selector)
+                                })
+                        }) {
+                            continue;
+                        }
+                        state = Some(losing);
+                        property_hits.push(display);
+                    }
+                }
+            }
+            if let Some(state) = state {
+                results.push(Collision {
+                    earlier: earlier.node,
+                    later: later.node,
+                    state,
+                    properties: property_hits,
+                });
+            }
+        }
+    }
+    results
+}

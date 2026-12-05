@@ -1,0 +1,304 @@
+use fret_data::{
+    BlueprintEntry, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue, ValueKind,
+    patch::CustomTagSpec,
+    schema::{Members, PortKind, PortPhase, Type, TypeGraph, TypeId},
+};
+
+use super::{identifier, text};
+
+pub(super) struct NarrowedBinding<'a> {
+    pub(super) declaration: &'a BlueprintNode,
+    pub(super) control: &'a BlueprintNode,
+    pub(super) binding: &'a BlueprintEntry,
+    pub(super) kind: &'a str,
+    pub(super) key: Option<SourceSpan>,
+}
+
+pub(super) fn narrowed_bindings<'a>(
+    blueprint: &'a UiBlueprint,
+    tags: &[CustomTagSpec],
+    types: Option<&TypeGraph>,
+) -> Vec<NarrowedBinding<'a>> {
+    let ports: Vec<_> = tags
+        .iter()
+        .filter_map(|spec| {
+            let declared = spec
+                .authoring_descriptor()
+                .map(|descriptor| {
+                    descriptor
+                        .ports
+                        .iter()
+                        .filter(|port| port.phase == PortPhase::Value)
+                        .filter_map(|port| {
+                            let property = descriptor.effective_property(&port.property)?;
+                            matches!(
+                                property.kind.trim_end_matches('?'),
+                                "RowKey" | "List<RowKey>"
+                            )
+                            .then(|| port.property.clone())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let inferred = !spec.control_metadata().keyed_parts.is_empty()
+                && matches!(
+                    spec.tag,
+                    "listbox"
+                        | "select"
+                        | "combobox"
+                        | "autocomplete"
+                        | "tabs"
+                        | "radio_group"
+                        | "checkbox_group"
+                        | "toggle_group"
+                )
+                && spec.ports().iter().any(|port| {
+                    port.name == "value" && matches!(port.kind, PortKind::String | PortKind::Value)
+                });
+            (inferred || !declared.is_empty()).then_some((spec, declared, inferred))
+        })
+        .collect();
+    let mut hits = Vec::new();
+    walk(
+        &blueprint.declarations,
+        &mut Vec::new(),
+        &mut |control, owners| {
+            let Some((spec, declared, inferred)) =
+                ports.iter().find(|(spec, _, _)| spec.tag == control.tag)
+            else {
+                return;
+            };
+            for (port, needs_key) in declared.iter().map(|port| (port.as_str(), false)).chain(
+                (*inferred && !declared.iter().any(|port| port == "value"))
+                    .then_some(("value", true)),
+            ) {
+                let Some(binding) = control
+                    .prop(&format!("bind:{port}"))
+                    .or_else(|| control.prop(port))
+                else {
+                    continue;
+                };
+                let Some(path) = path(binding) else { continue };
+                let [name] = path.as_slice() else { continue };
+                let Some(declaration) = declared_value(owners, name)
+                    .filter(|node| matches!(node.tag.as_str(), "param" | "state"))
+                else {
+                    continue;
+                };
+                let Some(kind) = text(declaration.prop("@type")).filter(|kind| {
+                    matches!(
+                        kind.trim_end_matches('?'),
+                        "String" | "List<String>" | "List<String?>"
+                    )
+                }) else {
+                    continue;
+                };
+                let key = needs_key
+                    .then(|| {
+                        let mut owners = owners.to_vec();
+                        owners.push(control);
+                        numeric_key(&control.children, &mut owners, spec, tags, types)
+                    })
+                    .flatten();
+                if !needs_key || key.is_some() {
+                    hits.push(NarrowedBinding {
+                        declaration,
+                        control,
+                        binding,
+                        kind,
+                        key,
+                    });
+                }
+            }
+        },
+    );
+    hits
+}
+
+fn walk<'a>(
+    nodes: &'a [BlueprintNode],
+    owners: &mut Vec<&'a BlueprintNode>,
+    visit: &mut impl FnMut(&'a BlueprintNode, &[&'a BlueprintNode]),
+) {
+    for node in nodes {
+        visit(node, owners);
+        if !matches!(node.tag.as_str(), "style" | "on") {
+            owners.push(node);
+            walk(&node.children, owners, visit);
+            owners.pop();
+        }
+    }
+}
+
+fn path(entry: &BlueprintEntry) -> Option<Vec<&str>> {
+    let (PropExpr::WriteTarget(value) | PropExpr::Expression(value)) = &entry.value else {
+        return None;
+    };
+    let mut value = value.trim();
+    while let Some(inner) = value
+        .strip_prefix('(')
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        value = inner.trim();
+    }
+    let names: Vec<_> = value.split('.').map(str::trim).collect();
+    names.iter().all(|name| identifier(name)).then_some(names)
+}
+
+fn shadows(owner: &BlueprintNode, name: &str) -> bool {
+    match owner.tag.as_str() {
+        "for" | "virtual-for" => ["item", "@index"]
+            .into_iter()
+            .any(|key| text(owner.prop(key)) == Some(name)),
+        "slot" => owner.entries.iter().any(|entry| {
+            entry.name.as_deref().is_some_and(|key| {
+                key == name || key.starts_with("@slot-import:") && entry.as_str() == Some(name)
+            })
+        }),
+        "match-arm" => text(owner.prop("@pattern")).is_some_and(|pattern| {
+            pattern
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .any(|token| token == name)
+        }),
+        _ => false,
+    }
+}
+
+fn local_declaration<'a>(owner: &'a BlueprintNode, name: &str) -> Option<&'a BlueprintNode> {
+    owner
+        .children
+        .iter()
+        .rev()
+        .find(|child| match child.tag.as_str() {
+            "param" | "state" | "let" | "computed" => text(child.arg(0)) == Some(name),
+            "consume" => text(child.prop("as")) == Some(name),
+            _ => false,
+        })
+}
+
+fn declared_value<'a>(owners: &[&'a BlueprintNode], name: &str) -> Option<&'a BlueprintNode> {
+    for owner in owners.iter().rev() {
+        if shadows(owner, name) {
+            return None;
+        }
+        if let Some(node) = local_declaration(owner, name) {
+            return Some(node);
+        }
+    }
+    None
+}
+
+fn numeric_key<'a>(
+    nodes: &'a [BlueprintNode],
+    owners: &mut Vec<&'a BlueprintNode>,
+    spec: &CustomTagSpec,
+    tags: &[CustomTagSpec],
+    types: Option<&TypeGraph>,
+) -> Option<SourceSpan> {
+    for node in nodes {
+        if matches!(node.tag.as_str(), "style" | "on" | "use")
+            || tags
+                .iter()
+                .any(|spec| spec.tag == node.tag && !spec.parts().is_empty())
+        {
+            continue;
+        }
+        if spec
+            .control_metadata()
+            .keyed_parts
+            .iter()
+            .any(|part| text(node.prop("part")) == Some(part.0))
+            && let Some(key) = node.prop("item-key")
+            && key_can_be_numeric(key, owners, types)
+        {
+            return Some(key.span);
+        }
+        owners.push(node);
+        let hit = numeric_key(&node.children, owners, spec, tags, types);
+        owners.pop();
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    None
+}
+
+fn key_can_be_numeric(
+    key: &BlueprintEntry,
+    owners: &[&BlueprintNode],
+    types: Option<&TypeGraph>,
+) -> bool {
+    if matches!(
+        key.value,
+        PropExpr::Literal(UiValue::I64(_) | UiValue::U64(_))
+    ) {
+        return true;
+    }
+    let Some(path) = path(key) else { return false };
+    if let Some(types) = types {
+        return value_type(types, owners, &path).is_some_and(|ty| {
+            matches!(
+                non_nullable(types, ty),
+                Some(Type::RowKey | Type::Scalar(_, ValueKind::I64 | ValueKind::U64))
+            )
+        });
+    }
+    matches!(path.as_slice(), [name] if declared_value(owners, name)
+        .and_then(|node| text(node.prop("@type")))
+        .is_some_and(|kind| matches!(kind.trim_end_matches('?'), "RowKey" | "Int" | "u64")))
+}
+
+fn value_type(graph: &TypeGraph, owners: &[&BlueprintNode], path: &[&str]) -> Option<TypeId> {
+    let (name, fields) = path.split_first()?;
+    let mut ty = None;
+    for (index, owner) in owners.iter().enumerate().rev() {
+        if matches!(owner.tag.as_str(), "for" | "virtual-for")
+            && text(owner.prop("item")) == Some(name)
+        {
+            ty = if owner.tag == "virtual-for" {
+                graph.declaration_type(owner.span)
+            } else {
+                let list = value_type(graph, &owners[..index], &self::path(owner.prop("in")?)?)?;
+                match non_nullable(graph, list)? {
+                    Type::List(item) => Some(*item),
+                    _ => None,
+                }
+            };
+            break;
+        }
+        if shadows(owner, name) {
+            return None;
+        }
+        if let Some(node) = local_declaration(owner, name) {
+            ty = graph.declaration_type(node.span);
+            break;
+        }
+    }
+    let mut ty = ty?;
+    for &field in fields {
+        ty = match non_nullable(graph, ty)? {
+            Type::Map(value) => *value,
+            Type::Nominal(_) => {
+                let (_, Members::Struct(fields)) =
+                    graph.nominal_type(unwrap_nullable(graph, ty)?)?
+                else {
+                    return None;
+                };
+                fields.iter().find(|(name, _, _)| name == field)?.1
+            }
+            _ => return None,
+        };
+    }
+    Some(ty)
+}
+
+fn unwrap_nullable(graph: &TypeGraph, ty: TypeId) -> Option<TypeId> {
+    match graph.get_type(ty)? {
+        Type::Nullable(inner) => Some(*inner),
+        _ => Some(ty),
+    }
+}
+
+fn non_nullable(graph: &TypeGraph, ty: TypeId) -> Option<&Type> {
+    graph.get_type(unwrap_nullable(graph, ty)?)
+}
