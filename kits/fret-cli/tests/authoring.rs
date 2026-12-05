@@ -548,3 +548,29 @@ fn every_documented_control_skin_passes_check_and_cpu_preview() {
     }
     assert!(checked >= fret_base::CONTROL_TAGS.len());
 }
+
+#[test]
+fn ineffective_scroll_warning_is_advisory_unless_denied() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = "@fret(1)\ntemplate Main {\n    box { overscroll-behavior: \"contain\"; }\n}\n";
+    fs::write(temp.path().join("entry.fret"), source).unwrap();
+    let args = ["check", "entry.fret", "--format=json"];
+    let output = fret(temp.path(), &args);
+    assert_success(&output);
+    let items = diagnostics(&output);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["code"], "W104_INEFFECTIVE_SCROLL_PROP");
+    assert_eq!(items[0]["severity"], "warning");
+    assert_eq!(
+        items[0]["span"],
+        serde_json::json!({"start": 56, "end": 65})
+    );
+    assert_eq!(
+        items[0]["fix"],
+        "switch the container to scroll_view or remove the no-op scroll property"
+    );
+
+    let denied = fret(temp.path(), &[&args[..], &["--deny-warnings"]].concat());
+    assert!(!denied.status.success());
+    assert_eq!(diagnostics(&denied), items);
+}
