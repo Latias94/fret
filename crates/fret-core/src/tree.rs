@@ -1175,7 +1175,6 @@ impl UiTree {
         if self
             .write_binding(id, "value")
             .is_none_or(|binding| binding.commit != crate::CommitPolicy::Change)
-            || self.text_edits[id].composing()
         {
             return false;
         }

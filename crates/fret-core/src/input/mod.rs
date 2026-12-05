@@ -1363,6 +1363,8 @@ impl UiTree {
                         .find(|capture| capture.surface == root && capture.spec.id == id)
                     {
                         capture.point = None;
+                        let capture = *capture;
+                        self.refresh_press_path(capture);
                     }
                     self.forget_pointer_in(root, id);
                     if self.drag_surface() == Some(root) && self.pointer_drag(id).is_some() {

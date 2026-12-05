@@ -865,7 +865,10 @@ impl Collection {
     }
 
     fn selected_index(&self, value: &UiValue) -> Option<usize> {
-        if self.kind == ControlKind::Autocomplete && self.free_text.as_deref() == value.as_str() {
+        if self.kind == ControlKind::Autocomplete
+            && let Some(text) = self.free_text.as_deref()
+            && value.as_str() == Some(text)
+        {
             return None;
         }
         row_keys(value).find_map(|key| {

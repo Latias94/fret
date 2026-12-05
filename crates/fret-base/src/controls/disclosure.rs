@@ -13,13 +13,12 @@ use fret_data::{
     schema::{PropSpec, PropType},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use smol_str::SmolStr;
 
 use super::{BaseRuntime, RoutedInput, next_roving, orientation, within};
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlProjector, ControlSpec, ControlState, EditKey, PartCardinality as Count, PartId,
-    PortDelta, PortKind,
+    PortDelta, PortKind, RowKey,
     controls::Behavior,
     port::WriteRoute,
     projector::{Projection, activation},
@@ -114,7 +113,8 @@ pub(crate) struct Disclosure {
     orientation: Orientation,
     duration: Duration,
     parts_dirty: bool,
-    triggers: FxHashMap<SmolStr, NodeId>,
+    pub(crate) keys: FxHashMap<NodeId, RowKey>,
+    triggers: FxHashMap<RowKey, NodeId>,
     counterparts: FxHashMap<NodeId, NodeId>,
     duplicates: FxHashSet<NodeId>,
     last_accepted: Option<UiValue>,
@@ -271,6 +271,7 @@ impl Disclosure {
             orientation: Orientation::Vertical,
             duration: Duration::from_millis(160),
             parts_dirty: true,
+            keys: FxHashMap::default(),
             triggers: FxHashMap::default(),
             counterparts: FxHashMap::default(),
             duplicates: FxHashSet::default(),
@@ -315,8 +316,8 @@ impl Disclosure {
             let mut seen = FxHashSet::default();
             value.as_list().is_some_and(|items| {
                 items.iter().all(|item| {
-                    item.as_str()
-                        .is_some_and(|key| self.triggers.contains_key(key) && seen.insert(key))
+                    RowKey::from_value(item)
+                        .is_some_and(|key| self.triggers.contains_key(&key) && seen.insert(key))
                 })
             })
         } else {
@@ -325,9 +326,7 @@ impl Disclosure {
     }
 
     fn has_key(&self, value: &UiValue) -> bool {
-        value
-            .as_str()
-            .is_some_and(|key| self.triggers.contains_key(key))
+        RowKey::from_value(value).is_some_and(|key| self.triggers.contains_key(&key))
     }
 
     fn locked(&self, open: bool) -> bool {
@@ -337,7 +336,7 @@ impl Disclosure {
     fn normalize<'a>(
         &self,
         value: &UiValue,
-        fallback: impl FnOnce() -> Option<&'a str>,
+        fallback: impl FnOnce() -> Option<&'a RowKey>,
     ) -> UiValue {
         if !self.accordion {
             return if self.accepts(value) {
@@ -347,7 +346,11 @@ impl Disclosure {
             };
         }
         let value = match value {
-            UiValue::Str(_) | UiValue::Null | UiValue::List(_) => value,
+            UiValue::Str(_)
+            | UiValue::I64(_)
+            | UiValue::U64(_)
+            | UiValue::Null
+            | UiValue::List(_) => value,
             _ => self.last_accepted.as_ref().unwrap_or(&UiValue::Null),
         };
         if self.multiple {
@@ -358,8 +361,8 @@ impl Disclosure {
             return Self::members(value)
                 .iter()
                 .filter(|item| {
-                    item.as_str()
-                        .is_some_and(|key| self.triggers.contains_key(key) && seen.insert(key))
+                    RowKey::from_value(item)
+                        .is_some_and(|key| self.triggers.contains_key(&key) && seen.insert(key))
                 })
                 .cloned()
                 .collect::<Vec<_>>()
@@ -379,7 +382,7 @@ impl Disclosure {
                 self.last_accepted
                     .as_ref()
                     .and_then(first)
-                    .or_else(|| fallback().map(UiValue::from))
+                    .or_else(|| fallback().map(RowKey::to_value))
             })
             .unwrap_or_default()
     }
@@ -390,12 +393,7 @@ impl Disclosure {
             .unwrap_or_else(|| std::slice::from_ref(value))
     }
 
-    fn sync_parts(
-        &mut self,
-        tree: &mut UiTree,
-        parts: &[crate::PartBinding],
-        keys: &FxHashMap<NodeId, SmolStr>,
-    ) {
+    fn sync_parts(&mut self, tree: &mut UiTree, parts: &[crate::PartBinding]) {
         self.parts_dirty = false;
         self.triggers.clear();
         self.counterparts.clear();
@@ -406,7 +404,7 @@ impl Disclosure {
         for part in parts.iter().filter(|part| part.owner.part == TRIGGER) {
             if !self.accordion {
                 trigger = Some(part.node);
-            } else if let Some(key) = keys.get(&part.node) {
+            } else if let Some(key) = self.keys.get(&part.node) {
                 match self.triggers.entry(key.clone()) {
                     Entry::Vacant(entry) => {
                         entry.insert(part.node);
@@ -420,7 +418,7 @@ impl Disclosure {
         for part in parts.iter().filter(|part| part.owner.part == CONTENT) {
             panels.insert(part.node);
             let trigger = if self.accordion {
-                keys.get(&part.node).and_then(|key| {
+                self.keys.get(&part.node).and_then(|key| {
                     if !content.insert(key) {
                         self.duplicates.insert(part.node);
                         return None;
@@ -447,15 +445,23 @@ impl Disclosure {
         self.moving.retain(|node| panels.contains(node));
     }
 
-    fn open(&self, value: &UiValue, key: Option<&str>) -> bool {
+    fn key_matches(value: &UiValue, key: &RowKey) -> bool {
+        match (value, key) {
+            (UiValue::Str(value), RowKey::String(key)) => value.as_ref() == key.as_str(),
+            (UiValue::I64(value), RowKey::Int(key)) => value == key,
+            (UiValue::U64(value), RowKey::Uint(key)) => value == key,
+            _ => false,
+        }
+    }
+
+    fn open(&self, value: &UiValue, key: Option<&RowKey>) -> bool {
         if !self.accordion {
             return *value == UiValue::Bool(true);
         }
         key.is_some_and(|key| {
-            value.as_str() == Some(key)
-                || value
-                    .as_list()
-                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(key)))
+            Self::members(value)
+                .iter()
+                .any(|item| Self::key_matches(item, key))
         })
     }
 
@@ -464,22 +470,22 @@ impl Disclosure {
         if !self.accordion {
             return Some(UiValue::Bool(!self.open(value, None)));
         }
-        let key = control.part_key(trigger)?;
+        let key = self.keys.get(&trigger)?;
         if self.duplicates.contains(&trigger) || self.locked(self.open(value, Some(key))) {
             return None;
         }
         if self.multiple {
             let mut values = value.as_list().unwrap_or_default().to_vec();
             if self.open(value, Some(key)) {
-                values.retain(|item| item.as_str() != Some(key));
+                values.retain(|item| !Self::key_matches(item, key));
             } else {
-                values.push(UiValue::from(key));
+                values.push(key.to_value());
             }
             Some(UiValue::List(values.into()))
         } else if self.open(value, Some(key)) {
             Some(UiValue::Null)
         } else {
-            Some(UiValue::from(key))
+            Some(key.to_value())
         }
     }
 
@@ -508,7 +514,7 @@ impl Disclosure {
                 continue;
             }
             let duplicate = self.duplicates.contains(&node);
-            let open = !duplicate && self.open(&control.accepted, control.part_key(node));
+            let open = !duplicate && self.open(&control.accepted, self.keys.get(&node));
             let mut projection = Projection {
                 pseudo: control.projected_state(),
                 state: Some(if open { "open" } else { "closed" }),
@@ -564,19 +570,19 @@ impl BaseRuntime {
             return;
         };
         if disclosure.parts_dirty {
-            disclosure.sync_parts(tree, &control.parts, &control.keys);
+            disclosure.sync_parts(tree, &control.parts);
         }
         let fallback = || {
             let mut triggers = control.parts.iter().filter(|part| {
                 part.owner.part == TRIGGER
-                    && control.keys.contains_key(&part.node)
+                    && disclosure.keys.contains_key(&part.node)
                     && !disclosure.duplicates.contains(&part.node)
             });
             triggers
                 .clone()
                 .find(|part| !tree.pseudo_state(part.node).contains(P::DISABLED))
                 .or_else(|| triggers.next())
-                .and_then(|part| control.keys.get(&part.node).map(SmolStr::as_str))
+                .and_then(|part| disclosure.keys.get(&part.node))
         };
         let accepted = &mut control.value_state.accepted;
         let canonical = if control.value_state.secret {
@@ -621,7 +627,7 @@ impl BaseRuntime {
             .filter(|part| part.owner.part == CONTENT)
         {
             let node = part.node;
-            let key = control.keys.get(&node).map(smol_str::SmolStr::as_str);
+            let key = disclosure.keys.get(&node);
             let open = !disclosure.duplicates.contains(&node)
                 && disclosure.open(&control.value_state.accepted, key);
             let entry = disclosure.panels.entry(node);

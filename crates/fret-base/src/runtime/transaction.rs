@@ -1024,14 +1024,8 @@ impl BaseRuntime {
         let value = if unbound_field {
             Some(UiValue::Null)
         } else {
-            let fallback =
-                (changed || !control.value_state.local_edited).then(|| match &control.behavior {
-                    Behavior::Tabs(tabs) => tabs
-                        .tabs
-                        .first()
-                        .map_or(UiValue::Null, |tab| tab.row_key.to_value()),
-                    behavior => behavior.default_value(),
-                });
+            let fallback = (changed || !control.value_state.local_edited)
+                .then(|| control.behavior.default_value());
             authored_read(&next, mount, store, root, spec, fallback)
         };
         control.value_state.rebind(next, changed, secret);
@@ -1111,17 +1105,8 @@ impl BaseRuntime {
         store: &mut DataStore,
         id: ControlId,
     ) -> Option<EditKey> {
-        let control = self.controls.get_mut(id)?;
-        let draft = control.value_state.draft.as_mut()?;
-        if draft.reason == ChangeReason::TriggerToggle
-            && let Behavior::Tabs(tabs) = &control.behavior
-            && let Some(tab) = tabs.tabs.iter().find(|tab| {
-                tab.header == draft.target && draft.value.as_str() == Some(tab.key.as_str())
-            })
-        {
-            draft.set_absolute(tab.row_key.to_value());
-        }
-        if !control.accepts_value(&control.draft.as_ref()?.value)
+        let control = self.controls.get(id)?;
+        if !control.accepts_edit(&control.draft.as_ref()?.value)
             || control
                 .part(INPUT)
                 .is_some_and(|node| tree.marked_range_utf16(node).is_some())

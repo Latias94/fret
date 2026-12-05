@@ -541,7 +541,7 @@ impl UiTree {
         self.set_pseudo_state(node, PseudoState::ACTIVE, active);
     }
 
-    fn refresh_press_path(&mut self, capture: Capture) {
+    pub(super) fn refresh_press_path(&mut self, capture: Capture) {
         let Some(press) = capture.press else {
             return;
         };

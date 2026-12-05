@@ -1,7 +1,7 @@
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, RowKey, WriteOutcome, WriteRejection};
 use fret_core::{
-    ChangeSource, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
-    PseudoState, SeatId, ShortcutPlatform, UiAction, UiTree,
+    ChangeSource, EditMode, EditPhase, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers,
+    NavDirection, NodeId, PseudoState, SeatId, ShortcutPlatform, UiAction, UiTree,
 };
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
@@ -229,6 +229,121 @@ fn controlled_tabs_accept_the_emitted_numeric_key_without_coercion() {
     ));
     assert_eq!(ui.value(), &UiValue::U64(1));
     ui.assert_selected("unsigned", "unsigned-panel");
+}
+
+#[test]
+fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key() {
+    let source = TYPED
+        .replace("state signed: Int = 1", "state signed: Int = 7")
+        .replace("item-key: \"1\"", "item-key: \"a\"")
+        .replace(
+            "action close(RowKey)",
+            "action select(RowKey) = \"select\"\naction close(RowKey)",
+        )
+        .replace(
+            "key: \"tabs\"",
+            "key: \"tabs\"\n        value: \"a\"\n        on change(value) => emit select(value)",
+        );
+    let handle = |ui: &mut TestUi, header, event| {
+        let target = ui.node(header);
+        ui.base.handle(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.mount.root(),
+            ControlInput {
+                target,
+                seat: SeatId::PRIMARY,
+                source: ChangeSource::Programmatic,
+                event,
+            },
+        )
+    };
+    for (header, preview) in [
+        ("string", UiValue::from("a")),
+        ("unsigned", UiValue::U64(1)),
+    ] {
+        let mut ui = TestUi::new(&source);
+        let key = handle(&mut ui, header, ControlEvent::Preview(preview.clone())).unwrap();
+        assert_eq!(
+            ui.base.state(key.control).unwrap().draft_value(),
+            Some(&preview)
+        );
+        assert!(ui.actions().is_empty());
+        assert_eq!(handle(&mut ui, "signed", ControlEvent::Activate), Some(key));
+        assert!(matches!(
+            ui.actions().as_slice(),
+            [UiAction::Trigger {
+                payload: Some(UiValue::I64(7)),
+                ..
+            }]
+        ));
+    }
+}
+
+#[test]
+fn tab_removal_only_writes_null_to_a_two_way_port() {
+    let fixture = r#"
+@fret(1)
+state active: RowKey? = "a"
+state present: Bool = true
+action select(RowKey) = "select"
+template TabStrip {
+    param inout selected: RowKey?
+    param present: Bool
+    tabs &tabs {
+        key: "tabs"
+        value <=>? selected
+        on change(value) => emit select(value)
+        if (present) {
+            box @part(tab) { key: "a" }
+        }
+        box @part(tab) { key: "disabled"; disabled: true }
+    }
+}
+template Main {
+    TabStrip(selected: active, present: present)
+}
+"#;
+    let mut controlled = TestUi::new(fixture);
+    let target = controlled.node("a");
+    assert!(
+        controlled
+            .base
+            .handle(
+                &mut controlled.tree,
+                &mut controlled.store,
+                controlled.mount.root(),
+                ControlInput {
+                    target,
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Programmatic,
+                    event: ControlEvent::Commit(UiValue::Null),
+                },
+            )
+            .is_none()
+    );
+    assert!(controlled.actions().is_empty());
+    controlled.set("present", false);
+    assert!(controlled.actions().is_empty());
+    let id = controlled.base.control(controlled.node("tabs")).unwrap();
+    assert!(controlled.base.state(id).unwrap().edit_key().is_none());
+
+    let mut two_way = TestUi::new(&fixture.replace("selected: active", "selected <=> active"));
+    two_way.set("present", false);
+    assert!(matches!(
+        two_way.tree.pending_actions(),
+        [UiAction::SetPath {
+            mode: EditMode::Absolute(UiValue::Null),
+            phase: EditPhase::Commit,
+            ..
+        }]
+    ));
+    assert!(two_way.actions().is_empty());
+    let active = two_way
+        .store
+        .find_path(&two_way.mount.namespace().qualify("active"))
+        .unwrap();
+    assert_eq!(two_way.store.get(active), Some(&UiValue::Null));
 }
 
 const ROVING: &str = r#"

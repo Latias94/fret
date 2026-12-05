@@ -917,6 +917,46 @@ fn external_edit_replaces_preedit_without_leaving_stale_utf16_ranges_or_rollback
 }
 
 #[test]
+fn external_set_text_matching_active_preedit_clears_stale_undo() {
+    let mut tree = UiTree::new();
+    let id = text_input(&mut tree, "");
+    tree.set_shortcut_platform(fret_core::input::ShortcutPlatform::Control);
+    assert!(tree.paste_text(id, "abcd", ChangeSource::Keyboard));
+    assert!(tree.set_text_selection_utf16(id, [0, 4]));
+    assert!(
+        tree.dispatch(
+            id,
+            InputEvent::ImePreedit {
+                text: "界".into(),
+                selection_utf16: None,
+            },
+            Default::default(),
+        )
+        .consumed
+    );
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "界");
+    let epoch = tree.text_ime_epoch(id).unwrap();
+    tree.node_mut(id).unwrap().set_text("界").unwrap();
+    assert_ne!(tree.text_ime_epoch(id), Some(epoch));
+    assert_eq!(tree.marked_range_utf16(id), None);
+
+    key(
+        &mut tree,
+        id,
+        KeyCode::Character("z".into()),
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    assert_eq!(tree.text_edit(id).unwrap().draft(), "界");
+    assert_eq!(
+        tree.selected_range_utf16(id),
+        Some(fret_core::Utf16Range::new(0, 1))
+    );
+}
+
+#[test]
 fn external_formatting_preserves_selection_and_retires_a_commit_after_empty_preedit() {
     let mut tree = UiTree::new();
     let id = text_input(&mut tree, "abcde");

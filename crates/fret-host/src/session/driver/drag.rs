@@ -2,7 +2,7 @@
 
 use dockspace::host::PointerClearance;
 use fret_core::input::{DragSession, PointerPhase as Mouse};
-use fret_core::{InputEvent, InputResponse, PointerButton, PointerId};
+use fret_core::{InputEvent, InputResponse, PointerButton, PointerId, SurfaceMapping};
 use winit::dpi::PhysicalPosition;
 use winit::event::Modifiers as NativeModifiers;
 use winit::event_loop::{ActiveEventLoop, DeviceEvents};
@@ -14,6 +14,20 @@ use super::super::{
 };
 use super::Driver;
 use crate::{HostWindowId, SurfaceId, records};
+
+fn native_mouse_event(
+    event: Mouse,
+    mapping: SurfaceMapping,
+    cursor: Option<PhysicalPosition<f64>>,
+    outside: bool,
+) -> Option<InputEvent> {
+    let point = match cursor.filter(|_| !outside) {
+        Some(cursor) => mapping.logical_point([cursor.x as f32, cursor.y as f32]),
+        None if matches!(event, Mouse::Up(_)) => [f32::NAN; 2],
+        None => return None,
+    };
+    Some(event.at(PointerId::Mouse, point))
+}
 
 #[cfg(test)]
 use super::super::HostCommand;
@@ -249,14 +263,14 @@ impl<A: HostApp> Driver<A> {
             self.detach_drag(event_loop, owner);
         }
         if let Some(window) = self.session.windows.get(&id)
-            && let Some(cursor) = window.cursor
+            && let Some(input) = native_mouse_event(
+                event,
+                window.input_mapping(),
+                window.cursor,
+                window.cursor_outside,
+            )
         {
-            let point = window
-                .input_mapping()
-                .logical_point([cursor.x as f32, cursor.y as f32]);
-            self.dispatch(event_loop, id, event.at(PointerId::Mouse, point));
-        } else if released && id == HostWindowId::PRIMARY && self.session.dock.is_some() {
-            self.dispatch(event_loop, id, event.at(PointerId::Mouse, [f32::NAN; 2]));
+            self.dispatch(event_loop, id, input);
         }
         if released {
             self.cancel_drag(event_loop);
@@ -319,6 +333,7 @@ impl<A: HostApp> Driver<A> {
         };
         if host.drag.attached_to(id) || host.drag.attach_transfer(id, surface, ui, point) {
             window.cursor = Some(cursor);
+            window.cursor_outside = false;
             self.dispatch(event_loop, id, event.at(PointerId::Mouse, point));
         }
     }

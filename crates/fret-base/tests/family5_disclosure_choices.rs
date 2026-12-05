@@ -4,6 +4,7 @@ use fret_base::{BaseRuntime, ControlEvent, ControlInput, WriteOutcome};
 use fret_core::{
     ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, PointerButton,
     PointerId, PseudoState, SeatId, UiAction, UiTree,
+    input::PointerCapture,
     layout::{LayoutPass, Length, ViewportMetrics},
     text::TextLayoutCache,
 };
@@ -329,6 +330,33 @@ fn middle_click_uses_hit_targets_even_under_a_primary_capture() {
         ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
         first
     );
+    ui.middle("b", false);
+    ui.middle("b", true);
+    assert_eq!(ui.payloads(), [UiValue::from("b")]);
+}
+
+#[test]
+fn middle_click_cannot_close_a_tab_during_explicit_primary_capture() {
+    let source = TABS.replace(
+        "box &a @part(tab) { key: \"a\";",
+        "box &a @part(tab) { key: \"a\"; closable: true;",
+    );
+    let mut ui = Ui::new(&source);
+    let first = ui.node("a");
+    ui.pointer("a", PointerButton::Primary, false);
+    let capture = PointerCapture {
+        id: PointerId::Mouse,
+        button: PointerButton::Primary,
+        target: first,
+        pointer_lock: false,
+        cancel_on_escape: false,
+    };
+    assert!(ui.tree.capture_pointer(capture));
+    ui.middle("b", false);
+    ui.middle("b", true);
+    assert!(ui.payloads().is_empty());
+    assert!(ui.tree.pointer_capture(PointerId::Mouse).is_some());
+    ui.pointer("a", PointerButton::Primary, true);
     ui.middle("b", false);
     ui.middle("b", true);
     assert_eq!(ui.payloads(), [UiValue::from("b")]);
@@ -823,6 +851,134 @@ template Main {
         }
     ));
     assert_eq!(ui.value("fold"), &canonical);
+}
+
+#[test]
+fn radio_group_rejects_null_at_the_row_key_request_boundary() {
+    let mut ui = Ui::new(
+        r#"
+@fret(1)
+action select(RowKey)
+template Main {
+    radio_group &group { key: "group"
+        value: "a"
+        on change(value) => emit select(value)
+        box @part(item) { key: "a" }
+        box @part(item) { key: "b" }
+    }
+}
+"#,
+    );
+    let target = ui.node("b");
+    let handle = |ui: &mut Ui, event| {
+        ui.runtime.handle(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.mount.root(),
+            ControlInput {
+                target,
+                source: ChangeSource::Keyboard,
+                seat: SeatId::PRIMARY,
+                event,
+            },
+        )
+    };
+    assert!(handle(&mut ui, ControlEvent::Commit(UiValue::Null)).is_none());
+    assert!(ui.payloads().is_empty());
+    assert!(handle(&mut ui, ControlEvent::Activate).is_some());
+    assert_eq!(ui.payloads(), [UiValue::from("b")]);
+}
+
+#[test]
+fn accordion_pairs_and_toggles_numeric_and_string_keys_independently() {
+    let source = r#"
+@fret(1)
+state opened: Value = 7
+action change(Value?) = "change"
+template Main {
+    accordion &fold {
+        key: "fold"
+        value: opened
+        on change(value) => emit change(value)
+        multiple: false
+        reveal-duration: 0
+        box @part(trigger) { key: "numeric-trigger"; item-key: 7 }
+        box @part(trigger) { key: "string-trigger"; item-key: "7" }
+        box @part(content) { key: "numeric-content"; item-key: 7 }
+        box @part(content) { key: "string-content"; item-key: "7" }
+    }
+}
+"#;
+    let numeric = UiValue::I64(7);
+    let string = UiValue::from("7");
+    for (source, last_trigger, changes) in [
+        (
+            source.to_owned(),
+            "numeric-trigger",
+            [string.clone(), numeric.clone(), UiValue::Null],
+        ),
+        (
+            source.replace("multiple: false", "multiple: true"),
+            "string-trigger",
+            [
+                vec![numeric.clone(), string.clone()].into(),
+                vec![string.clone()].into(),
+                Vec::<UiValue>::new().into(),
+            ],
+        ),
+    ] {
+        let mut ui = Ui::new(&source);
+        for (trigger, content, open) in [
+            ("numeric-trigger", "numeric-content", true),
+            ("string-trigger", "string-content", false),
+        ] {
+            let trigger = ui.node(trigger);
+            let content = ui.node(content);
+            assert_eq!(ui.tree.semantic_node(trigger).unwrap().controls, [content]);
+            assert!(
+                ui.tree
+                    .semantic_node(content)
+                    .unwrap()
+                    .labelled_by_targets()
+                    .eq([trigger])
+            );
+            assert_eq!(
+                ui.tree.pseudo_state(content).contains(PseudoState::OPEN),
+                open
+            );
+        }
+        for (index, (trigger, expected)) in ["string-trigger", "numeric-trigger", last_trigger]
+            .into_iter()
+            .zip(changes)
+            .enumerate()
+        {
+            let target = ui.node(trigger);
+            let key = ui
+                .runtime
+                .handle(
+                    &mut ui.tree,
+                    &mut ui.store,
+                    ui.mount.root(),
+                    ControlInput {
+                        target,
+                        seat: SeatId::PRIMARY,
+                        source: ChangeSource::Programmatic,
+                        event: ControlEvent::Activate,
+                    },
+                )
+                .unwrap();
+            assert_eq!(ui.payloads(), std::slice::from_ref(&expected));
+            assert!(ui.runtime.acknowledge_write(
+                &mut ui.tree,
+                &mut ui.store,
+                key,
+                WriteOutcome::Accepted {
+                    canonical: expected,
+                    revision: 10 + index as u64,
+                },
+            ));
+        }
+    }
 }
 
 #[test]

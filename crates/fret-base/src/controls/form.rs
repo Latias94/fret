@@ -936,16 +936,15 @@ impl BaseRuntime {
         if input == field.root {
             return None;
         }
+        let candidates = || {
+            std::iter::once(input).chain(field.parts.iter().filter_map(|binding| {
+                (binding.owner.part == INPUT && binding.node != input).then_some(binding.node)
+            }))
+        };
         let target = |fallback| {
-            direct_target(self, tree, input, fallback)
-                .or_else(|| {
-                    field
-                        .parts
-                        .iter()
-                        .filter(|binding| binding.owner.part == INPUT && binding.node != input)
-                        .find_map(|binding| direct_target(self, tree, binding.node, fallback))
-                })
-                .or_else(|| nested_target(self, tree, input, fallback))
+            candidates()
+                .find_map(|node| direct_target(self, tree, node, fallback))
+                .or_else(|| candidates().find_map(|node| nested_target(self, tree, node, fallback)))
         };
         target(false).or_else(|| target(true))
     }
@@ -1419,7 +1418,8 @@ impl BaseRuntime {
     }
 
     /// Notifies Base after the host applies a text replacement outside the input dispatcher.
-    /// Native accessibility replacements and PRIMARY paste are complete edits for Field-owned ports.
+    /// Native accessibility replacements commit number editors and Field-owned text ports.
+    /// PRIMARY paste commits Field-owned text ports.
     pub fn notify_text_edited(
         &mut self,
         tree: &mut UiTree,
@@ -1430,6 +1430,20 @@ impl BaseRuntime {
     ) {
         if !self.owns(tree, store) || tree.marked_range_utf16(editor).is_some() {
             return;
+        }
+        if source == ChangeSource::Programmatic {
+            let _ = self.update_number_text(
+                tree,
+                store,
+                EditOrigin {
+                    target: editor,
+                    surface,
+                    seat: SeatId::PRIMARY,
+                    source,
+                },
+                true,
+                ChangeReason::Typing,
+            );
         }
         if let Some(id) = self.text_field_at(tree, editor)
             && let Some(edit) = tree.text_edit(editor)

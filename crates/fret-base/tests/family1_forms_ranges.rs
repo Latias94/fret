@@ -1028,6 +1028,65 @@ template Main {
 }
 
 #[test]
+fn required_field_searches_every_input_wrapper_before_submitting() {
+    let mut ui = Ui::new(
+        r#"
+@fret(1)
+action save() = "save"
+template Main {
+    form {
+        flex-direction: "column"
+        on submit => emit save()
+        field &field { key: "field"; required: true
+            box @part(input) { text("Title") }
+            box @part(input) {
+                text_input &editor { key: "editor"; width: 100px; height: 28px }
+            }
+        }
+        button &save @part(trigger) { key: "save"; width: 100px; height: 28px }
+    }
+}
+"#,
+    );
+    assert!(!ui.click_submit());
+    assert_eq!(ui.tree.focused(), Some(ui.node("editor")));
+    assert_eq!(
+        ui.tree.state_attr(ui.node("field"), "data-error-code"),
+        Some("valueMissing")
+    );
+}
+
+#[test]
+fn split_with_no_measured_travel_exposes_a_fixed_domain_until_resized() {
+    let mut ui = Ui::new(
+        r#"
+@fret(1)
+state split_width: Int = 8
+template Main {
+    split_pane &split { key: "split"
+        width: split_width
+        height: 28px
+        default-value: 0.6
+        box @part(first)
+        box &divider @part(handle) { key: "divider"; width: 8px }
+        box @part(second)
+    }
+}
+"#,
+    );
+    let divider = ui.node("divider");
+    let semantic = ui.tree.semantic_node(divider).unwrap();
+    let numeric = semantic.numeric.unwrap();
+    assert_eq!(numeric.min, numeric.max);
+    assert!(!semantic.actions.contains(SemanticsActions::SET_VALUE));
+    ui.set("split_width", 100.into());
+    let semantic = ui.tree.semantic_node(divider).unwrap();
+    let numeric = semantic.numeric.unwrap();
+    assert_eq!([numeric.min, numeric.max, numeric.value], [0.0, 1.0, 0.6]);
+    assert!(semantic.actions.contains(SemanticsActions::SET_VALUE));
+}
+
+#[test]
 fn split_stays_collapsed_at_the_resized_minimum_and_restores_its_ratio() {
     let source = r#"
 @fret(1)

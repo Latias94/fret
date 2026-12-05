@@ -561,6 +561,7 @@ impl BaseRuntime {
         let seat = SeatId::PRIMARY;
         if control.edit_key().is_some()
             || !control.writable()
+            || !control.accepts_edit(value)
             || !tree.can_interact_for_seat(surface, seat, root, Interaction::Edit)
         {
             return None;

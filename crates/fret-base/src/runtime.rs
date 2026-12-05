@@ -152,6 +152,9 @@ impl ControlState {
         match &self.behavior {
             Behavior::Tabs(tabs) => tabs.keys.get(&node)?.as_str(),
             Behavior::Choices(choices) => choices.keys.get(&node)?.as_str(),
+            Behavior::Disclosure(disclosure) if self.spec.kind == crate::ControlKind::Accordion => {
+                disclosure.keys.get(&node)?.as_str()
+            }
             _ => self.keys.get(&node).map(SmolStr::as_str),
         }
     }
@@ -186,14 +189,17 @@ impl ControlState {
     }
 
     fn accepts_value(&self, value: &UiValue) -> bool {
-        if matches!(self.behavior, Behavior::Tabs(_)) {
-            matches!(
-                value,
-                UiValue::Null | UiValue::Str(_) | UiValue::I64(_) | UiValue::U64(_)
-            )
-        } else {
-            self.behavior.accepts(value)
-        }
+        self.behavior.accepts(value)
+    }
+
+    fn accepts_edit(&self, value: &UiValue) -> bool {
+        // Selection requests carry a RowKey even when the backing path is nullable.
+        self.accepts_value(value)
+            && !(matches!(
+                self.spec.kind,
+                crate::ControlKind::Tabs | crate::ControlKind::RadioGroup
+            ) && *value == UiValue::Null
+                && self.port.request_route().is_some())
     }
 }
 
@@ -220,6 +226,7 @@ pub struct BaseRuntime {
     transactional_row_source: Option<PathId>,
     active_edits: FxHashSet<ControlId>,
     scrubs: FxHashMap<PointerId, ControlId>,
+    button_space: Option<choices::SpacePress>,
     timed: timers::TimedControls,
     paused_toasts: FxHashSet<ControlId>,
     indicators: FxHashSet<ControlId>,
@@ -844,6 +851,8 @@ impl BaseRuntime {
             crate::controls::tabs::clear_part_focus(tree, node, owner.part);
         } else if let Behavior::Choices(choices) = &mut control.behavior {
             choices.keys.remove(&node);
+        } else if let Behavior::Disclosure(disclosure) = &mut control.behavior {
+            disclosure.keys.remove(&node);
         }
         self.owners.remove(&node);
         if let Some(projector) = &self.projector {
@@ -868,6 +877,7 @@ impl BaseRuntime {
             Behavior::TreeView(_) => self.retire_tree_view(tree, store, id),
             _ => {}
         }
+        self.retire_button_space(tree, id);
         self.timed.remove(&id);
         self.ranges.remove(&id);
         self.indicators.remove(&id);
@@ -955,33 +965,28 @@ impl BaseRuntime {
     ) -> bool {
         let control = &mut self.controls[owner.control];
         let value = mount.active_prop(store, node, "item-key");
-        if let Behavior::Tabs(tabs) = &mut control.behavior {
+        let typed_keys = match &mut control.behavior {
+            Behavior::Tabs(tabs) => Some(&mut tabs.keys),
+            Behavior::Choices(choices) => Some(&mut choices.keys),
+            Behavior::Disclosure(disclosure)
+                if control.spec.kind == crate::ControlKind::Accordion =>
+            {
+                Some(&mut disclosure.keys)
+            }
+            _ => None,
+        };
+        if let Some(keys) = typed_keys {
             let key = value
                 .as_ref()
                 .and_then(RowKey::from_value)
                 .or_else(|| tree.key(node).map(RowKey::from));
-            if tabs.keys.get(&node) == key.as_ref() {
+            if keys.get(&node) == key.as_ref() {
                 return false;
             }
             if let Some(key) = key {
-                tabs.keys.insert(node, key);
+                keys.insert(node, key);
             } else {
-                tabs.keys.remove(&node);
-            }
-            return true;
-        }
-        if let Behavior::Choices(choices) = &mut control.behavior {
-            let key = value
-                .as_ref()
-                .and_then(RowKey::from_value)
-                .or_else(|| tree.key(node).map(RowKey::from));
-            if choices.keys.get(&node) == key.as_ref() {
-                return false;
-            }
-            if let Some(key) = key {
-                choices.keys.insert(node, key);
-            } else {
-                choices.keys.remove(&node);
+                keys.remove(&node);
             }
             return true;
         }

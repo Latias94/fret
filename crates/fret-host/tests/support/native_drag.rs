@@ -1,8 +1,9 @@
 use super::{
     ActiveDrag, Drag, HostApp, HostWindowId, HostedSurface, Mouse, MouseDrag, PointerButton,
-    PointerId, SurfaceId, Surfaces, has_active_overlay,
+    PointerId, SurfaceId, Surfaces, has_active_overlay, native_mouse_event,
 };
 use crate::session::driver::suspend_surface;
+use crate::session::window::SurfaceCoordinates;
 use fret_core::text::TextLayoutCache;
 use fret_core::{
     NodeId, NodeKind, NodeStyle, UiAction, UiTree,
@@ -11,6 +12,7 @@ use fret_core::{
     semantics::{SemanticsFlags, SemanticsNode},
 };
 use fret_render::Rect;
+use winit::dpi::PhysicalPosition;
 use winit::keyboard::ModifiersState;
 
 const CHILD: HostWindowId = HostWindowId(2);
@@ -46,6 +48,48 @@ fn start(ui: &mut HostedSurface) {
         );
     }
     assert!(ui.tree.drag_session().is_some());
+}
+
+#[test]
+fn mouse_release_after_cursor_left_does_not_click_at_the_last_in_window_point() {
+    let mut ui = surface();
+    let root = ui.root;
+    let button = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
+    ui.tree.append_child(root, button).unwrap();
+    set_bounds(&mut ui.tree, button);
+    ui.tree
+        .set_click_action(button, Some(fret_core::ActionId(1)));
+    let mapping = SurfaceCoordinates::new([80, 40], 1.0, 1.0).mapping();
+    let cursor = Some(PhysicalPosition::new(2.0, 2.0));
+    let pointer = PointerId::Mouse;
+    let down =
+        native_mouse_event(Mouse::Down(PointerButton::Primary), mapping, cursor, false).unwrap();
+    let _ = ui.tree.dispatch(root, down, Default::default());
+    let moved = native_mouse_event(
+        Mouse::Move([-1.0, -1.0]),
+        mapping,
+        Some(PhysicalPosition::new(1.0, 1.0)),
+        false,
+    )
+    .unwrap();
+    let _ = ui.tree.dispatch(root, moved, Default::default());
+    assert_eq!(ui.tree.pointer_capture(pointer).unwrap().target, button);
+    let _ = ui.tree.dispatch(
+        root,
+        fret_core::InputEvent::PointerLeave { id: pointer },
+        Default::default(),
+    );
+
+    let release = native_mouse_event(
+        Mouse::Up(PointerButton::Primary),
+        mapping,
+        Some(PhysicalPosition::new(1.0, 1.0)),
+        true,
+    )
+    .unwrap();
+    let _ = ui.tree.dispatch(root, release, Default::default());
+    assert!(ui.tree.pointer_capture(pointer).is_none());
+    assert!(ui.tree.pending_actions().is_empty());
 }
 
 #[test]

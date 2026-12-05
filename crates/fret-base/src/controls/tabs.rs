@@ -221,10 +221,8 @@ pub(crate) fn step(
             result.changes = Some(header);
         }
         if view.writable && !navigate {
-            // The activation dispatcher accepts string proposals. The submit path
-            // resolves this address to the typed key before writing or projecting it.
             result.proposal = Some(EditProposal::absolute(
-                UiValue::from(tab.key.as_str()),
+                tab.row_key.to_value(),
                 EditPhase::Commit,
                 ChangeReason::TriggerToggle,
             ));

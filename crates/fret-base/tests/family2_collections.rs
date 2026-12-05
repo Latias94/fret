@@ -714,6 +714,30 @@ fn combobox_enter_submits_the_form_if_the_active_option_cannot_write() {
 }
 
 #[test]
+fn autocomplete_opens_on_the_initial_numeric_selection() {
+    let mut fixture = Fixture::new(
+        r#"
+            autocomplete &collection {
+                key: "collection"
+                default-value: 42
+                text_input @part(input) { key: "editor"; width: 160px; height: 24px }
+                box @part(content) {
+                    text @part(option) { item-key: 1; value: "Alder"; height: 24px }
+                    text @part(option) { item-key: 42; value: "Cypress"; height: 24px }
+                }
+            }
+        "#,
+    );
+    assert_eq!(fixture.collection().inline_input_value(), "Cypress");
+    fixture.focus("editor");
+    fixture.key(KeyCode::Arrow(fret_core::NavDirection::Down));
+    assert_eq!(
+        fixture.collection().highlighted_value(),
+        Some(&UiValue::I64(42))
+    );
+}
+
+#[test]
 fn autocomplete_replaces_the_query_with_the_selected_numeric_option_label() {
     let mut fixture = Fixture::new(
         r#"

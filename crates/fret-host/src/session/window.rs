@@ -511,6 +511,16 @@ impl ImeCache {
         self.invalidate_cursor_area();
     }
 
+    fn disable_editor(&mut self, target: ImeTarget, ui: &mut HostedSurface, os: &str) {
+        let _ = ui.tree.discard_text_preedit(ui.root, target.node);
+        if native_ime_consumes_terminating_key(os, &Ime::Disabled) {
+            ui.tree.finish_ime_key_sequence(ui.root);
+        }
+        if let Some(target) = ImeTarget::current(target.surface, ui) {
+            self.native_disabled(target);
+        }
+    }
+
     fn owns_key(
         &mut self,
         surface: SurfaceId,
@@ -550,6 +560,7 @@ records! {
         pub(super) a11y: Accessibility, pub(super) modifiers: NativeModifiers,
         pub(super) semantic_flush: bool,
         pub(super) cursor: Option<PhysicalPosition<f64>>, pub(super) lock: LockOwner, pub(super) frame: Option<Instant>,
+        pub(super) cursor_outside: bool,
         pub(super) mouse_press: Option<PhysicalPosition<f64>>,
         pub(super) trackpad: TrackpadHandoff,
         #[cfg(target_os = "windows")]
@@ -595,7 +606,7 @@ impl NativeWindow {
                 a11y: Accessibility::default(),
                 semantic_flush: false,
                 modifiers: NativeModifiers::default(), cursor: None, lock: LockOwner::None,
-                mouse_press: None, trackpad: TrackpadHandoff::default(),
+                cursor_outside: false, mouse_press: None, trackpad: TrackpadHandoff::default(),
                 #[cfg(target_os = "windows")]
                 fractional_wheel: super::input::FractionalWheelTail::default(),
                 caret_clock: CaretClock::new(Instant::now()), ime: ImeCache::default(),
@@ -1020,11 +1031,7 @@ impl NativeWindow {
                 None
             }
             Ime::Disabled => {
-                let _ = ui.tree.discard_text_preedit(ui.root, target.node);
-                ui.tree.finish_ime_key_sequence(ui.root);
-                if let Some(target) = ImeTarget::current(surface, ui) {
-                    self.ime.native_disabled(target);
-                }
+                self.ime.disable_editor(target, ui, std::env::consts::OS);
                 self.window.request_redraw();
                 None
             }

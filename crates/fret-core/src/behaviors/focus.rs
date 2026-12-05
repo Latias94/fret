@@ -195,6 +195,11 @@ impl UiTree {
         self.clear_space_press_where(|_, _, owner| owner == target);
     }
 
+    /// Disarms a matching Space press when the host consumes its release.
+    pub fn cancel_control_space_on_key_up(&mut self, surface: NodeId, stroke: &KeyStroke) -> bool {
+        self.release_control_space(surface, stroke).is_some()
+    }
+
     pub fn control_space_pressed(&self, target: NodeId) -> bool {
         self.space_press_target() == Some(target)
     }

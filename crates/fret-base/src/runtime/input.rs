@@ -62,7 +62,7 @@ impl SemanticDispatch {
     }
 }
 
-enum NumberTextOutcome {
+pub(crate) enum NumberTextOutcome {
     Edited,
     Committed,
     AwaitingReceipt,
@@ -306,7 +306,7 @@ impl BaseRuntime {
         };
         if value
             .as_ref()
-            .is_some_and(|value| !control.behavior.accepts(value))
+            .is_some_and(|value| !control.accepts_edit(value))
         {
             return None;
         }
@@ -527,11 +527,16 @@ impl BaseRuntime {
             || matches!(event, InputEvent::KeyDown { stroke, repeat: false } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
         let mut confirmed_field_edit = false;
         if let Some((id, node)) = editor {
+            let origin = EditOrigin {
+                target: node,
+                surface,
+                seat: SeatId::PRIMARY,
+                source: ChangeSource::Keyboard,
+            };
             let blurred = tree.focused_for_seat(seat) != Some(node)
                 || !tree.window_has_focus(tree.interaction_root(node));
             if blurred && self.number_text_pending(id) {
-                match self.update_number_text(tree, store, surface, node, true, ChangeReason::Blur)
-                {
+                match self.update_number_text(tree, store, origin, true, ChangeReason::Blur) {
                     Some(NumberTextOutcome::Rejected) => self.end_blurred_number_edit(tree, id),
                     None | Some(NumberTextOutcome::Cancelled) => {
                         self.cancel_edit(tree, id, false, ChangeReason::Blur);
@@ -554,7 +559,7 @@ impl BaseRuntime {
                 response.consumed = true;
             } else if !composing && confirm && seat == SeatId::PRIMARY {
                 confirmed_field_edit = self
-                    .update_number_text(tree, store, surface, node, true, ChangeReason::Typing)
+                    .update_number_text(tree, store, origin, true, ChangeReason::Typing)
                     .is_some();
                 response.consumed |= confirmed_field_edit;
             } else if seat == SeatId::PRIMARY
@@ -570,7 +575,7 @@ impl BaseRuntime {
                 } else {
                     ChangeReason::Typing
                 };
-                let _ = self.update_number_text(tree, store, surface, node, false, reason);
+                let _ = self.update_number_text(tree, store, origin, false, reason);
             }
         }
         if let InputEvent::PointerUp {
@@ -731,6 +736,14 @@ impl BaseRuntime {
         let surface = input.surface;
         let tree = &mut *input.tree;
         if !down && tree.take_middle_click(surface, pointer).is_none() {
+            return false;
+        }
+        // Explicit primary capture retargets other buttons to its owner.
+        if input
+            .capture_before
+            .is_some_and(|capture| capture.button == PointerButton::Primary)
+            && tree.pointer_press_count(pointer).is_none()
+        {
             return false;
         }
         let Some((id, target)) =
@@ -914,6 +927,7 @@ impl BaseRuntime {
         request: SemanticActionRequest,
     ) -> Option<EditKey> {
         let target = request.target;
+        let mut reason = ChangeReason::Programmatic;
         let event = match request.action {
             SemanticsActions::ACTIVATE | SemanticsActions::EXPAND | SemanticsActions::COLLAPSE => {
                 ControlEvent::Activate
@@ -925,6 +939,9 @@ impl BaseRuntime {
                 let control = &self.controls[id];
                 match &control.behavior {
                     Behavior::DragNumber(number) if self.number_input(target).is_some() => {
+                        if request.action == SemanticsActions::SET_VALUE {
+                            reason = ChangeReason::Typing;
+                        }
                         let current = number.numeric(&control.accepted);
                         let action = if request.numeric.is_some() {
                             SemanticsActions::SET_VALUE
@@ -943,7 +960,7 @@ impl BaseRuntime {
             }
             _ => return None,
         };
-        self.handle(
+        self.handle_with_reason(
             tree,
             store,
             surface,
@@ -953,6 +970,7 @@ impl BaseRuntime {
                 seat,
                 event,
             },
+            reason,
         )
     }
 
@@ -974,15 +992,15 @@ impl BaseRuntime {
         .then_some((owner.control, node))
     }
 
-    fn update_number_text(
+    pub(crate) fn update_number_text(
         &mut self,
         tree: &mut UiTree,
         store: &mut DataStore,
-        surface: NodeId,
-        node: NodeId,
+        origin: EditOrigin,
         submit: bool,
         reason: ChangeReason,
     ) -> Option<NumberTextOutcome> {
+        let node = origin.target;
         let (id, _) = self.number_input(node)?;
         let control = &self.controls[id];
         let Behavior::DragNumber(number) = &control.behavior else {
@@ -992,7 +1010,7 @@ impl BaseRuntime {
             || !number.valid()
             || control.port.is_secret(store)
             || tree.marked_range_utf16(node).is_some()
-            || !tree.can_interact_for_seat(surface, SeatId::PRIMARY, node, Interaction::Edit)
+            || !tree.can_interact_for_seat(origin.surface, origin.seat, node, Interaction::Edit)
             || number.pressed.is_some()
             || control.draft.is_some() && control.draft_phase() != Some(DraftPhase::Editing)
         {
@@ -1023,17 +1041,7 @@ impl BaseRuntime {
             control.read_view(),
         )
         .proposal;
-        self.begin_edit(
-            tree,
-            id,
-            EditOrigin {
-                target: node,
-                surface,
-                seat: SeatId::PRIMARY,
-                source: ChangeSource::Keyboard,
-            },
-            reason,
-        )?;
+        self.begin_edit(tree, id, origin, reason)?;
         let control = &mut self.controls[id];
         let draft = control.value_state.draft.as_mut()?;
         if draft.reason != ChangeReason::ImeCommit || !submit {

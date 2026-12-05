@@ -1854,10 +1854,17 @@ impl<A: HostApp> Driver<A> {
         match route {
             PointerRoute::Pane { item, local } => {
                 let surface = dock.surface(item);
-                if !scrolling && (source == PointerId::Mouse || !matches!(phase, Mouse::Up(_))) {
+                let outside_release = source == PointerId::Mouse
+                    && matches!(phase, Mouse::Up(_))
+                    && position.is_none();
+                if !scrolling
+                    && !outside_release
+                    && (source == PointerId::Mouse || !matches!(phase, Mouse::Up(_)))
+                {
                     dock.hovered.insert(source, item);
                 }
                 if !scrolling
+                    && !outside_release
                     && (matches!(phase, Mouse::Down(PointerButton::Primary))
                         || capture.is_some() && !ending)
                     && let Some(placement) = map
@@ -1885,7 +1892,10 @@ impl<A: HostApp> Driver<A> {
                 if end_raise {
                     self.submit_dock_pointer(event_loop, logical);
                 }
-                Some((surface, phase.at(source, local)))
+                Some((
+                    surface,
+                    phase.at(source, if outside_release { point } else { local }),
+                ))
             }
             PointerRoute::Dock(logical) => {
                 if matches!(phase, Mouse::Down(PointerButton::Primary)) {
@@ -2855,6 +2865,7 @@ impl<A: HostApp> Driver<A> {
                 self.session.cursor_window = Some(id);
             }
             WindowEvent::CursorMoved { position, .. } => {
+                window.cursor_outside = false;
                 if id == HostWindowId::PRIMARY
                     && let Some(dock) = &mut self.session.dock
                 {
@@ -2883,6 +2894,7 @@ impl<A: HostApp> Driver<A> {
                 if window.lock != LockOwner::None {
                     return;
                 }
+                window.cursor_outside = true;
                 let dragging = self.session.drag.attached_to(id);
                 let dock_drag = id == HostWindowId::PRIMARY
                     && self.session.dock.as_ref().is_some_and(|dock| {
