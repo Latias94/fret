@@ -39,17 +39,16 @@ style (.studio-outliner-row[data-active="true"]) {
     ring-color: $(border.focus)
 }
 style (.studio-outliner-row[data-drop-zone="inside"]) {
-    ring-width: 2
-    ring-offset: -2
-    ring-color: $(border.focus)
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
 }
 style (.studio-outliner-row[data-drop-zone="before"]) {
-    border-top-width: 1
-    border-color: $(border.focus)
+    inset-shadow-color: $(border.focus)
+    inset-shadow-offset-y: 1px
 }
 style (.studio-outliner-row[data-drop-zone="after"]) {
-    border-bottom-width: 1
-    border-color: $(border.focus)
+    inset-shadow-color: $(border.focus)
+    inset-shadow-offset-y: -1px
 }
 style (.studio-outliner-fold) {
     height: $(density.row)
