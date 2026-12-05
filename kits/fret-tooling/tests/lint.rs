@@ -291,3 +291,316 @@ fn swipe_content_is_separate_from_its_scroll_view() {
         0,
     );
 }
+
+#[test]
+fn interactive_paint_collisions_follow_fret_cascade_order() {
+    let check = |rules: &str, expected| {
+        count(
+            &format!("{rules}\ntemplate Main {{ button {{ class: \"trigger\" }} }}"),
+            "W112",
+            expected,
+        );
+    };
+    let pressed = "style (.trigger:active) { bg: #111111 }";
+    let open = "style (.trigger:open) { background: #222222 }";
+    check(&format!("{pressed}\n{open}"), 1);
+    check(&format!("{open}\n{pressed}"), 0);
+    check(
+        &format!("{pressed}\n{open}\nstyle (.trigger:open:active) {{ bg: #111111 }}"),
+        0,
+    );
+    check(
+        &format!("{pressed}\n{}", open.replace(":open", ":open:not(:active)")),
+        0,
+    );
+    check(
+        &format!("{pressed}\n{}", open.replace(".trigger", ".other")),
+        0,
+    );
+    check(&format!("{pressed}\nlayer base {{ {open} }}"), 0);
+    check(
+        &format!("{pressed}\n{}", open.replace("#222222", "#111111")),
+        0,
+    );
+    check(
+        &format!("{pressed}\n{}", open.replace(":open", ":selected:disabled")),
+        0,
+    );
+    check(
+        "style (.trigger) { :disabled { color: #111111 } :hover { text-color: #222222 } }",
+        1,
+    );
+    check(
+        "style (.trigger) { :disabled { color: #111111 } :hover:not(:active, :disabled) { color: #222222 } }",
+        0,
+    );
+    count(
+        r#"
+template Card { button export @part(trigger) }
+style (Card::part(trigger):active) { bg: #111111 }
+style (Card::part(trigger):hover) { bg: #222222 }
+template Main { Card }
+"#,
+        "W112",
+        1,
+    );
+}
+
+#[test]
+fn icon_buttons_need_an_accessible_name() {
+    for (props, children, expected) in [
+        ("", "", 1),
+        (r#"aria-label: "  ";"#, "", 1),
+        (r#"aria-label: "Save";"#, "", 0),
+        (r##"labelled-by: "#caption";"##, "", 0),
+        (r#"label: "Save";"#, "", 0),
+        ("", r#"text("Save");"#, 0),
+        ("", "text { class: \"caption\" }", 0),
+        ("aria-hidden: true;", "", 0),
+        ("", "slot caption;", 0),
+    ] {
+        count(
+            &format!(
+                r#"style (.caption) {{ value: "Save" }}
+template Main {{ box {{ text &caption {{ value: "Save" }} button {{ {props} icon {{ path: "M0 0 H10" }} {children} }} }} }}"#
+            ),
+            "W113",
+            expected,
+        );
+    }
+    count(
+        r#"template Main { base_button { box @part(trigger) { icon { path: "M0 0 H10" } } } }"#,
+        "W113",
+        1,
+    );
+    count(
+        r#"template Main { box { box @part(close) { focusable: true; icon { path: "M0 0 H10" } } } }"#,
+        "W113",
+        1,
+    );
+}
+
+#[test]
+fn splitter_cursor_may_come_from_a_rule_or_directional_expression() {
+    for (style, cursor, expected) in [
+        ("", "", 1),
+        ("", r#"cursor: "pointer";"#, 1),
+        ("", r#"cursor: "col-resize";"#, 0),
+        (r#"style (.handle) { cursor: "row-resize" }"#, "", 0),
+        ("", r#"cursor: vertical ? "ns-resize" : "ew-resize";"#, 0),
+    ] {
+        count(
+            &format!(
+                r#"{style}
+template Main {{ param vertical: Bool = false
+    split_pane {{ box @part(first); box @part(second); box @part(handle) {{ class: "handle"; {cursor} }} }}
+}}"#
+            ),
+            "W114",
+            expected,
+        );
+    }
+    count(
+        r#"template Main { box { role: "separator"; aria-orientation: "vertical"; focusable: true } }"#,
+        "W114",
+        1,
+    );
+    count(
+        r#"template Main { box { role: "separator"; aria-orientation: "vertical" } }"#,
+        "W114",
+        0,
+    );
+}
+
+#[test]
+fn multiline_submit_distinguishes_editor_commit_and_keymap_routes() {
+    let check = |options: &str, shortcut: &str, expected| {
+        count(
+            &format!(
+                r#"action save() = "editor.save"
+{shortcut}
+template Main {{ text_input {{ {options} on submit => emit save() }} }}"#
+            ),
+            "W115",
+            expected,
+        );
+    };
+    check("multiline: true;", "", 1);
+    check("multiline: false;", "", 0);
+    check("multiline: true; primary-enter-submit: true;", "", 1);
+    check(
+        "multiline: true;",
+        r#"keymap { @shortcut("Primary+Enter", save, allow-in-text-input: true) }"#,
+        0,
+    );
+    check(
+        "multiline: true;",
+        r#"keymap { @shortcut("Primary+Enter", save) }"#,
+        1,
+    );
+    check(
+        "multiline: true;",
+        r#"keymap { @shortcut("Enter", save, allow-in-text-input: true) }"#,
+        1,
+    );
+    for (policy, options, expected) in [
+        ("enter", "", 1),
+        ("enter", "primary-enter-submit: true", 0),
+        ("blur", "", 0),
+    ] {
+        count(
+            &format!(
+                "template Main {{ state draft: String = \"\"\ntext_area {{ value <=> draft using {policy}; {options} }} }}"
+            ),
+            "W115",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn keyed_value_narrowing_requires_evidence_of_numeric_keys() {
+    for (kind, keys, item_key, expected) in [
+        ("String?", "RowKey", "item.id", 1),
+        ("String?", "Int", "item.id", 1),
+        ("String?", "String", "item.id", 0),
+        ("RowKey?", "RowKey", "item.id", 0),
+        ("String?", "RowKey", "\"fixed\"", 0),
+    ] {
+        count(
+            &format!(
+                r#"struct Choice {{ id: {keys}; label: String }}
+template Main {{
+    param items: List<Choice> = []
+    param inout selected: {kind} = null
+    listbox {{
+        value <=>? selected
+        for item in (items) key (item.id) {{ text @part(option) {{ item-key: {item_key}; value: item.label }} }}
+    }}
+}}"#
+            ),
+            "W116",
+            expected,
+        );
+    }
+    count(
+        r#"
+template Main {
+    state selected: List<String> = []
+    checkbox_group { value <=> selected; text("One") @part(item) { item-key: 1 } }
+}
+"#,
+        "W116",
+        1,
+    );
+}
+
+#[test]
+fn retained_motion_checks_the_opposite_pose_per_animated_property() {
+    let check = |rules: &str, expected| {
+        count(
+            &format!(
+                r#"{rules}
+template Main {{ toast_viewport {{ box @part(item) {{ class: "toast" }} }} }}"#
+            ),
+            "W117",
+            expected,
+        );
+    };
+    let exit = "style (.toast:ending) { opacity: 0; @transition(opacity, 120ms, \"ease-out\") }";
+    check(exit, 1);
+    check(&exit.replace(":ending", ":starting"), 1);
+    check(&exit.replace("120ms", "0ms"), 0);
+    check(
+        &format!("{exit}\nstyle (.toast:starting) {{ opacity: 0 }}"),
+        0,
+    );
+    check(
+        &format!("{exit}\nstyle (.toast:starting) {{ scale-x: 0.9 }}"),
+        1,
+    );
+    for (closed, expected) in [
+        ("", 1),
+        (r#"style (.panel[data-state="closed"]) { opacity: 0 }"#, 0),
+    ] {
+        count(
+            &format!(
+                r#"style (.panel) {{ @transition(opacity, 120ms, "ease-out") }}
+style (.panel[data-state="open"]) {{ opacity: 1 }}
+{closed}
+template Main {{ popover {{ button("Open") @part(trigger); box @part(content) {{ class: "panel" }} }} }}"#
+            ),
+            "W117",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn alert_text_checks_effective_single_line_and_ellipsis_settings() {
+    for property in [
+        r#"text-overflow: "ellipsis""#,
+        "wrap: false",
+        "max-lines: 1",
+        r#"white-space: "nowrap""#,
+    ] {
+        count(
+            &format!(
+                "template Main {{ text(\"A validation error\") {{ role: \"alert\"; {property} }} }}"
+            ),
+            "W118",
+            1,
+        );
+        count(
+            &format!(
+                "template Main {{ text(\"A status message\") {{ role: \"status\"; {property} }} }}"
+            ),
+            "W118",
+            0,
+        );
+    }
+    let alert = r#"
+style (.feedback) { text-overflow: "ellipsis" }
+template Main { field { box @part(input); box @part(error) { text("Error") { class: "feedback" } } } }
+"#;
+    count(alert, "W118", 1);
+    count(
+        &alert.replace(
+            r#"class: "feedback""#,
+            r#"class: "feedback"; text-overflow: "clip""#,
+        ),
+        "W118",
+        0,
+    );
+}
+
+#[test]
+fn custom_numeric_roles_require_a_range_and_current_value() {
+    for (style, body, expected) in [
+        ("", r#"box { role: "slider" }"#, 1),
+        ("", r#"box { role: "spinbutton"; aria-valuenow: 2 }"#, 1),
+        (
+            r#"style (.scrub) { role: "spinbutton" }"#,
+            r#"box { class: "scrub" }"#,
+            1,
+        ),
+        ("", r#"box { role: "slider"; aria-hidden: true }"#, 0),
+        ("", r#"box { role: "progressbar" }"#, 0),
+        (
+            "",
+            r#"slider { role: "slider"; box @part(thumb) { role: "slider" } }"#,
+            0,
+        ),
+        (
+            "",
+            r#"drag_number { text @part(input) { role: "spinbutton" } }"#,
+            0,
+        ),
+    ] {
+        count(
+            &format!("{style}\ntemplate Main {{ {body} }}"),
+            "W119",
+            expected,
+        );
+    }
+}

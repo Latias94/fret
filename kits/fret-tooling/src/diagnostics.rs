@@ -1,7 +1,7 @@
 //! Stable diagnostics over a Fret source revision and its descriptor projection.
 
 pub use crate::compiler_diagnostics::{
-    Diagnostic, Severity, apply_fixes, check_blueprint, check_error,
+    Applicability, Diagnostic, RelatedSpan, Severity, apply_fixes, check_blueprint, check_error,
 };
 
 use fret_data::schema::{DescriptorCatalog, TagDescriptor};
@@ -101,6 +101,15 @@ impl SourceDiagnostic {
         result.span = self.primary.bytes;
         result.line = self.primary.start.line + 1;
         result.column = self.primary.start.character + 1;
+        result.related_spans = self
+            .related
+            .into_iter()
+            .map(|location| RelatedSpan {
+                uri: location.uri,
+                span: location.span.bytes,
+                message: "Related source".into(),
+            })
+            .collect();
         if let Some(fix) = self
             .fixes
             .into_iter()
@@ -108,6 +117,7 @@ impl SourceDiagnostic {
         {
             result.fix = Some(fix.title);
             result.edits = fix.edits;
+            result.applicability = Some(Applicability::MachineApplicable);
         }
         result.version = Some(self.revision);
         result

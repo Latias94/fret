@@ -1,7 +1,12 @@
-use fret_core::{FocusMode, NodeStyle, layout::Length};
+mod cascade;
+mod keyed;
+
+use std::collections::HashSet;
+
+use fret_core::{FocusMode, NodeStyle, layout::Length, semantics::SemanticsRole as Role};
 use fret_data::{
     BlueprintEntry, BlueprintError, BlueprintNode, PropExpr, SourceSpan, UiBlueprint, UiValue,
-    patch::CustomTagSpec,
+    patch::CustomTagSpec, schema::TypeGraph,
 };
 use fret_syntax::{
     SyntaxKind as K,
@@ -9,10 +14,12 @@ use fret_syntax::{
 };
 
 use crate::{
-    Diagnostic,
+    Diagnostic, RelatedSpan,
     compiler_diagnostics::{Palettes, palette_package},
     semantic::index::{child, key, trimmed},
 };
+
+use self::cascade::{Collision, NodeStyles, StyleIndex};
 
 const POPUP_COLLECTIONS: &[&str] = &[
     "select",
@@ -26,6 +33,21 @@ const MODALS: &[&str] = &["dialog", "alert_dialog", "sheet", "drawer"];
 const ANCHORED_OVERLAYS: &[&str] = &["popover", "hover_card", "tooltip", "menu", "context_menu"];
 const SCROLL_PROPS: &[&str] = &["overscroll-behavior", "scroll-axis"];
 const ORIGIN_PROPS: &[&str] = &["origin-x", "origin-y"];
+const MOTION_PROPS: &[&str] = &[
+    "opacity",
+    "transform",
+    "translate-x",
+    "translate-y",
+    "translate-z",
+    "scale",
+    "scale-x",
+    "scale-y",
+    "rotation",
+    "rotate-x",
+    "rotate-y",
+    "skew-x",
+    "skew-y",
+];
 const DUPLICATE_PART: &str = "W110_DUPLICATE_PART_ANNOTATION";
 const REMOVE_DUPLICATE_PART: &str = "remove the duplicate @part annotation";
 
@@ -34,6 +56,7 @@ pub(crate) fn skin_contracts(
     uri: &str,
     tags: &[CustomTagSpec],
     palettes: &Palettes,
+    types: Option<&TypeGraph>,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let styles: Vec<_> = std::iter::once(blueprint.declarations.as_slice())
@@ -50,14 +73,41 @@ pub(crate) fn skin_contracts(
         uri,
         diagnostics: Vec::new(),
     };
+    let index = StyleIndex::new(blueprint);
     lint.shared_styles(palettes);
+    for collision in index.collisions() {
+        lint.state_override(collision);
+    }
+    let mut numeric_parts = HashSet::new();
     for control in descendants(&blueprint.declarations) {
         lint.node(control);
+        let local = index.for_node(control);
+        for collision in local.collisions() {
+            lint.state_override(collision);
+        }
+        if interactive_button(control, &local) {
+            lint.icon_name(control, &local, &index);
+        }
+        let role = text(local.definite_property("role"));
+        if role == Some("splitter")
+            || (role == Some("separator")
+                && local.definite_property("aria-orientation").is_some()
+                && explicit_interaction(control, &local))
+        {
+            lint.resize_cursor(control, &local);
+        }
+        lint.multiline_enter(control);
         let Some(spec) = tags.iter().find(|spec| spec.tag == control.tag) else {
             continue;
         };
         let mut parts = Vec::new();
         let complete = collect_parts(blueprint, &control.children, tags, &mut parts, 0);
+        if control.tag == "base_button"
+            && complete
+            && !parts.iter().any(|part| has_part(part, "trigger"))
+        {
+            lint.icon_name(control, &local, &index);
+        }
         lint.control(control, &parts, tags, complete);
         let mut row_parts = Vec::new();
         let has_authored_row = text(control.prop("row-template"))
@@ -107,6 +157,20 @@ pub(crate) fn skin_contracts(
             let Some(name) = text(part.prop("part")) else {
                 continue;
             };
+            let local = index.for_node(part);
+            if (name == "content"
+                && [MODALS, ANCHORED_OVERLAYS, POPUP_COLLECTIONS]
+                    .iter()
+                    .any(|tags| tags.contains(&control.tag.as_str())))
+                || (name == "item"
+                    && spec
+                        .control_metadata()
+                        .keyed_parts
+                        .iter()
+                        .any(|part| part.0 == name))
+            {
+                lint.closed_motion(part, &local, name == "content");
+            }
             let Some(projection) = spec
                 .projections()
                 .iter()
@@ -114,6 +178,28 @@ pub(crate) fn skin_contracts(
             else {
                 continue;
             };
+            if matches!(name, "trigger" | "close" | "clear")
+                && matches!(
+                    projection.role,
+                    Role::Button | Role::ComboBox | Role::CheckBox | Role::Switch
+                )
+                && !interactive_button(part, &local)
+                && !literal_bool(local.definite_property("focusable"), false)
+                && text(local.definite_property("focus-mode")) != Some("none")
+            {
+                lint.icon_name(part, &local, &index);
+            }
+            if projection.role == Role::Splitter {
+                lint.resize_cursor(part, &local);
+            }
+            if supplies_numeric_range(&control.tag)
+                && matches!(
+                    projection.role,
+                    Role::Slider | Role::SpinButton | Role::Splitter
+                )
+            {
+                numeric_parts.insert(part.span);
+            }
             let editable = name == "input"
                 && matches!(
                     control.tag.as_str(),
@@ -207,6 +293,23 @@ pub(crate) fn skin_contracts(
                 }
             }
         }
+    }
+    for node in descendants(&blueprint.declarations) {
+        let local = index.for_node(node);
+        if !supplies_numeric_range(&node.tag) && !numeric_parts.contains(&node.span) {
+            lint.numeric_range(node, &local);
+        }
+        if local
+            .definite_property("role")
+            .and_then(BlueprintEntry::as_str)
+            == Some("alert")
+            || has_part(node, "error")
+        {
+            lint.alert_text(node, node, &index);
+        }
+    }
+    for hit in keyed::narrowed_bindings(blueprint, tags, types) {
+        lint.keyed_value(hit);
     }
     diagnostics.extend(lint.diagnostics);
     diagnostics
@@ -435,6 +538,23 @@ struct SkinLint<'a> {
 }
 
 impl<'a> SkinLint<'a> {
+    fn warning(
+        &self,
+        span: SourceSpan,
+        code: &'static str,
+        message: impl Into<String>,
+        fix: &str,
+    ) -> Diagnostic {
+        Diagnostic::warning(
+            self.blueprint,
+            span,
+            self.uri,
+            code,
+            message.into(),
+            fix.into(),
+        )
+    }
+
     fn warn(
         &mut self,
         span: SourceSpan,
@@ -442,14 +562,287 @@ impl<'a> SkinLint<'a> {
         message: impl Into<String>,
         fix: &str,
     ) {
-        self.diagnostics.push(Diagnostic::warning(
-            self.blueprint,
+        self.diagnostics
+            .push(self.warning(span, code, message, fix));
+    }
+
+    fn related(&self, span: SourceSpan, message: impl Into<String>) -> RelatedSpan {
+        RelatedSpan::at(
+            self.blueprint.source_snapshot(span.file_id),
             span,
             self.uri,
-            code,
-            message.into(),
-            fix.to_owned(),
+            message,
+        )
+    }
+
+    fn warn_once(&mut self, item: Diagnostic) {
+        if !self
+            .diagnostics
+            .iter()
+            .any(|other| (other.code, &other.uri, other.span) == (item.code, &item.uri, item.span))
+        {
+            self.diagnostics.push(item);
+        }
+    }
+
+    fn state_override(&mut self, collision: Collision<'_>) {
+        let properties = collision.properties.join("`, `");
+        let mut item = self.warning(
+            collision.later.span,
+            "W112_SAME_TIER_STATE_OVERRIDE",
+            format!("this same-tier rule can override `:{}` paint (`{properties}`)", collision.state),
+            "guard the generic rule against the protected state, or put the higher-priority or combined state last",
+        );
+        item.related_spans = vec![
+            self.related(
+                collision.earlier.span,
+                format!("The intended `:{}` paint is declared here", collision.state),
+            ),
+            self.related(collision.later.span, "This rule wins by source order"),
+        ];
+        self.diagnostics.push(item);
+    }
+
+    fn icon_name(
+        &mut self,
+        node: &'a BlueprintNode,
+        styles: &NodeStyles<'_, '_>,
+        index: &StyleIndex<'a>,
+    ) {
+        if not_rendered(node)
+            || may_have_name(styles)
+            || icon_only(self.blueprint, index, &node.children, 0) != Some(true)
+        {
+            return;
+        }
+        self.warn_once(self.warning(
+            node.span,
+            "W113_UNNAMED_ICON_BUTTON",
+            "this icon-only button has no accessible name",
+            "give the button a nonempty aria-label or labelled-by reference",
         ));
+    }
+
+    fn resize_cursor(&mut self, handle: &BlueprintNode, styles: &NodeStyles<'_, '_>) {
+        if not_rendered(handle)
+            || styles.could_supply("cursor", |entry| match &entry.value {
+                PropExpr::Literal(value) => matches!(
+                    value.as_str(),
+                    Some("col-resize" | "row-resize" | "ew-resize" | "ns-resize")
+                ),
+                _ => true,
+            })
+        {
+            return;
+        }
+        self.warn_once(self.warning(
+            handle.span,
+            "W114_SPLITTER_MISSING_RESIZE_CURSOR",
+            "this splitter handle does not declare a resize cursor",
+            "set a directional resize cursor (ew-resize or ns-resize) on the handle",
+        ));
+    }
+
+    fn multiline_enter(&mut self, node: &BlueprintNode) {
+        let default_multiline = match node.tag.as_str() {
+            "text_area" | "text-area" => true,
+            "text_input" | "text-input" => false,
+            _ => return,
+        };
+        if !node
+            .prop("multiline")
+            .map_or(default_multiline, |entry| literal_bool(Some(entry), true))
+            || not_rendered(node)
+        {
+            return;
+        }
+        if let Some(handler) = node
+            .children
+            .iter()
+            .find(|child| child.tag == "on" && text(child.arg(0)) == Some("submit"))
+            && !has_submit_shortcut(self.blueprint, handler)
+        {
+            self.warn(
+                handler.span,
+                "W115_MULTILINE_ENTER_COMMIT_UNREACHABLE",
+                "plain Enter inserts a newline in this multiline editor and does not dispatch `submit`",
+                "bind a text-input-enabled shortcut to the same action, or provide a separate submit button",
+            );
+        } else if !literal_bool(node.prop("primary-enter-submit"), true)
+            && let Some(entry) = enter_commit(node)
+        {
+            self.warn(
+                entry.span,
+                "W115_MULTILINE_ENTER_COMMIT_UNREACHABLE",
+                "this multiline editor uses an Enter commit policy without a primary-Enter commit path",
+                "enable primary-enter-submit or use a change or blur commit policy",
+            );
+        }
+    }
+
+    fn keyed_value(&mut self, hit: keyed::NarrowedBinding<'_>) {
+        let kind = hit.kind.trim_end_matches('?');
+        let replacement = if kind.starts_with("List<") {
+            "List<RowKey>"
+        } else {
+            "RowKey"
+        };
+        let mut item = self.warning(
+            hit.declaration.prop("@type").map_or(hit.declaration.span, |ty| ty.span),
+            "W116_KEYED_PART_VALUE_TYPE_MISMATCH",
+            format!("`{}` narrows the `{}` selection to string keys", text(hit.declaration.arg(0)).unwrap_or("value"), hit.control.tag),
+            &format!("preserve `{replacement}` for numeric and string keys, or explicitly map the key domain to strings"),
+        );
+        item.related_spans.push(self.related(
+            hit.binding.span,
+            "This binding carries the keyed control's selection",
+        ));
+        if let Some(key) = hit.key {
+            item.related_spans
+                .push(self.related(key, "This item key can be numeric"));
+        }
+        self.diagnostics.push(item);
+    }
+
+    fn closed_motion(&mut self, part: &BlueprintNode, styles: &NodeStyles<'_, '_>, overlay: bool) {
+        let rules: Vec<_> = styles.matching_rules().collect();
+        for (rule, selector) in &rules {
+            let phase = if selector.state("ending") {
+                ":ending"
+            } else if selector.state("starting") {
+                ":starting"
+            } else if overlay && selector.data_state("open") {
+                "[data-state=\"open\"]"
+            } else {
+                continue;
+            };
+            let conditions = selector.without_presence();
+            let opposite = if phase == ":ending" {
+                "starting"
+            } else {
+                "ending"
+            };
+            let missing: Vec<_> = MOTION_PROPS
+                .iter()
+                .copied()
+                .filter(|&name| {
+                    rule.property(name).is_some()
+                        && !styles.has_fixed_property(name)
+                        && styles.has_transition_in_pose(name, selector)
+                        && !rules.iter().any(|(other, candidate)| {
+                            (candidate.data_state("closed")
+                                || !overlay && candidate.state(opposite))
+                                && other.property(name).is_some()
+                                && (conditions.implies(&candidate.without_presence())
+                                    || candidate.without_presence().matches_on(part))
+                        })
+                })
+                .collect();
+            if !missing.is_empty() {
+                let baseline = if overlay {
+                    "`[data-state=\"closed\"]`".to_owned()
+                } else {
+                    format!("`:{opposite}`")
+                };
+                let mut item = self.warning(
+                    rule.node.span,
+                    "W117_MISSING_CLOSED_MOTION_STATE",
+                    format!("`{phase}` animates {} without a matching {baseline} baseline on this retained part", missing.join(", ")),
+                    "declare the opposite pose on the same panel or recycled item so it can animate in both directions",
+                );
+                item.related_spans
+                    .push(self.related(part.span, "The retained part that uses this motion rule"));
+                self.warn_once(item);
+            }
+        }
+    }
+
+    fn alert_text(
+        &mut self,
+        alert: &'a BlueprintNode,
+        node: &'a BlueprintNode,
+        index: &StyleIndex<'a>,
+    ) {
+        if not_rendered(node) {
+            return;
+        }
+        if matches!(node.tag.as_str(), "text" | "rich_text" | "rich-text") {
+            let styles = index.for_node(node);
+            let truncation = styles
+                .definite_property("text-overflow")
+                .filter(|entry| matches!(entry.as_str(), Some("ellipsis" | "middle-ellipsis")))
+                .or_else(|| {
+                    styles.definite_property("max-lines").filter(|entry| {
+                        matches!(
+                            entry.value,
+                            PropExpr::Literal(
+                                UiValue::I64(1) | UiValue::U64(1) | UiValue::F64(1.0)
+                            )
+                        )
+                    })
+                })
+                .or_else(|| {
+                    styles
+                        .definite_property("white-space")
+                        .filter(|entry| matches!(entry.as_str(), Some("nowrap" | "pre")))
+                })
+                .or_else(|| {
+                    styles
+                        .definite_property("wrap")
+                        .filter(|entry| literal_bool(Some(entry), false))
+                });
+            if let Some(entry) = truncation {
+                let mut item = self.warning(
+                    entry.span,
+                    "W118_ALERT_TEXT_TRUNCATED",
+                    "this alert or validation error restricts text to a clipped or ellipsized line",
+                    "allow error text to wrap and grow without ellipsis or a single-line limit",
+                );
+                if entry.span != alert.span {
+                    item.related_spans.push(self.related(
+                        alert.span,
+                        "Alert or validation error that contains this text",
+                    ));
+                }
+                self.warn_once(item);
+            }
+        }
+        for child in &node.children {
+            if !matches!(child.tag.as_str(), "style" | "on" | "use") {
+                self.alert_text(alert, child, index);
+            }
+        }
+    }
+
+    fn numeric_range(&mut self, node: &BlueprintNode, styles: &NodeStyles<'_, '_>) {
+        let Some(role) = styles
+            .definite_property("role")
+            .filter(|role| matches!(role.as_str(), Some("slider" | "spinbutton")))
+        else {
+            return;
+        };
+        if not_rendered(node) {
+            return;
+        }
+        let missing: Vec<_> = ["aria-valuemin", "aria-valuemax", "aria-valuenow"]
+            .into_iter()
+            .filter(|name| {
+                !styles.could_supply(name, |entry| match &entry.value {
+                    PropExpr::Literal(UiValue::F64(value)) => value.is_finite(),
+                    PropExpr::Literal(UiValue::I64(_) | UiValue::U64(_)) => true,
+                    PropExpr::Literal(_) => false,
+                    _ => true,
+                })
+            })
+            .collect();
+        if !missing.is_empty() {
+            self.warn(
+                role.span,
+                "W119_NUMERIC_ACTIONS_WITHOUT_RANGE",
+                format!("custom `{}` does not expose {}", role.as_str().unwrap_or_default(), missing.join(", ")),
+                    "use a slider or drag_number controller to declare the range and project its current value",
+            );
+        }
     }
 
     fn node(&mut self, node: &'a BlueprintNode) {
@@ -621,6 +1014,7 @@ impl<'a> SkinLint<'a> {
         });
         let mut leak_x = false;
         let mut leak_y = false;
+        let mut related = Vec::new();
         if !recipes.all(|style| {
             let base_resets_x = style_prop(style, "inset-shadow-offset-x").is_some();
             let base_resets_y = style_prop(style, "inset-shadow-offset-y").is_some();
@@ -630,6 +1024,12 @@ impl<'a> SkinLint<'a> {
                 let y = has_y && !base_resets_y && !resets_y;
                 leak_x |= x;
                 leak_y |= y;
+                if x || y {
+                    related.push(self.related(
+                        style.span,
+                        "The base box-shadow supplies a nonzero inset offset",
+                    ));
+                }
                 return x || y;
             }
             !(base_resets_x && base_resets_y)
@@ -651,9 +1051,11 @@ impl<'a> SkinLint<'a> {
         {
             return;
         }
-        self.warn(focus.span, "W106_INSET_SHADOW_OFFSET_LEAK",
+        let mut item = self.warning(focus.span, "W106_INSET_SHADOW_OFFSET_LEAK",
             format!("`{selector}` can inherit a non-zero offset from its base inset shadow"),
             "reset inset-shadow-offset-x: 0 and inset-shadow-offset-y: 0 in the focus rule so base bevel offsets do not skew the focus ring");
+        item.related_spans = related;
+        self.diagnostics.push(item);
     }
 
     fn control(
@@ -800,6 +1202,151 @@ impl<'a> SkinLint<'a> {
             "replace fixed height with max-height so short popup lists shrink naturally",
         );
     }
+}
+
+fn not_rendered(node: &BlueprintNode) -> bool {
+    literal_bool(node.prop("when"), false)
+        || literal_bool(node.prop("aria-hidden"), true)
+        || text(node.prop("display")) == Some("none")
+}
+
+fn explicit_interaction(node: &BlueprintNode, styles: &NodeStyles<'_, '_>) -> bool {
+    literal_bool(styles.definite_property("focusable"), true)
+        || matches!(
+            text(styles.definite_property("focus-mode")),
+            Some("all" | "click")
+        )
+        || literal_bool(styles.definite_property("draggable"), true)
+        || node.children.iter().any(|child| child.tag == "on")
+}
+
+fn has_part(node: &BlueprintNode, name: &str) -> bool {
+    text(node.prop("part")) == Some(name) || node.prop(&format!("@export-part:{name}")).is_some()
+}
+
+fn interactive_button(node: &BlueprintNode, styles: &NodeStyles<'_, '_>) -> bool {
+    node.tag == "button"
+        || text(styles.definite_property("role")) == Some("button")
+        || (["trigger", "close", "clear"]
+            .iter()
+            .any(|name| has_part(node, name))
+            && explicit_interaction(node, styles))
+}
+
+fn may_supply_name(entry: &BlueprintEntry) -> bool {
+    match &entry.value {
+        PropExpr::Literal(UiValue::Null) => false,
+        PropExpr::Literal(UiValue::Str(value)) => !value.trim().is_empty(),
+        _ => true,
+    }
+}
+
+fn may_have_name(styles: &NodeStyles<'_, '_>) -> bool {
+    ["aria-label", "labelled-by", "label", "value", "text"]
+        .into_iter()
+        .any(|name| styles.could_supply(name, may_supply_name))
+}
+
+fn icon_only<'a>(
+    blueprint: &'a UiBlueprint,
+    styles: &StyleIndex<'a>,
+    children: &'a [BlueprintNode],
+    depth: usize,
+) -> Option<bool> {
+    if depth == 32 {
+        return None;
+    }
+    let mut has_icon = false;
+    for node in children {
+        if literal_bool(node.prop("when"), false) || text(node.prop("display")) == Some("none") {
+            continue;
+        }
+        has_icon |= match node.tag.as_str() {
+            "icon" => true,
+            "style" | "on" | "let" | "tokens" | "param" | "state" | "computed" | "event"
+            | "@root" => false,
+            "if" | "else-if" if literal_bool(node.arg(0), false) => false,
+            "if" | "else-if" | "else" | "for" | "match" | "match-arm" => {
+                icon_only(blueprint, styles, &node.children, depth + 1)?
+            }
+            "box" if !may_have_name(&styles.for_node(node)) => {
+                icon_only(blueprint, styles, &node.children, depth + 1)?
+            }
+            "text" | "rich_text" | "rich-text" if !may_have_name(&styles.for_node(node)) => false,
+            "use"
+                if node
+                    .children
+                    .iter()
+                    .all(|child| matches!(child.tag.as_str(), "style" | "on")) =>
+            {
+                let template = template_call(blueprint, node)?;
+                icon_only(blueprint, styles, &template.children, depth + 1)?
+            }
+            _ => return None,
+        };
+    }
+    Some(has_icon)
+}
+
+fn enter_commit(node: &BlueprintNode) -> Option<&BlueprintEntry> {
+    let binding = node.prop("bind:value").or_else(|| {
+        node.prop("value").filter(|entry| {
+            entry
+                .annotation
+                .as_deref()
+                .is_some_and(|annotation| annotation.starts_with("@forward:"))
+        })
+    })?;
+    match binding.annotation.as_deref() {
+        Some("enter" | "@forward:absent:enter") => Some(binding),
+        None | Some("@forward:absent:") => node
+            .prop("commit")
+            .filter(|entry| entry.as_str() == Some("enter")),
+        _ => None,
+    }
+}
+
+fn has_submit_shortcut(blueprint: &UiBlueprint, handler: &BlueprintNode) -> bool {
+    let [emit] = handler.children.as_slice() else {
+        return false;
+    };
+    let Some(action) =
+        text(emit.arg(0)).filter(|_| emit.tag == "emit" && emit.prop("arg").is_none())
+    else {
+        return false;
+    };
+    blueprint
+        .declarations("keymap")
+        .filter(|map| map.prop("context").is_none())
+        .flat_map(|map| &map.children)
+        .any(|binding| {
+            // Plain Enter is handled by the text editor before keymap routing.
+            binding.span.file_id == handler.span.file_id
+                && literal_bool(binding.prop("allow-in-text-input"), true)
+                && text(binding.arg(1)) == Some(action)
+                && binding.prop("args").is_none()
+                && binding.prop("context").is_none()
+                && text(binding.arg(0))
+                    .and_then(|chord| chord.split_whitespace().next())
+                    .is_some_and(|stroke| {
+                        !matches!(
+                            stroke.to_ascii_lowercase().as_str(),
+                            "enter"
+                                | "return"
+                                | "numpadenter"
+                                | "shift+enter"
+                                | "shift+return"
+                                | "shift+numpadenter"
+                        )
+                    })
+        })
+}
+
+fn supplies_numeric_range(tag: &str) -> bool {
+    matches!(
+        tag,
+        "slider" | "number_field" | "drag_number" | "split_pane" | "scroll_bar"
+    )
 }
 
 fn plain_primitive(node: &BlueprintNode) -> bool {
@@ -1149,19 +1696,29 @@ pub(crate) fn rejected_duplicate_parts(error: &BlueprintError, uri: &str) -> Vec
                 continue;
             }
             for part in &parts[1..] {
-                let range = part.range();
-                warnings.push(Diagnostic::warning_at(
-                    Some(snapshot),
+                let span = |node: &fret_syntax::SyntaxNode| {
+                    let range = node.range();
                     SourceSpan {
                         file_id: item.span.file_id,
                         start: range.start as usize,
-                        len: (range.end - range.start) as usize,
-                    },
+                        len: range.len() as usize,
+                    }
+                };
+                let mut warning = Diagnostic::warning_at(
+                    Some(snapshot),
+                    span(part),
                     uri,
                     DUPLICATE_PART,
                     "this element has multiple private `@part` annotations".into(),
                     REMOVE_DUPLICATE_PART.into(),
+                );
+                warning.related_spans.push(RelatedSpan::at(
+                    Some(snapshot),
+                    span(&parts[0]),
+                    uri,
+                    "The first private @part annotation is here",
                 ));
+                warnings.push(warning);
             }
         }
     }

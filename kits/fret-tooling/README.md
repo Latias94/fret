@@ -13,6 +13,23 @@ editor can both use `check_blueprint` and `check_error` for compiler diagnostics
 `docs::symbol_docs` and `docs::minimal_skin` consume tag descriptors. `ProjectSchema`
 exposes project-wide declarations and manifests.
 
+Diagnostics can include `related_spans` with `uri`, a byte `span`, and a `message`
+for each supporting location. An edit may include `applicability` with one of
+`machine_applicable`, `maybe_incorrect`, `has_placeholders`, or `unspecified`.
+Empty related spans and absent applicability are omitted from JSON. Lint hints
+without edits are advice, not automatic fixes.
+
+| Code | Static check |
+| --- | --- |
+| `W112` | A later rule in the same cascade tier masks interactive paint. |
+| `W113` | A recognizable icon-only button or interactive part has no accessible name. |
+| `W114` | A resize handle lacks a directional cursor. |
+| `W115` | A multiline editor has an unreachable `submit` action or Enter commit. `primary-enter-submit` enables value commit, not the `submit` event. |
+| `W116` | A string declaration narrows a `RowKey` port or a legacy keyed control with evidence of numeric keys. |
+| `W117` | A retained item or overlay has a timed motion pose without its opposite baseline. |
+| `W118` | Alert or validation error text uses ellipsis or a single-line restriction. |
+| `W119` | A custom slider or spinbutton lacks numeric range semantics. Use a base range control to supply the range. |
+
 `patch::plan_patch` checks physical addresses against a pinned `PatchSnapshot`, then
 returns edited buffers. `plan_patch_checked` validates the candidate with the shared
 compiler. The caller owns publication and supplies any project-wide validation and

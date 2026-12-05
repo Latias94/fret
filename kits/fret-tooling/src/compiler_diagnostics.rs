@@ -22,6 +22,37 @@ pub enum Severity {
     Warning,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelatedSpan {
+    pub uri: String,
+    pub span: ByteSpan,
+    pub message: String,
+}
+
+impl RelatedSpan {
+    pub(crate) fn at(
+        snapshot: Option<&SourceSnapshot>,
+        span: SourceSpan,
+        uri: &str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            uri: source_uri(snapshot, uri).into(),
+            span: span.into(),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Applicability {
+    MachineApplicable,
+    MaybeIncorrect,
+    HasPlaceholders,
+    Unspecified,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Diagnostic {
     pub severity: Severity,
@@ -32,6 +63,10 @@ pub struct Diagnostic {
     pub message: String,
     pub fix: Option<String>,
     pub edits: Vec<TextEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_spans: Vec<RelatedSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applicability: Option<Applicability>,
     #[serde(skip)]
     pub line: usize,
     #[serde(skip)]
@@ -93,6 +128,8 @@ impl Diagnostic {
             message,
             fix: None,
             edits: Vec::new(),
+            related_spans: Vec::new(),
+            applicability: None,
             line: 1,
             column: 1,
             snippet: None,
@@ -126,11 +163,8 @@ impl Diagnostic {
         fix: String,
     ) -> Self {
         let source = snapshot.map(|source| source.bytes());
-        let uri = snapshot
-            .and_then(|source| source.uri())
-            .map_or(uri, |uri| uri.as_str());
         let mut result = Self::new(
-            uri,
+            source_uri(snapshot, uri),
             source.map(sha256),
             span.into(),
             message,
@@ -147,6 +181,12 @@ impl Diagnostic {
         }
         result
     }
+}
+
+fn source_uri<'a>(snapshot: Option<&'a SourceSnapshot>, fallback: &'a str) -> &'a str {
+    snapshot
+        .and_then(SourceSnapshot::uri)
+        .map_or(fallback, |uri| uri.as_str())
 }
 
 impl fmt::Display for Diagnostic {
@@ -372,6 +412,7 @@ fn mechanical(
             end: start + len,
             replacement,
         });
+        result.applicability = Some(Applicability::MachineApplicable);
     }
 }
 
@@ -433,10 +474,14 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// Applies only machine edits produced by diagnostics from the same source version.
 pub fn apply_fixes(source: &Source, diagnostics: &[Diagnostic]) -> Result<Source, EditError> {
     let mut edits = Vec::new();
-    for diagnostic in diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.uri == source.uri() && !diagnostic.edits.is_empty())
-    {
+    for diagnostic in diagnostics.iter().filter(|diagnostic| {
+        diagnostic.uri == source.uri()
+            && !diagnostic.edits.is_empty()
+            && matches!(
+                diagnostic.applicability,
+                None | Some(Applicability::MachineApplicable)
+            )
+    }) {
         if diagnostic.version.as_deref() != Some(source.version()) {
             return Err(EditError::Stale);
         }
@@ -459,7 +504,7 @@ pub fn check_blueprint(
         Ok(compiled) => compiled,
         Err(error) => {
             let mut diagnostics =
-                crate::lint::skin_contracts(blueprint, uri, tags, &Palettes::new());
+                crate::lint::skin_contracts(blueprint, uri, tags, &Palettes::new(), None);
             diagnostics.extend(check_error(&error, uri, tags));
             return (None, diagnostics);
         }
@@ -468,7 +513,8 @@ pub fn check_blueprint(
         Ok(palettes) => (palettes, None),
         Err(error) => (Palettes::new(), Some(*error)),
     };
-    let mut diagnostics = crate::lint::skin_contracts(blueprint, uri, tags, &palettes);
+    let mut diagnostics =
+        crate::lint::skin_contracts(blueprint, uri, tags, &palettes, Some(compiled.type_graph()));
     diagnostics.extend(palette_error);
     let tokens = palette_tokens(blueprint, &palettes);
     let analysis = compiled.analyze_with_tokens(tokens.iter().map(String::as_str));
