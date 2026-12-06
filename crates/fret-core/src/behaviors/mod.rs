@@ -1,11 +1,18 @@
 //! Composable behavior state and paint-only motion for retained trees.
 
+pub mod edit_session;
 mod focus;
 mod layers;
 mod motion;
 mod placement;
+pub mod scope;
+pub mod selection;
 pub mod tooltip;
 
+pub use edit_session::{
+    ControlledValue, CoreEditProposal, EditAddress, EditSession, TransactionSink,
+    TransactionTargetStatus,
+};
 pub use focus::{
     ControllerGlyphFamily, FocusCause, FocusDirection, FocusRecovery, FocusScope, FocusStep,
     Interaction, NavNeighbors, NavTarget, NavTrap, RovingFocus, SpatialNav,
@@ -26,6 +33,14 @@ pub(crate) use placement::PlacementConstraints;
 pub use placement::{
     PlacedLayer, Placement, PlacementAdjustments, PlacementAlign, PlacementSide, PlacementSize,
     PlacementTarget, compute_placement,
+};
+pub use scope::{
+    InputRoutePolicy, PopupHopCredential, RoutingVerdict, ScopeId, ScopeKind, ScopePolicy,
+    ScopeTree,
+};
+pub use selection::{
+    CollectionTopology, ItemEligibility, NavDelegate, SeatSelectionCursor, SelectionCore,
+    SelectionDelta,
 };
 
 pub(crate) use focus::FocusState;

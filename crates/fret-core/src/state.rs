@@ -1,14 +1,269 @@
-use std::iter::successors;
+use std::{
+    fmt,
+    iter::successors,
+    num::NonZeroU64,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use bitflags::bitflags;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    ChangeSource, DirtyFlags, NodeId, SeatId, UiTree, lifecycle::Transition,
-    observe::InvalidationCause, semantics::SemanticsFlags as F,
+    ChangeSource, DirtyFlags, NodeId, RoutingVerdict, ScrollDecision, ScrollSourceId, SeatId,
+    TreeId, UiTree, lifecycle::Transition, observe::InvalidationCause,
+    semantics::SemanticsFlags as F,
 };
+
+/// A [`UiTree`]-issued epoch for the current occupant of a retained node slot.
+/// A first occupant has the implicit [`Self::INITIAL`] epoch. Rebinding within the same
+/// [`TreeId`] issues a fresh, increasing epoch while preserving the physical [`NodeId`].
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OccupantEpoch(NonZeroU64);
+
+impl OccupantEpoch {
+    pub const INITIAL: Self = Self(NonZeroU64::MIN);
+}
+
+/// A physical-slot occupant credential issued by [`UiTree::occupant_id`].
+/// The issuing [`TreeId`] scopes both the retained node and its epoch.
+///
+/// The popup owner issues a new opening generation for each presentation. The mounted
+/// data runtime binds host submit grants to the authorized draft and privacy revisions.
+/// The virtual adapter advances its provider generation on replacement. Accessibility
+/// projections issue IDs for continuous logical exposure, which can span physical slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OccupantId {
+    pub tree: TreeId,
+    pub node: NodeId,
+    pub epoch: OccupantEpoch,
+}
+
+impl OccupantId {
+    /// Checks the issuing tree and the current occupant in constant time.
+    pub fn is_live_in(&self, tree: &UiTree) -> bool {
+        self.tree == tree.id() && tree.occupant_epoch(self.node) == Some(self.epoch)
+    }
+}
+
+// Slotmap generations are odd. Rotated external IDs use the even space below the
+// synthetic top bit, with 0 and 1 reserved for the AccessKit envelope.
+pub(crate) const SEMANTICS_GENERATION_BIT: u64 = 1 << 32;
+
+#[derive(Debug)]
+struct OccupantRecord {
+    epoch: OccupantEpoch,
+    semantics_id: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct OccupantTable {
+    by_node: FxHashMap<NodeId, OccupantRecord>,
+    by_semantics_id: FxHashMap<u64, NodeId>,
+    next_epoch: u64,
+    next_semantic_serial: u64,
+}
+
+impl Default for OccupantTable {
+    fn default() -> Self {
+        Self {
+            by_node: FxHashMap::default(),
+            by_semantics_id: FxHashMap::default(),
+            next_epoch: 2,
+            next_semantic_serial: 2,
+        }
+    }
+}
+
+impl OccupantTable {
+    pub(crate) fn epoch(&self, node: NodeId) -> OccupantEpoch {
+        self.by_node
+            .get(&node)
+            .map_or(OccupantEpoch::INITIAL, |record| record.epoch)
+    }
+
+    pub(crate) fn semantics_id(&self, node: NodeId) -> u64 {
+        self.by_node
+            .get(&node)
+            .map_or_else(|| node.semantics_id(), |record| record.semantics_id)
+    }
+
+    pub(crate) fn node_for_semantics_id(&self, id: u64) -> Option<NodeId> {
+        self.by_semantics_id.get(&id).copied()
+    }
+
+    pub(crate) fn advance(&mut self, node: NodeId) -> OccupantEpoch {
+        let serial = self.next_semantic_serial;
+        assert!(serial <= u64::MAX >> 2, "semantic ID space exhausted");
+        let epoch =
+            OccupantEpoch(NonZeroU64::new(self.next_epoch).expect("nonzero occupant epoch"));
+        self.next_epoch = self
+            .next_epoch
+            .checked_add(1)
+            .expect("occupant epoch space exhausted");
+        self.next_semantic_serial += 1;
+
+        let low_bits = SEMANTICS_GENERATION_BIT - 1;
+        let semantics_id = (serial & low_bits) | ((serial & !low_bits) << 1);
+        if let Some(previous) = self.by_node.insert(
+            node,
+            OccupantRecord {
+                epoch,
+                semantics_id,
+            },
+        ) {
+            self.by_semantics_id.remove(&previous.semantics_id);
+        }
+        self.by_semantics_id.insert(semantics_id, node);
+        epoch
+    }
+
+    pub(crate) fn remove(&mut self, node: NodeId) {
+        if let Some(record) = self.by_node.remove(&node) {
+            self.by_semantics_id.remove(&record.semantics_id);
+        }
+    }
+}
+
+/// Boundaries of a frame, in execution order within the owning tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStage {
+    /// Refreshes the target surface as needed and resolves input using the current clock sample.
+    InputArbitration,
+    /// Publishes staged state and intents atomically, then delivers host effects.
+    Publication,
+    /// Applies projections before layout and advances paint-only motion once per frame epoch.
+    LayoutAndMotion,
+    /// Reads the settled tree for paint, accessibility, and host presentation.
+    ProjectionAndPresent,
+}
+
+/// Caller-supplied clock sample shared by the presenting roots of one tree frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameClockSample {
+    pub frame_epoch: u64,
+    pub dt_seconds: f32,
+    pub monotonic_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WakeDemand {
+    #[default]
+    Parked,
+    ContinuousFrame,
+    /// An absolute deadline in the same time domain as [`FrameClockSample::monotonic_ns`].
+    OneShotDeadline {
+        deadline_ns: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceWakeDemand {
+    pub surface_root: NodeId,
+    pub demand: WakeDemand,
+}
+
+/// Fixed-size decision records for stage-boundary observers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameDiagnosticRecord {
+    RoutingVerdict {
+        surface_root: NodeId,
+        seat: SeatId,
+        verdict: RoutingVerdict,
+    },
+    ScrollDecision {
+        node: NodeId,
+        source: ScrollSourceId,
+        axis: u8,
+        decision: ScrollDecision,
+    },
+    OccupantRetired {
+        node: NodeId,
+        old_epoch: OccupantEpoch,
+        new_epoch: OccupantEpoch,
+    },
+    /// `batch_id` is the serial supplied by the publishing data owner.
+    PublicationBatch {
+        batch_id: u64,
+        committed: bool,
+        rejected_mounts: usize,
+    },
+    WakeDecision {
+        surface_root: NodeId,
+        demand: WakeDemand,
+    },
+}
+
+pub trait FrameDiagnosticSink: Send + Sync {
+    /// Receives a sealed stage batch in decision order. The callback may reenter diagnostics.
+    fn on_stage_boundary(
+        &self,
+        tree: TreeId,
+        frame_epoch: u64,
+        stage: FrameStage,
+        records: &[FrameDiagnosticRecord],
+    );
+}
+
+const FRAME_DIAGNOSTIC_LIMIT: usize = 1024;
+
+pub(crate) struct DiagnosticBuffer {
+    sink: Arc<dyn FrameDiagnosticSink>,
+    pending: Mutex<Vec<FrameDiagnosticRecord>>,
+}
+
+impl fmt::Debug for DiagnosticBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiagnosticBuffer").finish_non_exhaustive()
+    }
+}
+
+impl UiTree {
+    /// Enables, replaces, or disables diagnostics. Replacing the sink clears pending records.
+    pub fn set_diagnostic_sink(&mut self, sink: Option<Arc<dyn FrameDiagnosticSink>>) {
+        self.diagnostics = sink.map(|sink| DiagnosticBuffer {
+            sink,
+            pending: Mutex::default(),
+        });
+    }
+
+    pub fn diagnostic_sink(&self) -> Option<&Arc<dyn FrameDiagnosticSink>> {
+        self.diagnostics.as_ref().map(|buffer| &buffer.sink)
+    }
+
+    /// Stages a record if enabled. The first 1,024 records are kept between flushes.
+    pub fn record_diagnostic(&mut self, record: FrameDiagnosticRecord) {
+        if let Some(buffer) = &mut self.diagnostics {
+            let pending = buffer
+                .pending
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.len() < FRAME_DIAGNOSTIC_LIMIT {
+                pending.push(record);
+            }
+        }
+    }
+
+    /// Delivers and clears the staged batch, including an empty batch at a stage boundary.
+    /// The batch is detached before the callback and stays drained if the callback panics.
+    pub fn flush_diagnostics(&self, frame_epoch: u64, stage: FrameStage) {
+        if let Some(buffer) = &self.diagnostics {
+            let records = std::mem::take(
+                &mut *buffer
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            buffer
+                .sink
+                .on_stage_boundary(self.id(), frame_epoch, stage, &records);
+        }
+    }
+}
 
 bitflags! {
     /// Interaction and appearance states of a retained node.
@@ -739,5 +994,229 @@ impl UiTree {
                 self.write_pseudo(id, state);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{OnceLock, Weak},
+    };
+
+    use super::*;
+    use crate::{NodeKind, NodeStyle};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct StageBatch(TreeId, u64, FrameStage, Vec<FrameDiagnosticRecord>);
+
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<StageBatch>>);
+
+    impl FrameDiagnosticSink for RecordingSink {
+        fn on_stage_boundary(
+            &self,
+            tree: TreeId,
+            epoch: u64,
+            stage: FrameStage,
+            records: &[FrameDiagnosticRecord],
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(StageBatch(tree, epoch, stage, records.to_vec()));
+        }
+    }
+
+    #[test]
+    fn occupant_epochs_are_sparse_and_retire_with_semantic_ids() {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let child = tree
+            .spawn_child(root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let outside = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let initial = [root, child].map(|node| tree.occupant_id(node).unwrap());
+        let semantic_ids = [root, child].map(|node| tree.semantics_id(node));
+        for occupant in initial {
+            assert_eq!(occupant.epoch, OccupantEpoch::INITIAL);
+            assert!(occupant.is_live_in(&tree));
+        }
+        assert_eq!(tree.occupants.by_node.capacity(), 0);
+        assert_eq!(tree.occupants.by_semantics_id.capacity(), 0);
+
+        let mut other = UiTree::new();
+        assert_eq!(other.spawn(NodeKind::Box, NodeStyle::default()), root);
+        assert!(!initial[0].is_live_in(&other));
+
+        let sink = Arc::new(RecordingSink::default());
+        tree.set_diagnostic_sink(Some(sink.clone()));
+        let root_epoch = tree.retire_occupant(root).unwrap();
+        let rebound = [root, child].map(|node| tree.occupant_id(node).unwrap());
+        assert_eq!(root_epoch, rebound[0].epoch);
+        assert!(OccupantEpoch::INITIAL < root_epoch && root_epoch < rebound[1].epoch);
+        assert_eq!(tree.occupant_epoch(outside), Some(OccupantEpoch::INITIAL));
+        assert_eq!(tree.occupants.by_node.len(), 2);
+        assert_eq!(tree.occupants.by_semantics_id.len(), 2);
+        let rebound_ids = [root, child].map(|node| tree.semantics_id(node));
+        for ((old, old_id), (current, current_id)) in initial
+            .into_iter()
+            .zip(semantic_ids)
+            .zip(rebound.into_iter().zip(rebound_ids))
+        {
+            assert!(!old.is_live_in(&tree));
+            assert!(current.is_live_in(&tree));
+            assert_eq!(tree.node_for_semantics_id(old_id), None);
+            assert_eq!(tree.node_for_semantics_id(current_id), Some(current.node));
+        }
+        tree.flush_diagnostics(1, FrameStage::Publication);
+
+        tree.rotate_semantic_ids(root);
+        let rotated = [root, child].map(|node| tree.occupant_id(node).unwrap());
+        assert!(rebound[1].epoch < rotated[0].epoch && rotated[0].epoch < rotated[1].epoch);
+        for (previous, id) in rebound.into_iter().zip(rebound_ids) {
+            assert!(!previous.is_live_in(&tree));
+            assert_eq!(tree.node_for_semantics_id(id), None);
+        }
+        tree.flush_diagnostics(2, FrameStage::Publication);
+
+        let stage_batch = |epoch, old: [OccupantId; 2], new: [OccupantId; 2]| {
+            StageBatch(
+                tree.id(),
+                epoch,
+                FrameStage::Publication,
+                old.into_iter()
+                    .zip(new)
+                    .map(|(old, new)| FrameDiagnosticRecord::OccupantRetired {
+                        node: new.node,
+                        old_epoch: old.epoch,
+                        new_epoch: new.epoch,
+                    })
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [
+                stage_batch(1, initial, rebound),
+                stage_batch(2, rebound, rotated)
+            ]
+        );
+
+        let rotated_ids = [root, child].map(|node| tree.semantics_id(node));
+        assert!(tree.remove_subtree(root));
+        assert_eq!(tree.retire_occupant(root), None);
+        for (occupant, id) in rotated.into_iter().zip(rotated_ids) {
+            assert!(!occupant.is_live_in(&tree));
+            assert_eq!(tree.occupant_epoch(occupant.node), None);
+            assert_eq!(tree.node_for_semantics_id(id), None);
+        }
+        assert!(tree.occupants.by_node.is_empty());
+        assert!(tree.occupants.by_semantics_id.is_empty());
+    }
+
+    fn publication(batch_id: u64) -> FrameDiagnosticRecord {
+        FrameDiagnosticRecord::PublicationBatch {
+            batch_id,
+            committed: true,
+            rejected_mounts: 0,
+        }
+    }
+
+    #[test]
+    fn diagnostics_are_opt_in_and_bounded_per_flush() {
+        let mut tree = UiTree::new();
+        assert!(tree.diagnostic_sink().is_none());
+        let disabled = allocation_counter::measure(|| {
+            tree.record_diagnostic(publication(0));
+            tree.flush_diagnostics(1, FrameStage::Publication);
+        });
+        assert_eq!(disabled.count_total, 0);
+
+        let sink = Arc::new(RecordingSink::default());
+        tree.set_diagnostic_sink(Some(sink.clone()));
+        assert!(tree.diagnostic_sink().is_some());
+        tree.flush_diagnostics(1, FrameStage::InputArbitration);
+        let limit = FRAME_DIAGNOSTIC_LIMIT as u64;
+        for batch in 0..limit + 3 {
+            tree.record_diagnostic(publication(batch));
+        }
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
+        tree.flush_diagnostics(1, FrameStage::Publication);
+        tree.record_diagnostic(publication(42));
+        tree.flush_diagnostics(2, FrameStage::Publication);
+        tree.set_diagnostic_sink(None);
+        tree.flush_diagnostics(3, FrameStage::Publication);
+
+        let id = tree.id();
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [
+                StageBatch(id, 1, FrameStage::InputArbitration, vec![]),
+                StageBatch(
+                    id,
+                    1,
+                    FrameStage::Publication,
+                    (0..limit).map(publication).collect()
+                ),
+                StageBatch(id, 2, FrameStage::Publication, vec![publication(42)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn diagnostics_allow_reentry_and_discard_a_batch_before_a_sink_panic() {
+        #[derive(Default)]
+        struct ReentrantSink {
+            tree: OnceLock<Weak<UiTree>>,
+            received: RecordingSink,
+        }
+
+        impl FrameDiagnosticSink for ReentrantSink {
+            fn on_stage_boundary(
+                &self,
+                tree: TreeId,
+                epoch: u64,
+                stage: FrameStage,
+                records: &[FrameDiagnosticRecord],
+            ) {
+                self.received.on_stage_boundary(tree, epoch, stage, records);
+                if epoch == 1 && stage == FrameStage::Publication {
+                    self.tree
+                        .get()
+                        .unwrap()
+                        .upgrade()
+                        .unwrap()
+                        .flush_diagnostics(epoch, FrameStage::LayoutAndMotion);
+                    panic!("diagnostic sink failure");
+                }
+            }
+        }
+
+        let mut tree = UiTree::new();
+        let sink = Arc::new(ReentrantSink::default());
+        tree.set_diagnostic_sink(Some(sink.clone()));
+        tree.record_diagnostic(publication(1));
+        let tree = Arc::new(tree);
+        sink.tree.set(Arc::downgrade(&tree)).unwrap();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                tree.flush_diagnostics(1, FrameStage::Publication);
+            }))
+            .is_err()
+        );
+
+        let mut tree = Arc::try_unwrap(tree).unwrap();
+        tree.record_diagnostic(publication(2));
+        tree.flush_diagnostics(2, FrameStage::Publication);
+        let id = tree.id();
+        assert_eq!(
+            *sink.received.0.lock().unwrap(),
+            [
+                StageBatch(id, 1, FrameStage::Publication, vec![publication(1)]),
+                StageBatch(id, 1, FrameStage::LayoutAndMotion, vec![]),
+                StageBatch(id, 2, FrameStage::Publication, vec![publication(2)]),
+            ]
+        );
     }
 }

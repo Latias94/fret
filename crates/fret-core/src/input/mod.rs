@@ -1,5 +1,6 @@
 //! Host-agnostic input events, change provenance, `UiAction` queue, and 3D raycast projection.
 
+pub mod arena;
 mod capture;
 mod clipboard;
 mod commands;
@@ -19,6 +20,10 @@ mod submenu;
 mod trace;
 mod world;
 
+pub use arena::{
+    ArenaCandidateId, CandidateState, DragAxis, GestureArena, GestureId, GestureSpec, OwnerStamp,
+    SequencePhase, TransferDragHandoff,
+};
 pub use capture::{CaptureIntercept, CaptureRule};
 pub use clipboard::{ClipboardIntent, ClipboardRequest};
 pub use commands::{
@@ -135,7 +140,7 @@ records! {
     pub enum DragEffect { #[default] Move, Copy, Link, }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
     pub struct DragPayload {
-        pub kind: DragKindId, pub handles: SmallVec<[u64; 2]>,
+        pub kind: DragKindId, pub handles: SmallVec<[u64; 4]>,
         #[serde(default)] pub effect: DragEffect, pub text: Option<SmolStr>,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
@@ -253,6 +258,35 @@ records! {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum ScrollPhase { Started, Moved, Ended, Cancelled }
+
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(transparent)]
+    /// Host-issued identity of an input device across dispatches.
+    pub struct InputDeviceId(pub u64);
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(transparent)]
+    /// Host-issued serial of one physical sequence on the input device.
+    pub struct PhysicalSequenceId(pub u64);
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct ScrollSourceId {
+        pub device: InputDeviceId, pub pointer: PointerId, pub sequence: PhysicalSequenceId,
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    /// A scroll sample in surface-local logical pixels with a caller-supplied timestamp.
+    pub struct ScrollSample {
+        pub source: ScrollSourceId, pub phase: ScrollPhase, pub delta: [f32; 2],
+        pub point: [f32; 2], pub time_ns: u64,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum ScrollSessionState { Direct, AwaitMomentum, NativeMomentum, Fling, RetiredTail }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    /// Exclusive write ownership of one scroll axis within the owning tree.
+    pub struct ScrollWriteLease {
+        pub node: NodeId,
+        /// Horizontal is 0 and vertical is 1.
+        pub axis: u8,
+        pub owner: OwnerStamp,
+    }
 
     #[derive(Clone, Default)]
     /// Interns action names into stable identifiers.
@@ -372,6 +406,10 @@ impl EditMode {
         let component = self.apply_to(&channel.project(baseline)?)?;
         channel.merge(latest, &component)
     }
+}
+
+impl InputDeviceId {
+    pub const DEFAULT: Self = Self(0);
 }
 
 impl DragKindId {
@@ -650,6 +688,7 @@ records! {
         pointer_positions: SmallVec<[PointerPosition; 4]>, hover_dirty: bool,
         gesture_slop: GestureSlop,
         gestures: gestures::GestureClock,
+        arena: GestureArena,
         buttons: SmallVec<[ButtonPress; 4]>, ancestor_path: InputPath,
         outside_presses: SmallVec<[pointer::OutsidePress; 2]>,
         nodes: SparseSecondaryMap<NodeId, NodeInput>,
@@ -721,6 +760,10 @@ fn take_by<A: smallvec::Array>(
 }
 
 impl UiTree {
+    pub fn gesture_arena(&self) -> &GestureArena {
+        &self.input.arena
+    }
+
     fn input_node(&mut self, id: NodeId, create: bool) -> Option<&mut NodeInput> {
         if create {
             self.kind(id)?;
@@ -1431,6 +1474,14 @@ impl TransactionId {
 mod tests {
     use super::*;
     use crate::{NodeKind, NodeStyle};
+
+    #[test]
+    fn three_drag_handles_stay_inline() {
+        let payload = DragPayload::with_handles(DragKindId(1), [10, 20, 30]);
+        assert_eq!(payload.handles.as_slice(), [10, 20, 30]);
+        assert!(!payload.handles.spilled());
+        assert!(!payload.clone().handles.spilled());
+    }
 
     #[test]
     fn clearing_input_configuration_releases_the_last_sparse_entry() {

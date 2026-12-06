@@ -28,15 +28,15 @@ use std::{
 };
 
 use fret_core::{
-    ChangeReason, ChangeSource, EventKind, NodeId, PointerId, PseudoState, SeatId, TransactionId,
-    TreeId, UiTree,
+    ChangeReason, ChangeSource, EventKind, NodeId, OccupantId, PointerId, PseudoState, SeatId,
+    TransactionId, TreeId, UiTree,
     behaviors::{FocusDirection, FocusStep, Interaction, RovingFocus},
     input::{ControlKeys, KeyCode, NavDirection},
     layout::{Direction, LayoutDirection},
     semantics::Orientation,
 };
 use fret_data::{
-    BlueprintError, DataStore, PathId, UiBlueprint, UiValue,
+    BlueprintError, DataStore, PathId, UiBlueprint, UiValue, WriterAuthority,
     patch::{
         CompiledModule, InstanceId, MountDelta, MountOptions, MountedBlueprint, SubtreeBindings,
         patch_blueprint,
@@ -252,6 +252,26 @@ impl BaseRuntime {
     /// commit, and publishes the accepted values through the original model path.
     pub fn set_transactional_row_source(&mut self, source: PathId) {
         self.transactional_row_source = Some(source);
+    }
+
+    /// Resolves the current primary port's writer for a control-root occupant after
+    /// mount reconciliation. Resolve once when admitting the edit and retain the result
+    /// with its occupant credential for settlement.
+    pub fn resolve_writer_authority(
+        &self,
+        tree: &UiTree,
+        store: &DataStore,
+        occupant: OccupantId,
+    ) -> WriterAuthority {
+        if !self.owns(tree, store) || !occupant.is_live_in(tree) {
+            return WriterAuthority::ReadOnly;
+        }
+        self.control(occupant.node)
+            .and_then(|id| self.state(id))
+            .filter(|control| control.initialized)
+            .map_or(WriterAuthority::ReadOnly, |control| {
+                control.writer_authority(store, self.transactional_row_source)
+            })
     }
 
     /// Compiles, validates, mounts, and attaches a document using the shared control descriptors.

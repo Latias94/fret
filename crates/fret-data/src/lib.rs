@@ -31,8 +31,9 @@ pub use environment::{Breakpoints, ColorScheme, SurfaceEnvironment};
 pub use fret_core::{ActionId, ActionInterner, UiAction};
 pub use handles::{ChannelPath, ChannelScalar, ReadChannelPath, ReadScopedPath};
 pub use patch::{
-    GuardedRowAction, GuardedVirtualDrop, InstanceId, SlotId, SlotToken, VirtualRowPool,
-    VirtualRowPoolError,
+    ContainerAxisProof, EditorSubmitProvenance, GuardedRowAction, GuardedVirtualDrop, InstanceId,
+    PublicationStage, PublishBatchId, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
+    WriterAuthority,
 };
 pub use reflect::{FieldKind, FieldMeta, FieldRejection, UiReflect, UiSchema};
 pub use sandbox::{

@@ -3,15 +3,37 @@ pub(crate) mod tabs;
 pub(crate) mod toggle;
 
 use fret_core::{NodeId, UiTree};
-use fret_data::UiValue;
+use fret_data::{DataStore, PathId, UiValue, WriterAuthority};
 
 use crate::{
-    ControlKind, ControlProjector, ControlReadView, ControlState, EditProposal,
+    ControlKind, ControlProjector, ControlReadView, ControlState, EditProposal, ValuePort,
     runtime::{
         choices::Choices, collection::Collection, disclosure::Disclosure, form::FormBehavior,
         layers::Layers, menus::Menus, range::Range, toasts::Feedback, tree_view::TreeView,
     },
 };
+
+impl ControlState {
+    pub(crate) fn writer_authority(
+        &self,
+        store: &DataStore,
+        transactional_row_source: Option<PathId>,
+    ) -> WriterAuthority {
+        if !self.writable() {
+            return WriterAuthority::ReadOnly;
+        }
+        match self.port() {
+            ValuePort::Local(_) => WriterAuthority::LocalSlot,
+            ValuePort::TwoWay { write, .. } => {
+                WriterAuthority::for_path(store, write.path, transactional_row_source)
+            }
+            // Controlled requests have their own event route.
+            ValuePort::Controlled { .. } | ValuePort::AuthoredControlled { .. } => {
+                WriterAuthority::ReadOnly
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum Behavior {
@@ -159,5 +181,112 @@ impl Behavior {
             Self::Feedback(feedback) => feedback.project(projector, tree, control),
             Self::TreeView(view) => view.project(projector, tree, control),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use fret_data::{PathOrigin, PathPrivacy, parse_blueprint, patch::MountOptions};
+
+    use super::*;
+    use crate::{BaseRuntime, CONTROL_TAGS};
+
+    #[test]
+    fn writer_authority_follows_the_winning_port_and_live_occupant() {
+        let module = parse_blueprint(
+            r#"
+            @fret(1)
+            struct Row { id: Int; checked: Bool }
+            extern remote: Bool = "model.enabled"
+            extern seed: List<Row> = "model.rows"
+            template Main {
+                state enabled: Bool = false
+                state rows: List<Row> = seed
+                toggle { key: "slot"; box @part(trigger) {} }
+                toggle { key: "local"; value <=> enabled; box @part(trigger) {} }
+                toggle { key: "host"; value <=> remote; box @part(trigger) {} }
+                toggle { key: "read"; value: remote; box @part(trigger) {} }
+                for row in (rows) key (row.id) {
+                    toggle { key: "projected"; value <=> row.checked; box @part(trigger) {} }
+                }
+            }
+        "#,
+        )
+        .unwrap()
+        .compile(CONTROL_TAGS)
+        .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let host = store.path("model.enabled");
+        assert!(store.set(host, UiValue::Bool(true)));
+        let seed = store.path("model.rows");
+        let row = UiValue::Object(Arc::new(
+            [
+                ("id".into(), UiValue::I64(1)),
+                ("checked".into(), UiValue::Bool(false)),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        assert!(store.set(seed, UiValue::List([row].into())));
+        let mount = module
+            .mount(
+                &mut tree,
+                &mut store,
+                "Main",
+                MountOptions {
+                    track_changes: true,
+                    ..MountOptions::default()
+                },
+            )
+            .unwrap();
+        let local = mount.local_path(mount.root_instance(), "enabled").unwrap();
+        let rows = mount.local_path(mount.root_instance(), "rows").unwrap();
+        let mut runtime = BaseRuntime::default();
+        runtime.set_transactional_row_source(rows);
+        runtime.attach(&mut tree, &mut store, &mount).unwrap();
+
+        let [slot, local_toggle, host_toggle, read, projected] =
+            ["slot", "local", "host", "read", "projected"].map(|key| {
+                let node = tree.find_by_key(mount.root(), key).unwrap();
+                tree.occupant_id(node).unwrap()
+            });
+        let projection = mount.write_binding(projected.node, "value").unwrap().path;
+        assert_eq!(store.origin(projection), Some(PathOrigin::Local));
+        for (occupant, expected) in [
+            (slot, WriterAuthority::LocalSlot),
+            (local_toggle, WriterAuthority::MountedLocalPath(local)),
+            (host_toggle, WriterAuthority::HostPath(host)),
+            (read, WriterAuthority::ReadOnly),
+            (
+                projected,
+                WriterAuthority::ProjectedHostPath {
+                    local: projection,
+                    host: rows,
+                },
+            ),
+        ] {
+            assert_eq!(
+                runtime.resolve_writer_authority(&tree, &store, occupant),
+                expected
+            );
+        }
+
+        tree.retire_occupant(slot.node).unwrap();
+        assert_eq!(
+            runtime.resolve_writer_authority(&tree, &store, slot),
+            WriterAuthority::ReadOnly
+        );
+        assert_eq!(
+            runtime.resolve_writer_authority(&tree, &DataStore::new(), host_toggle),
+            WriterAuthority::ReadOnly
+        );
+        assert!(store.set_privacy(host, PathPrivacy::Secret));
+        assert_eq!(
+            runtime.resolve_writer_authority(&tree, &store, host_toggle),
+            WriterAuthority::ReadOnly
+        );
     }
 }

@@ -64,7 +64,7 @@ pub(crate) fn selector_variants(selector: &str) -> Option<Vec<(String, Option<St
 use std::sync::Arc;
 
 use fret_core::text::TextEditConfig;
-use fret_core::{NodeId, NodeKind, PseudoState, WriteBinding};
+use fret_core::{NodeId, NodeKind, OccupantId, PseudoState, WriteBinding};
 use fret_core::{layout::Overflow, semantics::SemanticsNode};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -72,7 +72,6 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use self::style::{StyleRules, Theme};
-use crate::SurfaceEnvironment;
 use crate::blueprint::{BlueprintEntry as Entry, SourceSpan as Span, UiBlueprint};
 use crate::expr::CompiledExpr as Expr;
 use crate::macros::{accessors, data_records};
@@ -83,10 +82,80 @@ use crate::schema::{
 };
 use crate::store::{BindingExpr, Extern};
 use crate::value::{PathId, PathInterner, UiValue, ValueKind};
+use crate::{DataStore, PathOrigin, SurfaceEnvironment};
 
 pub(crate) mod rich_text;
 mod submit;
 pub use submit::{SubmitGrant, SubmitReceipt, SubmitReceiptError};
+
+/// Ordered phases of frame publication across the affected mounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationStage {
+    PhaseAStaging,
+    PhaseBAtomicPublish,
+    PostPublishHostEffects,
+}
+
+/// Serial issued by the data publisher for one publication batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PublishBatchId(pub u64);
+
+/// The writer selected for an edit against the winning port of a live occupant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterAuthority {
+    LocalSlot,
+    MountedLocalPath(PathId),
+    /// The bound projection path and the backing row list used for host arbitration.
+    ProjectedHostPath {
+        local: PathId,
+        host: PathId,
+    },
+    HostPath(PathId),
+    ReadOnly,
+}
+
+impl WriterAuthority {
+    /// Resolves a live binding's write path. A host may arbitrate edits to a row list
+    /// explicitly even when the list is stored locally. The selected path preserves
+    /// the binding's projection, including any vector channel.
+    pub fn for_path(
+        store: &DataStore,
+        path: PathId,
+        transactional_row_source: Option<PathId>,
+    ) -> Self {
+        if !store.is_writable(path) {
+            return Self::ReadOnly;
+        }
+        let origin = store.origin(path);
+        let base = store.vector_projection(path).map_or(path, |(base, _)| base);
+        if let Some((host, ..)) = store.row_projection(base)
+            && (transactional_row_source == Some(host) || origin == Some(PathOrigin::Host))
+        {
+            return Self::ProjectedHostPath { local: path, host };
+        }
+        match origin {
+            Some(PathOrigin::Local) => Self::MountedLocalPath(path),
+            Some(PathOrigin::Host) => Self::HostPath(path),
+            _ => Self::ReadOnly,
+        }
+    }
+}
+
+/// Pins a submission to the issuing editor, draft, and destination path revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorSubmitProvenance {
+    pub editor: OccupantId,
+    pub draft_revision: u64,
+    pub path_revision: u64,
+}
+
+/// Independently sized container axes proved during admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerAxisProof {
+    Inline,
+    Block,
+    BothIndependent,
+}
 
 type ThemeStack = SmallVec<[SmolStr; 4]>;
 

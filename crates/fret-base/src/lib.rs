@@ -17,7 +17,11 @@ mod typeahead;
 mod virtual_axis;
 mod write;
 
-pub use fret_core::ChangeReason;
+pub use fret_core::{
+    ChangeReason, FrameClockSample, FrameStage, OccupantEpoch, OccupantId, RoutingVerdict,
+    SurfaceWakeDemand, WakeDemand,
+};
+pub use fret_data::WriterAuthority;
 pub use fret_data::schema::{ControlAttachError, ControlAttachErrorKind};
 pub use fuzzy::{FuzzyMatch, fuzzy_match};
 pub use mounted_parts::MountedParts;

@@ -20,13 +20,14 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 
-use crate::behaviors::{FocusState, LayerStack, MotionProperty, MotionState};
+use crate::behaviors::{FocusState, LayerStack, MotionProperty, MotionState, ScopeTree};
 use crate::input::{CursorIcon, InputState};
 use crate::layout::{Direction, Display, LayoutDirection, LayoutState};
 use crate::lifecycle::Transition;
 use crate::observe::{InvalidationCause, Observation};
 use crate::removals::Removals;
 use crate::semantics::{A11yChange, A11yChanges, SemanticsNode};
+use crate::state::{DiagnosticBuffer, OccupantTable};
 pub use crate::state::{PseudoChange, PseudoState};
 use crate::{
     spatial::{SpatialCache, multiply_matrices},
@@ -496,13 +497,16 @@ tree_columns! {
         pub(crate) root_locale: Option<SmolStr>,
         pub(crate) focus: FocusState,
         pub(crate) layers: LayerStack,
+        pub(crate) scope_tree: ScopeTree,
         pub(crate) input: InputState,
         pub(crate) motion: MotionState,
         pub(crate) scroll_motion: crate::layout::scroll::ScrollMotion,
         pub(crate) tooltips: crate::behaviors::tooltip::TooltipState,
         pub(crate) observation: Option<Observation>,
+        pub(crate) diagnostics: Option<DiagnosticBuffer>,
         pub(crate) removals: Removals,
         pub(crate) a11y_changes: A11yChanges,
+        pub(crate) occupants: OccupantTable,
         pub(crate) dirty_visuals: bool,
     }
 }
@@ -577,6 +581,7 @@ impl UiTree {
     accessors! {
         pub fn new() -> Self = Self::default();
         pub fn id(&self) -> TreeId = self.id;
+        pub fn scope_tree(&self) -> &ScopeTree = &self.scope_tree;
         pub fn len(&self) -> usize = self.links.len();
         pub fn is_empty(&self) -> bool = self.links.is_empty();
         /// Enumerates retained nodes, including detached roots and parked rows.
@@ -884,6 +889,7 @@ impl UiTree {
             self.retire_active_descendant(curr);
             self.retire_control_descriptions(curr);
             self.a11y_changes.remove_node(curr);
+            self.occupants.remove(curr);
             self.remove_input_node(curr);
             self.remove_focus_node(curr);
             self.motion.remove(curr);
