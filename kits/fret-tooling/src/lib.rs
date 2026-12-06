@@ -17,6 +17,7 @@ mod schema;
 pub mod semantic;
 mod source;
 pub mod stories;
+pub mod upgrade;
 
 pub use catalog::{
     load_descriptor_catalog_json, merge_descriptor_catalogs, standard_descriptor_catalog,

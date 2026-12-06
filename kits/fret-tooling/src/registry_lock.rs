@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use fret_data::asset::{AssetUri, PackageRootError, PackageRoots};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const FRET_LOCK_FILE: &str = "fret-lock.json";
@@ -16,16 +16,68 @@ struct PackageMappings {
 /// Reads the package mappings of a schema-v1 lockfile. Install records are optional and ignored.
 pub fn read_package_mappings(bytes: &[u8]) -> Result<BTreeMap<String, String>, LockReadError> {
     let lock: PackageMappings = serde_json::from_slice(bytes)?;
-    if lock.schema_version != FRET_LOCK_SCHEMA_VERSION {
-        return Err(LockReadError::SchemaVersion(lock.schema_version));
+    checked_mappings(lock.schema_version, lock.packages)
+}
+
+fn checked_mappings(
+    schema_version: u32,
+    mut packages: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, LockReadError> {
+    if schema_version != FRET_LOCK_SCHEMA_VERSION {
+        return Err(LockReadError::SchemaVersion(schema_version));
     }
     let mut roots = PackageRoots::new();
-    let mut packages = lock.packages;
     for (package, directory) in &mut packages {
         roots.insert(package)?;
         *directory = normalize_relative_path(directory)?;
     }
     Ok(packages)
+}
+
+/// Reads optional, SHA-256-addressed import projection references from a v1 lockfile.
+pub fn read_projection_hashes(bytes: &[u8]) -> Result<BTreeMap<String, String>, LockReadError> {
+    Ok(ProjectionLock::read(bytes)?.install_projections)
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ProjectionLock {
+    schema_version: u32,
+    pub packages: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub install_projections: BTreeMap<String, String>,
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
+}
+
+impl ProjectionLock {
+    pub fn read(bytes: &[u8]) -> Result<Self, LockReadError> {
+        let lock: Self = serde_json::from_slice(bytes)?;
+        checked_mappings(lock.schema_version, lock.packages.clone())?;
+        for (package, digest) in &lock.install_projections {
+            if !valid_sha256(digest)
+                || !lock
+                    .packages
+                    .get(package)
+                    .is_some_and(|path| validate_relative_path(path).is_ok())
+            {
+                return Err(LockReadError::Projection(package.clone()));
+            }
+        }
+        Ok(lock)
+    }
+
+    pub fn bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
+pub(crate) fn valid_sha256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[derive(Debug, Error)]
@@ -39,6 +91,8 @@ pub enum LockReadError {
     Package(#[from] PackageRootError),
     #[error(transparent)]
     Path(#[from] InvalidRelativePath),
+    #[error("invalid install projection reference for {0}")]
+    Projection(String),
 }
 
 #[derive(Debug, Error)]

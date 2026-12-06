@@ -55,3 +55,64 @@ impl AssetProvider for SourceOverlay<'_> {
 fn revision(source: &Source) -> u64 {
     u64::from_str_radix(&source.version()[..16], 16).expect("a Source version is lowercase SHA-256")
 }
+
+pub(crate) struct ProjectionOverlay<'a, 'provider> {
+    pub roots: PackageRoots,
+    pub package: &'a str,
+    pub files: &'a BTreeMap<String, Vec<u8>>,
+    pub fallback: Option<&'provider mut dyn AssetProvider>,
+}
+
+impl ProjectionOverlay<'_, '_> {
+    fn relative<'a>(&self, uri: &'a str) -> Option<&'a str> {
+        uri.strip_prefix(self.package)?.strip_prefix('/')
+    }
+}
+
+impl AssetProvider for ProjectionOverlay<'_, '_> {
+    fn package_roots(&self) -> &PackageRoots {
+        &self.roots
+    }
+
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        self.fallback
+            .as_deref()
+            .is_some_and(|provider| provider.supports_scheme(scheme))
+    }
+
+    fn fetch(&mut self, uri: &str) -> AssetStatus {
+        if let Some(path) = self.relative(uri) {
+            return self.files.get(path).map_or(AssetStatus::NotFound, |bytes| {
+                AssetStatus::Ready {
+                    bytes: AssetBytes::Shared(bytes.as_slice().into()),
+                    rev: projection_revision(bytes),
+                }
+            });
+        }
+        self.fallback
+            .as_deref_mut()
+            .map_or(AssetStatus::NotFound, |provider| provider.fetch(uri))
+    }
+
+    fn release(&mut self, uri: &fret_data::asset::AssetUri) {
+        if self.relative(uri.as_str()).is_none()
+            && let Some(provider) = self.fallback.as_deref_mut()
+        {
+            provider.release(uri);
+        }
+    }
+
+    fn revision(&self, uri: &str) -> Option<u64> {
+        if let Some(path) = self.relative(uri) {
+            return self.files.get(path).map(|bytes| projection_revision(bytes));
+        }
+        self.fallback.as_deref()?.revision(uri)
+    }
+}
+
+fn projection_revision(bytes: &[u8]) -> u64 {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(bytes);
+    u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 has 32 bytes"))
+}
