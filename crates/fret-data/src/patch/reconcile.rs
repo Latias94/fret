@@ -1144,6 +1144,7 @@ impl DataStore {
         };
         self.publish_mount_batch(tree, [mount], batch, controllers)
             .map(|_| ())
+            .map_err(|error| source.attach_error_source(error))
     }
 
     fn publish_mount_batch<'mount>(

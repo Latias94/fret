@@ -239,7 +239,7 @@ fn seed_craft(store: &mut DataStore) {
             record([
                 ("id", text("grid")),
                 ("label", text("Include grid")),
-                ("checked", false.into()),
+                ("default_checked", false.into()),
             ]),
             record([
                 ("id", text("export")),

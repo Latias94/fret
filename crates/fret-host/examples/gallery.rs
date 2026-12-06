@@ -2242,7 +2242,7 @@ mod tests {
         let provider = BuiltinAssetProvider::new();
         let catalog = StoryCatalog::discover(provider.story_sources())?;
         let mut views = mount_story_catalog(&mut gallery.app, &mut showcases, &catalog)?;
-        assert_eq!(views.len(), 11);
+        assert_eq!(views.len(), 12);
         for ((id, ui), story) in views.iter_mut().zip(catalog.iter()) {
             let palette_open = ui.store.path(PALETTE_OPEN_PATH);
             let mut backgrounds = Vec::new();
