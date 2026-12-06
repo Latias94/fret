@@ -2449,6 +2449,7 @@ version = "0.2.0"
 dependencies = [
  "bytemuck",
  "serde",
+ "skrifa 0.44.0",
  "smallvec",
  "swash",
 ]

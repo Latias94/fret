@@ -934,7 +934,7 @@ fn visual_qa_deterministic_motion_clock_and_work_budget() {
         "dark",
         r#"
         Switch(checked <=> checked)
-        Dialog(open: open, title: "Build settings")
+        Dialog(open <=> overlay_open, title: "Build settings")
         text_input &edited {
             key: "edited"
             value: "A"
@@ -1374,8 +1374,11 @@ fn app_input_group_grows_to_fit_text_affixes_at_double_text_scale() {
 #[test]
 fn registered_disabled_commands_keep_disabled_ink_and_cursor_while_hovered() {
     for (registry, body) in [
-        ("app", "CommandPalette(open: overlay_open)"),
-        ("studio", r#"CommandPalette(open: overlay_open, query: "")"#),
+        ("app", "CommandPalette(open <=> overlay_open)"),
+        (
+            "studio",
+            r#"CommandPalette(open <=> overlay_open, query: "")"#,
+        ),
     ] {
         let mut store = DataStore::new();
         let open = store.path("open");

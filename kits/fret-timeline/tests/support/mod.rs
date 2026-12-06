@@ -142,17 +142,23 @@ impl SplitScene {
     pub fn settle(&mut self, width: u32) -> [Rect; 2] {
         self.tester
             .set_viewport(ViewportMetrics::new([width as f32, HEIGHT as f32]));
-        // One initial layout seeds both container metrics. The next resolves both grids.
-        for _ in 0..2 {
-            assert!(
-                self.tester
-                    .pump(Duration::ZERO)
-                    .unwrap()
-                    .stats
-                    .layout_passes
-                    <= 1
-            );
-        }
+        // Resizing settles container metrics within the first frame; the next frame is idle.
+        assert!(
+            self.tester
+                .pump(Duration::ZERO)
+                .unwrap()
+                .stats
+                .layout_passes
+                <= 2
+        );
+        assert_eq!(
+            self.tester
+                .pump(Duration::ZERO)
+                .unwrap()
+                .stats
+                .layout_passes,
+            0
+        );
         let [dope, curve] = self.bounds();
         let range = TimeRange::new(-0.15, 5.15).unwrap();
         self.timeline

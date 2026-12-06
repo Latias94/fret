@@ -479,7 +479,7 @@ impl Menus {
         if self.popup() {
             root.pseudo.set(P::OPEN, self.open.presented);
         }
-        let checked = if self.kind == ControlKind::MenuItemRadio {
+        let checked = if self.kind == ControlKind::MenuItemRadio && self.radio_group.is_some() {
             self.radio_selected
         } else {
             control.accepted == UiValue::Bool(true)
@@ -1255,11 +1255,18 @@ impl BaseRuntime {
                 source,
             };
             if menu.kind == ControlKind::MenuItemRadio {
-                return if menu.radio_selected {
-                    self.close_menu_selection(tree, store, selection)
-                } else {
-                    self.select_menu_radio(tree, store, id, origin, selection)
-                };
+                let host_owned =
+                    control.port.mode() == PortMode::Controlled && menu.host_owned_group;
+                if !host_owned {
+                    return if menu.radio_selected {
+                        self.close_menu_selection(tree, store, selection)
+                    } else {
+                        self.select_menu_radio(tree, store, id, origin, selection)
+                    };
+                }
+                if control.accepted == UiValue::Bool(true) {
+                    return self.close_menu_selection(tree, store, selection);
+                }
             }
             let reason = ChangeReason::Programmatic;
             let key = self.begin_edit(tree, id, origin, reason)?;
@@ -1369,6 +1376,8 @@ impl BaseRuntime {
         // The skin may give the host ownership of the group's checked values.
         if control.port.mode() == PortMode::Controlled && menu.host_owned_group {
             self.unregister_menu_radio(tree, id);
+            let checked = self.controls[id].accepted == UiValue::Bool(true);
+            self.project_menu_radio(tree, id, checked);
             return;
         }
         let checked = control.accepted == UiValue::Bool(true);

@@ -132,7 +132,7 @@ fn app_modal_samples_entrance_reversal_and_reduced_motion() {
         import "@fret-ui/app/themes/dark.fret"
         state open: Bool = false
         template Main {
-            Dialog(open: open, title: "Export preview")
+            Dialog(open <=> open, title: "Export preview")
         }
         "#
         .into(),

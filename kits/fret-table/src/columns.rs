@@ -3,7 +3,7 @@ use std::{collections::HashMap, ops::Range};
 use fret_base::{ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, VirtualAxis};
 use serde::{Deserialize, Serialize};
 
-use crate::{ColumnKey, TableError, finite, reveal_insets};
+use crate::{ColumnKey, TableError, finite};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -159,23 +159,20 @@ impl Columns {
         };
         self.apply_pending_sizes();
         let clip = self.center_clip(viewport);
-        reveal_insets(
-            &self.center,
-            scroll,
-            viewport,
-            [clip.start, viewport - clip.end],
-            |offset, viewport, [leading, trailing]| {
-                self.center.scroll_to_band_with_insets(
-                    rank - self.left_count,
-                    ScrollAlign::Nearest,
-                    offset,
-                    viewport,
-                    leading,
-                    trailing,
-                )
-            },
-        )
-        .unwrap_or(scroll)
+        let visible = (clip.end - clip.start).max(0.0);
+        if visible == 0.0 {
+            return scroll;
+        }
+        self.center
+            .scroll_to_band_with_insets(
+                rank - self.left_count,
+                ScrollAlign::Nearest,
+                scroll,
+                visible,
+                0.0,
+                0.0,
+            )
+            .unwrap_or(scroll)
     }
 
     pub fn set_visible(&mut self, key: &str, visible: bool) -> bool {

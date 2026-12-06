@@ -132,11 +132,9 @@ fn stack_projects_top_intent_through_core_and_preserves_studio_routing() {
     );
     assert!(tree.modal_allows(surface, studio));
     assert!(tree.set_focus_in(surface, studio));
-    assert_eq!(
-        tree.dispatch(surface, unused_key(), Default::default())
-            .verdict,
-        RoutingVerdict::PassToEngine
-    );
+    let studio_response = tree.dispatch(surface, unused_key(), Default::default());
+    assert_eq!(studio_response.verdict, RoutingVerdict::ControlDefault);
+    assert!(!studio_response.consumed);
     stack
         .set_base_policy(&mut tree, InputRoutePolicy::GAME_AND_UI)
         .unwrap();

@@ -25,7 +25,7 @@ use fret_data::{
 use crate::{
     CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, RowKey, SelectionOp, SortColumn,
     SortDirection, Table, TableRowKey, TableRowMove, TableWindow, VisibleColumn, VisibleRow,
-    reveal_insets, seed_anchor, selection_op,
+    seed_anchor, selection_op,
 };
 
 const ROW_HEIGHT_PROP: &str = "row-height";
@@ -1381,11 +1381,12 @@ impl MountedTable {
                     insets,
                 ),
             };
-            let Some(y) = reveal_insets(axis, scroll[1] + inset, viewport[1], [inset, 0.0], reveal)
-            else {
+            if (viewport[1] - inset).max(0.0) == 0.0 {
+                continue;
+            }
+            let Some(y) = reveal(scroll[1], viewport[1], [inset, 0.0]) else {
                 continue;
             };
-            let y = (y - inset).clamp(0.0, axis.scroll_limit(viewport[1]));
             let x = match &request.key.target {
                 FocusTarget::Row(_) => scroll[0],
                 FocusTarget::Cell(key) => {

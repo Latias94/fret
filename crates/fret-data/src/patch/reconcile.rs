@@ -1254,6 +1254,11 @@ impl DataStore {
         for (mount, presence) in mounts.iter_mut().zip(changed_presence) {
             controllers.commit(tree, &mut store, mount, &presence, &actions.settlements);
         }
+        for mount in &mut mounts {
+            if !mount.retired && store.mount_changes(mount.token).is_some() {
+                mount.flush_changes(tree, &mut store, 0);
+            }
+        }
         store.flush(tree);
         let id = store.finish_publication(tree);
         drop(store);

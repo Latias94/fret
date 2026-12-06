@@ -906,28 +906,6 @@ fn seed_anchor<K: Clone>(selection: &mut SelectionCore<K>, seat: SeatId, key: &K
     }
 }
 
-fn reveal_insets(
-    axis: &VirtualAxis,
-    offset: f64,
-    viewport: f64,
-    insets: [f64; 2],
-    reveal: impl Fn(f64, f64, [f64; 2]) -> Option<f64>,
-) -> Option<f64> {
-    let visible = (viewport - insets[0] - insets[1]).max(0.0);
-    if visible == 0.0 {
-        return None;
-    }
-    let next = reveal(offset, viewport, insets)?;
-    if visible < viewport && next == axis.scroll_limit(viewport) {
-        // The shared reveal clamps against the original viewport. Table offsets
-        // are relative to the unobscured edge, whose limit includes the insets.
-        // Resolve that limit before publishing a single scroll write.
-        reveal(offset, visible, [0.0; 2])
-    } else {
-        Some(next)
-    }
-}
-
 fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }

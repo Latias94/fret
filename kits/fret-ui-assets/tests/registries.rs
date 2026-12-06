@@ -2727,9 +2727,19 @@ fn app_form_publishes_edits_and_accessible_names_without_host_glue() {
     assert!(semantic.described_by.is_some());
     tester.dispatch(InputEvent::TextCommit("X".into()));
     let output = tester.take_output();
-    assert!(output.actions.iter().any(|action| matches!(action, UiAction::SetPath { source, path: write, mode: fret_core::EditMode::Absolute(value), .. }
-        if *source == input && *write == path && value.as_str().is_some_and(|text| text.contains('X')))));
+    assert!(
+        output.actions.is_empty(),
+        "mounted local state settles without host actions: {:?}",
+        output.actions
+    );
     assert!(output.cues.is_empty());
+    assert!(
+        tester
+            .store
+            .get(path)
+            .and_then(UiValue::as_str)
+            .is_some_and(|text| text.contains('X'))
+    );
     tester.pump(Duration::ZERO).unwrap();
 
     let samples = mounted_path(&tester, "samples");
@@ -3463,6 +3473,7 @@ fn mount_studio_component(component: &str, body: &str, store: DataStore) -> Fret
             action camera_snap(Value) = "camera.snap"
             action asset_folder(Value) = "asset.folder"
             action open_menu() = "menu.open"
+            action close_menu() = "menu.close"
             action menu_choose(Value) = "menu.choose"
             action studio_command(Value) = "studio.command"
             action scene_rename(Value) = "scene.rename"
@@ -4113,6 +4124,7 @@ fn studio_context_menu_opens_at_the_keyboard_target_and_dispatches_the_command_i
         r#"
         ContextMenu(open: context_open, point: context_point, items: commands) {
             on open => emit open_menu()
+            on dismiss => emit close_menu()
             on select(id) => emit menu_choose(id)
             slot target {
                 button &source {
