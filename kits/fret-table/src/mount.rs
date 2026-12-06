@@ -1,14 +1,19 @@
-use std::{borrow::Cow, collections::HashMap, iter::successors, time::Duration};
+use std::{
+    borrow::Cow, collections::HashMap, hash::Hash, iter::successors, marker::PhantomData,
+    ops::Range, time::Duration,
+};
 
-use fret_base::{NodePool, NodeSlotToken, PoolChange, Typeahead, VirtualFocus};
+use fret_base::{NodePool, NodeSlotToken, PoolChange, ScrollAlign, Typeahead, VirtualFocus};
 use fret_core::{
-    InputEvent, InputResponse, Modifiers, NodeId, NodeKind, NodeStyle, PointerButton,
+    InputEvent, InputResponse, Modifiers, NodeId, NodeKind, NodeStyle, OccupantId, PointerButton,
     PointerFilter, PointerId, PseudoState, SeatId, TreeError, UiTree,
-    behaviors::Interaction,
+    behaviors::{
+        CollectionTopology, Interaction, ItemEligibility, NavDelegate, selection::LinearNavDelegate,
+    },
     input::{DropZone, KeyCode, NavDirection, PointerCapture},
     layout::{EdgeInsets, Length, Position},
     semantics::{
-        SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
+        Orientation, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
         SortDirection as SemanticSortDirection,
     },
 };
@@ -18,8 +23,9 @@ use fret_data::{
 };
 
 use crate::{
-    CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, RowKey, SortColumn, SortDirection, Table,
-    TableRowKey, TableRowMove, TableWindow, VisibleColumn, VisibleRow,
+    CellKey, ColumnKey, ColumnPin, DEFAULT_ROW_HEIGHT, RowKey, SelectionOp, SortColumn,
+    SortDirection, Table, TableRowKey, TableRowMove, TableWindow, VisibleColumn, VisibleRow,
+    reveal_insets, seed_anchor, selection_op,
 };
 
 const ROW_HEIGHT_PROP: &str = "row-height";
@@ -146,6 +152,31 @@ pub enum TableNodeChange<'a> {
     Cell(PoolChange<'a, CellKey>),
 }
 
+#[derive(Clone, Copy)]
+struct TableInteraction<'a> {
+    tree: &'a UiTree,
+    root: NodeId,
+    surface: NodeId,
+    seat: SeatId,
+}
+
+impl TableInteraction<'_> {
+    fn allows<K: Eq + Hash>(self, pool: &NodePool<K>, key: &K, intent: Interaction) -> bool {
+        let node = match pool.slot_token(key).map(NodeSlotToken::occupant) {
+            Some(occupant)
+                if occupant.is_live_in(self.tree)
+                    && within(self.tree, occupant.node, self.root) =>
+            {
+                occupant.node
+            }
+            Some(_) => return false,
+            None => self.root,
+        };
+        self.tree
+            .can_interact_for_seat(self.surface, self.seat, node, intent)
+    }
+}
+
 #[derive(Debug)]
 struct Resize {
     pointer: PointerId,
@@ -169,13 +200,52 @@ impl FocusTarget {
             Self::Cell(key) => TableRowKey::Data(key.row.clone()),
         }
     }
+
+    fn occupant(
+        &self,
+        rows: &NodePool<TableRowKey>,
+        cells: &NodePool<CellKey>,
+    ) -> Option<OccupantId> {
+        match self {
+            Self::Row(key) => rows.slot_token(key),
+            Self::Cell(key) => cells.slot_token(key),
+        }
+        .map(NodeSlotToken::occupant)
+    }
 }
 
 #[derive(Debug)]
 struct FocusRequest {
     target: FocusTarget,
     reveal: bool,
+    owner_revision: u64,
 }
+
+#[derive(Debug)]
+struct ReadyFocus {
+    sequence: u64,
+    occupant: OccupantId,
+    wait_for_layout: Option<u64>,
+}
+
+#[derive(Debug)]
+struct RevealViewport {
+    scroll: [f64; 2],
+    size: [f64; 2],
+    sticky_groups: bool,
+}
+
+impl From<&TableWindow> for RevealViewport {
+    fn from(window: &TableWindow) -> Self {
+        Self {
+            scroll: window.scroll,
+            size: window.viewport,
+            sticky_groups: window.sticky_groups,
+        }
+    }
+}
+
+type SlotTargets<K> = HashMap<NodeId, (K, OccupantId)>;
 
 impl Resize {
     fn capture(&self) -> PointerCapture {
@@ -214,15 +284,15 @@ pub struct MountedTable {
     pending_cells: Vec<(CellKey, NodeId, Option<CellKey>)>,
     bands: [Option<NodeId>; 3],
     clips: HashMap<NodeId, [Option<NodeId>; 3]>,
-    row_targets: HashMap<NodeId, TableRowKey>,
-    cell_targets: HashMap<NodeId, CellKey>,
+    row_targets: SlotTargets<TableRowKey>,
+    cell_targets: SlotTargets<CellKey>,
     focus: VirtualFocus<FocusRequest>,
-    focus_ready: HashMap<SeatId, (u64, NodeSlotToken, Option<u64>)>,
+    focus_ready: HashMap<SeatId, ReadyFocus>,
     focus_revision: u64,
     managed_focus_mode: bool,
     typeahead: HashMap<SeatId, Typeahead>,
     scroll_requests: Vec<(SeatId, u64)>,
-    reveal_viewport: Option<([f64; 2], [f64; 2])>,
+    reveal_viewport: Option<RevealViewport>,
     resize: Option<Resize>,
 }
 
@@ -263,6 +333,52 @@ impl MountedTable {
         self.cells.get(key)
     }
 
+    /// Captures the current row binding for work deferred past reconciliation.
+    pub fn row_slot_token(&self, key: &TableRowKey) -> Option<NodeSlotToken> {
+        self.rows.slot_token(key)
+    }
+
+    /// Returns the row if the captured binding still occupies its slot in this tree.
+    pub fn resolve_row_slot(
+        &self,
+        tree: &UiTree,
+        key: &TableRowKey,
+        token: NodeSlotToken,
+    ) -> Option<NodeId> {
+        self.rows
+            .resolve_slot(tree, key, token)
+            .filter(|&node| within(tree, node, self.root))
+    }
+
+    /// Applies a body row's selection gesture using the slot captured at activation time.
+    pub fn select_row_slot(
+        &mut self,
+        tree: &UiTree,
+        surface: NodeId,
+        seat: SeatId,
+        token: NodeSlotToken,
+        modifiers: Modifiers,
+    ) -> bool {
+        let Some(key @ TableRowKey::Data(row)) =
+            slot_target(&self.row_targets, tree, token.occupant().node)
+        else {
+            return false;
+        };
+        if self.resolve_row_slot(tree, key, token).is_none() {
+            return false;
+        }
+        let row = row.clone();
+        let access = self.interaction(tree, surface, seat);
+        self.select_row_for_seat(
+            access,
+            &row,
+            selection_op(
+                modifiers.shift,
+                tree.shortcut_platform().is_primary(modifiers),
+            ),
+        )
+    }
+
     /// Reconciles absolute, clipped row and cell slots. The callback binds content and subscriptions.
     /// Recycled cells move to their new row before they receive a bind notification.
     pub fn reconcile_nodes(
@@ -279,14 +395,19 @@ impl MountedTable {
         let existing_focus: Vec<_> = self
             .focus
             .iter()
-            .filter_map(|request| Some((request.seat, self.focus_slot(&request.key.target)?)))
+            .filter_map(|request| {
+                Some((
+                    request.seat,
+                    request.key.target.occupant(&self.rows, &self.cells)?,
+                ))
+            })
             .collect();
+        self.park_recycled_focus(tree, window);
         let pins = self.editing_pins(tree, window);
         let slots = ResidentSlots::new(window, pins);
-        self.park_recycled_focus(tree, &slots);
         let [width, height] = window.viewport;
         let sticky_row = slots.rows.iter().find(|row| row.sticky);
-        let header = sticky_row.map_or(0.0, |row| (row.y + row.height).clamp(0.0, height));
+        let header = window.sticky_inset;
         let body = clip_node(
             tree,
             root,
@@ -418,7 +539,10 @@ impl MountedTable {
                 Some((row.index + header_count, window.row_count + header_count)),
                 Some(window.column_count),
             ) {
-                self.row_targets.insert(node, row.row.key.clone());
+                if let Some(token) = self.rows.slot_token(&row.row.key) {
+                    self.row_targets
+                        .insert(node, (row.row.key.clone(), token.occupant()));
+                }
                 let mut sem = tree.authored_semantics(node).cloned().unwrap_or_default();
                 sem.actions.set(
                     SemanticsActions::EXPAND,
@@ -474,7 +598,9 @@ impl MountedTable {
                             Some(fret_core::FocusMode::Accessibility),
                         );
                     }
-                    self.cell_targets.insert(node, key);
+                    if let Some(token) = self.cells.slot_token(&key) {
+                        self.cell_targets.insert(node, (key, token.occupant()));
+                    }
                 }
             }
         }
@@ -519,23 +645,38 @@ impl MountedTable {
             tree.set_control_focus_mode(self.root, Some(fret_core::FocusMode::Accessibility));
             self.managed_focus_mode = true;
         }
+        if !tree.window_has_focus(surface)
+            || !tree.can_interact_for_seat(surface, seat, self.root, Interaction::Activate)
+        {
+            return false;
+        }
+        if (tree.focused_for_seat(seat) != Some(self.root)
+            || tree.focus_surface(seat) != Some(surface))
+            && !tree.set_focus_for_seat(surface, seat, self.root)
+        {
+            return false;
+        }
         if !self.focus.request(
             tree,
             surface,
             self.root,
             seat,
-            FocusRequest { target, reveal },
+            FocusRequest {
+                target,
+                reveal,
+                owner_revision: tree.focus_revision_for_seat(seat),
+            },
         ) {
             return false;
         }
         self.focus_ready.remove(&seat);
-        self.reveal_viewport = Some((window.scroll, window.viewport));
+        self.reveal_viewport = Some(window.into());
         self.refresh_scroll_requests();
         self.publish_active_descendant(tree);
         true
     }
 
-    fn park_recycled_focus(&mut self, tree: &mut UiTree, slots: &ResidentSlots<'_>) {
+    fn park_recycled_focus(&mut self, tree: &mut UiTree, window: &TableWindow) {
         let leaving: Vec<_> = tree
             .focused_seats()
             .filter(|&(_, node)| !tree.is_text_editing(node))
@@ -549,31 +690,16 @@ impl MountedTable {
                 {
                     return None;
                 }
-                let key = target.row();
-                let index = self.table.order.index(&key)?;
-                let row = slots
-                    .rows
-                    .binary_search_by_key(&index, |row| row.index)
-                    .ok()
-                    .map(|index| &slots.rows[index]);
-                let survives = row.is_some_and(|row| match &target {
-                    FocusTarget::Row(_) => true,
-                    FocusTarget::Cell(key) => {
-                        slots.columns(row).any(|(_, col)| col.key == key.column)
-                    }
-                });
-                (!survives).then_some((seat, target, tree.focus_surface(seat)?))
+                self.table.order.index(&target.row())?;
+                self.focus_rect(window, &target).is_none().then_some((
+                    seat,
+                    target,
+                    tree.focus_surface(seat)?,
+                ))
             })
             .collect();
         for (seat, target, surface) in leaving {
-            self.request_focus(tree, surface, seat, target, false, slots.window);
-        }
-    }
-
-    fn focus_slot(&self, target: &FocusTarget) -> Option<NodeSlotToken> {
-        match target {
-            FocusTarget::Row(key) => self.rows.slot_token(key),
-            FocusTarget::Cell(key) => self.cells.slot_token(key),
+            self.request_focus(tree, surface, seat, target, false, window);
         }
     }
 
@@ -595,8 +721,30 @@ impl MountedTable {
 
     fn validate_focus_requests(&mut self, tree: &UiTree) {
         self.validate_focus_model();
-        self.focus
-            .retain(|request| request.is_current(tree, self.root));
+        let root = self.root;
+        self.focus.retain(|request| {
+            if request.key.owner_revision != tree.focus_revision_for_seat(request.seat)
+                || !request.is_current(tree, root)
+            {
+                return false;
+            }
+            let access = TableInteraction {
+                tree,
+                root,
+                surface: request.surface,
+                seat: request.seat,
+            };
+            match &request.key.target {
+                FocusTarget::Row(key) => access.allows(&self.rows, key, Interaction::Activate),
+                FocusTarget::Cell(key) => {
+                    access.allows(
+                        &self.rows,
+                        &TableRowKey::Data(key.row.clone()),
+                        Interaction::Activate,
+                    ) && access.allows(&self.cells, key, Interaction::Activate)
+                }
+            }
+        });
         self.focus_ready
             .retain(|seat, _| self.focus.get(*seat).is_some());
         self.retain_scroll_requests();
@@ -626,62 +774,84 @@ impl MountedTable {
         &mut self,
         tree: &UiTree,
         window: &TableWindow,
-        existing: &[(SeatId, NodeSlotToken)],
+        existing: &[(SeatId, OccupantId)],
     ) {
         self.focus_ready.clear();
         for request in self.focus.iter() {
             let target = &request.key.target;
-            let key = target.row();
-            let Some(index) = self.table.order.index(&key) else {
+            let (Some([x, y, width, height]), Some(occupant)) = (
+                self.focus_rect(window, target),
+                target.occupant(&self.rows, &self.cells),
+            ) else {
                 continue;
             };
-            let row = window
-                .rows
-                .binary_search_by_key(&index, |row| row.index)
-                .ok()
-                .map(|index| &window.rows[index])
-                .filter(|row| row.visible && row.row.key == key);
-            let Some(row) = row else {
-                continue;
-            };
-            let column = match target {
-                FocusTarget::Row(_) => None,
-                FocusTarget::Cell(key) => {
-                    let Some(column) = window
-                        .columns
-                        .iter()
-                        .find(|column| column.visible && column.key == key.column)
-                    else {
-                        continue;
-                    };
-                    Some(column)
-                }
-            };
-            if let Some(token) = self.focus_slot(target) {
-                let (x, width) =
-                    column.map_or((0.0, window.viewport[0]), |column| (column.x, column.width));
-                let node = match target {
-                    FocusTarget::Row(key) => self.rows.get(key),
-                    FocusTarget::Cell(key) => self.cells.get(key),
-                };
-                let already_laid_out = existing.contains(&(request.seat, token))
-                    && tree.settled_layout_revision() != 0
-                    && tree
-                        .bounds(self.root)
-                        .zip(node.and_then(|node| tree.bounds(node)))
-                        .is_some_and(|(root, bounds)| {
-                            (f64::from(bounds.y - root.y) - row.y).abs() < 0.5
-                                && (f64::from(bounds.x - root.x) - x).abs() < 0.5
-                                && (f64::from(bounds.height) - row.height).abs() < 0.5
-                                && (f64::from(bounds.width) - width).abs() < 0.5
-                        });
-                let wait_for_layout = (!already_laid_out).then(|| tree.settled_layout_revision());
-                self.focus_ready
-                    .insert(request.seat, (request.sequence, token, wait_for_layout));
-            }
+            let node = occupant.node;
+            let already_laid_out = existing.contains(&(request.seat, occupant))
+                && tree.settled_layout_revision() != 0
+                && tree
+                    .bounds(self.root)
+                    .zip(tree.bounds(node))
+                    .is_some_and(|(root, bounds)| {
+                        [
+                            bounds.x - root.x,
+                            bounds.y - root.y,
+                            bounds.width,
+                            bounds.height,
+                        ]
+                        .into_iter()
+                        .map(f64::from)
+                        .zip([x, y, width, height])
+                        .all(|(actual, planned)| (actual - planned).abs() < 0.01)
+                    })
+                && laid_out_clips_allow_focus(tree, self.root, node);
+            self.focus_ready.insert(
+                request.seat,
+                ReadyFocus {
+                    sequence: request.sequence,
+                    occupant,
+                    wait_for_layout: (!already_laid_out).then(|| tree.settled_layout_revision()),
+                },
+            );
         }
-        self.reveal_viewport = Some((window.scroll, window.viewport));
+        self.reveal_viewport = Some(window.into());
         self.refresh_scroll_requests();
+    }
+
+    fn focus_rect(&self, window: &TableWindow, target: &FocusTarget) -> Option<[f64; 4]> {
+        let key = target.row();
+        let index = self.table.order.index(&key)?;
+        let slot = window
+            .rows
+            .binary_search_by_key(&index, |row| row.index)
+            .ok()?;
+        let row = &window.rows[slot];
+        let clip = if row.sticky {
+            0.0..window.sticky_inset
+        } else {
+            window.sticky_inset..window.viewport[1]
+        };
+        if !row.visible || row.row.key != key || !band_fits_clip(row.y, row.height, clip) {
+            return None;
+        }
+        let (x, width) = match target {
+            FocusTarget::Row(_) => (0.0, window.viewport[0]),
+            FocusTarget::Cell(key) => {
+                let rank = self.table.columns.rank(&key.column)?;
+                let slot = window
+                    .columns
+                    .binary_search_by_key(&rank, |column| column.index)
+                    .ok()?;
+                let column = &window.columns[slot];
+                if !column.visible
+                    || column.key != key.column
+                    || !band_fits_clip(column.x, column.width, window.column_clip(column.pin))
+                {
+                    return None;
+                }
+                (column.x, column.width)
+            }
+        };
+        Some([x, row.y, width, row.height])
     }
 
     /// Commits the staged slot after the host has laid out its surface.
@@ -692,34 +862,33 @@ impl MountedTable {
     fn commit_ready_focus(&mut self, tree: &mut UiTree, layout_completed: bool) {
         self.validate_focus_requests(tree);
         self.focus.retain(|request| {
-            let Some(&(sequence, token, wait_for_layout)) = self.focus_ready.get(&request.seat)
-            else {
+            let Some(ready) = self.focus_ready.get(&request.seat) else {
                 return true;
             };
-            if !layout_completed && wait_for_layout == Some(tree.settled_layout_revision()) {
+            if !layout_completed && ready.wait_for_layout == Some(tree.settled_layout_revision()) {
                 return true;
             }
-            self.focus_ready.remove(&request.seat);
-            let node = match &request.key.target {
-                FocusTarget::Row(key) => self.rows.resolve_slot(tree, key, token),
-                FocusTarget::Cell(key) => self.cells.resolve_slot(tree, key, token),
-            };
-            if sequence == request.sequence
-                && let Some(node) = node
-                && tree.bounds(node).is_some()
-                && within(tree, node, self.root)
-                && tree.can_interact_for_seat(
-                    request.surface,
-                    request.seat,
-                    node,
-                    Interaction::Activate,
-                )
-                && !tree.navigate_focus_for_seat(request.surface, request.seat, node)
+            if ready.sequence != request.sequence
+                || request.key.target.occupant(&self.rows, &self.cells) != Some(ready.occupant)
             {
+                return false;
+            }
+            let Some(node) = request
+                .resolve_occupant(tree, ready.occupant)
+                .filter(|&node| within(tree, node, self.root))
+            else {
+                return false;
+            };
+            if !laid_out_clips_allow_focus(tree, self.root, node) {
+                return true;
+            }
+            if !tree.navigate_focus_for_seat(request.surface, request.seat, node) {
                 let _ = tree.set_focus_for_seat(request.surface, request.seat, node);
             }
             false
         });
+        self.focus_ready
+            .retain(|seat, _| self.focus.get(*seat).is_some());
         self.retain_scroll_requests();
         self.publish_active_descendant(tree);
     }
@@ -729,7 +898,12 @@ impl MountedTable {
             return;
         };
         let active = tree.focused().filter(|node| {
-            self.row_targets.contains_key(node) || self.cell_targets.contains_key(node)
+            within(tree, *node, self.root)
+                && (slot_target(&self.row_targets, tree, *node).is_some()
+                    || slot_target(&self.cell_targets, tree, *node).is_some())
+                && tree.focus_surface(SeatId::PRIMARY).is_some_and(|surface| {
+                    tree.can_interact_in(surface, *node, Interaction::Activate)
+                })
         });
         if let Some(mut sem) = tree.authored_semantics(root).cloned()
             && sem.active_descendant != active
@@ -749,12 +923,52 @@ impl MountedTable {
         key: &TableRowKey,
         intent: Interaction,
     ) -> bool {
-        tree.can_interact_for_seat(
+        self.interaction(tree, surface, seat)
+            .allows(&self.rows, key, intent)
+    }
+
+    fn interaction<'a>(
+        &self,
+        tree: &'a UiTree,
+        surface: NodeId,
+        seat: SeatId,
+    ) -> TableInteraction<'a> {
+        TableInteraction {
+            tree,
+            root: self.root,
             surface,
             seat,
-            self.rows.get(key).unwrap_or(self.root),
-            intent,
-        )
+        }
+    }
+
+    fn select_row_for_seat(
+        &mut self,
+        access: TableInteraction<'_>,
+        key: &RowKey,
+        op: SelectionOp,
+    ) -> bool {
+        let pool = &self.rows;
+        self.table
+            .select_projected_row(access.seat, key, op, |key| {
+                access.allows(pool, &TableRowKey::Data(key.clone()), Interaction::Activate)
+            })
+    }
+
+    fn select_cell_for_seat(
+        &mut self,
+        access: TableInteraction<'_>,
+        key: &CellKey,
+        op: SelectionOp,
+    ) -> bool {
+        let (rows, cells) = (&self.rows, &self.cells);
+        self.table
+            .select_projected_cell(access.seat, key, op, |key| {
+                access.allows(
+                    rows,
+                    &TableRowKey::Data(key.row.clone()),
+                    Interaction::Activate,
+                ) && access.allows(cells, key, Interaction::Activate)
+            })
     }
 
     fn focused_item(&self, tree: &UiTree, seat: SeatId) -> Option<FocusTarget> {
@@ -763,10 +977,14 @@ impl MountedTable {
             self.focus
                 .get(seat)
                 .map(|request| request.key.target.clone())
-        } else if let Some(key) = self.cell_targets.get(&node) {
+        } else if !within(tree, node, self.root) {
+            None
+        } else if let Some(key) = slot_target(&self.cell_targets, tree, node) {
             Some(FocusTarget::Cell(key.clone()))
         } else {
-            self.row_targets.get(&node).cloned().map(FocusTarget::Row)
+            slot_target(&self.row_targets, tree, node)
+                .cloned()
+                .map(FocusTarget::Row)
         }
     }
 
@@ -778,7 +996,25 @@ impl MountedTable {
         window: &TableWindow,
         event: &InputEvent,
     ) -> bool {
-        let seat = event.seat();
+        self.handle_row_key_for_seat(tree, window, event.seat(), event)
+    }
+
+    /// Routes a keyboard event for a caller-assigned seat. Navigation events carry their own seat.
+    pub fn handle_row_key_for_seat(
+        &mut self,
+        tree: &mut UiTree,
+        window: &TableWindow,
+        seat: SeatId,
+        event: &InputEvent,
+    ) -> bool {
+        let seat = if matches!(
+            event,
+            InputEvent::KeyDown { .. } | InputEvent::TextCommit(_)
+        ) {
+            seat
+        } else {
+            event.seat()
+        };
         self.validate_focus_requests(tree);
         if tree
             .focused_for_seat(seat)
@@ -794,7 +1030,7 @@ impl MountedTable {
         let key = match target {
             FocusTarget::Row(key) => key,
             FocusTarget::Cell(key) => {
-                return self.handle_cell_key(tree, window, event, surface, key);
+                return self.handle_cell_key(tree, window, event, surface, seat, key);
             }
         };
         if !tree.window_has_focus(surface)
@@ -812,15 +1048,17 @@ impl MountedTable {
                 let table = &self.table;
                 let slots = &self.rows;
                 let rows = &table.order.rows;
+                let access = TableInteraction {
+                    tree,
+                    root: self.root,
+                    surface,
+                    seat,
+                };
                 let next = matcher.find(rows.len(), Some(current), |index| {
                     let key = &rows[index].key;
-                    tree.can_interact_for_seat(
-                        surface,
-                        seat,
-                        slots.get(key).unwrap_or(self.root),
-                        Interaction::Activate,
-                    )
-                    .then(|| row_search_label(table, slots, tree, key))
+                    access
+                        .allows(slots, key, Interaction::Activate)
+                        .then(|| row_search_label(table, slots, tree, key))
                 });
                 if let Some(next) = next {
                     let key = rows[next].key.clone();
@@ -832,7 +1070,11 @@ impl MountedTable {
         let (code, modifiers) = match event {
             InputEvent::KeyDown { stroke, .. } => {
                 if stroke.primary_letter_for(tree.shortcut_platform(), b'a') {
-                    return self.table.select_all_rows();
+                    let access = self.interaction(tree, surface, seat);
+                    let rows = &self.rows;
+                    return self.table.select_all_rows_for_seat(seat, |key| {
+                        access.allows(rows, &TableRowKey::Data(key.clone()), Interaction::Activate)
+                    });
                 }
                 (stroke.key.clone(), stroke.modifiers)
             }
@@ -859,21 +1101,28 @@ impl MountedTable {
             return false;
         }
         let last = self.table.order.rows.len() - 1;
-        let (start, forwards) = match code {
+        let (start, forward) = match code {
             KeyCode::Arrow(NavDirection::Up) => (current.saturating_sub(1), false),
             KeyCode::Arrow(NavDirection::Down) => ((current + 1).min(last), true),
             KeyCode::Home => (0, true),
             KeyCode::End => (last, false),
             KeyCode::PageUp | KeyCode::PageDown if !primary => {
-                let forwards = code == KeyCode::PageDown;
-                let Some(next) = self.table.page_row(current, window.viewport[1], forwards) else {
+                let forward = code == KeyCode::PageDown;
+                let Some(next) =
+                    self.table
+                        .page_row(current, window.viewport[1] - window.sticky_inset, forward)
+                else {
                     return false;
                 };
-                (next.min(last), forwards)
+                (next.min(last), forward)
             }
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
                 return match key {
-                    TableRowKey::Data(key) => self.table.select_row(&key, modifiers.shift, primary),
+                    TableRowKey::Data(key) => self.select_row_for_seat(
+                        self.interaction(tree, surface, seat),
+                        &key,
+                        selection_op(modifiers.shift, primary),
+                    ),
                     TableRowKey::Group { .. } => {
                         let expanded = self.table.order.rows[current].expanded;
                         self.table.set_expanded(key, !expanded)
@@ -882,23 +1131,36 @@ impl MountedTable {
             }
             _ => return false,
         };
-        let eligible = |index: usize| {
-            let key = &self.table.order.rows[index].key;
-            self.row_eligible(tree, surface, seat, key, Interaction::Activate)
-                .then(|| key.clone())
-        };
-        let key = if forwards {
-            (start..=last).find_map(eligible)
+        let access = self.interaction(tree, surface, seat);
+        let direction = if forward {
+            NavDirection::Down
         } else {
-            (0..=start).rev().find_map(eligible)
+            NavDirection::Up
         };
-        let Some(key) = key else { return true };
-        if let TableRowKey::Data(row) = &key
+        let rows = &self.table.order.rows;
+        let candidates = if forward {
+            &rows[start..]
+        } else {
+            &rows[..=start]
+        };
+        let Some(next) = navigate_indexed(
+            candidates.iter().map(|row| &row.key),
+            |key| access.allows(&self.rows, key, Interaction::Activate),
+            direction,
+        ) else {
+            return true;
+        };
+        if let TableRowKey::Data(row) = &next
             && (!primary || modifiers.shift)
         {
-            self.table.select_row(row, modifiers.shift, false);
+            if modifiers.shift
+                && let TableRowKey::Data(current) = &key
+            {
+                seed_anchor(&mut self.table.selected_rows, seat, current);
+            }
+            self.select_row_for_seat(access, row, selection_op(modifiers.shift, false));
         }
-        self.focus_item(tree, surface, seat, key, window)
+        self.focus_item(tree, surface, seat, next, window)
     }
 
     fn handle_cell_key(
@@ -907,12 +1169,17 @@ impl MountedTable {
         window: &TableWindow,
         event: &InputEvent,
         surface: NodeId,
+        seat: SeatId,
         mut key: CellKey,
     ) -> bool {
-        let seat = event.seat();
-        let node = self.cells.get(&key).unwrap_or(self.root);
+        let access = self.interaction(tree, surface, seat);
         if !tree.window_has_focus(surface)
-            || !tree.can_interact_for_seat(surface, seat, node, Interaction::Activate)
+            || !access.allows(&self.cells, &key, Interaction::Activate)
+            || !access.allows(
+                &self.rows,
+                &TableRowKey::Data(key.row.clone()),
+                Interaction::Activate,
+            )
         {
             return false;
         }
@@ -921,11 +1188,10 @@ impl MountedTable {
                 match stroke.key {
                     KeyCode::Arrow(direction) => (direction, stroke.modifiers.shift),
                     KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
-                        return self.table.select_cell(
-                            &key.row,
-                            &key.column,
-                            stroke.modifiers.shift,
-                            false,
+                        return self.select_cell_for_seat(
+                            access,
+                            &key,
+                            selection_op(stroke.modifiers.shift, false),
                         );
                     }
                     _ => return false,
@@ -934,6 +1200,9 @@ impl MountedTable {
             InputEvent::Navigate { direction, .. } => (*direction, false),
             _ => return false,
         };
+        if extend {
+            seed_anchor(&mut self.table.selected_cells, seat, &key);
+        }
         match direction {
             NavDirection::Left | NavDirection::Right => {
                 let Some(rank) = self.table.columns.rank(&key.column) else {
@@ -950,41 +1219,39 @@ impl MountedTable {
                     return false;
                 };
                 let rows = &self.table.order.selectable;
-                let (start, end) = if direction == NavDirection::Up {
-                    (0, index)
+                let candidates = if direction == NavDirection::Up {
+                    &rows[..index]
                 } else {
-                    (index + 1, rows.len())
+                    &rows[index + 1..]
                 };
-                let mut rows = rows[start..end].iter();
-                let mut next = || {
-                    if direction == NavDirection::Up {
-                        rows.next_back()
-                    } else {
-                        rows.next()
-                    }
-                };
-                while let Some(row) = next() {
-                    if self.row_eligible(
-                        tree,
-                        surface,
-                        seat,
-                        &TableRowKey::Data(row.clone()),
-                        Interaction::Activate,
-                    ) {
-                        key.row = row.clone();
-                        break;
-                    }
+                if let Some(row) = navigate_indexed(
+                    candidates.iter(),
+                    |row| {
+                        access.allows(
+                            &self.rows,
+                            &TableRowKey::Data(row.clone()),
+                            Interaction::Activate,
+                        ) && access.allows(
+                            &self.cells,
+                            &CellKey {
+                                row: row.clone(),
+                                column: key.column.clone(),
+                            },
+                            Interaction::Activate,
+                        )
+                    },
+                    direction,
+                ) {
+                    key.row = row;
                 }
             }
             _ => return false,
         }
-        if let Some(node) = self.cells.get(&key)
-            && !tree.can_interact_for_seat(surface, seat, node, Interaction::Activate)
-        {
+        if !access.allows(&self.cells, &key, Interaction::Activate) {
             return true;
         }
         if extend {
-            self.table.select_cell(&key.row, &key.column, true, false);
+            self.select_cell_for_seat(access, &key, SelectionOp::Extend);
         }
         self.request_focus(tree, surface, seat, FocusTarget::Cell(key), true, window)
     }
@@ -1063,37 +1330,83 @@ impl MountedTable {
     /// Takes a model-validated reveal offset for hosts that report focus and surface transitions.
     /// Use [`Self::take_scroll_request_in`] when the receiving tree is available.
     pub fn take_scroll_request(&mut self) -> Option<f64> {
-        self.take_scroll_offsets().map(|offsets| offsets[1])
+        self.take_scroll_offsets(None).map(|offsets| offsets[1])
     }
 
-    fn take_scroll_offsets(&mut self) -> Option<[f64; 2]> {
-        self.validate_focus_model();
-        self.retain_scroll_requests();
-        let (scroll, viewport) = self.reveal_viewport?;
-        let (seat, _) = self.scroll_requests.pop()?;
-        let request = self.focus.get(seat)?;
-        let index = self.table.order.index(&request.key.target.row())?;
-        let x = match &request.key.target {
-            FocusTarget::Row(_) => scroll[0],
-            FocusTarget::Cell(key) => {
-                self.table
-                    .columns
-                    .reveal(&key.column, scroll[0], viewport[0])
-            }
-        };
-        Some([x, self.table.reveal_row(index, scroll[1], viewport[1])?])
+    fn take_scroll_offsets(&mut self, tree: Option<&UiTree>) -> Option<[f64; 2]> {
+        if let Some(tree) = tree {
+            self.validate_focus_requests(tree);
+        } else {
+            self.validate_focus_model();
+            self.retain_scroll_requests();
+        }
+        let &RevealViewport {
+            scroll,
+            size: viewport,
+            sticky_groups,
+        } = self.reveal_viewport.as_ref()?;
+        if self.scroll_requests.is_empty() {
+            return None;
+        }
+        self.table.prepare_row_axis_for_reveal();
+        let axis = self.table.row_axis.as_ref()?;
+        while let Some((seat, _)) = self.scroll_requests.pop() {
+            let request = self.focus.get(seat)?;
+            let key = request.key.target.row();
+            let index = self.table.order.index(&key)?;
+            // Data rows reveal relative to the sticky header's trailing edge, even
+            // when the currently visible header is being pushed out by the next one.
+            let inset = if sticky_groups
+                && self
+                    .table
+                    .order
+                    .groups
+                    .first()
+                    .is_some_and(|&first| first < index)
+                && matches!(key, TableRowKey::Data(_))
+            {
+                f64::from(self.table.row_height).min(viewport[1])
+            } else {
+                0.0
+            };
+            let reveal = |offset, viewport, insets| match tree {
+                Some(tree) => {
+                    request.reveal_with_insets(tree, axis, index, offset, viewport, insets)
+                }
+                None => axis.scroll_to_index_with_insets(
+                    index,
+                    ScrollAlign::Nearest,
+                    offset,
+                    viewport,
+                    insets,
+                ),
+            };
+            let Some(y) = reveal_insets(axis, scroll[1] + inset, viewport[1], [inset, 0.0], reveal)
+            else {
+                continue;
+            };
+            let y = (y - inset).clamp(0.0, axis.scroll_limit(viewport[1]));
+            let x = match &request.key.target {
+                FocusTarget::Row(_) => scroll[0],
+                FocusTarget::Cell(key) => {
+                    self.table
+                        .columns
+                        .reveal(&key.column, scroll[0], viewport[0])
+                }
+            };
+            return Some([x, y]);
+        }
+        None
     }
 
     /// Validates live seat focus before taking the reveal offset.
     pub fn take_scroll_request_in(&mut self, tree: &UiTree) -> Option<f64> {
-        self.validate_focus_requests(tree);
-        self.take_scroll_request()
+        self.take_scroll_offsets_in(tree).map(|offsets| offsets[1])
     }
 
     /// Takes both reveal offsets for hosts with keyboard navigation between body cells.
     pub fn take_scroll_offsets_in(&mut self, tree: &UiTree) -> Option<[f64; 2]> {
-        self.validate_focus_requests(tree);
-        self.take_scroll_offsets()
+        self.take_scroll_offsets(Some(tree))
     }
 
     /// Reports a focus ownership transition, including changes between input passes.
@@ -1130,13 +1443,19 @@ impl MountedTable {
         {
             return self.sort_header(&column);
         }
-        let Some(key) = self.row_targets.get(&request.target).cloned() else {
+        let Some(key) = slot_target(&self.row_targets, tree, request.target).cloned() else {
             return false;
         };
+        self.table.prepare_rows();
+        if !within(tree, request.target, self.root) || self.table.order.index(&key).is_none() {
+            return false;
+        }
         match (request.action, key) {
-            (SemanticsActions::ACTIVATE, TableRowKey::Data(key)) => {
-                self.table.select_row(&key, false, false)
-            }
+            (SemanticsActions::ACTIVATE, TableRowKey::Data(key)) => self.select_row_for_seat(
+                self.interaction(tree, surface, SeatId::PRIMARY),
+                &key,
+                SelectionOp::Replace,
+            ),
             (SemanticsActions::EXPAND, key) => self.table.set_expanded(key, true),
             (SemanticsActions::COLLAPSE, key) => self.table.set_expanded(key, false),
             _ => false,
@@ -1250,8 +1569,8 @@ impl MountedTable {
         let mut sem = current.cloned().unwrap_or_default();
         sem.role = Table;
         if let Some(window) = window {
-            sem.multiselectable = self.table.selected_rows.mode == crate::SelectionMode::Multiple
-                || self.table.selected_cells.mode == crate::SelectionMode::Multiple;
+            sem.multiselectable = self.table.selected_rows.mode() == crate::SelectionMode::Multiple
+                || self.table.selected_cells.mode() == crate::SelectionMode::Multiple;
             sem.size_of_set.get_or_insert(window.row_count);
         } else {
             sem.size_of_set.get_or_insert(0);
@@ -1416,7 +1735,7 @@ impl MountedTable {
             }
             let Some(key) = successors(Some(node), |&node| tree.parent(node))
                 .take_while(|&node| node != self.root)
-                .find_map(|node| self.cell_targets.get(&node))
+                .find_map(|node| slot_target(&self.cell_targets, tree, node))
             else {
                 continue;
             };
@@ -1728,22 +2047,102 @@ impl<'a> ResidentSlots<'a> {
             TableRowKey::Group { .. } => None,
         };
         key.into_iter().flat_map(move |key| {
-            let natural = self
-                .window
-                .rows
-                .binary_search_by_key(&row.index, |row| row.index)
-                .is_ok();
-            let columns = if natural {
-                self.window.columns.as_slice()
-            } else {
-                &[]
-            };
+            let columns =
+                self.extra_columns
+                    .get(key)
+                    .map_or(self.window.columns.as_slice(), |_| {
+                        if self
+                            .window
+                            .rows
+                            .binary_search_by_key(&row.index, |row| row.index)
+                            .is_ok()
+                        {
+                            self.window.columns.as_slice()
+                        } else {
+                            &[]
+                        }
+                    });
             columns
                 .iter()
                 .chain(self.extra_columns.get(key).into_iter().flatten())
                 .map(move |column| (key, column))
         })
     }
+}
+
+struct Navigation<'order, K, I, F> {
+    keys: I,
+    eligible: F,
+    order: PhantomData<&'order K>,
+}
+
+impl<'order, K: 'order, I, F> CollectionTopology<K> for Navigation<'order, K, I, F>
+where
+    I: DoubleEndedIterator<Item = &'order K> + Clone,
+    F: Fn(&K) -> bool,
+{
+    fn eligibility(&self, key: &K) -> ItemEligibility {
+        let mut flags = ItemEligibility::EXISTS | ItemEligibility::VISIBLE;
+        flags.set(ItemEligibility::FOCUSABLE, (self.eligible)(key));
+        flags
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a K>
+    where
+        K: 'a,
+    {
+        self.keys.clone().map(|key| key as &'a K)
+    }
+}
+
+/// Starts the delegate at the indexed candidate, so it only visits intervening ineligible keys.
+fn navigate_indexed<'a, K: Eq + Clone + 'a>(
+    keys: impl DoubleEndedIterator<Item = &'a K> + Clone,
+    eligible: impl Fn(&K) -> bool,
+    direction: NavDirection,
+) -> Option<K> {
+    let topology = Navigation {
+        keys,
+        eligible,
+        order: PhantomData,
+    };
+    LinearNavDelegate::new(Orientation::Vertical, false, 1)
+        .navigate(&topology, None, direction)
+        .cloned()
+}
+
+fn slot_target<'a, K>(targets: &'a SlotTargets<K>, tree: &UiTree, node: NodeId) -> Option<&'a K> {
+    let (key, occupant) = targets.get(&node)?;
+    occupant.is_live_in(tree).then_some(key)
+}
+
+fn band_fits_clip(start: f64, size: f64, clip: Range<f64>) -> bool {
+    let available = clip.end - clip.start;
+    let overlap = (start + size).min(clip.end) - start.max(clip.start);
+    overlap > 0.0 && overlap + 0.0001 >= size.min(available)
+}
+
+fn laid_out_clips_allow_focus(tree: &UiTree, root: NodeId, node: NodeId) -> bool {
+    let Some(bounds) = tree.bounds(node) else {
+        return false;
+    };
+    successors(tree.parent(node), |&parent| tree.parent(parent))
+        .take_while(|&parent| parent != root)
+        .filter(|&parent| tree.style(parent).is_some_and(|style| style.clip_children))
+        .all(|parent| {
+            tree.bounds(parent).is_some_and(|clip| {
+                band_fits_clip(
+                    f64::from(bounds.y),
+                    f64::from(bounds.height),
+                    f64::from(clip.y)..f64::from(clip.y + clip.height),
+                ) && (bounds.width == 0.0
+                    || band_fits_clip(
+                        f64::from(bounds.x),
+                        f64::from(bounds.width),
+                        f64::from(clip.x)..f64::from(clip.x + clip.width),
+                    ))
+            })
+        })
 }
 
 fn reorder_slots(tree: &mut UiTree, parent: NodeId, order: Vec<NodeId>) -> Result<(), TreeError> {
