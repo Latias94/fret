@@ -1,3 +1,53 @@
 # fret-datetime
 
-Hostless Gregorian civil-date calendar, date picker, and time picker controllers for Fret built on `jiff` (`default-features = false`, `alloc` only — zero ambient clocks, zero OS timezone probing, `wasm32-unknown-unknown` clean).
+Hostless Gregorian calendar, date picker, and time picker controllers for Fret. The kit uses
+`jiff` civil dates and times with default features disabled. The host supplies the initial month,
+optional `today`, locale labels, and the skin.
+
+## Controllers
+
+- `CalendarState` projects a six-week or exact `MonthGrid`. `CalendarOptions` configures the week
+  start, date bounds, disabled dates, and single or range selection. `DateRange::new` orders its
+  two inclusive endpoints. `RejectCrossing` applies to both the range preview and selection.
+  `MonthGrid` keeps empty column slots at the limits of the civil date type.
+- `DatePickerState` uses a `CalendarState` and `DateFormatSpec`. Pass the whole editor draft to
+  `input`, `paste`, or `commit_composition`. Enter reports an invalid draft and keeps it editable.
+  A valid correction clears the error immediately. Blur commits valid input or restores the
+  accepted value. An empty draft clears the selection. Range text uses `start – end`.
+- `TimePickerState` exposes `TimeSegment` values in 12- or 24-hour mode. Minute and second steps
+  carry into adjacent clock fields. Unbounded wrapping crosses midnight and bounded wrapping goes
+  to the opposite limit. Slot intervals are anchored at midnight and suggestions honor the
+  inclusive time bounds.
+
+Both pickers return typed `PickerEdit` intents from `PickerUpdate::edits()`. Each transaction
+retains its Begin baseline through live updates and issues one terminal Commit or Cancel. Settle
+committed values in the host's model and pass authoritative changes back with `sync_external`.
+DatePicker keeps focused raw text and active composition across that sync. Any subsequent edit
+begins against the new authoritative value.
+
+## Skin binding
+
+Compile with `mount::DATETIME_TAGS` alongside any built-in `fret_base::CONTROL_TAGS` the skin
+uses. Enable `MountOptions::track_changes` and attach the compiled mount to `BaseRuntime`.
+`DateTimeMount::bind` finds the authored parts for one controller instance.
+
+| Tag | Parts |
+| --- | --- |
+| `calendar` | `grid` contains `week` rows and `day` cells. Put optional `previous-month`, `next-month`, `previous-year`, and `next-year` buttons beside the grid. |
+| `date_picker` | `input` is a `text_input`. An optional `dialog` can contain a separate `calendar` tag. An optional `trigger` opens the calendar. |
+| `time_picker` | `hour` and `minute` are required. Add `second` or `meridiem` for the formats that display them. |
+
+Use `publish_calendar`, `publish_date_picker`, and `publish_time_picker` to populate caller-owned
+`PathId`s. A skin can consume the records through readonly `extern`s and lexical `let` bindings.
+Use each calendar row's `key` and each cell's ISO `date` as the matching `item-key`. The projected
+`column` is zero-based and preserves the position of a date next to empty boundary slots.
+
+Publish view data, flush with `BaseRuntime::flush_with_mount_deltas`, and sync each `DateTimeMount`
+before applying its `project_*` method. This publishes visual state and accessibility on the same
+retained parts. Deliver controller keys from the focused part, and use `calendar_target` for
+calendar pointer interaction. Use `editor_text` after Core text events to feed the picker before
+projecting back into the editor. The host manages focus between the input and grid and forwards
+validated semantic requests to the matching mount helper.
+
+The integration fixture shows the record shapes and a working live mount with keyboard, IME,
+pointer geometry, and AccessKit. [Mounted integration tests](tests/mounted_semantics.rs)

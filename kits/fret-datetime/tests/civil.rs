@@ -1,0 +1,369 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use fret_core::{
+    Modifiers,
+    input::{KeyCode, NavDirection},
+};
+use fret_datetime::{
+    CalendarKeyAction, CalendarLocaleLabels, CalendarOptions, CalendarSelection,
+    CalendarSelectionMode, CalendarState, Date, DateConstraint, DateFilter, DateFormatSpec,
+    DateOrder, DateRange, DateTimeParseError, HourCycle, MonthGridHeight, RangeDisabledPolicy,
+    Time, TimeFormatSpec, WeekStart, Weekday,
+};
+
+fn date(year: i16, month: i8, day: i8) -> Date {
+    Date::new(year, month, day).unwrap()
+}
+
+#[test]
+fn gregorian_grid_and_paging_clamp_at_february_in_century_and_leap_years() {
+    for (year, last_day) in [(1900, 28), (2000, 29), (2024, 29), (2025, 28)] {
+        let mut calendar = CalendarState::new(date(year, 1, 31), CalendarOptions::default());
+        let target = date(year, 2, last_day);
+        assert_eq!(
+            calendar.handle_key(&KeyCode::PageDown, Modifiers::default(), false),
+            CalendarKeyAction::FocusMoved(target)
+        );
+        let grid = calendar.grid();
+        assert_eq!(grid.cells().len(), 42);
+        let february: Vec<_> = grid
+            .cells()
+            .iter()
+            .flatten()
+            .filter(|cell| cell.in_current_month)
+            .map(|cell| cell.date)
+            .collect();
+        assert_eq!(february.len(), last_day as usize);
+        assert_eq!(february.last(), Some(&target));
+    }
+
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let mut calendar = CalendarState::new(date(2024, 2, 29), CalendarOptions::default());
+    assert_eq!(
+        calendar.handle_key(&KeyCode::PageDown, shift, false),
+        CalendarKeyAction::FocusMoved(date(2025, 2, 28))
+    );
+    calendar.focus_date(date(2024, 2, 29));
+    calendar.handle_key(&KeyCode::PageUp, shift, false);
+    assert_eq!(calendar.focused_date(), date(2023, 2, 28));
+    calendar.focus_date(date(2024, 12, 31));
+    calendar.navigate_months(1);
+    assert_eq!(calendar.focused_date(), date(2025, 1, 31));
+    calendar.navigate_months(-12);
+    assert_eq!(calendar.focused_date(), date(2024, 1, 31));
+}
+
+#[test]
+fn exact_rows_respect_week_start_and_injected_today() {
+    let february = date(2021, 2, 1);
+    for (weekday, first, rows) in [
+        (Weekday::Monday, february, 4),
+        (Weekday::Sunday, date(2021, 1, 31), 5),
+        (Weekday::Wednesday, date(2021, 1, 27), 5),
+    ] {
+        let mut calendar = CalendarState::new(
+            february,
+            CalendarOptions {
+                week_start: WeekStart(weekday),
+                grid_height: MonthGridHeight::Exact,
+                ..Default::default()
+            },
+        );
+        let grid = calendar.grid();
+        assert_eq!(grid.rows().len(), rows);
+        assert_eq!(grid.cells()[0].unwrap().date, first);
+        assert!(grid.cells().iter().flatten().all(|cell| !cell.is_today));
+        calendar.set_today(Some(first));
+        assert_eq!(
+            calendar
+                .grid()
+                .cells()
+                .iter()
+                .flatten()
+                .filter(|cell| cell.is_today)
+                .map(|cell| cell.date)
+                .collect::<Vec<_>>(),
+            [first]
+        );
+        calendar.set_today(Some(date(2020, 1, 1)));
+        assert!(
+            calendar
+                .grid()
+                .cells()
+                .iter()
+                .flatten()
+                .all(|cell| !cell.is_today)
+        );
+    }
+}
+
+#[test]
+fn civil_limits_keep_real_dates_in_their_columns() {
+    for (edge, key) in [(Date::MIN, KeyCode::PageUp), (Date::MAX, KeyCode::PageDown)] {
+        let mut calendar = CalendarState::new(
+            edge,
+            CalendarOptions {
+                week_start: WeekStart(Weekday::Thursday),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            calendar.handle_key(&key, Modifiers::default(), false),
+            CalendarKeyAction::Unchanged
+        );
+        assert_eq!(calendar.focused_date(), edge);
+        let grid = calendar.grid();
+        assert_eq!(grid.cells().len(), 42);
+        assert!(grid.cells().iter().any(Option::is_none));
+        let weekdays: Vec<_> = grid.week_start().weekdays().collect();
+        for (col, cell) in grid.rows().flat_map(|row| row.iter().enumerate()) {
+            if let Some(cell) = cell {
+                assert_eq!(cell.date.weekday(), weekdays[col]);
+            }
+        }
+        let days: Vec<_> = grid
+            .cells()
+            .iter()
+            .flatten()
+            .map(|cell| cell.date)
+            .collect();
+        assert!(
+            days.windows(2)
+                .all(|pair| pair[0].tomorrow().ok() == Some(pair[1]))
+        );
+    }
+}
+
+#[test]
+fn keyboard_navigation_moves_in_two_dimensions_and_skips_disabled_dates() {
+    use KeyCode::{Arrow, End, Enter, Home, Space};
+    use NavDirection::{Down, Left, Right, Up};
+
+    let mut calendar = CalendarState::new(
+        date(2024, 4, 10),
+        CalendarOptions {
+            constraint: DateConstraint {
+                filter: Some(DateFilter::Set(
+                    [date(2024, 4, 8), date(2024, 4, 11), date(2024, 4, 19)].into(),
+                )),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    for (key, rtl, expected) in [
+        (Arrow(Right), false, date(2024, 4, 12)),
+        (Arrow(Right), true, date(2024, 4, 10)),
+        (Arrow(Left), true, date(2024, 4, 12)),
+        (Arrow(Down), false, date(2024, 4, 26)),
+        (Arrow(Up), false, date(2024, 4, 12)),
+        (Home, true, date(2024, 4, 9)),
+        (End, true, date(2024, 4, 14)),
+    ] {
+        assert_eq!(
+            calendar.handle_key(&key, Modifiers::default(), rtl),
+            CalendarKeyAction::FocusMoved(expected)
+        );
+    }
+    assert_eq!(
+        calendar.handle_key(&Space, Modifiers::default(), false),
+        CalendarKeyAction::SelectionChanged(CalendarSelection::Single(date(2024, 4, 14)))
+    );
+    assert_eq!(
+        calendar.click_date(date(2024, 4, 8)),
+        CalendarKeyAction::Unchanged
+    );
+
+    let checks = Arc::new(AtomicUsize::new(0));
+    let counter = checks.clone();
+    let mut blocked = CalendarState::new(
+        date(2024, 4, 10),
+        CalendarOptions {
+            constraint: DateConstraint {
+                filter: Some(DateFilter::Predicate(Arc::new(move |_| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    true
+                }))),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    checks.store(0, Ordering::Relaxed);
+    assert_eq!(
+        blocked.handle_key(&Enter, Modifiers::default(), false),
+        CalendarKeyAction::Unchanged
+    );
+    assert!(checks.load(Ordering::Relaxed) <= 732);
+
+    let mut next_month = CalendarState::new(
+        date(2024, 4, 30),
+        CalendarOptions {
+            constraint: DateConstraint {
+                min_date: Some(date(2024, 5, 2)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        next_month.handle_key(&Enter, Modifiers::default(), false),
+        CalendarKeyAction::SelectionChanged(CalendarSelection::Single(date(2024, 5, 2)))
+    );
+}
+
+#[test]
+fn range_preview_and_commit_share_disabled_and_endpoint_rules() {
+    let (start, blocked, end) = (date(2024, 2, 27), date(2024, 2, 29), date(2024, 3, 1));
+    let range = DateRange::new(end, start);
+    assert_eq!((range.start(), range.end()), (start, end));
+    for filter in [
+        DateFilter::Set([blocked].into()),
+        DateFilter::Predicate(Arc::new(move |date| date == blocked)),
+    ] {
+        for policy in [
+            RangeDisabledPolicy::AllowAcross,
+            RangeDisabledPolicy::RejectCrossing,
+        ] {
+            let mut calendar = CalendarState::new(
+                end,
+                CalendarOptions {
+                    selection_mode: CalendarSelectionMode::Range,
+                    constraint: DateConstraint {
+                        min_date: Some(start),
+                        max_date: Some(end),
+                        filter: Some(filter.clone()),
+                        range_disabled_policy: policy,
+                    },
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                calendar.click_date(end),
+                CalendarKeyAction::SelectionChanged(CalendarSelection::RangePending(end))
+            );
+            assert_eq!(calendar.click_date(blocked), CalendarKeyAction::Unchanged);
+            calendar.hover_date(Some(start));
+            let grid = calendar.grid();
+            let cell = grid
+                .cells()
+                .iter()
+                .flatten()
+                .find(|cell| cell.date == blocked)
+                .unwrap();
+            assert!(cell.is_disabled);
+            let across = policy == RangeDisabledPolicy::AllowAcross;
+            assert_eq!(cell.is_in_preview_range, across);
+            assert_eq!(
+                calendar.click_date(start),
+                if across {
+                    CalendarKeyAction::SelectionChanged(CalendarSelection::Range(range))
+                } else {
+                    CalendarKeyAction::Unchanged
+                }
+            );
+            if across {
+                let grid = calendar.grid();
+                for cell in grid
+                    .cells()
+                    .iter()
+                    .flatten()
+                    .filter(|cell| range.contains(cell.date))
+                {
+                    assert!(cell.is_in_range && cell.is_selected && !cell.is_in_preview_range);
+                    assert_eq!(cell.is_range_start, cell.date == start);
+                    assert_eq!(cell.is_range_end, cell.date == end);
+                }
+            } else {
+                assert_eq!(calendar.selection(), CalendarSelection::RangePending(end));
+            }
+        }
+    }
+}
+
+#[test]
+fn civil_formats_round_trip_and_reject_malformed_input() {
+    let leap = date(2024, 2, 29);
+    let custom = DateFormatSpec::new(DateOrder::DayMonthYear, '年').unwrap();
+    for (spec, formatted) in [
+        (DateFormatSpec::ISO, "2024-02-29"),
+        (DateFormatSpec::MDY, "02/29/2024"),
+        (DateFormatSpec::DMY, "29/02/2024"),
+        (custom, "29年02年2024"),
+    ] {
+        assert_eq!(spec.format(leap), formatted);
+        assert_eq!(spec.parse(formatted), Ok(leap));
+        for date in [Date::MIN, Date::MAX, Date::ZERO] {
+            assert_eq!(spec.parse(&spec.format(date)), Ok(date));
+        }
+        let range = DateRange::new(Date::MIN, leap);
+        assert_eq!(spec.parse_range(&spec.format_range(range)), Ok(range));
+    }
+    assert_eq!(
+        DateFormatSpec::ISO.parse("2025-02-29"),
+        Err(DateTimeParseError::InvalidDate)
+    );
+    assert_eq!(
+        DateFormatSpec::ISO.parse(" "),
+        Err(DateTimeParseError::Empty)
+    );
+    for malformed in ["2024-🙂-29", "２０２４-02-29", "2024-02-�", "2024-2-29-01"] {
+        assert_eq!(
+            DateFormatSpec::ISO.parse(malformed),
+            Err(DateTimeParseError::DateSyntax)
+        );
+    }
+    assert_eq!(
+        DateFormatSpec::new(DateOrder::YearMonthDay, '9'),
+        Err(DateTimeParseError::InvalidDateSeparator)
+    );
+}
+
+#[test]
+fn time_formats_resolve_noon_midnight_and_custom_meridiems() {
+    let labels = CalendarLocaleLabels {
+        am: "上午".into(),
+        pm: "下午".into(),
+        ..Default::default()
+    };
+    let format = TimeFormatSpec {
+        hour_cycle: HourCycle::Hour12,
+        show_seconds: true,
+    };
+    for (input, hour) in [
+        ("12:07:06 上午", 0),
+        ("12:07:06 下午", 12),
+        ("01:07:06 下午", 13),
+    ] {
+        let time = Time::new(hour, 7, 6, 0).unwrap();
+        assert_eq!(format.parse(input, &labels), Ok(time));
+        assert_eq!(format.format(time, &labels), input);
+    }
+    assert_eq!(
+        format.parse("00:00:00 上午", &labels),
+        Err(DateTimeParseError::InvalidTime)
+    );
+    assert_eq!(
+        format.parse("12:00:00 �", &labels),
+        Err(DateTimeParseError::InvalidMeridiem)
+    );
+    let format = TimeFormatSpec::default();
+    assert_eq!(
+        format.parse("23:59", &labels),
+        Time::new(23, 59, 0, 0).map_err(|_| DateTimeParseError::InvalidTime)
+    );
+    assert_eq!(
+        format.parse("24:00", &labels),
+        Err(DateTimeParseError::InvalidTime)
+    );
+    assert_eq!(
+        format.parse("12:00:00", &labels),
+        Err(DateTimeParseError::TimeSyntax)
+    );
+}
