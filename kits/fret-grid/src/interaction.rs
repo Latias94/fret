@@ -9,12 +9,14 @@ use std::{
 use fret_base::{NodePool, NodeSlotToken, VirtualFocus, VirtualFocusRequest};
 use fret_core::{
     DragEffect, DragPreview, DragPreviewContent, FocusMode, NavDirection, NodeId, NodeKind,
-    NodeStyle, OccupantId, PointerId, PseudoState, SeatId, TreeError, TreeId, UiAction, UiTree,
-    behaviors::Interaction,
+    NodeStyle, OccupantId, PointerFilter, PointerId, PseudoState, SeatId, TreeError, TreeId,
+    UiAction, UiTree,
+    behaviors::{Interaction, SelectionMode},
     input::{ControlKeys, DragKindId, DragPayload, DragSession, DropTarget, DropZone, DropZones},
     layout::{EdgeInsets, Length, Position},
     semantics::SemanticsRole,
 };
+use fret_data::reflect::SmolStr;
 
 use crate::{
     Cell, Data, Grid, GridError, GridItem, GridPlan, GridSlot, GridTile, ItemLocation, Place,
@@ -44,7 +46,13 @@ pub(crate) struct Slots {
     occupancy_generation: u64,
     occupancies: HashMap<GridSlot, u64>,
     root_drop_generation: u64,
-    root_drop: Option<(OccupantId, u64)>,
+    root_drop: Option<RootDrop>,
+}
+
+#[derive(Debug)]
+struct RootDrop {
+    node: NodeId,
+    generation: u64,
 }
 
 /// The model binding issued to the pool. A recycled node gets a new tree occupant epoch.
@@ -129,7 +137,7 @@ struct ItemMove {
 }
 
 struct GroupPayload {
-    text: RowKey,
+    text: SmolStr,
     indices: HashMap<RowKey, u64>,
 }
 
@@ -267,7 +275,7 @@ impl Grid {
         tree: &mut UiTree,
         surface: NodeId,
         seat: SeatId,
-        key: &str,
+        key: &RowKey,
     ) -> bool {
         let Some(parent) = self.slot_parent_in(tree) else {
             return false;
@@ -486,21 +494,22 @@ impl Grid {
             self.slots.managed_focus = true;
         }
         self.recover_recycled_focus(tree, parent, &plan);
-        tree.set_control_keys(
-            parent,
-            ControlKeys::HORIZONTAL
-                | ControlKeys::VERTICAL
-                | ControlKeys::EDGES
-                | ControlKeys::PAGE
-                | ControlKeys::SPACE
-                | ControlKeys::PRIMARY_SPACE
-                | ControlKeys::SELECT_ALL
-                | ControlKeys::TYPEAHEAD
-                | ControlKeys::ALT_UP
-                | ControlKeys::ALT_DOWN,
+        let mut keys = ControlKeys::HORIZONTAL
+            | ControlKeys::VERTICAL
+            | ControlKeys::EDGES
+            | ControlKeys::PAGE
+            | ControlKeys::SPACE
+            | ControlKeys::PRIMARY_SPACE
+            | ControlKeys::TYPEAHEAD
+            | ControlKeys::ALT_UP
+            | ControlKeys::ALT_DOWN;
+        keys.set(
+            ControlKeys::SELECT_ALL,
+            self.selected().mode() == SelectionMode::Multiple,
         );
+        tree.set_control_keys(parent, keys);
         let responsive = self.geometry.flow().is_some();
-        self.sync_root_drop(tree, parent, responsive && self.locations.is_empty());
+        self.sync_root_drop(tree, parent, responsive && self.locations.is_empty())?;
         let retired = self
             .slots
             .targets
@@ -814,6 +823,7 @@ impl Grid {
             Some(row + 1),
             Some(self.lanes()),
             None,
+            false,
         );
         Ok(node)
     }
@@ -867,7 +877,6 @@ impl Grid {
             .take()
             .filter(|owner| owner.is_live_in(tree))
         {
-            tree.set_drop_target(owner.node, None);
             tree.set_control_keys(owner.node, ControlKeys::empty());
             if self.slots.managed_focus {
                 tree.set_control_focus_mode(owner.node, None);
@@ -875,7 +884,9 @@ impl Grid {
         }
         self.slots.managed_focus = false;
         self.slots.occupancies.clear();
-        self.slots.root_drop = None;
+        if let Some(drop) = self.slots.root_drop.take() {
+            let _ = tree.remove_subtree(drop.node);
+        }
         self.slots.visible = None;
         if let Some(root) = self.slots.collection.take()
             && root.owner.is_live_in(tree)
@@ -944,7 +955,30 @@ impl Grid {
             published_role,
         });
         root.published_role = published_role;
-        publish_semantics(tree, parent, published_role, None, size, active);
+        publish_semantics(
+            tree,
+            parent,
+            published_role,
+            None,
+            size,
+            active,
+            self.selected().mode() == SelectionMode::Multiple,
+        );
+    }
+
+    pub(super) fn publish_selection(&mut self, tree: &mut UiTree, parent: NodeId) {
+        for resident in self.slots.targets.values() {
+            if let GridSlot::Item(key) = &resident.tile.slot
+                && let Some(occupant) = self.slots.resident_occupant(tree, resident)
+            {
+                tree.set_pseudo_state(
+                    occupant.node,
+                    PseudoState::SELECTED,
+                    self.selected().contains(key),
+                );
+            }
+        }
+        self.publish_collection_semantics(tree, parent);
     }
 
     pub(super) fn preserve_collection_role(&mut self, parent: NodeId) {
@@ -972,7 +1006,7 @@ impl Grid {
             return None;
         }
         let (keys, lead) = self.drag_keys(session.payload())?;
-        self.item(keys[lead])
+        self.item(&keys[lead])
     }
 
     /// Can be called from the host's `dispatch_input_with_drop` policy for hover and release.
@@ -1156,14 +1190,17 @@ impl Grid {
         target: NodeId,
         zone: DropZone,
     ) -> bool {
-        if target == parent {
+        if let Some(drop) = self
+            .slots
+            .root_drop
+            .as_ref()
+            .filter(|drop| drop.node == target)
+        {
             return zone == DropZone::Inside
                 && self.geometry.flow().is_some()
                 && self.locations.is_empty()
-                && self
-                    .slots
-                    .root_drop
-                    .is_some_and(|(owner, _)| owner.is_live_in(tree));
+                && drop.generation == self.slots.root_drop_generation
+                && tree.parent(target) == Some(parent);
         }
         let Some(resident) = self.slots.targets.get(&target) else {
             return false;
@@ -1174,7 +1211,7 @@ impl Grid {
                     && matches!(resident.tile.slot, GridSlot::Item(_)))
     }
 
-    fn drag_keys<'a>(&self, payload: &'a DragPayload) -> Option<(Vec<&'a str>, usize)> {
+    fn drag_keys(&self, payload: &DragPayload) -> Option<(Vec<RowKey>, usize)> {
         let (instance, generation, lead) = match payload.handles.as_slice() {
             [instance, generation] => (*instance, *generation, None),
             [instance, generation, lead] => {
@@ -1190,14 +1227,16 @@ impl Grid {
         }
         let mut text = payload.text.as_deref()?;
         let Some(lead) = lead else {
-            return (self.locations.get(text)?.generation == generation).then(|| (vec![text], 0));
+            let key = RowKey::from_focus_key(text)?;
+            return (self.locations.get(&key)?.generation == generation).then(|| (vec![key], 0));
         };
         let mut keys = Vec::new();
         while !text.is_empty() {
             let (length, rest) = text.split_once(':')?;
             let (generation, rest) = rest.split_once(':')?;
-            let (key, rest) = rest.split_at_checked(length.parse().ok()?)?;
-            if self.locations.get(key)?.generation != generation.parse::<u64>().ok()? {
+            let (encoded, rest) = rest.split_at_checked(length.parse().ok()?)?;
+            let key = RowKey::from_focus_key(encoded)?;
+            if self.locations.get(&key)?.generation != generation.parse::<u64>().ok()? {
                 return None;
             }
             keys.push(key);
@@ -1215,13 +1254,22 @@ impl Grid {
             .iter()
             .filter_map(|key| Some((self.locations.get(key)?, key)))
             .collect();
+        if members.len() < 2 {
+            return None;
+        }
         members.sort_unstable_by_key(|(location, _)| location.place);
         let mut text = String::new();
         let indices = members
             .into_iter()
             .enumerate()
             .map(|(index, (location, key))| {
-                let _ = write!(&mut text, "{}:{}:{key}", key.len(), location.generation);
+                let key_text = key.focus_key();
+                let _ = write!(
+                    &mut text,
+                    "{}:{}:{key_text}",
+                    key_text.len(),
+                    location.generation
+                );
                 (key.clone(), index as u64)
             })
             .collect();
@@ -1235,7 +1283,7 @@ impl Grid {
         let generation = self.locations.get(key)?.generation;
         let mut payload =
             DragPayload::with_handles(GRID_ITEM_DRAG, [u64::from(self.slots.instance), generation]);
-        payload.text = Some(key.clone());
+        payload.text = Some(key.focus_key());
         if let Some(group) = group
             && let Some(&index) = group.indices.get(key)
         {
@@ -1252,9 +1300,13 @@ impl Grid {
         payload: &DragPayload,
         zone: DropZone,
     ) -> Option<ItemMove> {
-        if Some(target) == self.slots.parent.map(|owner| owner.node) {
-            let (_, generation) = self.slots.root_drop?;
-            if self.slots.root_drop_generation != generation {
+        if let Some(drop) = self
+            .slots
+            .root_drop
+            .as_ref()
+            .filter(|drop| drop.node == target)
+        {
+            if self.slots.root_drop_generation != drop.generation {
                 return None;
             }
         } else {
@@ -1281,7 +1333,7 @@ impl Grid {
             .get(&target)
             .map(|resident| &resident.tile)
             && local
-            && origin.drag_keys(payload)?.0.contains(&target_key.as_str())
+            && origin.drag_keys(payload)?.0.contains(target_key)
         {
             return None;
         }
@@ -1294,7 +1346,7 @@ impl Grid {
     ) {
         self.slots.occupancy_generation += 1;
         if changed(None) {
-            self.slots.root_drop_generation = self.slots.occupancy_generation;
+            self.slots.root_drop_generation += 1;
         }
         for (slot, generation) in &mut self.slots.occupancies {
             if changed(Some(slot)) {
@@ -1303,19 +1355,46 @@ impl Grid {
         }
     }
 
-    fn sync_root_drop(&mut self, tree: &mut UiTree, parent: NodeId, accepts: bool) {
-        if accepts {
-            let generation = self.slots.root_drop_generation;
-            if self
-                .slots
-                .root_drop
-                .is_some_and(|(owner, old)| owner.is_live_in(tree) && old != generation)
-            {
-                tree.invalidate_drop_destination(parent);
-            }
-            self.slots.root_drop = self.slots.parent.map(|owner| (owner, generation));
+    fn sync_root_drop(
+        &mut self,
+        tree: &mut UiTree,
+        parent: NodeId,
+        accepts: bool,
+    ) -> Result<(), GridError> {
+        let generation = self.slots.root_drop_generation;
+        if accepts
+            && self.slots.root_drop.as_ref().is_some_and(|drop| {
+                drop.generation == generation && tree.parent(drop.node) == Some(parent)
+            })
+        {
+            return Ok(());
         }
-        tree.set_drop_target(parent, accepts.then(|| drop_target(DropZones::Inside)));
+        if let Some(drop) = self.slots.root_drop.take() {
+            let _ = tree.remove_subtree(drop.node);
+        }
+        if accepts {
+            // Core stamps the destination node into each deferred drop. A dedicated
+            // target gives the empty-grid registration its own lifetime.
+            let node = tree.spawn_child(
+                parent,
+                NodeKind::Box,
+                NodeStyle::default().with(|style| {
+                    style.position = Position::Absolute;
+                    style.width = Length::Percent(100.0);
+                    style.height = Length::Percent(100.0);
+                    style.inset = EdgeInsets {
+                        left: Some(Length::Px(0.0)),
+                        top: Length::Px(0.0),
+                        ..Default::default()
+                    };
+                    style.z_index = i32::MIN;
+                    style.pointer_filter = PointerFilter::Pass;
+                }),
+            )?;
+            tree.set_drop_target(node, Some(drop_target(DropZones::Inside)));
+            self.slots.root_drop = Some(RootDrop { node, generation });
+        }
+        Ok(())
     }
 
     fn prepare_move(
@@ -1330,13 +1409,13 @@ impl Grid {
         let items: Vec<_> = keys
             .into_iter()
             .map(|key| {
-                if !seen.insert(key) || !local && self.locations.contains_key(key) {
+                if !seen.insert(key.clone()) || !local && self.locations.contains_key(&key) {
                     return None;
                 }
                 origin
                     .locations
-                    .get_key_value(key)
-                    .map(|(key, location)| (key, location.place))
+                    .get(&key)
+                    .map(|location| (key, location.place))
             })
             .collect::<Option<_>>()?;
         if let Place::Flow { section, index } = &mut to
@@ -1351,7 +1430,7 @@ impl Grid {
         let lead_place = items.get(lead)?.1;
         let movements: Vec<_> = items
             .iter()
-            .copied()
+            .cloned()
             .enumerate()
             .map(|(offset, (key, from))| {
                 let target = match to {
@@ -1373,9 +1452,9 @@ impl Grid {
                 };
                 if let Place::Matrix(cell) = target
                     && (!self.geometry.contains(cell)
-                        || self.item_at(cell).is_some_and(|item| {
-                            !swap && (!local || !seen.contains(item.key.as_str()))
-                        }))
+                        || self
+                            .item_at(cell)
+                            .is_some_and(|item| !swap && (!local || !seen.contains(&item.key))))
                 {
                     return None;
                 }
@@ -1395,7 +1474,12 @@ impl Grid {
                 sections,
                 categories,
             } => {
-                let (section, index) = if Some(node) == self.slots.parent.map(|owner| owner.node) {
+                let (section, index) = if self
+                    .slots
+                    .root_drop
+                    .as_ref()
+                    .is_some_and(|drop| drop.node == node)
+                {
                     if !self.locations.is_empty() {
                         return None;
                     }
@@ -1625,9 +1709,9 @@ fn publish_semantics(
     position: Option<usize>,
     count: Option<usize>,
     active: Option<NodeId>,
+    multiselectable: bool,
 ) {
     let current = tree.authored_semantics(node);
-    let multiselectable = matches!(role, SemanticsRole::Grid | SemanticsRole::ListBox);
     if current.is_some_and(|sem| {
         (
             sem.role,

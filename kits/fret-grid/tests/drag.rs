@@ -7,7 +7,8 @@ use fret_core::{
 };
 use fret_data::{DataStore, parse_blueprint, patch::MountOptions};
 use fret_grid::{
-    Cell, DATA_GRID_TAG, Grid, GridItem, GridLayout, GridMounts, GridOptions, GridSection, GridSlot,
+    Cell, DATA_GRID_TAG, Grid, GridCategory, GridItem, GridLayout, GridMounts, GridOptions,
+    GridSection, GridSlot,
 };
 use fret_inspector::asset::{AssetId, asset_drag_payload};
 use fret_render::{Color, Rect};
@@ -41,7 +42,7 @@ fn keys(grid: &Grid) -> Vec<&str> {
     grid.sections().unwrap()[0]
         .items
         .iter()
-        .map(|item| item.key.as_str())
+        .map(|item| item.key.as_str().unwrap())
         .collect()
 }
 
@@ -215,7 +216,7 @@ fn mapped_project_payload_survives_transfer_and_does_not_reorder_the_grid() {
     let mut origin = responsive(&["tile-without-project-id", "2"]);
     let asset = AssetId(u64::MAX);
     origin.set_drag_payload_mapper(move |item| {
-        (item.key == "tile-without-project-id").then(|| asset_drag_payload(asset))
+        (item.key.as_str() == Some("tile-without-project-id")).then(|| asset_drag_payload(asset))
     });
     let (mut origin_tree, origin_root) = surface(&mut origin);
     let mut target_tree = UiTree::new();
@@ -526,7 +527,7 @@ fn detached_drag_moves_the_original_item_only_to_a_legal_cell() {
     assert_eq!(keys(&origin), ["2"]);
     assert_eq!(destination.item_at(empty), Some(&item("1")));
     assert!(origin.selected().is_empty());
-    assert!(destination.selected().contains("1"));
+    assert!(destination.selected().contains(&"1".into()));
     assert!(
         !destination
             .apply_drop(&destination_tree, &action, Some(&mut origin))
@@ -664,7 +665,7 @@ template Transfer {
     assert!(matches!(
         &action,
         UiAction::DragEnd { source: node, destination: receipt, .. }
-            if *node == item_node && receipt.target == destination
+            if *node == item_node && tree.parent(receipt.target) == Some(destination)
     ));
     assert!(
         grids
@@ -672,7 +673,10 @@ template Transfer {
             .unwrap()
     );
     assert_eq!(keys(grids.get(origin).unwrap()), ["2"]);
-    assert_eq!(grids.get(destination).unwrap().item("1"), Some(&item("1")));
+    assert_eq!(
+        grids.get(destination).unwrap().item(&"1".into()),
+        Some(&item("1"))
+    );
     assert!(
         !grids
             .apply_drop(&tree, origin, destination, &action)
@@ -921,11 +925,25 @@ fn delayed_drop_rejects_same_key_matrix_aba() {
 }
 
 #[test]
-fn delayed_drop_rejects_empty_root_aba() {
+fn empty_root_drop_generation_retires_the_receipt_without_rebinding_visible_rows() {
     let mut origin = responsive(&["1"]);
     let mut destination = responsive(&[]);
+    let section = |items| GridSection {
+        category: Some(GridCategory {
+            key: "category".into(),
+            label: "Category".into(),
+        }),
+        items,
+    };
+    destination.set_sections(vec![section(vec![])]).unwrap();
     let (mut origin_tree, origin_root) = surface(&mut origin);
     let (mut destination_tree, destination_root) = surface(&mut destination);
+    let header = destination
+        .node(&GridSlot::Header("category".into()))
+        .unwrap();
+    let credential = |tree: &UiTree, node| (tree.occupant_id(node), tree.semantics_id(node));
+    let root_identity = credential(&destination_tree, destination_root);
+    let header_identity = credential(&destination_tree, header);
     start_transfer(
         &origin,
         &mut origin_tree,
@@ -938,34 +956,40 @@ fn delayed_drop_rejects_empty_root_aba() {
         destination_root,
         &destination,
         &origin,
-        PointerPhase::Up(PRIMARY).at(POINTER, [65.0, 5.0]),
+        PointerPhase::Up(PRIMARY).at(POINTER, [65.0, 35.0]),
     );
     let drop = take_transfer(&mut origin_tree, &mut destination_tree);
     destination
-        .set_sections(vec![GridSection {
-            items: vec![item("temporary")],
-            ..Default::default()
-        }])
+        .set_sections(vec![section(vec![item("temporary")])])
         .unwrap();
-    destination.set_sections(Vec::new()).unwrap();
+    destination.set_sections(vec![section(vec![])]).unwrap();
     assert!(
         !destination
             .apply_drop(&destination_tree, &drop, Some(&mut origin))
             .unwrap()
     );
     layout(&mut destination, &mut destination_tree, destination_root);
+    assert_eq!(
+        credential(&destination_tree, destination_root),
+        root_identity
+    );
+    assert_eq!(credential(&destination_tree, header), header_identity);
     assert!(
         !destination
             .apply_drop(&destination_tree, &drop, Some(&mut origin))
             .unwrap()
     );
+    let UiAction::DragEnd { destination, .. } = &drop else {
+        panic!("expected a source drop receipt");
+    };
+    assert!(!destination.is_valid_in(&destination_tree));
 }
 
 #[test]
 fn drag_of_selected_item_moves_the_ordered_selection_once() {
     let mut grid = responsive(&["one:", "two", "three", "four", "five"]);
-    assert!(grid.select_item("three", Default::default()));
-    assert!(grid.select_item("one:", fret_core::Modifiers::PRIMARY));
+    assert!(grid.select_item(&"three".into(), Default::default()));
+    assert!(grid.select_item(&"one:".into(), fret_core::Modifiers::PRIMARY));
     let (mut tree, root) = surface(&mut grid);
     start_drag(&mut tree, root, [5.0, 5.0]);
     assert_eq!(

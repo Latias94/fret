@@ -4,9 +4,9 @@ use std::ops::Range;
 use fret_core::{
     ActiveInputDevice, CollectionTopology, InputEvent, InputResponse, ItemEligibility, KeyCode,
     Modifiers, NavDirection, NodeEligibility, NodeId, PointerButton, SeatId, SeatSelectionCursor,
-    SelectionCore, SelectionDelta, UiTree,
+    SelectionCore, SelectionDelta, UiTree, UiValue,
     behaviors::{
-        Interaction, SelectionMode,
+        Interaction, SelectionMode, SelectionOp,
         selection::{GridCell, GridNavDelegate, GridTopology},
     },
     semantics::SemanticsFlags,
@@ -22,6 +22,8 @@ pub(super) struct GridSelection {
     delta: SelectionDelta<RowKey>,
     active: HashMap<SeatId, ActiveItem>,
     marquees: HashSet<SeatId>,
+    bound: bool,
+    mounted: bool,
 }
 
 #[derive(Debug)]
@@ -37,14 +39,18 @@ impl Default for GridSelection {
             delta: SelectionDelta::default(),
             active: HashMap::new(),
             marquees: HashSet::new(),
+            bound: false,
+            mounted: false,
         }
     }
 }
 
 impl GridSelection {
     pub(super) fn retain(&mut self, previous: &Items<'_>, current: &Items<'_>) {
-        self.core
-            .retain_with_topology(previous, current, &mut self.delta, |_, _| true);
+        if !self.bound {
+            self.core
+                .retain_with_topology(previous, current, &mut self.delta, |_, _| true);
+        }
         self.active.retain(|_, active| {
             current
                 .eligibility(&active.key)
@@ -379,6 +385,79 @@ impl Data {
 }
 
 impl Grid {
+    pub(super) fn configure_selection(&mut self, multiple: bool, bound: bool) {
+        let mode = if multiple {
+            SelectionMode::Multiple
+        } else {
+            SelectionMode::Single
+        };
+        if self.selection.core.mode() != mode {
+            let local = (!bound && !self.selection.bound).then(|| self.selection_value());
+            self.selection.core = SelectionCore::new(mode);
+            self.selection.marquees.clear();
+            if let Some(value) = local {
+                self.read_selection(&value);
+            }
+        }
+        self.selection.bound = bound;
+        self.selection.mounted = true;
+    }
+
+    pub(super) fn read_selection(&mut self, value: &UiValue) {
+        let values = match value {
+            UiValue::List(values) => values.as_ref(),
+            value => std::slice::from_ref(value),
+        };
+        let keys: Vec<_> = values.iter().filter_map(RowKey::from_value).collect();
+        self.selection
+            .core
+            .select_all(&SelectionKeys(&keys), &mut self.selection.delta);
+    }
+
+    pub(super) fn valid_selection_value(&self, value: &UiValue) -> bool {
+        let is_key =
+            |value: &UiValue| matches!(value, UiValue::I64(_) | UiValue::U64(_) | UiValue::Str(_));
+        match (self.selected().mode(), value) {
+            (_, UiValue::Null) => true,
+            (SelectionMode::Single, key) => is_key(key),
+            (SelectionMode::Multiple, UiValue::List(keys)) => keys.iter().all(is_key),
+            _ => false,
+        }
+    }
+
+    pub(super) fn selection_value(&self) -> UiValue {
+        if self.selected().mode() == SelectionMode::Single {
+            return self
+                .selected()
+                .iter()
+                .next()
+                .map_or(UiValue::Null, RowKey::to_value);
+        }
+        let mut items: Vec<_> = self
+            .selected()
+            .iter()
+            .filter_map(|key| Some((self.locations.get(key)?.place, key)))
+            .collect();
+        items.sort_unstable_by_key(|(place, _)| *place);
+        UiValue::List(items.into_iter().map(|(_, key)| key.to_value()).collect())
+    }
+
+    pub(super) fn set_selection_anchor(
+        &mut self,
+        seat: SeatId,
+        cursor: SeatSelectionCursor<RowKey>,
+    ) {
+        self.selection.core.set_cursor(seat, cursor);
+    }
+
+    pub(super) fn reset_selection_delta(&mut self) {
+        self.selection.delta.clear();
+    }
+
+    pub(super) fn selection_changed(&self) -> bool {
+        !self.selection.delta.is_empty()
+    }
+
     pub fn selected(&self) -> &SelectionCore<RowKey> {
         &self.selection.core
     }
@@ -393,6 +472,9 @@ impl Grid {
     }
 
     pub fn clear_selection(&mut self) {
+        if self.selection.bound {
+            return;
+        }
         self.selection.core.clear(&mut self.selection.delta);
         self.selection.active.clear();
         self.selection.marquees.clear();
@@ -408,6 +490,9 @@ impl Grid {
     }
 
     pub(super) fn add_selection(&mut self, key: &RowKey) {
+        if self.selection.bound {
+            return;
+        }
         let items = Items::new(&self.data, &self.locations, &self.geometry);
         self.selection
             .core
@@ -440,6 +525,15 @@ impl Grid {
         event: &InputEvent,
         response: &mut InputResponse,
     ) -> bool {
+        !self.selection.bound && self.route_selection_input(tree, event, response)
+    }
+
+    pub(super) fn route_selection_input(
+        &mut self,
+        tree: &UiTree,
+        event: &InputEvent,
+        response: &mut InputResponse,
+    ) -> bool {
         let Some(parent) = self.slot_parent_in(tree) else {
             return false;
         };
@@ -465,7 +559,8 @@ impl Grid {
             let Some(key) = self.resident_item(tree, pressed.node).cloned() else {
                 return false;
             };
-            if !self.select_for_seat(Some(tree), seat, &key, tree.input_modifiers(), None) {
+            let op = self.activation_op(tree.input_modifiers());
+            if !self.select_for_seat(Some(tree), seat, &key, op, None) {
                 return false;
             }
             self.cancel_focus(seat);
@@ -581,7 +676,8 @@ impl Grid {
                             .cloned();
                         if let Some(key) = key {
                             let column = self.desired_column(seat);
-                            if self.select_for_seat(Some(tree), seat, &key, modifiers, column)
+                            let op = self.activation_op(modifiers);
+                            if self.select_for_seat(Some(tree), seat, &key, op, column)
                                 && let Some(cell) = self.cell_of(&key)
                             {
                                 self.reveal_cell(cell);
@@ -589,7 +685,9 @@ impl Grid {
                         }
                     }
                     KeyCode::Space => {}
-                    _ if stroke.primary_letter_for(tree.shortcut_platform(), b'a') => {
+                    _ if self.selected().mode() == SelectionMode::Multiple
+                        && stroke.primary_letter_for(tree.shortcut_platform(), b'a') =>
+                    {
                         let items = Items::new(&self.data, &self.locations, &self.geometry).live(
                             Some(tree),
                             &self.slots,
@@ -636,15 +734,21 @@ impl Grid {
 
     /// Selects a model item by key without consulting any skin. Shift extends in row-major
     /// order; Ctrl or Command toggles. Use `handle_selection_input` for live input eligibility.
-    pub fn select_item(&mut self, key: &str, modifiers: Modifiers) -> bool {
-        let Some(key) = self
-            .locations
-            .get_key_value(key)
-            .map(|(key, _)| key.clone())
-        else {
-            return false;
-        };
-        self.select_for_seat(None, SeatId::PRIMARY, &key, modifiers, None)
+    pub fn select_item(&mut self, key: &RowKey, modifiers: Modifiers) -> bool {
+        !self.selection.bound
+            && self.select_for_seat(None, SeatId::PRIMARY, key, selection_op(modifiers), None)
+    }
+
+    fn mounted_listbox(&self) -> bool {
+        self.selection.mounted && self.geometry.flow().is_some()
+    }
+
+    fn activation_op(&self, modifiers: Modifiers) -> SelectionOp {
+        if self.mounted_listbox() && !modifiers.shift {
+            SelectionOp::Toggle
+        } else {
+            selection_op(modifiers)
+        }
     }
 
     fn select_for_seat(
@@ -652,7 +756,7 @@ impl Grid {
         tree: Option<&UiTree>,
         seat: SeatId,
         key: &RowKey,
-        modifiers: Modifiers,
+        op: SelectionOp,
         column: Option<usize>,
     ) -> bool {
         let items =
@@ -661,7 +765,7 @@ impl Grid {
             return false;
         }
         let selection = &mut self.selection;
-        if modifiers.shift {
+        if op == SelectionOp::Extend {
             let endpoints = Items {
                 selectable_endpoints: true,
                 ..items
@@ -691,7 +795,7 @@ impl Grid {
         }
         selection
             .core
-            .select_with_modifiers(seat, key, modifiers, &items, &mut selection.delta);
+            .select(seat, key, op, &items, &mut selection.delta);
         self.set_active(seat, key.clone(), column);
         true
     }
@@ -723,6 +827,9 @@ impl Grid {
         direction: NavDirection,
         modifiers: Modifiers,
     ) -> Option<&RowKey> {
+        if self.selection.bound {
+            return None;
+        }
         self.move_for_seat(None, SeatId::PRIMARY, direction, modifiers)
     }
 
@@ -781,9 +888,14 @@ impl Grid {
         desired: Option<usize>,
     ) -> Option<&RowKey> {
         let cell = self.cell_of(&key)?;
-        if !modifiers.shift && (modifiers.ctrl || modifiers.meta) {
+        let focus_only = if tree.is_some() && self.mounted_listbox() {
+            !modifiers.shift || self.selected().mode() == SelectionMode::Single
+        } else {
+            !modifiers.shift && (modifiers.ctrl || modifiers.meta)
+        };
+        if focus_only {
             self.set_active(seat, key, desired);
-        } else if !self.select_for_seat(tree, seat, &key, modifiers, desired) {
+        } else if !self.select_for_seat(tree, seat, &key, selection_op(modifiers), desired) {
             return None;
         }
         self.reveal_cell(cell);
@@ -824,7 +936,7 @@ impl Grid {
             .typeahead
             .find_key(tree, &items, self.selection_cursor_for_seat(seat), |key| {
                 self.item(key)
-                    .map(|item| item.value.as_str().unwrap_or(item.key.as_str()))
+                    .and_then(|item| item.value.as_str().or_else(|| item.key.as_str()))
             })
             .cloned();
         if let Some(key) = key {
@@ -838,6 +950,9 @@ impl Grid {
     /// Selects items intersecting a content-space rectangle and immediately commits the selection.
     /// Add `scroll_offset()` to viewport-local pointer coordinates to include scrolling.
     pub fn select_marquee(&mut self, start: [f64; 2], end: [f64; 2], additive: bool) {
+        if self.selection.bound {
+            return;
+        }
         let Some(bands) = self.marquee_bands(start, end) else {
             return;
         };
@@ -861,7 +976,9 @@ impl Grid {
 
     /// Previews an additive marquee for `seat`. An empty rectangle retracts the preview.
     pub fn preview_marquee(&mut self, tree: &UiTree, seat: SeatId, start: [f64; 2], end: [f64; 2]) {
-        if let Some(bands) = self.marquee_bands(start, end) {
+        if !self.selection.bound
+            && let Some(bands) = self.marquee_bands(start, end)
+        {
             self.selection.marquees.insert(seat);
             self.apply_marquee(Some(tree), seat, bands);
         }
@@ -914,5 +1031,30 @@ impl Grid {
                 &mut self.selection.delta,
             );
         }
+    }
+}
+
+fn selection_op(modifiers: Modifiers) -> SelectionOp {
+    if modifiers.shift {
+        SelectionOp::Extend
+    } else if modifiers.ctrl || modifiers.meta {
+        SelectionOp::Toggle
+    } else {
+        SelectionOp::Replace
+    }
+}
+
+struct SelectionKeys<'a>(&'a [RowKey]);
+
+impl CollectionTopology<RowKey> for SelectionKeys<'_> {
+    fn eligibility(&self, _: &RowKey) -> ItemEligibility {
+        ItemEligibility::all()
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a RowKey>
+    where
+        RowKey: 'a,
+    {
+        self.0.iter()
     }
 }

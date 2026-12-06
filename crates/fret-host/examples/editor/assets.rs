@@ -90,7 +90,7 @@ impl AssetBrowser {
         let band = self.grid.cell_of(&anchor.key).or_else(|| {
             let index = previous
                 .iter()
-                .position(|item| asset_key(item) == Some(anchor.key.as_str()))?;
+                .position(|item| asset_key(item) == anchor.key.as_str())?;
             let mut before = previous[..index].iter().rev();
             let mut after = previous[index + 1..].iter();
             loop {
@@ -102,7 +102,7 @@ impl AssetBrowser {
                     .into_iter()
                     .chain(previous)
                     .filter_map(asset_key)
-                    .find_map(|key| self.grid.cell_of(key))
+                    .find_map(|key| self.grid.cell_of(&key.into()))
                 {
                     return Some(cell);
                 }
@@ -132,7 +132,7 @@ impl AssetBrowser {
     }
 
     pub fn select(&mut self, key: &str, modifiers: Modifiers) {
-        self.grid.select_item(key, modifiers);
+        self.grid.select_item(&key.into(), modifiers);
     }
 
     pub fn merge_visible_selection(&mut self, store: &DataStore, keys: &[UiValue]) {
@@ -150,14 +150,20 @@ impl AssetBrowser {
         // The listbox proposes selection only for its mounted window.
         for key in tiles.iter().filter_map(asset_key) {
             let requested = keys.iter().any(|value| value.as_str() == Some(key));
-            if self.grid.selected().contains(key) != requested {
-                self.grid.select_item(key, toggle);
+            let key = RowKey::from(key);
+            if self.grid.selected().contains(&key) != requested {
+                self.grid.select_item(&key, toggle);
             }
         }
     }
 
     pub fn selection_value(&self) -> UiValue {
-        let mut keys: Vec<_> = self.grid.selected().iter().map(RowKey::as_str).collect();
+        let mut keys: Vec<_> = self
+            .grid
+            .selected()
+            .iter()
+            .filter_map(RowKey::as_str)
+            .collect();
         keys.sort_unstable();
         UiValue::List(keys.into_iter().map(UiValue::from).collect())
     }

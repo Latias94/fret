@@ -8,8 +8,8 @@ use smol_str::{SmolStr, format_smolstr};
 
 use super::{InspectorController, document_edit, invalid_value, sample_value, value_change};
 use crate::{
-    DraftId, EditReceipt, GroupId, InspectorTargets, ListEdit, MapKeyDraft, SchemaId,
-    TransactionSink, WriteRejection,
+    DocumentEditSink, DraftId, EditReceipt, GroupId, InspectorTargets, ListEdit, MapKeyDraft,
+    SchemaId, WriteRejection,
     collections::{initial_value, map_key, payload_kind},
     transaction::rejection,
     view::{FieldSnapshot, ReadTarget},
@@ -206,7 +206,7 @@ impl InspectorController {
         path: &str,
         present: bool,
         payload: Option<UiValue>,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
         let field = self.writable_field(path)?;
         let FieldKind::Optional(inner) = &field.meta.kind else {
@@ -238,7 +238,7 @@ impl InspectorController {
         &mut self,
         path: &str,
         edit: ListEdit,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
         let field = self.writable_field(path)?;
         let FieldKind::List(inner) = payload_kind(&field.meta.kind) else {
@@ -333,7 +333,7 @@ impl InspectorController {
         &mut self,
         id: DraftId,
         initial: Option<UiValue>,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<EditReceipt, WriteRejection> {
         let result = self
             .map_draft(id)
@@ -373,7 +373,7 @@ impl InspectorController {
     pub fn remove_map_key(
         &mut self,
         id: DraftId,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> Result<Option<EditReceipt>, WriteRejection> {
         let draft = self.map_draft(id).ok_or_else(stale_draft)?;
         let receipt = if let Some(original) = &draft.original {

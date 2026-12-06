@@ -21,8 +21,8 @@ use fret_data::{
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::{
-    Consensus, DocumentId, FieldView, InspectorAction, InspectorController, InspectorPin,
-    InspectorSkinError, TargetId, TransactionSink,
+    Consensus, DocumentEditSink, DocumentId, FieldView, InspectorAction, InspectorController,
+    InspectorPin, InspectorSkinError, TargetId,
     skin::{TAG, edit_result, find_part, within},
 };
 
@@ -438,7 +438,7 @@ impl ModelInspectorParts {
         store: &DataStore,
         mount: &MountedBlueprint,
         published: &PublishedAction,
-        sink: &mut dyn TransactionSink,
+        sink: &mut DocumentEditSink<'_>,
     ) -> InspectorAction {
         let UiAction::Trigger {
             source,

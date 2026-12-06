@@ -4,8 +4,9 @@ use fret_data::{
     reflect::{KeyframeAddress, SmolStr, map_entry_path},
 };
 use fret_inspector::{
-    DocumentEdit as PropertyEdit, DocumentId, EditReceipt, EditValue, InspectorTargets,
-    ReflectedSink, SectionFolds, TargetEdit, TargetId, TargetRef, TransactionSink, WriteRejection,
+    DocumentEdit as PropertyEdit, DocumentEditSink, DocumentId, EditReceipt, EditValue,
+    InspectorTargets, ReflectedSink, SectionFolds, TargetEdit, TargetId, TargetRef,
+    TransactionSink, WriteRejection,
 };
 use fret_inspector::{EditHistory, MergeMode};
 use fret_render::Color;
@@ -67,7 +68,7 @@ impl Default for Document {
 }
 
 impl Document {
-    pub fn edit<T>(&mut self, apply: impl FnOnce(&mut dyn TransactionSink) -> T) -> T {
+    pub fn edit<T>(&mut self, apply: impl FnOnce(&mut DocumentEditSink<'_>) -> T) -> T {
         apply(&mut RecordingSink {
             targets: ReflectedSink(&mut self.targets),
             history: &mut self.history,
@@ -137,7 +138,10 @@ struct RecordingSink<'a> {
     history: &'a mut EditHistory<DocumentEdit>,
 }
 
-impl TransactionSink for RecordingSink<'_> {
+impl TransactionSink<PropertyEdit> for RecordingSink<'_> {
+    type Receipt = EditReceipt;
+    type Rejection = WriteRejection;
+
     fn apply(&mut self, edit: PropertyEdit) -> std::result::Result<EditReceipt, WriteRejection> {
         let receipt = self.targets.apply(edit)?;
         if !receipt.applied.changes.is_empty() {

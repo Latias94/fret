@@ -79,7 +79,7 @@ fn responsive_lanes_reflow_without_changing_item_keys() {
 
     grid.set_viewport([79.0, 40.0]).unwrap();
     assert_eq!((grid.lanes(), grid.row_count()), (1, 13));
-    assert_eq!(grid.cell_of("3"), Some(Cell::new(3, 0)));
+    assert_eq!(grid.cell_of(&"3".into()), Some(Cell::new(3, 0)));
     grid.sync_nodes(&mut tree, root, &[Cell::new(3, 0)], |_, _| {})
         .unwrap();
     assert_eq!(grid.node(&key), Some(stable));
@@ -102,7 +102,7 @@ fn extreme_responsive_viewport_keeps_finite_column_geometry() {
     .unwrap();
     grid.set_viewport([f64::MAX, 20.0]).unwrap();
     assert!(grid.lanes() < usize::MAX);
-    assert_eq!(grid.cell_of("7"), Some(Cell::new(0, 0)));
+    assert_eq!(grid.cell_of(&"7".into()), Some(Cell::new(0, 0)));
     let plan = grid.plan(&[]);
     assert_eq!(plan.tiles.len(), 1);
     assert!(plan.content_size[0].is_finite());
@@ -122,8 +122,8 @@ fn removing_a_matrix_cell_drops_its_key_and_selection() {
     grid.select_marquee([0.0, 0.0], [20.0, 10.0], false);
     assert_eq!(grid.remove_cell(left), Some(item(1)));
     assert_eq!(grid.remove_cell(left), None);
-    assert_eq!(grid.item("1"), None);
-    assert_eq!(grid.cell_of("1"), None);
+    assert_eq!(grid.item(&"1".into()), None);
+    assert_eq!(grid.cell_of(&"1".into()), None);
     assert_selected(&grid, &["2"]);
     grid.insert_cell(left, item(1)).unwrap();
     grid.clear_selection();
@@ -256,7 +256,7 @@ fn sticky_header_pushes_off_above_slots_but_below_skin_overlays() {
         .spawn_child(root, NodeKind::Box, NodeStyle::default())
         .unwrap();
     let plan = grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
-    assert_eq!(plan.sticky.as_deref(), Some("100"));
+    assert_eq!(plan.sticky.as_ref().and_then(RowKey::as_str), Some("100"));
     assert_eq!(plan.visible_rows, 2..5);
     let tile = plan.tiles.last().unwrap();
     assert_eq!(
@@ -269,7 +269,7 @@ fn sticky_header_pushes_off_above_slots_but_below_skin_overlays() {
 
     grid.scroll_to([0.0, 48.0]);
     let plan = grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
-    assert_eq!(plan.sticky.as_deref(), Some("200"));
+    assert_eq!(plan.sticky.as_ref().and_then(RowKey::as_str), Some("200"));
     assert_eq!(plan.tiles.last().unwrap().rect.y, 0.0);
     assert_eq!(grid.node(&GridSlot::Header("200".into())), Some(next));
     assert!(tree.children(root).ends_with(&[next, marquee, scrollbar]));
@@ -342,25 +342,25 @@ fn vertical_navigation_recovers_the_desired_column_on_short_rows() {
     grid.set_sections(vec![section(10, [1, 2, 3, 4]), section(20, [5, 6, 7])])
         .unwrap();
     grid.set_viewport([120.0, 20.0]).unwrap();
-    assert!(grid.select_item("3", Default::default()));
+    assert!(grid.select_item(&"3".into(), Default::default()));
     assert_eq!(
         grid.move_selection(NavDirection::Down, Default::default())
-            .map(RowKey::as_str),
+            .and_then(RowKey::as_str),
         Some("4")
     );
     assert_eq!(
         grid.move_selection(NavDirection::Down, Default::default())
-            .map(RowKey::as_str),
+            .and_then(RowKey::as_str),
         Some("7")
     );
     assert_eq!(
         grid.move_selection(NavDirection::Up, Default::default())
-            .map(RowKey::as_str),
+            .and_then(RowKey::as_str),
         Some("4")
     );
     assert_eq!(
         grid.move_selection(NavDirection::Up, Default::default())
-            .map(RowKey::as_str),
+            .and_then(RowKey::as_str),
         Some("3")
     );
 }
@@ -368,7 +368,10 @@ fn vertical_navigation_recovers_the_desired_column_on_short_rows() {
 fn assert_selected(grid: &Grid, keys: &[&str]) {
     assert_eq!(grid.selected().len(), keys.len());
     for key in keys {
-        assert!(grid.selected().contains(*key), "missing selected key {key}");
+        assert!(
+            grid.selected().contains(&(*key).into()),
+            "missing selected key {key}"
+        );
     }
 }
 
@@ -391,18 +394,19 @@ fn modifier_selection_survives_reflow_and_extends_through_offscreen_sections() {
         ..Default::default()
     };
 
-    assert!(grid.select_item("2", Default::default()));
-    assert!(grid.select_item("4", ctrl));
-    assert!(grid.select_item("4", ctrl));
+    assert!(grid.select_item(&"2".into(), Default::default()));
+    assert!(grid.select_item(&"4".into(), ctrl));
+    assert!(grid.select_item(&"4".into(), ctrl));
     assert_eq!(
         grid.selected()
             .cursor(fret_core::SeatId::PRIMARY)
-            .and_then(|cursor| cursor.anchor.as_deref()),
+            .and_then(|cursor| cursor.anchor.as_ref())
+            .and_then(RowKey::as_str),
         Some("4")
     );
     assert_selected(&grid, &["2"]);
-    assert!(!grid.select_item("30", shift));
-    assert!(grid.select_item("2", shift));
+    assert!(!grid.select_item(&"30".into(), shift));
+    assert!(grid.select_item(&"2".into(), shift));
     assert_selected(&grid, &["2", "3", "4"]);
 
     grid.set_viewport([40.0, 28.0]).unwrap();
@@ -411,7 +415,7 @@ fn modifier_selection_survives_reflow_and_extends_through_offscreen_sections() {
     assert_selected(&grid, &["2", "3", "4"]);
     assert_eq!(
         grid.move_selection(NavDirection::Down, shift)
-            .map(RowKey::as_str),
+            .and_then(RowKey::as_str),
         Some("3")
     );
     assert_selected(&grid, &["3", "4"]);
@@ -429,7 +433,8 @@ fn modifier_selection_survives_reflow_and_extends_through_offscreen_sections() {
     assert_eq!(
         grid.selected()
             .cursor(fret_core::SeatId::PRIMARY)
-            .and_then(|cursor| cursor.anchor.as_deref()),
+            .and_then(|cursor| cursor.anchor.as_ref())
+            .and_then(RowKey::as_str),
         Some("5")
     );
     assert!(grid.selection_cursor().is_none());
@@ -446,10 +451,10 @@ fn arrows_skip_sparse_matrix_gaps_and_reveal_on_both_axes() {
         grid.insert_cell(Cell::new(row, column), item(key)).unwrap();
     }
     grid.set_viewport([10.0, 10.0]).unwrap();
-    assert!(grid.select_item("1", Default::default()));
+    assert!(grid.select_item(&"1".into(), Default::default()));
     assert_eq!(
         grid.move_selection(NavDirection::Right, Default::default())
-            .map(RowKey::as_str),
+            .and_then(RowKey::as_str),
         Some("2")
     );
     assert_eq!(grid.scroll_offset(), [50.0, 0.0]);
@@ -461,7 +466,7 @@ fn arrows_skip_sparse_matrix_gaps_and_reveal_on_both_axes() {
     };
     assert_eq!(
         grid.move_selection(NavDirection::Down, ctrl)
-            .map(RowKey::as_str),
+            .and_then(RowKey::as_str),
         Some("4")
     );
     assert_selected(&grid, &["2"]);
@@ -472,7 +477,7 @@ fn arrows_skip_sparse_matrix_gaps_and_reveal_on_both_axes() {
     };
     assert_eq!(
         grid.move_selection(NavDirection::Down, shift)
-            .map(RowKey::as_str),
+            .and_then(RowKey::as_str),
         Some("5")
     );
     assert_eq!(grid.scroll_offset(), [30.0, 90.0]);

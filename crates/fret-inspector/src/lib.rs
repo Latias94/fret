@@ -21,11 +21,12 @@ pub use inspector::{ColorEditTarget, InspectorController, InspectorPin};
 pub use model::{InspectorModel, ModelInspectorParts};
 pub use skin::{InspectorAction, InspectorParts, InspectorSkinError};
 pub use transaction::{
-    DocumentEdit, DocumentId, EditHistory, EditReceipt, EditValue, HistoryEntry, HistorySink,
-    InspectorTargets, MergeMode, ReflectedSink, TargetEdit, TargetId, TargetRef, TransactionSink,
+    DocumentEdit, DocumentEditSink, DocumentId, EditHistory, EditReceipt, EditValue, HistoryEntry,
+    HistorySink, InspectorTargets, MergeMode, ReflectedSink, TargetEdit, TargetId, TargetRef,
+    TransactionSink,
 };
 pub use view::{
     ChannelView, Consensus, FieldDraft, FieldView, GroupId, InspectorView, KeyframeMark,
     OverrideState, ReasonId, SchemaId, SectionFolds, SectionView,
 };
-pub use widgets::{FieldKindId, FieldWidget, FieldWidgetKind, FieldWidgetRegistry};
+pub use widgets::{CanvasGesture, FieldKindId, FieldWidget, FieldWidgetKind, FieldWidgetRegistry};

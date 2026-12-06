@@ -6,8 +6,8 @@ use fret_base::{
 };
 use fret_core::{
     ActionId, ChangeSource, DispatchOptions, EventKind, InputEvent, InputResponse, NodeId, PathId,
-    PointerButton, SeatId, SurfaceOrigin, UiAction, UiTree,
-    behaviors::{Interaction, SelectionModel},
+    PointerButton, SeatId, SelectionCore, SurfaceOrigin, UiAction, UiTree,
+    behaviors::Interaction,
     input::{DragPayload, DropTarget, DropZone},
     semantics::{SemanticActionRequest, SemanticsActions},
 };
@@ -350,7 +350,7 @@ impl AssetPicker {
         self.parts
     }
 
-    pub fn selection(&self) -> &SelectionModel<AssetId> {
+    pub fn selection(&self) -> &SelectionCore<AssetId> {
         &self.browser.selection
     }
 
@@ -376,12 +376,11 @@ impl AssetPicker {
         let field = asset_kind(field).ok_or(AssetPickerError::InvalidField)?;
         let query = self.query(runtime)?;
         let model = PickerModel::new(catalog, field, reference, &query, self.suggestion_limit);
-        self.publish(tree, store, runtime, mount, model)?;
-        self.browser.selection.retain(|id| {
+        self.publish(tree, store, runtime, mount, model, |id| {
             catalog
-                .get(*id)
+                .get(id)
                 .is_some_and(|info| field.accepts_asset_type(&info.asset_type))
-        });
+        })?;
         self.binding = Some(Binding {
             field: field.clone(),
             reference: reference.into(),
@@ -457,7 +456,7 @@ impl AssetPicker {
                     ..
                 }
             ) {
-                self.browser.click(id, tree.input_modifiers());
+                self.browser.click(id, event.seat(), tree.input_modifiers());
             } else {
                 let seat = event.seat();
                 let source = tree.active_input_device_for_seat(seat).source();
@@ -676,7 +675,12 @@ impl AssetPicker {
                 &query,
                 self.suggestion_limit,
             );
-            self.publish(tree, store, runtime, mount, model)?;
+            let field = binding.field.clone();
+            self.publish(tree, store, runtime, mount, model, |id| {
+                catalog
+                    .get(id)
+                    .is_some_and(|info| field.accepts_asset_type(&info.asset_type))
+            })?;
             if let Some(binding) = &mut self.binding {
                 binding.query = query;
             }
@@ -691,16 +695,14 @@ impl AssetPicker {
         runtime: &mut BaseRuntime,
         mount: &mut MountedBlueprint,
         model: PickerModel,
+        exists: impl Fn(AssetId) -> bool,
     ) -> Result<(), AssetPickerError> {
         let changed = store.public_value(self.model) != Some(&model.value);
         if changed && !store.set(self.model, model.value) {
             return Err(AssetPickerError::ModelPath);
         }
-        if self.browser.visible != model.visible {
-            self.browser.cancel_marquee(tree);
-        }
         runtime.set_tree_view_rows(tree, store, self.browser.control, model.rows)?;
-        self.browser.visible = model.visible;
+        self.browser.update_inventory(tree, model.visible, exists);
         if changed {
             runtime
                 .flush(tree, store, mount)

@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use fret_base::WriteRejection;
+pub use fret_core::behaviors::edit_session::TransactionSink;
 use fret_core::input::ContextDomain;
 use fret_data::{
     UiReflect, UiValue,
@@ -172,11 +173,9 @@ pub struct EditReceipt {
     pub applied: DocumentEdit,
 }
 
-pub trait TransactionSink {
-    /// Applies an edit atomically, validating target liveness and the expected `before` values.
-    /// The receipt carries canonical values for undo. A rejection leaves the caller's draft live.
-    fn apply(&mut self, edit: DocumentEdit) -> Result<EditReceipt, WriteRejection>;
-}
+/// A Core sink specialized to reflected document edits and their canonical receipt.
+pub type DocumentEditSink<'a> =
+    dyn TransactionSink<DocumentEdit, Receipt = EditReceipt, Rejection = WriteRejection> + 'a;
 
 /// A reflection-backed sink for hosts whose object setters can replay accepted values.
 /// Hosts with atomic document transactions can implement [`TransactionSink`] directly.
@@ -188,7 +187,10 @@ impl std::fmt::Debug for ReflectedSink<'_> {
     }
 }
 
-impl TransactionSink for ReflectedSink<'_> {
+impl TransactionSink<DocumentEdit> for ReflectedSink<'_> {
+    type Receipt = EditReceipt;
+    type Rejection = WriteRejection;
+
     fn apply(&mut self, mut edit: DocumentEdit) -> Result<EditReceipt, WriteRejection> {
         edit.preflight(self.0)?;
         let path = edit.path.as_str();
@@ -505,7 +507,7 @@ impl<T> EditHistory<T> {
     }
 
     /// Wraps the host's applying sink and records only successful, nonempty canonical edits.
-    pub fn recording<'a>(&'a mut self, sink: &'a mut dyn TransactionSink) -> HistorySink<'a, T> {
+    pub fn recording<'a>(&'a mut self, sink: &'a mut DocumentEditSink<'a>) -> HistorySink<'a, T> {
         HistorySink {
             history: self,
             sink,
@@ -515,7 +517,7 @@ impl<T> EditHistory<T> {
 
 pub struct HistorySink<'a, T> {
     history: &'a mut EditHistory<T>,
-    sink: &'a mut dyn TransactionSink,
+    sink: &'a mut DocumentEditSink<'a>,
 }
 
 impl<T> std::fmt::Debug for HistorySink<'_, T> {
@@ -524,7 +526,10 @@ impl<T> std::fmt::Debug for HistorySink<'_, T> {
     }
 }
 
-impl<T: From<DocumentEdit>> TransactionSink for HistorySink<'_, T> {
+impl<T: From<DocumentEdit>> TransactionSink<DocumentEdit> for HistorySink<'_, T> {
+    type Receipt = EditReceipt;
+    type Rejection = WriteRejection;
+
     fn apply(&mut self, edit: DocumentEdit) -> Result<EditReceipt, WriteRejection> {
         let receipt = self.sink.apply(edit)?;
         if !receipt.applied.changes.is_empty() {

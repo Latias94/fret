@@ -321,7 +321,8 @@ impl GalleryCollections {
                 node,
                 ..
             } = change
-                && let Some((id, caption)) = PREVIEWS.iter().find(|(id, _)| *id == key.as_str())
+                && let Some((id, caption)) =
+                    PREVIEWS.iter().find(|(id, _)| Some(*id) == key.as_str())
             {
                 let _ = tree.node_mut(node).and_then(|mut node| {
                     node.set_key(*id)?;

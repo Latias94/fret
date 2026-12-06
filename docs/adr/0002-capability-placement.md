@@ -13,10 +13,10 @@
 
 Place shared capabilities at the layer that owns their state:
 
-- **Core** owns retained visual-state fan-out, Presence, and the logical
-  `LayerStack`. Layer ancestry supplies `data-nested-open` and
-  `active_descendant_lock`; the input router applies device-aware outside-press
-  policies.
+- **Core** owns retained visual-state fan-out and Presence. `ScopeTree` owns
+  logical ancestry for `data-nested-open` and `active_descendant_lock`.
+  `LayerStack` owns paint order and overlay placement. The input router applies
+  device-aware outside-press policies.
 - **Syntax** selects the `@fret(1)` grammar and owns lossless source and recovery.
 - **Data** links the pinned descriptors and typed routes, binds instance-local
   `@visual-from` endpoints and admits `CompiledIr` for retained mounting.

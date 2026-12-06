@@ -1,8 +1,9 @@
 use std::{collections::BTreeMap, iter::successors};
 
 use fret_core::{
-    CommitPolicy, EditMode, EditPhase, EventKind, InputEvent, InputResponse, KeyCode, NavDirection,
-    NodeId, PointerButton, PointerId, SeatId, TransactionId, TreeId, UiAction, UiTree,
+    CommitPolicy, EditMode, EditPhase, EventKind, FocusMode, InputEvent, InputResponse, KeyCode,
+    NavDirection, NodeId, PointerButton, PointerId, SeatId, TransactionId, TreeId, UiAction,
+    UiTree,
     behaviors::Interaction,
     input::{ControlKeys, PointerCapture},
     layout::Length,
@@ -85,6 +86,8 @@ const fn optional(name: &'static str) -> PartSpec {
 /// `plane`, `hue-track`, `alpha-track`, and optional `exposure-track` use the part's border box.
 /// Keep these parts focusable for arrow, Home, and End input, and let decorative children pass
 /// pointer hits through. The plane's vertical axis grows upward. Other tracks grow left to right.
+/// Place the non-painting `plane-saturation` and `plane-tone` parts inside `plane`,
+/// with distinct bounds and `pointer-filter: "ignore-tree"`, to expose its two numeric axes.
 /// Text parts use `text_input` and `commit=enter`, each with a separate local string `bind:value`.
 /// Button parts use click handlers with a caller-selected action ID. The optional
 /// `picker-swatches` local object contains `saved` and `recent` lists of
@@ -99,12 +102,15 @@ pub struct ColorPickerParts {
     view: PathId,
     swatches: Option<PathId>,
     tracks: Vec<(Track, NodeId)>,
+    plane_axes: [Option<NodeId>; 2],
     editors: Vec<TextPort>,
 }
 
 impl ColorPickerParts {
     pub const SPECS: &'static [PartSpec] = &[
         one("plane"),
+        optional("plane-saturation"),
+        optional("plane-tone"),
         one("hue-track"),
         one("alpha-track"),
         optional("exposure-track"),
@@ -183,6 +189,7 @@ impl ColorPickerParts {
             return Err(ColorSkinError::Port(SWATCHES));
         }
         let mut tracks = Vec::new();
+        let mut plane_axes = [None; 2];
         let mut editors: Vec<TextPort> = Vec::new();
         let mut pending = tree.children(root).to_vec();
         while let Some(node) = pending.pop() {
@@ -195,6 +202,11 @@ impl ColorPickerParts {
             };
             if let Some(track) = Track::named(part) {
                 tracks.push((track, node));
+            }
+            if let Some(axis) = PlaneAxis::named(part)
+                && plane_axes[axis as usize].replace(node).is_some()
+            {
+                return Err(ColorSkinError::Attachment);
             }
             if let Some(editor) = TextField::named(part) {
                 let write = mount
@@ -222,10 +234,21 @@ impl ColorPickerParts {
                 });
             }
         }
-        for track in [Track::Plane, Track::Hue, Track::Alpha] {
+        let plane = tracks
+            .iter()
+            .find_map(|&(track, node)| (track == Track::Plane).then_some(node))
+            .ok_or(ColorSkinError::MissingPart(Track::Plane.part()))?;
+        for track in [Track::Hue, Track::Alpha] {
             if !tracks.iter().any(|&(part, _)| part == track) {
                 return Err(ColorSkinError::MissingPart(track.part()));
             }
+        }
+        if plane_axes.into_iter().flatten().any(|node| {
+            !successors(tree.parent(node), |&ancestor| tree.parent(ancestor))
+                .any(|ancestor| ancestor == plane)
+                || !tree.children(node).is_empty()
+        }) {
+            return Err(ColorSkinError::Attachment);
         }
         Ok(Self {
             tree: tree.id(),
@@ -234,12 +257,20 @@ impl ColorPickerParts {
             view,
             swatches,
             tracks,
+            plane_axes,
             editors,
         })
     }
 
     pub fn root(&self) -> NodeId {
         self.root
+    }
+
+    fn axes(&self) -> impl Iterator<Item = (PlaneAxis, NodeId)> + '_ {
+        PlaneAxis::ALL
+            .into_iter()
+            .zip(self.plane_axes)
+            .filter_map(|(axis, node)| Some((axis, node?)))
     }
 
     fn live(&self, tree: &UiTree, store: &DataStore) -> bool {
@@ -411,7 +442,7 @@ impl ColorPickerController {
     pub fn detach(mut self, tree: &mut UiTree) -> ColorPicker {
         self.retire_input(tree);
         self.parts.keys(tree, false);
-        self.clear_slider_semantics(tree);
+        self.clear_numeric_semantics(tree, true);
         self.picker
     }
 
@@ -431,6 +462,7 @@ impl ColorPickerController {
         let relevant = |node| {
             node == self.parts.root()
                 || self.parts.tracks.iter().any(|&(_, part)| part == node)
+                || self.parts.plane_axes.contains(&Some(node))
                 || self.parts.editors.iter().any(|part| part.node == node)
         };
         let changed = delta
@@ -453,7 +485,9 @@ impl ColorPickerController {
                 .copied()
                 .any(|node| {
                     mount.part(node).is_some_and(|part| {
-                        Track::named(part).is_some() || TextField::named(part).is_some()
+                        Track::named(part).is_some()
+                            || PlaneAxis::named(part).is_some()
+                            || TextField::named(part).is_some()
                     }) && self.parts.owns(tree, mount, node)
                 });
         if changed {
@@ -478,7 +512,7 @@ impl ColorPickerController {
         let parts = ColorPickerParts::resolve(tree, store, mount, root)?;
         self.retire_input(tree);
         self.parts.keys(tree, false);
-        self.clear_slider_semantics(tree);
+        self.clear_numeric_semantics(tree, true);
         self.parts = parts;
         self.publish(tree, store)?;
         self.publish_swatches(store)?;
@@ -534,6 +568,7 @@ impl ColorPickerController {
             self.retire_input(tree);
             self.open = false;
             self.parts.keys(tree, false);
+            self.clear_numeric_semantics(tree, true);
             self.events.push(ColorPickerEvent::Closed);
             self.publish(tree, store)?;
         }
@@ -569,7 +604,7 @@ impl ColorPickerController {
         Ok(true)
     }
 
-    /// Routes a validated numeric accessibility request to an owned slider track.
+    /// Routes a numeric accessibility request to a slider track or one axis of the plane.
     pub fn dispatch_semantic(
         &mut self,
         tree: &mut UiTree,
@@ -586,13 +621,17 @@ impl ColorPickerController {
         {
             return Ok(false);
         }
-        let Some((field, numeric)) = self
+        let target = request.target;
+        let track = self
             .parts
             .tracks
             .iter()
-            .find(|&&(_, node)| node == request.target)
-            .and_then(|&(track, _)| track.slider_numeric(&self.picker))
-        else {
+            .find(|&&(_, node)| node == target)
+            .and_then(|&(track, _)| track.slider_numeric(&self.picker));
+        let Some((field, numeric)) = track.or_else(|| {
+            let (axis, _) = self.parts.axes().find(|&(_, node)| node == target)?;
+            Some((axis.field(), axis.numeric(&self.picker)))
+        }) else {
             return Ok(false);
         };
         if !tree.semantic_action_allowed(surface, request.target, request.action) {
@@ -612,13 +651,13 @@ impl ColorPickerController {
         Ok(true)
     }
 
-    /// Refreshes slider metadata after a host change that did not borrow a mutable tree.
+    /// Refreshes numeric semantics after a host change that did not borrow a mutable tree.
     pub fn sync_semantics(&self, tree: &mut UiTree) {
         if self.parts.tree != tree.id() {
             return;
         }
         if !self.open {
-            self.clear_slider_semantics(tree);
+            self.clear_numeric_semantics(tree, false);
             return;
         }
         for &(track, node) in &self.parts.tracks {
@@ -635,12 +674,35 @@ impl ColorPickerController {
                 );
             }
         }
+        for (axis, node) in self.parts.axes() {
+            tree.set_control_focus_mode(node, Some(FocusMode::Accessibility));
+            tree.set_control_semantics(
+                node,
+                Some(ControlSemantics {
+                    role: SemanticsRole::SpinButton,
+                    actions: A::INCREMENT | A::DECREMENT | A::SET_VALUE,
+                    numeric: Some(axis.numeric(&self.picker)),
+                    label: Some(axis.label(self.picker.plane()).into()),
+                    ..Default::default()
+                }),
+            );
+        }
     }
 
-    fn clear_slider_semantics(&self, tree: &mut UiTree) {
+    fn clear_numeric_semantics(&self, tree: &mut UiTree, retire_axes: bool) {
+        if self.parts.tree != tree.id() {
+            return;
+        }
         for &(track, node) in &self.parts.tracks {
             if track != Track::Plane {
                 tree.set_control_semantics(node, None);
+            }
+        }
+        for (_, node) in self.parts.axes() {
+            tree.set_control_semantics(node, None);
+            tree.set_control_focus_mode(node, None);
+            if retire_axes {
+                let _ = tree.retire_occupant(node);
             }
         }
     }
@@ -1205,6 +1267,48 @@ enum Track {
     Hue,
     Alpha,
     Exposure,
+}
+
+#[derive(Clone, Copy)]
+enum PlaneAxis {
+    Saturation,
+    Tone,
+}
+
+impl PlaneAxis {
+    const ALL: [Self; 2] = [Self::Saturation, Self::Tone];
+
+    fn named(part: &str) -> Option<Self> {
+        match part {
+            "plane-saturation" => Some(Self::Saturation),
+            "plane-tone" => Some(Self::Tone),
+            _ => None,
+        }
+    }
+
+    fn field(self) -> ColorNumber {
+        match self {
+            Self::Saturation => ColorNumber::Saturation,
+            Self::Tone => ColorNumber::Tone,
+        }
+    }
+
+    fn label(self, plane: ColorPlane) -> &'static str {
+        match (self, plane) {
+            (Self::Saturation, _) => "Saturation",
+            (Self::Tone, ColorPlane::Sv) => "Value",
+            (Self::Tone, ColorPlane::Okhsl) => "Lightness",
+        }
+    }
+
+    fn numeric(self, picker: &ColorPicker) -> SemanticsNumeric {
+        SemanticsNumeric {
+            value: picker.number(self.field()),
+            min: 0.0,
+            max: 1.0,
+            step: 0.01,
+        }
+    }
 }
 
 impl Track {

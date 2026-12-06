@@ -600,6 +600,55 @@ fn color_picker_skins_keep_hdr_swatches_and_reject_stale_samples() {
         }
         pump(&mut ui);
         let _ = ui.take_output();
+        if imports == studio {
+            let axes = ["plane-saturation", "plane-tone"].map(|part| {
+                let mount = ui.mounted().unwrap();
+                mount
+                    .live_nodes()
+                    .find(|&node| mount.part(node) == Some(part) && ui.tree.is_available(node))
+                    .unwrap_or_else(|| panic!("missing {part} in {body}"))
+            });
+            let surface = ui.root();
+            let mut a11y = A11y::new(&ui);
+            for ((axis, label), value) in axes
+                .into_iter()
+                .zip(["Saturation", "Value"])
+                .zip([0.4, 0.6])
+            {
+                let published = a11y.node(&ui, axis);
+                assert_eq!(published.role(), accesskit::Role::SpinButton);
+                assert_eq!(published.label().as_deref(), Some(label));
+                assert!(published.data().numeric_value().is_some());
+                let request = accesskit::ActionRequest {
+                    action: accesskit::Action::SetValue,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: accesskit::NodeId(ui.tree.semantics_id(axis)),
+                    data: Some(accesskit::ActionData::NumericValue(value)),
+                };
+                let fret_a11y::ActionResult::Widget(request) =
+                    a11y.bridge.action(&mut ui.tree, request)
+                else {
+                    panic!("{body}: {label} did not accept a numeric action");
+                };
+                let before = picker.picker().linear();
+                assert!(
+                    picker
+                        .dispatch_semantic(&mut ui.tree, &mut ui.store, surface, request)
+                        .unwrap()
+                );
+                let events: Vec<_> = picker.drain_events().collect();
+                assert!(matches!(events.as_slice(), [ColorPickerEvent::Edit(edit)]
+                    if edit.phase == EditPhase::Commit && edit.before == before && edit.after == picker.picker().linear()));
+                pump(&mut ui);
+                a11y.update(&ui);
+                let numeric = a11y.node(&ui, axis).data().numeric_value().unwrap();
+                assert!((numeric - value).abs() < 1e-6);
+            }
+            picker
+                .replace_color(&mut ui.tree, &mut ui.store, hdr)
+                .unwrap();
+            pump(&mut ui);
+        }
         let press = |ui: &mut FretTester, picker: &mut ColorPickerController, target| {
             let button = ui
                 .mounted()

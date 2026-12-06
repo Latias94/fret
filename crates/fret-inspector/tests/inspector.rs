@@ -358,23 +358,83 @@ fn rejected_canvas_gestures_keep_the_live_drafts_and_begin_snapshots() {
     let mut curve = BezierCurve::new(0.0..=1.0, 0.0..=1.0).unwrap();
     let key = curve.add_key([0.5, 0.2]).unwrap();
     let curve_baseline = curve.snapshot();
-    assert!(ui.inspector.begin_curve("curve", &mut curve).unwrap());
+    let curve_gesture = ui
+        .inspector
+        .begin_curve("curve", &mut curve)
+        .unwrap()
+        .unwrap();
     assert!(curve.drag_key(key, [0.7, 0.6]));
     let curve_live = curve.snapshot();
     let mut ramp = GradientRamp::new(Color::WHITE, Color::TRANSPARENT).unwrap();
     let ramp_baseline = ramp.snapshot();
-    assert!(ui.inspector.begin_gradient("ramp", &mut ramp).unwrap());
+    let ramp_gesture = ui
+        .inspector
+        .begin_gradient("ramp", &mut ramp)
+        .unwrap()
+        .unwrap();
     ramp.add_stop(0.4).unwrap();
     let ramp_live = ramp.snapshot();
 
     let before = ["curve", "ramp"].map(|path| ui.entries.0[&target(A)].values[path].clone());
     let mut sink = ReflectedSink(&mut ui.entries);
     let mut recording = history.recording(&mut sink);
+    let mut other_curve = BezierCurve::new(0.0..=1.0, 0.0..=1.0).unwrap();
+    other_curve.restore(&curve_baseline);
+    assert!(other_curve.begin_gesture());
+    assert!(other_curve.drag_key(key, [0.7, 0.6]));
+    assert_eq!(
+        ui.inspector
+            .commit_curve(
+                "curve",
+                &mut other_curve,
+                curve_gesture,
+                |_| panic!("foreign curve must not be encoded"),
+                &mut recording,
+            )
+            .unwrap_err()
+            .code,
+        "widget.gesture"
+    );
+    let other_gesture = other_curve.active_gesture().unwrap();
+    assert!(
+        !ui.inspector
+            .cancel_curve("curve", &mut other_curve, curve_gesture)
+    );
+    assert!(
+        !ui.inspector
+            .cancel_curve("curve", &mut other_curve, other_gesture)
+    );
+    assert_eq!(other_curve.active_gesture(), Some(other_gesture));
+    assert_eq!(other_curve.snapshot(), curve_live);
+
+    let mut other_ramp = GradientRamp::new(Color::WHITE, Color::TRANSPARENT).unwrap();
+    assert!(other_ramp.begin_gesture());
+    other_ramp.add_stop(0.4).unwrap();
+    assert_eq!(
+        ui.inspector
+            .commit_gradient(
+                "ramp",
+                &mut other_ramp,
+                ramp_gesture,
+                |_| panic!("foreign ramp must not be encoded"),
+                &mut recording,
+            )
+            .unwrap_err()
+            .code,
+        "widget.gesture"
+    );
+    assert!(
+        !ui.inspector
+            .cancel_gradient("ramp", &mut other_ramp, ramp_gesture)
+    );
+    assert_eq!(other_ramp.snapshot(), ramp_live);
+
     let curve_error = ui
         .inspector
         .commit_curve(
             "curve",
             &mut curve,
+            curve_gesture,
             |curve| {
                 UiValue::List(
                     curve
@@ -392,6 +452,7 @@ fn rejected_canvas_gestures_keep_the_live_drafts_and_begin_snapshots() {
         .commit_gradient(
             "ramp",
             &mut ramp,
+            ramp_gesture,
             |ramp| UiValue::List(ramp.stops().iter().map(|stop| stop.color.into()).collect()),
             &mut recording,
         )
@@ -409,10 +470,26 @@ fn rejected_canvas_gestures_keep_the_live_drafts_and_begin_snapshots() {
     }
     assert_eq!(curve.snapshot(), curve_live);
     assert_eq!(ramp.snapshot(), ramp_live);
-    assert!(ui.inspector.cancel_curve("curve", &mut curve));
-    assert!(ui.inspector.cancel_gradient("ramp", &mut ramp));
+    assert!(
+        ui.inspector
+            .cancel_curve("curve", &mut curve, curve_gesture)
+    );
+    assert!(
+        ui.inspector
+            .cancel_gradient("ramp", &mut ramp, ramp_gesture)
+    );
     assert_eq!(curve.snapshot(), curve_baseline);
     assert_eq!(ramp.snapshot(), ramp_baseline);
+    let restarted = ui
+        .inspector
+        .begin_curve("curve", &mut curve)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !ui.inspector
+            .cancel_curve("curve", &mut curve, curve_gesture)
+    );
+    assert!(ui.inspector.cancel_curve("curve", &mut curve, restarted));
 }
 
 #[derive(Default)]
@@ -1337,13 +1414,18 @@ fn option_list_and_canvas_transactions_share_the_same_document_sink() {
     let mut curve = BezierCurve::new(0.0..=1.0, 0.0..=1.0).unwrap();
     let key = curve.add_key([0.5, 0.2]).unwrap();
     let mut curve_history = EditHistory::<DocumentEdit>::default();
-    assert!(ui.inspector.begin_curve("curve", &mut curve).unwrap());
+    let curve_gesture = ui
+        .inspector
+        .begin_curve("curve", &mut curve)
+        .unwrap()
+        .unwrap();
     assert!(curve.drag_key(key, [0.6, 0.4]));
     assert!(curve.drag_key(key, [0.7, 0.6]));
     ui.inspector
         .commit_curve(
             "curve",
             &mut curve,
+            curve_gesture,
             |curve| {
                 UiValue::List(
                     curve
@@ -1357,6 +1439,7 @@ fn option_list_and_canvas_transactions_share_the_same_document_sink() {
         )
         .unwrap()
         .unwrap();
+    assert_eq!(curve.active_gesture(), None);
     assert!(
         curve_history
             .try_undo(|edits| {
@@ -1377,7 +1460,11 @@ fn option_list_and_canvas_transactions_share_the_same_document_sink() {
 
     let mut gradient = GradientRamp::new(Color::WHITE, Color::TRANSPARENT).unwrap();
     let mut ramp_history = EditHistory::<DocumentEdit>::default();
-    assert!(ui.inspector.begin_gradient("ramp", &mut gradient).unwrap());
+    let ramp_gesture = ui
+        .inspector
+        .begin_gradient("ramp", &mut gradient)
+        .unwrap()
+        .unwrap();
     let stop = gradient.add_stop(0.3).unwrap();
     assert!(gradient.set_offset(stop, 0.6));
     assert!(gradient.set_color(stop, Color::from_linear(2.0, 0.5, 0.25, 0.4)));
@@ -1385,11 +1472,13 @@ fn option_list_and_canvas_transactions_share_the_same_document_sink() {
         .commit_gradient(
             "ramp",
             &mut gradient,
+            ramp_gesture,
             |ramp| UiValue::List(ramp.stops().iter().map(|stop| stop.color.into()).collect()),
             &mut ramp_history.recording(&mut ReflectedSink(&mut ui.entries)),
         )
         .unwrap()
         .unwrap();
+    assert_eq!(gradient.active_gesture(), None);
     assert!(
         ramp_history
             .try_undo(|edits| {

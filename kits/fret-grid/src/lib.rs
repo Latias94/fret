@@ -21,8 +21,8 @@ use crate::{
     selection::{GridSelection, Items},
 };
 
-pub use fret_base::{PoolChange, ScrollAnchor};
-pub use fret_core::{SelectionCore, behaviors::RowKey};
+pub use fret_base::{PoolChange, RowKey, ScrollAnchor};
+pub use fret_core::SelectionCore;
 pub use interaction::GRID_ITEM_DRAG;
 pub use mount::{DATA_GRID_TAG, GridMounts};
 
@@ -38,9 +38,9 @@ pub enum GridError {
     LayoutMismatch,
     #[error("the matrix cell is already occupied")]
     OccupiedCell,
-    #[error("duplicate grid item key {0}")]
+    #[error("duplicate grid item key {0:?}")]
     DuplicateItem(RowKey),
-    #[error("duplicate category key {0}")]
+    #[error("duplicate category key {0:?}")]
     DuplicateCategory(RowKey),
     #[error("invalid or missing data_grid property `{0}`")]
     InvalidProp(&'static str),
@@ -334,7 +334,7 @@ impl Grid {
         self.data.sections()
     }
 
-    pub fn category(&self, key: &str) -> Option<&GridCategory> {
+    pub fn category(&self, key: &RowKey) -> Option<&GridCategory> {
         let Data::Flow {
             sections,
             categories,
@@ -450,7 +450,7 @@ impl Grid {
         Some(item)
     }
 
-    pub fn item(&self, key: &str) -> Option<&GridItem> {
+    pub fn item(&self, key: &RowKey) -> Option<&GridItem> {
         match (&self.data, self.locations.get(key)?.place) {
             (Data::Flow { sections, .. }, Place::Flow { section, index }) => {
                 sections[section].items.get(index)
@@ -470,7 +470,7 @@ impl Grid {
         }
     }
 
-    pub fn cell_of(&self, key: &str) -> Option<Cell> {
+    pub fn cell_of(&self, key: &RowKey) -> Option<Cell> {
         self.geometry
             .cell_of(&self.data, self.locations.get(key)?.place)
     }

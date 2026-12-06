@@ -1117,7 +1117,7 @@ fn datagrid_viewport_is_a_tab_stop_and_routes_arrow_navigation() {
     );
     assert!(response.consumed);
     assert_eq!(
-        grid.selection_cursor().map(|key| key.as_str()),
+        grid.selection_cursor().and_then(fret_grid::RowKey::as_str),
         Some("atlas")
     );
     key(&mut tester, KeyCode::Tab);

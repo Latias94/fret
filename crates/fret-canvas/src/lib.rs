@@ -42,9 +42,17 @@ pub struct EditTransaction<Snapshot> {
     pub after: Snapshot,
 }
 
+/// Identifies one opening of a gesture on one Canvas model, even if the model moves in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanvasGesture {
+    instance: TransactionId,
+    gesture: TransactionId,
+}
+
 #[derive(Debug)]
 struct SnapshotEdit<Snapshot> {
     current: Snapshot,
+    instance: Option<TransactionId>,
     // Live edits mutate the displayed draft in place. The session owns the Begin snapshot.
     session: EditSession<Snapshot, ()>,
 }
@@ -53,6 +61,7 @@ impl<Snapshot: Clone + PartialEq> SnapshotEdit<Snapshot> {
     fn new(current: Snapshot) -> Self {
         Self {
             current,
+            instance: None,
             session: EditSession::default(),
         }
     }
@@ -65,10 +74,24 @@ impl<Snapshot: Clone + PartialEq> SnapshotEdit<Snapshot> {
     }
 
     fn begin(&mut self) -> bool {
-        !self.session.is_active()
-            && self
-                .session
-                .begin(TransactionId::allocate(), self.current.clone(), ())
+        if self.session.is_active() {
+            return false;
+        }
+        self.instance.get_or_insert_with(TransactionId::allocate);
+        let gesture = TransactionId::allocate();
+        self.session.begin(gesture, self.current.clone(), ())
+    }
+
+    fn active_gesture(&self) -> Option<CanvasGesture> {
+        Some(CanvasGesture {
+            instance: self.instance?,
+            gesture: self.session.active_tx()?,
+        })
+    }
+
+    fn gesture_changed(&self) -> bool {
+        self.baseline()
+            .is_some_and(|before| before != &self.current)
     }
 
     fn baseline(&self) -> Option<&Snapshot> {
