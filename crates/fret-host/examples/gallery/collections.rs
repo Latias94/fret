@@ -384,6 +384,9 @@ impl GalleryCollections {
         if let Some(grid) = self.grid_node.and_then(|id| self.grids.get_mut(id)) {
             self.dirty |= grid.handle_selection_input(tree, event, response);
         }
+        if let Some(table) = self.table_node.and_then(|id| self.tables.get_mut(id)) {
+            self.dirty |= table.handle_input(tree, event, response);
+        }
         if matches!(
             event,
             InputEvent::PointerUp {

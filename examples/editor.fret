@@ -6,6 +6,7 @@ action editor_palette_submit() = "editor.palette_submit"
 action editor_toolbar_command(RowKey) = "editor.toolbar_command"
 action editor_asset_folder(RowKey) = "editor.asset_folder"
 action editor_select_asset(RowKey) = "editor.select_asset"
+action editor_select_assets(Value?) = "editor.select_assets"
 action editor_context_close() = "editor.context_close"
 action editor_clear_log() = "editor.clear_log"
 action editor_append() = "editor.append"
@@ -262,6 +263,7 @@ template EditorWorkspace {
                                 view_height: 122,
                                 label: t("editor-assets", fallback: "Assets"),
                             ) {
+                                on select(keys) => emit editor_select_assets(keys)
                                 on context_menu => emit editor_context("assets")
                                 slot tools {
                                     studio::Breadcrumb &asset_path(

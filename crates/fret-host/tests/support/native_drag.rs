@@ -418,6 +418,153 @@ fn raw_release_only_survives_for_the_drag_it_ended() {
 
 #[cfg(feature = "backend-cpu")]
 impl crate::session::driver::Driver<()> {
+    pub(in crate::session) fn native_drag_across_panes(
+        events: &winit::event_loop::ActiveEventLoop,
+        proxy: &winit::event_loop::EventLoopProxy<crate::session::HostEvent>,
+    ) {
+        use crate::session::driver::Driver;
+        use dockspace::host::PointerClearance;
+        use dockspace::model::{DockspaceAxis, DockspaceLayout, DockspaceNode, ItemId};
+        use fret_core::{InputEvent, layout::Length};
+        use winit::event::{ElementState, WindowEvent};
+
+        const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
+        #[derive(Default)]
+        struct App {
+            clearance: Vec<(SurfaceId, [f32; 2])>,
+            releases: Vec<(SurfaceId, [f32; 2])>,
+            drops: Vec<SurfaceId>,
+        }
+        impl HostApp for App {
+            fn pointer_clearance(
+                &mut self,
+                id: SurfaceId,
+                _: &HostedSurface,
+                point: [f32; 2],
+            ) -> PointerClearance {
+                self.clearance.push((id, point));
+                PointerClearance::Unobstructed
+            }
+
+            fn intercept_input(
+                &mut self,
+                id: SurfaceId,
+                _: &mut HostedSurface,
+                event: &InputEvent,
+            ) -> bool {
+                if let InputEvent::PointerUp { point, .. } = *event {
+                    self.releases.push((id, point));
+                }
+                false
+            }
+
+            fn unhandled_action(&mut self, id: SurfaceId, action: UiAction) {
+                if let UiAction::DragDrop { payload, .. } = action {
+                    assert_eq!(payload.handles.as_slice(), [42]);
+                    self.drops.push(id);
+                }
+            }
+
+            fn on_error(&mut self, window: HostWindowId, error: &str) {
+                panic!("{window:?}: {error}");
+            }
+        }
+
+        let mut origin = surface();
+        let mut receiver = surface();
+        for ui in [&mut origin, &mut receiver] {
+            ui.tree
+                .node_mut(ui.root)
+                .unwrap()
+                .edit_style(|style| {
+                    style.width = Length::Percent(100.0);
+                    style.height = Length::Percent(100.0);
+                })
+                .unwrap();
+        }
+        origin
+            .tree
+            .set_drag_source(origin.root, Some(DragPayload::new(KIND, 42)));
+        receiver
+            .tree
+            .set_drop_target(receiver.root, Some(DropTarget::new(KIND)));
+        let mut session = Driver::<App>::native_test_session(origin);
+        assert!(session.add_tab(RECEIVER, receiver, KeepLifecycle::Keep));
+        let split = DockspaceNode::equal_split(
+            DockspaceAxis::Horizontal,
+            [ORIGIN, RECEIVER].map(|surface| DockspaceNode::pane(ItemId::new(surface.0))),
+        )
+        .unwrap();
+        session
+            .set_dockspace(DockspaceLayout::single(split).unwrap())
+            .unwrap();
+        let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        let pane_origin = |surface| {
+            let bounds = driver
+                .session
+                .dock
+                .as_ref()
+                .unwrap()
+                .placement(surface)
+                .unwrap()
+                .layout_bounds;
+            [bounds.x, bounds.y]
+        };
+        let [[ox, oy], [rx, ry]] = [ORIGIN, RECEIVER].map(pane_origin);
+        let mapping = driver.session.windows[&PRIMARY].input_mapping();
+        let cursor = |point| {
+            let [x, y] = mapping.physical_point(point);
+            PhysicalPosition::new(f64::from(x), f64::from(y))
+        };
+        driver.native_test_move(events, [ox + 5.0, oy + 20.0]);
+        driver.native_test_button(events, ElementState::Pressed);
+        driver.native_test_move(events, [ox + 25.0, oy + 20.0]);
+        assert!(driver.session.drag.attached_at(PRIMARY, ORIGIN));
+
+        let destination = Some((PRIMARY, cursor([rx + 24.0, ry + 16.0])));
+        let ui = &mut driver.session.surfaces.get_mut(&ORIGIN).unwrap().0;
+        let modal = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
+        ui.tree
+            .open_layer(ui.root, Layer::new(modal, LayerKind::Modal))
+            .unwrap();
+        driver.app.clearance.clear();
+        driver.route_transfer(events, Mouse::Move([20.0, 0.0]), destination);
+        assert!(!driver.session.drag.attached_at(PRIMARY, RECEIVER));
+        assert!(driver.app.clearance.is_empty());
+
+        let ui = &mut driver.session.surfaces.get_mut(&ORIGIN).unwrap().0;
+        assert!(ui.tree.close_layer(modal));
+        ui.tree
+            .open_layer(ui.root, Layer::new(modal, LayerKind::Popover))
+            .unwrap();
+        driver.route_transfer(events, Mouse::Move([20.0, 0.0]), destination);
+        assert!(driver.session.drag.attached_at(PRIMARY, RECEIVER));
+        assert_eq!(driver.session.windows[&PRIMARY].active, Some(ORIGIN));
+        let receiver_root = driver.session.surfaces[&RECEIVER].0.root;
+        assert_eq!(
+            driver.session.surfaces[&RECEIVER]
+                .0
+                .tree
+                .drag_over()
+                .map(|(node, _)| node),
+            Some(receiver_root)
+        );
+
+        driver.route_transfer(events, Mouse::Up(PointerButton::Primary), destination);
+        assert!(driver.session.drag.active.is_none());
+        assert_eq!(driver.app.drops, [RECEIVER]);
+        assert_eq!(driver.app.clearance.len(), 2);
+        assert_eq!(driver.app.releases.len(), 1);
+        for &(surface, [x, y]) in driver.app.clearance.iter().chain(&driver.app.releases) {
+            assert_eq!(surface, RECEIVER);
+            assert!(
+                (x - 24.0).abs() < 0.01 && (y - 16.0).abs() < 0.01,
+                "{x}, {y}"
+            );
+        }
+    }
+
     pub(in crate::session) fn native_dock_escape(
         events: &winit::event_loop::ActiveEventLoop,
         proxy: &winit::event_loop::EventLoopProxy<crate::session::HostEvent>,

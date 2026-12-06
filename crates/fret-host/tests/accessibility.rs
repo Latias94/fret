@@ -567,13 +567,17 @@ fn native_text_replacements_commit_and_invalidate_field_feedback() {
 
 #[test]
 fn native_number_field_set_value_commits_text_and_numeric_requests_as_edits() {
-    for data in [ActionData::Value("7".into()), ActionData::NumericValue(7.0)] {
+    for (data, pending_draft) in [
+        (ActionData::Value("7".into()), false),
+        (ActionData::NumericValue(7.0), false),
+        (ActionData::Value("7".into()), true),
+    ] {
         let mut surface = HostedAccessibility::new(
             r#"
             field &field { key: "field"
                 box @part(input) {
                     drag_number &number { key: "number"
-                        default-value: 4
+                        default-value: 1
                         min: 0
                         max: 10
                         text_input &editor @part(input) { key: "editor"; width: 160px; height: 28px }
@@ -588,13 +592,32 @@ fn native_number_field_set_value_commits_text_and_numeric_requests_as_edits() {
         let number = surface.ui.controls.control(surface.node("number")).unwrap();
         assert_eq!(
             surface.ui.controls.state(number).unwrap().accepted_value(),
-            &UiValue::I64(4)
+            &UiValue::I64(1)
         );
         let validation = surface
             .ui
             .controls
             .begin_field_validation(&mut surface.ui.tree, field_control)
             .unwrap();
+        let draft_revision = pending_draft.then(|| {
+            let ui = &mut surface.ui;
+            assert!(ui.tree.set_focus_in(ui.root, editor));
+            assert!(ui.tree.set_text_selection_utf16(editor, [0, 1]));
+            ui.controls.dispatch(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                fret_core::InputEvent::TextCommit("7".into()),
+                Default::default(),
+            );
+            let edit = ui.tree.text_edit(editor).unwrap();
+            assert_eq!(edit.draft(), "7");
+            assert_eq!(
+                ui.controls.state(number).unwrap().accepted_value(),
+                &UiValue::I64(1)
+            );
+            edit.content_revision()
+        });
         surface.publish();
 
         surface.send(editor, Action::SetValue, Some(data));
@@ -610,6 +633,17 @@ fn native_number_field_set_value_commits_text_and_numeric_requests_as_edits() {
             Some(7.0)
         );
         assert_eq!(surface.ui.tree.text_edit(editor).unwrap().draft(), "7");
+        if let Some(revision) = draft_revision {
+            assert_eq!(
+                surface
+                    .ui
+                    .tree
+                    .text_edit(editor)
+                    .unwrap()
+                    .content_revision(),
+                revision
+            );
+        }
         assert_eq!(
             surface.ui.tree.state_attr(field, "data-dirty"),
             Some("true")

@@ -755,6 +755,65 @@ mod tests {
     }
 
     #[test]
+    fn asset_grid_keyboard_selection_writes_back_the_full_selection() -> Result<()> {
+        with_workbench_stack(|| {
+            let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
+            let stage = labelled(&scene, "Stage")?;
+            let listbox = find(&scene, "assets-listbox")?;
+            let stage_key = STAGE.0.to_string();
+            click(&mut editor, SCENE, &mut scene, stage)?;
+            assert_eq!(scene.tree.focused(), Some(listbox));
+            key(
+                &mut editor,
+                SCENE,
+                &mut scene,
+                KeyCode::Arrow(NavDirection::Down),
+                Default::default(),
+            )?;
+            let active = scene
+                .tree
+                .semantic_node(listbox)
+                .and_then(|node| node.active_descendant)
+                .ok_or("missing active asset after ArrowDown")?;
+            assert_ne!(active, stage);
+            key(
+                &mut editor,
+                SCENE,
+                &mut scene,
+                KeyCode::Space,
+                Default::default(),
+            )?;
+            let grid = &editor.app.workspace.assets.grid;
+            assert_eq!(grid.selected().iter().count(), 2);
+            assert!(grid.selected().contains(stage_key.as_str()));
+            assert!(
+                scene
+                    .tree
+                    .pseudo_state(active)
+                    .contains(fret_core::PseudoState::SELECTED)
+            );
+
+            key(
+                &mut editor,
+                SCENE,
+                &mut scene,
+                KeyCode::Space,
+                Default::default(),
+            )?;
+            let grid = &editor.app.workspace.assets.grid;
+            assert_eq!(grid.selected().iter().count(), 1);
+            assert!(grid.selected().contains(stage_key.as_str()));
+            assert!(
+                !scene
+                    .tree
+                    .pseudo_state(active)
+                    .contains(fret_core::PseudoState::SELECTED)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn inspector_numeric_accessibility_actions_are_undoable() -> Result<()> {
         with_workbench_stack(|| {
             use accesskit::{Action, ActionData, ActionRequest, TreeId};
@@ -1141,10 +1200,37 @@ mod tests {
 
         palette(editor, scene, "Inspect UI")?;
         assert!(editor.app.workspace.diagnostics.tools.is_open());
-        keyed_click(editor, SCENE, scene, "devtools-tab-events")?;
+        use fret_core::semantics::SemanticsFlags;
+        use fret_devtools::DevToolsView;
+        keyed_click(editor, SCENE, scene, "devtools-tab-elements")?;
+        for view in [
+            DevToolsView::Cascade,
+            DevToolsView::Store,
+            DevToolsView::Events,
+        ] {
+            key(
+                editor,
+                SCENE,
+                scene,
+                KeyCode::Arrow(NavDirection::Right),
+                Default::default(),
+            )?;
+            let tools = &editor.app.workspace.diagnostics.tools;
+            assert_eq!(tools.view(), Some(view));
+            let parts = tools.parts().unwrap();
+            for pane in DevToolsView::ALL {
+                assert_eq!(
+                    scene
+                        .tree
+                        .semantic_flags(parts.pane(pane))
+                        .contains(SemanticsFlags::HIDDEN),
+                    pane != view
+                );
+            }
+        }
         assert_eq!(
             editor.app.workspace.diagnostics.tools.view(),
-            Some(fret_devtools::DevToolsView::Events)
+            Some(DevToolsView::Events)
         );
         let tap = editor
             .app

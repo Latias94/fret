@@ -90,7 +90,12 @@ pub(crate) const TOAST_VIEWPORT: ControlSpec = ControlSpec {
         project(None, Role::Box, P::OPEN, &["data-state"]),
         project(Some(TRIGGER), Role::Button, P::OPEN, &["data-state"]),
         project(Some(ITEM), Role::Status, P::empty(), TOAST_ATTRS),
-        project(Some(MESSAGE), Role::Text, P::empty(), &[]),
+        project(
+            Some(MESSAGE),
+            Role::Text,
+            P::empty(),
+            &["data-tone", "data-urgent"],
+        ),
         project(Some(TOAST_ACTION), Role::Button, P::empty(), &[]),
         project(Some(TOAST_DISMISS), Role::Button, P::empty(), &[]),
     ],

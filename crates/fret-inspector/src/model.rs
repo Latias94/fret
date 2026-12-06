@@ -283,22 +283,10 @@ impl ModelInspectorParts {
     }
 
     /// Resolves the authored request by channel ID and commits one reflected transaction.
-    pub fn handle_action(
-        &self,
-        controller: &mut InspectorController,
-        tree: &UiTree,
-        store: &DataStore,
-        mount: &MountedBlueprint,
-        action: &UiAction,
-        sink: &mut dyn TransactionSink,
-    ) -> InspectorAction {
-        self.handle_action_with_mode(controller, tree, store, mount, action, None, sink)
-    }
-
-    /// Preserves the originating controller's relative proposal when a skin forwards
-    /// the displayed numeric value through its change action.
+    /// Pass [`fret_base::BaseRuntime::submitted_edit_mode`] for the action before
+    /// acknowledging its write so numeric scrubs preserve the offset between targets.
     #[allow(clippy::too_many_arguments)]
-    pub fn handle_action_with_mode(
+    pub fn handle_action(
         &self,
         controller: &mut InspectorController,
         tree: &UiTree,

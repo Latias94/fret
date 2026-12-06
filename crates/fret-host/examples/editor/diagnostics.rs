@@ -1,3 +1,4 @@
+use fret_base::{CONTROL_TAGS, ControlInputSnapshot};
 use fret_canvas::{Painter2D, Stroke};
 use fret_core::{
     DirtyFlags, InputEvent, InputResponse, NodeId, SurfaceOrigin, UiAction, UiCue, UiTree,
@@ -47,6 +48,7 @@ pub(super) struct Diagnostics {
     surface: Option<SurfaceOrigin>,
     marks: Vec<OverlayDescriptor>,
     painter: Painter2D,
+    input: Option<ControlInputSnapshot>,
 }
 
 impl Diagnostics {
@@ -58,7 +60,7 @@ impl Diagnostics {
         else {
             return Err("Studio DevTools skin is pending".into());
         };
-        let module = blueprint.compile(DevToolsParts::TAGS)?;
+        let module = blueprint.compile(&[DevToolsParts::TAGS, CONTROL_TAGS].concat())?;
         Ok(Self {
             tools: DevTools::default(),
             skin: DevToolsSkin::new(
@@ -72,6 +74,7 @@ impl Diagnostics {
             surface: None,
             marks: Vec::new(),
             painter: Painter2D::new(),
+            input: None,
         })
     }
 
@@ -106,6 +109,7 @@ impl Diagnostics {
             ui.tree.mark_dirty(surface.root, DirtyFlags::PAINT);
         }
         self.marks.clear();
+        self.input = None;
     }
 
     /// Intercept input on the inspected surface before any editor controller dispatches it.
@@ -116,8 +120,27 @@ impl Diagnostics {
         mounts: &mut [&mut MountedBlueprint],
         event: &InputEvent,
     ) -> std::result::Result<bool, DevToolsError> {
-        self.tools
-            .pick_input(&mut ui.tree, &mut ui.store, mounts, ui.root, event)
+        self.input = None;
+        let picked = self
+            .tools
+            .pick_input(&mut ui.tree, &mut ui.store, mounts, ui.root, event)?;
+        if !picked {
+            self.input = self.tools.capture_input(&ui.tree, event);
+        }
+        Ok(picked)
+    }
+
+    pub(super) fn route_input(
+        &mut self,
+        ui: &mut HostedSurface,
+        event: &InputEvent,
+        response: &mut InputResponse,
+    ) -> std::result::Result<(), DevToolsError> {
+        if let Some(snapshot) = self.input.take() {
+            self.tools
+                .route_input(&mut ui.tree, &mut ui.store, event, snapshot, response)?;
+        }
+        Ok(())
     }
 
     pub(super) fn record_input(

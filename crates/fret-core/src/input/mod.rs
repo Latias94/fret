@@ -662,7 +662,7 @@ records! {
         drag_preview: Option<NodeId>, drag_over: Option<DropHit>, drag_pointer: Option<drag::DragPointer>,
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
-        shortcut_availability: Option<CommandAvailability>,
+        shortcut_availability: Option<CommandAvailability>, keymap_claimed: bool,
         routing_trace: Option<RoutingTrace>,
         trace_subscribers: Vec<trace::TraceSubscriber>,
         trace_dispatch: trace::TraceDispatch,
@@ -801,6 +801,8 @@ impl UiTree {
                 .is_none_or(|max| value.strings_fit(max)));
         /// The result of the shortcut claimed by the most recent dispatch, if any.
         pub fn last_shortcut_availability(&self) -> Option<&CommandAvailability> = self.input.shortcut_availability.as_ref();
+        /// Whether the latest input dispatch was claimed by a keymap binding or chord.
+        pub fn input_keymap_claimed(&self) -> bool = self.input.keymap_claimed;
         pub fn emit_action(&mut self, action: UiAction) -> () = {
             self.try_emit_action(action);
         };
@@ -1302,6 +1304,7 @@ impl UiTree {
         self.input.control_key = None;
         self.input.navigation = None;
         self.input.shortcut_availability = None;
+        self.input.keymap_claimed = false;
         self.reconcile_active_pointer_hover();
         self.refresh_affines();
         let mut path = std::mem::take(&mut self.input.ancestor_path);

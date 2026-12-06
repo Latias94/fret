@@ -70,6 +70,14 @@ impl MouseDrag {
         matches!(&self.active, Some(ActiveDrag { window: owner, state: Drag::Attached { .. }, .. }) if *owner == window)
     }
 
+    pub(super) fn attached_at(&self, window: HostWindowId, surface: SurfaceId) -> bool {
+        self.attached_to(window)
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|drag| drag.surface == surface)
+    }
+
     pub(super) fn is_transferable(&self) -> bool {
         matches!(
             self.active,
@@ -188,49 +196,75 @@ impl<A: HostApp> Driver<A> {
     }
     pub(super) fn detach_drag(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
         let host = &mut self.session;
-        let Some((window, surface, ui, _)) = host.active_mut(id) else {
+        let Some(ActiveDrag { surface, .. }) = host
+            .drag
+            .active
+            .as_ref()
+            .filter(|drag| drag.window == id && matches!(drag.state, Drag::Attached { .. }))
+        else {
             return;
         };
-        let Some(drag) = ui.tree.take_drag_session() else {
+        let surface = *surface;
+        let Some(drag) = host
+            .surfaces
+            .get_mut(&surface)
+            .and_then(|(ui, _)| ui.tree.take_drag_session())
+        else {
             host.clear_drag(event_loop, Some(id));
             return;
         };
-        window.extracted = None;
-        window.window.request_redraw();
+        if let Some(window) = host.windows.get_mut(&id) {
+            window.extracted = None;
+            window.window.request_redraw();
+        }
         host.drag.active = Some(ActiveDrag {
             window: id,
             surface,
             state: Drag::Transfer(drag),
         });
     }
-    // Check the candidate against the client bounds and UI drop policy.
-    fn drag_clearance(&mut self, id: HostWindowId, point: [f32; 2]) -> PointerClearance {
-        let host = &self.session;
-        let window = &host.windows[&id];
-        if window.lock != LockOwner::None || window.occluded || window.popup.is_some() {
-            return PointerClearance::Blocked;
-        }
-        if let Some(surface) = window.active {
-            let Some((ui, _)) = host.surfaces.get(&surface) else {
-                return PointerClearance::Unknown;
-            };
-            if has_active_overlay(ui) {
-                return PointerClearance::Blocked;
-            }
-            self.app.pointer_clearance(surface, ui, point)
-        } else {
-            PointerClearance::Unobstructed
-        }
-    }
-
     fn drag_destination(
         &mut self,
         id: HostWindowId,
         cursor: PhysicalPosition<f64>,
-    ) -> Option<[f32; 2]> {
-        let point = self.session.windows.get(&id)?.point(cursor)?;
-        let clearance = self.drag_clearance(id, point);
-        (clearance == PointerClearance::Unobstructed).then_some(point)
+    ) -> Option<(SurfaceId, [f32; 2])> {
+        let host = &self.session;
+        let window = host.windows.get(&id).filter(|window| !window.retiring)?;
+        let mapping = window.input_mapping();
+        let point = mapping.logical_point([cursor.x as f32, cursor.y as f32]);
+        let (surface, local) = if id == HostWindowId::PRIMARY
+            && let Some(dock) = &host.dock
+        {
+            dock.mouse_pane_hit(point)?
+        } else {
+            (window.active?, point)
+        };
+        if self.session.modal_blocks_target(id, Some(surface)) {
+            return None;
+        }
+
+        let host = &self.session;
+        let (ui, _) = host.surfaces.get(&surface)?;
+        // A drag can move inside the overlay where it started.
+        if host.drag.attached_at(id, surface)
+            && ui
+                .tree
+                .drag_session()
+                .is_some_and(|drag| drag.origin().tree == ui.tree.id())
+        {
+            return Some((surface, local));
+        }
+        let window = &host.windows[&id];
+        if window.lock != LockOwner::None
+            || window.occluded
+            || window.popup.is_some()
+            || !mapping.contains_logical_point(point)
+            || has_active_overlay(ui)
+        {
+            return None;
+        }
+        (self.app.pointer_clearance(surface, ui, local) == PointerClearance::Unobstructed)
+            .then_some((surface, local))
     }
 
     pub(super) fn mouse(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId, event: Mouse) {
@@ -284,63 +318,44 @@ impl<A: HostApp> Driver<A> {
         hit: Option<(HostWindowId, PhysicalPosition<f64>)>,
     ) {
         // The press window can still receive events while another native window is under the cursor.
-        let hit = hit
-            .filter(|(id, _)| !self.session.modal_blocks_target(*id, None))
-            .and_then(|(id, cursor)| {
-                let host = &self.session;
-                let local = host.drag.active.as_ref().is_some_and(|active| {
-                    active.window == id
-                        && matches!(active.state, Drag::Attached { .. })
-                        && host.surfaces.get(&active.surface).is_some_and(|(ui, _)| {
-                            ui.tree
-                                .drag_session()
-                                .is_some_and(|drag| drag.origin().tree == ui.tree.id())
-                        })
-                });
-                let point = if local {
-                    let window = host.windows.get(&id)?;
-                    Some(
-                        window
-                            .input_mapping()
-                            .logical_point([cursor.x as f32, cursor.y as f32]),
-                    )
-                } else {
-                    self.drag_destination(id, cursor)
-                }?;
-                Some((id, cursor, point))
-            });
+        let hit = hit.and_then(|(id, cursor)| {
+            let (surface, point) = self.drag_destination(id, cursor)?;
+            Some((id, surface, cursor, point))
+        });
         if let Some(ActiveDrag {
             window: owner,
+            surface: attached,
             state: Drag::Attached { .. },
-            ..
         }) = self.session.drag.active
-            && hit.is_none_or(|(id, _, _)| id != owner)
+            && hit.is_none_or(|(id, surface, _, _)| (id, surface) != (owner, attached))
         {
             self.detach_drag(event_loop, owner);
         }
-        let Some((id, cursor, point)) = hit else {
+        let Some((id, surface, cursor, point)) = hit else {
             return;
         };
-        if self.session.modal_blocks_target(id, None) {
-            return;
-        }
         let host = &mut self.session;
         let Some(window) = host.windows.get_mut(&id) else {
             return;
         };
-        let Some((surface, ui)) = window.active_surface(&mut host.surfaces) else {
+        let Some((ui, _)) = host.surfaces.get_mut(&surface) else {
             return;
         };
-        if host.drag.attached_to(id) || host.drag.attach_transfer(id, surface, ui, point) {
+        if host.drag.attached_at(id, surface) || host.drag.attach_transfer(id, surface, ui, point) {
             window.cursor = Some(cursor);
             window.cursor_outside = false;
-            self.dispatch(event_loop, id, event.at(PointerId::Mouse, point));
+            self.dispatch_surface(
+                event_loop,
+                id,
+                surface,
+                event.at(PointerId::Mouse, point).into(),
+            );
         }
     }
 
     pub(super) fn cancel_drag(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some((id, response)) = self.session.clear_drag(event_loop, None) {
-            self.actions(event_loop, id, Some(&MOUSE_CANCEL), response);
+        if let Some((id, surface, response)) = self.session.clear_drag(event_loop, None) {
+            self.actions_for_surface(event_loop, id, surface, Some(&MOUSE_CANCEL), response);
         }
     }
 
@@ -410,12 +425,12 @@ impl HostSession {
             self.windows.values().any(|window| !window.retiring && window.window.has_focus())
         }
 
-        pub(in crate::session) fn clear_drag(&mut self, event_loop: &ActiveEventLoop, window: Option<HostWindowId>) -> Option<(HostWindowId, InputResponse)> {
+        pub(in crate::session) fn clear_drag(&mut self, event_loop: &ActiveEventLoop, window: Option<HostWindowId>) -> Option<(HostWindowId, SurfaceId, InputResponse)> {
             let drag = self.drag.take(window)?;
             self.cancel_active_drag(event_loop, drag)
         }
 
-        fn cancel_active_drag(&mut self, event_loop: &ActiveEventLoop, drag: ActiveDrag) -> Option<(HostWindowId, InputResponse)> {
+        fn cancel_active_drag(&mut self, event_loop: &ActiveEventLoop, drag: ActiveDrag) -> Option<(HostWindowId, SurfaceId, InputResponse)> {
             let id = drag.window;
             let surface = drag.surface;
             let attached = matches!(drag.state, Drag::Attached { .. });
@@ -431,7 +446,7 @@ impl HostSession {
                 window.extracted = None;
                 window.window.request_redraw();
             }
-            response.map(|response| (id, response))
+            response.map(|response| (id, surface, response))
         }
     }
 }

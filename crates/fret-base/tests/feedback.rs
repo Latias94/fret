@@ -1541,7 +1541,8 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
     for expire in [false, true] {
         let mut ui = Harness::from_source(source, "Main");
         let viewport = ui.control("deck");
-        let toast = Toast::new("Departing", expire.then_some(Duration::from_millis(50)));
+        let mut toast = Toast::new("Departing", expire.then_some(Duration::from_millis(50)));
+        toast.urgent = !expire;
         let departing = ui
             .runtime
             .push_toast_with_tone(&mut ui.tree, viewport, toast, "success")
@@ -1554,6 +1555,11 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
         let stale = SemanticActionRequest::new(&ui.tree, dismiss, SemanticsActions::ACTIVATE, None);
         let replacement = ui.push(viewport, Toast::new("Next", None));
         assert_eq!(ui.tree.state_attr(slot, "data-tone"), Some("success"));
+        assert_eq!(ui.tree.state_attr(message, "data-tone"), Some("success"));
+        assert_eq!(
+            ui.tree.state_attr(message, "data-urgent"),
+            (!expire).then_some("true")
+        );
         if expire {
             ui.advance(50);
         } else {
@@ -1594,6 +1600,8 @@ fn toast_exit_reserves_slot_and_identity_until_motion_finishes() {
         assert!(!ui.tree.pseudo_state(slot).contains(PseudoState::EXITING));
         assert_eq!(ui.toast(viewport, replacement).node, Some(slot));
         assert_eq!(ui.tree.state_attr(slot, "data-tone"), None);
+        assert_eq!(ui.tree.state_attr(message, "data-tone"), None);
+        assert_eq!(ui.tree.state_attr(message, "data-urgent"), None);
         assert!(
             matches!(ui.tree.kind(message), Some(fret_core::NodeKind::Text(text)) if text == "Next")
         );

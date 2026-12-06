@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use dockspace::geometry::{LogicalRect, LogicalSize};
+use dockspace::geometry::{LogicalPoint, LogicalRect, LogicalSize};
 use dockspace::host::{
     LogicalHost, LogicalPaintOutcome, SurfaceDisplayList, SurfaceDisplayStep, SurfaceMeasurer,
     SurfaceMetrics,
@@ -14,14 +14,14 @@ use dockspace::runtime::{
     close::DockspaceClosePlan,
     paint::{DockspaceReceiverRole, SurfacePresentationResult, SurfaceUnavailableReason},
     persistence::DockspaceDocumentBootstrap,
-    pointer::PointerId as DockPointerId,
+    pointer::{PointerDeviceKind, PointerId as DockPointerId},
 };
 use fret_core::{
     CursorIcon,
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_dockspace::{
-    FretSurfaceMeasurer, PaneCapture, PanePlacement, PresentedPaneMap, TabTextNodes,
+    FretSurfaceMeasurer, PaneCapture, PanePlacement, PresentedPaneMap, TabTextNodes, pane_hit,
 };
 use fret_render::{DrawList, SurfaceMapping};
 
@@ -203,6 +203,21 @@ impl DockContainer {
             .as_ref()?
             .panes
             .placement(self.bound_item(surface)?)
+    }
+
+    pub(super) fn mouse_pane_hit(&self, point: [f32; 2]) -> Option<(SurfaceId, [f32; 2])> {
+        let frame = self.presented.as_ref()?;
+        if !frame.mapping.contains_logical_point(point) {
+            return None;
+        }
+        let position = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok()?;
+        let (pane, local) = pane_hit(
+            self.host.session(),
+            &frame.panes,
+            position,
+            PointerDeviceKind::Mouse,
+        )?;
+        Some((self.surface(pane.item), local))
     }
 
     pub(super) fn is_source_gap(&self, surface: SurfaceId) -> bool {

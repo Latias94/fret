@@ -988,6 +988,87 @@ fn delegated_tab_resumes_from_the_invoker_only_if_focus_is_unchanged() {
 }
 
 #[test]
+fn accepting_submenu_only_dismissal_closes_the_writable_menu_and_continues_tab() {
+    let source = r#"
+        @fret(1)
+        extern submenu_open: Bool = "first_open"
+        extern menu_open: Bool = "second_open"
+        action dismiss() = "dismiss"
+        template Main {
+            col {
+                width: 760px; height: 510px
+                button { key: "before"; value: "Before"; width: 80px; height: 32px }
+                menu {
+                    open <=> menu_open
+                    box @part(trigger) { key: "invoker"; width: 100px; height: 32px }
+                    col @part(content) {
+                        key: "panel"; width: 130px; height: 64px
+                        menu @part(entry) {
+                            open: submenu_open
+                            box @part(trigger) { key: "submenu_trigger"; width: 130px; height: 32px }
+                            col @part(content) {
+                                key: "submenu"; width: 100px; height: 32px
+                                on dismiss => emit dismiss()
+                                menu_item @part(entry) { key: "inside"; height: 32px }
+                            }
+                        }
+                    }
+                }
+                button { key: "after"; value: "After"; width: 80px; height: 32px }
+            }
+        }
+    "#;
+    for shift in [false, true] {
+        let mut ui = Ui::new(source);
+        ui.set("second_open", true);
+        ui.pump(0);
+        ui.set("first_open", true);
+        ui.pump(0);
+        assert!(ui.open("panel") && ui.open("submenu"));
+        let inside = ui.node("inside");
+        assert!(ui.tree.set_focus_in(ui.root(), inside));
+        ui.dispatch(InputEvent::KeyDown {
+            stroke: KeyStroke::logical(
+                KeyCode::Tab,
+                Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+            ),
+            repeat: false,
+        });
+        assert!(ui.open("panel") && ui.open("submenu"));
+        assert_eq!(ui.tree.focused(), Some(inside));
+        assert!(matches!(ui.store.drain_actions(&mut ui.tree).as_slice(),
+            [UiAction::Trigger { source, .. }] if *source == ui.node("submenu")));
+
+        ui.set("first_open", false);
+        ui.pump(0);
+        assert!(ui.open("panel") && !ui.open("submenu"));
+        let path = ui.store.path("second_open");
+        let actions = ui.store.drain_actions(&mut ui.tree);
+        let close = actions
+            .iter()
+            .find(|action| {
+                matches!(action,
+                    UiAction::SetPath { path: target, phase: EditPhase::Commit,
+                        mode: EditMode::Absolute(UiValue::Bool(false)), .. } if *target == path
+                )
+            })
+            .unwrap_or_else(|| panic!("expected a parent close request, got {actions:?}"));
+        let receipt = ui.base.edit_key_for_action(close).unwrap();
+        ui.set("second_open", false);
+        assert!(ui.acknowledge(receipt, false, ui.store.revision(path).unwrap()));
+        ui.pump(0);
+        assert!(!ui.open("panel"));
+        assert_eq!(
+            ui.tree.focused(),
+            Some(ui.node(if shift { "before" } else { "after" }))
+        );
+    }
+}
+
+#[test]
 fn menubar_press_drag_switch_waits_for_slop_and_selects_in_the_new_panel() {
     let source = SOURCE
         .replace(

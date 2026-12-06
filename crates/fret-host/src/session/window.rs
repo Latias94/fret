@@ -836,10 +836,6 @@ impl NativeWindow {
             .unwrap_or_else(|| self.coordinates.mapping())
     }
 
-    pub(super) fn popup_owner(&self) -> Option<HostWindowId> {
-        self.popup.as_ref().map(PopupWindow::owner)
-    }
-
     pub(super) fn set_ui_cursor(&mut self, icon: CursorIcon) -> bool {
         if self.ui_cursor == icon {
             return false;

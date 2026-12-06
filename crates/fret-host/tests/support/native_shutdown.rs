@@ -73,6 +73,61 @@ fn primary_close_plan_covers_hidden_tabs_and_contained_panes() {
 
 #[cfg(feature = "backend-cpu")]
 impl Driver<()> {
+    pub(in crate::session) fn native_modal_blocks_background_close(
+        events: &ActiveEventLoop,
+        proxy: &winit::event_loop::EventLoopProxy<HostEvent>,
+    ) {
+        use fret_core::behaviors::{Layer, LayerKind};
+
+        #[derive(Default)]
+        struct App(Vec<(HostWindowId, CloseReason)>);
+        impl HostApp for App {
+            fn on_close(&mut self, plan: &ClosePlan, reason: CloseReason) -> CloseDecision {
+                self.0.push((plan.window(), reason));
+                CloseDecision::Defer
+            }
+
+            fn on_error(&mut self, window: HostWindowId, error: &str) {
+                panic!("{window:?}: {error}");
+            }
+        }
+
+        let mut session = Driver::<App>::native_test_session(surface());
+        assert!(session.add_tab(FLOATING, surface(), KeepLifecycle::Keep));
+        let config = session.config.clone();
+        let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        driver.native_test_command(
+            events,
+            HostCommand::OpenWindow {
+                surface: FLOATING,
+                config,
+            },
+        );
+        let foreground = driver.session.window_for_surface(FLOATING).unwrap();
+        driver.native_test_event(events, foreground, WindowEvent::RedrawRequested);
+        let ui = &mut driver.session.surfaces.get_mut(&FLOATING).unwrap().0;
+        let modal = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
+        ui.tree
+            .open_layer(ui.root, Layer::new(modal, LayerKind::Modal))
+            .unwrap();
+
+        driver.native_test_event(events, PRIMARY, WindowEvent::CloseRequested);
+        assert!(driver.app.0.is_empty());
+        assert!(driver.session.exit_pending.is_none());
+        assert!(!driver.session.exiting && !driver.session.windows[&PRIMARY].retiring);
+
+        driver.native_test_command(events, HostCommand::Exit);
+        assert_eq!(
+            driver.app.0,
+            [
+                (PRIMARY, CloseReason::SessionExit),
+                (foreground, CloseReason::SessionExit),
+            ]
+        );
+        assert!(driver.session.exit_pending.is_some());
+    }
+
     pub(in crate::session) fn native_close_approval(
         events: &ActiveEventLoop,
         proxy: &winit::event_loop::EventLoopProxy<HostEvent>,

@@ -2395,7 +2395,7 @@ mod tests {
 
     #[test]
     fn app_staples_and_pooled_collections_use_the_gallery_paths() -> Result<()> {
-        use fret_core::semantics::SemanticsRole;
+        use fret_core::semantics::{SemanticsRole, SortDirection};
 
         let (mut gallery, [(id, mut ui), _, _]) = HeadlessGallery::new()?;
         step_headless(&mut gallery, id, &mut ui, SCREEN)?;
@@ -2432,6 +2432,64 @@ mod tests {
             }
         }
         assert_eq!(rows, collections::EXPORTS.len());
+
+        let name = find_node_by_key(&ui.tree, headers, "name").ok_or("missing name header")?;
+        let _ = ui.tree.scroll_into_view(ui.root, name);
+        click_node(&mut gallery, id, &mut ui, name, SCREEN)?;
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+        let sort_direction =
+            |ui: &HostedSurface| ui.tree.semantic_node(name)?.properties?.sort_direction;
+        assert_eq!(sort_direction(&ui), Some(SortDirection::Ascending));
+        assert_eq!(ui.tree.focused(), Some(name));
+        dispatch_gallery_event(&mut gallery, id, &mut ui, gallery_key(KeyCode::Enter));
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+        assert_eq!(sort_direction(&ui), Some(SortDirection::Descending));
+
+        let clip = ui.tree.parent(name).ok_or("missing name header clip")?;
+        let divider = find_node_by_key(&ui.tree, clip, "data_table_resize")
+            .ok_or("missing name resize divider")?;
+        let width = ui
+            .tree
+            .bounds(name)
+            .ok_or("missing name header bounds")?
+            .width;
+        let bounds = ui
+            .tree
+            .visual_bounds(divider)
+            .ok_or("missing divider bounds")?;
+        let start = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        let end = [start[0] + 24.0, start[1]];
+        for (phase, point) in [
+            (PointerPhase::Down(PointerButton::Primary), start),
+            (PointerPhase::Move([24.0, 0.0]), end),
+            (PointerPhase::Up(PointerButton::Primary), end),
+        ] {
+            assert!(
+                dispatch_gallery_event(
+                    &mut gallery,
+                    id,
+                    &mut ui,
+                    phase.at(PointerId::Mouse, point)
+                )
+                .0
+                .consumed
+            );
+        }
+        step_headless(&mut gallery, id, &mut ui, SCREEN)?;
+        let resized = ui
+            .tree
+            .bounds(name)
+            .ok_or("missing resized header bounds")?
+            .width;
+        assert!(
+            (resized - width - 24.0).abs() < 0.01,
+            "{width} -> {resized}"
+        );
+        assert_eq!(sort_direction(&ui), Some(SortDirection::Descending));
+
         let next = verification::by_label(&ui, "Next")?;
         let _ = ui.tree.scroll_into_view(ui.root, next);
         click_node(&mut gallery, id, &mut ui, next, SCREEN)?;

@@ -42,12 +42,39 @@ struct ModalInputLock {
 }
 
 impl ModalInputLock {
-    fn blocks_window(self, window: HostWindowId, popup_owner: Option<HostWindowId>) -> bool {
-        self.window != window && popup_owner != Some(self.window)
+    fn blocks_window(
+        self,
+        mut window: HostWindowId,
+        popup_owner: impl Fn(HostWindowId) -> Option<(HostWindowId, SurfaceId)>,
+    ) -> bool {
+        while window != self.window {
+            let Some((owner, owner_surface)) = popup_owner(window) else {
+                return true;
+            };
+            if owner == self.window {
+                return self.blocks_pane(owner, Some(owner_surface));
+            }
+            // A native popup is allocated after its owner.
+            if owner >= window {
+                return true;
+            }
+            window = owner;
+        }
+        false
     }
 
     fn blocks_pane(self, window: HostWindowId, target: Option<SurfaceId>) -> bool {
         self.window == window && self.pane.is_some_and(|pane| Some(pane) != target)
+    }
+
+    fn blocks_target(
+        self,
+        host: &HostSession,
+        window: HostWindowId,
+        target: Option<SurfaceId>,
+    ) -> bool {
+        self.blocks_pane(window, target.or_else(|| host.windows.get(&window)?.active))
+            || self.blocks_window(window, |window| host.live_popup_owner(window))
     }
 }
 
@@ -104,25 +131,18 @@ impl HostSession {
     }
 
     fn modal_blocks_window(&mut self, id: HostWindowId) -> bool {
-        self.modal_input_lock().is_some_and(|lock| {
-            lock.blocks_window(
-                id,
-                self.windows
-                    .get(&id)
-                    .and_then(|window| window.popup_owner()),
-            )
-        })
+        self.modal_input_lock()
+            .is_some_and(|lock| lock.blocks_window(id, |window| self.live_popup_owner(window)))
     }
 
     fn modal_blocks_target(&mut self, id: HostWindowId, surface: Option<SurfaceId>) -> bool {
-        self.modal_input_lock().is_some_and(|lock| {
-            let window = self.windows.get(&id);
-            lock.blocks_window(id, window.and_then(|window| window.popup_owner()))
-                || lock.blocks_pane(
-                    id,
-                    surface.or_else(|| window.and_then(|window| window.active)),
-                )
-        })
+        self.modal_input_lock()
+            .is_some_and(|lock| lock.blocks_target(self, id, surface))
+    }
+
+    fn live_popup_owner(&self, id: HostWindowId) -> Option<(HostWindowId, SurfaceId)> {
+        let window = self.windows.get(&id).filter(|window| !window.retiring)?;
+        window.popup.as_ref().map(|popup| popup.ownership())
     }
 }
 
@@ -797,19 +817,43 @@ mod workspace_tests {
     #[test]
     fn modal_input_allows_only_the_owner_pane_and_owned_native_popups() {
         let owner = HostWindowId::PRIMARY;
-        let sibling = HostWindowId(2);
-        let popup = HostWindowId(3);
+        let background = HostWindowId(2);
+        let parent = HostWindowId(3);
+        let child = HostWindowId(4);
+        let sibling_popup = HostWindowId(5);
+        let sibling_child = HostWindowId(6);
+        let unrelated_popup = HostWindowId(7);
+        let retired_parent = HostWindowId(8);
+        let orphan = HostWindowId(9);
         let pane = SurfaceId(7);
+        let other_pane = SurfaceId(8);
         let lock = ModalInputLock {
             window: owner,
             pane: Some(pane),
         };
-        assert!(lock.blocks_window(sibling, None));
-        assert!(lock.blocks_window(popup, Some(sibling)));
-        assert!(!lock.blocks_window(popup, Some(owner)));
-        assert!(!lock.blocks_window(owner, None));
-        assert!(!lock.blocks_pane(popup, Some(SurfaceId(8))));
-        assert!(lock.blocks_pane(owner, Some(SurfaceId(8))));
+        let popups = |id| match id {
+            id if id == parent => Some((owner, pane)),
+            id if id == child => Some((parent, SurfaceId(9))),
+            id if id == sibling_popup => Some((owner, other_pane)),
+            id if id == sibling_child => Some((sibling_popup, SurfaceId(10))),
+            id if id == unrelated_popup => Some((background, SurfaceId(11))),
+            id if id == orphan => Some((retired_parent, SurfaceId(12))),
+            _ => None,
+        };
+        for id in [owner, parent, child] {
+            assert!(!lock.blocks_window(id, popups));
+        }
+        for id in [
+            background,
+            sibling_popup,
+            sibling_child,
+            unrelated_popup,
+            orphan,
+        ] {
+            assert!(lock.blocks_window(id, popups));
+        }
+        assert!(!lock.blocks_pane(child, Some(other_pane)));
+        assert!(lock.blocks_pane(owner, Some(other_pane)));
         assert!(lock.blocks_pane(owner, None));
         assert!(!lock.blocks_pane(owner, Some(pane)));
     }

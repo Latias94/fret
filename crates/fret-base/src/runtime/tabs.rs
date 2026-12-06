@@ -30,6 +30,7 @@ impl BaseRuntime {
             repeat: false,
         } = input.event
             && !input.composing
+            && !input.tree.input_keymap_claimed()
             && stroke.primary_letter_for(input.tree.shortcut_platform(), b'w')
             && let Some(focus) = input.target
             && input.tree.focused_for_seat(seat) == Some(focus)

@@ -135,6 +135,25 @@ impl AssetBrowser {
         self.grid.select_item(key, modifiers);
     }
 
+    pub fn replace_selection(&mut self, keys: &[UiValue]) {
+        self.grid.clear_selection();
+        let add = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        for key in keys.iter().filter_map(UiValue::as_str) {
+            if !self.grid.selected().contains(key) {
+                self.grid.select_item(key, add);
+            }
+        }
+    }
+
+    pub fn selection_value(&self) -> UiValue {
+        let mut keys: Vec<_> = self.grid.selected().iter().map(RowKey::as_str).collect();
+        keys.sort_unstable();
+        UiValue::List(keys.into_iter().map(UiValue::from).collect())
+    }
+
     pub fn sync(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<()> {
         let Some(bounds) = tree.scroll_viewport_rect(self.view) else {
             return Ok(());
@@ -215,17 +234,7 @@ impl AssetBrowser {
                 Some(UiValue::Object(Arc::new(props)))
             })
             .collect();
-        let selection: Vec<UiValue> = self
-            .grid
-            .selected()
-            .iter()
-            .map(|key| UiValue::from(key.as_str()))
-            .collect();
-        set_value(
-            store,
-            "editor.grid_selection",
-            UiValue::List(selection.into()),
-        );
+        set_value(store, "editor.grid_selection", self.selection_value());
         set_value(store, "editor.grid_tiles", UiValue::List(tiles));
         Ok(())
     }

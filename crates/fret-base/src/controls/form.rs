@@ -191,6 +191,12 @@ struct FieldTarget {
 }
 
 impl FieldTarget {
+    fn is_disabled(self, tree: &UiTree) -> bool {
+        // Use interaction state so the Field's own ARIA projection cannot keep it disabled.
+        std::iter::successors(Some(self.owner), |&node| tree.parent(node))
+            .any(|node| tree.pseudo_state(node).contains(P::DISABLED))
+    }
+
     fn binding(self) -> (Option<NodeId>, Option<FieldControl>) {
         (
             self.editor
@@ -921,15 +927,18 @@ impl BaseRuntime {
             tree: &UiTree,
             node: NodeId,
             fallback: bool,
+            select: &mut impl FnMut(FieldTarget) -> Option<FieldTarget>,
         ) -> Option<FieldTarget> {
             if tree.layers().contains(node) {
                 return None;
             }
-            direct_target(runtime, tree, node, fallback).or_else(|| {
-                tree.children(node)
-                    .iter()
-                    .find_map(|&child| nested_target(runtime, tree, child, fallback))
-            })
+            direct_target(runtime, tree, node, fallback)
+                .and_then(&mut *select)
+                .or_else(|| {
+                    tree.children(node)
+                        .iter()
+                        .find_map(|&child| nested_target(runtime, tree, child, fallback, select))
+                })
         }
 
         let input = primary_part(tree, field, INPUT)?;
@@ -942,9 +951,23 @@ impl BaseRuntime {
             }))
         };
         let target = |fallback| {
+            let mut disabled = None;
+            let mut select = |target: FieldTarget| {
+                if target.is_disabled(tree) {
+                    disabled.get_or_insert(target);
+                    None
+                } else {
+                    Some(target)
+                }
+            };
             candidates()
-                .find_map(|node| direct_target(self, tree, node, fallback))
-                .or_else(|| candidates().find_map(|node| nested_target(self, tree, node, fallback)))
+                .filter_map(|node| direct_target(self, tree, node, fallback))
+                .find_map(&mut select)
+                .or_else(|| {
+                    candidates()
+                        .find_map(|node| nested_target(self, tree, node, fallback, &mut select))
+                })
+                .or(disabled)
         };
         target(false).or_else(|| target(true))
     }
@@ -1014,8 +1037,10 @@ impl BaseRuntime {
         let editor = target.and_then(|target| target.editor).unwrap_or(root);
         let error_part = control.part(ERROR);
         let label_part = control.part(LABEL);
-        let focus_owner = target.map_or(root, |target| target.owner);
-        let disabled = tree.pseudo_state(focus_owner).contains(P::DISABLED);
+        let disabled = target.map_or_else(
+            || tree.pseudo_state(root).contains(P::DISABLED),
+            |target| target.is_disabled(tree),
+        );
         let managed = self.text_field_input(id).map(|_| control);
         let (value, issue, nested_edit) = Self::observe_field(tree, editor, managed.or(nested));
         let Behavior::Form(behavior) = &mut self.controls[id].behavior else {
@@ -1260,7 +1285,7 @@ impl BaseRuntime {
             .copied()
             .filter(|&id| {
                 self.field_target(tree, &self.controls[id])
-                    .is_some_and(|target| !tree.pseudo_state(target.owner).contains(P::DISABLED))
+                    .is_some_and(|target| !target.is_disabled(tree))
             })
             .collect();
         let edits: SmallVec<[_; 4]> = self

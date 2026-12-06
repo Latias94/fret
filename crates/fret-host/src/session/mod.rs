@@ -211,6 +211,7 @@ impl HostedSurface {
         #[must_use]
         pub fn accessibility_action(&mut self, surface: SurfaceId, app: &mut impl HostApp,
             bridge: &Accessibility, request: accesskit::ActionRequest) -> bool = {
+            let set_value = request.action == accesskit::Action::SetValue;
             let editor = matches!((request.action, request.data.as_ref()), (
                 accesskit::Action::SetValue | accesskit::Action::ReplaceSelectedText,
                 Some(accesskit::ActionData::Value(_)),
@@ -220,7 +221,8 @@ impl HostedSurface {
                 .and_then(|node| Some((node, self.tree.text_edit(node)?.content_revision())));
             let notify = |ui: &mut Self, target| {
                 if let Some((node, revision)) = editor.filter(|&(node, _)| node == target) {
-                    ui.notify_text_change(node, revision, ChangeSource::Programmatic);
+                    // SetValue also commits a draft whose bytes already match the requested value.
+                    ui.notify_text_change(node, (!set_value).then_some(revision), ChangeSource::Programmatic);
                 }
             };
             match bridge.action(&mut self.tree, request) {
@@ -241,11 +243,11 @@ impl HostedSurface {
         };
     }
 
-    fn notify_text_change(&mut self, editor: NodeId, revision: u64, source: ChangeSource) {
+    fn notify_text_change(&mut self, editor: NodeId, revision: Option<u64>, source: ChangeSource) {
         if self
             .tree
             .text_edit(editor)
-            .is_some_and(|edit| edit.content_revision() != revision)
+            .is_some_and(|edit| revision.is_none_or(|revision| edit.content_revision() != revision))
         {
             self.controls.notify_text_edited(
                 &mut self.tree,

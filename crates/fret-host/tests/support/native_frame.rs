@@ -992,7 +992,7 @@ mod live {
     use fret_core::{ActionId, UiAction, UiScalePolicy, behaviors::KeepLifecycle};
     use winit::application::ApplicationHandler;
     use winit::dpi::PhysicalPosition;
-    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+    use winit::event::{DeviceId, ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 
     const PRIMARY: HostWindowId = HostWindowId::PRIMARY;
@@ -1013,8 +1013,11 @@ mod live {
             fn resumed(&mut self, events: &ActiveEventLoop) {
                 let Some(proxy) = self.0.take() else { return };
                 dropped_dock_frame_keeps_pointer_and_accessibility_routes(events, &proxy);
+                modal_sibling_retires_captured_touch_before_deferred_blur(events, &proxy);
                 Driver::<()>::native_dock_escape(events, &proxy);
+                Driver::<()>::native_drag_across_panes(events, &proxy);
                 Driver::<()>::native_close_approval(events, &proxy);
+                Driver::<()>::native_modal_blocks_background_close(events, &proxy);
                 Driver::<()>::native_dock_ime(events, &proxy);
                 Driver::<()>::native_popup_retry(events, &proxy);
                 events.exit();
@@ -1166,6 +1169,7 @@ mod live {
     struct App {
         clicks: Vec<SurfaceId>,
         presses: Vec<(SurfaceId, [f32; 2])>,
+        input: Vec<(SurfaceId, InputEvent)>,
         presentations: usize,
     }
 
@@ -1179,6 +1183,7 @@ mod live {
             if let InputEvent::PointerDown { point, .. } = *event {
                 self.presses.push((surface, point));
             }
+            self.input.push((surface, event.clone()));
             false
         }
 
@@ -1209,6 +1214,96 @@ mod live {
         );
         tree.set_click_action(root, Some(CLICK));
         HostedSurface::new(tree, Default::default(), Default::default(), root)
+    }
+
+    fn modal_sibling_retires_captured_touch_before_deferred_blur(
+        events: &ActiveEventLoop,
+        proxy: &EventLoopProxy<HostEvent>,
+    ) {
+        use fret_core::behaviors::{Layer, LayerKind};
+
+        let mut session = Driver::<App>::native_test_session(button());
+        assert!(session.add_tab(SIBLING, button(), KeepLifecycle::Keep));
+        let layout = DockspaceNode::equal_split(
+            DockspaceAxis::Horizontal,
+            [SURFACE, SIBLING].map(|surface| DockspaceNode::pane(ItemId::new(surface.0))),
+        )
+        .unwrap();
+        session
+            .set_dockspace(DockspaceLayout::single(layout).unwrap())
+            .unwrap();
+        let mut driver = Driver::open_native_test_window(session, App::default(), events, proxy);
+        driver.native_test_event(events, PRIMARY, WindowEvent::RedrawRequested);
+        driver.native_test_event(events, PRIMARY, WindowEvent::Focused(true));
+
+        let pane_point = |surface| {
+            let pane = driver
+                .session
+                .dock
+                .as_ref()
+                .unwrap()
+                .placement(surface)
+                .unwrap();
+            let [x, y] = driver.session.windows[&PRIMARY]
+                .input_mapping()
+                .physical_point([pane.layout_bounds.x + 20.0, pane.layout_bounds.y + 20.0]);
+            PhysicalPosition::new(f64::from(x), f64::from(y))
+        };
+        let [origin, sibling] = [SURFACE, SIBLING].map(pane_point);
+        let touch = |phase, location| {
+            WindowEvent::Touch(Touch {
+                device_id: DeviceId::dummy(),
+                phase,
+                location,
+                force: None,
+                id: 7,
+            })
+        };
+        let pointer = PointerId::Touch(7);
+        driver.native_test_event(events, PRIMARY, touch(TouchPhase::Started, origin));
+        let ui = &driver.session.surfaces[&SURFACE].0;
+        assert_eq!(ui.active_touches, [pointer]);
+        assert!(ui.tree.pointer_capture(pointer).is_some());
+        assert!(ui.tree.window_has_focus(ui.root));
+
+        driver.change_dock_focus(events, Some(SIBLING));
+        let ui = &driver.session.surfaces[&SURFACE].0;
+        assert!(
+            ui.tree.window_has_focus(ui.root),
+            "blur should wait for touch end"
+        );
+        let ui = &mut driver.session.surfaces.get_mut(&SIBLING).unwrap().0;
+        let panel = ui.tree.spawn(NodeKind::Box, NodeStyle::default());
+        ui.tree
+            .open_layer(ui.root, Layer::new(panel, LayerKind::Modal))
+            .unwrap();
+
+        driver.app.input.clear();
+        driver.native_test_event(events, PRIMARY, touch(TouchPhase::Ended, sibling));
+        assert!(matches!(driver.app.input.as_slice(), [
+            (SURFACE, InputEvent::PointerCancel { id }),
+            (SURFACE, InputEvent::WindowFocus(false)),
+        ] if *id == pointer));
+        let ui = &driver.session.surfaces[&SURFACE].0;
+        assert!(ui.active_touches.is_empty());
+        assert!(ui.tree.pointer_capture(pointer).is_none());
+        assert!(!ui.tree.window_has_focus(ui.root));
+        assert!(
+            driver.session.surfaces[&SIBLING]
+                .0
+                .active_touches
+                .is_empty()
+        );
+        assert!(
+            !driver
+                .session
+                .dock
+                .as_ref()
+                .unwrap()
+                .captures
+                .contains_key(&pointer)
+        );
+        assert!(driver.app.clicks.is_empty());
     }
 
     fn access_event(

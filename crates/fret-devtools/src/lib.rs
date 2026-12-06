@@ -16,11 +16,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use fret_base::BaseRuntime;
+use fret_base::{BaseRuntime, ControlInputSnapshot};
 use fret_canvas::{Painter2D, Stroke};
 use fret_core::{
-    InputEvent, KeyCode, NodeId, PointerButton, PointerId, PseudoState, SurfaceOrigin, TreeError,
-    TreeId, UiAction, UiTree,
+    InputEvent, InputResponse, KeyCode, NodeId, PointerButton, PointerId, PseudoState,
+    SurfaceOrigin, TreeError, TreeId, UiAction, UiTree,
 };
 use fret_data::{
     BlueprintError, DataStore, GuardedRowAction, UiValue, VirtualRowPoolError,
@@ -390,6 +390,46 @@ impl DevTools {
             }
             _ => false,
         })
+    }
+
+    /// Captures controller state just before dispatching input to the inspected tree.
+    pub fn capture_input(&self, tree: &UiTree, event: &InputEvent) -> Option<ControlInputSnapshot> {
+        let session = self
+            .session
+            .as_ref()
+            .filter(|session| session.tree == tree.id())?;
+        Some(session.panel.controls.capture_input(tree, event))
+    }
+
+    /// Routes the panel's Base controls after the host dispatches the event once to Core.
+    pub fn route_input(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        event: &InputEvent,
+        snapshot: ControlInputSnapshot,
+        response: &mut InputResponse,
+    ) -> Result<(), DevToolsError> {
+        let Some(session) = &mut self.session else {
+            return Ok(());
+        };
+        session.check_owner(tree, store)?;
+        session.panel.controls.route_host_input(
+            tree,
+            store,
+            session.surface,
+            event,
+            snapshot,
+            response,
+        );
+        if let Some(view) = store
+            .get(session.panel.ports.view)
+            .and_then(UiValue::as_str)
+            .and_then(DevToolsView::named)
+        {
+            session.set_view(tree, store, view);
+        }
+        Ok(())
     }
 
     pub fn selected(&self) -> Option<NodeId> {

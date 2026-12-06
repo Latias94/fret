@@ -1029,8 +1029,7 @@ template Main {
 
 #[test]
 fn required_field_searches_every_input_wrapper_before_submitting() {
-    let mut ui = Ui::new(
-        r#"
+    let source = r#"
 @fret(1)
 action save() = "save"
 template Main {
@@ -1038,7 +1037,7 @@ template Main {
         flex-direction: "column"
         on submit => emit save()
         field &field { key: "field"; required: true
-            box @part(input) { text("Title") }
+            box @part(input) { FIRST_INPUT }
             box @part(input) {
                 text_input &editor { key: "editor"; width: 100px; height: 28px }
             }
@@ -1046,14 +1045,20 @@ template Main {
         button &save @part(trigger) { key: "save"; width: 100px; height: 28px }
     }
 }
-"#,
-    );
-    assert!(!ui.click_submit());
-    assert_eq!(ui.tree.focused(), Some(ui.node("editor")));
-    assert_eq!(
-        ui.tree.state_attr(ui.node("field"), "data-error-code"),
-        Some("valueMissing")
-    );
+"#;
+    for first in [
+        r#"text("Title")"#,
+        r#"text_input { value: "Disabled"; disabled: true; height: 28px }"#,
+        r#"box { disabled: true; text_input { value: "Disabled"; height: 28px } }"#,
+    ] {
+        let mut ui = Ui::new(&source.replace("FIRST_INPUT", first));
+        assert!(!ui.click_submit());
+        assert_eq!(ui.tree.focused(), Some(ui.node("editor")));
+        assert_eq!(
+            ui.tree.state_attr(ui.node("field"), "data-error-code"),
+            Some("valueMissing")
+        );
+    }
 }
 
 #[test]

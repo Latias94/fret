@@ -107,8 +107,8 @@ pub(super) struct PopupWindow {
 }
 
 impl PopupWindow {
-    pub(super) fn owner(&self) -> HostWindowId {
-        self.request.owner
+    pub(super) fn ownership(&self) -> (HostWindowId, SurfaceId) {
+        (self.request.owner, self.owner_surface)
     }
 }
 

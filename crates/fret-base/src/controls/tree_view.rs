@@ -1080,6 +1080,7 @@ impl TreeView {
         })
     }
 
+    /// Returns the encoded address accepted by the string-addressed row APIs.
     pub fn row_key(&self, part: NodeId) -> Option<&TextRowKey> {
         Some(&self.model.get(self.row_typed_key(part)?)?.row.key)
     }
@@ -2200,7 +2201,7 @@ impl BaseRuntime {
         Ok(changed)
     }
 
-    /// Focuses the tree container and requests a reveal of an eligible logical row.
+    /// Focuses the tree container and reveals a row addressed by [`TreeView::row_key`].
     /// The row becomes the active descendant after binding and layout. Report focus
     /// changes that bypass input routing with [`Self::note_tree_focus_ownership_changed`].
     pub fn focus_tree_item(
@@ -2211,9 +2212,11 @@ impl BaseRuntime {
         key: &str,
         seat: SeatId,
     ) -> bool {
-        self.focus_tree_item_by_key(tree, surface, id, &RowKey::from(key), seat)
+        RowKey::from_focus_key(key)
+            .is_some_and(|key| self.focus_tree_item_by_key(tree, surface, id, &key, seat))
     }
 
+    /// Focuses and reveals a row by its literal, typed key.
     pub fn focus_tree_item_by_key(
         &mut self,
         tree: &mut UiTree,
@@ -2300,7 +2303,7 @@ impl BaseRuntime {
         }
     }
 
-    /// Enters the same inline editor as F2, for a row addressed by a host command.
+    /// Enters the F2 inline editor for a row addressed by [`TreeView::row_key`].
     pub fn rename_tree_row(
         &mut self,
         tree: &mut UiTree,
@@ -2310,9 +2313,11 @@ impl BaseRuntime {
         key: &str,
         seat: SeatId,
     ) -> bool {
-        self.rename_tree_row_by_key(tree, store, surface, id, &RowKey::from(key), seat)
+        RowKey::from_focus_key(key)
+            .is_some_and(|key| self.rename_tree_row_by_key(tree, store, surface, id, &key, seat))
     }
 
+    /// Enters the F2 inline editor for a row by its literal, typed key.
     pub fn rename_tree_row_by_key(
         &mut self,
         tree: &mut UiTree,

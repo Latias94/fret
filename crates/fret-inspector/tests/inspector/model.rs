@@ -171,6 +171,7 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
             &store,
             &mount,
             request,
+            None,
             &mut ReflectedSink(&mut entries),
         );
         assert!(matches!(result, InspectorAction::Applied(_)), "{result:?}");
@@ -194,6 +195,7 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
             &store,
             &mount,
             &requests[0],
+            None,
             &mut ReflectedSink(&mut entries),
         ),
         InspectorAction::Handled,
@@ -208,6 +210,7 @@ fn native_channel_loops_and_requests_use_live_model_and_latest_accepted_value() 
         &store,
         &mount,
         &requests[0],
+        None,
         &mut ReflectedSink(&mut entries),
     );
     assert!(!matches!(result, InspectorAction::Applied(_)));

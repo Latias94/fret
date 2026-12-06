@@ -902,7 +902,7 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
             assert_eq!(mode, Some(&EditMode::Absolute(UiValue::F64(12.0))));
             0.0
         };
-        let result = parts.handle_action_with_mode(
+        let result = parts.handle_action(
             &mut controller,
             &tree,
             &store,
@@ -937,6 +937,11 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
             entries.0[&target(B)].values["position"],
             UiValue::Vec3([4.0, expected[1], 9.0])
         );
+        let y = |id| match entries.0[&target(id)].values["position"] {
+            UiValue::Vec3([_, y, _]) => y,
+            ref value => panic!("expected a vector, got {value:?}"),
+        };
+        assert_eq!(y(B) - y(A), 6.0);
     }
     edit("Position/1/entry", false, &mut entries);
     assert_eq!(

@@ -1538,6 +1538,49 @@ impl<A: HostApp> Driver<A> {
         }
     }
 
+    fn retire_dock_pointer(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        source: PointerId,
+    ) -> Option<SurfaceId> {
+        let id = HostWindowId::PRIMARY;
+        let dock = self.session.dock.as_mut()?;
+        if let Some(window) = self.session.windows.get_mut(&id) {
+            window.touches.forget(source);
+            if source == PointerId::Mouse {
+                window.set_dock_cursor(None);
+            }
+        }
+        if source == PointerId::Mouse {
+            dock.device_release = false;
+        }
+        let pointer = dock.pointer(source);
+        dock.pointers.remove(&source);
+        dock.swallowed_release.remove(&source);
+        let hovered = dock.hovered.remove(&source);
+        let target = dock
+            .captures
+            .remove(&source)
+            .map(|capture| capture.placement.item)
+            .or(hovered)
+            .map(|item| dock.surface(item));
+        let dock_press = dock.dock_presses.remove(&source) | dock.raised_presses.remove(&source);
+        if dock_press || dock.host.has_active_manipulation(pointer) {
+            if let Err(error) = dock.host.cancel_pointer(
+                pointer,
+                DOCK_SURFACE,
+                PointerCancelReason::ExplicitPlatformCancellation,
+            ) {
+                self.app.on_error(id, &error.to_string());
+            }
+            if self.session.drag.active.is_none() {
+                event_loop.listen_device_events(DeviceEvents::WhenFocused);
+            }
+            self.request_dock_redraw();
+        }
+        target
+    }
+
     fn dock_pointer(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1552,6 +1595,29 @@ impl<A: HostApp> Driver<A> {
             .filter(|lock| lock.window == id)
             .and_then(|lock| lock.pane);
         let dock = self.session.dock.as_mut()?;
+        if matches!(
+            event,
+            InputEvent::PointerUp {
+                button: PointerButton::Primary,
+                ..
+            }
+        ) && let Some(modal_pane) = pane_lock
+            && let Some(capture) = dock.captures.get(&source)
+        {
+            let surface = dock.surface(capture.placement.item);
+            if surface != modal_pane {
+                self.dispatch_to(
+                    event_loop,
+                    id,
+                    Some(surface),
+                    InputEvent::PointerCancel { id: source }.into(),
+                    false,
+                );
+                self.retire_dock_pointer(event_loop, source);
+                self.finish_dock_touch(event_loop, id, surface, source);
+                return None;
+            }
+        }
         let (phase, point) = match *event {
             InputEvent::PointerMove { point, delta, .. } => (Mouse::Move(delta), point),
             InputEvent::PointerDown { point, button, .. } => (Mouse::Down(button), point),
@@ -1583,33 +1649,9 @@ impl<A: HostApp> Driver<A> {
             } => (Mouse::Rotate(delta, phase), position),
             InputEvent::DoubleTap { position, .. } => (Mouse::DoubleTap, position),
             InputEvent::PointerCancel { .. } => {
-                if source == PointerId::Mouse
-                    && let Some(window) = self.session.windows.get_mut(&id)
-                {
-                    window.set_dock_cursor(None);
-                }
-                let pointer = dock.pointer(source);
-                dock.pointers.remove(&source);
-                dock.swallowed_release.remove(&source);
-                let hovered = dock.hovered.remove(&source);
-                let capture = dock.captures.remove(&source);
-                let target = capture
-                    .map(|capture| capture.placement.item)
-                    .or(hovered)
-                    .map(|item| (dock.surface(item), event.clone()));
-                let dock_press =
-                    dock.dock_presses.remove(&source) | dock.raised_presses.remove(&source);
-                if dock_press || dock.host.has_active_manipulation(pointer) {
-                    if let Err(error) = dock.host.cancel_pointer(
-                        pointer,
-                        DOCK_SURFACE,
-                        PointerCancelReason::ExplicitPlatformCancellation,
-                    ) {
-                        self.app.on_error(id, &error.to_string());
-                    }
-                    self.request_dock_redraw();
-                }
-                return target;
+                return self
+                    .retire_dock_pointer(event_loop, source)
+                    .map(|surface| (surface, event.clone()));
             }
             InputEvent::PointerLeave { .. } => {
                 if source == PointerId::Mouse
@@ -2116,13 +2158,25 @@ impl<A: HostApp> Driver<A> {
         surface: SurfaceId,
         sample: InputSample,
     ) -> InputResponse {
-        let end_touch = matches!(sample.event.pointer_id(), Some(PointerId::Touch(_)))
-            && matches!(
-                sample.event,
-                InputEvent::PointerUp { .. } | InputEvent::PointerCancel { .. }
-            );
+        let ended = match sample.event {
+            InputEvent::PointerUp { id, .. } | InputEvent::PointerCancel { id } => Some(id),
+            _ => None,
+        };
         let response = self.dispatch_to(event_loop, id, Some(surface), sample, false);
-        if end_touch
+        if let Some(pointer) = ended {
+            self.finish_dock_touch(event_loop, id, surface, pointer);
+        }
+        response
+    }
+
+    fn finish_dock_touch(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        surface: SurfaceId,
+        pointer: PointerId,
+    ) {
+        if matches!(pointer, PointerId::Touch(_))
             && id == HostWindowId::PRIMARY
             && self.session.dock.is_some()
             && self
@@ -2142,7 +2196,6 @@ impl<A: HostApp> Driver<A> {
                 false,
             );
         }
-        response
     }
 
     fn dispatch_to(
@@ -2287,28 +2340,12 @@ impl<A: HostApp> Driver<A> {
         {
             ui.apply_primary_paste(editor, &text);
         }
-        if target.is_some() && window.active != Some(surface) {
-            let mut response = response;
-            let commands = drain_actions(
-                &mut self.app,
-                &mut host.clipboard,
-                (id, surface),
-                ui,
-                Some(&event),
-                &mut response,
-                &mut host.text,
-            );
-            let cursor_changed = window.set_ui_cursor(ui.cursor_with_app(surface, &self.app));
-            if redraw_after_input(&ui.tree, cursor_changed) {
-                window.window.request_redraw();
-            }
-            self.commands(event_loop, commands);
-            return response;
-        }
-        if let Some(drag) = ui
+        let drag = ui
             .tree
             .drag_session()
-            .filter(|drag| drag.pointer() == PointerId::Mouse)
+            .filter(|drag| drag.pointer() == PointerId::Mouse);
+        if let Some(drag) = drag
+            && window.active == Some(surface)
         {
             let transferable = drag.payload().kind != fret_core::input::DragKindId::DOCK;
             if self
@@ -2323,11 +2360,50 @@ impl<A: HostApp> Driver<A> {
                 .is_none()
             {
                 event_loop.listen_device_events(DeviceEvents::Always);
+                if transferable && id == HostWindowId::PRIMARY && self.session.dock.is_some() {
+                    // The drag owns the press and follows fresh hits across panes.
+                    self.retire_dock_pointer(event_loop, PointerId::Mouse);
+                }
             }
-        } else if self.session.drag.attached_to(id) {
+        } else if drag.is_none() && self.session.drag.attached_at(id, surface) {
             self.session.clear_drag(event_loop, Some(id));
         }
-        self.actions(event_loop, id, Some(&event), response)
+        self.actions_for_surface(event_loop, id, surface, Some(&event), response)
+    }
+
+    pub(super) fn actions_for_surface(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: HostWindowId,
+        surface: SurfaceId,
+        event: Option<&InputEvent>,
+        mut response: InputResponse,
+    ) -> InputResponse {
+        let host = &mut self.session;
+        let Some(window) = live_window(&mut host.windows, id) else {
+            return InputResponse::default();
+        };
+        if window.active == Some(surface) {
+            return self.actions(event_loop, id, event, response);
+        }
+        let Some((ui, _)) = host.surfaces.get_mut(&surface) else {
+            return InputResponse::default();
+        };
+        let commands = drain_actions(
+            &mut self.app,
+            &mut host.clipboard,
+            (id, surface),
+            ui,
+            event,
+            &mut response,
+            &mut host.text,
+        );
+        let cursor_changed = window.set_ui_cursor(ui.cursor_with_app(surface, &self.app));
+        if redraw_after_input(&ui.tree, cursor_changed) {
+            window.window.request_redraw();
+        }
+        self.commands(event_loop, commands);
+        response
     }
 
     pub(super) fn sync_window_input(&mut self, event_loop: &ActiveEventLoop, id: HostWindowId) {
@@ -2387,9 +2463,6 @@ impl<A: HostApp> Driver<A> {
             dock.file_target = None;
         }
         for pointer in pointers {
-            if let Some(window) = self.session.windows.get_mut(&id) {
-                window.touches.forget(pointer);
-            }
             self.dispatch(event_loop, id, InputEvent::PointerCancel { id: pointer });
         }
         if file_leave {
@@ -2605,19 +2678,10 @@ impl<A: HostApp> Driver<A> {
 
     fn dock_file_hit(&mut self, point: [f32; 2]) -> Option<(SurfaceId, [f32; 2])> {
         let id = HostWindowId::PRIMARY;
-        let dock = self.session.dock.as_ref()?;
-        let frame = dock.presented.as_ref()?;
-        if !frame.mapping.contains_logical_point(point) || self.session.windows[&id].occluded {
+        if self.session.windows.get(&id)?.occluded {
             return None;
         }
-        let position = LogicalPoint::new(f64::from(point[0]), f64::from(point[1])).ok()?;
-        let (pane, local) = pane_hit(
-            dock.host.session(),
-            &frame.panes,
-            position,
-            PointerDeviceKind::Mouse,
-        )?;
-        let surface = dock.surface(pane.item);
+        let (surface, local) = self.session.dock.as_ref()?.mouse_pane_hit(point)?;
         if self.session.modal_blocks_target(id, Some(surface)) {
             return None;
         }
@@ -2788,6 +2852,9 @@ impl<A: HostApp> Driver<A> {
         ));
         if self.session.mouse_motion.precedes_window_event(id, &event) || retracts {
             self.flush_mouse_motion(event_loop);
+        }
+        if matches!(event, WindowEvent::CloseRequested) && self.session.modal_blocks_window(id) {
+            return;
         }
         let Some(window) = live_window(&mut self.session.windows, id) else {
             return;

@@ -242,7 +242,7 @@ pub(crate) struct Menus {
     detached: bool,
     layer: Option<NodeId>,
     completion: Option<(EditKey, MenuClose)>,
-    delegated_tab: Option<DelegatedMenuTab>,
+    delegated_tab: Option<Box<DelegatedMenuTab>>,
     presentation: u64,
     closing: bool,
     opening: Option<MenuOpening>,
@@ -672,14 +672,12 @@ impl BaseRuntime {
             };
             menu.delegated_tab.take().and_then(|pending| {
                 let panel = menu.layer.filter(|panel| Some(*panel) == content)?;
-                let surface = tree.layer_surface(panel)?;
-                let revision = tree.focus_revision_for_seat(pending.seat);
                 (accepted_close
                     && menu.open.presented
+                    && tree.layer_surface(panel) == Some(pending.close.surface)
                     && tree.layer_open_generation(panel) == Some(pending.generation)
-                    && !tree.pseudo_state(panel).contains(P::EXITING)
-                    && revision == pending.tab.focus_revision)
-                    .then_some((surface, pending))
+                    && !tree.pseudo_state(panel).contains(P::EXITING))
+                .then_some(pending.close)
             })
         } else {
             None
@@ -924,14 +922,8 @@ impl BaseRuntime {
         {
             self.capture_menu_panel(tree, owner, id, content, surface, &held);
         }
-        if let Some((surface, pending)) = delegated_tab {
-            self.continue_menu_tab(
-                tree,
-                surface,
-                pending.seat,
-                pending.tab,
-                pending.tab.focus_revision,
-            );
+        if let Some(close) = delegated_tab {
+            self.delegated_menu_closes.push(MenuSwitch(close));
         }
         if let Some(projector) = &self.projector {
             let control = &self.controls[id];
@@ -1035,6 +1027,7 @@ impl BaseRuntime {
             self.retire_menu_children(tree, id);
             if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
                 menu.closing = false;
+                menu.delegated_tab = None;
                 menu.pending_open = None;
                 menu.opening = None;
                 menu.hover = None;
@@ -1563,33 +1556,49 @@ impl BaseRuntime {
                     .map(|parent| (parent.id, parent.presentation)),
             });
         }
-        if let Some(MenuAfter::Tab(tab)) = close.after {
+        if matches!(close.after, Some(MenuAfter::Tab(_))) {
             let delegated: SmallVec<[_; 4]> = close
                 .steps
                 .iter()
-                .filter(|step| {
+                .enumerate()
+                .filter(|(_, step)| {
                     let control = &self.controls[step.id];
                     ControlledOverlay::can_delegate(control, store, tree, step.root)
                 })
-                .map(|step| step.root)
+                .map(|(index, step)| (index, *step))
                 .collect();
-            if !delegated.is_empty() {
-                for root in delegated {
-                    if ControlledOverlay::delegate(tree, root, close.seat, close.source, None)
-                        && root == branch_root
-                        && let Some(generation) = tree.layer_open_generation(root)
-                        && let Behavior::Menus(menu) = &mut self.controls[id].behavior
-                    {
-                        menu.delegated_tab = Some(DelegatedMenuTab {
-                            seat: close.seat,
-                            generation,
-                            tab,
-                        });
-                    }
+            if let Some(&(outermost, step)) = delegated.last() {
+                let mut accepted_request = false;
+                for (index, step) in delegated {
+                    let sent = ControlledOverlay::delegate(
+                        tree,
+                        step.root,
+                        close.seat,
+                        close.source,
+                        None,
+                    );
+                    accepted_request |= index == outermost && sent;
+                }
+                if accepted_request
+                    && let Some(generation) = tree.layer_open_generation(step.root)
+                    && let Behavior::Menus(menu) = &mut self.controls[step.id].behavior
+                {
+                    // Retiring this layer also retires its descendants. Resume with its ancestors.
+                    close.steps.drain(..=outermost);
+                    menu.delegated_tab = Some(Box::new(DelegatedMenuTab { generation, close }));
                 }
                 return None;
             }
         }
+        self.start_menu_close(tree, store, close)
+    }
+
+    fn start_menu_close(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        close: MenuClose,
+    ) -> Option<EditKey> {
         for step in &close.steps {
             if let Behavior::Menus(menu) = &mut self.controls[step.id].behavior {
                 menu.closing = true;
@@ -1598,6 +1607,28 @@ impl BaseRuntime {
             }
         }
         self.continue_menu_close(tree, store, close)
+    }
+
+    pub(super) fn resume_delegated_menu_closes(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+    ) {
+        for MenuSwitch(mut close) in std::mem::take(&mut self.delegated_menu_closes) {
+            let Some(MenuAfter::Tab(tab)) = &mut close.after else {
+                continue;
+            };
+            if tree.focus_intent_revision_for_seat(close.seat) != tab.intent_revision
+                || close.steps.iter().any(|&step| {
+                    !self.same_menu_presentation(tree, close.surface, step)
+                        || matches!(&self.controls[step.id].behavior, Behavior::Menus(menu) if menu.closing)
+                })
+            {
+                continue;
+            }
+            tab.focus_revision = tree.focus_revision_for_seat(close.seat);
+            self.start_menu_close(tree, store, close);
+        }
     }
 
     fn same_menu_presentation(&self, tree: &UiTree, surface: NodeId, step: MenuLayer) -> bool {
@@ -4301,9 +4332,8 @@ struct MenuTab {
 
 #[derive(Debug)]
 struct DelegatedMenuTab {
-    seat: SeatId,
     generation: u64,
-    tab: MenuTab,
+    close: MenuClose,
 }
 
 impl MenuTab {

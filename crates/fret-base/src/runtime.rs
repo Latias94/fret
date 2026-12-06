@@ -238,6 +238,7 @@ pub struct BaseRuntime {
     radial_aims: FxHashMap<(NodeId, SeatId), SmallVec<[ControlId; 1]>>,
     menu_bar_presses: FxHashMap<(NodeId, PointerId), menus::MenuBarPress>,
     menu_pointer_focus: Option<menus::MenuPointerFocus>,
+    delegated_menu_closes: Vec<menus::MenuSwitch>,
     range_drags: FxHashMap<PointerId, ControlId>,
     ranges: FxHashSet<ControlId>,
     pooled_trees: FxHashSet<ControlId>,
@@ -792,6 +793,7 @@ impl BaseRuntime {
         }
         self.sync_changed_tab_panels(tree, delta);
         self.sync_tree_view_themes(tree, store, mount);
+        self.resume_delegated_menu_closes(tree, store);
     }
 
     fn check_owner(&self, tree: &UiTree, store: &DataStore) -> Result<(), BlueprintError> {

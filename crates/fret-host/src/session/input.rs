@@ -705,7 +705,7 @@ impl HostedSurface {
             .map(|edit| edit.content_revision())
             && self.tree.paste_primary_selection(self.root, editor, text)
         {
-            self.notify_text_change(editor, revision, fret_core::ChangeSource::Mouse);
+            self.notify_text_change(editor, Some(revision), fret_core::ChangeSource::Mouse);
         }
     }
 
@@ -882,7 +882,12 @@ pub(super) fn surface_input_after_intercept(
     intercepted: bool,
     clipboard: impl FnOnce(Option<&str>) -> Option<String>,
 ) -> Option<InputResponse> {
-    if intercepted && !matches!(event, InputEvent::WindowFocus(_)) {
+    if intercepted
+        && !matches!(
+            event,
+            InputEvent::WindowFocus(_) | InputEvent::PointerCancel { .. }
+        )
+    {
         if let InputEvent::KeyUp { stroke } = event {
             ui.controls
                 .cancel_intercepted_key_release(&mut ui.tree, ui.root, stroke);

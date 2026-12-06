@@ -1257,33 +1257,35 @@ impl<A: HostApp> Driver<A> {
         let modal = self.session.modal_input_lock();
         let host = &mut self.session;
         let mut expired_shortcuts = Vec::new();
-        for (&id, window) in host
-            .windows
-            .iter_mut()
-            .filter(|(_, window)| !window.retiring)
-        {
-            let Some((surface, ui)) = window.active_surface(&mut host.surfaces) else {
+        for (&id, window) in &host.windows {
+            if window.retiring
+                || modal.is_some_and(|lock| lock.blocks_target(host, id, window.active))
+            {
+                continue;
+            }
+            let Some((_, ui)) = window.active_surface(&mut host.surfaces) else {
                 continue;
             };
-            if modal.is_none_or(|lock| {
-                !lock.blocks_window(id, window.popup_owner())
-                    && !lock.blocks_pane(id, Some(surface))
-            }) {
-                if ui.shortcut_deadline().is_some_and(|due| due <= now) {
-                    expired_shortcuts.push(id);
-                } else {
-                    if ui.advance_shortcut_clock(now) {
-                        window.window.request_redraw();
-                    }
-                    deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
+            if ui.shortcut_deadline().is_some_and(|due| due <= now) {
+                expired_shortcuts.push(id);
+            } else {
+                if ui.advance_shortcut_clock(now) {
+                    window.window.request_redraw();
                 }
+                deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
             }
-            if window.occluded
+        }
+        for window in host.windows.values_mut() {
+            if window.retiring
+                || window.occluded
                 || window.coordinates.pixels.contains(&0)
                 || window.window.is_minimized() == Some(true)
             {
                 continue;
             }
+            let Some((_, ui)) = window.active_surface(&mut host.surfaces) else {
+                continue;
+            };
             let (changed, caret_deadline) = window.caret_clock.tick_for_wait(ui, now);
             if changed {
                 window.window.request_redraw();

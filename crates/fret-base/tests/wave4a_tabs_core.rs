@@ -387,9 +387,7 @@ fn panel_tab_stop_tracks_descendant_focus_eligibility() {
     assert_eq!(ui.tree.focus_mode(panel), FocusMode::All);
 }
 
-#[test]
-fn primary_w_closes_the_focused_header_or_active_panel_only_when_closable() {
-    let source = r#"
+const CLOSABLE: &str = r#"
 @fret(1)
 state selected: String = "a"
 action close(RowKey) = "close"
@@ -408,11 +406,14 @@ template Main {
     }
 }
 "#;
+
+#[test]
+fn primary_w_closes_the_focused_header_or_active_panel_only_when_closable() {
     for (platform, other) in [
         (ShortcutPlatform::MacOs, ShortcutPlatform::Control),
         (ShortcutPlatform::Control, ShortcutPlatform::MacOs),
     ] {
-        let mut ui = TestUi::new(source);
+        let mut ui = TestUi::new(CLOSABLE);
         ui.tree.set_shortcut_platform(platform);
         let primary = platform.primary_modifiers();
         let close = KeyCode::Character("w".into());
@@ -451,6 +452,47 @@ template Main {
         ui.focus("inside-b");
         assert!(!ui.stroke(close, primary, false));
         assert!(ui.actions().is_empty());
+    }
+}
+
+#[test]
+fn primary_w_yields_tab_close_to_bound_shortcuts_and_chord_prefixes() {
+    use fret_core::input::{CommandDescriptor, KeyBinding, KeyChord};
+
+    for platform in [ShortcutPlatform::MacOs, ShortcutPlatform::Control] {
+        for chord_prefix in [false, true] {
+            let mut ui = TestUi::new(CLOSABLE);
+            let root = ui.mount.root();
+            ui.tree.set_shortcut_platform(platform);
+            ui.focus("a");
+            let primary = platform.primary_modifiers();
+            let first = KeyStroke::logical(KeyCode::Character("w".into()), primary);
+            let next = KeyStroke::logical(KeyCode::Character("x".into()), primary);
+            let chord = if chord_prefix {
+                KeyChord::new([first.clone().into(), next.clone().into()]).unwrap()
+            } else {
+                KeyChord::single(first.clone())
+            };
+            let command = ui.store.action_interner_mut().intern("command");
+            ui.tree
+                .commands_mut()
+                .register(CommandDescriptor::new(command, "Command"));
+            assert!(
+                ui.tree
+                    .install_keymap(root, vec![KeyBinding::new(chord, command)])
+            );
+            assert!(ui.stroke(first.key, primary, false));
+            if chord_prefix {
+                assert!(ui.tree.pending_key_chord().is_some());
+                assert!(ui.actions().is_empty());
+                assert!(ui.stroke(next.key, primary, false));
+            }
+            let actions = ui.actions();
+            assert!(
+                matches!(actions.as_slice(), [UiAction::Trigger { action, .. }] if *action == command),
+                "{platform:?}, chord prefix = {chord_prefix}, {actions:?}"
+            );
+        }
     }
 }
 

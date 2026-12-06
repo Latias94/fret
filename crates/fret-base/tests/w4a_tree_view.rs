@@ -471,17 +471,19 @@ fn signed_unsigned_and_string_rows_select_and_rename_without_aliasing() {
             .cloned()
             .map(|key| TreeRow::new_typed(key, "Old name")),
     );
-    for key in keys {
+    for (key, by_key) in keys
+        .into_iter()
+        .map(|key| (key, false))
+        .chain([(RowKey::from("\0i1"), true), (RowKey::Int(1), true)])
+    {
         let node = scene.view().row_node_by_key(&key).unwrap();
         assert_eq!(scene.view().row_typed_key(node), Some(&key));
+        let address = scene.view().row_key(node).unwrap().clone();
+        assert_eq!(scene.view().row_node(&address), Some(node));
         let path = scene.view().row_path_by_key(&key, "row_key").unwrap();
         assert_eq!(scene.store.get(path), Some(&key.to_value()));
         let surface = scene.mount.root();
-        assert!(if let Some(key) = key.as_str() {
-            scene
-                .runtime
-                .focus_tree_item(&mut scene.tree, surface, scene.id, key, SeatId::PRIMARY)
-        } else {
+        assert!(if by_key {
             scene.runtime.focus_tree_item_by_key(
                 &mut scene.tree,
                 surface,
@@ -489,27 +491,35 @@ fn signed_unsigned_and_string_rows_select_and_rename_without_aliasing() {
                 &key,
                 SeatId::PRIMARY,
             )
+        } else {
+            scene.runtime.focus_tree_item(
+                &mut scene.tree,
+                surface,
+                scene.id,
+                &address,
+                SeatId::PRIMARY,
+            )
         });
         scene.layout();
         scene.refresh();
         scene.key(KeyCode::Enter, false);
         assert_eq!(scene.selection(), [key.to_value()]);
-        assert!(if let Some(key) = key.as_str() {
-            scene.runtime.rename_tree_row(
-                &mut scene.tree,
-                &mut scene.store,
-                surface,
-                scene.id,
-                key,
-                SeatId::PRIMARY,
-            )
-        } else {
+        assert!(if by_key {
             scene.runtime.rename_tree_row_by_key(
                 &mut scene.tree,
                 &mut scene.store,
                 surface,
                 scene.id,
                 &key,
+                SeatId::PRIMARY,
+            )
+        } else {
+            scene.runtime.rename_tree_row(
+                &mut scene.tree,
+                &mut scene.store,
+                surface,
+                scene.id,
+                &address,
                 SeatId::PRIMARY,
             )
         });

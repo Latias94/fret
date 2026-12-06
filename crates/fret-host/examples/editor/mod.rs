@@ -138,6 +138,7 @@ impl Workspace {
             commands.push(HostCommand::Redraw(PREVIEW));
         }
         if let Some(event) = event {
+            self.diagnostics.route_input(ui, event, response)?;
             self.assets.input(ui, event, response)?;
             if let Some(selection) = self.hierarchy.input(ui, event, response) {
                 self.set_selection(
@@ -236,6 +237,7 @@ impl Workspace {
         {
             return Ok(());
         }
+        let edit_key = ui.controls.edit_key_for_action(&action);
         let UiAction::Trigger {
             action, payload, ..
         } = action
@@ -325,6 +327,27 @@ impl Workspace {
                 if let Some(key) = key {
                     self.assets.select(key, ui.tree.input_modifiers());
                     set_label(&mut ui.store, "editor.active_asset", key);
+                }
+            }
+            Some("editor.select_assets") => {
+                if let Some(keys) = payload.as_ref().and_then(UiValue::as_list) {
+                    self.assets.replace_selection(keys);
+                    let canonical = self.assets.selection_value();
+                    let path = ui.store.path("editor.grid_selection");
+                    let _ = ui.store.set(path, canonical.clone());
+                    if let Some(key) = edit_key
+                        && let Some(revision) = ui.store.revision(path)
+                    {
+                        ui.controls.acknowledge_write(
+                            &mut ui.tree,
+                            &mut ui.store,
+                            key,
+                            fret_base::WriteOutcome::Accepted {
+                                canonical,
+                                revision,
+                            },
+                        );
+                    }
                 }
             }
             Some("editor.mark_saved") => {

@@ -586,18 +586,21 @@ impl UiTree {
                     self.reset_key_chord();
                     return InputResponse::routed(target, true);
                 }
-                if path.first().copied().is_some_and(|source| {
+                self.input.keymap_claimed = path.first().copied().is_some_and(|source| {
                     self.dispatch_keymap(root, target, source, &stroke, repeat, hit_filter)
-                }) || editing.is_none()
-                    && (target.is_some() && self.claim_control_key(path, &stroke, true, false)
-                        || stroke.modifiers.shift
-                            && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)
-                            && owns_text_key.is_none()
-                            && selectable.is_some_and(|id| self.edit_text_key(root, id, &stroke))
-                        || matches!(
-                            stroke.key,
-                            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
-                        ) && self.scroll_key(path, &stroke))
+                });
+                if self.input.keymap_claimed
+                    || editing.is_none()
+                        && (target.is_some() && self.claim_control_key(path, &stroke, true, false)
+                            || stroke.modifiers.shift
+                                && matches!(stroke.key, Arrow(_) | KeyCode::Home | KeyCode::End)
+                                && owns_text_key.is_none()
+                                && selectable
+                                    .is_some_and(|id| self.edit_text_key(root, id, &stroke))
+                            || matches!(
+                                stroke.key,
+                                KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
+                            ) && self.scroll_key(path, &stroke))
                 {
                     true
                 } else {

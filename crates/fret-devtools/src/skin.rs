@@ -1,5 +1,6 @@
 use std::{iter::successors, sync::Arc};
 
+use fret_base::BaseRuntime;
 use fret_core::{
     NodeId, PathId, UiTree,
     layout::Overflow,
@@ -254,6 +255,7 @@ impl Ports {
 
 pub(crate) struct Panel {
     pub mount: MountedBlueprint,
+    pub controls: BaseRuntime,
     pub parts: DevToolsParts,
     pub ports: Ports,
     pub accessibility_details: Option<NodeId>,
@@ -283,6 +285,7 @@ impl Panel {
                 ..MountOptions::default()
             },
         )?;
+        let mut controls = BaseRuntime::default();
         let result = (|| {
             let parts = DevToolsParts::read(tree, &mount)?;
             let accessibility_details = part(tree, &mount, parts.panel, ACCESSIBILITY_DETAILS)?;
@@ -293,31 +296,37 @@ impl Panel {
                     semantics.flags = SemanticsFlags::DEBUG_OVERLAY;
                 })))?;
             tree.append_child(parent, root)?;
+            controls.attach(tree, store, &mount)?;
             Ok((parts, ports, accessibility_details))
         })();
         match result {
             Ok((parts, ports, accessibility_details)) => Ok(Self {
                 mount,
+                controls,
                 parts,
                 ports,
                 accessibility_details,
             }),
             Err(error) => {
-                self::unmount(&mut mount, tree, store);
+                controls.unmount(tree, store, &mut mount);
                 Err(error)
             }
         }
     }
 
     pub fn unmount(&mut self, tree: &mut UiTree, store: &mut DataStore) {
-        unmount(&mut self.mount, tree, store);
+        self.controls.unmount(tree, store, &mut self.mount);
     }
 
     pub fn flush(&mut self, tree: &mut UiTree, store: &mut DataStore) -> Result<(), DevToolsError> {
-        self.mount.flush(tree, store)?;
-        let delta = self.mount.take_delta(store);
-        if !delta.spawned.is_empty() || !delta.removed.is_empty() || !delta.parts_changed.is_empty()
-        {
+        let mut parts_changed = false;
+        self.controls
+            .flush_with_mount_deltas(tree, store, &mut self.mount, |_, _, _, delta| {
+                parts_changed |= !delta.spawned.is_empty()
+                    || !delta.removed.is_empty()
+                    || !delta.parts_changed.is_empty();
+            })?;
+        if parts_changed {
             self.accessibility_details =
                 part(tree, &self.mount, self.parts.panel, ACCESSIBILITY_DETAILS)?;
         }
@@ -350,10 +359,6 @@ impl Panel {
             .active_prop(store, self.parts.panel, property)?
             .as_color()
     }
-}
-
-fn unmount(mount: &mut MountedBlueprint, tree: &mut UiTree, store: &mut DataStore) {
-    mount.unmount(tree, store);
 }
 
 pub(crate) fn object<const N: usize>(fields: [(&'static str, UiValue); N]) -> UiValue {
