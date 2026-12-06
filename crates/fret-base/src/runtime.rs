@@ -641,6 +641,8 @@ impl BaseRuntime {
             if let Some(id) = self.control(node) {
                 affected.push(id);
             }
+            // An editor or wrapper inside an input part can change the Field's chosen target.
+            affected.extend(self.enclosing_fields(tree, node));
             if let Some(owner) = self.part_owner(node) {
                 affected.push(owner.control);
                 if self.sync_part_key(tree, store, mount, node, owner) {

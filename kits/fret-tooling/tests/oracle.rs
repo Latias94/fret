@@ -1,8 +1,9 @@
 use fret_core::{
-    FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, UiTree, UiValue,
-    behaviors::{Animation, AnimationIterations},
+    FocusMode, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, NodeStyle, SeatId, Transform2d,
+    UiTree, UiValue,
+    behaviors::{Animation, AnimationIterations, Layer, LayerKind, PortalClip, PortalModal},
     diagnostics::WakeSourceKind,
-    layout::{LayoutPass, Length, RootSizing, ViewportMetrics},
+    layout::{FlexDirection, LayoutPass, Length, Overflow, RootSizing, ViewportMetrics},
     paint::{PaintCache, extract_draw_list},
     text::TextLayoutCache,
 };
@@ -200,6 +201,129 @@ fn double_text_scale_checks_each_equal_sized_label() {
     }
 }
 
+#[test]
+fn double_text_scale_fails_when_an_ancestor_scrolls_one_label_out_of_view() {
+    let sample = |root_font_size, scroll_offset| {
+        let mut tree = UiTree::new();
+        // Allocate different node IDs at the two scales while keeping their paths.
+        if root_font_size > 16.0 {
+            tree.spawn(NodeKind::Box, NodeStyle::default());
+        }
+        let surface = Rect::new(0.0, 0.0, 200.0, 200.0);
+        let root = tree.spawn(
+            NodeKind::Box,
+            sized(surface.width, surface.height)
+                .with(|style| style.flex_direction = FlexDirection::Row),
+        );
+        let scroller = tree
+            .spawn_child(
+                root,
+                NodeKind::Box,
+                sized(80.0, 44.0).with(|style| {
+                    style.flex_direction = FlexDirection::Column;
+                    style.overflow_y = Overflow::Scroll;
+                    style.margin.top = Length::Px(120.0);
+                }),
+            )
+            .unwrap();
+        let mut label = |parent, content: &str| {
+            let node = tree
+                .spawn_child(
+                    parent,
+                    NodeKind::Text(content.into()),
+                    sized(80.0, 40.0).with(|style| {
+                        style.flex_shrink = 0.0;
+                        style.text_color = Color::WHITE;
+                    }),
+                )
+                .unwrap();
+            let font_size = UiValue::Length(Length::Rem(0.75));
+            assert!(
+                tree.node_mut(node)
+                    .unwrap()
+                    .apply_property("font-size", &font_size)
+            );
+            node
+        };
+        let first = label(scroller, "A");
+        let second = label(root, "AA");
+        tree.spawn_child(
+            scroller,
+            NodeKind::Box,
+            sized(80.0, 100.0).with(|style| style.flex_shrink = 0.0),
+        )
+        .unwrap();
+        let mut viewport = ViewportMetrics::new([surface.width, surface.height]);
+        viewport.root_font_size = root_font_size;
+        let mut text = TextLayoutCache::new();
+        assert!(
+            text.register_font_bytes(include_bytes!(
+                "../../fret-test/tests/fixtures/FiraMono-subset.ttf"
+            )) > 0
+        );
+        tree.layout(
+            LayoutPass::new(viewport)
+                .with_text(&mut text, 1.0)
+                .for_root(root, RootSizing::Surface),
+        );
+        if scroll_offset > 0.0 {
+            assert!(tree.set_scroll_offset(scroller, [0.0, scroll_offset]));
+            let first = tree.visual_bounds(first).unwrap();
+            assert_eq!(first.intersection(surface), Some(first));
+            assert!(
+                first
+                    .intersection(tree.visual_bounds(scroller).unwrap())
+                    .is_none()
+            );
+        }
+        assert!(
+            tree.visual_bounds(first)
+                .unwrap()
+                .intersection(tree.visual_bounds(second).unwrap())
+                .is_none()
+        );
+        let mut draw = DrawList::new();
+        extract_draw_list(
+            &tree,
+            root,
+            &mut text,
+            &mut PaintCache::new(),
+            1.0,
+            &mut draw,
+        );
+        let glyph_count = if scroll_offset == 96.0 { 2 } else { 3 };
+        assert_eq!(draw.glyphs().len(), glyph_count);
+        assert!(
+            draw.glyphs()
+                .iter()
+                .all(|glyph| glyph.key == draw.glyphs()[0].key)
+        );
+        (
+            TextScaleSample::capture(&tree, root, &mut text, &draw, root_font_size, 1.0),
+            first,
+        )
+    };
+    let (baseline, first) = sample(16.0, 0.0);
+    let (unclipped, first_scaled) = sample(32.0, 0.0);
+    assert_ne!(first, first_scaled);
+    assert_eq!(
+        inspect_text_scale(&baseline, &unclipped, 0).verdict,
+        OracleVerdict::Pass
+    );
+    // A conservatively emitted run and a culled run must both fail.
+    let clipped_samples = [sample(32.0, 60.0), sample(32.0, 96.0)];
+    for (clipped, _) in clipped_samples {
+        let finding = inspect_text_scale(&baseline, &clipped, 0);
+        assert_eq!(finding.verdict, OracleVerdict::Fail, "{finding:?}");
+        assert_eq!(finding.node_id, Some(first));
+        assert!(matches!(
+            finding.measurements,
+            Measurements::TextScalePair { physical_ppem, expected_sizes: 2, layout_failures: 0, .. }
+                if physical_ppem == [[12.0, 24.0]]
+        ));
+    }
+}
+
 fn focus_fixture() -> (UiTree, NodeId, NodeId, NodeId) {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, sized(100.0, 100.0));
@@ -312,22 +436,108 @@ fn focus_ring_offsets_that_snap_to_the_same_pixels_do_not_change_paint() {
     assert_eq!(finding.verdict, OracleVerdict::Pass, "{finding:?}");
 }
 
+#[test]
+fn focus_ring_offset_changes_physical_pixels_in_a_scaled_local_portal() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, sized(240.0, 200.0));
+    let panel = tree
+        .spawn_child(root, NodeKind::Box, sized(60.0, 50.0))
+        .unwrap();
+    tree.node_mut(panel)
+        .unwrap()
+        .set_transform(Transform2d {
+            scale: [4.0; 2],
+            origin: [0.0; 2],
+            ..Default::default()
+        })
+        .unwrap();
+    let portal = tree
+        .spawn_child(root, NodeKind::Box, sized(25.0, 25.0))
+        .unwrap();
+    let editor = tree
+        .spawn_child(
+            portal,
+            NodeKind::Box,
+            sized(20.0, 20.0).with(|style| style.focus_mode = FocusMode::All),
+        )
+        .unwrap();
+    let viewport = ViewportMetrics::new([240.0, 200.0]);
+    let layout = LayoutPass::new(viewport).for_root(root, RootSizing::Surface);
+    tree.layout(layout);
+    let host = tree
+        .capture_portal_host(root, panel, PortalClip::Panel, PortalModal::Local)
+        .unwrap();
+    let anchor = tree
+        .register_domain_hit(
+            host,
+            panel,
+            UiValue::U64(1),
+            1,
+            Rect::new(5.0, 5.0, 1.0, 1.0),
+        )
+        .unwrap();
+    tree.open_portal(
+        host,
+        Layer::new(portal, LayerKind::Persistent),
+        None,
+        Some(&anchor.hit()),
+        SeatId::PRIMARY,
+    )
+    .unwrap();
+    tree.layout(LayoutPass::new(viewport).for_root(root, RootSizing::Surface));
+    let bounds = tree.visual_bounds(editor).unwrap();
+    assert_eq!([bounds.width, bounds.height], [80.0; 2]);
+    set_focus_ring_offset(&mut tree, editor, -1.1);
+    let baseline = FocusBaseline::capture_with_dpi(&tree, tree.node_ids(), 1.0);
+    let _ = tree.dispatch(
+        root,
+        InputEvent::KeyDown {
+            stroke: KeyStroke::logical(KeyCode::Tab, Default::default()),
+            repeat: false,
+        },
+        Default::default(),
+    );
+    assert!(tree.navigate_focus_for_seat(root, SeatId::PRIMARY, editor));
+    assert_eq!(tree.focused(), Some(editor));
+    assert!(tree.focus_visible());
+    set_focus_ring_offset(&mut tree, editor, -1.2);
+    let finding = inspect_focus(
+        &tree,
+        root,
+        Rect::new(0.0, 0.0, 240.0, 200.0),
+        &baseline,
+        &PaintCache::new(),
+        Color::BLACK,
+    )
+    .unwrap();
+    assert_eq!(finding.verdict, OracleVerdict::Pass, "{finding:?}");
+    assert!(
+        matches!(
+            finding.measurements,
+            Measurements::Focus { indicator_node_id: Some(node), visible_bounds: Some(visible), .. }
+                if node == editor && visible == Rect::new(bounds.x - 3.0, bounds.y - 3.0, 86.0, 86.0)
+        ),
+        "{finding:?}"
+    );
+}
+
+fn set_focus_ring_offset(tree: &mut UiTree, node: NodeId, ring_offset: f32) {
+    tree.node_mut(node)
+        .unwrap()
+        .edit_style(|style| {
+            style.decoration = Some(QuadDecoration {
+                ring_width: 2.0,
+                ring_color: Color::WHITE,
+                ring_offset,
+                ..Default::default()
+            });
+        })
+        .unwrap();
+}
+
 fn focus_ring_offset_change(rest: f32, focused: f32, dpi: f32) -> (OracleFinding, Option<Rect>) {
     let (mut tree, root, _, editor) = focus_fixture();
-    let set_offset = |tree: &mut UiTree, ring_offset| {
-        tree.node_mut(editor)
-            .unwrap()
-            .edit_style(|style| {
-                style.decoration = Some(QuadDecoration {
-                    ring_width: 2.0,
-                    ring_color: Color::WHITE,
-                    ring_offset,
-                    ..Default::default()
-                });
-            })
-            .unwrap();
-    };
-    set_offset(&mut tree, rest);
+    set_focus_ring_offset(&mut tree, editor, rest);
     let baseline = FocusBaseline::capture_with_dpi(&tree, tree.node_ids(), dpi);
     let _ = tree.dispatch(
         root,
@@ -337,7 +547,7 @@ fn focus_ring_offset_change(rest: f32, focused: f32, dpi: f32) -> (OracleFinding
         },
         Default::default(),
     );
-    set_offset(&mut tree, focused);
+    set_focus_ring_offset(&mut tree, editor, focused);
     let finding = inspect_focus(
         &tree,
         root,

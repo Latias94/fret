@@ -193,8 +193,7 @@ struct FieldTarget {
 impl FieldTarget {
     fn is_disabled(self, tree: &UiTree) -> bool {
         // Use interaction state so the Field's own ARIA projection cannot keep it disabled.
-        std::iter::successors(Some(self.owner), |&node| tree.parent(node))
-            .any(|node| tree.pseudo_state(node).contains(P::DISABLED))
+        tree.pseudo_state(self.owner).contains(P::DISABLED)
     }
 
     fn binding(self) -> (Option<NodeId>, Option<FieldControl>) {
@@ -875,101 +874,107 @@ impl BaseRuntime {
         containers
     }
 
-    fn field_target(&self, tree: &UiTree, field: &ControlState) -> Option<FieldTarget> {
-        fn direct_target(
-            runtime: &BaseRuntime,
-            tree: &UiTree,
-            node: NodeId,
-            fallback: bool,
-        ) -> Option<FieldTarget> {
-            if tree.layers().contains(node) {
-                return None;
+    fn field_candidate(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+        controller: Option<ControlId>,
+    ) -> Option<(FieldTarget, bool)> {
+        if let Some(id) = controller {
+            let control = &self.controls[id];
+            if control.spec.kind == ControlKind::Field {
+                let mut target = self.field_target(tree, control)?;
+                target.delegated = true;
+                return Some((target, true));
             }
-            if let Some(id) = runtime.control(node) {
-                let control = &runtime.controls[id];
-                if control.spec.kind == ControlKind::Field {
-                    return runtime.field_target(tree, control).map(|mut target| {
-                        target.delegated = true;
-                        target
-                    });
-                }
-                if (fallback || control.spec.value_port().is_some())
-                    && let Some(owner) = control_focus_owner(tree, control)
-                {
-                    return Some(FieldTarget {
-                        owner,
-                        editor: control.part(INPUT).filter(|&node| {
-                            text_editor(tree, node) || control.spec.kind == ControlKind::DragNumber
-                        }),
-                        control: Some(FieldControl {
-                            id,
-                            root: node,
-                            generation: control.generation,
-                        }),
-                        delegated: false,
-                    });
-                }
-                return None;
-            }
-            let editor = text_editor(tree, node);
-            (editor || fallback && tree.focus_mode(node) != FocusMode::None).then_some(
+            return Some((
                 FieldTarget {
-                    owner: node,
-                    editor: editor.then_some(node),
-                    control: None,
+                    owner: control_focus_owner(tree, control)?,
+                    editor: control.part(INPUT).filter(|&node| {
+                        text_editor(tree, node) || control.spec.kind == ControlKind::DragNumber
+                    }),
+                    control: Some(FieldControl {
+                        id,
+                        root: node,
+                        generation: control.generation,
+                    }),
                     delegated: false,
                 },
-            )
+                control.spec.value_port().is_some(),
+            ));
         }
+        let editor = text_editor(tree, node);
+        (editor || tree.focus_mode(node) != FocusMode::None).then_some((
+            FieldTarget {
+                owner: node,
+                editor: editor.then_some(node),
+                control: None,
+                delegated: false,
+            },
+            editor,
+        ))
+    }
 
-        fn nested_target(
-            runtime: &BaseRuntime,
-            tree: &UiTree,
-            node: NodeId,
-            fallback: bool,
-            select: &mut impl FnMut(FieldTarget) -> Option<FieldTarget>,
-        ) -> Option<FieldTarget> {
-            if tree.layers().contains(node) {
-                return None;
-            }
-            direct_target(runtime, tree, node, fallback)
-                .and_then(&mut *select)
-                .or_else(|| {
-                    tree.children(node)
-                        .iter()
-                        .find_map(|&child| nested_target(runtime, tree, child, fallback, select))
-                })
-        }
-
+    fn field_target(&self, tree: &UiTree, field: &ControlState) -> Option<FieldTarget> {
         let input = primary_part(tree, field, INPUT)?;
         if input == field.root {
             return None;
         }
-        let candidates = || {
-            std::iter::once(input).chain(field.parts.iter().filter_map(|binding| {
-                (binding.owner.part == INPUT && binding.node != input).then_some(binding.node)
-            }))
+        let candidates = std::iter::once(input).chain(field.parts.iter().filter_map(|binding| {
+            (binding.owner.part == INPUT && binding.node != input).then_some(binding.node)
+        }));
+        let mut best = None;
+        let mut consider = |node, controller| {
+            let (target, preferred) = self.field_candidate(tree, node, controller)?;
+            let enabled = !target.is_disabled(tree);
+            // Value endpoints outrank generic focus targets. Keep the first at each priority.
+            let priority = (preferred, enabled);
+            if best.is_none_or(|(_, previous)| priority > previous) {
+                best = Some((target, priority));
+            }
+            (preferred && enabled).then_some(target)
         };
-        let target = |fallback| {
-            let mut disabled = None;
-            let mut select = |target: FieldTarget| {
-                if target.is_disabled(tree) {
-                    disabled.get_or_insert(target);
-                    None
-                } else {
-                    Some(target)
+        let nested_field = |controller: Option<ControlId>| {
+            controller.is_some_and(|id| self.controls[id].spec.kind == ControlKind::Field)
+        };
+        let mut wrappers = SmallVec::<[NodeId; 2]>::new();
+        // Explicit parts take precedence over descendants found inside wrappers.
+        for node in candidates.filter(|&node| !tree.layers().contains(node)) {
+            let controller = self.control(node);
+            if let Some(target) = consider(node, controller) {
+                return Some(target);
+            }
+            if !nested_field(controller) {
+                wrappers.push(node);
+            }
+        }
+
+        let mut covered_parts = SmallVec::<[NodeId; 2]>::new();
+        let mut pending = SmallVec::<[NodeId; 8]>::new();
+        for wrapper in wrappers {
+            if covered_parts.contains(&wrapper) {
+                continue;
+            }
+            pending.extend(tree.children(wrapper).iter().rev().copied());
+            while let Some(node) = pending.pop() {
+                if tree.layers().contains(node) {
+                    continue;
                 }
-            };
-            candidates()
-                .filter_map(|node| direct_target(self, tree, node, fallback))
-                .find_map(&mut select)
-                .or_else(|| {
-                    candidates()
-                        .find_map(|node| nested_target(self, tree, node, fallback, &mut select))
-                })
-                .or(disabled)
-        };
-        target(false).or_else(|| target(true))
+                let controller = self.control(node);
+                if self.part_owner(node).is_some_and(|owner| {
+                    owner.part == INPUT && self.controls[owner.control].root == field.root
+                }) {
+                    covered_parts.push(node);
+                } else if let Some(target) = consider(node, controller) {
+                    return Some(target);
+                }
+                // A nested Field already resolved its own input parts.
+                if !nested_field(controller) {
+                    pending.extend(tree.children(node).iter().rev().copied());
+                }
+            }
+        }
+        best.map(|(target, _)| target)
     }
 
     fn observe_field(
@@ -1392,7 +1397,11 @@ impl BaseRuntime {
         self.enclosing_fields(tree, node).next()
     }
 
-    fn enclosing_fields(&self, tree: &UiTree, node: NodeId) -> impl Iterator<Item = ControlId> {
+    pub(super) fn enclosing_fields(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+    ) -> impl Iterator<Item = ControlId> {
         std::iter::successors(Some(node), |&node| tree.parent(node))
             .filter_map(|node| self.part_owner(node))
             .filter(|owner| {

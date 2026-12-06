@@ -148,11 +148,7 @@ pub fn inspect_focus(
             }
         };
         if active.ring != rest.ring {
-            let transform = ancestors(tree, owner).fold(Affine2d::IDENTITY, |world, node| {
-                tree.local_affine(node)
-                    .map_or(world, |local| local.compose(world))
-            });
-            let density = PixelSnap::new(dpi, transform).map(PixelSnap::density);
+            let density = tree.presentation_pixel_density(owner, dpi);
             let snap = density.and_then(|_| PixelSnap::new(dpi, Affine2d::translation(origin)));
             let geometry = |ring| ring_bands(ring, bounds, snap, density, dpi);
             let resting = rest.ring.and_then(geometry);

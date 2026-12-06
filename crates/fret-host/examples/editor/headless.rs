@@ -755,6 +755,97 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_asset_click_replaces_the_previous_selection() -> Result<()> {
+        with_workbench_stack(|| {
+            let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
+            for (label, id) in [("Stage", STAGE), ("Optics", super::super::studio::OPTICS)] {
+                let tile = labelled(&scene, label)?;
+                click(&mut editor, SCENE, &mut scene, tile)?;
+                let key = id.0.to_string();
+                assert_eq!(
+                    editor.app.workspace.assets.selection_value(),
+                    fret_core::UiValue::List([key.clone().into()].into()),
+                );
+                assert_eq!(
+                    super::super::get_str(&scene.store, "editor.active_asset"),
+                    Some(key.as_str())
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn asset_grid_space_toggle_preserves_a_recycled_selection() -> Result<()> {
+        with_workbench_stack(|| {
+            use fret_core::UiValue;
+
+            let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
+            let inventory = (0..160)
+                .map(|index| {
+                    let fields = [
+                        ("id".into(), format!("asset-{index}").into()),
+                        ("label".into(), format!("Test asset {index}").into()),
+                        ("kind".into(), "Mesh".into()),
+                    ];
+                    UiValue::Object(std::sync::Arc::new(fields.into()))
+                })
+                .collect();
+            super::super::set_value(
+                &mut scene.store,
+                "editor.asset_tiles",
+                UiValue::List(inventory),
+            );
+            editor.frame(SCENE, &mut scene, SIZE, Duration::ZERO)?;
+            let first = labelled(&scene, "Test asset 0")?;
+            click(&mut editor, SCENE, &mut scene, first)?;
+            assert_eq!(
+                editor.app.workspace.assets.selection_value(),
+                UiValue::List(["asset-0".into()].into()),
+            );
+
+            let scroll = find(&scene, "assets-scroll")?;
+            for _ in 0..3 {
+                let [x, y] = scene.tree.scroll_offset(scroll);
+                assert!(scene.tree.set_scroll_offset(scroll, [x, y + 122.0]));
+                editor.frame(SCENE, &mut scene, SIZE, Duration::ZERO)?;
+            }
+            assert!(labelled(&scene, "Test asset 0").is_err());
+            let listbox = find(&scene, "assets-listbox")?;
+            assert_eq!(scene.tree.focused(), Some(listbox));
+            key(
+                &mut editor,
+                SCENE,
+                &mut scene,
+                KeyCode::Home,
+                Default::default(),
+            )?;
+            let collection = scene.controls.control(listbox).ok_or("asset collection")?;
+            let second = scene
+                .controls
+                .collection(collection)
+                .and_then(|collection| collection.highlighted_key())
+                .ok_or("no highlighted asset")?
+                .to_owned();
+            assert_ne!(second, "asset-0");
+            for expected in [vec!["asset-0", second.as_str()], vec!["asset-0"]] {
+                key(
+                    &mut editor,
+                    SCENE,
+                    &mut scene,
+                    KeyCode::Space,
+                    Default::default(),
+                )?;
+                assert_eq!(
+                    editor.app.workspace.assets.selection_value(),
+                    UiValue::List(expected.into_iter().map(UiValue::from).collect()),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn asset_grid_keyboard_selection_writes_back_the_full_selection() -> Result<()> {
         with_workbench_stack(|| {
             let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;

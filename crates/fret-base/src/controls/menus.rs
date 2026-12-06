@@ -665,20 +665,10 @@ impl BaseRuntime {
         let retiring = menu.popup()
             && (menu.open.requested_open && !should_open
                 || menu.layer.is_some() && menu.layer != content);
-        let accepted_close = control.accepted == UiValue::Bool(false);
+        let accepted_close =
+            !should_open && control.accepted == UiValue::Bool(false) && menu.layer == content;
         let delegated_tab = if retiring || !should_open {
-            let Behavior::Menus(menu) = &mut self.controls[id].behavior else {
-                return;
-            };
-            menu.delegated_tab.take().and_then(|pending| {
-                let panel = menu.layer.filter(|panel| Some(*panel) == content)?;
-                (accepted_close
-                    && menu.open.presented
-                    && tree.layer_surface(panel) == Some(pending.close.surface)
-                    && tree.layer_open_generation(panel) == Some(pending.generation)
-                    && !tree.pseudo_state(panel).contains(P::EXITING))
-                .then_some(pending.close)
-            })
+            self.take_delegated_menu_tab(tree, id, accepted_close)
         } else {
             None
         };
@@ -691,7 +681,7 @@ impl BaseRuntime {
             }
         }
         if retiring {
-            self.retire_menu_children(tree, id);
+            self.retire_menu_children(tree, id, accepted_close);
         }
         let control = &self.controls[id];
         let Behavior::Menus(menu) = &control.behavior else {
@@ -1009,7 +999,28 @@ impl BaseRuntime {
         }
     }
 
-    fn retire_menu_children(&mut self, tree: &mut UiTree, parent: ControlId) {
+    fn take_delegated_menu_tab(
+        &mut self,
+        tree: &UiTree,
+        id: ControlId,
+        accepted_close: bool,
+    ) -> Option<MenuClose> {
+        let control = &mut self.controls[id];
+        let content = control.part(CONTENT);
+        let Behavior::Menus(menu) = &mut control.behavior else {
+            return None;
+        };
+        let pending = menu.delegated_tab.take()?;
+        let panel = menu.layer.filter(|panel| Some(*panel) == content)?;
+        (accepted_close
+            && menu.open.presented
+            && tree.layer_surface(panel) == Some(pending.close.surface)
+            && tree.layer_open_generation(panel) == Some(pending.generation)
+            && !tree.pseudo_state(panel).contains(P::EXITING))
+        .then_some(pending.close)
+    }
+
+    fn retire_menu_children(&mut self, tree: &mut UiTree, parent: ControlId, accepted_close: bool) {
         let Behavior::Menus(menu) = &self.controls[parent].behavior else {
             return;
         };
@@ -1024,15 +1035,20 @@ impl BaseRuntime {
             if !menu.popup() {
                 continue;
             }
-            self.retire_menu_children(tree, id);
+            self.retire_menu_children(tree, id, accepted_close);
+            if let Some(close) = self.take_delegated_menu_tab(tree, id, accepted_close) {
+                self.delegated_menu_closes.push(MenuSwitch(close));
+            }
             if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
                 menu.closing = false;
-                menu.delegated_tab = None;
                 menu.pending_open = None;
                 menu.opening = None;
                 menu.hover = None;
+                // The child may already have reconciled this close.
+                if menu.open.requested_open {
+                    menu.presentation = menu.presentation.wrapping_add(1);
+                }
                 menu.open.set_requested_open(false);
-                menu.presentation = menu.presentation.wrapping_add(1);
             }
             self.cancel(tree, id, true);
             let revision = self.controls[id].revision();
@@ -1054,7 +1070,7 @@ impl BaseRuntime {
         };
         let parent = menu.parent;
         if menu.popup() {
-            self.retire_menu_children(tree, id);
+            self.retire_menu_children(tree, id, false);
         }
         self.unlink_menu_child(parent, id);
         let root = self.controls[id].root;
@@ -1585,6 +1601,7 @@ impl BaseRuntime {
                 {
                     // Retiring this layer also retires its descendants. Resume with its ancestors.
                     close.steps.drain(..=outermost);
+                    close.delegated = Some(step);
                     menu.delegated_tab = Some(Box::new(DelegatedMenuTab { generation, close }));
                 }
                 return None;
@@ -1600,6 +1617,9 @@ impl BaseRuntime {
         close: MenuClose,
     ) -> Option<EditKey> {
         for step in &close.steps {
+            if close.delegated.is_some() && self.closed_menu_presentation(tree, *step) {
+                continue;
+            }
             if let Behavior::Menus(menu) = &mut self.controls[step.id].behavior {
                 menu.closing = true;
                 menu.hover = None;
@@ -1619,9 +1639,11 @@ impl BaseRuntime {
                 continue;
             };
             if tree.focus_intent_revision_for_seat(close.seat) != tab.intent_revision
+                || !close.delegated.is_some_and(|step| self.delegated_menu_accepted(tree, step))
                 || close.steps.iter().any(|&step| {
-                    !self.same_menu_presentation(tree, close.surface, step)
-                        || matches!(&self.controls[step.id].behavior, Behavior::Menus(menu) if menu.closing)
+                    !self.closed_menu_presentation(tree, step)
+                        && (!self.same_menu_presentation(tree, close.surface, step)
+                            || matches!(&self.controls[step.id].behavior, Behavior::Menus(menu) if menu.closing))
                 })
             {
                 continue;
@@ -1644,6 +1666,31 @@ impl BaseRuntime {
         })
     }
 
+    fn closed_menu_presentation(&self, tree: &UiTree, step: MenuLayer) -> bool {
+        self.controls.get(step.id).is_some_and(|control| {
+            matches!(&control.behavior, Behavior::Menus(menu)
+                if menu.presentation == step.presentation.wrapping_add(1)
+                    && menu.layer == Some(step.root)
+                    && !menu.open.requested_open)
+                && control.part(CONTENT) == Some(step.root)
+                && control.accepted == UiValue::Bool(false)
+                && tree.kind(step.root).is_some()
+                && self
+                    .enclosing_menu(tree, control.root)
+                    .filter(|&id| self.controls[id].spec.kind != ControlKind::MenuBar)
+                    == step.parent.map(|(id, _)| id)
+                && (tree.layer_surface(step.root).is_none()
+                    || tree.pseudo_state(step.root).contains(P::EXITING))
+        })
+    }
+
+    fn delegated_menu_accepted(&self, tree: &UiTree, step: MenuLayer) -> bool {
+        // An ancestor can retire the child before its open binding is reconciled.
+        // Require the authored close even if retirement already set the accepted value.
+        self.closed_menu_presentation(tree, step)
+            && self.controls[step.id].observed == UiValue::Bool(false)
+    }
+
     fn continue_menu_close(
         &mut self,
         tree: &mut UiTree,
@@ -1651,10 +1698,17 @@ impl BaseRuntime {
         mut close: MenuClose,
     ) -> Option<EditKey> {
         if close
-            .steps
-            .iter()
-            .any(|&step| !self.same_menu_presentation(tree, close.surface, step))
+            .delegated
+            .is_some_and(|step| !self.delegated_menu_accepted(tree, step))
         {
+            close.after = None;
+            self.abort_menu_close(tree, close);
+            return None;
+        }
+        if close.steps.iter().any(|&step| {
+            !self.same_menu_presentation(tree, close.surface, step)
+                && !(close.delegated.is_some() && self.closed_menu_presentation(tree, step))
+        }) {
             self.abort_menu_close(tree, close);
             return None;
         }
@@ -1689,6 +1743,9 @@ impl BaseRuntime {
                 false
             };
             for step in &close.steps {
+                if close.delegated.is_some() && self.closed_menu_presentation(tree, *step) {
+                    continue;
+                }
                 let control = &mut self.controls[step.id];
                 let can_close = ControlledOverlay::can_propose(control, store);
                 let delegated = tree.has_node_event(step.root, &fret_core::EventKind::Dismiss);
@@ -1705,6 +1762,9 @@ impl BaseRuntime {
                 let _ = tree.resolve_dismiss_attempt(attempt, true);
             }
             for step in close.steps {
+                if close.delegated.is_some() && self.closed_menu_presentation(tree, step) {
+                    continue;
+                }
                 if instant {
                     let _ = ControlledOverlay::retire(tree, step.root, true);
                     // This is an accepted controller close, not external anchor detachment.
@@ -4305,6 +4365,7 @@ struct PendingMenuOpen {
 struct MenuClose {
     steps: SmallVec<[MenuLayer; 4]>,
     settled: usize,
+    delegated: Option<MenuLayer>,
     surface: NodeId,
     seat: SeatId,
     source: ChangeSource,

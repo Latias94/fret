@@ -987,29 +987,34 @@ fn delegated_tab_resumes_from_the_invoker_only_if_focus_is_unchanged() {
     }
 }
 
-#[test]
-fn accepting_submenu_only_dismissal_closes_the_writable_menu_and_continues_tab() {
-    let source = r#"
+const DELEGATED_SUBMENU_SOURCE: &str = r#"
         @fret(1)
         extern submenu_open: Bool = "first_open"
         extern menu_open: Bool = "second_open"
+        extern reserve_slot: Bool = "show_two"
+        extern mount_submenu: Bool = "third_open"
         action dismiss() = "dismiss"
         template Main {
             col {
                 width: 760px; height: 510px
                 button { key: "before"; value: "Before"; width: 80px; height: 32px }
+                if (reserve_slot) { menu_item {} }
                 menu {
+                    key: "menu"
                     open <=> menu_open
                     box @part(trigger) { key: "invoker"; width: 100px; height: 32px }
                     col @part(content) {
                         key: "panel"; width: 130px; height: 64px
-                        menu @part(entry) {
-                            open: submenu_open
-                            box @part(trigger) { key: "submenu_trigger"; width: 130px; height: 32px }
-                            col @part(content) {
-                                key: "submenu"; width: 100px; height: 32px
-                                on dismiss => emit dismiss()
-                                menu_item @part(entry) { key: "inside"; height: 32px }
+                        if (mount_submenu) {
+                            menu @part(entry) {
+                                key: "child"
+                                open: submenu_open
+                                box @part(trigger) { key: "submenu_trigger"; width: 130px; height: 32px }
+                                col @part(content) {
+                                    key: "submenu"; width: 100px; height: 32px
+                                    on dismiss => emit dismiss()
+                                    menu_item @part(entry) { key: "inside"; height: 32px }
+                                }
                             }
                         }
                     }
@@ -1018,8 +1023,13 @@ fn accepting_submenu_only_dismissal_closes_the_writable_menu_and_continues_tab()
             }
         }
     "#;
+
+#[test]
+fn accepting_submenu_only_dismissal_closes_the_writable_menu_and_continues_tab() {
     for shift in [false, true] {
-        let mut ui = Ui::new(source);
+        let mut ui = Ui::new(DELEGATED_SUBMENU_SOURCE);
+        ui.set("show_two", false);
+        ui.set("third_open", true);
         ui.set("second_open", true);
         ui.pump(0);
         ui.set("first_open", true);
@@ -1066,6 +1076,136 @@ fn accepting_submenu_only_dismissal_closes_the_writable_menu_and_continues_tab()
             Some(ui.node(if shift { "before" } else { "after" }))
         );
     }
+}
+
+fn request_delegated_submenu_tab(submenu_first: bool, shift: bool) -> Ui {
+    let mut ui = Ui::new(DELEGATED_SUBMENU_SOURCE);
+    // Recycle an earlier control slot for the submenu to reverse the reconcile order.
+    if submenu_first {
+        ui.set("show_two", false);
+        ui.pump(0);
+    }
+    ui.set("third_open", true);
+    ui.pump(0);
+    let parent = ui.node("menu");
+    let submenu = ui.node("child");
+    assert_eq!(submenu < parent, submenu_first);
+    assert_eq!(
+        ui.base.control(submenu).unwrap() < ui.base.control(parent).unwrap(),
+        submenu_first
+    );
+
+    assert!(
+        ui.tree
+            .set_focus_in(ui.root(), ui.node(if shift { "after" } else { "before" }))
+    );
+    ui.set("show_two", false);
+    ui.set("second_open", true);
+    ui.pump(0);
+    ui.set("first_open", true);
+    ui.pump(0);
+    assert!(ui.open("panel") && ui.open("submenu"));
+    let inside = ui.node("inside");
+    assert!(ui.tree.set_focus_in(ui.root(), inside));
+    ui.dispatch(InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Tab,
+            Modifiers {
+                shift,
+                ..Default::default()
+            },
+        ),
+        repeat: false,
+    });
+    assert!(ui.open("panel") && ui.open("submenu"));
+    assert_eq!(ui.tree.focused(), Some(inside));
+    assert!(matches!(ui.store.drain_actions(&mut ui.tree).as_slice(),
+        [UiAction::Trigger { source, .. }] if *source == ui.node("submenu")));
+    ui
+}
+
+fn host_closes_delegated_submenu_and_parent_before_tab_continues(submenu_first: bool, shift: bool) {
+    let mut ui = request_delegated_submenu_tab(submenu_first, shift);
+    ui.set("first_open", false);
+    ui.set("second_open", false);
+    ui.pump(0);
+    assert!(!ui.open("panel") && !ui.open("submenu"));
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert_eq!(
+        ui.tree.focused(),
+        Some(ui.node(if shift { "before" } else { "after" }))
+    );
+}
+
+#[test]
+fn delegated_submenu_tab_continues_after_host_closes_both_parent_first() {
+    host_closes_delegated_submenu_and_parent_before_tab_continues(false, false);
+}
+
+#[test]
+fn delegated_submenu_shift_tab_continues_after_host_closes_both_parent_first() {
+    host_closes_delegated_submenu_and_parent_before_tab_continues(false, true);
+}
+
+#[test]
+fn delegated_submenu_tab_continues_after_host_closes_both_submenu_first() {
+    host_closes_delegated_submenu_and_parent_before_tab_continues(true, false);
+}
+
+#[test]
+fn delegated_submenu_shift_tab_continues_after_host_closes_both_submenu_first() {
+    host_closes_delegated_submenu_and_parent_before_tab_continues(true, true);
+}
+
+#[test]
+fn delegated_submenu_tab_respects_explicit_focus_when_host_closes_both() {
+    for submenu_first in [false, true] {
+        let mut ui = request_delegated_submenu_tab(submenu_first, false);
+        assert!(ui.tree.set_focus_in(ui.root(), ui.node("inside")));
+        ui.set("first_open", false);
+        ui.set("second_open", false);
+        ui.pump(0);
+        assert!(!ui.open("panel") && !ui.open("submenu"));
+        assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+        assert_eq!(ui.tree.focused(), Some(ui.node("before")));
+    }
+}
+
+#[test]
+fn delegated_submenu_tab_requires_authored_submenu_acceptance() {
+    let mut ui = request_delegated_submenu_tab(false, false);
+    ui.set("second_open", false);
+    ui.pump(0);
+    assert!(!ui.open("panel") && !ui.open("submenu"));
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert_eq!(ui.tree.focused(), Some(ui.node("before")));
+}
+
+#[test]
+fn delegated_submenu_tab_is_stale_if_the_submenu_reopens_before_the_parent_receipt() {
+    let mut ui = request_delegated_submenu_tab(false, false);
+    ui.set("first_open", false);
+    ui.pump(0);
+    assert!(ui.open("panel") && !ui.open("submenu"));
+    let path = ui.store.path("second_open");
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    assert!(matches!(actions.as_slice(), [
+        UiAction::SetPath { phase: EditPhase::Begin, .. },
+        UiAction::SetPath { path: target, phase: EditPhase::Commit,
+            mode: EditMode::Absolute(UiValue::Bool(false)), .. }
+    ] if *target == path));
+    let receipt = ui.base.edit_key_for_action(&actions[1]).unwrap();
+
+    ui.set("first_open", true);
+    ui.pump(0);
+    assert!(ui.open("panel") && ui.open("submenu"));
+    assert_eq!(ui.tree.focused(), Some(ui.node("inside")));
+
+    ui.set("second_open", false);
+    assert!(ui.acknowledge(receipt, false, ui.store.revision(path).unwrap()));
+    assert!(!ui.open("panel") && !ui.open("submenu"));
+    assert!(ui.store.drain_actions(&mut ui.tree).is_empty());
+    assert_eq!(ui.tree.focused(), Some(ui.node("before")));
 }
 
 #[test]

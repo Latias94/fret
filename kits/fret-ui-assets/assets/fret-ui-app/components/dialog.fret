@@ -76,14 +76,12 @@ export template Dialog {
     param dismiss_on_backdrop: Bool = true
     forward root: Props<Layout, Paint, Typography, Motion, A11y>
     if (presentation != embedded) {
+        let close_event_only = request_close || request_dismiss || (provided(open) && !connected(open))
         dialog &dialog ...root {
             key: "dialog"
             class: "app-dialog"
             open <=>? open
             delegate-open: request_open
-            // Explicit buttons emit close. Suppress the controller's dismiss
-            // fallback when the open port cannot settle the click itself.
-            delegate-close: request_close || request_dismiss || (provided(open) && !connected(open))
             delegate-dismiss: request_dismiss
             trigger-wrapper: has_slot("trigger")
             dismiss-on-backdrop: dismiss_on_backdrop
@@ -125,7 +123,7 @@ export template Dialog {
                             class: "app-overlay-title"
                             value: title
                         }
-                        button &dialog_close @part(close) {
+                        button &dialog_close @part(name: close_event_only ? "authored-close" : "close") {
                             key: "dialog_close"
                             class: "app-button app-button-text app-button-variant-ghost app-button-size-xs app-dialog-icon-close"
                             aria-label: "Close"
@@ -152,7 +150,7 @@ export template Dialog {
                     }
                     AppDialogFooter(
                         cancel_label: cancel_label, confirm_label: confirm_label,
-                        show_cancel: show_cancel, show_confirm: show_confirm,
+                        show_cancel: show_cancel, show_confirm: show_confirm, close_event_only: close_event_only,
                     ) export @part(footer = footer, styles: [paint]) {
                         on close => emit self::close()
                         on confirm => emit self::confirm()
@@ -219,6 +217,7 @@ template AppDialogFooter {
     param confirm_label: String
     param show_cancel: Bool
     param show_confirm: Bool
+    param close_event_only: Bool = false
     event close()
     event confirm()
 
@@ -226,7 +225,7 @@ template AppDialogFooter {
         class: "app-dialog-footer"
         slot footer {
             if (show_cancel) {
-                button &dialog_cancel @part(close) {
+                button &dialog_cancel @part(name: close_event_only ? "authored-close" : "close") {
                     key: "dialog_cancel"
                     class: "app-button app-button-text app-button-variant-outline"
                     label: cancel_label
