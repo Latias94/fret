@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use accesskit_winit::WindowEvent as AccessEventKind;
 use fret_core::behaviors::KeepLifecycle;
-use fret_core::{InputEvent, InputResponse};
+use fret_core::{EditPhase, InputEvent, InputResponse, OccupantId, UiAction, UiCue, UiTree};
+use fret_data::{DataStore, PathOrigin, WriterAuthority};
 use fret_render::DrawList;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
@@ -45,10 +46,10 @@ impl ModalInputLock {
     fn blocks_window(
         self,
         mut window: HostWindowId,
-        popup_owner: impl Fn(HostWindowId) -> Option<(HostWindowId, SurfaceId)>,
+        authorized_popup_owner: impl Fn(HostWindowId) -> Option<(HostWindowId, SurfaceId)>,
     ) -> bool {
         while window != self.window {
-            let Some((owner, owner_surface)) = popup_owner(window) else {
+            let Some((owner, owner_surface)) = authorized_popup_owner(window) else {
                 return true;
             };
             if owner == self.window {
@@ -74,7 +75,8 @@ impl ModalInputLock {
         target: Option<SurfaceId>,
     ) -> bool {
         self.blocks_pane(window, target.or_else(|| host.windows.get(&window)?.active))
-            || self.blocks_window(window, |window| host.live_popup_owner(window))
+            || !host.popup_route_is_live(window)
+            || self.blocks_window(window, |window| host.authorized_popup_owner(window))
     }
 }
 
@@ -103,6 +105,9 @@ impl HostSession {
 
     fn window_modal(&self, id: HostWindowId) -> Option<ModalInputLock> {
         let window = self.windows.get(&id).filter(|window| !window.retiring)?;
+        if !self.popup_route_is_live(id) {
+            return None;
+        }
         let pane = if id == HostWindowId::PRIMARY && self.dock.is_some() {
             Some(self.dock_modal_pane()?)
         } else if window
@@ -131,32 +136,229 @@ impl HostSession {
     }
 
     fn modal_blocks_window(&mut self, id: HostWindowId) -> bool {
-        self.modal_input_lock()
-            .is_some_and(|lock| lock.blocks_window(id, |window| self.live_popup_owner(window)))
+        !self.popup_route_is_live(id)
+            || self.modal_input_lock().is_some_and(|lock| {
+                lock.blocks_window(id, |window| self.authorized_popup_owner(window))
+            })
     }
 
-    fn modal_blocks_target(&mut self, id: HostWindowId, surface: Option<SurfaceId>) -> bool {
-        self.modal_input_lock()
-            .is_some_and(|lock| lock.blocks_target(self, id, surface))
-    }
-
-    fn live_popup_owner(&self, id: HostWindowId) -> Option<(HostWindowId, SurfaceId)> {
-        let window = self.windows.get(&id).filter(|window| !window.retiring)?;
-        window.popup.as_ref().map(|popup| popup.ownership())
+    pub(super) fn modal_blocks_target(
+        &mut self,
+        id: HostWindowId,
+        surface: Option<SurfaceId>,
+    ) -> bool {
+        !self.popup_route_is_live(id)
+            || self
+                .modal_input_lock()
+                .is_some_and(|lock| lock.blocks_target(self, id, surface))
     }
 }
 
-pub(super) fn drain_actions(
+#[derive(Clone, Copy)]
+struct EditWriter {
+    occupant: Option<OccupantId>,
+    authority: WriterAuthority,
+    // Application-owned controllers can arbitrate their own mounted row projections.
+    external_projection: bool,
+}
+
+fn select_edit_writer(
+    controls: &fret_base::BaseRuntime,
+    tree: &UiTree,
+    store: &DataStore,
+    action: &UiAction,
+) -> Option<EditWriter> {
+    let UiAction::SetPath {
+        source,
+        path,
+        phase,
+        reason,
+        surface,
+        ..
+    } = *action
+    else {
+        return None;
+    };
+    let occupant = (surface.tree == tree.id())
+        .then(|| tree.occupant_id(source))
+        .flatten();
+    let controller_writer = occupant
+        .filter(|_| controls.edit_key_for_action(action).is_some())
+        .map(|occupant| controls.resolve_writer_authority(tree, store, occupant));
+    let authority = controller_writer
+        .filter(|writer| match *writer {
+            WriterAuthority::HostPath(port)
+            | WriterAuthority::MountedLocalPath(port)
+            | WriterAuthority::ProjectedHostPath { local: port, .. } => {
+                path == port
+                    || store
+                        .vector_projection(port)
+                        .is_some_and(|(base, _)| base == path)
+            }
+            _ => reason != fret_core::ChangeReason::Programmatic,
+        })
+        .unwrap_or_else(|| WriterAuthority::for_path(store, path, None));
+    // A terminal cancellation can refer to a projection retained for its receipt.
+    let authority = if phase == EditPhase::Cancel && store.origin(path) == Some(PathOrigin::Host) {
+        WriterAuthority::HostPath(path)
+    } else {
+        authority
+    };
+    let base = store.vector_projection(path).map_or(path, |(base, _)| base);
+    let external_projection = controller_writer.is_none()
+        && (matches!(authority, WriterAuthority::MountedLocalPath(_))
+            || phase == EditPhase::Cancel && store.origin(base) == Some(PathOrigin::Local))
+        && store.row_projection(base).is_some();
+    Some(EditWriter {
+        occupant,
+        authority,
+        external_projection,
+    })
+}
+
+impl EditWriter {
+    fn is_host_owned(self) -> bool {
+        matches!(
+            self.authority,
+            WriterAuthority::HostPath(_) | WriterAuthority::ProjectedHostPath { .. }
+        )
+    }
+
+    fn is_live(self, tree: &UiTree, action: &UiAction) -> bool {
+        matches!(
+            action,
+            UiAction::SetPath {
+                phase: EditPhase::Cancel,
+                ..
+            }
+        ) || self
+            .occupant
+            .is_some_and(|occupant| occupant.is_live_in(tree))
+    }
+}
+
+type SelectedWriters = Vec<(UiAction, EditWriter)>;
+
+fn select_pending_writers(ui: &mut HostedSurface) -> SelectedWriters {
+    ui.tree.flush_drag_events();
+    ui.tree
+        .pending_actions()
+        .iter()
+        .filter_map(|action| {
+            select_edit_writer(&ui.controls, &ui.tree, &ui.store, action)
+                .map(|writer| (action.clone(), writer))
+        })
+        .collect()
+}
+
+fn take_selected_writer(writers: &mut SelectedWriters, action: &UiAction) -> Option<EditWriter> {
+    let index = writers.iter().position(|(queued, _)| queued == action)?;
+    Some(writers.remove(index).1)
+}
+
+// The data resolver visits local writes, authored events and actions in source order.
+// Preserve that order while selecting host writers before any local path routing.
+enum HostIntent {
+    Action,
+    Edit(UiAction, EditWriter),
+}
+
+/// Host effects released by a successful Data/Base publication (PublicationStage::PostPublishHostEffects).
+/// The atomic publisher can supply its ordered intents at this boundary.
+struct PostPublishHostEffects {
+    actions: Vec<UiAction>,
+    writers: SelectedWriters,
+    cues: Vec<UiCue>,
+}
+
+fn stage_action_queue(
     app: &mut impl HostApp,
-    clipboard: &mut ClipboardService,
-    (_window, surface): (HostWindowId, SurfaceId),
+    surface: SurfaceId,
     ui: &mut HostedSurface,
-    event: Option<&InputEvent>,
+    mut writers: SelectedWriters,
+) -> SelectedWriters {
+    let mut intents = Vec::new();
+    let controls = &ui.controls;
+    let forwarded = ui.store.drain_actions_intercepting(
+        &mut ui.tree,
+        |event, action, prompt| app.confirm_authored_action(surface, event, action, prompt),
+        |tree, store, action| {
+            let selected = take_selected_writer(&mut writers, action)
+                .or_else(|| select_edit_writer(controls, tree, store, action));
+            let Some(writer) = selected else {
+                intents.push(HostIntent::Action);
+                return false;
+            };
+            if !writer.is_live(tree, action) {
+                return true;
+            }
+            if writer.is_host_owned() || writer.external_projection {
+                intents.push(HostIntent::Edit(action.clone(), writer));
+                return true;
+            }
+            if let UiAction::SetPath { path, .. } = action {
+                return !matches!(writer.authority, WriterAuthority::MountedLocalPath(_))
+                    || store.origin(*path) != Some(PathOrigin::Local);
+            }
+            false
+        },
+    );
+    let mut forwarded = forwarded.into_iter();
+    let mut selected = Vec::new();
+    for intent in intents {
+        let (action, writer) = match intent {
+            HostIntent::Action => (forwarded.next(), None),
+            HostIntent::Edit(action, writer) => {
+                let action = if let (WriterAuthority::HostPath(_), UiAction::SetPath { path, .. }) =
+                    (writer.authority, &action)
+                {
+                    if ui.store.origin(*path) == Some(PathOrigin::Host) {
+                        ui.store.route_action(ui.tree.id(), action)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(action)
+                };
+                (action, Some(writer))
+            }
+        };
+        if let Some(action) = action {
+            // Keep the path alive through reconciliation. In particular, Data retains
+            // retired projections while their terminal actions remain queued.
+            if ui.tree.try_emit_action(action.clone())
+                && let Some(writer) = writer
+            {
+                selected.push((action, writer));
+            }
+        }
+    }
+    debug_assert!(forwarded.next().is_none());
+    selected
+}
+
+fn publish_host_effects(
+    app: &mut impl HostApp,
+    surface: SurfaceId,
+    ui: &mut HostedSurface,
     response: &mut InputResponse,
     text: &mut fret_core::text::TextLayoutCache,
-) -> Vec<HostCommand> {
+    writers: SelectedWriters,
+) -> Result<PostPublishHostEffects, HostError> {
+    // The successful return from the runtime releases the publication guard. No
+    // settlement callback or sink sees an intent when a mount rejects this batch.
+    ui.flush_mounts_with_app(surface, text, app)?;
+
+    // Dismissal and authored-action approvals run against the admitted state.
+    // Their writes start a subsequent batch, with its own publication barrier.
+    let revision = ui.store.value_revision();
     let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
+    let had_dismissals = !attempts.is_empty();
     for attempt in attempts {
+        if !ui.tree.is_current_dismiss_attempt(attempt) {
+            let _ = ui.tree.resolve_dismiss_attempt(attempt, false);
+            continue;
+        }
         let accept = app.accept_dismiss_attempt(surface, ui, attempt);
         if accept && ui.controls.manages_dismissal(attempt.root) {
             response.consumed |= ui
@@ -166,23 +368,152 @@ pub(super) fn drain_actions(
             let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
         }
     }
-    ui.store
-        .resolve_authored_events(&mut ui.tree, |event, action, prompt| {
-            app.confirm_authored_action(surface, event, action, prompt)
-        });
+    let mut writers = stage_action_queue(app, surface, ui, writers);
+    if had_dismissals || ui.store.value_revision() != revision {
+        ui.flush_mounts_with_app(surface, text, app)?;
+    }
+    ui.tree.flush_drag_events();
+    let mut selected = Vec::new();
+    let mut actions = Vec::new();
+    let keep: Vec<_> = ui
+        .tree
+        .pending_actions()
+        .iter()
+        .map(|action| {
+            let writer = take_selected_writer(&mut writers, action)
+                .or_else(|| select_edit_writer(&ui.controls, &ui.tree, &ui.store, action));
+            if writer.is_some_and(|writer| !writer.is_live(&ui.tree, action)) {
+                return false;
+            }
+            if let Some(writer) = writer {
+                selected.push((action.clone(), writer));
+            }
+            actions.push(action.clone());
+            true
+        })
+        .collect();
+    let mut keep = keep.into_iter();
+    ui.tree
+        .retain_actions(|_| keep.next().expect("queued action"));
+    Ok(PostPublishHostEffects {
+        actions,
+        writers: selected,
+        cues: ui.tree.drain_cues().collect(),
+    })
+}
+
+pub(super) fn discard_unpublished_effects(ui: &mut HostedSurface) {
+    let attempts: Vec<_> = ui.tree.drain_dismiss_attempts().collect();
+    for attempt in attempts {
+        let _ = ui.tree.resolve_dismiss_attempt(attempt, false);
+    }
+    ui.tree.take_authored_events();
+    ui.tree.drain_actions().count();
+    ui.tree.drain_cues().count();
+}
+
+fn reject_host_effects(
+    app: &mut impl HostApp,
+    window: HostWindowId,
+    ui: &mut HostedSurface,
+    response: &mut InputResponse,
+    error: &HostError,
+) -> Vec<HostCommand> {
+    discard_unpublished_effects(ui);
+    response.suppressed = true;
+    response.pointer_lock = ui
+        .tree
+        .take_pointer_lock_request()
+        .or(response.pointer_lock)
+        .filter(|lock| !lock);
+    app.on_error(window, &error.to_string());
+    Vec::new()
+}
+
+pub(super) fn drain_actions(
+    app: &mut impl HostApp,
+    clipboard: &mut ClipboardService,
+    (window, surface): (HostWindowId, SurfaceId),
+    ui: &mut HostedSurface,
+    event: Option<&InputEvent>,
+    response: &mut InputResponse,
+    text: &mut fret_core::text::TextLayoutCache,
+) -> Vec<HostCommand> {
+    let writers = select_pending_writers(ui);
+    let effects = match publish_host_effects(app, surface, ui, response, text, writers) {
+        Ok(effects) => effects,
+        Err(error) => return reject_host_effects(app, window, ui, response, &error),
+    };
     #[cfg(feature = "devtools")]
-    if let Err(error) = ui.inspector_actions(surface, app, event, response) {
-        app.on_error(_window, &error.to_string());
-    }
+    let effects = {
+        let has_inspector_actions = ui.inspector.is_open() && !effects.actions.is_empty();
+        if let Err(error) = ui.inspector_actions(surface, app, event, response) {
+            return reject_host_effects(app, window, ui, response, &error.into());
+        }
+        if has_inspector_actions {
+            // An inspector reset can retire a queued Live write and issue its Cancel.
+            // Publish that internal change before the application's sink sees the queue.
+            match publish_host_effects(app, surface, ui, response, text, effects.writers) {
+                Ok(mut next) => {
+                    let mut cues = effects.cues;
+                    cues.append(&mut next.cues);
+                    next.cues = cues;
+                    next
+                }
+                Err(error) => return reject_host_effects(app, window, ui, response, &error),
+            }
+        } else {
+            effects
+        }
+    };
+    deliver_host_effects(app, clipboard, surface, ui, event, response, text, effects)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_host_effects(
+    app: &mut impl HostApp,
+    clipboard: &mut ClipboardService,
+    surface: SurfaceId,
+    ui: &mut HostedSurface,
+    event: Option<&InputEvent>,
+    response: &mut InputResponse,
+    text: &mut fret_core::text::TextLayoutCache,
+    mut effects: PostPublishHostEffects,
+) -> Vec<HostCommand> {
     let commands = app.on_actions(surface, ui, event, response, clipboard, text);
-    for action in ui.store.drain_actions(&mut ui.tree) {
-        app.unhandled_action(surface, action);
+    // Only deliver actions from this sealed publication. A callback can queue
+    // further edits or authored requests for the next settlement.
+    let mut unhandled = Vec::new();
+    ui.tree.retain_actions(|action| {
+        if let Some(index) = effects
+            .actions
+            .iter()
+            .position(|published| published == action)
+        {
+            unhandled.push(effects.actions.remove(index));
+            false
+        } else {
+            true
+        }
+    });
+    for action in unhandled {
+        let writer = take_selected_writer(&mut effects.writers, &action);
+        if writer.is_some_and(|writer| !writer.is_live(&ui.tree, &action)) {
+            continue;
+        }
+        if writer.is_some_and(|writer| !writer.is_host_owned()) {
+            // An application-owned projection may be left to its normal local writer.
+            if let Some(action) = ui.store.route_action(ui.tree.id(), action) {
+                app.unhandled_action(surface, action);
+            }
+        } else {
+            app.unhandled_action(surface, action);
+        }
     }
-    let cues = ui.tree.drain_cues().collect::<Vec<_>>();
-    if !cues.is_empty() {
+    if !effects.cues.is_empty() {
         #[cfg(feature = "devtools")]
-        ui.inspector_cues(&cues);
-        app.on_cues(surface, &cues);
+        ui.inspector_cues(&effects.cues);
+        app.on_cues(surface, &effects.cues);
     }
     response.pointer_lock = ui
         .tree
@@ -788,8 +1119,8 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
         self.route_window_event(event_loop, native, event);
     }
 
-    fn device_event(&mut self, event_loop: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
-        self.route_device_event(event_loop, event);
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
+        self.route_device_event(event_loop, device, event);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -800,6 +1131,226 @@ impl<A: HostApp> ApplicationHandler<HostEvent> for Driver<A> {
 #[cfg(test)]
 #[path = "../../../tests/support/native_shutdown.rs"]
 mod native_shutdown;
+
+#[cfg(test)]
+mod publication_tests {
+    use fret_base::{BaseRuntime, WriteRejection};
+    use fret_core::{ChangeSource, EditMode, NodeId, PathId, text::TextLayoutCache};
+    use fret_data::{UiValue, parse_blueprint, patch::MountedBlueprint};
+    use fret_inspector::{
+        DocumentEdit, DocumentId, EditHistory, EditReceipt, EditValue, TargetEdit, TargetId,
+        TargetRef, TransactionSink,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Sink {
+        value: i64,
+        calls: usize,
+    }
+
+    impl TransactionSink for Sink {
+        fn apply(&mut self, edit: DocumentEdit) -> Result<EditReceipt, WriteRejection> {
+            let [change] = edit.changes.as_slice() else {
+                panic!("expected one document edit");
+            };
+            assert_eq!(change.before, EditValue::Field(self.value.into()));
+            let EditValue::Field(UiValue::I64(next)) = change.after else {
+                panic!("expected an integer edit");
+            };
+            self.calls += 1;
+            self.value = next;
+            Ok(EditReceipt { applied: edit })
+        }
+    }
+
+    struct App {
+        mount: MountedBlueprint,
+        source: NodeId,
+        host_path: PathId,
+        sink: Sink,
+        history: EditHistory<DocumentEdit>,
+        callbacks: Vec<&'static str>,
+        errors: Vec<String>,
+    }
+
+    impl HostApp for App {
+        fn frame_mounts(&mut self, _: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+            std::iter::once(&mut self.mount)
+        }
+
+        fn on_actions(
+            &mut self,
+            _: SurfaceId,
+            ui: &mut HostedSurface,
+            _: Option<&InputEvent>,
+            _: &mut InputResponse,
+            _: &mut ClipboardService,
+            _: &mut TextLayoutCache,
+        ) -> Vec<HostCommand> {
+            let published = ui.tree.find_by_key(ui.root, "published").unwrap();
+            assert!(self.mount.is_live_node(published));
+            assert!(matches!(ui.tree.pending_actions(),
+                [UiAction::SetPath { path, phase: EditPhase::Commit, .. }] if *path == self.host_path));
+            self.callbacks.push("on_actions");
+            if self.sink.calls == 0 {
+                queue_edit(ui, self.source, self.host_path, 2.into());
+            }
+            Vec::new()
+        }
+
+        fn unhandled_action(&mut self, _: SurfaceId, action: UiAction) {
+            let UiAction::SetPath {
+                path,
+                mode: EditMode::Absolute(value),
+                phase: EditPhase::Commit,
+                ..
+            } = action
+            else {
+                panic!("expected a published host intent");
+            };
+            assert_eq!(path, self.host_path);
+            self.callbacks.push("unhandled_action");
+            let before = self.sink.value.into();
+            self.history
+                .recording(&mut self.sink)
+                .apply(DocumentEdit {
+                    label: "Change value".into(),
+                    path: "value".into(),
+                    changes: vec![TargetEdit {
+                        target: TargetRef {
+                            document: DocumentId(1),
+                            target: TargetId(1),
+                        },
+                        before: EditValue::Field(before),
+                        after: EditValue::Field(value),
+                    }],
+                })
+                .unwrap();
+        }
+
+        fn on_error(&mut self, _: HostWindowId, error: &str) {
+            self.errors.push(error.into());
+        }
+    }
+
+    fn queue_edit(ui: &mut HostedSurface, source: NodeId, path: PathId, value: UiValue) {
+        ui.tree.emit_path_edit(
+            source,
+            path,
+            EditMode::Absolute(value),
+            EditPhase::Commit,
+            ChangeSource::Programmatic,
+        );
+    }
+
+    fn batch() -> (HostedSurface, App, PathId) {
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let host_path = store.path("document.value");
+        assert!(store.set(host_path, 0.into()));
+        let divisor = store.path("divisor");
+        assert!(store.set(divisor, 1.into()));
+        let mut controls = BaseRuntime::default();
+        let blueprint = parse_blueprint(
+            r#"
+@fret(1)
+extern divisor: Int
+state visible: Bool = false
+template Main {
+    box {
+        key: "source"
+        if (1 / divisor > 0) {
+            if (visible) { box { key: "published" } }
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let mount = controls
+            .mount(&mut tree, &mut store, blueprint, "Main", Default::default())
+            .unwrap();
+        let root = mount.root();
+        let source = tree.find_by_key(root, "source").unwrap();
+        let local = store
+            .find_path(&mount.namespace().qualify("visible"))
+            .unwrap();
+        let mut ui = HostedSurface::new(tree, store, controls, root);
+        queue_edit(&mut ui, source, local, true.into());
+        queue_edit(&mut ui, source, host_path, 1.into());
+        let app = App {
+            mount,
+            source,
+            host_path,
+            sink: Sink::default(),
+            history: EditHistory::default(),
+            callbacks: Vec::new(),
+            errors: Vec::new(),
+        };
+        (ui, app, divisor)
+    }
+
+    fn settle(ui: &mut HostedSurface, app: &mut App) -> InputResponse {
+        let mut response = InputResponse::default();
+        let commands = drain_actions(
+            app,
+            &mut ClipboardService::default(),
+            (HostWindowId::PRIMARY, SurfaceId::ROOT),
+            ui,
+            None,
+            &mut response,
+            &mut TextLayoutCache::new(),
+        );
+        assert!(commands.is_empty());
+        response
+    }
+
+    #[test]
+    fn phase_a_rejection_discards_the_batch_before_callbacks_and_sink() {
+        let (mut ui, mut app, divisor) = batch();
+        assert!(ui.store.set(divisor, 0.into()));
+        let revision = ui.store.value_revision();
+        assert!(settle(&mut ui, &mut app).suppressed);
+        assert!(matches!(app.errors.as_slice(), [error] if error.contains("zero")));
+        assert!(app.callbacks.is_empty());
+        assert_eq!((app.sink.calls, app.sink.value), (0, 0));
+        assert_eq!(app.history.undo_len(), 0);
+        assert_eq!(app.history.version(), 0);
+        assert_eq!(ui.store.value_revision(), revision);
+        assert!(ui.tree.find_by_key(ui.root, "published").is_none());
+        assert!(!ui.tree.has_input_output());
+    }
+
+    #[test]
+    fn phase_b_publication_precedes_host_delivery_and_defers_callback_edits() {
+        let (mut ui, mut app, _) = batch();
+        assert!(ui.tree.find_by_key(ui.root, "published").is_none());
+        assert!(!settle(&mut ui, &mut app).suppressed);
+        assert!(app.errors.is_empty());
+        assert_eq!(app.callbacks, ["on_actions", "unhandled_action"]);
+        assert_eq!((app.sink.calls, app.sink.value), (1, 1));
+        assert_eq!(app.history.undo_len(), 1);
+        assert!(matches!(ui.tree.pending_actions(),
+            [UiAction::SetPath { path, mode: EditMode::Absolute(UiValue::I64(2)), .. }] if *path == app.host_path));
+
+        assert!(!settle(&mut ui, &mut app).suppressed);
+        assert!(app.errors.is_empty());
+        assert_eq!(
+            app.callbacks,
+            [
+                "on_actions",
+                "unhandled_action",
+                "on_actions",
+                "unhandled_action"
+            ]
+        );
+        assert_eq!((app.sink.calls, app.sink.value), (2, 2));
+        assert_eq!(app.history.undo_len(), 2);
+        assert!(!ui.tree.has_input_output());
+    }
+}
 
 #[cfg(test)]
 mod workspace_tests {
@@ -856,6 +1407,114 @@ mod workspace_tests {
         assert!(lock.blocks_pane(owner, Some(other_pane)));
         assert!(lock.blocks_pane(owner, None));
         assert!(!lock.blocks_pane(owner, Some(pane)));
+    }
+
+    #[test]
+    fn modal_routing_requires_live_credentials_at_every_popup_hop() {
+        use crate::session::popup::authorizes_popup_hop;
+        use fret_core::behaviors::{Layer, LayerKind, PopupHopCredential};
+        use fret_render::Rect;
+
+        let m = HostWindowId::PRIMARY;
+        let p = HostWindowId(2);
+        let q = HostWindowId(3);
+        let sibling = HostWindowId(4);
+        let pane = SurfaceId(7);
+        let lock = ModalInputLock {
+            window: m,
+            pane: Some(pane),
+        };
+        let [mut modal_ui, mut parent_ui, child_ui, sibling_ui] =
+            std::array::from_fn(|_| surface());
+        let modal = modal_ui.tree.spawn(NodeKind::Box, NodeStyle::default());
+        let opener = modal_ui
+            .tree
+            .spawn_child(modal, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let background = modal_ui
+            .tree
+            .spawn_child(modal_ui.root, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        let layout = |tree: &mut UiTree, node| {
+            tree.node_mut(node)
+                .unwrap()
+                .set_bounds(Rect::new(0.0, 0.0, 80.0, 40.0))
+                .unwrap();
+        };
+        for node in [modal_ui.root, modal, opener, background] {
+            layout(&mut modal_ui.tree, node);
+        }
+        layout(&mut parent_ui.tree, parent_ui.root);
+        let credential =
+            |window: HostWindowId, child: &HostedSurface, logical_opener| PopupHopCredential {
+                presented: true,
+                tree: child.tree.id(),
+                surface_root: child.root,
+                logical_opener,
+                opening_generation: window.0,
+            };
+        let sibling_edge = credential(
+            sibling,
+            &sibling_ui,
+            modal_ui.tree.occupant_id(background).unwrap(),
+        );
+        assert!(authorizes_popup_hop(
+            sibling_edge,
+            sibling,
+            &sibling_ui,
+            &modal_ui
+        ));
+        modal_ui
+            .tree
+            .open_layer(modal_ui.root, Layer::new(modal, LayerKind::Modal))
+            .unwrap();
+
+        let p_edge = credential(p, &parent_ui, modal_ui.tree.occupant_id(opener).unwrap());
+        let q_edge = credential(
+            q,
+            &child_ui,
+            parent_ui.tree.occupant_id(parent_ui.root).unwrap(),
+        );
+        let blocked = |window, modal_ui: &HostedSurface, p_edge, q_edge| {
+            lock.blocks_window(window, |hop| {
+                let (edge, owner, surface, child, parent) = match hop {
+                    hop if hop == p => (p_edge, m, pane, &parent_ui, modal_ui),
+                    hop if hop == q => (q_edge, p, SurfaceId(8), &child_ui, &parent_ui),
+                    hop if hop == sibling => (sibling_edge, m, pane, &sibling_ui, modal_ui),
+                    _ => return None,
+                };
+                authorizes_popup_hop(edge, hop, child, parent).then_some((owner, surface))
+            })
+        };
+        assert!(!blocked(p, &modal_ui, p_edge, q_edge));
+        assert!(!blocked(q, &modal_ui, p_edge, q_edge));
+        assert!(blocked(sibling, &modal_ui, p_edge, q_edge));
+
+        let stale = PopupHopCredential {
+            opening_generation: p.0 - 1,
+            ..p_edge
+        };
+        assert!(blocked(q, &modal_ui, stale, q_edge));
+        let unpresented = PopupHopCredential {
+            presented: false,
+            ..q_edge
+        };
+        assert!(blocked(q, &modal_ui, p_edge, unpresented));
+        let wrong_surface = PopupHopCredential {
+            tree: parent_ui.tree.id(),
+            ..q_edge
+        };
+        assert!(blocked(q, &modal_ui, p_edge, wrong_surface));
+
+        modal_ui.tree.retire_occupant(opener).unwrap();
+        let replacement = modal_ui.tree.occupant_id(opener).unwrap();
+        assert_ne!(replacement.epoch, p_edge.logical_opener.epoch);
+        assert!(blocked(q, &modal_ui, p_edge, q_edge));
+        let reissued = PopupHopCredential {
+            logical_opener: replacement,
+            ..p_edge
+        };
+        assert!(!blocked(q, &modal_ui, reissued, q_edge));
     }
 
     #[test]
