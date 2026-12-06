@@ -28,8 +28,11 @@ use fret_inspector::{
     color::{ColorEditKind, ColorPicker, ColorPickerController, ColorPickerEvent},
 };
 use fret_render::Color;
-use fret_test::FretTester;
+use fret_test::{Finder, FretTester};
 use fret_ui_assets::BuiltinAssetProvider;
+
+#[path = "fixtures/cpu_preview.rs"]
+mod cpu_preview;
 
 const HUD: &[(&str, &[u8], &[u8])] = &[
     (
@@ -1986,7 +1989,7 @@ fn two_submenu_levels_route_keyboard_and_restore_focus() {
                     ("id", "snap".into()),
                     ("label", "Snap".into()),
                     ("kind", "checkbox".into()),
-                    ("checked", false.into()),
+                    ("default_checked", false.into()),
                 ]),
             ]),
         )]),
@@ -2160,12 +2163,13 @@ fn tall_submenu_scrolls_to_last_enabled_item_and_rejects_unsupported_branches() 
 struct EnumTarget {
     value: UiValue,
     locked: bool,
+    choices: Vec<fret_data::reflect::SmolStr>,
 }
 
 impl UiReflect for EnumTarget {
     fn schema(&self) -> Cow<'static, UiSchema> {
         Cow::Owned(fret_schema!("Material";
-            "blend" => "Blend mode", FieldKind::Enum(vec!["Opaque".into(), "Additive".into()]);
+            "blend" => "Blend mode", FieldKind::Enum(self.choices.clone());
         ))
     }
 
@@ -2187,6 +2191,16 @@ impl UiReflect for EnumTarget {
 }
 
 struct EnumTargets([EnumTarget; 2]);
+
+impl EnumTargets {
+    fn blend_modes(choices: Vec<fret_data::reflect::SmolStr>) -> Self {
+        Self(["Opaque", "Additive"].map(|value| EnumTarget {
+            value: value.into(),
+            locked: false,
+            choices: choices.clone(),
+        }))
+    }
+}
 
 impl InspectorTargets for EnumTargets {
     fn resolve(&self, target: TargetRef) -> Option<&dyn UiReflect> {
@@ -2265,16 +2279,7 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
         (390.0, 480.0),
     );
     let mut controller = InspectorController::default();
-    let mut targets = EnumTargets([
-        EnumTarget {
-            value: "Opaque".into(),
-            locked: false,
-        },
-        EnumTarget {
-            value: "Additive".into(),
-            locked: false,
-        },
-    ]);
+    let mut targets = EnumTargets::blend_modes(vec!["Opaque".into(), "Additive".into()]);
     controller.set_selection(DocumentId(1), [TargetId(0), TargetId(1)]);
     controller.refresh(&targets);
     let inspector = node(&ui, "property-inspector");
@@ -2423,27 +2428,22 @@ fn inspector_enum_projects_mixed_values_and_rejects_invalid_or_stale_keys() {
 }
 
 #[test]
-fn official_inspector_labels_enum_fields_without_a_numeric_edit_route() {
+fn official_inspector_enum_popup_keeps_the_tail_option_visible_and_clickable() {
     let mut ui = mount(
         r#"
         import "@fret-ui/studio/components/workbench_inspector.fret"
         import "@fret-ui/studio/themes/dark.fret"
         action edit(InspectorEditRequest)
         "#,
-        r#"PropertyInspector(model: { document: 1u64, targets: [0u64, 1u64] }, edit_request: edit)"#,
+        r#"PropertyInspector(model: { document: 1u64, targets: [0u64, 1u64] }, edit_request: edit) {
+            root { width: 370px; height: 390px; flex-shrink: 0 }
+        }"#,
         DataStore::new(),
         (390.0, 480.0),
     );
-    let targets = EnumTargets([
-        EnumTarget {
-            value: "Opaque".into(),
-            locked: false,
-        },
-        EnumTarget {
-            value: "Additive".into(),
-            locked: false,
-        },
-    ]);
+    let mut choices = vec!["Opaque".into(), "Additive".into()];
+    choices.extend((1..=24).map(|index| format!("Blend mode {index:02}").into()));
+    let targets = EnumTargets::blend_modes(choices);
     let root = node(&ui, "property-inspector");
     let mut controller = InspectorController::default();
     ui.with_mount(|tree, store, _, mount| {
@@ -2466,6 +2466,65 @@ fn official_inspector_labels_enum_fields_without_a_numeric_edit_route() {
     assert!(texts.contains(&"Blend mode"));
     assert!(texts.contains(&"Mixed"));
     assert!(ui.tree.find_by_key(field, "input").is_none());
+
+    let finder = Finder::Role(SemanticsRole::ComboBox).and(Finder::Label("Blend mode"));
+    let [trigger] = finder.find(&ui.snapshot()).try_into().unwrap();
+    ui.click(&finder, true).unwrap();
+    pump(&mut ui);
+    let panel = ui
+        .tree
+        .layers()
+        .paint_order()
+        .next()
+        .unwrap_or_else(|| panic!("enum did not open for {:?}", ui.tree.semantic_node(trigger)))
+        .root;
+    let last_label = "Blend mode 24";
+    let last = labelled(&ui, last_label);
+    let [x, y] = point(&ui, last);
+    let bounds = ui.tree.visual_bounds(panel).unwrap();
+    assert!(bounds.height <= 220.0);
+    assert!(!bounds.contains(x, y));
+    let limit = ui.tree.scroll_limit(panel)[1];
+    assert!(limit > 0.0);
+
+    key(&mut ui, KeyCode::End);
+    assert_eq!(
+        ui.tree.semantic_node(trigger).unwrap().active_descendant,
+        Some(last)
+    );
+    assert!(ui.tree.scroll_offset(panel)[1] > 0.0);
+    let [x, y] = point(&ui, last);
+    assert!(ui.tree.visual_bounds(panel).unwrap().contains(x, y));
+    cpu_preview::write(&ui, "studio-property-inspector-enum-end");
+
+    key(&mut ui, KeyCode::Home);
+    let [x, y] = point(&ui, last);
+    assert!(!ui.tree.visual_bounds(panel).unwrap().contains(x, y));
+    assert!(
+        ui.dispatch(InputEvent::Wheel {
+            id: PointerId::Mouse,
+            point: point(&ui, panel),
+            delta: [0.0, limit + 1.0],
+            modifiers: Default::default(),
+        })
+        .consumed
+    );
+    pump(&mut ui);
+    assert_eq!(ui.tree.scroll_offset(panel)[1], limit);
+    let [x, y] = point(&ui, last);
+    assert!(ui.tree.visual_bounds(panel).unwrap().contains(x, y));
+    let last_option = Finder::Role(SemanticsRole::Option).and(Finder::Label(last_label));
+    ui.click(&last_option, true).unwrap();
+    pump(&mut ui);
+    let edits = triggers(&mut ui);
+    let [(name, Some(payload), SeatId::PRIMARY)] = edits.as_slice() else {
+        panic!("expected one inspector edit, got {edits:?}");
+    };
+    assert_eq!(name, "edit");
+    assert_eq!(
+        payload.as_object().unwrap()["value"].as_str(),
+        Some(last_label)
+    );
 }
 
 #[test]

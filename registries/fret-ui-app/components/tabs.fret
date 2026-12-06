@@ -135,6 +135,10 @@ style (.app-tabs-panel) {
     gap: $(space.xs)
     padding: $(space.sm)
 }
+style (.app-tabs-panel:focus-visible) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
 style (.app-tabs-copy) {
     color: $(text.secondary)
     font-family: $(font.ui)
@@ -212,7 +216,6 @@ export template Tabs {
                         text &tabs_content {
                             class: "app-tabs-copy"
                             value: tab.content
-                            focusable: true
                         }
                     }
                 }

@@ -103,6 +103,37 @@ impl NodeMetrics {
 type ArgNames = SmallVec<[SmolStr; 4]>;
 type Ops = SmallVec<[ExprOp; 8]>;
 
+/// Identifies the expansion that issued a lexical reference. Scope ordinals are local to it.
+#[derive(Debug, Clone)]
+pub(crate) struct NodeRefEpoch(Arc<str>);
+
+impl NodeRefEpoch {
+    fn new() -> Self {
+        let id = smol_str::format_smolstr!("{}", crate::store::next_id());
+        Self(Arc::from(id.as_str()))
+    }
+
+    pub(crate) fn target<'a>(&self, value: &'a UiValue) -> Option<(usize, &'a str)> {
+        let [Str(epoch), U64(scope), Str(handle)] = value.as_list()? else {
+            return None;
+        };
+        // Only the expansion can issue this marker. An equal wire string has its own allocation.
+        if !Arc::ptr_eq(epoch, &self.0) {
+            return None;
+        }
+        Some((usize::try_from(*scope).ok()?, handle.strip_prefix('#')?))
+    }
+}
+
+fn scoped_node_ref(target: &Arc<[UiValue; 3]>, max_bytes: usize) -> Result<UiValue, EvalError> {
+    let [_, _, handle] = target.as_ref();
+    if handle.as_str().is_some_and(|text| text.len() > max_bytes) {
+        return Err(EvalError::StringLimit);
+    }
+    let target = Arc::clone(target);
+    Ok(UiValue::List(target))
+}
+
 pub(crate) enum ActionResult<'a> {
     Name(&'a str),
     Path(PathId),
@@ -314,6 +345,38 @@ impl CompiledExpr {
         }
     }
 
+    pub(crate) fn lexical_node_ref(scope: usize, handle: &str) -> Self {
+        let text = smol_str::format_smolstr!("#{handle}");
+        Self::stack(smallvec![NodeRef(scope, Arc::from(text.as_str()))])
+    }
+
+    /// Materialize lexical targets for semantic relations. Other consumers still read `#handle`.
+    pub(crate) fn scope_node_refs(&mut self, epoch: &mut Option<NodeRefEpoch>) {
+        if let StackOps(code) = self {
+            for op in &mut code.0.ops {
+                match op {
+                    NodeRef(scope, handle) => {
+                        let epoch = epoch.get_or_insert_with(NodeRefEpoch::new);
+                        *op = ScopedNodeRef(Arc::new([
+                            Str(Arc::clone(&epoch.0)),
+                            U64(*scope as u64),
+                            Str(Arc::clone(handle)),
+                        ]));
+                    }
+                    Nested(expr) => Arc::make_mut(expr).scope_node_refs(epoch),
+                    Match(table) => {
+                        for op in &mut Arc::make_mut(table).program.ops {
+                            if let Nested(expr) = op {
+                                Arc::make_mut(expr).scope_node_refs(epoch);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// Returns the access encoded by a single path or resolved vector component.
     pub fn path_access(&self) -> Option<PathAccess<PathId>> {
         match self {
@@ -424,8 +487,8 @@ impl CompiledExpr {
                 Path(path) => smallvec![ActionResult::Path(*path)],
                 Metric(_) | MatchPayload(..) => SmallVec::new(),
                 Try(_) => continue,
-                Literal(Str(name)) => smallvec![ActionResult::Name(name)],
-                Literal(_) => SmallVec::new(),
+                Literal(Str(name)) | NodeRef(_, name) => smallvec![ActionResult::Name(name)],
+                Literal(_) | ScopedNodeRef(_) => SmallVec::new(),
                 Nested(expr) => expr.action_results(),
                 Match(table) => {
                     stack.pop();
@@ -500,6 +563,7 @@ impl CompiledExpr {
                         let operand = match op {
                             Path(path) => declared_type(*path),
                             Literal(value) => Some(ExprType::from_kind(ValueKind::from(value))),
+                            NodeRef(..) => Some(ExprType::from_kind(ValueKind::Str)),
                             Nested(expr) => expr.infer_type(declared_type, true),
                             _ => None,
                         }?;
@@ -540,6 +604,8 @@ impl CompiledExpr {
                     ),
                 )),
                 Literal(value) => Some(ExprType::from_kind(value.into())),
+                NodeRef(..) => Some(ExprType::from_kind(ValueKind::Str)),
+                ScopedNodeRef(_) => Some(ExprType::from_kind(ValueKind::List)),
                 Nested(expr) => expr.infer_type(declared_type, strict),
                 Match(table) => {
                     stack.pop()?;
@@ -1034,6 +1100,8 @@ impl EvalScratch {
             Path(path) => Cow::Borrowed(inputs.values.read(*path)?),
             Metric(metric) => Cow::Owned(metric.value(inputs.metrics)),
             Literal(value) => Cow::Borrowed(value),
+            NodeRef(_, handle) => Cow::Owned(Str(Arc::clone(handle))),
+            ScopedNodeRef(target) => Cow::Owned(scoped_node_ref(target, inputs.max_bytes)?),
             Nested(expr) => Cow::Owned(self.eval(expr, inputs, append_end)?),
             MatchPayload(depth, _) => Cow::Owned(self.payload(*depth)?),
             _ => return Err(EvalError::StringLimit),
@@ -1146,6 +1214,8 @@ impl EvalScratch {
                 Path(path) => inputs.values.read(*path)?.clone(),
                 Metric(metric) => metric.value(inputs.metrics),
                 Literal(value) => value.clone(),
+                NodeRef(_, handle) => Str(Arc::clone(handle)),
+                ScopedNodeRef(target) => scoped_node_ref(target, inputs.max_bytes)?,
                 Nested(expr) => self.eval(expr, inputs, None)?,
                 Match(table) => {
                     let scrutinee = self.stack.pop().ok_or(EvalError::InvalidOperand)?;

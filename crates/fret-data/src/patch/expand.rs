@@ -27,7 +27,7 @@ use crate::blueprint::{
     SourceSpan as Span, SpanCheck, UiBlueprint, commit_policy, fail, invalid, parameter_name,
     path_head, typed_property, use_argument,
 };
-use crate::expr::{CompiledExpr as Expr, ExprOptions, ExprType, PathAccess};
+use crate::expr::{CompiledExpr as Expr, ExprOptions, ExprType, NodeRefEpoch, PathAccess};
 use crate::macros::accessors;
 use crate::motion;
 use crate::motion::Effect;
@@ -1571,6 +1571,7 @@ pub(super) struct Expansion<'a> {
     attribute_owners: usize,
     pub(super) link_scope: usize,
     pub(super) has_links: bool,
+    pub(super) node_ref_epoch: Option<NodeRefEpoch>,
     conditional_parts: usize,
     slot_outputs: FxHashMap<(SmolStr, SmolStr, Vec<ValueKey>), bool>,
     active_slot_probes: FxHashSet<(SmolStr, SmolStr, Vec<ValueKey>)>,
@@ -1945,7 +1946,7 @@ impl<'program> Expansion<'program> {
                 .strip_prefix('&')
                 .filter(|reference| !reference.contains('.'))
             {
-                return Expr::literal(UiValue::from(format_smolstr!("#{reference}")));
+                return Expr::lexical_node_ref(scope.link_scope, reference);
             }
             if let Some(slot) = name.strip_prefix("@slot:") {
                 return Expr::literal(Bool(scope.project_slot(slot).is_some()));
@@ -2828,11 +2829,13 @@ impl<'program> Expansion<'program> {
         parameters: &[(&str, ParameterSupply)],
         theme: &ThemeScope,
         param: &Node,
+        invocation: usize,
     ) -> Checked<Expr> {
         let scope = Box::new(Scope {
             locals: values,
             parameters,
             theme: theme.clone(),
+            link_scope: invocation,
             ..Scope::default()
         });
         let entry = param.arg(1).or_else(|| param.prop("default"));
@@ -3001,6 +3004,7 @@ impl<'program> Expansion<'program> {
                 bound_parameters.push(name);
             }
         }
+        let invocation = self.new_link_scope();
         for param in params() {
             let name = param.name()?;
             if param.flag("inout-required") && !bound_parameters.contains(&name) {
@@ -3018,7 +3022,7 @@ impl<'program> Expansion<'program> {
                     invalid(call.span, format!("missing required argument `{name}`")).into(),
                 );
             }
-            let value = self.bind_default_param(&values, &parameters, theme, param)?;
+            let value = self.bind_default_param(&values, &parameters, theme, param, invocation)?;
             values.push((name, value));
             parameters.push((name, ParameterSupply::Omitted));
         }
@@ -3036,7 +3040,6 @@ impl<'program> Expansion<'program> {
             call.span.ensure(rest, "template has no Props receiver")?;
         }
         let mut part_forwards = Vec::new();
-        let invocation = self.new_link_scope();
         let mut instance_styles = Vec::new();
         instance_styles.extend(caller.instance_styles.iter().map(|style| InstanceStyle {
             root: style.root && caller.at_component_root,
@@ -4329,6 +4332,9 @@ impl<'program> Expansion<'program> {
                 value
             } else {
                 let mut expr = match override_value { Some(expr) => expr, None => self.bind(scope, entry)? };
+                if SemanticProperty::RELATIONS.iter().any(|field| field.name() == name) {
+                    expr.scope_node_refs(&mut self.node_ref_epoch);
+                }
                 if binding
                     && let Some(PathAccess { base, channel: Some(channel) }) = expr.path_access() {
                     let id = entry.need(self.store.project_channel(base, channel), "unavailable vector binding")?;
@@ -4406,6 +4412,7 @@ impl<'a> Expansion<'a> {
             attribute_owners: 0,
             link_scope: 0,
             has_links: false,
+            node_ref_epoch: None,
             conditional_parts: 0,
             slot_outputs: FxHashMap::default(),
             active_slot_probes: FxHashSet::default(),

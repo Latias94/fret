@@ -1,8 +1,8 @@
 use std::{borrow::Cow, time::Duration};
 
 use fret_core::{
-    ActiveInputDevice, ChangeSource, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
-    NodeId, NodeKind, PseudoState, SeatId, UiAction,
+    ActiveInputDevice, ChangeSource, CommandDescriptor, CursorIcon, InputEvent, KeyCode, KeyStroke,
+    Modifiers, NavDirection, NodeId, NodeKind, PseudoState, SeatId, UiAction,
     behaviors::{Layer, LayerKind, PlacementTarget},
     input::{PointerId, PointerPhase},
     layout::{Direction, OverscrollBehavior},
@@ -18,14 +18,16 @@ use fret_render::{
     Affine2d, BackgroundClip, BorderWidths, Color, DrawCmd, GlyphRunSource, PixelSnap,
     PositionedGlyph, QuadPaint, Rect,
 };
-use fret_test::{Finder, FretTester, check_a11y_invariants};
+use fret_test::{Finder, FretTester, check_a11y_invariants, golden::CpuGoldenRenderer};
 use swash::{
     FontRef,
     scale::ScaleContext,
     zeno::{Angle, Transform},
 };
 
-use super::{Pack, keyed, mount_registry_fixture, record, set_list, tags, text, token};
+use super::{
+    Pack, cpu_preview, keyed, mount_registry_fixture, record, set_list, tags, text, token,
+};
 
 const SIZE: [u32; 2] = [512, 384];
 const SCALE: f32 = 2.0;
@@ -1231,6 +1233,197 @@ fn visual_qa_rtl_presentation_and_mirroring() {
             center(tip)[0] < center(ink)[0],
             "RTL chevron must point left"
         );
+    }
+}
+
+#[test]
+fn breadcrumb_chevron_ink_points_toward_the_next_segment() {
+    for (registry, role) in [
+        ("app", SemanticsRole::Navigation),
+        ("studio", SemanticsRole::Group),
+    ] {
+        let mut ui = mount(
+            registry,
+            "light",
+            r#"Breadcrumb(items: [{ id: "assets", label: "Assets" }, { id: "meshes", label: "Meshes" }])"#,
+            DataStore::new(),
+        );
+        let mut cpu = CpuGoldenRenderer::default();
+        for (direction, suffix, rtl) in [
+            (Direction::Ltr, "ltr", false),
+            (Direction::Rtl, "rtl", true),
+        ] {
+            ui.tree
+                .set_root_language(direction, Some(if rtl { "ar" } else { "en" }.into()));
+            settle(&mut ui);
+            let nav = only(&ui, Finder::Role(role));
+            let icon = ui
+                .tree
+                .children(nav)
+                .iter()
+                .copied()
+                .find(|&node| matches!(ui.tree.kind(node), Some(NodeKind::Icon(_))))
+                .unwrap();
+            let bounds = visual(&ui, icon);
+            let clip = Rect::new(
+                bounds.x * SCALE,
+                bounds.y * SCALE,
+                bounds.width * SCALE,
+                bounds.height * SCALE,
+            );
+            let image = cpu.capture(&ui).unwrap().image;
+            let ground = image.pixel(2, 2).unwrap();
+            let ink = image
+                .ink_bounds(clip, ground, 2)
+                .expect("visible breadcrumb chevron");
+            let middle = Rect::new(ink.x, center(ink)[1] - 1.0, ink.width, 2.0);
+            let tip = image.ink_bounds(middle, ground, 2).expect("chevron tip");
+            let dx = center(tip)[0] - center(ink)[0];
+            assert!(
+                if rtl { dx < -1.0 } else { dx > 1.0 },
+                "{registry} {suffix}: {ink:?}, {tip:?}"
+            );
+            cpu_preview::write(&ui, &format!("{registry}-breadcrumb-{suffix}"));
+        }
+    }
+}
+
+#[test]
+fn app_static_tab_panel_has_a_visible_keyboard_focus_stroke() {
+    for theme in ["light", "dark", "high-contrast"] {
+        let mut ui = mount(
+            "app",
+            theme,
+            r#"Tabs(items: [{ id: "summary", label: "Summary", content: "Static tab content" }], selected: "summary") {
+                root { width: 280px }
+            }"#,
+            DataStore::new(),
+        );
+        settle(&mut ui);
+        let panel = only(&ui, Finder::Role(SemanticsRole::TabPanel));
+        let tab = only(&ui, Finder::Role(SemanticsRole::Tab));
+        let rect = visual(&ui, panel);
+        let sample = [
+            (SCALE * (rect.x + 1.0)) as u32,
+            (SCALE * center(rect)[1]) as u32,
+        ];
+        let mut cpu = CpuGoldenRenderer::default();
+        let rest = cpu.capture(&ui).unwrap().image;
+        super::key(&mut ui, KeyCode::Tab);
+        assert_eq!(ui.tree.focused(), Some(tab), "{theme}");
+        super::key(&mut ui, KeyCode::Tab);
+        assert_eq!(ui.tree.focused(), Some(panel), "{theme}");
+        settle(&mut ui);
+        let focused = cpu.capture(&ui).unwrap().image;
+        assert_ne!(
+            rest.pixel(sample[0], sample[1]),
+            focused.pixel(sample[0], sample[1]),
+            "{theme}"
+        );
+        cpu_preview::write(&ui, &format!("app-tabs-focus-{theme}"));
+    }
+}
+
+#[test]
+fn app_input_group_grows_to_fit_text_affixes_at_double_text_scale() {
+    let mut ui = mount(
+        "app",
+        "light",
+        r#"InputGroup(prefix_text: "Ågj", suffix_text: "Hg") {
+            root { width: 340px }
+            text_input &editor { key: "editor"; class: "app-field-control"; value: "Name" }
+        }"#,
+        DataStore::new(),
+    );
+    settle(&mut ui);
+    let group = keyed(&ui, "input_group");
+    let original_height = visual(&ui, group).height;
+    let mut viewport =
+        fret_core::layout::ViewportMetrics::new(SIZE.map(|dimension| dimension as f32));
+    viewport.root_font_size *= 2.0;
+    ui.set_viewport(viewport);
+    settle(&mut ui);
+    let frame = visual(&ui, group);
+    assert!(
+        frame.height > original_height,
+        "{frame:?} vs {original_height}"
+    );
+    let editor = visual(&ui, keyed(&ui, "editor"));
+    assert_eq!(editor.height, content(&ui, group).height);
+    let affix_color = token(&ui, "$text.secondary");
+    let glyphs: Vec<_> = text_glyphs_with_clip(&ui)
+        .filter(|(color, _, _)| *color == affix_color)
+        .collect();
+    assert_glyph_text(
+        &ui,
+        &glyphs
+            .iter()
+            .map(|(_, glyph, _)| *glyph)
+            .collect::<Vec<_>>(),
+        "ÅgjHg",
+    );
+    let mut outlines = ScaleContext::new();
+    for (_, glyph, clip) in glyphs {
+        let ink = glyph_outline(&ui, &mut outlines, glyph);
+        let clip = clip.expect("affix lies inside the input frame clip");
+        assert!(contains_ink(clip, ink), "ink {ink:?}, clip {clip:?}");
+    }
+    cpu_preview::write(&ui, "app-input-group-text-scale-2");
+}
+
+#[test]
+fn registered_disabled_commands_keep_disabled_ink_and_cursor_while_hovered() {
+    for (registry, body) in [
+        ("app", "CommandPalette(open: overlay_open)"),
+        ("studio", r#"CommandPalette(open: overlay_open, query: "")"#),
+    ] {
+        let mut store = DataStore::new();
+        let open = store.path("open");
+        assert!(store.set(open, false.into()));
+        let command = store.action_interner_mut().intern("test.unavailable");
+        let mut ui = mount(registry, "light", body, store);
+        ui.tree.commands_mut().register(
+            CommandDescriptor::new(command, "Unavailable command").with_enablement(|_, _, _| false),
+        );
+        assert!(ui.store.set(open, true.into()));
+        settle(&mut ui);
+        let finder = Finder::Role(SemanticsRole::Option).and(Finder::Label("Unavailable command"));
+        let row = only(&ui, finder);
+        let ink = token(&ui, "$text.disabled");
+        assert!(
+            ui.tree
+                .semantic_flags(row)
+                .contains(SemanticsFlags::DISABLED)
+        );
+        assert!(!ui.tree.pseudo_state(row).contains(PseudoState::DISABLED));
+        assert_eq!(ui.tree.state_attr(row, "data-disabled"), Some("true"));
+        let style = ui.tree.style(row).unwrap();
+        assert_eq!(style.text_color, ink);
+        assert_eq!(style.background.a, 0.0);
+        if registry == "app" {
+            let [label, shortcut] = ui.tree.children(row) else {
+                panic!("expected a label and shortcut on the App result");
+            };
+            for child in [*label, *shortcut] {
+                assert_eq!(ui.tree.state_attr(child, "data-disabled"), Some("true"));
+                assert_eq!(ui.tree.style(child).unwrap().text_color, ink);
+            }
+        }
+
+        let point = center(visual(&ui, row));
+        ui.dispatch(PointerPhase::Move([0.0, 0.0]).at(PointerId::Mouse, point));
+        settle(&mut ui);
+        assert_eq!(ui.tree.cursor_icon(PointerId::Mouse), CursorIcon::Default);
+        assert_eq!(ui.tree.style(row).unwrap().background.a, 0.0);
+        ui.dispatch(
+            PointerPhase::Down(fret_core::PointerButton::Primary).at(PointerId::Mouse, point),
+        );
+        settle(&mut ui);
+        assert_eq!(ui.tree.style(row).unwrap().background.a, 0.0);
+        ui.dispatch(
+            PointerPhase::Up(fret_core::PointerButton::Primary).at(PointerId::Mouse, point),
+        );
+        assert!(ui.take_output().actions.is_empty());
     }
 }
 

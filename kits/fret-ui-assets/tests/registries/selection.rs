@@ -2,8 +2,8 @@ use std::{iter, time::Duration};
 
 use fret_base::{WriteOutcome, WriteRejection};
 use fret_core::{
-    EditMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind,
-    PseudoState, UiAction, UiTree,
+    ChangeReason, ChangeSource, EditMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection,
+    NodeId, NodeKind, PseudoState, UiAction, UiTree,
     input::EditPhase,
     layout::Direction,
     semantics::{SemanticsFlags, SemanticsRole},
@@ -11,7 +11,7 @@ use fret_core::{
 use fret_data::{DataStore, UiValue};
 use fret_test::{Finder, FretTester};
 
-use super::{mount_registry_fixture, token};
+use super::{ExpectedWrite, accept_write, mount_registry_fixture, token};
 
 const SELECT: &str = r#"
 @fret(1)
@@ -314,7 +314,14 @@ fn select_falls_back_when_the_controlled_key_is_disabled_or_removed() {
     open_select(&mut ui);
     key(&mut ui, KeyCode::Enter, Modifiers::default());
     let control = keyed(&ui, "select");
-    super::accept_write(&mut ui, control, chosen, "balanced");
+    accept_write(
+        &mut ui,
+        control,
+        chosen,
+        "balanced",
+        ExpectedWrite::Base("high".into()),
+        (ChangeSource::Keyboard, ChangeReason::StepKey),
+    );
     assert!(
         ui.tree
             .semantic_flags(popup)

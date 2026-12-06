@@ -12,10 +12,11 @@ use fret_base::{ControlId, ControlKind};
 use fret_core::{
     FocusMode, InputEvent, KeyCode, NodeId, PointerButton, PointerId, PseudoState, UiAction,
     behaviors::Interaction,
+    paint::PaintCache,
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
 };
 use fret_data::{BlueprintError, WriterAuthority};
-use fret_render::{Color, Rect};
+use fret_render::{Color, DrawList, Rect};
 use fret_tooling::oracle::{self, FocusBaseline};
 use serde::Serialize;
 
@@ -103,6 +104,9 @@ impl Smoke<'_, '_> {
                     .can_interact_in(root, node, Interaction::Focus)
         });
         let mut visited = HashSet::new();
+        let mut paint = PaintCache::new();
+        paint.enable_damage_tracking();
+        let mut draw = DrawList::new();
         for _ in 0..=self.locations.len() {
             self.probe.key(KeyCode::Tab)?;
             self.settle()?;
@@ -120,12 +124,13 @@ impl Smoke<'_, '_> {
                 break;
             }
             self.counts.keyboard_targets += 1;
+            self.probe.extract_public(&mut paint, &mut draw);
             if let Some(finding) = oracle::inspect_focus(
-                tree,
+                self.probe.runtime.tree,
                 root,
                 self.viewport(),
                 &baseline,
-                self.probe.runtime.paint_cache,
+                &paint,
                 Color::TRANSPARENT,
             ) {
                 self.report.record_oracle(finding);

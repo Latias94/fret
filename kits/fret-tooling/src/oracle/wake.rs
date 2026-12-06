@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     CoverageLimit, Measurements, OracleFinding, OracleReport, OracleStatus, OracleVerdict,
-    public_key,
+    presents_public_text, public_key,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,11 +24,19 @@ pub struct WakeObservation {
 }
 
 impl WakeObservation {
-    /// Sample after presentation and before consuming the next-frame request.
+    /// Sample public wake attribution after presentation and before consuming the next-frame request.
     pub fn capture(tree: &UiTree, root: NodeId, repainted: bool, motion_busy: bool) -> Self {
         let sources = tree
             .active_wake_sources(root)
             .into_iter()
+            .filter(|entry| {
+                !matches!(
+                    entry.kind,
+                    WakeSourceKind::CaretBlink | WakeSourceKind::TextSelectionScroll
+                ) || entry
+                    .node
+                    .is_none_or(|node| presents_public_text(tree, node))
+            })
             .map(|entry| WakeAttribution {
                 source: entry.kind,
                 node_id: entry.node,

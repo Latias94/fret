@@ -180,7 +180,8 @@ export template WorkbenchOutlinerRow {
                     root { pointer-filter: "ignore-tree" }
                 }
             }
-            button &outline_layer {
+            button &outline_layer export @part(layer) {
+                key: "outline-layer"
                 class: "outline-command"
                 aria-label: "Change object layer"
                 on click => emit editor_outliner_layer(row_key)

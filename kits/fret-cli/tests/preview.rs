@@ -236,6 +236,108 @@ fn cpu_annotation_latency() {
 }
 
 #[test]
+fn public_preview_redacts_password_paint_and_text_scale_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("editor.fret");
+    let mock = temp.path().join("mock.json");
+    let png = temp.path().join("editor.png");
+    fs::write(
+        &source,
+        r#"@fret(1)
+extern draft: String
+extern caption: String
+style (text_input:focus-visible) { ring-width: 2; ring-color: #fff }
+template Main {
+    col {
+        bg: #091625
+        text_input {
+            key: "private_editor"
+            test-id: "private_test_id"
+            secret: true
+            value: draft
+            placeholder: "Password"
+            select-all-on-focus: true
+            caret-blink-ms: 16
+            width: 120px
+            height: 28px
+            color: #fff
+            bg: #246
+        }
+        text(draft) { secret: true; align-self: "start"; height: 12px }
+        text(caption) {
+            key: "caption"
+            width: 150px
+            height: 50px
+            font-size: 0.75rem
+            color: #fff
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let args = [
+        "--check",
+        source.to_str().unwrap(),
+        "--size=160x100",
+        "--text-scale=2",
+        "--focus=private_editor",
+        "--data",
+        mock.to_str().unwrap(),
+        "--out",
+        png.to_str().unwrap(),
+    ];
+    let capture = |draft: &str, caption: &str| {
+        fs::write(
+            &mock,
+            json!({"draft": draft, "caption": caption}).to_string(),
+        )
+        .unwrap();
+        (preview(&args, true), fs::read(&png).unwrap())
+    };
+    let (baseline, pixels) = capture("", "");
+    assert_eq!(phase(&baseline, "pixels"), "passed");
+    let mut reader = png::Decoder::new(Cursor::new(&pixels)).read_info().unwrap();
+    let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut rgba).unwrap();
+    let (rgba, remainder) = rgba.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(rgba.contains(&[0x22, 0x44, 0x66, 0xff]));
+
+    let editor = baseline["semantics"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|node| node["role"] == "PasswordInput")
+        .unwrap();
+    assert_eq!(editor["focused"], true);
+    for property in ["value", "test_id", "placeholder"] {
+        assert!(editor[property].is_null());
+    }
+    assert!(!baseline.to_string().contains("private_editor"));
+    let oracle_has = |report: &Value, rule: &str, verdict: &str| {
+        report["oracle"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["rule_id"] == rule && finding["verdict"] == verdict)
+    };
+    assert!(oracle_has(&baseline, "focus_indicator", "pass"));
+    assert!(oracle_has(&baseline, "text-scale-2x", "needs_review"));
+    for draft in ["x", "A long private draft with e\u{301} and 🦊"] {
+        let (report, image) = capture(draft, "");
+        assert_eq!(report, baseline);
+        assert!(
+            image == pixels,
+            "public pixels changed with the password draft"
+        );
+    }
+    let (report, image) = capture("x", "Caption");
+    assert!(image != pixels, "public text must still paint");
+    assert!(oracle_has(&report, "text-scale-2x", "pass"));
+}
+
+#[test]
 fn studio_panel_renders_all_three_palettes() {
     let temp = tempfile::tempdir().unwrap();
     let png = temp.path().join("studio.png");

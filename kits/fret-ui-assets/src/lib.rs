@@ -3,10 +3,23 @@
 use std::sync::OnceLock;
 
 use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, AssetUri, PackageRoots};
+#[cfg(feature = "manifest-json")]
 use serde::{Deserialize, Serialize};
 
+/// Entry point, descriptors, and controller runtime for the App core catalog.
+#[cfg(feature = "app-core")]
+pub mod app_core {
+    pub use fret_base::{
+        BaseRuntime, CONTROL_TAGS, builtin_descriptor_catalog as descriptor_catalog,
+    };
+
+    /// Canonical URI of the App core entry point.
+    pub const ENTRY: &str = "@fret-ui/app/core.fret";
+}
+
 /// Versioned catalog for a set of packages distributed together.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "manifest-json", derive(Serialize, Deserialize))]
 pub struct AssetBundleManifest {
     pub schema_version: u32,
     pub bundle_id: String,
@@ -14,6 +27,7 @@ pub struct AssetBundleManifest {
     pub packages: Vec<PackageManifest>,
 }
 
+#[cfg(feature = "manifest-json")]
 impl AssetBundleManifest {
     /// Serializes the manifest in field and list order. Built-in packages and entries
     /// are sorted by package ID and canonical URI, respectively.
@@ -23,11 +37,12 @@ impl AssetBundleManifest {
 }
 
 /// The assets and runtime requirements of one logical package.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "manifest-json", derive(Serialize, Deserialize))]
 pub struct PackageManifest {
     pub package_id: String,
     pub assets: Vec<AssetEntry>,
-    /// External widget kits needed by this package's authored templates.
+    /// Fret crates supplying controller tags used by this package's authored templates.
     pub required_kits: Vec<String>,
     pub l10n_uris: Vec<String>,
     /// Both standalone sprite images and atlas descriptors.
@@ -37,7 +52,8 @@ pub struct PackageManifest {
 }
 
 /// A canonical URI and the fingerprint of its exact asset bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "manifest-json", derive(Serialize, Deserialize))]
 pub struct AssetEntry {
     pub uri: String,
     pub kind: AssetKind,
@@ -45,11 +61,12 @@ pub struct AssetEntry {
     pub content_hash: String,
     /// For built-in assets, the first eight SHA-256 bytes interpreted as a big-endian `u64`.
     /// Encoded as a decimal string in the manifest so all 64 bits survive a JSON round-trip.
-    #[serde(with = "decimal_u64")]
+    #[cfg_attr(feature = "manifest-json", serde(with = "decimal_u64"))]
     pub revision: u64,
     pub byte_len: usize,
 }
 
+#[cfg(feature = "manifest-json")]
 mod decimal_u64 {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
@@ -68,8 +85,9 @@ mod decimal_u64 {
 }
 
 /// The format or role of an asset in a bundle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "manifest-json", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "manifest-json", serde(rename_all = "snake_case"))]
 pub enum AssetKind {
     Blueprint,
     Localization,

@@ -86,13 +86,13 @@ export template Vec3Row {
             on reset => emit self::reset()
             on keyframe => emit self::keyframe()
             on copy => emit self::copy()
-            slot control {
+            slot control(reason_ref) {
                 row &axes export @part(axes) {
                     key: "axes"
                     class: "studio-vec3-axes"
                     ScrubNumber &scrub_x(
                         target <=>? (x ?? value[0]), label: "X", axis: "x",
-                        indicator: $(axis.x.base), accessible_name: f"{label} X",
+                        indicator: $(axis.x.base), accessible_name: f"{label} X", reason_ref: reason_ref,
                         compact: true, joined: true, step: step, precision: precision,
                         drag_speed: drag_speed, read_only: read_only, disabled: disabled, feedback: false, grow: 1,
                     ) {
@@ -100,7 +100,7 @@ export template Vec3Row {
                     }
                     ScrubNumber &scrub_y(
                         target <=>? (y ?? value[1]), label: "Y", axis: "y",
-                        indicator: $(axis.y.base), accessible_name: f"{label} Y",
+                        indicator: $(axis.y.base), accessible_name: f"{label} Y", reason_ref: reason_ref,
                         compact: true, joined: true, step: step, precision: precision,
                         drag_speed: drag_speed, read_only: read_only, disabled: disabled, feedback: false, grow: 1,
                     ) {
@@ -108,7 +108,7 @@ export template Vec3Row {
                     }
                     ScrubNumber &scrub_z(
                         target <=>? (z ?? value[2]), label: "Z", axis: "z",
-                        indicator: $(axis.z.base), accessible_name: f"{label} Z",
+                        indicator: $(axis.z.base), accessible_name: f"{label} Z", reason_ref: reason_ref,
                         compact: true, joined: true, step: step, precision: precision,
                         drag_speed: drag_speed, read_only: read_only, disabled: disabled, feedback: false, grow: 1,
                     ) {

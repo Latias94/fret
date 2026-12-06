@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
 use fret_core::{
-    NodeId, UiTree, layout::Length, paint::inspect_text_runs, semantics::SemanticsFlags,
+    NodeId, UiTree,
+    layout::Length,
+    paint::{PaintCache, extract_public_draw_list, inspect_text_runs},
     text::TextLayoutCache,
 };
 use fret_render::{
@@ -9,7 +11,10 @@ use fret_render::{
     raster::{GlyphRaster, GlyphRasterizer, MAX_MASK_EXTENT},
 };
 
-use super::{CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict};
+use super::{
+    CoverageLimit, Measurements, OracleFinding, OracleStatus, OracleVerdict, presents_public_text,
+    public_key,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum PathSegment {
@@ -35,7 +40,8 @@ pub struct TextScaleSample {
 }
 
 impl TextScaleSample {
-    /// Samples the laid-out surface and emitted glyphs at its physical DPI.
+    /// Samples public glyph ink at the surface's physical DPI.
+    /// The original frame is needed for Core to recover text run ownership.
     pub fn capture(
         tree: &UiTree,
         root: NodeId,
@@ -47,16 +53,25 @@ impl TextScaleSample {
         let mut nodes = BTreeMap::new();
         let dpi = tree.surface_mapping(root).map_or(dpi, |map| map.scale());
         let presented = visible_glyph_sizes(tree, root, text, draw, dpi);
+        let has_glyphs = !presented.is_empty()
+            || (!draw.glyphs().is_empty() && {
+                let mut public_draw = DrawList::new();
+                extract_public_draw_list(
+                    tree,
+                    root,
+                    text,
+                    &mut PaintCache::new(),
+                    dpi,
+                    &mut public_draw,
+                );
+                !public_draw.glyphs().is_empty()
+            });
         let mut siblings = BTreeMap::<_, Vec<_>>::new();
         for node in tree.node_ids() {
             if tree.interaction_root(node) != root
                 || !tree.eligibility(node).is_painted()
                 || tree.is_exiting_subtree(node)
-                || tree.semantic_flags(node).intersects(
-                    SemanticsFlags::SECRET
-                        | SemanticsFlags::AGENT_HIDDEN
-                        | SemanticsFlags::DEBUG_OVERLAY,
-                )
+                || !presents_public_text(tree, node)
             {
                 continue;
             }
@@ -100,7 +115,7 @@ impl TextScaleSample {
                     path.clone(),
                     TextSample {
                         node,
-                        key: super::public_key(tree, node).map(str::to_owned),
+                        key: public_key(tree, node).map(str::to_owned),
                         rem,
                         ppem,
                     },
@@ -136,7 +151,7 @@ impl TextScaleSample {
         }
         Self {
             nodes,
-            has_glyphs: !draw.glyphs().is_empty(),
+            has_glyphs,
             overlaps,
         }
     }
@@ -153,6 +168,9 @@ fn visible_glyph_sizes(
     let mut rasterizer = GlyphRasterizer::default();
     let mut image = Default::default();
     inspect_text_runs(tree, root, text, draw, dpi, |node, run, fonts| {
+        if !presents_public_text(tree, node) || tree.is_exiting_subtree(node) {
+            return;
+        }
         let raster = run
             .affine()
             .and_then(|affine| GlyphRaster::screen(dpi, affine))
@@ -197,10 +215,10 @@ fn node_path(tree: &UiTree, root: NodeId, mut node: NodeId) -> Option<NodePath> 
         let parent = tree.parent(node)?;
         let siblings = tree.children(parent);
         let index = siblings.iter().position(|&child| child == node)?;
-        path.push(if let Some(key) = tree.key(node) {
+        path.push(if let Some(key) = public_key(tree, node) {
             let occurrence = siblings[..index]
                 .iter()
-                .filter(|&&child| tree.key(child) == Some(key))
+                .filter(|&&child| public_key(tree, child) == Some(key))
                 .count();
             PathSegment::Key(key.into(), occurrence)
         } else {

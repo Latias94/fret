@@ -246,11 +246,16 @@ fn valid_bounds(rect: Rect) -> bool {
 }
 
 pub fn public_key(tree: &UiTree, node: NodeId) -> Option<&str> {
-    (!tree
-        .semantic_flags(node)
-        .intersects(SemanticsFlags::SECRET | SemanticsFlags::AGENT_HIDDEN))
-    .then(|| tree.key(node))
-    .flatten()
+    presents_public_text(tree, node)
+        .then(|| tree.key(node))
+        .flatten()
+}
+
+/// Whether public observations can include the node's text and editing affordances.
+pub fn presents_public_text(tree: &UiTree, node: NodeId) -> bool {
+    !tree.semantic_flags(node).intersects(
+        SemanticsFlags::SECRET | SemanticsFlags::AGENT_HIDDEN | SemanticsFlags::DEBUG_OVERLAY,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

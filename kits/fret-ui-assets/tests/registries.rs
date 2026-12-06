@@ -7,8 +7,8 @@ use std::{
 };
 
 use fret_core::{
-    CueId, CueTrigger, HapticKind, InputEvent, KeyCode, KeyStroke, NodeId, PseudoState, UiAction,
-    UiTree,
+    ChangeReason, ChangeSource, CueId, CueTrigger, EditMode, EditPhase, HapticKind, InputEvent,
+    KeyCode, KeyStroke, NodeId, PseudoState, SeatId, UiAction, UiTree,
     behaviors::LayerKind,
     input::{PointerButton, PointerId, PointerPhase},
     layout::Direction,
@@ -39,6 +39,8 @@ mod app_gallery;
 mod app_live;
 #[path = "registries/component_behavior.rs"]
 mod component_behavior;
+#[path = "fixtures/cpu_preview.rs"]
+mod cpu_preview;
 #[path = "registries/selection.rs"]
 mod selection;
 #[path = "registries/studio_tokens.rs"]
@@ -99,51 +101,50 @@ fn mount_registry_blueprint(
     }
     tester
 }
+enum ExpectedWrite {
+    Base(UiValue),
+    AtomicBase,
+    Native,
+}
+
 fn accept_write(
     ui: &mut FretTester,
     source: NodeId,
     path: fret_core::PathId,
     expected: impl Into<UiValue>,
+    writer: ExpectedWrite,
+    (source_kind, reason): (ChangeSource, ChangeReason),
 ) {
     let output = ui.take_output();
-    let commits: Vec<_> = output
-        .actions
-        .iter()
-        .filter(|action| {
-            matches!(
-                action,
-                UiAction::SetPath {
-                    phase: fret_core::EditPhase::Commit,
-                    ..
-                }
-            )
-        })
-        .collect();
-    let [
-        action @ UiAction::SetPath {
-            source: actual_source,
-            path: actual_path,
-            mode: fret_core::EditMode::Absolute(value),
-            phase: fret_core::EditPhase::Commit,
-            ..
-        },
-    ] = commits.as_slice()
-    else {
-        panic!(
-            "expected a single committed write, got {:?}",
-            output.actions
-        );
+    let Some(action @ UiAction::SetPath { tx, .. }) = output.actions.last() else {
+        panic!("expected a terminal write, got {:?}", output.actions);
     };
-    assert_eq!((*actual_source, *actual_path), (source, path));
-    assert_eq!(*value, expected.into());
+    let value = expected.into();
+    let make_write = |phase, value| UiAction::SetPath {
+        source,
+        path,
+        mode: EditMode::Absolute(value),
+        phase,
+        source_kind,
+        reason,
+        seat: SeatId::PRIMARY,
+        surface: ui.tree.surface_origin(ui.root()),
+        tx: *tx,
+        channel: None,
+    };
+    let expects_receipt = !matches!(writer, ExpectedWrite::Native);
+    let commit = make_write(EditPhase::Commit, value.clone());
+    let expected = match writer {
+        ExpectedWrite::Base(baseline) => vec![make_write(EditPhase::Begin, baseline), commit],
+        ExpectedWrite::AtomicBase | ExpectedWrite::Native => vec![commit],
+    };
+    assert_eq!(output.actions, expected);
     assert!(ui.store.set(path, value.clone()));
     let revision = ui.store.revision(path).unwrap();
-    let expects_receipt = ui.base.edit_key_for_action(action).is_some();
-    assert!(expects_receipt || output.actions.len() <= 1);
     let acknowledged = ui.acknowledge_base_write(
         action,
         fret_base::WriteOutcome::Accepted {
-            canonical: value.clone(),
+            canonical: value,
             revision,
         },
     );
@@ -766,8 +767,10 @@ impl Pack {
             roots,
         };
         let folder = root().join(format!("fret-ui-{kind}"));
-        for file in [folder.join("index.fret"), folder.join("gallery.fret")]
+        for file in ["index.fret", "gallery.fret", "core.fret"]
             .into_iter()
+            .map(|name| folder.join(name))
+            .filter(|file| file.is_file())
             .chain(["themes", "components"].into_iter().flat_map(|directory| {
                 fs::read_dir(folder.join(directory))
                     .unwrap()
@@ -1251,7 +1254,7 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
         let extras = if kind == "studio" {
             STUDIO_WORKBENCH_FILES.len() + 1
         } else {
-            0
+            1 // App core entry point.
         };
         assert_eq!(pack.assets.len(), 2 + files.len() + themes.len() + extras);
         let mut studio_tokens = None;
@@ -1322,8 +1325,7 @@ fn catalogs_parse_every_file_and_include_the_canonical_tokens() {
             }
         }
         let catalog = pack.load(&format!("@fret-ui/{kind}/index.fret"));
-        let extra_deps = if kind == "studio" { 3 } else { 2 };
-        assert_eq!(catalog.dependencies.len(), files.len() + extra_deps);
+        assert_eq!(catalog.dependencies.len(), files.len() + 3);
         for file in files {
             let uri = format!("@fret-ui/{kind}/components/{file}.fret");
             assert!(
@@ -2403,7 +2405,14 @@ fn official_checkbox_and_switch_parts_follow_the_shared_value() {
     }
 
     tester.click(&Finder::Key("switch"), true).unwrap();
-    accept_write(&mut tester, switch_control, b, false);
+    accept_write(
+        &mut tester,
+        switch_control,
+        b,
+        false,
+        ExpectedWrite::Base(true.into()),
+        (ChangeSource::Mouse, ChangeReason::TriggerToggle),
+    );
     tester.pump(Duration::from_millis(60)).unwrap();
     assert!(
         Finder::Key("checkbox_glyph")
@@ -3160,7 +3169,14 @@ fn app_select_scrolls_records_and_skips_disabled_options() {
     );
     key(&mut ui, KeyCode::Enter);
     let control = keyed(&ui, "select");
-    accept_write(&mut ui, control, chosen, "p2");
+    accept_write(
+        &mut ui,
+        control,
+        chosen,
+        "p2",
+        ExpectedWrite::Base("p0".into()),
+        (ChangeSource::Keyboard, ChangeReason::StepKey),
+    );
     assert!(!ui.tree.pseudo_state(trigger).contains(PseudoState::OPEN));
 }
 
@@ -3468,6 +3484,185 @@ fn mount_studio_component(component: &str, body: &str, store: DataStore) -> Fret
 }
 
 #[test]
+fn menu_checks_settle_with_host_receipts_and_local_defaults() {
+    use fret_base::{WriteOutcome, WriteRejection};
+    use fret_core::semantics::{SemanticsFlags, SemanticsRole};
+
+    fn entry(name: &str) -> Finder<'_> {
+        let role = if name.contains("radio") {
+            SemanticsRole::MenuItemRadio
+        } else {
+            SemanticsRole::MenuItemCheckBox
+        };
+        Finder::Role(role).and(Finder::Label(name))
+    }
+
+    let items = |host_check: bool, host_radio: bool, local_default: bool| {
+        [
+            record([
+                ("id", 10.into()),
+                ("label", "Host check".into()),
+                ("checked", UiValue::Bool(host_check)),
+                ("default_checked", true.into()),
+            ]),
+            record([
+                ("id", 11.into()),
+                ("label", "Host radio A".into()),
+                ("kind", "radio".into()),
+                ("group", "host".into()),
+                ("checked", UiValue::Bool(!host_radio)),
+            ]),
+            record([
+                ("id", 12.into()),
+                ("label", "Host radio B".into()),
+                ("kind", "radio".into()),
+                ("group", "host".into()),
+                ("checked", UiValue::Bool(host_radio)),
+            ]),
+            record([
+                ("id", "check".into()),
+                ("label", "Local check".into()),
+                ("default_checked", UiValue::Bool(local_default)),
+            ]),
+            record([
+                ("id", "radio-a".into()),
+                ("label", "Local radio A".into()),
+                ("kind", "radio".into()),
+                ("group", "local".into()),
+                ("default_checked", true.into()),
+            ]),
+            record([
+                ("id", "radio-b".into()),
+                ("label", "Local radio B".into()),
+                ("kind", "radio".into()),
+                ("group", "local".into()),
+            ]),
+        ]
+    };
+    for (registry, module, item_type, menu) in [
+        (
+            "app",
+            "menu",
+            "MenuItem",
+            r#"Menu(trigger_label: "Options", items: entries, check_request: check)"#,
+        ),
+        (
+            "studio",
+            "context_menu",
+            "MenuEntry",
+            r#"ContextMenu(label: "Options", items: entries, check_request: check) {
+                slot trigger { text("Options") }
+            }"#,
+        ),
+    ] {
+        let mut store = DataStore::new();
+        set_list(&mut store, "entries", items(false, false, true));
+        let entries = store.path("entries");
+        let mut ui = mount_registry_fixture(
+            registry,
+            "Fixture",
+            format!(
+                r#"@fret(1)
+                import "components/{module}.fret"
+                import "themes/dark.fret"
+                extern entries: List<{item_type}>
+                action check(MenuCheckRequest) = "test.menu.check"
+                template Fixture {{
+                    col {{ width: 100%; height: 100%; align-items: "start"; {menu} }}
+                }}"#,
+            ),
+            (420.0, 380.0),
+            store,
+        );
+        let open = |ui: &mut FretTester| {
+            ui.click(&Finder::Key("menu_trigger"), true).unwrap();
+            ui.pump_until_settled().unwrap();
+            assert!(ui.take_output().actions.is_empty());
+        };
+        let check_state = |ui: &FretTester, name, checked| {
+            let [node] = entry(name).find(&ui.snapshot()).try_into().unwrap();
+            assert_eq!(
+                ui.tree
+                    .semantic_flags(node)
+                    .contains(SemanticsFlags::CHECKED),
+                checked,
+                "{registry}: {name}"
+            );
+            node
+        };
+        let request = |ui: &mut FretTester, name, source, id, next| {
+            ui.click(&entry(name), true).unwrap();
+            let actions = ui.take_output().actions;
+            assert!(
+                matches!(actions.as_slice(),
+                    [UiAction::Trigger { action, source: actual, payload: Some(payload), .. }]
+                        if *actual == source
+                            && ui.store.action_interner().resolve(*action) == Some("test.menu.check")
+                            && *payload == record([("key", UiValue::I64(id)), ("checked", UiValue::Bool(next))])
+                ),
+                "{registry}: {actions:?}"
+            );
+            actions.into_iter().next().unwrap()
+        };
+        ui.pump(Duration::ZERO).unwrap();
+        open(&mut ui);
+        let host_check = check_state(&ui, "Host check", false);
+        let action = request(&mut ui, "Host check", host_check, 10, true);
+        check_state(&ui, "Host check", false);
+        assert!(ui.acknowledge_base_write(
+            &action,
+            WriteOutcome::Rejected(WriteRejection {
+                code: "veto".into(),
+                message: "Rejected".into()
+            })
+        ));
+        ui.pump(Duration::ZERO).unwrap();
+        check_state(&ui, "Host check", false);
+        let action = request(&mut ui, "Host check", host_check, 10, true);
+        set_list(&mut ui.store, "entries", items(true, false, false));
+        assert!(ui.acknowledge_base_write(
+            &action,
+            WriteOutcome::Accepted {
+                canonical: true.into(),
+                revision: ui.store.revision(entries).unwrap(),
+            }
+        ));
+        ui.pump(Duration::ZERO).unwrap();
+        check_state(&ui, "Host check", true);
+        check_state(&ui, "Local check", true);
+        ui.click(&entry("Local check"), true).unwrap();
+        check_state(&ui, "Local check", false);
+        check_state(&ui, "Local radio A", true);
+        ui.click(&entry("Local radio B"), true).unwrap();
+        check_state(&ui, "Local radio A", false);
+        check_state(&ui, "Local radio B", true);
+        assert!(ui.take_output().actions.is_empty());
+
+        let host_radio = check_state(&ui, "Host radio B", false);
+        let action = request(&mut ui, "Host radio B", host_radio, 12, true);
+        check_state(&ui, "Host radio A", true);
+        check_state(&ui, "Host radio B", false);
+        assert!(ui.acknowledge_base_write(
+            &action,
+            WriteOutcome::Rejected(WriteRejection {
+                code: "veto".into(),
+                message: "Rejected".into()
+            })
+        ));
+        set_list(&mut ui.store, "entries", items(false, true, true));
+        ui.pump(Duration::ZERO).unwrap();
+        key(&mut ui, KeyCode::Escape);
+        ui.pump_until_settled().unwrap();
+        open(&mut ui);
+        check_state(&ui, "Host check", false);
+        check_state(&ui, "Host radio A", false);
+        check_state(&ui, "Host radio B", true);
+        check_state(&ui, "Local check", false);
+        check_state(&ui, "Local radio B", true);
+    }
+}
+
+#[test]
 fn studio_asset_picker_empty_message_follows_the_host_results() {
     for bind_empty in [false, true] {
         let mut store = DataStore::new();
@@ -3490,7 +3685,10 @@ fn studio_asset_picker_empty_message_follows_the_host_results() {
                 tree,
                 store,
                 control,
-                [fret_base::TreeRow::new("mesh", "Mesh")],
+                [
+                    fret_base::TreeRow::new("mesh", "Mesh"),
+                    fret_base::TreeRow::new("texture", "Texture"),
+                ],
             )
             .unwrap();
             base.set_tree_view_skin(
@@ -3531,6 +3729,44 @@ fn studio_asset_picker_empty_message_follows_the_host_results() {
                     .is_none()
             );
             assert_eq!(message.find(&ui.snapshot()).len(), 1);
+        } else {
+            ui.click(
+                &Finder::Role(fret_core::semantics::SemanticsRole::TreeItem)
+                    .and(Finder::Label("Mesh")),
+                true,
+            )
+            .unwrap();
+            key(&mut ui, KeyCode::Arrow(fret_core::NavDirection::Down));
+            ui.pump_until_settled().unwrap();
+            let active = ui
+                .base
+                .tree_view(control)
+                .unwrap()
+                .row_node("texture")
+                .unwrap();
+            assert_eq!(ui.tree.focused(), Some(results));
+            assert!(
+                ui.tree
+                    .pseudo_state(results)
+                    .contains(PseudoState::FOCUS_VISIBLE)
+            );
+            assert_eq!(ui.tree.state_attr(active, "data-active"), Some("true"));
+            assert!(ui.tree.pseudo_state(row).contains(PseudoState::SELECTED));
+            assert!(!ui.tree.pseudo_state(active).contains(PseudoState::SELECTED));
+            assert_eq!(
+                ui.tree.visual_bounds(active).unwrap().width,
+                ui.tree.visual_bounds(results).unwrap().width,
+            );
+            let ring = ui.tree.style(results).unwrap().decoration.unwrap();
+            assert!(ring.ring_width > 0.0);
+            let outline = ui.tree.style(active).unwrap().decoration.unwrap();
+            assert!(
+                outline
+                    .shadows
+                    .iter()
+                    .any(|shadow| shadow.inset && shadow.spread == 2.0)
+            );
+            cpu_preview::write(&ui, "studio-asset-picker-keyboard");
         }
     }
 }
@@ -3609,7 +3845,14 @@ fn studio_inspector_discloses_locally_and_through_the_host_binding() {
         .tree
         .parent(tester.tree.parent(host).unwrap())
         .unwrap();
-    accept_write(&mut tester, controlled_section, expanded, true);
+    accept_write(
+        &mut tester,
+        controlled_section,
+        expanded,
+        true,
+        ExpectedWrite::AtomicBase,
+        (ChangeSource::Mouse, ChangeReason::TriggerToggle),
+    );
     assert!(
         tester
             .tree
@@ -3719,6 +3962,25 @@ fn studio_vec3_writes_vector_channels_and_forwards_property_actions() {
             .semantic_flags(explicit)
             .contains(fret_core::semantics::SemanticsFlags::READ_ONLY)
     );
+    let [reason] = Finder::Label("Imported file")
+        .find(&tester.snapshot())
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        tester.tree.semantic_node(reason).unwrap().label.as_deref(),
+        Some("Imported file")
+    );
+    for label in ["Position X", "Position Y", "Position Z"] {
+        assert_eq!(
+            tester
+                .tree
+                .semantic_node(axis(&tester, label))
+                .unwrap()
+                .described_by,
+            Some(reason),
+            "{label}"
+        );
+    }
     assert!(tester.tree.semantic_node(keyed(&tester, "mixed")).is_some());
     for (node, action) in [
         ("reset", "position.reset"),
@@ -4013,7 +4275,7 @@ fn studio_menu_bar_switches_to_the_hovered_menu() {
                         ("id", text("snap")),
                         ("label", text("Snap")),
                         ("kind", text("checkbox")),
-                        ("checked", false.into()),
+                        ("default_checked", false.into()),
                     ]),
                 ],
             ),
@@ -4180,7 +4442,14 @@ fn studio_breadcrumb_and_toolbar_buttons_render_registered_icon_paths() {
     ));
     tester.click(&Finder::Label("Snap orbit"), true).unwrap();
     let control = keyed(&tester, "toggle_button_control");
-    accept_write(&mut tester, control, checked, true);
+    accept_write(
+        &mut tester,
+        control,
+        checked,
+        true,
+        ExpectedWrite::Base(false.into()),
+        (ChangeSource::Mouse, ChangeReason::TriggerToggle),
+    );
     tester.hover(&Finder::Key("segment"), true).unwrap();
     tester.pump_until_settled().unwrap();
     assert_eq!(

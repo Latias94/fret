@@ -40,7 +40,7 @@ export template Story {
                 ],
             },
         )
-        WorkbenchColorPicker(color: #789e42, label: "Tint", material: null)
+        WorkbenchColorPicker(color: #789e42, label: "Tint", material: null, read_only: true)
         PropertyGroup(label: "Material")
         PropertyInspector
         PreviewInspector

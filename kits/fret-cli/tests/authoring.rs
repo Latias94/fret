@@ -529,6 +529,94 @@ fn docs_show_examples_from_the_original_story_helper() {
 }
 
 #[test]
+fn docs_and_check_index_module_exports_visible_through_an_import_alias() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for (path, source) in [
+        (
+            "entry.fret",
+            "@fret(1)\nimport \"barrel.fret\" as ui\ntemplate Main { box }\n",
+        ),
+        (
+            "barrel.fret",
+            "@fret(1)\nexport import \"helpers.fret\"\nimport \"internal.fret\" as internal\n",
+        ),
+        (
+            "internal.fret",
+            "@fret(1)\nexport enum TransitiveOnly { Idle }\n",
+        ),
+        (
+            "helpers.fret",
+            r#"@fret(1)
+export enum CaptionMode { Quiet, Named(String) }
+export struct CaptionSpec { text: String = "Ready" }
+struct PrivateSpec { text: String }
+export theme caption_palette @theme(palette: "light") {
+    @tokens { shade: #123 }
+}
+export keyframes caption_enter {
+    from { opacity: 0 }
+    to { opacity: 1 }
+}
+keyframes private_motion {
+    from { opacity: 1 }
+    to { opacity: 0 }
+}
+"#,
+        ),
+    ] {
+        fs::write(root.join(path), source).unwrap();
+    }
+
+    let checked = fret(root, &["check", "entry.fret", "--schema-json"]);
+    assert_success(&checked);
+    let schema: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(schema["schema_version"], 1);
+    let docs = |name| {
+        let output = fret(root, &["docs", name, "--entry", "entry.fret"]);
+        assert_success(&output);
+        serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap()
+    };
+    for (group, name) in [
+        ("types", "ui::CaptionMode"),
+        ("types", "ui::CaptionSpec"),
+        ("themes", "ui::caption_palette"),
+        ("keyframes", "ui::caption_enter"),
+    ] {
+        let entry = schema[group]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        assert_eq!(entry["source_uri"], "helpers.fret");
+        assert_eq!(entry["namespace"], "ui");
+        assert_eq!(entry["exported"], true);
+        assert_eq!(docs(name), vec![entry.clone()]);
+    }
+    let modes = docs("CaptionMode");
+    assert_eq!(modes[0]["kind"], "enum");
+    assert_eq!(modes[0]["members"][1]["type"], "String");
+    assert_eq!(
+        docs("CaptionSpec")[0]["members"][0]["default"]["value"],
+        "Ready"
+    );
+    assert_eq!(schema["themes"][0]["color_scheme"], "light");
+    assert_eq!(schema["keyframes"][0]["frames"][1]["offset"], 1.0);
+    for name in [
+        "ui::PrivateSpec",
+        "ui::private_motion",
+        "ui::internal::TransitiveOnly",
+    ] {
+        let output = fret(root, &["docs", name, "--entry", "entry.fret"]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown symbol"));
+    }
+    assert_eq!(schema["types"].as_array().unwrap().len(), 2);
+    assert_eq!(schema["keyframes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn every_documented_control_skin_passes_check_and_cpu_preview() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("skin.fret");

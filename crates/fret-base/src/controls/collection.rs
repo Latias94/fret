@@ -85,6 +85,7 @@ const EDITOR_PART: ControlPartSpec = ControlPartSpec::new(INPUT.0, Count::One);
 const OPTION_PROJECTION: crate::ProjectionSpec =
     project(Some(OPTION), Role::Option, P::SELECTED, ROW_STATUS);
 const GROUP_PROJECTION: crate::ProjectionSpec = project(Some(GROUP), Role::Group, P::empty(), &[]);
+const COMMAND_INK_STATE: &[&str] = &["data-disabled"];
 const SELECTION_PROPERTIES: &[PropSpec] = &[
     VALUE.value_properties()[0],
     VALUE.value_properties()[1],
@@ -250,6 +251,13 @@ pub(crate) const COMMAND_PALETTE: ControlSpec = ControlSpec {
         project(Some(INPUT), Role::ComboBox, OPEN, STATUS),
         project(Some(RESULTS), Role::ListBox, OPEN, STATUS),
         OPTION_PROJECTION,
+        project(
+            Some(OPTION_LABEL),
+            Role::Auto,
+            P::empty(),
+            COMMAND_INK_STATE,
+        ),
+        project(Some(SHORTCUT), Role::Auto, P::empty(), COMMAND_INK_STATE),
     ],
 };
 
@@ -1752,6 +1760,16 @@ impl Collection {
         }
         if let Some(result) = command {
             Self::project_command_row(tree, row, result, &mut projection);
+        }
+        if self.registered_palette() {
+            for (part, node) in [(OPTION_LABEL, row.label), (SHORTCUT, row.shortcut)] {
+                let Some(node) = node else { continue };
+                let mut ink = Projection::default();
+                if visible && !enabled {
+                    ink.attr("data-disabled", "true");
+                }
+                projector.project(tree, control.spec, node, Some(part), ink);
+            }
         }
         projector.project(tree, control.spec, row.node, Some(OPTION), projection);
     }

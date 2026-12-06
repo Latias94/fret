@@ -52,6 +52,7 @@ export template MenuBar {
     param label: String = "Main menu"
     param group: String = "studio-menu-bar"
     param menus: List<MenuItem> = []
+    param check_request: Action<MenuCheckRequest>? = null
     event select(RowKey)
     forward root: Props<Layout, Paint, A11y>
     menu_bar &menu_bar ...root {
@@ -64,6 +65,7 @@ export template MenuBar {
                 disabled: menu.disabled == true,
                 items: menu.items,
                 menu_group: group,
+                check_request: check_request,
             ) {
                 on select(key) => emit self::select(key)
                 slot trigger {

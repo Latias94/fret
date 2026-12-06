@@ -1,10 +1,10 @@
 use std::cell::LazyCell;
 
 use fret_core::{
-    NodeId, RemovalCursor, UiTree,
+    NodeId, OccupantEpoch, RemovalCursor, UiTree,
     semantics::{
-        AriaCurrent, LiveRegion, Orientation, SemanticsFlags, SemanticsNode, SemanticsNumeric,
-        SemanticsProperties, SemanticsRole, SortDirection,
+        A11yChange, A11yCursor, AriaCurrent, LiveRegion, Orientation, SemanticsFlags,
+        SemanticsNode, SemanticsNumeric, SemanticsProperties, SemanticsRole, SortDirection,
     },
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{configuration::configuration_link, reconcile::MountChanges};
-use crate::value::UiValue;
+use crate::{expr::NodeRefEpoch, value::UiValue};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SemanticProperty {
@@ -116,11 +116,15 @@ impl LinkScope {
             {
                 changes.queue_configuration(id);
             }
-            for field in SemanticProperty::RELATIONS {
-                if changes.prop(id, field.name()).is_some() {
-                    changes.mark_semantics(id, field);
-                }
-            }
+            queue_relations(changes, id);
+        }
+    }
+}
+
+fn queue_relations(changes: &mut MountChanges, id: NodeId) {
+    for field in SemanticProperty::RELATIONS {
+        if changes.prop(id, field.name()).is_some() {
+            changes.mark_semantics(id, field);
         }
     }
 }
@@ -135,6 +139,11 @@ pub(super) struct LinkIndex {
     dirty: FxHashSet<usize>,
     next_scope: usize,
     visuals_active: bool,
+    node_ref_epoch: Option<NodeRefEpoch>,
+    relation_readers: FxHashMap<usize, FxHashSet<NodeId>>,
+    relation_scopes: FxHashMap<NodeId, SmallVec<[usize; 1]>>,
+    lexical_targets: FxHashMap<NodeId, OccupantEpoch>,
+    target_changes: Option<A11yCursor>,
 }
 
 impl Default for LinkIndex {
@@ -148,6 +157,11 @@ impl Default for LinkIndex {
             dirty: FxHashSet::default(),
             next_scope: 0,
             visuals_active: true,
+            node_ref_epoch: None,
+            relation_readers: FxHashMap::default(),
+            relation_scopes: FxHashMap::default(),
+            lexical_targets: FxHashMap::default(),
+            target_changes: None,
         }
     }
 }
@@ -191,9 +205,19 @@ impl VisualLink {
 }
 
 impl LinkIndex {
-    pub(super) fn begin_rebuild(&mut self) {
+    pub(super) fn begin_rebuild(
+        &mut self,
+        epoch: Option<NodeRefEpoch>,
+        changes: &mut MountChanges,
+    ) {
         self.scope_ids.clear();
         self.claimed.clear();
+        self.node_ref_epoch = epoch;
+        for (id, _) in self.relation_scopes.drain() {
+            queue_relations(changes, id);
+        }
+        self.relation_readers.clear();
+        self.lexical_targets.clear();
     }
 
     pub(super) fn unbind_visuals(&mut self, tree: &mut UiTree) {
@@ -282,6 +306,8 @@ impl LinkIndex {
         let Some(member) = self.members.remove(id) else {
             return;
         };
+        self.remove_relation_reader(id);
+        self.lexical_targets.remove(&id);
         let links = self.scopes.get_mut(&member.scope).expect("live link scope");
         links.sources.remove(&id);
         if let Some(name) = member.name
@@ -304,6 +330,11 @@ impl LinkIndex {
     pub(super) fn finish(&mut self, tree: &mut UiTree, changes: &mut MountChanges) {
         self.removals.get_or_insert_with(|| tree.removal_cursor());
         for id in self.dirty.drain() {
+            if let Some(readers) = self.relation_readers.get(&id) {
+                for &reader in readers {
+                    queue_relations(changes, reader);
+                }
+            }
             if let Some(scope) = self.scopes.get(&id) {
                 scope.queue(changes);
                 if self.visuals_active {
@@ -330,7 +361,128 @@ impl LinkIndex {
         for id in removed {
             self.unregister(tree, id);
         }
+        self.queue_retired_targets(tree, changes);
         self.finish(tree, changes);
+    }
+
+    fn queue_retired_targets(&mut self, tree: &UiTree, changes: &mut MountChanges) {
+        if self.lexical_targets.is_empty() {
+            self.target_changes = None;
+            return;
+        }
+        let Some(cursor) = &mut self.target_changes else {
+            return;
+        };
+        // Occupant retirement publishes a full semantic change even when the node stays in place.
+        let updates = cursor.pull(tree);
+        let mut queue = |id| {
+            let Some(&epoch) = self.lexical_targets.get(&id) else {
+                return;
+            };
+            if tree.occupant_epoch(id) == Some(epoch) {
+                return;
+            }
+            if let Some(member) = self.members.get(id) {
+                let scope = member.scope;
+                for &reader in &self.scopes[&scope].sources {
+                    self.queue_lexical_relations(changes, reader, scope);
+                }
+                if let Some(readers) = self.relation_readers.get(&scope) {
+                    for &reader in readers {
+                        self.queue_lexical_relations(changes, reader, scope);
+                    }
+                }
+            }
+        };
+        match updates {
+            Ok(updates) => {
+                for (id, change) in updates {
+                    if change == A11yChange::Full {
+                        queue(id);
+                    }
+                }
+            }
+            Err(_) => self.lexical_targets.keys().copied().for_each(queue),
+        }
+    }
+
+    fn queue_lexical_relations(&self, changes: &mut MountChanges, id: NodeId, scope: usize) {
+        for field in SemanticProperty::RELATIONS {
+            if changes
+                .prop(id, field.name())
+                .and_then(|value| self.lexical_target(value))
+                .is_some_and(|(target_scope, _)| target_scope == scope)
+            {
+                changes.mark_semantics(id, field);
+            }
+        }
+    }
+
+    pub(super) fn track_relations(
+        &mut self,
+        tree: &UiTree,
+        id: NodeId,
+        fields: &[SemanticProperty],
+        changes: &MountChanges,
+    ) {
+        if self.node_ref_epoch.is_none()
+            || !fields
+                .iter()
+                .any(|field| SemanticProperty::RELATIONS.contains(field))
+        {
+            return;
+        }
+        let Some(member) = self.members.get(id) else {
+            return;
+        };
+        let mut scopes = SmallVec::<[_; 1]>::new();
+        for field in SemanticProperty::RELATIONS {
+            if let Some((scope, name)) = changes
+                .prop(id, field.name())
+                .and_then(|value| self.lexical_target(value))
+            {
+                if scope != member.scope && !scopes.contains(&scope) {
+                    scopes.push(scope);
+                }
+                if let Some(target) = self.resolve_lexical_target(tree, id, scope, name)
+                    && let Some(epoch) = tree.occupant_epoch(target)
+                {
+                    self.lexical_targets.entry(target).or_insert(epoch);
+                    self.target_changes
+                        .get_or_insert_with(|| tree.subscribe_a11y());
+                }
+            }
+        }
+        if self
+            .relation_scopes
+            .get(&id)
+            .map_or(&[][..], |scopes| scopes.as_slice())
+            == scopes.as_slice()
+        {
+            return;
+        }
+        self.remove_relation_reader(id);
+        for &scope in &scopes {
+            self.relation_readers.entry(scope).or_default().insert(id);
+        }
+        if !scopes.is_empty() {
+            self.relation_scopes.insert(id, scopes);
+        }
+    }
+
+    fn remove_relation_reader(&mut self, id: NodeId) {
+        if let Some(scopes) = self.relation_scopes.remove(&id) {
+            for scope in scopes {
+                let readers = self
+                    .relation_readers
+                    .get_mut(&scope)
+                    .expect("tracked relation scope");
+                readers.remove(&id);
+                if readers.is_empty() {
+                    self.relation_readers.remove(&scope);
+                }
+            }
+        }
     }
 
     pub(super) fn resolve(
@@ -343,8 +495,7 @@ impl LinkIndex {
     }
 
     fn resolve_targets(&self, tree: &UiTree, id: NodeId, value: &UiValue) -> SmallVec<[NodeId; 4]> {
-        // Preserve exact legacy ID resolution and typed lexical NodeRef values.
-        if let Some(target) = self.resolve(tree, id, Some(value)) {
+        if let Some(target) = self.resolve_relation(tree, id, value) {
             return smallvec::smallvec![target];
         }
         let Some(text) = value.as_str() else {
@@ -358,6 +509,32 @@ impl LinkIndex {
         } else {
             SmallVec::new()
         }
+    }
+
+    fn lexical_target<'a>(&self, value: &'a UiValue) -> Option<(usize, &'a str)> {
+        let (scope, name) = self.node_ref_epoch.as_ref()?.target(value)?;
+        Some((*self.scope_ids.get(&scope)?, name))
+    }
+
+    fn resolve_relation(&self, tree: &UiTree, id: NodeId, value: &UiValue) -> Option<NodeId> {
+        if let Some((scope, name)) = self.lexical_target(value) {
+            return self.resolve_lexical_target(tree, id, scope, name);
+        }
+        self.resolve(tree, id, Some(value))
+    }
+
+    fn resolve_lexical_target(
+        &self,
+        tree: &UiTree,
+        id: NodeId,
+        scope: usize,
+        name: &str,
+    ) -> Option<NodeId> {
+        let target = Self::named_target(self.scopes.get(&scope)?, tree, id, name, |_| true)?;
+        self.lexical_targets
+            .get(&target)
+            .is_none_or(|&epoch| tree.occupant_epoch(target) == Some(epoch))
+            .then_some(target)
     }
 
     pub(super) fn resolve_where(
@@ -548,7 +725,7 @@ pub(super) fn apply(
                 &mut node.properties_mut().error_message,
                 match value {
                     None | Some(UiValue::Null) => defaults_properties.error_message,
-                    _ => links.and_then(|links| links.resolve(tree, id, value)),
+                    Some(value) => links.and_then(|links| links.resolve_relation(tree, id, value)),
                 },
             ),
             SemanticProperty::Required => update(
@@ -644,7 +821,7 @@ mod tests {
         tree.set_pseudo_state(source, fret_core::PseudoState::SELECTED, true);
         assert_eq!(tree.state_attr(part, "data-visual-selected"), Some("true"));
 
-        links.begin_rebuild();
+        links.begin_rebuild(None, &mut changes);
         links.register(&mut tree, 1, inserted, Some(&name), false, None);
         links.register(&mut tree, 2, source, Some(&name), false, None);
         links.register(
@@ -716,7 +893,7 @@ mod tests {
         let mut changes = MountChanges::default();
         links.finish(&mut tree, &mut changes);
         assert!(tree.remove_subtree(node));
-        links.begin_rebuild();
+        links.begin_rebuild(None, &mut changes);
         links.finish(&mut tree, &mut changes);
         assert!(
             tree.drain_removals(links.removals.as_mut().unwrap())
