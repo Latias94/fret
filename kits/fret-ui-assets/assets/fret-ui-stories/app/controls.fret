@@ -3,7 +3,7 @@
 
 @story("app.controls")
 
-import "@fret-ui/app/index.fret"
+import "@fret-ui/app/core.fret"
 import "_themes.fret"
 
 state name: String = "Atlas"

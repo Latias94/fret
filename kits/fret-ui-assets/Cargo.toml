@@ -29,6 +29,7 @@ fret-syntax.workspace = true
 fret-base.workspace = true
 fret-bindgen = { path = "../fret-bindgen" }
 fret-core = { path = "../../crates/fret-core" }
+fret-datetime = { path = "../fret-datetime" }
 fret-devtools.workspace = true
 fret-grid = { path = "../fret-grid" }
 fret-inspector.workspace = true

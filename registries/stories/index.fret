@@ -7,6 +7,7 @@ import "app/craft.fret" as craft
 import "app/collections.fret" as collections
 import "studio/workspace.fret" as studio
 import "app/controls.fret" as app_controls
+import "app/datetime.fret" as datetime
 import "app/surfaces.fret" as app_surfaces
 import "app/overlays.fret" as app_overlays
 import "studio/tools.fret" as tools

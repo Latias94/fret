@@ -65,8 +65,8 @@ KIT_DEPS: dict[str, set[str]] = {
     },
     "fret-timeline": {"fret-base", "fret-canvas", "fret-core", "fret-data", "fret-render"},
     "fret-tooling": {
-        "fret-base", "fret-core", "fret-data", "fret-devtools", "fret-grid", "fret-inspector", "fret-render",
-        "fret-syntax", "fret-table",
+        "fret-base", "fret-core", "fret-data", "fret-datetime", "fret-devtools", "fret-grid",
+        "fret-inspector", "fret-render", "fret-syntax", "fret-table",
     },
     "fret-ui-assets": {"fret-base", "fret-data", "fret-syntax"},
 }

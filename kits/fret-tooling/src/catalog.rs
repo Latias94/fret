@@ -15,6 +15,7 @@ use serde::de::IgnoredAny;
 const STANDARD_PACKAGES: &[&str] = &[
     "fret-base",
     "fret-data",
+    "fret-datetime",
     "fret-devtools",
     "fret-grid",
     "fret-inspector",

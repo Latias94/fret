@@ -1,0 +1,275 @@
+@fret(1)
+
+import "@fret-ui/icons/index.fret" as icons
+
+/// Records populated by `fret_datetime::mount::publish_calendar`.
+export struct CalendarDay {
+    date: String
+    column: Int
+    day: String
+    label: String
+    in_current_month: Bool = true
+    is_today: Bool = false
+    is_disabled: Bool = false
+    is_selected: Bool = false
+    is_range_start: Bool = false
+    is_range_end: Bool = false
+    is_in_range: Bool = false
+    is_in_preview_range: Bool = false
+    is_focused: Bool = false
+}
+export struct CalendarWeek {
+    key: String
+    cells: List<CalendarDay>
+}
+export struct CalendarWeekday {
+    short: String
+    full: String
+}
+export struct CalendarView {
+    month: String
+    label: String
+    weekdays: List<CalendarWeekday>
+    rows: List<CalendarWeek>
+}
+
+style (.app-calendar) {
+    width: 100%
+    max-width: 352px
+    min-width: 0px
+    flex-direction: "column"
+    flex-shrink: 0
+    gap: $(space.sm)
+    padding: $(space.sm)
+    bg: $(surface.raised)
+    border-width: 1
+    border-color: $(border.default)
+    radius: $(radius.xl)
+    background-clip: $(surface.clip)
+    .embedded {
+        max-width: 100%
+        padding: 0px
+        bg: alpha($(surface.raised), 0)
+        border-width: 0
+        radius: 0
+    }
+}
+style (.app-calendar-title) {
+    min-width: 0px
+    flex-grow: 1
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-md)
+    font-weight: 600
+    text-align: "center"
+    text-direction: "auto"
+    overflow-wrap: "anywhere"
+    selectable: false
+}
+style (.app-calendar-nav) {
+    width: $(control.height-sm)
+    height: $(control.height-sm)
+    flex-shrink: 0
+    align-items: "center"
+    justify-content: "center"
+    radius: $(radius.xs)
+    cursor: "pointer"
+    @transition(bg, 80ms, "ease-out")
+    :hover:not(:disabled) { bg: $(surface.hover) }
+    :active:not(:disabled) {
+        bg: $(surface.pressed)
+        @transition(bg, 0ms, "linear")
+    }
+    :focus-visible:not(:disabled) {
+        ring-width: 2
+        ring-color: $(border.focus)
+    }
+    :disabled {
+        cursor: "auto"
+        opacity: 0.6
+    }
+}
+style (.app-calendar-weekdays, .app-calendar-week) {
+    grid-template-columns: "repeat(7, minmax(0, 1fr))"
+    width: 100%
+}
+style (.app-calendar-weekdays) {
+    align-items: "center"
+    padding-bottom: $(space.xs)
+    border-bottom-width: 1
+    border-color: $(border.subtle)
+}
+style (.app-calendar-weekday) {
+    min-width: 0px
+    color: $(text.secondary)
+    font-family: $(font.ui)
+    font-size: $(font.size-2xs)
+    font-weight: 500
+    letter-spacing: -0.025rem
+    text-align: "center"
+    overflow-wrap: "anywhere"
+    selectable: false
+}
+style (.app-calendar-grid) {
+    flex-shrink: 0
+    min-width: 0px
+    gap: $(space.hairline) * 2
+    radius: $(radius.sm)
+    :focus-visible {
+        ring-width: 2
+        ring-offset: 2
+        ring-color: $(border.focus)
+    }
+}
+style (.app-calendar-day) {
+    min-width: 0px
+    min-height: $(control.height-lg)
+    padding-y: $(space.xs)
+    border-width: 1
+    border-color: alpha($(border.default), 0)
+    radius: $(radius.sm)
+    color: $(text.primary)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    font-variant-numeric: "tabular"
+    text-align: "center"
+    vertical-align: "center"
+    selectable: false
+    cursor: "pointer"
+    @transition(bg, 80ms, "ease-out")
+
+    [data-outside="true"] { color: $(text.muted) }
+    :hover:not(:disabled, :selected, [data-preview]) { bg: $(surface.hover) }
+    [data-preview="true"] {
+        bg: $(accent.subtle)
+        color: $(text.primary)
+        border-color: $(border.strong)
+        border-start-width: 0
+        border-end-width: 0
+        border-top-width: 0
+        radius: 0
+    }
+    [data-in-range="true"] {
+        bg: $(status.info-tint)
+        color: $(status.info-ink)
+        border-color: $(status.info-ink)
+        border-start-width: 0
+        border-end-width: 0
+        radius: 0
+    }
+    :active:not(:disabled, :selected, [data-preview]) {
+        bg: $(surface.pressed)
+        @transition(bg, 0ms, "linear")
+    }
+}
+style (.app-calendar-day:selected:not([data-in-range]), .app-calendar-day:is([data-range-start], [data-range-end])) {
+    bg: $(accent.primary)
+    color: $(text.on-accent)
+    border-color: $(accent.primary)
+    radius: $(radius.sm)
+}
+style (.app-calendar-day:hover:selected:not(:active, [data-in-range]), .app-calendar-day:hover:not(:active):is([data-range-start], [data-range-end])) {
+    bg: $(accent.hover)
+}
+style (.app-calendar-day:active:selected:not([data-in-range]), .app-calendar-day:active:is([data-range-start], [data-range-end])) {
+    bg: $(accent.active)
+    @transition(bg, 0ms, "linear")
+}
+style (.app-calendar-day) {
+    [data-today="true"] {
+        border-bottom-width: 2
+        border-color: $(status.info-ink)
+        font-weight: 700
+    }
+    :disabled {
+        color: $(text.disabled)
+        cursor: "auto"
+    }
+}
+style (.app-calendar-day[data-today]:selected:not([data-in-range]), .app-calendar-day[data-today]:is([data-range-start], [data-range-end])) {
+    border-color: $(text.on-accent)
+}
+// The grid owns keyboard focus. Its active descendant keeps a separate inset indicator.
+style (.app-calendar-day[data-focused]:not(:disabled)) {
+    inset-shadow-color: $(border.focus)
+    inset-shadow-spread: 2px
+}
+style (.app-calendar-day[data-focused]:selected:not([data-in-range]),
+       .app-calendar-day[data-focused]:is([data-range-start], [data-range-end])) {
+    inset-shadow-color: $(text.on-accent)
+}
+
+template CalendarChevron {
+    param path: String
+    icons::Icon(path: path, color: $(text.secondary)) {
+        root {
+            mirror-rtl: true
+            pointer-filter: "ignore-tree"
+        }
+    }
+}
+
+/// A Gregorian month grid. Supply the view published by the host's CalendarState.
+export template Calendar {
+    param view: CalendarView
+    param embedded: Bool = false
+    param previous_year_label: String = "Previous year"
+    param previous_month_label: String = "Previous month"
+    param next_month_label: String = "Next month"
+    param next_year_label: String = "Next year"
+    forward root: Props<Layout, Paint, A11y>
+
+    calendar &calendar @class(embedded, embedded) ...root {
+        class: "app-calendar"
+        row {
+            gap: $(space.xs)
+            align-items: "center"
+            button @part(previous-year) {
+                class: "app-calendar-nav"
+                aria-label: previous_year_label
+                CalendarChevron(path: "m12 6-6 6 6 6 m6-12-6 6 6 6")
+            }
+            button @part(previous-month) {
+                class: "app-calendar-nav"
+                aria-label: previous_month_label
+                CalendarChevron(path: $(icons::icon.chevron-left))
+            }
+            text(view.label) { class: "app-calendar-title" }
+            button @part(next-month) {
+                class: "app-calendar-nav"
+                aria-label: next_month_label
+                CalendarChevron(path: $(icons::icon.chevron-right))
+            }
+            button @part(next-year) {
+                class: "app-calendar-nav"
+                aria-label: next_year_label
+                CalendarChevron(path: "m6 6 6 6-6 6 m6-12 6 6-6 6")
+            }
+        }
+        grid {
+            class: "app-calendar-weekdays"
+            for weekday in (view.weekdays) key (weekday.full) @bounded(max: 7) {
+                text(weekday.short) {
+                    class: "app-calendar-weekday"
+                    aria-label: weekday.full
+                }
+            }
+        }
+        col @part(grid) export @part(grid) {
+            class: "app-calendar-grid"
+            for week in (view.rows) key (week.key) @bounded(max: 6) {
+                grid @part(week) {
+                    class: "app-calendar-week"
+                    item-key: week.key
+                    for day in (week.cells) key (day.date) @bounded(max: 7) {
+                        text(day.day) @part(day) {
+                            class: "app-calendar-day"
+                            item-key: day.date
+                            grid-column: day.column + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
