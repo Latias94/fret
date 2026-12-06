@@ -28,7 +28,7 @@ thiserror.workspace = true
 [dev-dependencies]
 accesskit_consumer.workspace = true
 fret-a11y.workspace = true
-fret-test.workspace = true
+fret-test = { workspace = true, features = ["allocations"] }
 fret-ui-assets.workspace = true
 
 [lints]
