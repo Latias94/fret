@@ -1217,11 +1217,14 @@ records! {
     }
 }
 
-// AccessKit requires every window to start hidden until its adapter is attached. On macOS,
-// wgpu 30 checks NSWindow occlusionState and returns SurfaceError::Occluded while hidden, so
-// macOS must reveal the window immediately after attaching AccessKit instead of waiting for
-// the first presented frame.
-pub(super) const DEFER_WINDOW_REVEAL: bool = !cfg!(target_os = "macos");
+// AccessKit requires every window to start hidden until its adapter is attached.
+// - On macOS, wgpu 30 checks NSWindow occlusionState and returns SurfaceError::Occluded while
+//   hidden, so the window must be revealed immediately after attaching AccessKit.
+// - On Windows, winit delivers `RedrawRequested` exclusively from `WM_PAINT` via
+//   `RedrawWindow(..., RDW_INTERNALPAINT)`, and Win32 does not dispatch `WM_PAINT` to a hidden
+//   (`!WS_VISIBLE`) window, which would deadlock waiting for the first presented frame.
+//   (`winit` still honors `.with_active(false)` via `SW_SHOWNOACTIVATE` for popups.)
+pub(super) const DEFER_WINDOW_REVEAL: bool = !cfg!(any(target_os = "macos", target_os = "windows"));
 
 pub(super) fn window_attributes(config: &HostConfig) -> WindowAttributes {
     let mut attributes = Window::default_attributes()

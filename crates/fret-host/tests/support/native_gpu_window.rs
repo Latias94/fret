@@ -347,11 +347,14 @@ fn read_pixels<const N: usize>(
 }
 
 #[test]
-fn initial_window_visibility_respects_accesskit_and_macos_reveal_policy() {
+fn initial_window_visibility_respects_accesskit_and_platform_reveal_policy() {
     let config = super::HostConfig::new("Fret", 640, 480);
     let attrs = super::window_attributes(&config);
     assert!(!attrs.visible);
-    assert_eq!(super::DEFER_WINDOW_REVEAL, !cfg!(target_os = "macos"));
+    assert_eq!(
+        super::DEFER_WINDOW_REVEAL,
+        !cfg!(any(target_os = "macos", target_os = "windows"))
+    );
 }
 
 #[test]
