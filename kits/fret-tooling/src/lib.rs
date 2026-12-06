@@ -53,6 +53,7 @@ pub fn standard_tags() -> Vec<fret_data::patch::CustomTagSpec> {
             fret_inspector::color::ColorPickerParts::tag("hdr_color_picker"),
             fret_inspector::asset::ASSET_PICKER_TAG,
         ])
+        .chain(fret_datetime::mount::DATETIME_TAGS.iter().copied())
         .chain(fret_devtools::DevToolsParts::TAGS.iter().copied())
         .collect()
 }

@@ -1,0 +1,147 @@
+@fret(1)
+
+import "calendar.fret"
+import "field.fret"
+import "overlay_motion.fret"
+import "@fret-ui/icons/index.fret" as icons
+
+/// Record populated by `fret_datetime::mount::publish_date_picker`.
+export struct DatePickerView {
+    open: Bool
+    draft: String
+    invalid: Bool
+    error: String?
+    value: String?
+}
+
+style (.app-date-picker) {
+    flex-direction: "column"
+    min-width: 0px
+    width: 100%
+    max-width: 352px
+    gap: $(space.xs)
+}
+style (.app-date-picker-field) {
+    width: 100%
+    gap: $(space.xs)
+    align-items: "stretch"
+}
+style (.app-date-picker-input) {
+    width: 0px
+    flex-grow: 1
+    padding-y: $(space.sm)
+}
+style (.app-date-picker-trigger) {
+    min-width: $(control.height-lg)
+    min-height: $(control.height-lg)
+    padding: $(space.sm)
+    align-items: "center"
+    justify-content: "center"
+    bg: $(surface.input)
+    border-width: 1
+    border-color: $(border.strong)
+    radius: $(radius.md)
+    box-shadow: $(shadow.control)
+    cursor: "pointer"
+    @transition(bg, 80ms, "ease-out")
+    :hover { bg: $(surface.hover) }
+    :open { bg: $(accent.subtle) }
+    :active {
+        bg: $(surface.pressed)
+        @transition(bg, 0ms, "linear")
+    }
+    :focus-visible {
+        border-color: $(border.focus)
+        box-shadow: "none"
+        ring-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 3
+        ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
+    }
+}
+style (.app-date-picker-dialog) {
+    width: min(352, max(0, $(env.vw) - 2 * $(space.xs)))
+    max-height: max(0, $(self.available-height) ?? ($(env.vh) - 2 * $(space.xs)))
+    radius: $(radius.xl)
+}
+style (.app-date-picker-scroll) {
+    padding: $(space.md)
+    min-height: 0px
+    overscroll-behavior: "contain"
+}
+style (.app-date-picker-error) {
+    color: $(status.danger)
+    font-family: $(font.ui)
+    font-size: $(font.size-sm)
+    overflow-wrap: "anywhere"
+}
+
+/// An editable date with a calendar popup. The host routes edits and dismissals to DatePickerState.
+export template DatePicker {
+    param view: DatePickerView
+    param calendar_view: CalendarView
+    param label: String = "Date"
+    param placeholder: String = ""
+    param trigger_label: String = "Choose date"
+    param dialog_label: String = "Choose a date"
+    event dismiss()
+    forward root: Props<Layout, Paint, A11y>
+
+    date_picker ...root {
+        class: "app-date-picker"
+        text(label) {
+            class: "app-field-label"
+            selectable: false
+        }
+        row &date_field {
+            class: "app-date-picker-field"
+            text_input @part(input) export @part(input) {
+                class: "app-input-group app-field-control numeric app-date-picker-input"
+                aria-label: label
+                aria-errormessage: "#date_picker_error"
+                text-direction: "auto"
+                value: view.draft
+                placeholder: placeholder
+            }
+            button @part(trigger) export @part(trigger) {
+                class: "app-date-picker-trigger"
+                aria-label: trigger_label
+                aria-expanded: view.open
+                icons::Icon(
+                    path: "M5 5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Z M8 3v4 m8-4v4 M4 10h16 M8 14h2 m4 0h2 m-8 3h2",
+                    color: $(text.secondary),
+                ) {
+                    root {
+                        pointer-filter: "ignore-tree"
+                    }
+                }
+            }
+        }
+        if (view.invalid && view.error != null) {
+            text &date_picker_error(view.error ?? "") {
+                key: "date_picker_error"
+                class: "app-date-picker-error"
+                role: "alert"
+                aria-live: "polite"
+                selectable: true
+            }
+        }
+        box @part(dialog) export @part(dialog) @anchor-to(&date_field) {
+            class: "app-overlay-surface app-overlay-motion app-date-picker-dialog"
+            role: "dialog"
+            aria-label: dialog_label
+            layer: "popover"
+            placement: "below-start"
+            placement-size: "fit-available-main fit-available-cross"
+            hide-when-detached: true
+            dismiss-on-escape: true
+            dismiss-on-backdrop: true
+            open: view.open
+            on dismiss => emit self::dismiss()
+            scroll_view {
+                class: "app-date-picker-scroll"
+                focusable: false
+                scroll-axis: "vertical"
+                Calendar(view: calendar_view, embedded: true)
+            }
+        }
+    }
+}

@@ -35,6 +35,7 @@ const ICONS: &str = "@fret-ui/icons/index.fret";
 fn tags() -> Vec<CustomTagSpec> {
     [
         "fret-base",
+        "fret-datetime",
         "fret-table",
         "fret-grid",
         "fret-inspector",
@@ -54,6 +55,7 @@ fn kit_tags(kit: &str) -> &'static [CustomTagSpec] {
     ];
     match kit {
         "fret-base" => fret_base::CONTROL_TAGS,
+        "fret-datetime" => fret_datetime::mount::DATETIME_TAGS,
         "fret-table" => &[DATA_TABLE_TAG],
         "fret-grid" => &[DATA_GRID_TAG],
         "fret-inspector" => &INSPECTOR_TAGS,
@@ -212,7 +214,7 @@ fn manifest_describes_the_static_bytes_and_revisions() {
     let packages = [
         (
             "@fret-ui/app",
-            &["fret-base", "fret-grid", "fret-table"][..],
+            &["fret-base", "fret-datetime", "fret-grid", "fret-table"][..],
         ),
         ("@fret-ui/game", &[][..]),
         ("@fret-ui/hud", &["fret-base"][..]),
@@ -221,6 +223,7 @@ fn manifest_describes_the_static_bytes_and_revisions() {
             "@fret-ui/stories",
             &[
                 "fret-base",
+                "fret-datetime",
                 "fret-devtools",
                 "fret-grid",
                 "fret-inspector",
@@ -397,6 +400,7 @@ fn story_sources_are_executable_embedded_documents() {
             "@fret-ui/stories/app/collections.fret",
             "@fret-ui/stories/app/controls.fret",
             "@fret-ui/stories/app/craft.fret",
+            "@fret-ui/stories/app/datetime.fret",
             "@fret-ui/stories/app/overlays.fret",
             "@fret-ui/stories/app/surfaces.fret",
             "@fret-ui/stories/app/workspace.fret",

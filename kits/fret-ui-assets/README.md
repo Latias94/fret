@@ -16,18 +16,21 @@ let manifest = assets.manifest();
 ```
 
 Import a matching theme alongside the App or Studio catalog. Register the controller tags
-from the package's `required_kits`. The full App catalog uses `fret-base`, `fret-grid`, and
-`fret-table`. The Studio public catalog uses `fret-base`, `fret-grid`, and `fret-inspector`.
-The Stories package uses these five kits in total, including `fret-devtools`.
+from the package's `required_kits`. The full App catalog uses `fret-base`, `fret-datetime`,
+`fret-grid`, and `fret-table`. The Studio public catalog uses `fret-base`, `fret-grid`, and
+`fret-inspector`. The Stories package uses these kits and `fret-devtools`.
 
 ```rust
 let tags: Vec<_> = fret_base::CONTROL_TAGS.iter().copied()
+    .chain(fret_datetime::mount::DATETIME_TAGS.iter().copied())
     .chain([fret_grid::DATA_GRID_TAG, fret_table::DATA_TABLE_TAG])
     .collect();
 ```
 
 This tag list compiles the full App catalog. Attach `fret_base::BaseRuntime` to a
-change-tracked mount to drive Base controls.
+change-tracked mount to drive Base controls. For the date and time controls, publish views
+from the host's `fret-datetime` controllers and use `fret_datetime::mount::DateTimeMount`
+to project their state and route input.
 To substitute assets, use a `CompositeAssetProvider` with a memory or filesystem provider
 first and `BuiltinAssetProvider` as the fallback. Register the same package root in the
 overlay when replacing files in an embedded package.
@@ -35,7 +38,8 @@ overlay when replacing files in an embedded package.
 ## App core
 
 `@fret-ui/app/core.fret` exposes the App components that use Fret primitives and `fret-base`
-controls. The full `@fret-ui/app/index.fret` also exports `DataTable` and `DataGrid`.
+controls. The full `@fret-ui/app/index.fret` also exports `Calendar`, `DatePicker`, `TimePicker`,
+`DataTable`, and `DataGrid`.
 
 ```fret
 @fret(1)

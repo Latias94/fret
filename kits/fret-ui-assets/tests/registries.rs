@@ -54,6 +54,7 @@ fn tags() -> Vec<CustomTagSpec> {
     fret_base::CONTROL_TAGS
         .iter()
         .copied()
+        .chain(fret_datetime::mount::DATETIME_TAGS.iter().copied())
         .chain([
             DATA_TABLE_TAG,
             DATA_GRID_TAG,
@@ -481,6 +482,9 @@ const APP_FILES: &[&str] = &[
     "carousel",
     "file_dropzone",
     "stepper",
+    "calendar",
+    "date_picker",
+    "time_picker",
 ];
 const STUDIO_FILES: [&str; 20] = [
     "inspector_section",
@@ -1582,24 +1586,44 @@ fn app_components_are_live_across_gallery_pages_and_catalog_fixture() {
     );
     ui.pump(Duration::ZERO).unwrap();
     sources.extend(live_component_sources(&pack, &ui, &fixture));
+    let stories = [
+        (
+            pack.load("@fret-ui/stories/app/controls.fret"),
+            (720.0, 760.0),
+        ),
+        (
+            pack.load("@fret-ui/stories/app/datetime.fret"),
+            (768.0, 440.0),
+        ),
+    ];
+    let story_manifests: Vec<_> = stories
+        .iter()
+        .map(|(blueprint, size)| {
+            let mut ui = mount_registry_blueprint(
+                "app",
+                "Story",
+                blueprint.clone(),
+                *size,
+                DataStore::new(),
+            );
+            ui.pump(Duration::ZERO).unwrap();
+            sources.extend(live_component_sources(&pack, &ui, blueprint));
+            ui.mounted().unwrap().module().manifest("Story").unwrap()
+        })
+        .collect();
     all_components_are_live(pack.assets.keys().map(String::as_str), &sources);
 
     // Several exported components share a file, so also check that each is used.
     let fixture_manifest = ui.mounted().unwrap().module().manifest("Fixture").unwrap();
-    let controls = pack.load("@fret-ui/stories/app/controls.fret");
-    let controls_ui =
-        mount_registry_blueprint("app", "Story", controls, (720.0, 760.0), DataStore::new());
-    let controls_manifest = controls_ui
-        .mounted()
-        .unwrap()
-        .module()
-        .manifest("Story")
-        .unwrap();
     let mounted_templates: BTreeSet<_> = gallery_manifest
         .templates
         .iter()
         .chain(&fixture_manifest.templates)
-        .chain(&controls_manifest.templates)
+        .chain(
+            story_manifests
+                .iter()
+                .flat_map(|manifest| &manifest.templates),
+        )
         .map(|entry| {
             entry
                 .name

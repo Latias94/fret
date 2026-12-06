@@ -38,6 +38,7 @@ fn mount(blueprint: UiBlueprint, story: &Story<'_>) -> FretTester {
     let [width, height] = story.header.viewport.map(|dimension| dimension as f32);
     let tags = [
         fret_base::CONTROL_TAGS,
+        fret_datetime::mount::DATETIME_TAGS,
         &[
             fret_table::DATA_TABLE_TAG,
             fret_grid::DATA_GRID_TAG,
