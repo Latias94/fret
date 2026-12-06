@@ -357,10 +357,7 @@ impl UiTree {
                 }
             });
             if shift != [0.0; 2] {
-                let _ = self.set_scroll_offset(
-                    scroller,
-                    std::array::from_fn(|axis| offset[axis] + shift[axis]),
-                );
+                let _ = self.write_anchored_scroll(scroller, shift);
             }
         }
     }

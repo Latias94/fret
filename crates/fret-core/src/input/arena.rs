@@ -1,7 +1,15 @@
 //! Ownership and handoff for physical gesture sequences.
 
-use super::{DragEffect, DragKindId, InputDeviceId, PhysicalSequenceId, PointerId};
-use crate::{NodeId, OccupantEpoch, OccupantId};
+use smallvec::SmallVec;
+
+use super::{
+    DragEffect, DragKindId, InputDeviceId, PhysicalSequenceId, PointerButton, PointerId,
+    drag::ActiveTransfer,
+};
+use crate::{NodeId, OccupantEpoch, OccupantId, SeatId};
+
+const SEQUENCE_CAPACITY: usize = 16;
+const CANDIDATE_CAPACITY: usize = 16;
 
 /// An arena-issued generation for one routed gesture sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,8 +73,885 @@ pub struct TransferDragHandoff {
     pub effect: DragEffect,
 }
 
+/// A press credential supplied by the input adapter. Pointer IDs may repeat across devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PointerSequenceKey {
+    pub device: InputDeviceId,
+    pub pointer: PointerId,
+    pub button: PointerButton,
+    pub sequence: PhysicalSequenceId,
+}
+
+impl PointerSequenceKey {
+    pub fn scroll_source(self) -> super::ScrollSourceId {
+        super::ScrollSourceId {
+            device: self.device,
+            pointer: self.pointer,
+            sequence: self.sequence,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PointerSequence {
+    pub key: PointerSequenceKey,
+    pub seat: SeatId,
+    pub surface: NodeId,
+    pub down: [f32; 2],
+    pub last: [f32; 2],
+    pub max_excursion: f32,
+    pub time_ns: u64,
+    pub phase: SequencePhase,
+    pub winner: Option<ArenaCandidateId>,
+    pub click_suppressed: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GestureRegistration {
+    pub owner: OwnerStamp,
+    pub spec: GestureSpec,
+    /// Distance from the surface root. The deepest ready candidate wins a tie.
+    pub depth: usize,
+    /// Explicit non-tap handles claim on down. The initial delta is zero.
+    pub immediate: bool,
+    /// Applies the pointer's tap slop to this candidate's peak excursion.
+    pub strict_tap: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GestureAdmissionError {
+    Full,
+    DuplicateSequence,
+    Sealed,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GestureDelivery {
+    Cancel,
+    SuppressClick,
+    Begin { delta: [f32; 2] },
+    Update { delta: [f32; 2] },
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GestureEvent {
+    pub gesture: GestureId,
+    pub candidate: ArenaCandidateId,
+    pub owner: OwnerStamp,
+    pub spec: GestureSpec,
+    pub delivery: GestureDelivery,
+}
+
+pub type GestureEvents = SmallVec<[GestureEvent; CANDIDATE_CAPACITY + 2]>;
+
+#[derive(Debug, Clone, Copy)]
+struct Candidate {
+    registration: GestureRegistration,
+    state: CandidateState,
+}
+
+impl Candidate {
+    fn event(self, gesture: GestureId, index: usize, delivery: GestureDelivery) -> GestureEvent {
+        GestureEvent {
+            gesture,
+            candidate: ArenaCandidateId(index as u32),
+            owner: self.registration.owner,
+            spec: self.registration.spec,
+            delivery,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SequenceSlot {
+    id: GestureId,
+    sequence: PointerSequence,
+    down_time_ns: u64,
+    tap_slop: f32,
+    legacy: bool,
+    candidates: SmallVec<[Candidate; CANDIDATE_CAPACITY]>,
+    transfer: Option<ActiveTransfer>,
+}
+
+impl SequenceSlot {
+    fn active(&self) -> bool {
+        !matches!(
+            self.sequence.phase,
+            SequencePhase::Ended | SequencePhase::Cancelled
+        )
+    }
+
+    fn observe(&mut self, point: [f32; 2], time_ns: u64) {
+        if point.into_iter().all(f32::is_finite) {
+            self.sequence.last = point;
+            let [x, y] = difference(self.sequence.down, point);
+            self.sequence.max_excursion = self.sequence.max_excursion.max(x.hypot(y));
+        }
+        self.sequence.time_ns = self.sequence.time_ns.max(time_ns);
+    }
+
+    fn reject(&mut self, index: usize, events: &mut GestureEvents, suppress: bool) {
+        let candidate = &mut self.candidates[index];
+        if candidate.state == CandidateState::Rejected {
+            return;
+        }
+        events.push(candidate.event(self.id, index, GestureDelivery::Cancel));
+        candidate.state = CandidateState::Rejected;
+        if suppress
+            && candidate.registration.spec == GestureSpec::Tap
+            && !self.candidates.iter().any(|candidate| {
+                candidate.state == CandidateState::Pending
+                    && candidate.registration.spec == GestureSpec::Tap
+            })
+        {
+            self.suppress_click(index, events);
+        }
+    }
+
+    fn suppress_click(&mut self, index: usize, events: &mut GestureEvents) {
+        if !self.sequence.click_suppressed {
+            self.sequence.click_suppressed = true;
+            events.push(self.candidates[index].event(
+                self.id,
+                index,
+                GestureDelivery::SuppressClick,
+            ));
+        }
+    }
+
+    fn claim(&mut self, index: usize, delta: [f32; 2], events: &mut GestureEvents) {
+        let suppress = self.candidates[index].registration.spec != GestureSpec::Tap;
+        for loser in 0..self.candidates.len() {
+            if loser != index {
+                self.reject(loser, events, suppress);
+            }
+        }
+        if suppress {
+            self.suppress_click(index, events);
+        }
+        self.candidates[index].state = CandidateState::Claimed;
+        self.sequence.phase = SequencePhase::Won;
+        self.sequence.winner = Some(ArenaCandidateId(index as u32));
+        events.push(self.candidates[index].event(self.id, index, GestureDelivery::Begin { delta }));
+    }
+
+    fn choose(
+        &self,
+        mut ready: impl FnMut(GestureRegistration) -> Option<[f32; 2]>,
+    ) -> Option<(usize, [f32; 2])> {
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.state == CandidateState::Pending)
+            .filter_map(|(index, candidate)| {
+                Some((
+                    index,
+                    candidate.registration.depth,
+                    ready(candidate.registration)?,
+                ))
+            })
+            .max_by_key(|&(index, depth, _)| (depth, std::cmp::Reverse(index)))
+            .map(|(index, _, delta)| (index, delta))
+    }
+}
+
 /// Per-tree owner of gesture sequences and candidate arbitration.
 #[derive(Debug, Default)]
 pub struct GestureArena {
-    _private: (),
+    slots: Vec<SequenceSlot>,
+    generation: u32,
+    legacy_sequence: u64,
+    pub(super) strict_taps: slotmap::SparseSecondaryMap<NodeId, OccupantEpoch>,
+}
+
+impl GestureArena {
+    pub const MAX_SEQUENCES: usize = SEQUENCE_CAPACITY;
+    pub const MAX_CANDIDATES: usize = CANDIDATE_CAPACITY;
+
+    pub fn begin(
+        &mut self,
+        key: PointerSequenceKey,
+        seat: SeatId,
+        surface: NodeId,
+        down: [f32; 2],
+        time_ns: u64,
+        slop: f32,
+    ) -> Result<GestureId, GestureAdmissionError> {
+        if !down.into_iter().all(f32::is_finite) {
+            return Err(GestureAdmissionError::Unavailable);
+        }
+        if self.active_id(key).is_some() {
+            return Err(GestureAdmissionError::DuplicateSequence);
+        }
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| !slot.active() && slot.transfer.is_none())
+            .unwrap_or(self.slots.len());
+        if index == SEQUENCE_CAPACITY {
+            return Err(GestureAdmissionError::Full);
+        }
+        if self.slots.capacity() == 0 {
+            self.slots.reserve_exact(SEQUENCE_CAPACITY);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let id = GestureId((u64::from(self.generation) << 32) | index as u64);
+        let slot = SequenceSlot {
+            id,
+            sequence: PointerSequence {
+                key,
+                seat,
+                surface,
+                down,
+                last: down,
+                max_excursion: 0.0,
+                time_ns,
+                phase: SequencePhase::Collecting,
+                winner: None,
+                click_suppressed: false,
+            },
+            down_time_ns: time_ns,
+            tap_slop: slop.max(0.0),
+            legacy: false,
+            candidates: SmallVec::new(),
+            transfer: None,
+        };
+        if index == self.slots.len() {
+            self.slots.push(slot);
+        } else {
+            self.slots[index] = slot;
+        }
+        Ok(id)
+    }
+
+    pub(super) fn begin_legacy(
+        &mut self,
+        surface: NodeId,
+        pointer: PointerId,
+        button: PointerButton,
+        point: [f32; 2],
+        time_ns: u64,
+        slop: f32,
+    ) -> Result<GestureId, GestureAdmissionError> {
+        self.legacy_sequence = self.legacy_sequence.wrapping_add(1);
+        let key = PointerSequenceKey {
+            device: InputDeviceId::DEFAULT,
+            pointer,
+            button,
+            sequence: PhysicalSequenceId(self.legacy_sequence),
+        };
+        self.begin(key, SeatId::PRIMARY, surface, point, time_ns, slop)
+            .inspect(|&id| self.set_legacy(id))
+    }
+
+    pub(super) fn set_legacy(&mut self, id: GestureId) {
+        if let Some(slot) = self.slot_mut(id) {
+            slot.legacy = true;
+        }
+    }
+
+    pub(super) fn is_legacy(&self, id: GestureId) -> bool {
+        self.slot(id).is_some_and(|slot| slot.legacy)
+    }
+
+    pub(super) fn legacy_id(
+        &self,
+        surface: NodeId,
+        pointer: PointerId,
+        button: PointerButton,
+    ) -> Option<GestureId> {
+        self.slots
+            .iter()
+            .find(|slot| {
+                slot.legacy
+                    && slot.active()
+                    && slot.sequence.surface == surface
+                    && slot.sequence.key.pointer == pointer
+                    && slot.sequence.key.button == button
+            })
+            .map(|slot| slot.id)
+    }
+
+    pub fn active_id(&self, key: PointerSequenceKey) -> Option<GestureId> {
+        self.slots
+            .iter()
+            .find(|slot| slot.active() && slot.sequence.key == key)
+            .map(|slot| slot.id)
+    }
+
+    pub fn sequence(&self, id: GestureId) -> Option<&PointerSequence> {
+        self.slot(id).map(|slot| &slot.sequence)
+    }
+
+    pub fn candidate_state(
+        &self,
+        id: GestureId,
+        candidate: ArenaCandidateId,
+    ) -> Option<CandidateState> {
+        self.slot(id)?
+            .candidates
+            .get(candidate.0 as usize)
+            .map(|candidate| candidate.state)
+    }
+
+    fn slot(&self, id: GestureId) -> Option<&SequenceSlot> {
+        self.slots
+            .get(id.0 as u32 as usize)
+            .filter(|slot| slot.id == id)
+    }
+
+    fn slot_mut(&mut self, id: GestureId) -> Option<&mut SequenceSlot> {
+        self.slots
+            .get_mut(id.0 as u32 as usize)
+            .filter(|slot| slot.id == id)
+    }
+
+    pub fn register(
+        &mut self,
+        id: GestureId,
+        registration: GestureRegistration,
+    ) -> Result<ArenaCandidateId, GestureAdmissionError> {
+        let slot = self
+            .slot_mut(id)
+            .ok_or(GestureAdmissionError::Unavailable)?;
+        if slot.sequence.phase != SequencePhase::Collecting {
+            return Err(GestureAdmissionError::Sealed);
+        }
+        let index = slot.candidates.len();
+        if index == CANDIDATE_CAPACITY {
+            return Err(GestureAdmissionError::Full);
+        }
+        slot.candidates.push(Candidate {
+            registration,
+            state: CandidateState::Pending,
+        });
+        Ok(ArenaCandidateId(index as u32))
+    }
+
+    pub fn seal(&mut self, id: GestureId) -> GestureEvents {
+        let mut events = GestureEvents::new();
+        if let Some(slot) = self
+            .slot_mut(id)
+            .filter(|slot| slot.sequence.phase == SequencePhase::Collecting)
+        {
+            slot.sequence.phase = SequencePhase::Pending;
+            if let Some((index, delta)) = slot.choose(|candidate| {
+                (candidate.immediate && candidate.spec != GestureSpec::Tap).then_some([0.0; 2])
+            }) {
+                slot.claim(index, delta, &mut events);
+            }
+        }
+        events
+    }
+
+    /// Route coalesced points in timestamp order to preserve the furthest excursion.
+    /// The projection converts a segment between two surface points into an owner's local delta.
+    pub fn advance(
+        &mut self,
+        id: GestureId,
+        point: [f32; 2],
+        time_ns: u64,
+        mut project: impl FnMut(OwnerStamp, [f32; 2], [f32; 2]) -> Option<[f32; 2]>,
+    ) -> GestureEvents {
+        let mut events = GestureEvents::new();
+        let Some(slot) = self.slot_mut(id).filter(|slot| slot.active()) else {
+            return events;
+        };
+        let previous = slot.sequence.last;
+        slot.observe(point, time_ns);
+        let sequence = slot.sequence;
+        if let Some(winner) = sequence.winner {
+            let index = winner.0 as usize;
+            let candidate = slot.candidates[index];
+            if let Some(delta) = project(candidate.registration.owner, previous, sequence.last) {
+                events.push(candidate.event(id, index, GestureDelivery::Update { delta }));
+            }
+        } else if sequence.phase == SequencePhase::Pending {
+            slot.reject_excursion(&mut events);
+            let elapsed = sequence.time_ns.saturating_sub(slot.down_time_ns);
+            let [dx, dy] = difference(sequence.down, sequence.last);
+            let distance = dx.hypot(dy);
+            let ready = slot.choose(|candidate| {
+                let delta = project(candidate.owner, sequence.down, sequence.last)?;
+                gesture_ready(candidate.spec, delta, distance, slot.tap_slop, elapsed)
+                    .then_some(delta)
+            });
+            if let Some((index, delta)) = ready {
+                slot.claim(index, delta, &mut events);
+            }
+        }
+        events
+    }
+
+    pub fn release(
+        &mut self,
+        id: GestureId,
+        point: [f32; 2],
+        time_ns: u64,
+        allow_tap: bool,
+    ) -> GestureEvents {
+        let mut events = GestureEvents::new();
+        let Some(slot) = self.slot_mut(id).filter(|slot| slot.active()) else {
+            return events;
+        };
+        slot.observe(point, time_ns);
+        slot.reject_excursion(&mut events);
+        if slot.sequence.phase == SequencePhase::Pending
+            && allow_tap
+            && !slot.sequence.click_suppressed
+            && let Some((index, delta)) =
+                slot.choose(|candidate| (candidate.spec == GestureSpec::Tap).then_some([0.0; 2]))
+        {
+            slot.claim(index, delta, &mut events);
+        }
+        if let Some(winner) = slot.sequence.winner {
+            let index = winner.0 as usize;
+            events.push(slot.candidates[index].event(id, index, GestureDelivery::End));
+        } else {
+            for index in 0..slot.candidates.len() {
+                slot.reject(index, &mut events, true);
+            }
+        }
+        slot.sequence.phase = SequencePhase::Ended;
+        events
+    }
+
+    pub fn cancel(&mut self, id: GestureId) -> GestureEvents {
+        let mut events = GestureEvents::new();
+        if let Some(slot) = self.slot_mut(id).filter(|slot| slot.active()) {
+            slot.sequence.phase = SequencePhase::Cancelled;
+            for index in 0..slot.candidates.len() {
+                slot.reject(index, &mut events, true);
+            }
+        }
+        events
+    }
+
+    pub(super) fn revoke_invalid(
+        &mut self,
+        id: GestureId,
+        mut valid: impl FnMut(GestureRegistration) -> bool,
+    ) -> GestureEvents {
+        let mut events = GestureEvents::new();
+        let Some(slot) = self.slot_mut(id).filter(|slot| slot.active()) else {
+            return events;
+        };
+        if let Some(winner) = slot.sequence.winner
+            && !valid(slot.candidates[winner.0 as usize].registration)
+        {
+            return self.cancel(id);
+        }
+        for index in 0..slot.candidates.len() {
+            let candidate = slot.candidates[index];
+            if candidate.state == CandidateState::Pending && !valid(candidate.registration) {
+                slot.reject(index, &mut events, true);
+            }
+        }
+        if !events.is_empty()
+            && slot
+                .candidates
+                .iter()
+                .all(|candidate| candidate.state == CandidateState::Rejected)
+        {
+            slot.sequence.phase = SequencePhase::Cancelled;
+        }
+        events
+    }
+
+    pub(super) fn active_sequences(&self) -> impl Iterator<Item = (GestureId, &PointerSequence)> {
+        self.slots
+            .iter()
+            .filter(|slot| slot.active())
+            .map(|slot| (slot.id, &slot.sequence))
+    }
+
+    pub(super) fn matching(
+        &self,
+        matches: impl Fn(GestureId, &PointerSequence, OwnerStamp) -> bool,
+    ) -> SmallVec<[GestureId; SEQUENCE_CAPACITY]> {
+        self.slots
+            .iter()
+            .filter(|slot| {
+                slot.active()
+                    && slot.candidates.iter().any(|candidate| {
+                        candidate.state != CandidateState::Rejected
+                            && matches(slot.id, &slot.sequence, candidate.registration.owner)
+                    })
+            })
+            .map(|slot| slot.id)
+            .collect()
+    }
+
+    pub(super) fn transfers(&self) -> impl Iterator<Item = (GestureId, &ActiveTransfer)> {
+        self.slots
+            .iter()
+            .filter_map(|slot| Some((slot.id, slot.transfer.as_ref()?)))
+    }
+
+    pub(super) fn transfer(&self, id: GestureId) -> Option<&ActiveTransfer> {
+        self.slot(id)?.transfer.as_ref()
+    }
+
+    pub(super) fn transfer_mut(&mut self, id: GestureId) -> Option<&mut ActiveTransfer> {
+        self.slot_mut(id)?.transfer.as_mut()
+    }
+
+    pub(super) fn attach_transfer(&mut self, id: GestureId, transfer: ActiveTransfer) {
+        if let Some(slot) = self.slot_mut(id) {
+            slot.transfer = Some(transfer);
+        }
+    }
+
+    pub(super) fn detach_transfer(
+        &mut self,
+        id: GestureId,
+        cancelled: bool,
+    ) -> Option<ActiveTransfer> {
+        let slot = self.slot_mut(id)?;
+        let transfer = slot.transfer.take()?;
+        slot.sequence.phase = if cancelled {
+            SequencePhase::Cancelled
+        } else {
+            SequencePhase::Ended
+        };
+        Some(transfer)
+    }
+
+    pub(super) fn adopt_transfer(&mut self, id: GestureId) {
+        if let Some(slot) = self.slot_mut(id) {
+            slot.sequence.phase = SequencePhase::Won;
+            slot.sequence.winner = Some(ArenaCandidateId(0));
+            slot.sequence.click_suppressed = true;
+            slot.candidates[0].state = CandidateState::Claimed;
+        }
+    }
+}
+
+impl SequenceSlot {
+    fn reject_excursion(&mut self, events: &mut GestureEvents) {
+        if self.sequence.max_excursion <= self.tap_slop {
+            return;
+        }
+        for index in 0..self.candidates.len() {
+            let candidate = self.candidates[index];
+            if candidate.state == CandidateState::Pending
+                && match candidate.registration.spec {
+                    GestureSpec::Tap => candidate.registration.strict_tap,
+                    GestureSpec::Hold { .. } => true,
+                    _ => false,
+                }
+            {
+                self.reject(index, events, true);
+            }
+        }
+    }
+}
+
+fn difference(from: [f32; 2], to: [f32; 2]) -> [f32; 2] {
+    [to[0] - from[0], to[1] - from[1]]
+}
+
+fn gesture_ready(
+    spec: GestureSpec,
+    [x, y]: [f32; 2],
+    distance: f32,
+    tap_slop: f32,
+    elapsed_ns: u64,
+) -> bool {
+    if !distance.is_finite() || !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    match spec {
+        GestureSpec::Tap => false,
+        GestureSpec::AxisDrag {
+            axis: DragAxis::Horizontal,
+            slop,
+        } => distance > slop && x != 0.0 && x.abs() >= y.abs(),
+        GestureSpec::AxisDrag {
+            axis: DragAxis::Vertical,
+            slop,
+        } => distance > slop && y != 0.0 && y.abs() >= x.abs(),
+        GestureSpec::AxisDrag {
+            axis: DragAxis::Both,
+            slop,
+        }
+        | GestureSpec::FreeDrag { slop }
+        | GestureSpec::PressDragPick { slop }
+        | GestureSpec::TransferDrag { slop, .. } => distance > slop,
+        GestureSpec::Hold { min_duration_ms } => {
+            elapsed_ns >= min_duration_ms.saturating_mul(1_000_000)
+        }
+        GestureSpec::ScrollPan {
+            horizontal,
+            vertical,
+        } => distance > tap_slop && (horizontal && x != 0.0 || vertical && y != 0.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(device: u64, button: PointerButton, serial: u64) -> PointerSequenceKey {
+        PointerSequenceKey {
+            device: InputDeviceId(device),
+            pointer: PointerId::Touch(7),
+            button,
+            sequence: PhysicalSequenceId(serial),
+        }
+    }
+
+    fn begin(arena: &mut GestureArena, key: PointerSequenceKey) -> GestureId {
+        arena
+            .begin(key, SeatId::PRIMARY, NodeId::default(), [0.0; 2], 0, 4.0)
+            .unwrap()
+    }
+
+    fn candidate(spec: GestureSpec, depth: usize) -> GestureRegistration {
+        GestureRegistration {
+            owner: OwnerStamp {
+                node: NodeId::default(),
+                occupant: OccupantEpoch::INITIAL,
+                registration_gen: 7,
+            },
+            spec,
+            depth,
+            immediate: false,
+            strict_tap: false,
+        }
+    }
+
+    fn project(_: OwnerStamp, from: [f32; 2], to: [f32; 2]) -> Option<[f32; 2]> {
+        Some(difference(from, to))
+    }
+
+    #[test]
+    fn one_winner_cancels_then_begins_in_depth_and_registration_order() {
+        let mut arena = GestureArena::default();
+        let id = begin(&mut arena, key(2, PointerButton::Primary, 3));
+        let tap = arena.register(id, candidate(GestureSpec::Tap, 8)).unwrap();
+        let shallow = arena
+            .register(id, candidate(GestureSpec::FreeDrag { slop: 5.0 }, 1))
+            .unwrap();
+        let winner = arena
+            .register(
+                id,
+                candidate(
+                    GestureSpec::AxisDrag {
+                        axis: DragAxis::Vertical,
+                        slop: 5.0,
+                    },
+                    3,
+                ),
+            )
+            .unwrap();
+        let last = arena
+            .register(id, candidate(GestureSpec::FreeDrag { slop: 5.0 }, 3))
+            .unwrap();
+        assert!(arena.seal(id).is_empty());
+        assert_eq!(
+            arena.register(id, candidate(GestureSpec::Tap, 0)),
+            Err(GestureAdmissionError::Sealed)
+        );
+        let events = arena.advance(id, [8.0, 0.0], 10, |_, from, to| {
+            let [x, y] = difference(from, to);
+            Some([-y, x])
+        });
+        assert_eq!(events.last().unwrap().candidate, winner);
+        assert_eq!(
+            events.last().unwrap().delivery,
+            GestureDelivery::Begin { delta: [0.0, 8.0] }
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.delivery, GestureDelivery::Begin { .. }))
+                .count(),
+            1
+        );
+        for loser in [tap, shallow, last] {
+            assert!(
+                events[..events.len() - 1]
+                    .iter()
+                    .any(|event| event.candidate == loser
+                        && event.delivery == GestureDelivery::Cancel)
+            );
+            assert_eq!(
+                arena.candidate_state(id, loser),
+                Some(CandidateState::Rejected)
+            );
+        }
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.delivery == GestureDelivery::SuppressClick)
+                .count(),
+            1
+        );
+        assert_eq!(arena.advance(id, [16.0, 0.0], 20, project).len(), 1);
+        let terminal = arena.release(id, [16.0, 0.0], 30, true);
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].delivery, GestureDelivery::End);
+        assert!(arena.release(id, [16.0, 0.0], 30, true).is_empty());
+        assert_eq!(arena.sequence(id).unwrap().phase, SequencePhase::Ended);
+    }
+
+    #[test]
+    fn surface_slop_and_local_axis_are_independent() {
+        let mut arena = GestureArena::default();
+        let id = begin(&mut arena, key(2, PointerButton::Primary, 3));
+        arena
+            .register(
+                id,
+                candidate(
+                    GestureSpec::AxisDrag {
+                        axis: DragAxis::Vertical,
+                        slop: 5.0,
+                    },
+                    1,
+                ),
+            )
+            .unwrap();
+        let _ = arena.seal(id);
+        assert!(arena.advance(id, [10.0, 0.0], 1, project).is_empty());
+        let project = |_, from, to| {
+            let [x, y] = difference(from, to);
+            Some([-y * 0.25, x * 0.25])
+        };
+        assert!(arena.advance(id, [4.0, 0.0], 2, project).is_empty());
+        assert_eq!(
+            arena
+                .advance(id, [8.0, 0.0], 3, project)
+                .last()
+                .unwrap()
+                .delivery,
+            GestureDelivery::Begin { delta: [0.0, 2.0] }
+        );
+    }
+
+    #[test]
+    fn strict_tap_remembers_peak_and_hold_uses_injected_time() {
+        let mut arena = GestureArena::default();
+        let press = key(2, PointerButton::Primary, 11);
+        let id = begin(&mut arena, press);
+        let mut tap = candidate(GestureSpec::Tap, 1);
+        tap.strict_tap = true;
+        arena.register(id, tap).unwrap();
+        let _ = arena.seal(id);
+        let events = arena.advance(id, [20.0, 0.0], 10, project);
+        assert_eq!(events[0].delivery, GestureDelivery::Cancel);
+        assert_eq!(events[1].delivery, GestureDelivery::SuppressClick);
+        let _ = arena.advance(id, [0.0; 2], 20, project);
+        assert!(arena.release(id, [0.0; 2], 30, true).is_empty());
+        assert_eq!(arena.sequence(id).unwrap().max_excursion, 20.0);
+
+        let hold = begin(&mut arena, press);
+        arena
+            .register(
+                hold,
+                candidate(
+                    GestureSpec::Hold {
+                        min_duration_ms: 30,
+                    },
+                    1,
+                ),
+            )
+            .unwrap();
+        let _ = arena.seal(hold);
+        assert!(
+            arena
+                .advance(hold, [0.0; 2], 29_999_999, project)
+                .is_empty()
+        );
+        assert_eq!(
+            arena
+                .advance(hold, [0.0; 2], 30_000_000, project)
+                .last()
+                .unwrap()
+                .delivery,
+            GestureDelivery::Begin { delta: [0.0; 2] }
+        );
+    }
+
+    #[test]
+    fn rejecting_a_strict_tap_keeps_an_eligible_wide_tap_pending() {
+        let mut arena = GestureArena::default();
+        let id = begin(&mut arena, key(2, PointerButton::Primary, 11));
+        let mut strict = candidate(GestureSpec::Tap, 2);
+        strict.strict_tap = true;
+        let strict_id = arena.register(id, strict).unwrap();
+        let wide_id = arena.register(id, candidate(GestureSpec::Tap, 1)).unwrap();
+        assert!(arena.seal(id).is_empty());
+
+        let events = arena.advance(id, [20.0, 0.0], 10, project);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].candidate, strict_id);
+        assert_eq!(events[0].delivery, GestureDelivery::Cancel);
+        assert!(arena.advance(id, [0.0; 2], 20, project).is_empty());
+        let events = arena.release(id, [0.0; 2], 30, true);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.candidate == wide_id));
+        assert_eq!(
+            events[0].delivery,
+            GestureDelivery::Begin { delta: [0.0; 2] }
+        );
+        assert_eq!(events[1].delivery, GestureDelivery::End);
+        assert_eq!(arena.sequence(id).unwrap().max_excursion, 20.0);
+    }
+
+    #[test]
+    fn capacity_and_physical_keys_keep_live_sequences_isolated() {
+        let mut arena = GestureArena::default();
+        let physical = |serial| key(1, PointerButton::Primary, serial);
+        let first = physical(1);
+        let second = key(2, PointerButton::Primary, 1);
+        let third = key(1, PointerButton::Secondary, 3);
+        let ids = [
+            begin(&mut arena, first),
+            begin(&mut arena, second),
+            begin(&mut arena, third),
+        ];
+        for id in ids {
+            for index in 0..GestureArena::MAX_CANDIDATES {
+                let mut handle = candidate(GestureSpec::FreeDrag { slop: 100.0 }, index);
+                handle.immediate = true;
+                arena.register(id, handle).unwrap();
+            }
+            assert_eq!(
+                arena.register(id, candidate(GestureSpec::Tap, 0)),
+                Err(GestureAdmissionError::Full)
+            );
+            let events = arena.seal(id);
+            assert_eq!(events.last().unwrap().candidate, ArenaCandidateId(15));
+            assert_eq!(
+                events.last().unwrap().delivery,
+                GestureDelivery::Begin { delta: [0.0; 2] }
+            );
+        }
+        for index in 3..GestureArena::MAX_SEQUENCES {
+            let _ = begin(&mut arena, physical(index as u64 + 10));
+        }
+        assert_eq!(
+            arena.begin(
+                physical(999),
+                SeatId::PRIMARY,
+                NodeId::default(),
+                [0.0; 2],
+                0,
+                4.0
+            ),
+            Err(GestureAdmissionError::Full)
+        );
+        assert_eq!(arena.active_id(first), Some(ids[0]));
+        assert_eq!(arena.active_id(second), Some(ids[1]));
+        assert_eq!(arena.active_id(third), Some(ids[2]));
+        let _ = arena.cancel(ids[0]);
+        let replacement = begin(&mut arena, physical(999));
+        assert_ne!(replacement, ids[0]);
+        assert!(arena.sequence(ids[0]).is_none());
+        assert_eq!(arena.active_id(second), Some(ids[1]));
+        assert_eq!(arena.active_id(third), Some(ids[2]));
+    }
 }

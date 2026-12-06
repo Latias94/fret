@@ -2,56 +2,15 @@ use bitflags::bitflags;
 
 use super::{
     ActionId, Capture, CaptureMode, ChangeSource, InputResponse, PointerButton, PointerCapture,
-    PointerId, PointerInput, PointerPhase,
+    PointerId, PointerInput, PointerPhase, ScrollSourceId,
+    arena::{GestureDelivery, GestureEvent, GestureSpec},
 };
-use crate::{NodeId, UiTree, behaviors::Interaction};
+use crate::{NodeId, UiTree};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum TouchScroll {
-    Pending { start: [f32; 2] },
-    Active(ScrollSample),
-}
-
-impl TouchScroll {
-    pub(super) fn lift(self, now: f64) -> Option<[f32; 2]> {
-        let Self::Active(sample) = self else {
-            return None;
-        };
-        Some(if now - sample.at < 0.10 {
-            sample.velocity
-        } else {
-            [0.0; 2]
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ScrollSample {
-    at: f64,
-    velocity: [f32; 2],
-}
-
-impl ScrollSample {
-    fn sample(self, at: f64, delta: [f32; 2]) -> Self {
-        let seconds = (at - self.at) as f32;
-        let dt = if seconds > 0.0 {
-            seconds.clamp(0.004, 0.08)
-        } else {
-            1.0 / 60.0
-        };
-        let velocity = if seconds > 0.1 {
-            [0.0; 2]
-        } else {
-            std::array::from_fn(|i| {
-                if delta[i].is_finite() {
-                    (self.velocity[i] * 0.28 + (delta[i] / dt) * 0.72).clamp(-2400.0, 2400.0)
-                } else {
-                    0.0
-                }
-            })
-        };
-        Self { at, velocity }
-    }
+    Pending,
+    Active(ScrollSourceId),
 }
 
 bitflags! {
@@ -110,11 +69,12 @@ impl UiTree {
         root: NodeId,
         event: PointerInput,
         capture: Capture,
+        gestures: &[GestureEvent],
     ) -> Option<InputResponse> {
         let PointerInput {
             id,
             point,
-            phase: PointerPhase::Move(delta),
+            phase: PointerPhase::Move(_),
         } = event
         else {
             return None;
@@ -122,81 +82,28 @@ impl UiTree {
         if !matches!(id, PointerId::Touch(_)) {
             return None;
         }
-        let start = match capture.touch_scroll {
-            Some(TouchScroll::Active(sample)) => {
-                let delta =
-                    self.scroll_drag_delta(capture.spec.target, point, delta.map(|v| -v))?;
-                self.touch_scroll(capture.spec.target, delta);
-                let sampled = sample.sample(self.input_time(), delta);
-                if let Some(capture) = self.input.captures.iter_mut().find(|c| c.spec.id == id) {
-                    capture.touch_scroll = Some(TouchScroll::Active(sampled));
-                }
-                return Some(InputResponse::routed(Some(capture.spec.target), true));
+        let target = if let Some(TouchScroll::Active(source)) = capture.touch_scroll {
+            let target = self
+                .touch_pan_target(root, source)
+                .unwrap_or(capture.spec.target);
+            if target != capture.spec.target {
+                let mut next = capture;
+                next.spec.target = target;
+                next.point = Some(point);
+                self.set_capture(id, Some(next));
             }
-            Some(TouchScroll::Pending { start }) => start,
-            None => {
-                let press = capture.press?;
-                if self
-                    .routed_ancestors(root, capture.spec.target)
-                    .take_while(|&node| !self.styles.flags[node].scrolls())
-                    .any(|node| {
-                        self.selection_edit(node).is_some()
-                            || self.drag_source(node).is_some()
-                            || self
-                                .input
-                                .nodes
-                                .get(node)
-                                .is_some_and(|input| input.touch_drag)
-                    })
-                {
-                    return None;
-                }
-                press.point
-            }
-        };
-        let displacement = [start[0] - point[0], start[1] - point[1]];
-        let distance = displacement[0].hypot(displacement[1]);
-        if !distance.is_finite() || distance <= self.gesture_slop(id) {
-            return None;
-        }
-        let mut scroll = Some(capture.spec.target);
-        let mut fallback = None;
-        let mut claimed = None;
-        while let Some(target) = scroll {
-            if self.styles.flags[target].scrolls()
-                && self.can_interact_in(root, target, Interaction::Pointer)
-                && let Some(offset) = self.scroll_drag_delta(target, point, displacement)
-            {
-                let moves_axis = self.styles.flags[target]
-                    .scroll_axes()
-                    .into_iter()
-                    .zip(offset)
-                    .zip(self.scroll_limit(target))
-                    .any(|((enabled, delta), limit)| enabled && delta != 0.0 && limit != 0.0);
-                if moves_axis {
-                    fallback = fallback.or(Some((target, offset, false)));
-                }
-                if self.scroll_by(target, offset, false) {
-                    claimed = Some((target, offset, true));
-                    break;
-                }
-                if self.scroll_contains(target, offset) {
-                    claimed = Some((target, offset, false));
-                    break;
-                }
-            }
-            if target == root || self.styles.flags[target].stop_propagation() {
-                break;
-            }
-            scroll = self.route_parent(target);
-        }
-        if let Some((target, offset, moved)) = claimed.or(fallback) {
-            self.stop_scroll_motion(target);
-            if !moved {
-                self.touch_scroll(target, offset);
-            }
+            target
+        } else {
+            let event = gestures.iter().find(|event| {
+                matches!(event.delivery, GestureDelivery::Begin { .. })
+                    && matches!(event.spec, GestureSpec::ScrollPan { .. })
+            })?;
+            let sequence = self.input.arena.sequence(event.gesture)?;
+            let source = sequence.key.scroll_source();
+            let target = self
+                .touch_pan_target(root, source)
+                .unwrap_or(event.owner.node);
             self.hover_at(root, id, point, None);
-            let at = self.input_time();
             self.set_capture(
                 id,
                 Some(Capture {
@@ -207,37 +114,61 @@ impl UiTree {
                     },
                     surface: root,
                     press: None,
-                    touch_scroll: Some(TouchScroll::Active(ScrollSample {
-                        at,
-                        velocity: [0.0; 2],
-                    })),
+                    touch_scroll: Some(TouchScroll::Active(source)),
                     mode: CaptureMode::Pointer,
                     lock_cursor: capture.lock_cursor,
                     point: Some(point),
                     token: None,
                 }),
             );
-            return Some(InputResponse::routed(Some(target), true));
-        }
-        None
-    }
-
-    fn scroll_drag_delta(
-        &self,
-        target: NodeId,
-        point: [f32; 2],
-        [x, y]: [f32; 2],
-    ) -> Option<[f32; 2]> {
-        let world = self.node_to_surface(target)?;
-        let delta = if let Some(affine) = world.affine() {
-            let [a, b, c, d, _, _] = affine.inverse(1e-6)?.to_cols_array();
-            [a * x + c * y, b * x + d * y]
-        } else {
-            let from = world.unproject(point)?;
-            let to = world.unproject([point[0] + x, point[1] + y])?;
-            [to[0] - from[0], to[1] - from[1]]
+            target
         };
-        let roundoff = f32::EPSILON * delta[0].abs().max(delta[1].abs());
-        Some(delta.map(|step| if step.abs() <= roundoff { 0.0 } else { step }))
+        Some(InputResponse::routed(Some(target), true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        NodeKind, NodeStyle,
+        layout::{LayoutPass, Length, Overflow, ViewportMetrics},
+    };
+
+    #[test]
+    fn first_pan_chains_residual_in_the_same_sample() {
+        let mut tree = UiTree::new();
+        let sized = |height| NodeStyle {
+            width: Length::Px(100.0),
+            height: Length::Px(height),
+            flex_shrink: 0.0,
+            ..Default::default()
+        };
+        let scroller = |height| NodeStyle {
+            overflow_y: Overflow::Scroll,
+            ..sized(height)
+        };
+        let root = tree.spawn(NodeKind::Box, scroller(100.0));
+        let content = tree.spawn_child(root, NodeKind::Box, sized(200.0)).unwrap();
+        let inner = tree
+            .spawn_child(content, NodeKind::Box, scroller(60.0))
+            .unwrap();
+        tree.spawn_child(inner, NodeKind::Box, sized(66.0)).unwrap();
+        tree.layout(LayoutPass::new(ViewportMetrics::new([100.0; 2])));
+        assert_eq!(tree.scroll_limit(inner), [0.0, 6.0]);
+
+        let finger = PointerId::Touch(1);
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Down(PointerButton::Primary).at(finger, [10.0, 40.0]),
+            Default::default(),
+        );
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Move([0.0, -20.0]).at(finger, [10.0, 20.0]),
+            Default::default(),
+        );
+        assert_eq!(tree.scroll_offset(inner), [0.0, 6.0]);
+        assert_eq!(tree.scroll_offset(root), [0.0, 14.0]);
     }
 }

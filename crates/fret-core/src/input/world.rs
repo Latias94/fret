@@ -1,9 +1,11 @@
 use fret_render::UiSurface;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{
     DispatchOptions, HoverTracking, InputEvent, InputResponse, InputSample, Modifiers,
-    PointerButton, PointerId, PointerPhase, ScrollPhase,
+    PointerButton, PointerId, PointerPhase, ScrollPhase, ScrollSample, ScrollSessionState,
+    ScrollSourceId, TransferDragHandoff,
 };
 use crate::{NodeId, SurfaceMapping, UiTree};
 
@@ -179,7 +181,9 @@ impl UiTree {
             PointerPhase::Down(PointerButton::Secondary) => {
                 self.capture(pointer.id)
                     .is_some_and(|capture| capture.surface == root)
-                    || self.pointer_drag(pointer.id).is_some() && self.drag_surface() == Some(root)
+                    || self
+                        .legacy_transfer(pointer.id)
+                        .is_some_and(|(_, transfer)| transfer.root == root)
             }
             PointerPhase::TrackpadScroll(_, _, ScrollPhase::Ended | ScrollPhase::Cancelled) => true,
             _ => false,
@@ -278,9 +282,17 @@ pub struct WorldPointerRouter<S> {
     buttons: SmallVec<[WorldPress<S>; 2]>,
     last: Option<(WorldPointerTarget<S>, [f32; 2])>,
     phased_scroll: Option<ScrollRecipients<S>>,
+    scroll_sources: FxHashMap<ScrollSourceId, WorldScroll<S>>,
 }
 
 type ScrollRecipients<S> = SmallVec<[(WorldPointerTarget<S>, [f32; 2]); 2]>;
+
+#[derive(Debug)]
+struct WorldScroll<S> {
+    recipients: ScrollRecipients<S>,
+    state: ScrollSessionState,
+    last_input_ns: u64,
+}
 
 impl<S: Copy + Eq> WorldPointerRouter<S> {
     /// `ray_id` identifies this pointer on world panels, including during simultaneous touches.
@@ -291,6 +303,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
             buttons: SmallVec::new(),
             last: None,
             phased_scroll: None,
+            scroll_sources: FxHashMap::default(),
         }
     }
 
@@ -306,6 +319,143 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
             WorldPointerTarget::Panel(_) => PointerId::Ray(self.ray_id),
             _ => self.pointer,
         }
+    }
+
+    /// Routes a transported drag through HUD, visible panels, then the scene. The pointer's
+    /// original press remains owned by its current recipient until the host accepts the handoff.
+    pub fn route_transfer_handoff(
+        &self,
+        handoff: TransferDragHandoff,
+        screen: [f32; 2],
+        ray: Ray3,
+        scene_distance: Option<f32>,
+        panels: &[WorldUiPanel<S>],
+        mut offer: impl FnMut(WorldPointerTarget<S>, TransferDragHandoff, [f32; 2]) -> bool,
+    ) -> WorldPointerTarget<S> {
+        use WorldPointerTarget::{Hud, Panel, Scene};
+        if offer(Hud, handoff, screen) {
+            return Hud;
+        }
+        for (id, hit) in visible_panel_hits(ray, scene_distance, panels) {
+            if offer(Panel(id), handoff, [hit.x, hit.y]) {
+                return Panel(id);
+            }
+        }
+        offer(Scene, handoff, screen);
+        Scene
+    }
+
+    /// Offers a scroll with its physical source and timestamp intact. The callback receives
+    /// the mapped event and its keyed sample. A simultaneous pointer cancellation carries no sample.
+    /// Start each source with `Started`. Momentum can continue with `Moved` after the first `Ended`.
+    pub fn route_scroll_sample(
+        &mut self,
+        sample: ScrollSample,
+        modifiers: Modifiers,
+        ray: Ray3,
+        scene_distance: Option<f32>,
+        panels: &[WorldUiPanel<S>],
+        mut dispatch: impl FnMut(WorldPointerTarget<S>, InputEvent, Option<ScrollSample>) -> bool,
+    ) -> Option<WorldPointerTarget<S>> {
+        use ScrollSessionState::{AwaitMomentum, Direct, NativeMomentum};
+
+        self.scroll_sources.retain(|_, scroll| {
+            scroll.state != AwaitMomentum
+                || UiTree::scroll_handoff_open(scroll.last_input_ns, sample.time_ns)
+        });
+        let active = self.scroll_sources.remove(&sample.source);
+        let (recipients, state) = match (sample.phase, active) {
+            (ScrollPhase::Started, None) => (None, Direct),
+            (ScrollPhase::Started, Some(active)) => {
+                self.scroll_sources.insert(sample.source, active);
+                return None;
+            }
+            (_, Some(active)) => (Some(active.recipients), active.state),
+            (_, None) => return None,
+        };
+        let finger_ended = sample.phase == ScrollPhase::Ended && state == Direct;
+        // Keep the finger-phase recipients through the native momentum handoff.
+        let ended = if finger_ended {
+            recipients.clone()
+        } else {
+            None
+        };
+        let legacy = self.phased_scroll.take();
+        self.phased_scroll = recipients;
+        let result = self.route(
+            PointerPhase::TrackpadScroll(sample.delta, modifiers, sample.phase),
+            sample.point,
+            ray,
+            scene_distance,
+            panels,
+            |target, event| {
+                let local_sample = match event {
+                    InputEvent::TrackpadScroll {
+                        point,
+                        delta,
+                        phase,
+                        ..
+                    } => Some(ScrollSample {
+                        point,
+                        delta,
+                        phase,
+                        ..sample
+                    }),
+                    _ => None,
+                };
+                dispatch(target, event, local_sample)
+            },
+        );
+        let recipients = std::mem::replace(&mut self.phased_scroll, legacy);
+        if result.is_some()
+            && let Some(recipients) = recipients.or(ended)
+        {
+            let state = if finger_ended {
+                AwaitMomentum
+            } else if state == AwaitMomentum {
+                NativeMomentum
+            } else {
+                state
+            };
+            self.scroll_sources.insert(
+                sample.source,
+                WorldScroll {
+                    recipients,
+                    state,
+                    last_input_ns: sample.time_ns,
+                },
+            );
+        }
+        result
+    }
+
+    /// Settles the keyed scroll streams of a retiring world surface or window.
+    pub fn cancel_scroll_samples(
+        &mut self,
+        surface: Option<WorldPointerTarget<S>>,
+        time_ns: u64,
+        mut dispatch: impl FnMut(WorldPointerTarget<S>, ScrollSample),
+    ) {
+        self.scroll_sources.retain(|&source, scroll| {
+            scroll.recipients.retain(|entry| {
+                let (target, point) = *entry;
+                if surface.is_some_and(|surface| surface != target) {
+                    return true;
+                }
+                dispatch(
+                    target,
+                    ScrollSample {
+                        source,
+                        point,
+                        phase: ScrollPhase::Cancelled,
+                        delta: [0.0; 2],
+                        time_ns,
+                    },
+                );
+                false
+            });
+            !scroll.recipients.is_empty()
+        });
     }
 
     /// The HUD and scene use `screen` in logical pixels. Panel events use panel-local pixels.
@@ -490,17 +640,7 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         if offer(Hud, screen) {
             return Some(Hud);
         }
-        let mut hits = SmallVec::<[(_, _); 4]>::new();
-        let occluder = scene_distance.filter(|t| *t >= 0.0);
-        for panel in panels {
-            if let Some(hit) = panel.quad.pick(ray, panel.cull)
-                && occluder.is_none_or(|t| hit.distance < t)
-            {
-                hits.push((panel.id, hit));
-            }
-        }
-        hits.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
-        for (id, hit) in hits {
+        for (id, hit) in visible_panel_hits(ray, scene_distance, panels) {
             if offer(Panel(id), [hit.x, hit.y]) {
                 return Some(Panel(id));
             }
@@ -662,5 +802,115 @@ impl<S: Copy + Eq> WorldPointerRouter<S> {
         } else if hovered {
             self.clear_hover(&mut dispatch);
         }
+    }
+}
+
+fn visible_panel_hits<S: Copy>(
+    ray: Ray3,
+    scene_distance: Option<f32>,
+    panels: &[WorldUiPanel<S>],
+) -> SmallVec<[(S, WorldUiHit); 4]> {
+    let mut hits = SmallVec::<[(S, WorldUiHit); 4]>::new();
+    let occluder = scene_distance.filter(|t| *t >= 0.0);
+    for panel in panels {
+        if let Some(hit) = panel.quad.pick(ray, panel.cull)
+            && occluder.is_none_or(|t| hit.distance < t)
+        {
+            hits.push((panel.id, hit));
+        }
+    }
+    hits.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
+    hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InputDeviceId, PhysicalSequenceId};
+
+    #[test]
+    fn physical_scroll_ends_on_each_visited_panel_without_ending_another_device() {
+        use WorldPointerTarget::{Hud, Panel, Scene};
+
+        let panels = [-1.0, 1.0].map(|x| WorldUiPanel {
+            id: if x < 0.0 { 1 } else { 2 },
+            quad: WorldUiQuad {
+                origin: [x, 0.0, 0.0],
+                right: [1.0, 0.0, 0.0],
+                down: [0.0, -1.0, 0.0],
+                width_px: 100.0,
+                height_px: 100.0,
+                pixels_per_unit: 100.0,
+            },
+            cull: None,
+        });
+        let source = |device| ScrollSourceId {
+            device: InputDeviceId(device),
+            pointer: PointerId::Mouse,
+            sequence: PhysicalSequenceId(1),
+        };
+        let first = source(1);
+        let second = source(2);
+        let mut router = WorldPointerRouter::new(PointerId::Mouse, 7);
+        let mut events = Vec::new();
+        let mut route = |source, phase, x, time_ns| {
+            router.route_scroll_sample(
+                ScrollSample {
+                    source,
+                    phase,
+                    time_ns,
+                    point: [30.0; 2],
+                    delta: [0.0, 10.0],
+                },
+                Modifiers::default(),
+                Ray3 {
+                    origin: [x, 0.0, 2.0],
+                    dir: [0.0, 0.0, -1.0],
+                },
+                None,
+                &panels,
+                |target, event, sample| {
+                    let sample = sample.unwrap();
+                    assert_eq!(sample.source, source);
+                    assert_eq!(sample.time_ns, time_ns);
+                    if matches!(target, Panel(_)) {
+                        assert_eq!(event.pointer_id(), Some(PointerId::Ray(7)));
+                        assert_eq!(sample.point, [50.0; 2]);
+                    }
+                    events.push((target, sample));
+                    matches!(target, Panel(_))
+                },
+            )
+        };
+        assert_eq!(route(first, ScrollPhase::Started, -1.0, 1), Some(Panel(1)));
+        assert_eq!(route(second, ScrollPhase::Started, 1.0, 2), Some(Panel(2)));
+        assert_eq!(route(first, ScrollPhase::Moved, 1.0, 3), Some(Panel(2)));
+        assert_eq!(route(first, ScrollPhase::Ended, 3.0, 4), Some(Scene));
+        assert_eq!(route(first, ScrollPhase::Moved, -1.0, 5), Some(Panel(1)));
+        assert_eq!(route(first, ScrollPhase::Ended, 3.0, 6), Some(Scene));
+        for time_ns in [4, 6] {
+            for target in [Hud, Panel(1), Panel(2)] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|&&(recipient, sample)| {
+                            recipient == target
+                                && sample.source == first
+                                && sample.phase == ScrollPhase::Ended
+                                && sample.time_ns == time_ns
+                        })
+                        .count(),
+                    1
+                );
+            }
+        }
+        assert!(events.iter().all(|&(_, sample)| sample.source != second || sample.phase == ScrollPhase::Started));
+        let mut cancelled = Vec::new();
+        router.cancel_scroll_samples(None, 7, |target, sample| {
+            assert_eq!(sample.source, second);
+            assert_eq!(sample.phase, ScrollPhase::Cancelled);
+            cancelled.push(target);
+        });
+        assert_eq!(cancelled, [Hud, Panel(2)]);
     }
 }
