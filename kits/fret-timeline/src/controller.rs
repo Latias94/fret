@@ -1,0 +1,778 @@
+//! The shared interaction owner for both timeline panes.
+
+use fret_canvas::{CurveKeyId, TangentMode, TangentSide};
+use fret_core::{
+    EditPhase, EditSession, KeyCode, Modifiers, SeatId, TransactionId, TransactionSink,
+    behaviors::{
+        CollectionTopology, ItemEligibility, SelectionCore, SelectionDelta, SelectionMode,
+        SelectionOp,
+    },
+};
+use fret_render::Rect;
+use smallvec::SmallVec;
+
+use crate::{
+    CurveEditor, CurveTangentMode, DopeSheet, FrameRate, KeyId, TimeAxisTransform, TimeRange,
+    TimeSnapMode, TimelineChange, TimelineDirection, TimelineError, TimelineSelectId,
+    TimelineSnapshot, TimelineTransaction, TrackId, ValueAxisTransform,
+    model::{TrackContent, TrackState},
+};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineMode {
+    #[default]
+    DopeSheet,
+    CurveEditor,
+    Split,
+}
+
+impl TimelineMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DopeSheet => "DopeSheet",
+            Self::CurveEditor => "CurveEditor",
+            Self::Split => "Split",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleHandle {
+    Start,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrubEvent {
+    pub id: TransactionId,
+    pub phase: EditPhase,
+    pub time_secs: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TimelineCancel {
+    Edit(TransactionId),
+    Scrub(ScrubEvent),
+}
+
+#[derive(Debug)]
+pub struct TimelineController {
+    pub(crate) snapshot: TimelineSnapshot,
+    time_axis: TimeAxisTransform,
+    value_axis: ValueAxisTransform,
+    mode: TimelineMode,
+    frame_rate: FrameRate,
+    snap: TimeSnapMode,
+    scroll: f64,
+    playhead: f64,
+    selection: SelectionCore<TimelineSelectId>,
+    selection_delta: SelectionDelta<TimelineSelectId>,
+    session: EditSession<Gesture, ()>,
+    motion: Vec<KeyMotion>,
+}
+
+#[derive(Debug)]
+enum Gesture {
+    Scrub {
+        before: f64,
+    },
+    Edit {
+        kind: EditKind,
+        tracks: TrackBaselines,
+    },
+}
+
+type TrackBaselines = Vec<(usize, TrackState)>;
+
+#[derive(Debug)]
+enum EditKind {
+    Keys {
+        keys: Vec<DragKey>,
+        transform: DragTransform,
+    },
+    Tangent {
+        track: usize,
+        key: CurveKeyId,
+        side: TangentSide,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DragTransform {
+    Translate {
+        anchor: f64,
+        grab: f64,
+        value_grab: Option<(Rect, f64)>,
+    },
+    Scale {
+        anchor: f64,
+        grab: f64,
+        pivot: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DragKey {
+    track: usize,
+    index: usize,
+    before: [f64; 2],
+}
+
+#[derive(Debug)]
+struct KeyMotion {
+    track: usize,
+    index: usize,
+    target: [f64; 2],
+    previous: [f64; 2],
+}
+
+impl TimelineController {
+    pub fn new(snapshot: TimelineSnapshot) -> Self {
+        Self {
+            snapshot,
+            time_axis: TimeAxisTransform::default(),
+            value_axis: ValueAxisTransform::default(),
+            mode: TimelineMode::default(),
+            frame_rate: FrameRate::default(),
+            snap: TimeSnapMode::default(),
+            scroll: 0.0,
+            playhead: 0.0,
+            selection: SelectionCore::new(SelectionMode::Multiple),
+            selection_delta: SelectionDelta::default(),
+            session: EditSession::default(),
+            motion: Vec::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> &TimelineSnapshot {
+        &self.snapshot
+    }
+
+    pub fn time_axis(&self) -> &TimeAxisTransform {
+        &self.time_axis
+    }
+
+    pub fn time_axis_mut(&mut self) -> &mut TimeAxisTransform {
+        &mut self.time_axis
+    }
+
+    pub fn value_axis(&self) -> &ValueAxisTransform {
+        &self.value_axis
+    }
+
+    pub fn value_axis_mut(&mut self) -> &mut ValueAxisTransform {
+        &mut self.value_axis
+    }
+
+    pub fn selection(&self) -> &SelectionCore<TimelineSelectId> {
+        &self.selection
+    }
+
+    pub fn set_mode(&mut self, mode: TimelineMode) {
+        self.mode = mode;
+    }
+
+    pub fn mode(&self) -> TimelineMode {
+        self.mode
+    }
+
+    pub fn set_frame_rate(&mut self, rate: FrameRate) {
+        self.frame_rate = rate;
+    }
+
+    pub fn frame_rate(&self) -> FrameRate {
+        self.frame_rate
+    }
+
+    pub fn set_snap_mode(&mut self, snap: TimeSnapMode) {
+        self.snap = snap;
+    }
+
+    pub fn set_scroll_offset(&mut self, scroll: f64) -> bool {
+        if !scroll.is_finite() {
+            return false;
+        }
+        self.scroll = scroll.clamp(0.0, self.snapshot.content_height());
+        true
+    }
+
+    pub fn scroll_offset(&self) -> f64 {
+        self.scroll
+    }
+
+    pub fn set_track_collapsed(&mut self, group: TrackId, collapsed: bool) -> bool {
+        !self.session.is_active() && self.snapshot.set_collapsed(group, collapsed)
+    }
+
+    pub fn dope_sheet(&self, bounds: Rect) -> DopeSheet<'_> {
+        DopeSheet::new(self, bounds)
+    }
+
+    pub fn curve_editor(&self, bounds: Rect, track_viewport_height: f64) -> CurveEditor<'_> {
+        CurveEditor::new(self, bounds, track_viewport_height)
+    }
+
+    pub fn playhead(&self) -> f64 {
+        self.playhead
+    }
+
+    /// Observes a host playback or seek position when the ruler is free of a scrub gesture.
+    pub fn set_playhead(&mut self, time_secs: f64) -> bool {
+        if !time_secs.is_finite() || matches!(self.session.baseline(), Some(Gesture::Scrub { .. }))
+        {
+            return false;
+        }
+        self.playhead = time_secs;
+        true
+    }
+
+    pub fn active_transaction(&self) -> Option<TransactionId> {
+        self.session.active_tx()
+    }
+
+    pub fn edit_phase(&self) -> Option<EditPhase> {
+        self.session.phase()
+    }
+
+    pub fn begin_scrub(&mut self, screen_x: f64) -> Result<ScrubEvent, TimelineError> {
+        self.ensure_idle()?;
+        let time = self
+            .snapped_screen_time(screen_x)
+            .ok_or(TimelineError::InvalidPosition)?;
+        let id = self.begin(Gesture::Scrub {
+            before: self.playhead,
+        });
+        self.playhead = time;
+        Ok(self.scrub_event(id, EditPhase::Begin))
+    }
+
+    pub fn scrub_to(&mut self, id: TransactionId, screen_x: f64) -> Option<ScrubEvent> {
+        if !matches!(self.session.baseline(), Some(Gesture::Scrub { .. })) {
+            return None;
+        }
+        let time = self.snapped_screen_time(screen_x)?;
+        self.session.update_live(id, ()).then(|| {
+            self.playhead = time;
+            self.scrub_event(id, EditPhase::Live)
+        })
+    }
+
+    pub fn commit_scrub(&mut self, id: TransactionId) -> Option<ScrubEvent> {
+        if !matches!(self.session.baseline(), Some(Gesture::Scrub { .. })) {
+            return None;
+        }
+        self.session.commit(id)?;
+        Some(self.scrub_event(id, EditPhase::Commit))
+    }
+
+    fn snapped_screen_time(&self, x: f64) -> Option<f64> {
+        let time = self
+            .snap
+            .snap(self.time_axis.screen_to_time(x), self.frame_rate);
+        time.is_finite().then_some(time)
+    }
+
+    fn scrub_event(&self, id: TransactionId, phase: EditPhase) -> ScrubEvent {
+        ScrubEvent {
+            id,
+            phase,
+            time_secs: self.playhead,
+        }
+    }
+
+    /// Shift, Ctrl, and Meta toggle membership. A plain click replaces it.
+    pub fn select(&mut self, seat: SeatId, id: TimelineSelectId, modifiers: Modifiers) -> bool {
+        let Some(track) = self.snapshot.index(id.track()) else {
+            return false;
+        };
+        if !self.snapshot.is_expanded(track) {
+            return false;
+        }
+        if let TimelineSelectId::Key(_, key) = id
+            && self.snapshot.tracks[track].key_index(key).is_none()
+        {
+            return false;
+        }
+        self.select_live(seat, id, selection_op(modifiers));
+        true
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_delta.clear();
+        self.selection.clear(&mut self.selection_delta);
+    }
+
+    /// Applies one completed marquee. Its geometry and all candidates are in surface coordinates.
+    pub fn select_marquee(
+        &mut self,
+        seat: SeatId,
+        bounds: Rect,
+        marquee: Rect,
+        modifiers: Modifiers,
+    ) {
+        let Some(targets) = self.dope_sheet(bounds).marquee(marquee) else {
+            return;
+        };
+        let op = selection_op(modifiers);
+        if op == SelectionOp::Replace {
+            self.clear_selection();
+        }
+        self.selection_delta.clear();
+        for id in targets {
+            if op == SelectionOp::Toggle {
+                self.select_live(seat, id, op);
+            } else {
+                self.selection
+                    .add(&id, &SelectionTarget(id), &mut self.selection_delta);
+            }
+        }
+    }
+
+    fn select_live(&mut self, seat: SeatId, id: TimelineSelectId, op: SelectionOp) {
+        self.selection.select(
+            seat,
+            &id,
+            op,
+            &SelectionTarget(id),
+            &mut self.selection_delta,
+        );
+    }
+
+    /// Starts a DopeSheet drag. Moving a selected key preserves the captured selection as a group.
+    pub fn begin_key_drag(
+        &mut self,
+        anchor: TimelineSelectId,
+        screen_x: f64,
+    ) -> Result<TransactionId, TimelineError> {
+        self.begin_translation(anchor, screen_x, None)
+    }
+
+    /// Starts a CurveEditor drag with time and value deltas from the initial pointer position.
+    pub fn begin_curve_key_drag(
+        &mut self,
+        anchor: TimelineSelectId,
+        pointer: [f64; 2],
+        pane: Rect,
+    ) -> Result<TransactionId, TimelineError> {
+        if !matches!(anchor, TimelineSelectId::Key(_, KeyId::Curve(_))) {
+            return Err(TimelineError::Uneditable);
+        }
+        let value = self.value_axis.screen_to_value(pane, pointer[1]);
+        if !value.is_finite() {
+            return Err(TimelineError::InvalidPosition);
+        }
+        self.begin_translation(anchor, pointer[0], Some((pane, value)))
+    }
+
+    fn begin_translation(
+        &mut self,
+        id: TimelineSelectId,
+        screen_x: f64,
+        value_grab: Option<(Rect, f64)>,
+    ) -> Result<TransactionId, TimelineError> {
+        self.ensure_idle()?;
+        let target = self.drag_key(id).ok_or(TimelineError::Uneditable)?;
+        let grab = self.time_axis.screen_to_time(screen_x);
+        if !grab.is_finite() {
+            return Err(TimelineError::InvalidPosition);
+        }
+        if !self.selection.contains(&id) {
+            self.select_live(SeatId::PRIMARY, id, SelectionOp::Replace);
+        }
+        let transform = DragTransform::Translate {
+            anchor: target.before[0],
+            grab,
+            value_grab,
+        };
+        Ok(self.begin_key_edit(self.selected_keys(), transform))
+    }
+
+    pub fn selected_time_range(&self) -> Option<TimeRange> {
+        key_extent(self.selection.iter().filter_map(|&id| self.drag_key(id)))
+    }
+
+    /// Scales the selected keys about the opposite edge of their Begin time extent.
+    pub fn begin_key_scale(
+        &mut self,
+        handle: ScaleHandle,
+        screen_x: f64,
+    ) -> Result<TransactionId, TimelineError> {
+        self.ensure_idle()?;
+        let keys = self.selected_keys();
+        let extent = key_extent(keys.iter().copied()).ok_or(TimelineError::Uneditable)?;
+        let (anchor, pivot) = match handle {
+            ScaleHandle::Start => (extent.start(), extent.end()),
+            ScaleHandle::End => (extent.end(), extent.start()),
+        };
+        let grab = self.time_axis.screen_to_time(screen_x);
+        if !grab.is_finite() || anchor == pivot {
+            return Err(TimelineError::InvalidPosition);
+        }
+        Ok(self.begin_key_edit(
+            keys,
+            DragTransform::Scale {
+                anchor,
+                grab,
+                pivot,
+            },
+        ))
+    }
+
+    fn begin_key_edit(&mut self, keys: Vec<DragKey>, transform: DragTransform) -> TransactionId {
+        let tracks = keys.iter().map(|key| key.track);
+        let tracks = self.capture_tracks(tracks);
+        self.begin(Gesture::Edit {
+            kind: EditKind::Keys { keys, transform },
+            tracks,
+        })
+    }
+
+    /// Updates a drag or scale from Begin. An out-of-domain or colliding time retains the last
+    /// valid draft for every selected key. Translation snaps one anchor and preserves spacing.
+    pub fn drag_keys(&mut self, id: TransactionId, pointer: [f64; 2]) -> bool {
+        let Some(Gesture::Edit {
+            kind: EditKind::Keys { keys, transform },
+            ..
+        }) = self.session.baseline()
+        else {
+            return false;
+        };
+        if self.session.active_tx() != Some(id) {
+            return false;
+        }
+        let time = self.time_axis.screen_to_time(pointer[0]);
+        let snap = |anchor, grab| {
+            if time == grab {
+                anchor
+            } else {
+                self.snap.snap(anchor + (time - grab), self.frame_rate)
+            }
+        };
+        let (origin, scale, dt, dv) = match *transform {
+            DragTransform::Translate {
+                anchor,
+                grab,
+                value_grab,
+            } => (
+                0.0,
+                1.0,
+                snap(anchor, grab) - anchor,
+                value_grab.map_or(0.0, |(pane, start)| {
+                    self.value_axis.screen_to_value(pane, pointer[1]) - start
+                }),
+            ),
+            DragTransform::Scale {
+                anchor,
+                grab,
+                pivot,
+            } => (
+                pivot,
+                (snap(anchor, grab) - pivot) / (anchor - pivot),
+                0.0,
+                0.0,
+            ),
+        };
+        if ![scale, dt, dv].into_iter().all(f64::is_finite) || scale <= 0.0 {
+            return false;
+        }
+        self.motion.clear();
+        for key in keys {
+            let track = &self.snapshot.tracks[key.track];
+            let [time, value] = key.before;
+            let time = if scale == 1.0 {
+                time + dt
+            } else {
+                (time - origin).mul_add(scale, origin)
+            };
+            // Event keys have no Y coordinate.
+            let target = [
+                time,
+                if track.curve().is_some() {
+                    value + dv
+                } else {
+                    value
+                },
+            ];
+            if !target.into_iter().all(f64::is_finite) {
+                return false;
+            }
+            self.motion.push(KeyMotion {
+                track: key.track,
+                index: key.index,
+                target,
+                previous: track.position_at(key.index),
+            });
+        }
+        if !move_keys(&mut self.snapshot, &self.motion, |motion| motion.target) {
+            let restored = move_keys(&mut self.snapshot, &self.motion, |motion| motion.previous);
+            debug_assert!(restored);
+            return false;
+        }
+        self.session.update_live(id, ())
+    }
+
+    pub fn begin_tangent_edit(
+        &mut self,
+        track: TrackId,
+        key: CurveKeyId,
+        side: TangentSide,
+    ) -> Result<TransactionId, TimelineError> {
+        self.ensure_idle()?;
+        let target = self
+            .drag_key(TimelineSelectId::Key(track, key.into()))
+            .ok_or(TimelineError::Uneditable)?;
+        let tracks = self.capture_tracks([target.track]);
+        Ok(self.begin(Gesture::Edit {
+            kind: EditKind::Tangent {
+                track: target.track,
+                key,
+                side,
+            },
+            tracks,
+        }))
+    }
+
+    pub fn set_tangent_mode(&mut self, id: TransactionId, mode: CurveTangentMode) -> bool {
+        let Some((track, key, _)) = self.tangent_target(id) else {
+            return false;
+        };
+        let TrackContent::Curve(track) = &mut self.snapshot.tracks[track].content else {
+            return false;
+        };
+        if let Some(mode) = mode.canvas_mode() {
+            track.held.remove(&key);
+            track.curve.set_tangent_mode(key, mode);
+        } else {
+            track.held.insert(key);
+        }
+        self.session.update_live(id, ())
+    }
+
+    /// Offsets are measured from the key in seconds and value units. Dragging a derived handle
+    /// switches it to Aligned and keeps the edit under the same transaction ID.
+    pub fn drag_tangent(&mut self, id: TransactionId, offset: [f64; 2]) -> bool {
+        let Some((index, key, side)) = self.tangent_target(id) else {
+            return false;
+        };
+        if !offset.into_iter().all(f64::is_finite) {
+            return false;
+        }
+        let track = &mut self.snapshot.tracks[index];
+        let Some(key_index) = track.key_index(key.into()) else {
+            return false;
+        };
+        let TrackContent::Curve(track) = &mut track.content else {
+            return false;
+        };
+        if track.held.remove(&key)
+            || matches!(
+                track.curve.keys()[key_index].mode,
+                TangentMode::Auto | TangentMode::Linear
+            )
+        {
+            track.curve.set_tangent_mode(key, TangentMode::Linked);
+        }
+        track.curve.drag_tangent(key, side, offset) && self.session.update_live(id, ())
+    }
+
+    /// Submits a changed gesture once. Sink rejection restores all affected tracks together.
+    pub fn commit_edit<S: TransactionSink<TimelineTransaction>>(
+        &mut self,
+        id: TransactionId,
+        sink: &mut S,
+    ) -> Result<Option<S::Receipt>, S::Rejection> {
+        if !matches!(self.session.baseline(), Some(Gesture::Edit { .. })) {
+            return Ok(None);
+        }
+        let Some((Gesture::Edit { tracks, .. }, ())) = self.session.commit(id) else {
+            return Ok(None);
+        };
+        let changes: SmallVec<[_; 2]> = tracks
+            .iter()
+            .filter_map(|(index, before)| {
+                let track = &self.snapshot.tracks[*index];
+                TimelineChange::between(track.id, before, track.capture()?)
+            })
+            .collect();
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        match sink.apply(TimelineTransaction::new(id, changes)) {
+            Ok(receipt) => Ok(Some(receipt)),
+            Err(rejection) => {
+                self.restore_tracks(&tracks);
+                Err(rejection)
+            }
+        }
+    }
+
+    /// Cancels only the matching gesture. Use this on pointer-capture loss or mount retirement.
+    pub fn cancel(&mut self, id: TransactionId) -> Option<TimelineCancel> {
+        match self.session.cancel(id)? {
+            Gesture::Scrub { before } => {
+                self.playhead = before;
+                Some(TimelineCancel::Scrub(
+                    self.scrub_event(id, EditPhase::Cancel),
+                ))
+            }
+            Gesture::Edit { tracks, .. } => {
+                self.restore_tracks(&tracks);
+                Some(TimelineCancel::Edit(id))
+            }
+        }
+    }
+
+    pub fn handle_key(&mut self, key: &KeyCode) -> Option<TimelineCancel> {
+        if *key != KeyCode::Escape {
+            return None;
+        }
+        self.cancel(self.session.active_tx()?)
+    }
+
+    /// Projects a host Undo or Redo entry into the shared model.
+    pub fn apply_transaction(
+        &mut self,
+        transaction: &TimelineTransaction,
+        direction: TimelineDirection,
+    ) -> Result<(), TimelineError> {
+        self.ensure_idle()?;
+        self.snapshot.apply_transaction(transaction, direction)
+    }
+
+    fn ensure_idle(&self) -> Result<(), TimelineError> {
+        if self.session.is_active() {
+            Err(TimelineError::Busy)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn begin(&mut self, gesture: Gesture) -> TransactionId {
+        let id = TransactionId::allocate();
+        let began = self.session.begin(id, gesture, ());
+        debug_assert!(began);
+        id
+    }
+
+    fn tangent_target(&self, id: TransactionId) -> Option<(usize, CurveKeyId, TangentSide)> {
+        if self.session.active_tx() != Some(id) {
+            return None;
+        }
+        match self.session.baseline()? {
+            Gesture::Edit {
+                kind: EditKind::Tangent { track, key, side },
+                ..
+            } => Some((*track, *key, *side)),
+            _ => None,
+        }
+    }
+
+    fn drag_key(&self, id: TimelineSelectId) -> Option<DragKey> {
+        let TimelineSelectId::Key(track, key) = id else {
+            return None;
+        };
+        let track = self.snapshot.index(track)?;
+        let model = &self.snapshot.tracks[track];
+        if model.locked || !self.snapshot.is_expanded(track) {
+            return None;
+        }
+        let index = model.key_index(key)?;
+        Some(DragKey {
+            track,
+            index,
+            before: model.position_at(index),
+        })
+    }
+
+    fn selected_keys(&self) -> Vec<DragKey> {
+        let mut keys: Vec<_> = self
+            .selection
+            .iter()
+            .filter_map(|&id| self.drag_key(id))
+            .collect();
+        keys.sort_unstable_by_key(|key| (key.track, key.index));
+        keys
+    }
+
+    fn capture_tracks(&self, indices: impl IntoIterator<Item = usize>) -> TrackBaselines {
+        let mut previous = None;
+        indices
+            .into_iter()
+            .filter_map(|index| {
+                if previous.replace(index) == Some(index) {
+                    return None;
+                }
+                self.snapshot.tracks[index]
+                    .capture()
+                    .map(|state| (index, state))
+            })
+            .collect()
+    }
+
+    fn restore_tracks(&mut self, tracks: &TrackBaselines) {
+        for (index, state) in tracks {
+            self.snapshot.tracks[*index].restore(state);
+        }
+    }
+}
+
+fn move_keys(
+    snapshot: &mut TimelineSnapshot,
+    motions: &[KeyMotion],
+    target: impl Fn(&KeyMotion) -> [f64; 2],
+) -> bool {
+    // Vacate neighbors in the direction of motion before applying each target.
+    for motion in motions {
+        let track = &mut snapshot.tracks[motion.track];
+        let from = track.position_at(motion.index);
+        let to = target(motion);
+        if to != from && to[0] <= from[0] && !track.move_key(motion.index, to) {
+            return false;
+        }
+    }
+    for motion in motions.iter().rev() {
+        let track = &mut snapshot.tracks[motion.track];
+        let to = target(motion);
+        if to[0] > track.position_at(motion.index)[0] && !track.move_key(motion.index, to) {
+            return false;
+        }
+    }
+    true
+}
+
+fn key_extent(keys: impl IntoIterator<Item = DragKey>) -> Option<TimeRange> {
+    let (start, end) =
+        keys.into_iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(start, end), key| {
+                let time = key.before[0];
+                (start.min(time), end.max(time))
+            });
+    TimeRange::new(start, end)
+}
+
+fn selection_op(modifiers: Modifiers) -> SelectionOp {
+    if modifiers.shift || modifiers.ctrl || modifiers.meta {
+        SelectionOp::Toggle
+    } else {
+        SelectionOp::Replace
+    }
+}
+
+struct SelectionTarget(TimelineSelectId);
+
+impl CollectionTopology<TimelineSelectId> for SelectionTarget {
+    fn eligibility(&self, key: &TimelineSelectId) -> ItemEligibility {
+        if *key == self.0 {
+            ItemEligibility::all()
+        } else {
+            ItemEligibility::empty()
+        }
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a TimelineSelectId>
+    where
+        TimelineSelectId: 'a,
+    {
+        std::iter::once(&self.0)
+    }
+}

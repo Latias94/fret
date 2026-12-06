@@ -21,7 +21,7 @@ smol_str.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-fret-test.workspace = true
+fret-test = { workspace = true, features = ["allocations"] }
 
 [lints]
 workspace = true
