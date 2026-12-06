@@ -41,29 +41,27 @@ impl UiTree {
             .find(|&id| self.kind(id).is_some() && self.semantics_id(id) == raw)
     }
 
-    /// Revokes the external IDs of a recycled subtree before rebinding it to a different
-    /// domain item. Retained node IDs and content remain available to the rebinder.
+    /// Revokes a retained subtree's external semantic IDs without replacing its occupants.
+    /// To rebind the subtree to a different domain item, use [`Self::retire_occupant`].
     pub fn rotate_semantic_ids(&mut self, root: NodeId) {
-        self.retire_occupants(root, false);
+        if self.kind(root).is_none() {
+            return;
+        }
+        let mut pending = SmallVec::<[NodeId; 16]>::new();
+        pending.push(root);
+        while let Some(node) = pending.pop() {
+            self.occupants.rotate_semantic_id(node);
+            self.publish_semantic_identity(node);
+            pending.extend_from_slice(self.children(node));
+        }
+        self.publish_semantic_parent(root);
     }
 
     /// Retires the occupants of a retained subtree and rotates their external semantic IDs.
     /// Returns the root's new epoch when the root is live.
     pub fn retire_occupant(&mut self, root: NodeId) -> Option<OccupantEpoch> {
-        self.retire_occupants(root, true)
-    }
-
-    fn retire_occupants(
-        &mut self,
-        root: NodeId,
-        close_presentations: bool,
-    ) -> Option<OccupantEpoch> {
         self.kind(root)?;
-        // Resolve the presentation and focus return routes while their scope records are live.
-        if close_presentations {
-            self.close_layers_in(root, None);
-            self.retire_detached_layers(Some(root));
-        }
+        self.close_layers_in(root, None);
         self.invalidate_command_scope(root);
         self.cancel_key_chord_in_route(root);
         self.break_click_sequence_in(root);
@@ -80,17 +78,22 @@ impl UiTree {
             }
             pending.extend_from_slice(self.children(node));
         }
-        if let Some(parent) = self.route_parent(root) {
-            self.mark_semantics(parent);
-        }
+        self.publish_semantic_parent(root);
         if let Some(retired) = retired {
             self.retire_recycled_output(&retired);
         }
-        if !close_presentations {
-            // The semantic-ID shim preserves presentations that opt out of detachment.
-            self.retire_detached_layers(Some(root));
-        }
         Some(root_epoch)
+    }
+
+    fn publish_semantic_parent(&mut self, root: NodeId) {
+        if let Some(parent) = self.route_parent(root) {
+            self.mark_semantics(parent);
+        }
+    }
+
+    fn publish_semantic_identity(&mut self, node: NodeId) {
+        self.a11y_changes.announcements.clear(node);
+        self.mark_semantics(node);
     }
 
     fn retire_node_occupant(&mut self, node: NodeId) -> OccupantEpoch {
@@ -108,6 +111,7 @@ impl UiTree {
         self.retire_flip_occupant(node);
         self.retire_anim_frame_request(node);
         self.scope_tree.retire_node(node);
+        self.retire_focus_scope(node);
         if self.focused_seats().any(|(_, target)| target == node) {
             // Live focus follows the slot. History entries carry the retired epoch and
             // fail lookup. Batch recycling separately recovers focus before rebinding.
@@ -118,9 +122,8 @@ impl UiTree {
             self.focus.retire_occupant(node);
         }
         self.retire_active_descendant(node);
-        self.a11y_changes.announcements.clear(node);
+        self.publish_semantic_identity(node);
         self.invalidate_drop_destination(node);
-        self.mark_semantics(node);
         self.invalidate_recycled_drag_preview(node);
         self.record_diagnostic(FrameDiagnosticRecord::OccupantRetired {
             node,

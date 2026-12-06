@@ -157,11 +157,11 @@ fn host_and_opener_are_scoped_and_generation_checked() {
     );
     tree.open_portal(host, layer, Some(canvas), None, SeatId::PRIMARY)
         .unwrap();
-    tree.rotate_semantic_ids(canvas);
+    tree.retire_occupant(canvas).unwrap();
     assert_eq!(tree.layer_surface(portal), None);
     tree.open_portal(host, layer, Some(canvas), None, SeatId::PRIMARY)
         .unwrap();
-    tree.rotate_semantic_ids(panel);
+    tree.retire_occupant(panel).unwrap();
     assert_eq!(tree.layer_surface(portal), None);
     assert_eq!(
         tree.open_portal(host, layer, Some(canvas), None, SeatId::PRIMARY),
@@ -348,14 +348,8 @@ fn local_modal_blocks_its_panel_and_restores_focus_on_accepted_dismissal() {
         )
         .consumed
     );
-    let [attempt] = tree.drain_dismiss_attempts().collect::<Vec<_>>()[..] else {
-        panic!("expected one wheel dismissal");
-    };
-    assert_eq!(
-        (attempt.root, attempt.reason),
-        (modal, DismissReason::Wheel)
-    );
-    assert!(tree.resolve_dismiss_attempt(attempt, false));
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+    assert_eq!(tree.layer_surface(modal), Some(surface));
     assert!(click(&mut tree, surface, outside_point));
     assert!(matches!(
         tree.drain_actions().next(),

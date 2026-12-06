@@ -90,7 +90,7 @@ impl UiTree {
                 let mut next = capture;
                 next.spec.target = target;
                 next.point = Some(point);
-                self.set_capture(id, Some(next));
+                self.set_capture_for(capture.device, id, Some(next));
             }
             target
         } else {
@@ -104,7 +104,8 @@ impl UiTree {
                 .touch_pan_target(root, source)
                 .unwrap_or(event.owner.node);
             self.hover_at(root, id, point, None);
-            self.set_capture(
+            self.set_capture_for(
+                capture.device,
                 id,
                 Some(Capture {
                     spec: PointerCapture {
@@ -112,6 +113,7 @@ impl UiTree {
                         button: PointerButton::Primary,
                         ..capture.spec
                     },
+                    device: capture.device,
                     surface: root,
                     press: None,
                     touch_scroll: Some(TouchScroll::Active(source)),

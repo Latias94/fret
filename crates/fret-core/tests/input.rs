@@ -12,6 +12,217 @@ use fret_core::{
 use fret_render::{Rect, TextureId};
 
 #[test]
+fn engine_only_pointer_branch_never_receives_authored_input() {
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.node_mut(root)
+        .unwrap()
+        .set_bounds(Rect::new(0.0, 0.0, 120.0, 60.0))
+        .unwrap();
+    let engine = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 60.0));
+    tree.set_event_actions(
+        engine,
+        &[
+            (EventKind::PointerDown, ActionId(1)),
+            (EventKind::Click, ActionId(2)),
+            (EventKind::Wheel, ActionId(3)),
+        ],
+    );
+    tree.set_active_stack_scope(engine, Some(fret_core::InputRoutePolicy::EngineOnly));
+    for phase in [
+        PointerPhase::Down(PointerButton::Primary),
+        PointerPhase::Move([1.0, 0.0]),
+        PointerPhase::Up(PointerButton::Primary),
+        PointerPhase::Wheel([0.0, 10.0], Modifiers::default()),
+    ] {
+        let response = tree.dispatch(
+            root,
+            phase.at(PointerId::Mouse, [12.0; 2]),
+            Default::default(),
+        );
+        assert!(!response.consumed, "{phase:?}");
+        assert_eq!(
+            response.verdict,
+            fret_core::InputRoutingVerdict::PassToEngine
+        );
+        assert!(tree.pending_actions().is_empty(), "{phase:?}");
+    }
+}
+
+#[test]
+fn engine_only_keyed_wheel_phases_pass_through_until_ui_owns_a_source() {
+    use fret_core::{
+        InputDeviceId, InputRoutePolicy, InputRoutingVerdict, PhysicalSequenceId, ScrollPhase,
+        ScrollSample, ScrollSourceId,
+    };
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 60.0));
+    tree.set_event_actions(target, &[(EventKind::Wheel, ActionId(1))]);
+    tree.set_active_stack_scope(target, Some(InputRoutePolicy::EngineOnly));
+    let source = ScrollSourceId {
+        device: InputDeviceId(12),
+        pointer: PointerId::Mouse,
+        sequence: PhysicalSequenceId(3),
+    };
+    let send = |tree: &mut UiTree, phase, delta| {
+        tree.dispatch_scroll_sample(
+            root,
+            ScrollSample {
+                source,
+                phase,
+                delta,
+                point: [10.0; 2],
+                time_ns: 1,
+            },
+        )
+    };
+    for delta in [[0.0; 2], [0.0, 12.0]] {
+        for phase in [ScrollPhase::Started, ScrollPhase::Moved, ScrollPhase::Ended] {
+            let response = send(&mut tree, phase, delta);
+            assert_eq!(response.verdict, InputRoutingVerdict::PassToEngine);
+            assert!(!response.consumed);
+            assert!(tree.scroll_session_state(root, source).is_none());
+        }
+    }
+    assert!(tree.pending_actions().is_empty());
+
+    tree.set_active_stack_scope(target, None);
+    let _ = send(&mut tree, ScrollPhase::Started, [0.0; 2]);
+    assert!(tree.scroll_session_state(root, source).is_some());
+    tree.set_active_stack_scope(target, Some(InputRoutePolicy::EngineOnly));
+    let cancelled = send(&mut tree, ScrollPhase::Moved, [0.0, 12.0]);
+    assert_eq!(cancelled.verdict, InputRoutingVerdict::CleanupOnly);
+    assert!(cancelled.consumed);
+    assert!(tree.scroll_session_state(root, source).is_none());
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn routing_verdicts_and_cleanup_belong_to_individual_events() {
+    use fret_core::{
+        FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage, InputRoutePolicy, RoutingVerdict,
+        TreeId,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Log(Mutex<Vec<RoutingVerdict>>);
+    impl FrameDiagnosticSink for Log {
+        fn on_stage_boundary(
+            &self,
+            _: TreeId,
+            _: u64,
+            stage: FrameStage,
+            records: &[FrameDiagnosticRecord],
+        ) {
+            assert_eq!(stage, FrameStage::InputArbitration);
+            self.0
+                .lock()
+                .unwrap()
+                .extend(records.iter().filter_map(|record| match *record {
+                    FrameDiagnosticRecord::RoutingVerdict { verdict, .. } => Some(verdict),
+                    _ => None,
+                }));
+        }
+    }
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 60.0));
+    tree.set_click_action(target, Some(ActionId(1)));
+    let log = Arc::new(Log::default());
+    tree.set_diagnostic_sink(Some(log.clone()));
+    let point = [10.0; 2];
+    let mouse = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let down = tree.dispatch(
+        root,
+        PointerPhase::Down(button).at(mouse, point),
+        Default::default(),
+    );
+    assert_eq!(down.verdict, RoutingVerdict::ConsumedByUi);
+    assert!(tree.pointer_capture(mouse).is_some());
+    tree.set_active_stack_scope(target, Some(InputRoutePolicy::EngineOnly));
+    let release = tree.dispatch(
+        root,
+        PointerPhase::Up(button).at(mouse, point),
+        Default::default(),
+    );
+    assert_eq!(release.verdict, RoutingVerdict::CleanupOnly);
+    assert!(release.consumed);
+    assert!(tree.pointer_capture(mouse).is_none());
+    assert!(tree.pending_actions().is_empty());
+    let wheel = tree.dispatch(
+        root,
+        PointerPhase::TrackpadScroll(
+            [0.0, 12.0],
+            Modifiers::default(),
+            fret_core::ScrollPhase::Started,
+        )
+        .at(mouse, point),
+        Default::default(),
+    );
+    assert_eq!(wheel.verdict, RoutingVerdict::PassToEngine);
+    assert!(!wheel.consumed);
+    assert!(log.0.lock().unwrap().is_empty());
+    tree.flush_diagnostics(4, FrameStage::InputArbitration);
+    assert_eq!(
+        *log.0.lock().unwrap(),
+        [down.verdict, release.verdict, wheel.verdict]
+    );
+}
+
+#[test]
+fn physical_mice_keep_independent_clicks_and_interruption() {
+    use fret_core::{InputDeviceId, PointerDispatchOptions};
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 60.0, 60.0));
+    tree.set_event_actions(target, &[(EventKind::DoubleClick, ActionId(1))]);
+    let send = |tree: &mut UiTree, device, phase: PointerPhase| {
+        tree.dispatch_with_pointer_options(
+            root,
+            phase.at(PointerId::Mouse, [10.0; 2]),
+            Default::default(),
+            PointerDispatchOptions {
+                device: Some(InputDeviceId(device)),
+                ..Default::default()
+            },
+        )
+    };
+    let button = PointerButton::Primary;
+    for (device, phase) in [
+        (11, PointerPhase::Down(button)),
+        (22, PointerPhase::Down(button)),
+        (11, PointerPhase::Up(button)),
+        (22, PointerPhase::Up(button)),
+    ] {
+        assert!(send(&mut tree, device, phase).consumed);
+    }
+    assert!(tree.pending_actions().is_empty());
+    for phase in [
+        PointerPhase::Down(PointerButton::Secondary),
+        PointerPhase::Up(PointerButton::Secondary),
+    ] {
+        let _ = send(&mut tree, 22, phase);
+    }
+    for (device, phase) in [
+        (22, PointerPhase::Down(button)),
+        (22, PointerPhase::Up(button)),
+        (11, PointerPhase::Down(button)),
+        (11, PointerPhase::Up(button)),
+    ] {
+        assert!(send(&mut tree, device, phase).consumed);
+    }
+    assert!(matches!(
+        tree.pending_actions(),
+        [UiAction::Trigger { action: ActionId(1), source, .. }] if *source == target
+    ));
+}
+
+#[test]
 fn ray_plane_projects_3d_ray_into_ui_pixels() {
     let quad = WorldUiQuad {
         origin: [0.0, 0.0, -2.0],

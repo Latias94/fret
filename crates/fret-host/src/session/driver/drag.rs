@@ -76,7 +76,9 @@ impl ActiveDrag {
                 handoff: TransferDragHandoff {
                     device: press.device,
                     pointer: press.pointer,
+                    button: drag.pointer_sequence().button,
                     sequence: press.sequence,
+                    seat: drag.seat(),
                     source,
                     kind: drag.payload().kind,
                     effect: drag.payload().effect,

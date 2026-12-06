@@ -281,10 +281,10 @@ fn right_click_context_captures_the_hit_entity_and_focus_separately() {
         .layer_command_context(menu, SeatId::PRIMARY)
         .unwrap()
         .clone();
-    tree.rotate_semantic_ids(outliner);
+    tree.retire_occupant(outliner).unwrap();
     assert!(!tree.command_enabled(RENAME, &context, None));
     assert!(!tree.execute_overlay_command(menu, RENAME, &opening, None, ChangeSource::Mouse));
-    assert!(tree.layers().contains(menu));
+    assert!(!tree.layers().contains(menu));
     assert!(tree.pending_actions().is_empty());
 }
 
@@ -413,7 +413,7 @@ fn recycled_focus_invalidates_a_snapshot_with_an_unaffected_target() {
     assert!(captured.is_valid_in(&tree));
 
     tree.reset_interactive_subtrees([focus]);
-    tree.rotate_semantic_ids(focus);
+    tree.retire_occupant(focus).unwrap();
     assert!(tree.set_focus_in(surface, focus));
     assert_eq!(tree.focused(), captured.focus());
     assert!(!captured.is_valid_in(&tree));
@@ -678,10 +678,9 @@ fn popup_slots_use_the_opening_snapshot_and_retire_with_either_route() {
     tree.open_layer(surface, layer).unwrap();
     assert!(!current.is_valid_in(&tree));
     let current = context(&tree, surface, item);
-    tree.rotate_semantic_ids(row);
-    assert!(tree.layers().contains(popup));
+    tree.retire_occupant(row).unwrap();
+    assert!(!tree.layers().contains(popup));
     assert!(!current.is_valid_in(&tree));
-    assert!(!context(&tree, surface, item).is_valid_in(&tree));
 }
 
 #[test]
@@ -985,7 +984,7 @@ fn hover_chords_keep_first_stroke_scope_through_repeats_completion_and_timeout()
     assert_eq!(tree.focused(), Some(first));
 
     assert!(function(&mut tree, surface, 5));
-    tree.rotate_semantic_ids(first);
+    tree.retire_occupant(first).unwrap();
     assert!(tree.pending_key_chord().is_none());
     let _ = function(&mut tree, surface, 6);
     assert!(tree.pending_actions().is_empty());
@@ -1081,7 +1080,9 @@ fn preflight_rejects_dead_or_ineligible_scopes_without_mutating_overlay_or_focus
             .unwrap()
             .clone();
         match failure {
-            "recycle" => tree.rotate_semantic_ids(target),
+            "recycle" => {
+                tree.retire_occupant(target).unwrap();
+            }
             "reset" => tree.reset_interactive_subtrees([target]),
             "eligibility" => {
                 tree.set_pseudo_state(target, PseudoState::DISABLED, true);

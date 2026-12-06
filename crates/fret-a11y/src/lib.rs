@@ -16,8 +16,8 @@ use accesskit::{
     TreeInfo, TreeUpdate,
 };
 use fret_core::{
-    NodeEligibility, NodeId, OccupantEpoch, SeatId, UiTree,
-    behaviors::{Interaction, Layer, LayerKind},
+    NodeEligibility, NodeId, OccupantEpoch, ScopeKind, SeatId, UiTree,
+    behaviors::{Interaction, LayerKind},
     semantics::{
         A11yAnnouncementCursor, A11yChange, A11yCursor, AriaCurrent, LiveRegion,
         SemanticActionRequest, SemanticScroll, SemanticsActions as A, SemanticsFlags as F,
@@ -66,89 +66,71 @@ type Spatial = (Rect, Affine);
 struct ProjectionScope {
     roots: Vec<NodeId>,
     root_set: HashSet<NodeId>,
-    modal: Option<NodeId>,
+    modals: HashSet<NodeId>,
+    occluded: HashSet<NodeId>,
     submenu_parents: HashMap<NodeId, NodeId>,
     submenus: HashMap<NodeId, Vec<NodeId>>,
 }
 
 impl ProjectionScope {
     fn new(tree: &UiTree, surface: NodeId, semantics: &mut SemanticsProjection<'_>) -> Self {
-        let mut enabled = |id| NodeEligibility::semantics_allow_interaction(semantics.flags(id));
-        let Some(modal) = tree
-            .surface_layers(surface)
-            .rfind(|layer| layer.kind == LayerKind::Modal && enabled(layer.root))
-        else {
-            let roots: Vec<_> = std::iter::once(surface)
-                .chain(tree.surface_layers(surface).map(|layer| layer.root))
-                .filter(|&id| NodeEligibility::projects_semantics(semantics.flags(id)))
-                .collect();
-            return Self::with_layers(tree, semantics, roots, None, tree.surface_layers(surface));
-        };
-
-        // Detached overlays may be presented on the same surface or inside a modal branch.
-        let layers: Vec<_> = tree
-            .layers()
-            .paint_order()
-            .filter_map(|layer| Some((tree.layer_surface(layer.root)?, layer)))
-            .filter(|&(_, layer)| enabled(layer.root))
-            .collect();
-        let mut modal = modal.root;
-        loop {
-            let mut included = HashSet::from([modal]);
-            loop {
-                let previous = included.len();
-                for &(owner, layer) in &layers {
-                    if included.contains(&layer.root) {
-                        continue;
-                    }
-                    let mut within = |id| {
-                        ancestors(tree, id).any(|node| included.contains(&node))
-                            && NodeEligibility::projects_semantics(semantics.flags(id))
-                    };
-                    if within(owner)
-                        || owner == surface
-                            && [layer.anchor, layer.parent_layer, tree.parent(layer.root)]
-                                .into_iter()
-                                .flatten()
-                                .any(within)
-                    {
-                        included.insert(layer.root);
-                    }
-                }
-                if previous == included.len() {
-                    break;
-                }
-            }
-            let top = layers.iter().rev().find_map(|&(_, layer)| {
-                (included.contains(&layer.root) && layer.kind == LayerKind::Modal)
-                    .then_some(layer.root)
-            });
-            if let Some(next) = top.filter(|&id| id != modal) {
-                modal = next;
+        let mut modals = HashSet::new();
+        let mut occluded = HashSet::new();
+        let mut layers = Vec::new();
+        for layer in tree.layers().paint_order() {
+            let Some(owner) = tree.layer_surface(layer.root) else {
+                continue;
+            };
+            if tree.layer_open_generation(layer.root).is_none() {
                 continue;
             }
-            let roots: Vec<_> = layers
-                .iter()
-                .map(|(_, layer)| layer.root)
-                .filter(|id| included.contains(id))
-                .collect();
-            return Self::with_layers(
-                tree,
-                semantics,
-                roots,
-                Some(modal),
-                layers.into_iter().map(|(_, layer)| layer),
-            );
+            let mut presented = false;
+            let mut allowed = true;
+            for (host, branch) in Self::presentation_route(tree, surface, owner, layer.root) {
+                presented |= host == surface;
+                allowed = allowed
+                    && NodeEligibility::semantics_allow_interaction(semantics.flags(host))
+                    && tree.modal_allows(host, branch);
+            }
+            if !presented {
+                continue;
+            }
+            if layer.kind == LayerKind::Modal {
+                let panel = tree.portal_host(layer.root).map(|host| host.panel());
+                let kind = if panel.is_some() {
+                    ScopeKind::Portal
+                } else {
+                    ScopeKind::Overlay
+                };
+                let mount = tree
+                    .scope_tree()
+                    .scope_for(layer.root, kind)
+                    .and_then(|scope| tree.scope_tree().get(scope))
+                    .and_then(|scope| scope.mount_scope);
+                occluded.extend(
+                    [Some(owner), mount, panel]
+                        .into_iter()
+                        .flatten()
+                        .filter(|&branch| !tree.modal_allows(owner, branch)),
+                );
+                if tree
+                    .active_modal_for(owner, layer.root)
+                    .is_some_and(|active| active.root == layer.root)
+                {
+                    modals.insert(layer.root);
+                }
+            }
+            if allowed && NodeEligibility::projects_semantics(semantics.flags(layer.root)) {
+                layers.push(layer);
+            }
         }
-    }
 
-    fn with_layers(
-        tree: &UiTree,
-        semantics: &mut SemanticsProjection<'_>,
-        roots: Vec<NodeId>,
-        modal: Option<NodeId>,
-        layers: impl Iterator<Item = Layer>,
-    ) -> Self {
+        let roots: Vec<_> = std::iter::once(surface)
+            .chain(layers.iter().map(|layer| layer.root))
+            .filter(|id| {
+                !occluded.contains(id) && NodeEligibility::projects_semantics(semantics.flags(*id))
+            })
+            .collect();
         let root_set: HashSet<_> = roots.iter().copied().collect();
         let mut submenu_parents = HashMap::new();
         let mut submenus = HashMap::<_, Vec<_>>::new();
@@ -169,7 +151,9 @@ impl ProjectionScope {
             }
             // The anchor can be authored outside the parent menu or hidden during a patch.
             let anchor = layer.anchor.filter(|&anchor| {
-                ancestors(tree, anchor).any(|id| id == parent)
+                ancestors(tree, anchor)
+                    .take_while(|id| !occluded.contains(id))
+                    .any(|id| id == parent)
                     && semantics.node(anchor).is_some_and(|node| {
                         matches!(
                             node.role,
@@ -186,20 +170,43 @@ impl ProjectionScope {
         Self {
             roots,
             root_set,
-            modal,
+            modals,
+            occluded,
             submenu_parents,
             submenus,
         }
     }
 
+    fn presentation_route(
+        tree: &UiTree,
+        surface: NodeId,
+        owner: NodeId,
+        target: NodeId,
+    ) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        successors(Some((owner, target)), move |&(host, _)| {
+            if host == surface {
+                return None;
+            }
+            let enclosing_layer = ancestors(tree, host)
+                .find(|&id| id == surface || tree.layers().is_layer_root(id))
+                .filter(|&id| id != surface)?;
+            Some((tree.layer_surface(enclosing_layer)?, host))
+        })
+    }
+
+    fn membership_boundary(&self, id: NodeId) -> Option<bool> {
+        if self.occluded.contains(&id) {
+            Some(false)
+        } else {
+            self.root_set.contains(&id).then_some(true)
+        }
+    }
+
     fn semantic(&self, tree: &UiTree, id: NodeId) -> Option<SemanticsNode> {
-        if !ancestors(tree, id).any(|node| self.root_set.contains(&node)) {
+        if ancestors(tree, id).find_map(|node| self.membership_boundary(node)) != Some(true) {
             return None;
         }
-        let mut semantic = tree.semantic_node(id)?;
-        if Some(id) == self.modal {
-            semantic.flags.insert(F::MODAL);
-        }
+        let semantic = tree.semantic_node(id)?;
         NodeEligibility::projects_semantics(semantic.flags).then_some(semantic)
     }
 
@@ -224,8 +231,8 @@ impl ProjectionPass<'_> {
     fn contains(&mut self, id: NodeId) -> bool {
         let mut included = false;
         for node in ancestors(self.tree, id) {
-            if self.scope.root_set.contains(&node) {
-                included = true;
+            if let Some(boundary) = self.scope.membership_boundary(node) {
+                included = boundary;
                 break;
             }
             if let Some(&cached) = self.membership.get(&node) {
@@ -245,18 +252,16 @@ impl ProjectionPass<'_> {
             return None;
         }
         let mut flags = self.semantics.flags(id);
-        if Some(id) == self.scope.modal {
+        if self.scope.modals.contains(&id) {
             flags.insert(F::MODAL);
         }
         NodeEligibility::projects_semantics(flags).then_some(flags)
     }
 
     fn node(&mut self, id: NodeId) -> Option<SemanticsNode> {
-        self.flags(id)?;
+        let flags = self.flags(id)?;
         let mut semantic = self.semantics.node(id)?;
-        if Some(id) == self.scope.modal {
-            semantic.flags.insert(F::MODAL);
-        }
+        semantic.flags = flags;
         Some(semantic)
     }
 
@@ -412,13 +417,13 @@ pub struct Accessibility {
     source_tree: Option<fret_core::TreeId>,
     scope: Option<(NodeId, TreeId)>,
     roots: Vec<NodeId>,
+    occluded: HashSet<NodeId>,
     requested_focus: Option<NodeId>,
     focus: Option<AccessId>,
     window_active: bool,
     scale: f64,
     origin: [f64; 2],
     nodes: HashMap<NodeId, PublishedNode>,
-    editors: HashSet<NodeId>,
     link_users: HashMap<NodeId, HashSet<NodeId>>,
     next_synthetic: u64,
 }
@@ -536,19 +541,6 @@ impl Accessibility {
         self.source_tree == Some(tree.id()) && self.scope == Some((root, tree_id))
     }
 
-    // Installing editor geometry can advance its run epoch without a cursor update.
-    fn editors_with_stale_runs<'a>(
-        &'a self,
-        tree: &'a UiTree,
-    ) -> impl Iterator<Item = NodeId> + 'a {
-        self.editors.iter().copied().filter(|&id| {
-            self.nodes
-                .get(&id)
-                .and_then(|node| node.text.as_ref())
-                .is_some_and(|text| text.selection_revision(tree.text_edit(id)).is_none())
-        })
-    }
-
     fn needs_update(
         &self,
         tree: &UiTree,
@@ -570,8 +562,7 @@ impl Accessibility {
                 || self
                     .cursor
                     .as_ref()
-                    .is_none_or(|cursor| cursor.has_pending(tree))
-                || self.editors_with_stale_runs(tree).next().is_some())
+                    .is_none_or(|cursor| cursor.has_pending(tree)))
     }
 
     /// Builds updates for an active consumer. Submit them in order to the same adapter.
@@ -716,6 +707,7 @@ impl Accessibility {
         self.focus = Some(focus);
         self.window_active = window_active;
         self.roots = scope.roots;
+        self.occluded = scope.occluded;
         self.scale = scale;
         self.origin = origin;
         updates
@@ -731,9 +723,6 @@ impl Accessibility {
         let tree = pass.tree;
         let scope = pass.scope;
         let mut work = ProjectionWork::default();
-        if !snapshot {
-            work.rebuild(self.editors_with_stale_runs(tree));
-        }
         let mut transforms = Vec::new();
         for (id, change) in changes {
             if let Some(users) = self.link_users.get(&id)
@@ -765,6 +754,7 @@ impl Accessibility {
                 .copied()
                 .filter(|id| !scope.root_set.contains(id)),
         );
+        work.rebuild(self.occluded.symmetric_difference(&scope.occluded).copied());
         for &id in &scope.roots {
             let flags = pass.flags(id);
             let parent = scope.parent(tree, id);
@@ -784,13 +774,6 @@ impl Accessibility {
         while let Some(id) = work.pending.pop() {
             let exposure = Exposure::current(tree, id);
             let old = self.nodes.remove(&id);
-            if old
-                .as_ref()
-                .and_then(|old| old.text.as_ref())
-                .is_some_and(PublishedText::has_editor)
-            {
-                self.editors.remove(&id);
-            }
             let rotated = old
                 .as_ref()
                 .is_some_and(|old| Some(old.exposure) != exposure);
@@ -821,8 +804,7 @@ impl Accessibility {
                     .iter()
                     .copied()
                     .filter(|&child| {
-                        !tree.layers().is_layer_root(child)
-                            && NodeEligibility::projects_semantics(pass.semantics.flags(child))
+                        !tree.layers().is_layer_root(child) && pass.flags(child).is_some()
                     })
                     .chain(scope.submenus.get(&id).into_iter().flatten().copied())
                     .collect()
@@ -914,9 +896,6 @@ impl Accessibility {
                     {
                         node.add_action(Action::SetTextSelection);
                     }
-                }
-                if text.has_editor() {
-                    self.editors.insert(id);
                 }
                 child_ids.extend(text.ids());
                 output.extend(runs);
@@ -1092,11 +1071,19 @@ impl Accessibility {
         // The layer stack can change before the platform has consumed its next update.
         let semantic = ProjectionScope::new(tree, root, &mut tree.semantics_projection())
             .semantic(tree, id)?;
-        let root = ancestors(tree, id)
-            .find(|&ancestor| ancestor == root || tree.layers().is_layer_root(ancestor))
-            .filter(|&boundary| boundary != root)
-            .and_then(|layer| tree.layer_surface(layer))
-            .unwrap_or(root);
+        let boundary = ancestors(tree, id)
+            .find(|&ancestor| ancestor == root || tree.layers().is_layer_root(ancestor))?;
+        let owner = if boundary == root {
+            root
+        } else {
+            tree.layer_surface(boundary)?
+        };
+        if !ProjectionScope::presentation_route(tree, root, owner, id)
+            .all(|(host, branch)| tree.modal_allows(host, branch))
+        {
+            return None;
+        }
+        let root = owner;
         let (_, capability) = ACTIONS
             .into_iter()
             .find(|(action, _)| *action == request.action)?;
@@ -1166,17 +1153,24 @@ impl Accessibility {
                 action @ (Action::ReplaceSelectedText | Action::SetValue),
                 Some(ActionData::Value(value)),
             ) => {
-                let range = if action == Action::ReplaceSelectedText {
-                    tree.selected_range_utf16(id)?
+                if action == Action::SetValue {
+                    let revision = tree.text_edit(id)?.doc_revision();
+                    if !tree.set_semantic_text_value(root, id, &value) {
+                        return None;
+                    }
+                    if tree.text_edit(id)?.doc_revision() == revision {
+                        return Some(ActionResult::Handled);
+                    }
                 } else {
-                    let end = tree.text_edit(id)?.draft().encode_utf16().count();
-                    fret_core::Utf16Range::new(0, end)
-                };
-                let applied = tree.edit_semantic_text_utf16(root, id, range, &value);
-                if applied && semantic.role == SemanticsRole::ComboBox {
+                    let range = tree.selected_range_utf16(id)?;
+                    if !tree.edit_semantic_text_utf16(root, id, range, &value) {
+                        return None;
+                    }
+                }
+                if semantic.role == SemanticsRole::ComboBox {
                     return widget(A::EDIT_TEXT, None);
                 }
-                return applied.then_some(ActionResult::TextEdited(id));
+                return Some(ActionResult::TextEdited(id));
             }
             (Action::SetValue, Some(ActionData::NumericValue(value))) => {
                 let numeric = semantic.numeric?;

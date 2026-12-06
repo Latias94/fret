@@ -5,7 +5,7 @@ use std::sync::{
 
 use crate::{NodeId, TreeError, UiTree, behaviors::scope::ScopeKind};
 
-use super::{Layer, LayerKind};
+use super::{DismissReason, Layer, LayerKind};
 
 /// An admitted timer for a restricted mount. Dropping it returns the slot.
 #[derive(Debug)]
@@ -275,8 +275,8 @@ impl UiTree {
             if self.portal_modal_panel(layer.root).is_some()
                 || layer.kind == LayerKind::Persistent
                 || !(layer.kind.traps_focus()
-                    || layer.dismiss_on_backdrop
-                    || layer.dismiss_on_wheel)
+                    || self.layer_dismisses(layer, DismissReason::Backdrop)
+                    || self.layer_dismisses(layer, DismissReason::Wheel))
                 || !self.layer_applies_with_global_scope(surface, layer)
             {
                 return None;

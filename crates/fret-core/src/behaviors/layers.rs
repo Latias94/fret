@@ -179,6 +179,31 @@ impl Layer {
         self.kind == LayerKind::Menu && !self.occlude
     }
 
+    pub(super) fn allows_dismiss(self, reason: DismissReason) -> bool {
+        !self.is_passive_menu()
+            && match reason {
+                DismissReason::Backdrop => {
+                    self.kind != LayerKind::Persistent && self.dismiss_on_backdrop
+                }
+                DismissReason::Escape => {
+                    self.dismiss_on_escape
+                        && (self.kind.paint_rank() == 0
+                            || self.kind == LayerKind::Tooltip && self.managed_dismissal)
+                }
+                DismissReason::Blur => {
+                    self.dismiss_on_blur
+                        && self.kind != LayerKind::Modal
+                        && (self.managed_dismissal
+                            || self.kind == LayerKind::Menu
+                            || self.kind.is_popover())
+                }
+                DismissReason::Wheel => {
+                    !matches!(self.kind, LayerKind::Modal | LayerKind::Persistent)
+                        && self.dismiss_on_wheel
+                }
+            }
+    }
+
     pub(crate) fn position(self) -> Option<(PlacementTarget, Placement)> {
         let target = self.placement_target.or_else(|| {
             self.placement?;
@@ -346,14 +371,13 @@ impl UiTree {
                 && modal.is_none_or(|modal| self.layer_contains_hit(modal, layer.root))
                 && (layer.kind.paint_rank() == 0
                     || layer.kind == LayerKind::Tooltip
-                        && layer.managed_dismissal
-                        && layer.dismiss_on_escape)
+                        && self.layer_dismisses(*layer, DismissReason::Escape))
         });
         let top = layers.next();
         if let Some(tooltip) = top.filter(|layer| layer.kind == LayerKind::Tooltip)
             && let Some(menu) = layers.find(|layer| layer.kind != LayerKind::Tooltip)
             && menu.kind == LayerKind::Menu
-            && menu.dismiss_on_escape
+            && self.layer_dismisses(menu, DismissReason::Escape)
         {
             let root_menu = self
                 .layers
@@ -1176,6 +1200,21 @@ impl UiTree {
         let target = panel_modal
             .and_then(|layer| self.portal_modal_panel(layer.root))
             .or_else(|| self.mount_pointer_target(surface, hit, point));
+        if wheel
+            && hit.is_none()
+            && (panel_modal.is_some()
+                || target
+                    .and_then(|target| self.active_modal_for(surface, target))
+                    .or_else(|| self.active_modal(surface))
+                    .is_some_and(|modal| self.layer_applies_at(modal.root, point)))
+        {
+            return None;
+        }
+        let reason = if wheel {
+            DismissReason::Wheel
+        } else {
+            DismissReason::Backdrop
+        };
         for layer in self.dismissal_layers(surface).rev() {
             if layer.kind == LayerKind::Persistent
                 || self.portal_modal_panel(layer.root).is_some()
@@ -1203,11 +1242,7 @@ impl UiTree {
             {
                 return None;
             }
-            if if wheel {
-                layer.dismiss_on_wheel
-            } else {
-                layer.dismiss_on_backdrop
-            } {
+            if self.layer_dismisses(layer, reason) {
                 return Some(layer);
             }
             if layer.kind == LayerKind::Modal {
@@ -1237,6 +1272,9 @@ impl UiTree {
         source: ChangeSource,
         seat: SeatId,
     ) -> bool {
+        if !self.accepts_dismissal(layer, reason) {
+            return false;
+        }
         if layer.needs_dismiss_receipt() {
             return self.request_dismissal(layer, reason, source, seat);
         }
@@ -1299,6 +1337,25 @@ impl UiTree {
                     && !eligibility.is_disabled())
     }
 
+    pub(crate) fn layer_dismisses(&self, layer: Layer, reason: DismissReason) -> bool {
+        self.layer_scope_policy(layer.root)
+            .is_some_and(|policy| policy.dismiss)
+            && layer.allows_dismiss(reason)
+    }
+
+    fn accepts_dismissal(&self, layer: Layer, reason: DismissReason) -> bool {
+        self.layer_dismisses(layer, reason)
+            || reason == DismissReason::Blur
+                && self.layers.menu_group(layer.root) == Some(layer.root)
+                && self.layer_can_dismiss(layer)
+                && self.layer_surface(layer.root).is_some_and(|surface| {
+                    self.dismissal_layers(surface).any(|child| {
+                        self.layers.menu_group(child.root) == Some(layer.root)
+                            && self.layer_dismisses(child, reason)
+                    })
+                })
+    }
+
     /// Checks that a dismissal receipt still belongs to the live opening and its current policy.
     pub fn is_current_dismiss_attempt(&self, attempt: DismissAttempt) -> bool {
         self.layers.open_layer(attempt.root).is_some_and(|entry| {
@@ -1311,12 +1368,7 @@ impl UiTree {
                     || self
                         .active_modal_for(attempt.surface, layer.root)
                         .is_some_and(|modal| modal.root == layer.root))
-                && match attempt.reason {
-                    DismissReason::Backdrop => layer.dismiss_on_backdrop,
-                    DismissReason::Escape => layer.dismiss_on_escape,
-                    DismissReason::Blur => layer.dismiss_on_blur,
-                    DismissReason::Wheel => layer.dismiss_on_wheel,
-                }
+                && self.accepts_dismissal(layer, attempt.reason)
         })
     }
 
@@ -1452,13 +1504,11 @@ impl UiTree {
 
     pub(crate) fn dismiss_blurred_layers(&mut self, surface: NodeId, source: ChangeSource) -> bool {
         let mut layers = SmallVec::<[Layer; 4]>::new();
-        for layer in self.dismissal_layers(surface).rev().filter(|layer| {
-            layer.kind != LayerKind::Modal
-                && (layer.managed_dismissal
-                    || layer.kind == LayerKind::Menu
-                    || layer.kind.is_popover())
-                && layer.dismiss_on_blur
-        }) {
+        for layer in self
+            .dismissal_layers(surface)
+            .rev()
+            .filter(|layer| self.layer_dismisses(*layer, DismissReason::Blur))
+        {
             let requested = self
                 .layers
                 .menu_group(layer.root)
@@ -1632,6 +1682,7 @@ impl UiTree {
     }
 
     /// Cancels sessions in recycled subtrees and recovers focus once, outside the entire batch.
+    /// Use [`Self::retire_occupant`] for each slot whose occupant is being replaced.
     pub fn reset_interactive_subtrees(&mut self, roots: impl IntoIterator<Item = NodeId>) {
         let roots: SmallVec<[_; 8]> = roots
             .into_iter()
@@ -1690,12 +1741,8 @@ impl UiTree {
                 self.reset_scroll(id);
             }
         }
-        if recycle
-            && self
-                .drag_over()
-                .is_some_and(|(target, _)| reset.contains(&target))
-        {
-            self.cancel_drag();
+        if recycle {
+            self.cancel_transfers_over(&reset);
         }
         let recoveries =
             self.close_layers_where(None, LayerClose::Cancel, |_, id| reset.contains(&id));

@@ -66,6 +66,50 @@ fn editing_overlay(
 }
 
 #[test]
+fn semantic_id_rotation_preserves_the_opening_focus_and_uncommitted_edit() {
+    use fret_core::semantics::A11yChange;
+
+    let mut tree = UiTree::new();
+    let (surface, anchor, modal, editor) = editing_layer(&mut tree, CommitPolicy::Blur);
+    let nodes = [anchor, modal, editor];
+    let occupants = nodes.map(|node| tree.occupant_id(node).unwrap());
+    let semantic_ids = nodes.map(|node| tree.semantics_id(node));
+    let opening = tree.layer_open_generation(modal).unwrap();
+    let command = tree
+        .capture_command_context(surface, SeatId::PRIMARY, Some(editor))
+        .unwrap();
+    let revision = tree.text_edit(editor).unwrap().doc_revision();
+    let mut cursor = tree.subscribe_a11y();
+    tree.clear_dirty();
+
+    tree.rotate_semantic_ids(anchor);
+    tree.rotate_semantic_ids(modal);
+
+    for (occupant, previous_id) in occupants.into_iter().zip(semantic_ids) {
+        assert!(occupant.is_live_in(&tree));
+        assert_eq!(tree.node_for_semantics_id(previous_id), None);
+        assert_eq!(
+            tree.node_for_semantics_id(tree.semantics_id(occupant.node)),
+            Some(occupant.node)
+        );
+    }
+    let changes: Vec<_> = cursor.pull(&tree).unwrap().collect();
+    for node in nodes {
+        assert!(changes.contains(&(node, A11yChange::Full)));
+    }
+    assert_eq!(tree.layer_open_generation(modal), Some(opening));
+    assert_eq!(tree.layer_logical_opener(modal), Some(occupants[0]));
+    assert!(command.is_valid_in(&tree));
+    assert_eq!(tree.focused(), Some(editor));
+    assert!(tree.is_text_editing(editor));
+    let edit = tree.text_edit(editor).unwrap();
+    assert_eq!(edit.doc_revision(), revision);
+    assert_eq!(edit.draft(), "ab");
+    assert!(tree.pending_actions().is_empty());
+    assert!(!tree.has_dirty_visuals());
+}
+
+#[test]
 fn closing_a_layer_blurs_its_editor_before_restoring_focus() {
     for window_blur in [false, true] {
         for policy in [CommitPolicy::Blur, CommitPolicy::Enter] {
@@ -134,7 +178,7 @@ fn hiding_a_closed_outer_layer_does_not_cancel_the_nested_layers_blur_commit() {
 fn retiring_a_layer_anchor_cancels_even_a_blur_bound_draft() {
     use fret_core::semantics::{SemanticsFlags, SemanticsNode};
 
-    for retire in 0..4 {
+    for retire in 0..5 {
         let mut tree = UiTree::new();
         let (_, anchor, modal, editor) = editing_layer(&mut tree, CommitPolicy::Blur);
         match retire {
@@ -152,7 +196,8 @@ fn retiring_a_layer_anchor_cancels_even_a_blur_bound_draft() {
                 })
                 .unwrap(),
             2 => tree.set_pseudo_state(anchor, PseudoState::DISABLED, true),
-            _ => assert!(tree.remove_subtree(anchor)),
+            3 => assert!(tree.remove_subtree(anchor)),
+            _ => assert!(tree.retire_occupant(anchor).is_some()),
         }
         assert!(!tree.layers().contains(modal));
         assert!(!tree.is_text_editing(editor));

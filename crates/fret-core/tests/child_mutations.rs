@@ -120,6 +120,7 @@ fn remove_children_detaches_anchored_layers_and_coalesces_parent_invalidation() 
     tree.clear_dirty();
     assert_eq!(tree.remove_children(parent), Ok(2));
 
+    tree.flush_observer_invalidations();
     assert_eq!(observer.topology.load(Ordering::Relaxed), 1);
     assert!(tree.children(parent).is_empty());
     assert_eq!(tree.layer_surface(popup), None);

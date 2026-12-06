@@ -473,6 +473,17 @@ impl UiTree {
         source: ChangeSource,
         reason: ChangeReason,
     ) -> bool {
+        self.finish_text_with_commit(id, commit, source, reason, false)
+    }
+
+    fn finish_text_with_commit(
+        &mut self,
+        id: NodeId,
+        commit: Option<CommitPolicy>,
+        source: ChangeSource,
+        reason: ChangeReason,
+        force_commit: bool,
+    ) -> bool {
         let binding = self.write_binding(id, "value");
         let discard = commit.is_none()
             || commit == Some(CommitPolicy::Blur)
@@ -490,9 +501,7 @@ impl UiTree {
             let Some(changed) = edit.commit_mark(None) else {
                 return false;
             };
-            if changed {
-                self.publish_text_change(id, source, ChangeReason::ImeCommit);
-            }
+            self.publish_text_change(id, changed, source, ChangeReason::ImeCommit);
         }
         let edit = &mut self.text_edits[id];
         let Some(original) = edit.original.take() else {
@@ -501,7 +510,7 @@ impl UiTree {
         let changed = edit.draft() != original.as_str();
         if discard {
             edit.sync_external_authoritative(original);
-        } else if matches!(edit.ime_commit, ImeCommitState::Pending(_)) {
+        } else {
             edit.apply_document(None, edit.selection_state());
             edit.retire_pending_ime();
         }
@@ -510,7 +519,8 @@ impl UiTree {
         let enabled = edit.config.is_some() || edit.selectable;
         let published = std::mem::take(&mut edit.published);
         self.sync_text_draft(id);
-        if let Some(binding) = binding.filter(|b| published || changed && commit == Some(b.commit))
+        if let Some(binding) =
+            binding.filter(|b| published || (changed || force_commit) && commit == Some(b.commit))
         {
             let phase = if discard {
                 EditPhase::Cancel
@@ -528,6 +538,49 @@ impl UiTree {
         true
     }
 
+    /// Sets the complete value of a public text editor through its normal commit path.
+    /// Setting an unchanged idle editor is a no-op. An active draft still commits.
+    #[must_use]
+    pub fn set_semantic_text_value(&mut self, root: NodeId, id: NodeId, value: &str) -> bool {
+        if !self.semantic_action_allowed(root, id, crate::semantics::SemanticsActions::EDIT_TEXT) {
+            return false;
+        }
+        let Some(edit) = self.current_text_edit(id).filter(|edit| !edit.composing()) else {
+            return false;
+        };
+        let draft = edit.draft();
+        if value != draft {
+            let normalized = single_line_text(edit, value);
+            if edit.limit_replacement(&(0..draft.len()), &normalized) != draft {
+                let range = Utf16Range::new(0, draft.encode_utf16().count());
+                return self.edit_semantic_text_utf16(root, id, range, value);
+            }
+        }
+        if !edit.is_editing() {
+            return true;
+        }
+
+        let commit = self
+            .write_binding(id, "value")
+            .map_or(CommitPolicy::Blur, |binding| binding.commit);
+        let reason = if commit == CommitPolicy::Blur {
+            ChangeReason::Blur
+        } else {
+            ChangeReason::Typing
+        };
+        let committed = self.finish_text_with_commit(
+            id,
+            Some(commit),
+            ChangeSource::Programmatic,
+            reason,
+            true,
+        );
+        if committed && self.focused() == Some(id) {
+            self.focus_text(root, id);
+        }
+        committed
+    }
+
     pub(crate) fn cancel_text_draft(&mut self, id: NodeId, source: ChangeSource) -> bool {
         if source == ChangeSource::Keyboard
             && self
@@ -538,8 +591,10 @@ impl UiTree {
         {
             return true;
         }
+        let secret = self.secret_text(id);
         let pending = self.active_text_edit(id).is_some_and(|edit| {
-            edit.published
+            secret
+                || edit.published
                 || edit
                     .original
                     .as_ref()
@@ -567,9 +622,10 @@ impl UiTree {
     }
 
     fn clear_text(&mut self, root: NodeId, id: NodeId, source: ChangeSource) -> bool {
+        let secret = self.secret_text(id);
         let Some(edit) = self
             .active_text_edit(id)
-            .filter(|edit| !edit.composing() && !edit.draft().is_empty())
+            .filter(|edit| !edit.composing() && (secret || !edit.draft().is_empty()))
         else {
             return false;
         };
@@ -598,9 +654,15 @@ impl UiTree {
         fn text_action(&mut self, id: NodeId, binding: crate::WriteBinding, phase: EditPhase, source: ChangeSource, reason: ChangeReason, text: SmolStr) -> () =
             self.emit_path_edit_with_reason(id, binding.path, EditMode::Absolute(UiValue::Str(text.into())), phase, source, reason);
     }
-    fn publish_text_change(&mut self, id: NodeId, source: ChangeSource, reason: ChangeReason) {
+    fn publish_text_change(
+        &mut self,
+        id: NodeId,
+        changed: bool,
+        source: ChangeSource,
+        reason: ChangeReason,
+    ) {
         use CommitPolicy::{Change, Session};
-        if let Some(binding) = self.write_binding(id, "value") {
+        if changed && let Some(binding) = self.write_binding(id, "value") {
             let edit = &mut self.text_edits[id];
             match binding.commit {
                 Change => {
@@ -620,21 +682,24 @@ impl UiTree {
                 _ => {}
             }
         }
-        let _ = self.emit_cue(
-            id,
-            crate::CueTrigger::ValueChange,
-            source,
-            crate::SeatId::PRIMARY,
-            self.center(id),
-        );
+        if changed || self.secret_text(id) {
+            let _ = self.emit_cue(
+                id,
+                crate::CueTrigger::ValueChange,
+                source,
+                crate::SeatId::PRIMARY,
+                self.center(id),
+            );
+        }
     }
+    /// Publishes the same invalidation for each accepted mutation of a masked draft.
     pub(crate) fn sync_text_draft(&mut self, id: NodeId) {
         let changed = match self.kinds.get_mut(id) {
             Some(NodeKind::Text(text)) => update(text, self.text_edits[id].document.draft.clone()),
             _ => false,
         };
         let mut dirty = DirtyFlags::PAINT | DirtyFlags::A11Y;
-        dirty.set(DirtyFlags::LAYOUT, changed);
+        dirty.set(DirtyFlags::LAYOUT, changed || self.secret_text(id));
         self.mark_dirty(id, dirty);
         self.reset_caret_blink(id);
     }
@@ -681,9 +746,7 @@ impl UiTree {
             edit.retire_pending_ime();
         }
         self.sync_text_draft(id);
-        if changed {
-            self.publish_text_change(id, source, reason);
-        }
+        self.publish_text_change(id, changed, source, reason);
         true
     }
 
@@ -831,10 +894,11 @@ impl UiTree {
         else {
             return false;
         };
-        if edit.replay_history(direction).is_some() {
+        let changed = edit.replay_history(direction).is_some();
+        if changed || self.secret_text(id) {
             self.sync_text_draft(id);
-            self.publish_text_change(id, ChangeSource::Keyboard, ChangeReason::Typing);
         }
+        self.publish_text_change(id, changed, ChangeSource::Keyboard, ChangeReason::Typing);
         true
     }
 

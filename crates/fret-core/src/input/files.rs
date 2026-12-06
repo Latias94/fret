@@ -128,9 +128,8 @@ impl UiTree {
     pub(super) fn update_drop_highlight(&mut self, old: Option<NodeId>, new: Option<NodeId>) {
         if old != new {
             let file_target = self.input.file_hover.and_then(|hover| hover.target);
-            let internal_target = self.drag_over().map(|(target, _)| target);
             for id in [old, new].into_iter().flatten() {
-                let over = file_target == Some(id) || internal_target == Some(id);
+                let over = file_target == Some(id) || self.has_transfer_over(id);
                 self.set_pseudo_state(id, PseudoState::DRAG_OVER, over);
             }
         }

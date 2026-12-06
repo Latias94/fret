@@ -20,6 +20,7 @@ mod submenu;
 mod trace;
 mod world;
 
+pub use crate::behaviors::RoutingVerdict as InputRoutingVerdict;
 pub use arena::{
     ArenaCandidateId, CandidateState, DragAxis, GestureAdmissionError, GestureArena,
     GestureDelivery, GestureEvent, GestureEvents, GestureId, GestureRegistration, GestureSpec,
@@ -33,8 +34,12 @@ pub use commands::{
     FallbackLayerId, UndoPolicy,
 };
 pub use control::ControlKeys;
-pub use drag::{DragPreview, DragPreviewContent, DragSession, DropReceipt};
+pub use drag::{
+    ActiveTransferDrag, DragHandles, DragPreview, DragPreviewContent, DragSession, DropReceipt,
+    TransferDropValidator,
+};
 pub use gamepad::GamepadAxis;
+pub use gestures::GestureCollector;
 pub use hit::HitFilter;
 pub use hover::CursorResolver;
 pub use keymap::{KeyBinding, KeyChord, KeyRoutePolicy, Keymap, PendingKeyChord, ShortcutStroke};
@@ -59,7 +64,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
-    NodeId, NodeKind, PathId, TreeId, UiTree, UiValue, Utf16Range,
+    NodeId, NodeKind, OccupantId, PathId, TreeId, UiTree, UiValue, Utf16Range,
     behaviors::{FocusCause, Interaction},
     tree::{accessors, records},
     value::VectorChannel,
@@ -143,7 +148,7 @@ records! {
     pub enum DragEffect { #[default] Move, Copy, Link, }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Eq)]
     pub struct DragPayload {
-        pub kind: DragKindId, pub handles: SmallVec<[u64; 4]>,
+        pub kind: DragKindId, pub handles: DragHandles,
         #[serde(default)] pub effect: DragEffect, pub text: Option<SmolStr>,
     }
     #[derive(Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
@@ -169,7 +174,9 @@ records! {
     }
     #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct DropDestination {
-        pub surface: SurfaceOrigin, pub target: NodeId, pub target_identity: u64, pub zone: DropZone,
+        pub surface: SurfaceOrigin, pub target: NodeId,
+        /// Opaque drop credential issued by the receiving tree. This is not a semantic ID.
+        pub target_identity: u64, pub zone: DropZone,
     }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -218,6 +225,8 @@ records! {
     pub enum LockOwner { #[default] None, EngineFpsLook, EngineCameraOrbit, FretWidget }
     #[derive(Clone, PartialEq, Copy, Default)]
     pub struct InputResponse {
+        /// The routing outcome for this event, including cleanup that did not execute a UI action.
+        pub verdict: InputRoutingVerdict,
         pub consumed: bool,
         /// A focused editor received the key and can accept its native text as a follow-up event.
         pub accepts_text: bool,
@@ -519,7 +528,7 @@ macro_rules! input_events {
         impl InputEvent {
             pub fn pointer_id(&self) -> Option<PointerId> {
                 self.pointer().map(|pointer| pointer.id).or_else(|| match *self {
-                    Self::PointerLeave { id } | Self::PointerCancel { id } => Some(id),
+                    Self::PointerLeave { id } | Self::PointerCancel { id } | Self::KeyedScrollCancel { id, .. } => Some(id),
                     _ => None,
                 })
             }
@@ -585,6 +594,10 @@ input_events! {
         DoubleTap { pointer: PointerId, position: [f32; 2] },
         PointerLeave { id: PointerId },
         PointerCancel { id: PointerId },
+        /// Cancels one world-routed physical scroll source while preserving its identity.
+        /// This internal delivery is converted back into a keyed cancelled scroll sample at
+        /// the receiving surface and does not invoke an authored event handler directly.
+        KeyedScrollCancel { id: PointerId, sample: ScrollSample },
         ExternalFileHover { paths: Vec<PathBuf>, point: [f32; 2] },
         ExternalFileDrop { paths: Vec<PathBuf>, point: [f32; 2] },
         ExternalFileLeave,
@@ -631,11 +644,32 @@ type DropHit = (NodeId, DropZone);
 pub type DropAllowed<'a> =
     dyn Fn(&UiTree, Option<NodeId>, NodeId, &DragPayload, DropZone) -> bool + 'a;
 
-#[derive(Clone, Copy)]
-struct InputFilters<'a> {
+struct InputFilters<'a, 'b> {
     drop: Option<&'a DropAllowed<'a>>,
     hit: Option<&'a HitFilter<'a>>,
     hover: HoverTracking,
+    pointer: PointerDispatchOptions<'b>,
+}
+
+pub type GestureCollection<'a> = dyn FnMut(&mut GestureCollector<'_>) + 'a;
+
+/// Pointer adapter credentials and an optional collection hook for this dispatch.
+#[derive(Default)]
+pub struct PointerDispatchOptions<'a> {
+    /// `None` uses the adapter's default pointer device.
+    pub device: Option<InputDeviceId>,
+    /// Invoked on a UI-owned primary press after built-in registrations and before the arena seals.
+    pub collect_gestures: Option<&'a mut GestureCollection<'a>>,
+}
+
+impl std::fmt::Debug for PointerDispatchOptions<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PointerDispatchOptions")
+            .field("device", &self.device)
+            .field("collect_gestures", &self.collect_gestures.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -674,13 +708,13 @@ records! {
     #[derive(Clone, Copy)]
     struct Press { point: [f32; 2], owner: NodeId, count: u8, shifted: bool }
     #[derive(Clone, Copy)]
-    struct Capture { spec: PointerCapture, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
+    struct Capture { spec: PointerCapture, device: InputDeviceId, surface: NodeId, press: Option<Press>, touch_scroll: Option<capture::TouchScroll>, mode: CaptureMode, lock_cursor: PointerLockCursor, point: Option<[f32; 2]>, token: Option<TransactionId> }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CaptureMode { Pointer, BoundEdit, ControllerEdit, GestureEdit(GestureId, ArenaCandidateId) }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ButtonState { Held, Suppressed, AwaitRelease, }
     #[derive(Clone, Copy)]
-    struct ButtonPress { key: (PointerId, PointerButton), state: ButtonState, surface: Option<NodeId> }
+    struct ButtonPress { key: (PointerId, PointerButton), device: InputDeviceId, state: ButtonState, surface: Option<NodeId> }
     #[derive(Clone, Copy)]
     struct PointerInput { id: PointerId, point: [f32; 2], phase: PointerPhase }
     #[derive(Clone, Copy)]
@@ -699,9 +733,8 @@ records! {
         pub(crate) control_focus_modes: SparseSecondaryMap<NodeId, crate::FocusMode>,
         drag_sources: FxHashMap<NodeId, drag::DragSource>,
         drop_targets: FxHashMap<NodeId, drag::DropRegistration>,
-        pending_drop_targets: FxHashMap<NodeId, Arc<()>>,
-        drag: Option<DragSession>, drag_completions: Option<Arc<drag::DragCompletions>>,
-        drag_preview: Option<NodeId>, drag_over: Option<DropHit>, drag_pointer: Option<drag::DragPointer>,
+        pending_drop_targets: FxHashMap<NodeId, drag::DropStamp>,
+        drag_completions: Option<Arc<drag::DragCompletions>>,
         file_hover: Option<files::FileHover>,
         cues: Vec<UiCue>, cue_capacity: usize, actions: Vec<UiAction>, keymap: Keymap,
         shortcut_availability: Option<CommandAvailability>, keymap_claimed: bool,
@@ -727,7 +760,7 @@ records! {
 #[derive(Debug)]
 struct ContextMenuOpening {
     surface: NodeId,
-    identity: u64,
+    occupant: OccupantId,
     point: [f32; 2],
     context: Option<Arc<CommandContext>>,
 }
@@ -751,6 +784,11 @@ impl InputResponse {
     accessors! {
         fn routed(target: Option<NodeId>, blocked: bool) -> Self =
             Self { target, consumed: blocked || target.is_some(), ..Self::default() };
+    }
+
+    fn with_verdict(mut self, verdict: InputRoutingVerdict) -> Self {
+        self.verdict = verdict;
+        self
     }
 }
 
@@ -1094,7 +1132,7 @@ impl UiTree {
             self.context_menu_opening(surface, source)?.context.clone();
         fn context_menu_opening(&self, surface: NodeId, source: NodeId) -> Option<&ContextMenuOpening> = {
             self.input.context_points.get(source).filter(|opening| {
-                opening.surface == surface && opening.identity == self.semantics_id(source)
+                opening.surface == surface && opening.occupant.is_live_in(self)
             })
         };
         pub(crate) fn pointer_point_in(&self, root: NodeId, id: PointerId) -> Option<[f32; 2]> = self.input.pointer_positions.iter()
@@ -1203,6 +1241,9 @@ impl UiTree {
         else {
             return false;
         };
+        let Some(occupant) = self.occupant_id(source) else {
+            return false;
+        };
         let seat = self.event_seat();
         let command_context = self
             .capture_command_context(surface.root, seat, Some(target))
@@ -1211,7 +1252,7 @@ impl UiTree {
             source,
             ContextMenuOpening {
                 surface: surface.root,
-                identity: self.semantics_id(source),
+                occupant,
                 point,
                 context: command_context.clone(),
             },
@@ -1412,12 +1453,30 @@ impl UiTree {
         event: impl Into<InputSample>,
         options: DispatchOptions<'_>,
     ) -> InputResponse {
+        self.dispatch_with_pointer_options(root, event, options, PointerDispatchOptions::default())
+    }
+
+    /// Routes an input with physical pointer identity and pre-seal gesture collection.
+    #[must_use]
+    pub fn dispatch_with_pointer_options(
+        &mut self,
+        root: NodeId,
+        event: impl Into<InputSample>,
+        options: DispatchOptions<'_>,
+        pointer: PointerDispatchOptions<'_>,
+    ) -> InputResponse {
         self.input.keymap_claimed = false;
         let sample = event.into();
         if self.suppress_emulated_input(&sample.event, sample.origin) {
-            return suppressed_input();
+            return self.finish_input_dispatch(root, sample.event.seat(), suppressed_input());
         }
-        self.dispatch_classified_input(root, sample.event, options, HoverTracking::Surface)
+        self.dispatch_classified_input_with(
+            root,
+            sample.event,
+            options,
+            HoverTracking::Surface,
+            pointer,
+        )
     }
 
     pub(crate) fn end_input_frame(&mut self) {
@@ -1432,32 +1491,82 @@ impl UiTree {
         options: DispatchOptions<'_>,
         hover: HoverTracking,
     ) -> InputResponse {
+        self.dispatch_classified_input_with(
+            root,
+            event,
+            options,
+            hover,
+            PointerDispatchOptions::default(),
+        )
+    }
+
+    fn dispatch_classified_input_with(
+        &mut self,
+        root: NodeId,
+        event: InputEvent,
+        options: DispatchOptions<'_>,
+        hover: HoverTracking,
+        pointer: PointerDispatchOptions<'_>,
+    ) -> InputResponse {
+        if let InputEvent::KeyedScrollCancel { mut sample, .. } = event {
+            sample.phase = ScrollPhase::Cancelled;
+            sample.delta = [0.0; 2];
+            return self.dispatch_scroll_sample_with_options(
+                root,
+                sample,
+                Modifiers::default(),
+                options,
+            );
+        }
         self.reap_mount_interaction_scopes();
         self.reap_portals();
-        self.with_input_origin(root, event.seat(), |tree| {
+        let seat = event.seat();
+        let filters = InputFilters {
+            drop: options.drop_allowed,
+            hit: options.hit_filter,
+            hover,
+            pointer,
+        };
+        let response = self.with_input_origin(root, seat, |tree| {
             if tree.is_routing_trace_enabled(root)
                 && let Some(kind) = RoutingEvent::of(&event)
             {
-                return tree.trace_dispatch(root, kind, event.seat(), |tree| {
-                    tree.route_input::<true>(root, event, options, hover)
+                return tree.trace_dispatch(root, kind, seat, |tree| {
+                    tree.route_input::<true>(root, event, filters)
                 });
             }
-            tree.route_input::<false>(root, event, options, hover)
-        })
+            tree.route_input::<false>(root, event, filters)
+        });
+        self.finish_input_dispatch(root, seat, response)
+    }
+
+    pub(crate) fn finish_input_dispatch(
+        &mut self,
+        root: NodeId,
+        seat: SeatId,
+        mut response: InputResponse,
+    ) -> InputResponse {
+        if response.verdict == InputRoutingVerdict::PassToEngine && response.consumed {
+            response.verdict = InputRoutingVerdict::ConsumedByUi;
+        }
+        self.input.keymap.last_routing_verdict = Some((root, seat, response.verdict));
+        self.record_diagnostic(crate::FrameDiagnosticRecord::RoutingVerdict {
+            surface_root: root,
+            seat,
+            verdict: response.verdict,
+        });
+        response
     }
 
     fn route_input<const TRACE: bool>(
         &mut self,
         root: NodeId,
         event: InputEvent,
-        options: DispatchOptions<'_>,
-        hover: HoverTracking,
+        filters: InputFilters<'_, '_>,
     ) -> InputResponse {
-        let filters = InputFilters {
-            drop: options.drop_allowed,
-            hit: options.hit_filter,
-            hover,
-        };
+        let hit_filter = filters.hit;
+        let physical_device = filters.pointer.device;
+        let device = physical_device.unwrap_or_default();
         self.track_observation(|stats| stats.input_events += 1);
         let seat = event.seat();
         let primary = seat == SeatId::PRIMARY;
@@ -1501,44 +1610,61 @@ impl UiTree {
             match event {
                 InputEvent::PointerCancel { id } => {
                     let scrolled = self.cancel_smooth_wheel(root, id);
-                    if self.pointer_owned_elsewhere(root, id)
-                        || self
-                            .input
-                            .pointer_positions
-                            .iter()
-                            .any(|p| p.id == id && p.root != root)
+                    let cancelled = self.cancel_sequences_where(|tree, gesture, sequence| {
+                        !tree.input.arena.is_legacy(gesture)
+                            && sequence.surface == root
+                            && sequence.key.device == device
+                            && sequence.key.pointer == id
+                    }) != 0;
+                    if self.pointer_owned_elsewhere_for(root, device, id)
+                        || physical_device.is_none()
+                            && self
+                                .input
+                                .pointer_positions
+                                .iter()
+                                .any(|p| p.id == id && p.root != root)
                         || self.input.buttons.iter().any(|press| {
-                            press.key.0 == id
+                            press.device == device
+                                && press.key.0 == id
                                 && press.state != ButtonState::AwaitRelease
                                 && press.surface.is_some_and(|surface| surface != root)
                         })
                     {
-                        InputResponse::routed(None, scrolled)
+                        InputResponse::routed(None, scrolled || cancelled)
+                            .with_verdict(InputRoutingVerdict::CleanupOnly)
                     } else {
+                        self.break_pointer_clicks(root, device, id, None);
                         self.forget_pointer(id);
-                        let mut response = self.cancel_pointer(id, ChangeReason::CaptureLost);
-                        self.release_buttons(id);
-                        response.consumed |= scrolled;
-                        response
+                        let mut response =
+                            self.cancel_pointer_for(device, id, ChangeReason::CaptureLost);
+                        self.release_buttons_for(device, id);
+                        response.consumed |= scrolled || cancelled;
+                        response.with_verdict(InputRoutingVerdict::CleanupOnly)
                     }
                 }
                 InputEvent::PointerLeave { id } => {
-                    if let Some(capture) = self
-                        .input
-                        .captures
-                        .iter_mut()
-                        .find(|capture| capture.surface == root && capture.spec.id == id)
-                    {
+                    let mut cleared = false;
+                    for index in 0..self.input.captures.len() {
+                        let capture = &mut self.input.captures[index];
+                        if capture.surface != root
+                            || capture.spec.id != id
+                            || capture.device != device
+                        {
+                            continue;
+                        }
                         capture.point = None;
                         let capture = *capture;
+                        self.retire_edge_scroll_capture(capture);
                         self.refresh_press_path(capture);
+                        cleared = true;
                     }
                     self.forget_pointer_in(root, id);
-                    if self.drag_surface() == Some(root) && self.pointer_drag(id).is_some() {
-                        self.input.drag_pointer = None;
-                        self.set_drag_over(None);
-                    }
-                    InputResponse::default()
+                    cleared |= self.leave_transfer_pointer(root, device, id);
+                    InputResponse::default().with_verdict(if cleared {
+                        InputRoutingVerdict::CleanupOnly
+                    } else {
+                        InputRoutingVerdict::PassToEngine
+                    })
                 }
                 InputEvent::ExternalFileHover {
                     paths,
@@ -1552,11 +1678,11 @@ impl UiTree {
                 InputEvent::GamepadAxis { seat, axis, value } => {
                     self.route_gamepad_axis(root, seat, axis, value)
                 }
-                event => self.dispatch_keys::<TRACE>(root, event, &mut path, filters.hit),
+                event => self.dispatch_keys::<TRACE>(root, event, &mut path, hit_filter),
             }
         };
         self.input.ancestor_path = path;
-        if let Some(filter) = filters.hit {
+        if let Some(filter) = hit_filter {
             self.reconcile_pointer_hover_with_hit_filter(root, Some(filter));
         } else {
             self.reconcile_active_pointer_hover();
@@ -1587,6 +1713,7 @@ impl UiTree {
 
 fn suppressed_input() -> InputResponse {
     InputResponse {
+        verdict: InputRoutingVerdict::CleanupOnly,
         consumed: true,
         suppressed: true,
         ..InputResponse::default()

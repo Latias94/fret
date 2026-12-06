@@ -383,6 +383,7 @@ records! {
         #[error("material parameters exceed 64 bytes")] MaterialParametersTooLarge,
         #[error("node does not use a custom material")] NotCustomMaterial,
         #[error("node is not a sprite")] NotSprite,
+        #[error("invalid packed atlas region")] InvalidAtlasRegion,
         #[error("node is not a viewport")] NotViewport,
         #[error("color matrix coefficients must be finite")] InvalidColorMatrix,
         #[error("node geometry must be finite and viewport extents must be positive")] InvalidGeometry,
@@ -476,6 +477,7 @@ tree_columns! {
         pub(crate) color_matrices: SparseSecondaryMap<NodeId, ColorMatrix> => color_matrix -> Option<&ColorMatrix>,
         backdrop_saturations: SparseSecondaryMap<NodeId, f32>,
         pub(crate) texture_resources: SparseSecondaryMap<NodeId, crate::TextureResource>,
+        pub(crate) atlas_regions: SparseSecondaryMap<NodeId, crate::resource::AtlasRegion>,
         pub(crate) semantics: SparseSecondaryMap<NodeId, SemanticsNode>,
         pub(crate) inline_text_alt: SparseSecondaryMap<NodeId, SmolStr>,
         pub(crate) control_semantics: SparseSecondaryMap<NodeId, crate::semantics::ControlSemantics>,
@@ -1059,6 +1061,7 @@ impl UiTree {
                 self.sprite_fits.remove(id);
                 self.nine_slice_styles.remove(id);
                 self.sprite_radial_fills.remove(id);
+                self.atlas_regions.remove(id);
             }
             if was_sprite != is_sprite || was_viewport != is_viewport {
                 self.texture_resources.remove(id);
@@ -1796,7 +1799,7 @@ impl UiTree {
     }
 
     /// Maps node-local hit coordinates to the sprite atlas UV using the painted fit and RTL direction.
-    /// An optional nine-slice override supplies insets and their scale. Otherwise use the node's insets.
+    /// A nine-slice override supplies unrotated insets and their scale instead of the painted caps.
     pub fn sprite_point_to_uv(
         &self,
         id: NodeId,
@@ -1814,25 +1817,39 @@ impl UiTree {
         };
         self.texture_for_paint(id, Some(*texture))?;
         let bounds = self.local_bounds(id)?;
-        let bounds = self.texture_hit_rect(id, Rect::new(0.0, 0.0, bounds.width, bounds.height));
+        let bounds = Rect::new(0.0, 0.0, bounds.width, bounds.height);
+        let fit = self.sprite_fit(id);
+        let mirrored = crate::paint::mirror_rtl(self, id);
+        let paint = TexturePaint {
+            nine_slice: nine_slice
+                .map(|(insets, inset_scale)| NineSliceInsets {
+                    inset_scale,
+                    ..insets
+                })
+                .or(*retained),
+            nine_slice_style: self.nine_slice_style(id),
+            radial_fill: self.sprite_radial_fill(id),
+            ..Default::default()
+        };
+        if let Some(mut region) = self.resolved_atlas_region(id) {
+            if nine_slice.is_some() {
+                region.nine_slice = None;
+            }
+            let paint = TexturePaint {
+                corners: self.styles.visual[id].corners,
+                ..paint
+            };
+            return crate::paint::AtlasSpritePaint::new(region, bounds, fit, mirrored, paint)?
+                .point_to_uv(self, id, point, texture_size);
+        }
         map_sprite_local_to_uv(
             point,
-            bounds,
+            self.texture_hit_rect(id, bounds),
             *uv,
-            self.sprite_fit(id),
+            fit,
             texture_size,
-            TexturePaint {
-                nine_slice: nine_slice
-                    .map(|(insets, inset_scale)| NineSliceInsets {
-                        inset_scale,
-                        ..insets
-                    })
-                    .or(*retained),
-                nine_slice_style: self.nine_slice_style(id),
-                radial_fill: self.sprite_radial_fill(id),
-                ..Default::default()
-            },
-            crate::paint::mirror_rtl(self, id),
+            paint,
+            mirrored,
         )
     }
 

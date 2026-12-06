@@ -2262,7 +2262,7 @@ impl Collection {
             let previous = self.result_slots.remove(&row.node);
             if previous.is_some() && previous != next {
                 tree.reset_interactive_state(row.node);
-                tree.rotate_semantic_ids(row.node);
+                let _ = tree.retire_occupant(row.node);
                 row.identity = tree.semantics_id(row.node);
             }
             if let Some(action) = next {

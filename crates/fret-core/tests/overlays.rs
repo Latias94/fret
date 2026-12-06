@@ -511,7 +511,7 @@ fn recycling_a_row_retires_a_popup_with_a_separate_placement_anchor() {
     tree.reset_interactive_subtrees([row]);
     assert!(!tree.layers().contains(popup));
     assert_eq!(tree.focused(), Some(anchor));
-    tree.rotate_semantic_ids(row);
+    tree.retire_occupant(row).unwrap();
     assert_eq!(tree.parent(opener), Some(row));
     assert_ne!(tree.semantics_id(opener), old_identity);
     assert!(!opening.is_valid_in(&tree));
@@ -2001,6 +2001,153 @@ fn dismissed_escape_owns_repeats_and_physical_release_until_blur() {
     }
     send(&mut tree, physical_up());
     assert_eq!(actions(&mut tree), [ActionId(2)]);
+}
+
+#[test]
+fn modal_scrim_takes_wheel_without_a_dismissal_even_with_custom_flags() {
+    use fret_core::{ScopeKind, input::ScrollPhase};
+
+    let mut tree = UiTree::new();
+    let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let modal = boxed(&mut tree, None, Rect::new(20.0, 20.0, 40.0, 40.0));
+    let opener = boxed(&mut tree, Some(modal), Rect::new(50.0, 45.0, 10.0, 10.0));
+    let popover = boxed(&mut tree, None, Rect::new(40.0, 20.0, 20.0, 20.0));
+    tree.set_event_actions(surface, &[(EventKind::Wheel, ActionId(1))]);
+    let dialog = layer(modal, LayerKind::Modal).with(|layer| {
+        layer.occlude = false;
+        layer.dismiss_on_wheel = true;
+        layer.dismiss_on_blur = true;
+        layer.click_through_dismiss = true;
+    });
+    tree.open_layer(surface, dialog).unwrap();
+    let modal_scope = tree
+        .scope_tree()
+        .scope_for(modal, ScopeKind::Overlay)
+        .unwrap();
+    let policy = tree.scope_record(modal_scope).unwrap().policy;
+    assert!(policy.wheel);
+    assert!(!policy.dismiss);
+
+    tree.open_layer(
+        surface,
+        layer(popover, LayerKind::Popover).with(|layer| {
+            layer.anchor = Some(opener);
+            layer.parent_layer = Some(modal);
+            layer.managed_dismissal = true;
+            layer.dismiss_on_wheel = true;
+        }),
+    )
+    .unwrap();
+    let outside = [80.0, 80.0];
+    let wheel = PointerPhase::Wheel([0.0, 12.0], Modifiers::default());
+    assert!(!tree.wheel_dismissal_pending(surface, MOUSE, outside, None));
+    for phase in [
+        wheel,
+        PointerPhase::Wheel(
+            [0.0, 12.0],
+            Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        ),
+        PointerPhase::TrackpadScroll([0.0, 12.0], Modifiers::default(), ScrollPhase::Started),
+    ] {
+        let response = send(&mut tree, surface, phase, outside);
+        assert!(response.consumed);
+        assert_eq!(response.target, None);
+        assert!(tree.drain_dismiss_attempts().next().is_none());
+        assert!(actions(&mut tree).is_empty());
+    }
+    assert!(tree.layers().contains(modal));
+    assert!(tree.layers().contains(popover));
+
+    let in_modal = [25.0, 25.0];
+    assert!(tree.wheel_dismissal_pending(surface, MOUSE, in_modal, None));
+    assert!(send(&mut tree, surface, wheel, in_modal).consumed);
+    let attempts: Vec<_> = tree.drain_dismiss_attempts().collect();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        (attempts[0].root, attempts[0].reason),
+        (popover, DismissReason::Wheel)
+    );
+    assert!(tree.resolve_dismiss_attempt(attempts[0], true));
+    assert!(tree.layers().contains(modal));
+}
+
+#[test]
+fn a_menu_shield_does_not_make_the_modal_scrim_dismissible_by_wheel() {
+    let mut tree = UiTree::new();
+    let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let modal = boxed(&mut tree, None, Rect::new(20.0, 20.0, 40.0, 40.0));
+    let menu = boxed(&mut tree, None, Rect::new(40.0, 35.0, 20.0, 20.0));
+    tree.open_layer(surface, layer(modal, LayerKind::Modal))
+        .unwrap();
+    tree.open_layer(
+        surface,
+        layer(menu, LayerKind::Menu).with(|layer| {
+            layer.parent_layer = Some(modal);
+            layer.managed_dismissal = true;
+            layer.dismiss_on_wheel = true;
+        }),
+    )
+    .unwrap();
+
+    let outside = [80.0, 80.0];
+    let wheel = PointerPhase::Wheel([0.0, 12.0], Modifiers::default());
+    assert!(!tree.wheel_dismissal_pending(surface, MOUSE, outside, None));
+    assert!(send(&mut tree, surface, wheel, outside).consumed);
+    assert!(tree.drain_dismiss_attempts().next().is_none());
+
+    let in_modal = [25.0, 25.0];
+    assert!(tree.wheel_dismissal_pending(surface, MOUSE, in_modal, None));
+    assert!(send(&mut tree, surface, wheel, in_modal).consumed);
+    let attempts: Vec<_> = tree.drain_dismiss_attempts().collect();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        (attempts[0].root, attempts[0].reason),
+        (menu, DismissReason::Wheel)
+    );
+}
+
+#[test]
+fn a_submenus_blur_policy_can_dismiss_its_menu_group() {
+    for managed in [false, true] {
+        let mut tree = UiTree::new();
+        let surface = boxed(&mut tree, None, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let menu = boxed(&mut tree, None, Rect::new(0.0, 0.0, 40.0, 40.0));
+        let submenu = boxed(&mut tree, None, Rect::new(40.0, 0.0, 40.0, 40.0));
+        tree.open_layer(
+            surface,
+            layer(menu, LayerKind::Menu).with(|layer| layer.managed_dismissal = managed),
+        )
+        .unwrap();
+        tree.open_layer(
+            surface,
+            layer(submenu, LayerKind::Menu).with(|layer| {
+                layer.parent_layer = Some(menu);
+                layer.dismiss_on_blur = true;
+            }),
+        )
+        .unwrap();
+
+        assert!(
+            tree.dispatch(surface, InputEvent::WindowFocus(false), Default::default())
+                .consumed
+        );
+        let attempts: Vec<_> = tree.drain_dismiss_attempts().collect();
+        if managed {
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(
+                (attempts[0].root, attempts[0].reason),
+                (menu, DismissReason::Blur)
+            );
+            assert!(tree.resolve_dismiss_attempt(attempts[0], true));
+        } else {
+            assert!(attempts.is_empty());
+        }
+        assert!(!tree.layers().contains(submenu));
+        assert!(!tree.layers().contains(menu));
+    }
 }
 
 #[test]

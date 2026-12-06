@@ -426,7 +426,7 @@ fn consecutive_directional_moves_keep_each_seats_band_when_the_origin_row_recycl
 
     let old_identity = tree.semantics_id(first);
     tree.reset_interactive_subtrees([first]);
-    tree.rotate_semantic_ids(first);
+    tree.retire_occupant(first).unwrap();
     tree.node_mut(first)
         .unwrap()
         .set_bounds(Rect::new(80.0, 0.0, 10.0, 10.0))

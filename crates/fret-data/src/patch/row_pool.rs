@@ -154,7 +154,7 @@ pub struct GuardedVirtualDrop {
 
 #[derive(Debug, PartialEq, Eq)]
 struct VirtualDropEndpoint {
-    identity: u64,
+    identity: OccupantId,
     occupant: Option<VirtualRowLease>,
 }
 
@@ -170,10 +170,11 @@ impl VirtualDropEndpoint {
             && tree.kind(node).is_some()
             && tree.is_available(node)
             && tree.interaction_root(node) == surface.root)
-            .then(|| Self {
-                identity: tree.semantics_id(node),
-                occupant: mount.virtual_row_lease_for_node(tree, node),
-            })
+            .then_some(())?;
+        Some(Self {
+            identity: tree.occupant_id(node)?,
+            occupant: mount.virtual_row_lease_for_node(tree, node),
+        })
     }
 }
 
@@ -219,7 +220,9 @@ impl GuardedVirtualDrop {
         let source = VirtualDropEndpoint::capture(source_owner, *surface, *source)?;
         let target =
             VirtualDropEndpoint::capture(target_owner, destination.surface, destination.target)?;
-        (target.identity == destination.target_identity).then_some((source, target))
+        destination
+            .is_valid_in(target_owner.1)
+            .then_some((source, target))
     }
 }
 
@@ -719,6 +722,7 @@ impl<K: Clone + Eq + Hash> VirtualRowPool<K> {
                 self.live.remove(&key);
             }
             slot.mount.record_session_reset(store);
+            slot.mount.queue_focus_configuration(store);
         }
 
         for ((key, values), &(index, rebind)) in window.into_iter().zip(&assignments) {
@@ -935,6 +939,63 @@ mod tests {
             records: &[FrameDiagnosticRecord],
         ) {
             self.0.lock().unwrap().extend_from_slice(records);
+        }
+    }
+
+    #[test]
+    fn a_recycled_row_reinstalls_unchanged_focus_policies_for_the_new_occupant() {
+        use fret_core::{ScopeKind, behaviors::NavTrap};
+
+        let program = crate::parse_blueprint(
+            r#"@fret(1)
+            template Row {
+                box {
+                    focus-scope: "trap"
+                    trap-pointer: true
+                    nav-trap: "vertical"
+                    button {}
+                }
+            }"#,
+        )
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let container = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let mut pool = VirtualRowPool::new(program, "Row", 1, std::iter::empty::<&str>());
+        let mut previous = None;
+        for key in [Some("A"), None, Some("B"), Some("A")] {
+            pool.reconcile(
+                &mut tree,
+                &mut store,
+                container,
+                key.map(|key| (key, [].as_slice())),
+            )
+            .unwrap();
+            if let Some((_, old_scope)) = previous {
+                assert!(tree.scope_record(old_scope).is_none());
+            }
+            let Some(key) = key else { continue };
+            let token = pool.slot_token(&key).unwrap();
+            let row = tree.children(token.root)[0];
+            let button = tree.children(row)[0];
+            let scope = tree
+                .scope_tree()
+                .scope_for(row, ScopeKind::FocusScope)
+                .unwrap();
+            let record = tree.scope_record(scope).unwrap();
+            if let Some((slot, old_scope)) = previous {
+                assert_eq!(row, slot);
+                assert_ne!(scope, old_scope);
+            }
+            assert_eq!(record.occupant, tree.occupant_epoch(row).unwrap());
+            assert_eq!(tree.navigation_scope(button), row);
+            assert!(record.active);
+            assert!(record.policy.traps_tab);
+            assert!(record.policy.pointer);
+            assert_eq!(record.policy.dir_nav, NavTrap::VERTICAL);
+            previous = Some((row, scope));
         }
     }
 

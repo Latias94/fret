@@ -6,7 +6,7 @@ use fret_core::behaviors::{
 };
 use fret_core::input::{DragEffect, DragKindId, DragPayload, DragPreview, DropTarget, DropZones};
 use fret_core::layout::Length;
-use fret_core::{ActionId, NodeId, NodeKind, TextureResource, UiTree};
+use fret_core::{ActionId, NodeId, NodeKind, OccupantEpoch, TextureResource, UiTree};
 use fret_render::Color;
 use smol_str::SmolStr;
 
@@ -291,6 +291,7 @@ pub(super) fn focus_property(name: &str) -> bool {
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct FocusConfig {
+    occupant: Option<OccupantEpoch>,
     scope: Option<(bool, bool)>,
     return_focus: Option<NodeId>,
     trap: NavTrap,
@@ -327,13 +328,15 @@ impl FocusConfig {
     ) -> bool {
         let scope = Self::scope(values);
         let old = previous.and_then(|config| config.scope);
-        if scope != old {
+        let current = previous.filter(|config| config.occupant == tree.occupant_epoch(id));
+        let reinstall = scope.is_some() && current.is_none();
+        if scope != old || reinstall {
             tree.set_focus_scope(
                 id,
                 scope.map(|(trap, trap_pointer)| FocusScope {
                     trap,
                     trap_pointer,
-                    return_focus: previous.and_then(|config| config.return_focus),
+                    return_focus: current.and_then(|config| config.return_focus),
                     remember_last: true,
                     ..FocusScope::default()
                 }),
@@ -410,6 +413,7 @@ impl FocusConfig {
             })
             .map(NavTarget::Node);
         Self {
+            occupant: tree.occupant_epoch(id),
             scope: Self::scope(values),
             return_focus: links.and_then(|links| links.resolve(tree, id, prop("return-focus"))),
             trap,
@@ -420,7 +424,8 @@ impl FocusConfig {
     }
 
     pub(super) fn apply(&self, tree: &mut UiTree, id: NodeId, previous: &Self) {
-        if self.return_focus != previous.return_focus
+        let replaced = self.occupant != previous.occupant;
+        if (self.return_focus != previous.return_focus || replaced && self.return_focus.is_some())
             && let Some((trap, trap_pointer)) = self.scope
         {
             tree.set_focus_scope(
@@ -434,7 +439,7 @@ impl FocusConfig {
                 }),
             );
         }
-        if self.trap != previous.trap {
+        if self.trap != previous.trap || replaced && !self.trap.is_empty() {
             tree.set_nav_trap(id, self.trap);
         }
         if self.neighbors != previous.neighbors {

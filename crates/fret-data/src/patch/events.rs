@@ -646,7 +646,7 @@ impl DataStore {
                 }
                 let key = (tree.id(), event.source);
                 let Some(mut routes) = self.events.remove(&key) else { continue; };
-                let live = tree.kind(event.source).is_some() && tree.semantics_id(event.source) == event.entity;
+                let live = event.source_occupant().is_live_in(tree);
                 let current = match event.transition_epoch {
                     Some(epoch) if routes.retired_epoch == Some(epoch) => {
                         retired.push((key, epoch));

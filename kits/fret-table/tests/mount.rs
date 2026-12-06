@@ -319,20 +319,6 @@ fn layout_and_settle(tree: &mut UiTree, table: &mut MountedTable) {
     table.settle_focus(tree);
 }
 
-// The table's dev-dependency disables fret-test's default features. With
-// `--features fret-test/surface-audit`, the inherent method takes precedence and
-// replays each frame into a persistent accesskit_consumer::Tree.
-#[allow(dead_code)]
-trait RetainedSemanticsAudit {
-    fn assert_surface_invariants(&mut self);
-}
-
-impl RetainedSemanticsAudit for FretTester {
-    fn assert_surface_invariants(&mut self) {
-        fret_test::check_a11y_invariants(&self.snapshot()).unwrap();
-    }
-}
-
 fn settle_and_audit(ui: &mut FretTester, table: &mut MountedTable) {
     ui.pump(Duration::ZERO).unwrap();
     table.settle_focus(&mut ui.tree);

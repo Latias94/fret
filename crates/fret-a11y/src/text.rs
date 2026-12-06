@@ -24,10 +24,19 @@ struct TextRun {
     node: Node,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct EditorRevision {
     document: DocRevision,
     run_epoch: u64,
+}
+
+impl From<&TextEditState> for EditorRevision {
+    fn from(edit: &TextEditState) -> Self {
+        Self {
+            document: edit.doc_revision(),
+            run_epoch: edit.text_run_epoch(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -47,15 +56,10 @@ impl PublishedText {
     ) -> (Self, Nodes) {
         let editor = edit
             .filter(|edit| edit.draft() == value)
-            .map(|edit| EditorRevision {
-                document: edit.doc_revision(),
-                run_epoch: edit.text_run_epoch(),
-            });
-        let run_epoch = |editor: &EditorRevision| editor.run_epoch;
+            .map(EditorRevision::from);
         let previous = previous.as_ref().filter(|old| {
             // A caller-managed layout can reflow text before installing editor geometry.
-            old.editor.as_ref().map(run_epoch) == editor.as_ref().map(run_epoch)
-                && (editor.is_none() || old.has_same_mapping(&geometry))
+            old.editor == editor && (editor.is_none() || old.has_same_mapping(&geometry))
         });
         let mut prior = previous.into_iter().flat_map(|old| &old.runs).peekable();
         let mut runs = Vec::with_capacity(geometry.len());
@@ -133,13 +137,9 @@ impl PublishedText {
         self.runs.iter().map(|run| run.id)
     }
 
-    pub(super) fn has_editor(&self) -> bool {
-        self.editor.is_some()
-    }
-
     pub(super) fn selection_revision(&self, edit: Option<&TextEditState>) -> Option<DocRevision> {
         let editor = self.editor.as_ref()?;
-        (editor.run_epoch == edit?.text_run_epoch()).then_some(editor.document)
+        (editor == &EditorRevision::from(edit?)).then_some(editor.document)
     }
 
     pub(super) fn selection(&self, edit: &TextEditState) -> Option<TextSelection> {

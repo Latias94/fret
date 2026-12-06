@@ -3,7 +3,7 @@
 use std::{
     fmt,
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
 };
 
 use fret_render::{DrawList, Rect};
@@ -13,6 +13,7 @@ use smol_str::SmolStr;
 use crate::{
     DirtyFlags, NodeId, PseudoState, UiTree,
     semantics::{SemanticsFlags, SemanticsNode, SemanticsProperties},
+    state::BoundaryBuffer,
     tree::{accessors, records},
 };
 
@@ -48,6 +49,9 @@ impl CoreFrameStats {
 
 pub trait UiObserver: Send + Sync {
     fn on_frame(&self, stats: CoreFrameStats);
+
+    /// Receives an invalidation at a settled stage or frame boundary.
+    /// The callback may reenter observation.
     fn on_invalidation(&self, _node: NodeId, _flags: DirtyFlags, _cause: InvalidationCause) {}
 
     /// Opts in to computing a public semantic snapshot for each reported frame.
@@ -57,15 +61,20 @@ pub trait UiObserver: Send + Sync {
     }
 }
 
+type Invalidation = (NodeId, DirtyFlags, InvalidationCause);
+
+#[derive(Default)]
 pub(crate) struct Observation {
-    observer: Arc<dyn UiObserver>,
-    pending: Mutex<CoreFrameStats>,
+    observer: Option<Arc<dyn UiObserver>>,
+    pending: BoundaryBuffer<Invalidation, CoreFrameStats>,
+    private_paint: bool,
 }
 
 impl fmt::Debug for Observation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Observation")
             .field("pending", &self.pending)
+            .field("private_paint", &self.private_paint)
             .finish_non_exhaustive()
     }
 }
@@ -91,15 +100,19 @@ impl UiTree {
         pub(crate) fn inline_children(&self, id: NodeId) -> impl DoubleEndedIterator<Item = NodeId> + '_ =
             self.children(id).iter().copied().filter(|&child| !self.layers().is_layer_root(child));
         pub(crate) fn track_observation(&mut self, update: impl FnOnce(&mut CoreFrameStats)) -> () = {
-            if let Some(observation) = &mut self.observation {
-                update(observation.pending.get_mut().unwrap_or_else(PoisonError::into_inner));
+            if let Some(observation) = self.observation.as_mut().filter(|observation| observation.observer.is_some()) {
+                update(&mut observation.pending.get_mut().summary);
             }
         };
+        /// Replacing or disabling the observer discards pending events and counters.
         pub fn set_observer(&mut self, observer: Option<Arc<dyn UiObserver>>) -> () = {
-            self.observation = observer.map(|observer| Observation { observer, pending: Mutex::default() });
+            let private_paint = self.observation.as_ref().is_some_and(|observation| observation.private_paint);
+            self.observation = (observer.is_some() || private_paint).then(|| Observation {
+                observer, private_paint, ..Observation::default()
+            });
         };
         pub fn observer(&self) -> Option<&Arc<dyn UiObserver>> =
-            self.observation.as_ref().map(|observation| &observation.observer);
+            self.observation.as_ref().and_then(|observation| observation.observer.as_ref());
     }
 
     pub fn snapshot(&self, mode: SnapshotMode) -> UiSnapshot {
@@ -195,44 +208,78 @@ impl UiTree {
         flags: DirtyFlags,
         cause: InvalidationCause,
     ) {
-        if let Some(observation) = &mut self.observation {
-            observation
-                .pending
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .invalidations += 1;
-            observation.observer.on_invalidation(id, flags, cause);
+        if cause == InvalidationCause::Semantics
+            && !self
+                .observation
+                .as_ref()
+                .is_some_and(|observation| observation.private_paint)
+            && self
+                .authored_semantics(id)
+                .is_some_and(|semantics| semantics.flags.contains(SemanticsFlags::SECRET))
+        {
+            self.observation
+                .get_or_insert_with(Default::default)
+                .private_paint = true;
+        }
+        if let Some(observation) = self
+            .observation
+            .as_mut()
+            .filter(|observation| observation.observer.is_some())
+        {
+            let pending = observation.pending.get_mut();
+            pending.summary.invalidations += 1;
+            pending.records.push((id, flags, cause));
         }
     }
 
     pub(crate) fn observe_hit_visits(&self, visits: usize) {
-        if let Some(observation) = &self.observation {
-            observation
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .hit_visits += visits;
+        if let Some(observation) = self
+            .observation
+            .as_ref()
+            .filter(|observation| observation.observer.is_some())
+        {
+            observation.pending.lock().summary.hit_visits += visits;
         }
     }
 
-    /// Reports the draw list actually used and, if requested, a semantic fingerprint.
-    /// Extraction calls this automatically. Call it with a reused list for a cached frame.
+    /// Delivers pending invalidations without resetting frame counters.
+    /// Call only after mutations are settled. A callback panic does not replay the batch.
+    pub fn flush_observer_invalidations(&self) {
+        if let Some(observation) = &self.observation
+            && let Some(observer) = &observation.observer
+        {
+            let (batch, ()) = observation.pending.seal(|_| ());
+            deliver_invalidations(observer.as_ref(), &batch.records);
+        }
+    }
+
+    /// Reports settled frame counters and, if requested, a public semantic fingerprint.
+    /// Extraction calls this automatically. Supply this tree's reused list for a cached frame.
+    /// If the tree has held secret content, the draw count, glyph count and draw fingerprint
+    /// are zero. An unlabelled draw list can contain cached private paint even after the
+    /// secret node or its privacy flag is removed.
     pub fn observe_frame(&self, list: &DrawList) {
-        if let Some(observation) = &self.observation {
-            let mut stats = std::mem::take(
-                &mut *observation
-                    .pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+        if let Some(observation) = &self.observation
+            && let Some(observer) = &observation.observer
+        {
+            let (batch, mut stats) = observation.pending.seal(std::mem::take);
+            deliver_invalidations(observer.as_ref(), &batch.records);
             stats.live_nodes = self.len();
-            stats.draw_commands = list.commands().len();
-            stats.glyphs = list.glyphs().len();
-            if observation.observer.wants_semantics_fingerprint() {
+            if !observation.private_paint {
+                stats.draw_commands = list.commands().len();
+                stats.glyphs = list.glyphs().len();
+                stats.draw_list_fingerprint = list.fingerprint();
+            }
+            if observer.wants_semantics_fingerprint() {
                 stats.semantics_fingerprint = self.snapshot(SnapshotMode::Public).fingerprint();
             }
-            stats.draw_list_fingerprint = list.fingerprint();
-            observation.observer.on_frame(stats);
+            observer.on_frame(stats);
         }
+    }
+}
+
+fn deliver_invalidations(observer: &dyn UiObserver, records: &[Invalidation]) {
+    for &(node, flags, cause) in records {
+        observer.on_invalidation(node, flags, cause);
     }
 }

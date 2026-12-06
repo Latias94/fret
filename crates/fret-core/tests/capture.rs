@@ -100,6 +100,235 @@ fn controller_registration_closes_at_the_first_pointer_sample() {
 }
 
 #[test]
+fn collection_precedes_sealing_and_stationary_hold_claims_on_its_deadline() {
+    use fret_core::{
+        CandidateState, GestureCollector, GestureDelivery, GestureRegistration, GestureSpec,
+        OwnerStamp, PointerDispatchOptions, SequencePhase,
+    };
+    use std::cell::Cell;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 80.0, 40.0));
+    tree.set_click_action(target, Some(ActionId(1)));
+    let press = Cell::new(None);
+    let mut collect = |collector: &mut GestureCollector<'_>| {
+        let id = collector.gesture();
+        assert_eq!(collector.target(), target);
+        assert_eq!(
+            collector.tree().gesture_arena().sequence(id).unwrap().phase,
+            SequencePhase::Collecting
+        );
+        let candidate = collector
+            .register(GestureRegistration {
+                owner: OwnerStamp {
+                    node: target,
+                    occupant: collector.tree().occupant_epoch(target).unwrap(),
+                    registration_gen: 1,
+                },
+                spec: GestureSpec::Hold {
+                    min_duration_ms: 300,
+                },
+                depth: 1,
+                immediate: false,
+                strict_tap: false,
+            })
+            .unwrap();
+        press.set(Some((id, candidate)));
+    };
+    let button = PointerButton::Primary;
+    let pointer = PointerId::Mouse;
+    assert!(
+        tree.dispatch_with_pointer_options(
+            root,
+            PointerPhase::Down(button).at(pointer, [12.0; 2]),
+            Default::default(),
+            PointerDispatchOptions {
+                collect_gestures: Some(&mut collect),
+                ..Default::default()
+            },
+        )
+        .consumed
+    );
+    let (id, candidate) = press.get().unwrap();
+    let deadline = tree.next_gesture_deadline().unwrap();
+    assert_eq!(deadline, 300_000_000);
+    assert!(tree.advance_gestures(deadline - 1).is_empty());
+    assert!(tree.advance_gestures(0).is_empty());
+    assert_eq!(
+        tree.gesture_arena().candidate_state(id, candidate),
+        Some(CandidateState::Pending)
+    );
+    let events = tree.advance_gestures(deadline);
+    assert!(events.iter().any(|event| event.candidate == candidate
+        && event.delivery == GestureDelivery::Begin { delta: [0.0; 2] }));
+    assert_eq!(tree.next_gesture_deadline(), None);
+    assert!(!tree.pseudo_state(target).contains(PseudoState::ACTIVE));
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Up(button).at(pointer, [12.0; 2]),
+        Default::default(),
+    );
+    assert!(tree.pending_actions().is_empty());
+}
+
+#[test]
+fn losing_a_strict_tap_does_not_clear_the_shared_press_for_a_loose_tap() {
+    use fret_core::{
+        CandidateState, GestureCollector, GestureRegistration, GestureSpec, OwnerStamp,
+        PointerDispatchOptions,
+    };
+    use std::cell::Cell;
+
+    for strict_builtin in [false, true] {
+        let mut tree = UiTree::new();
+        let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+        let target = child(&mut tree, root, Rect::new(0.0, 0.0, 80.0, 40.0));
+        tree.set_click_action(target, Some(ActionId(1)));
+        tree.set_strict_pointer_tap(target, strict_builtin);
+        let press = Cell::new(None);
+        let mut collect = |collector: &mut GestureCollector<'_>| {
+            let candidate = collector
+                .register(GestureRegistration {
+                    owner: OwnerStamp {
+                        node: target,
+                        occupant: collector.tree().occupant_epoch(target).unwrap(),
+                        registration_gen: 1,
+                    },
+                    spec: GestureSpec::Tap,
+                    depth: 2,
+                    immediate: false,
+                    strict_tap: !strict_builtin,
+                })
+                .unwrap();
+            press.set(Some((collector.gesture(), candidate)));
+        };
+        let pointer = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        let _ = tree.dispatch_with_pointer_options(
+            root,
+            PointerPhase::Down(button).at(pointer, [10.0; 2]),
+            Default::default(),
+            PointerDispatchOptions {
+                collect_gestures: Some(&mut collect),
+                ..Default::default()
+            },
+        );
+        let (gesture, candidate) = press.get().unwrap();
+        let moved = [30.0, 10.0];
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Move([20.0, 0.0]).at(pointer, moved),
+            Default::default(),
+        );
+        assert_eq!(
+            tree.gesture_arena().candidate_state(gesture, candidate),
+            Some(if strict_builtin {
+                CandidateState::Pending
+            } else {
+                CandidateState::Rejected
+            })
+        );
+        assert!(tree.pseudo_state(target).contains(PseudoState::ACTIVE));
+        let _ = tree.dispatch(
+            root,
+            PointerPhase::Up(button).at(pointer, moved),
+            Default::default(),
+        );
+        assert_eq!(actions(&mut tree), [(target, ActionId(1))]);
+    }
+}
+
+#[test]
+fn winning_gesture_samples_project_absolute_and_locked_relative_movement() {
+    use fret_core::input::PointerLockCursor;
+    use fret_core::{
+        DragAxis, GestureCollector, GestureRegistration, GestureSpec, OwnerStamp,
+        PointerDispatchOptions,
+    };
+    use std::cell::Cell;
+
+    let mut tree = UiTree::new();
+    let root = tree.spawn(NodeKind::Box, NodeStyle::default());
+    let target = child(&mut tree, root, Rect::new(0.0, 0.0, 100.0, 100.0));
+    tree.node_mut(target)
+        .unwrap()
+        .set_transform(Transform2d {
+            scale: [0.5, 2.0],
+            ..Default::default()
+        })
+        .unwrap();
+    tree.set_control_activation(target, true);
+    let press = Cell::new(None);
+    let mut collect = |collector: &mut GestureCollector<'_>| {
+        let candidate = collector
+            .register(GestureRegistration {
+                owner: OwnerStamp {
+                    node: target,
+                    occupant: collector.tree().occupant_epoch(target).unwrap(),
+                    registration_gen: 1,
+                },
+                spec: GestureSpec::AxisDrag {
+                    axis: DragAxis::Horizontal,
+                    slop: 2.0,
+                },
+                depth: 1,
+                immediate: false,
+                strict_tap: false,
+            })
+            .unwrap();
+        press.set(Some((collector.gesture(), candidate)));
+    };
+    let pointer = PointerId::Mouse;
+    let button = PointerButton::Primary;
+    let down = tree.visual_bounds(target).unwrap();
+    let start = [down.x + 10.0, down.y + 30.0];
+    let moved = [start[0] + 4.0, start[1] + 6.0];
+    let _ = tree.dispatch_with_pointer_options(
+        root,
+        PointerPhase::Down(button).at(pointer, start),
+        Default::default(),
+        PointerDispatchOptions {
+            collect_gestures: Some(&mut collect),
+            ..Default::default()
+        },
+    );
+    let (gesture, candidate) = press.get().unwrap();
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Move([90.0, 80.0]).at(pointer, moved),
+        Default::default(),
+    );
+    let begin = tree.gesture_arena().last_sample(gesture).unwrap();
+    assert_eq!(begin.candidate, candidate);
+    assert_eq!(begin.local_delta(), Some([8.0, 3.0]));
+    assert!(tree.capture_gesture_edit_pointer(
+        gesture,
+        candidate,
+        fret_core::input::PointerCapture {
+            id: pointer,
+            button,
+            target,
+            pointer_lock: true,
+            cancel_on_escape: true
+        },
+        PointerLockCursor::Hidden,
+    ));
+    let _ = tree.dispatch(
+        root,
+        PointerPhase::Move([3.0, -2.0]).at(pointer, moved),
+        Default::default(),
+    );
+    assert_eq!(
+        tree.gesture_arena()
+            .last_sample(gesture)
+            .unwrap()
+            .local_delta(),
+        Some([6.0, -1.0])
+    );
+}
+
+#[test]
 fn window_blur_releases_pointer_lock_and_capture_and_clears_modifiers() {
     use fret_core::input::PointerCapture;
 

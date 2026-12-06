@@ -178,7 +178,11 @@ impl UiTree {
                     .zip(self.bounds(capture.target))
                     .is_some_and(|([x, y], bounds)| bounds.contains(x, y))
             {
-                self.cancel_pointer(id, super::ChangeReason::CaptureLost);
+                self.cancel_pointer_for(
+                    super::InputDeviceId::DEFAULT,
+                    id,
+                    super::ChangeReason::CaptureLost,
+                );
             }
             if self.pointer_capture(id).is_none() {
                 let hit = self.reconcile_safe_corridor(position, hit);
@@ -293,7 +297,7 @@ impl UiTree {
             .pointer_positions
             .iter()
             .any(|p| p.id == id && p.root != root)
-            && !self.pointer_owned_elsewhere(root, id)
+            && !self.pointer_owned_elsewhere_for(root, super::InputDeviceId::DEFAULT, id)
         {
             self.forget_pointer(id);
         }
@@ -316,6 +320,7 @@ impl UiTree {
         }
         let target = hit.filter(|&hit| {
             self.pointer_hover_eligible(id)
+                && self.input_route_policy(root, hit) != crate::InputRoutePolicy::EngineOnly
                 && (self.can_interact_in(root, hit, Interaction::Pointer)
                     || self.is_corridor_menu_anchor(root, id, hit))
         });

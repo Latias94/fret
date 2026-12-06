@@ -32,6 +32,55 @@ fn key(tree: &mut UiTree, root: NodeId, key: KeyCode, modifiers: Modifiers) -> b
 }
 
 #[test]
+fn retired_focus_scope_is_not_reinstalled_by_a_nav_trap_on_the_same_slot() {
+    use fret_core::{ScopeKind, behaviors::NavTrap};
+
+    let mut tree = UiTree::new();
+    let surface = node(&mut tree, None, false);
+    let row = node(&mut tree, Some(surface), false);
+    let item = node(&mut tree, Some(row), true);
+    tree.set_focus_scope(
+        row,
+        Some(FocusScope {
+            trap: true,
+            trap_pointer: true,
+            roving: true,
+            tab_order: vec![item],
+            ..Default::default()
+        }),
+    );
+    assert!(tree.set_focus_in(surface, item));
+    let scope_id = |tree: &UiTree| tree.scope_tree().scope_for(row, ScopeKind::FocusScope);
+    let old_scope = scope_id(&tree).unwrap();
+    assert!(tree.scope_record(old_scope).unwrap().policy.wheel);
+
+    let next_epoch = tree.retire_occupant(row).unwrap();
+    assert!(tree.scope_record(old_scope).is_none());
+    assert_eq!(tree.navigation_scope(item), surface);
+    tree.set_nav_trap(row, NavTrap::VERTICAL);
+    let nav_scope = scope_id(&tree).unwrap();
+    let record = tree.scope_record(nav_scope).unwrap();
+    assert_ne!(nav_scope, old_scope);
+    assert_eq!(record.occupant, next_epoch);
+    assert_eq!(record.policy.dir_nav, NavTrap::VERTICAL);
+    assert!(!record.policy.traps_tab);
+    assert!(!record.policy.pointer);
+    assert!(!record.policy.wheel);
+    assert_eq!(tree.navigation_scope(item), surface);
+
+    tree.set_focus_scope(
+        row,
+        Some(FocusScope {
+            trap: true,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(scope_id(&tree), Some(nav_scope));
+    assert_eq!(tree.navigation_scope(item), row);
+    assert!(tree.scope_record(nav_scope).unwrap().policy.traps_tab);
+}
+
+#[test]
 fn pointer_focus_is_visible_on_text_editors_but_not_buttons() {
     use fret_core::{PseudoState, input::PointerPhase, text::TextEditConfig};
 

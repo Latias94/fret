@@ -285,7 +285,6 @@ impl UiTree {
         self.cancel_key_chord(root);
         self.change_window_focus(root, false);
         let consumed = editing.is_some()
-            | (self.drag_surface() == Some(root) && self.cancel_drag())
             | self.clear_pointers(root, false)
             | self.blur_surface_scroll(root)
             | self.leave_external_files(root).consumed
