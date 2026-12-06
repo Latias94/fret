@@ -37,13 +37,16 @@ pub use analysis::StaticAnalysis;
 pub(crate) use expand::extract_manifest;
 pub use instances::InstanceId;
 pub use portable::{CompiledIr, DebugMap, FretbError};
+pub use reconcile::pool::{RowTemplateCandidate, RowTemplatePart};
 pub use reconcile::{
-    CascadeDeclarationTrace, CascadePropertyTrace, MountedBlueprint, SubtreeBindings,
-    mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
+    CascadeDeclarationTrace, CascadePropertyTrace, ControllerAnchor, ControllerCandidate,
+    ControllerProjections, MountPublication, MountedBlueprint, ResidentMountCandidate,
+    SubtreeBindings, mount_blueprint, mount_blueprint_with_tags, patch_blueprint,
 };
 pub(crate) use reconcile::{MountChanges, mount_internal, patch_draft};
 pub use row_pool::{
-    GuardedRowAction, GuardedVirtualDrop, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
+    GuardedRowAction, GuardedVirtualDrop, PreparedRowPoolMount, PreparedRowPoolReload,
+    PreparedRowWindow, SlotId, SlotToken, VirtualRowPool, VirtualRowPoolError,
 };
 pub use row_pool::{VirtualFieldSource, VirtualWriteScope};
 pub use style::{CascadeTier, Selector};
@@ -109,56 +112,34 @@ impl DataStore {
         metrics: Option<crate::frame::SurfaceFrameInput>,
         publish_actions: bool,
     ) -> crate::blueprint::Parsed<crate::frame::PublishedBatch> {
-        let mut mounts: SmallVec<[_; 4]> = mounts.into_iter().collect();
-        if mounts.len() > 1 {
-            // Publish outer mounts first so removal of a host slot retires its child
-            // mount inside the same guard, before the child can apply its plan.
-            mounts.sort_by_key(|mount| {
-                std::iter::successors(tree.parent(mount.root()), |&node| tree.parent(node)).count()
-            });
-        }
         self.publish_mount_group(tree, mounts, metrics, publish_actions)
     }
 }
 
-/// The writer selected for an edit against the winning port of a live occupant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriterAuthority {
-    LocalSlot,
-    MountedLocalPath(PathId),
-    /// The bound projection path and the backing row list used for host arbitration.
-    ProjectedHostPath {
-        local: PathId,
-        host: PathId,
-    },
-    HostPath(PathId),
-    ControlledRequest,
-    ReadOnly,
-}
+pub use fret_core::WriterAuthority;
 
-impl WriterAuthority {
+impl DataStore {
     /// Resolves a live binding's write path. A host may arbitrate edits to a row list
     /// explicitly even when the list is stored locally. The selected path preserves
     /// the binding's projection, including any vector channel.
-    pub fn for_path(
-        store: &DataStore,
-        path: PathId,
-        transactional_row_source: Option<PathId>,
-    ) -> Self {
-        if !store.is_writable(path) {
-            return Self::ReadOnly;
+    pub fn writer_authority(&self, path: PathId) -> WriterAuthority {
+        use WriterAuthority::*;
+        if !self.is_writable(path) {
+            return ReadOnly;
         }
-        let origin = store.origin(path);
-        let base = store.vector_projection(path).map_or(path, |(base, _)| base);
-        if let Some((host, ..)) = store.row_projection(base)
-            && (transactional_row_source == Some(host) || origin == Some(PathOrigin::Host))
+        let origin = self.origin(path);
+        let base = self.vector_projection(path).map_or(path, |(base, _)| base);
+        if let Some(host) = self
+            .row_projection(base)
+            .map(|_| self.row_source_path(base))
+            && (origin == Some(PathOrigin::Host) || self.registered_row_writer(base, host))
         {
-            return Self::ProjectedHostPath { local: path, host };
+            return ProjectedHostPath { local: path, host };
         }
         match origin {
-            Some(PathOrigin::Local) => Self::MountedLocalPath(path),
-            Some(PathOrigin::Host) => Self::HostPath(path),
-            _ => Self::ReadOnly,
+            Some(PathOrigin::Local) => MountedLocalPath(path),
+            Some(PathOrigin::Host) => HostPath(path),
+            _ => ReadOnly,
         }
     }
 }
@@ -174,14 +155,11 @@ impl EventRoute {
         input: fret_core::input::AuthoredEventInput,
         proposal: fret_core::CoreEditProposal,
     ) -> bool {
-        let edit = crate::frame::AuthoredEdit {
-            tx: proposal.tx,
-            phase: proposal.phase,
-            mode: proposal.mode.clone(),
-            reason: proposal.reason,
-        };
-        self.dispatch_edit(tree, owner, origin, kind, input, edit)
-            && tree.stamp_queued_authored_edit(kind, proposal)
+        match self {
+            Self::Authored(generation) => {
+                tree.queue_scoped_authored_edit(owner, origin, kind, generation, input, proposal)
+            }
+        }
     }
 }
 
@@ -275,6 +253,8 @@ data_records! {
         pub parts_changed: Vec<NodeId>,
         /// Parents whose authored children changed order.
         pub reordered: Vec<NodeId>,
+        /// Surviving parents whose authored child membership changed.
+        pub dirty_parents: Vec<NodeId>,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "snake_case")]
@@ -311,7 +291,8 @@ data_records! {
     [Clone, Copy, PartialEq, Eq] pub struct MountOwnership { pub parent: NodeId, pub child: NodeId }
     [] struct Desired {
         node: MountedNode, seeds: Vec<Option<UiValue>>, children: Vec<Self>, positional: bool,
-        conditional_children: bool,
+        conditional_children: bool, controller_children_mounted: Option<bool>,
+        publication_anchor: std::sync::OnceLock<ControllerAnchor>,
         link_scope: usize, public_key: Option<SmolStr>, has_links: bool,
         visual: Option<semantics::VisualLink>,
         attachment_endpoint: Option<Box<attachments::Endpoint>>,
@@ -358,6 +339,7 @@ impl MountDelta {
         self.sessions_reset.clear();
         self.parts_changed.clear();
         self.reordered.clear();
+        self.dirty_parents.clear();
     }
 }
 

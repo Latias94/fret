@@ -1118,6 +1118,7 @@ pub(super) fn surface_input_with_origin(
     origin: InputOrigin,
     clipboard: impl FnOnce(Option<&str>) -> Option<String>,
 ) -> InputResponse {
+    ui.sample_control_clock(Instant::now());
     match (*event).clone() {
         InputEvent::PointerDown {
             id: id @ PointerId::Touch(_),
@@ -1137,7 +1138,9 @@ pub(super) fn surface_input_with_origin(
         InputEvent::WindowFocus(false) => ui.active_touches.clear(),
         _ => {}
     }
-    let before = ui.controls.capture_input(&ui.tree, event);
+    let before = ui
+        .controls
+        .capture_input_with_origin(&ui.tree, event, origin);
     if origin != InputOrigin::TouchEmulated
         && let Some(response) = ui.controls.pre_dispatch(
             &mut ui.tree,
@@ -1150,7 +1153,9 @@ pub(super) fn surface_input_with_origin(
     {
         return response;
     }
-    let mut response = ui.tree.dispatch(
+    let mut response = ui.controls.dispatch_core_input(
+        &mut ui.tree,
+        &ui.store,
         ui.root,
         event.clone().with_origin(origin),
         Default::default(),

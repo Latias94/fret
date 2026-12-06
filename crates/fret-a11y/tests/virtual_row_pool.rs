@@ -161,7 +161,7 @@ fn scrolling_ten_thousand_rows_reuses_mounts_and_retires_the_recycled_identity()
     );
     assert!(!pool.accepts_slot_token(old_token));
     assert!(pool.validate_action(&tree, deferred).is_none());
-    assert!(!pool.set_guarded(&mut store, old_token, path, "late write".into()));
+    assert!(!pool.set_guarded(&tree, &mut store, old_token, path, "late write".into()));
     assert!(
         !store.drain_actions(&mut tree).iter().any(|action| matches!(
             action,

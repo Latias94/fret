@@ -81,6 +81,7 @@ fn compose_dock<A: HostApp>(
                         window.caret_clock.tick(ui, now);
                     }
                     let mut input = window.pane_input(pane, ui, dt, epoch, mapping);
+                    ui.advance_native_frame(&mut input, now);
                     window.sync_surface_environment(surface, ui, app, &mut input);
                     ui.flush_mounts_with_app(surface, text, app)?;
                     ui.layout_with_app(surface, input, text, app);
@@ -119,6 +120,7 @@ fn begin_window_frame(
         window.caret_clock.tick(ui, now);
     }
     let mut input = window.frame_input(ui, dt);
+    ui.advance_native_frame(&mut input, now);
     window.sync_surface_environment(surface, ui, app, &mut input);
     input.force_extract = window.extracted != Some(ui.paint_identity(surface));
     // Admit pending mount changes before preparing application frame resources.
@@ -193,6 +195,21 @@ fn redraw_after_frame(
         || frame.motion_busy
         || ui.tree.has_active_animations()
         || ui.store.has_pending_layout_feedback(&ui.tree, ui.root)
+}
+
+fn control_timer_redraw<'a>(
+    surfaces: impl IntoIterator<Item = &'a HostedSurface>,
+    now: Instant,
+) -> (bool, Option<Instant>) {
+    let next = surfaces
+        .into_iter()
+        .filter_map(|ui| ui.control_timer_deadline(now))
+        .min();
+    if next.is_some_and(|deadline| deadline <= now) {
+        (true, None)
+    } else {
+        (false, next)
+    }
 }
 
 fn flush_active_semantics<'ui>(
@@ -1080,7 +1097,7 @@ impl<A: HostApp> Driver<A> {
             && self
                 .session
                 .active_mut(id)
-                .is_some_and(|(_, _, ui, _)| ui.tree.has_input_output())
+                .is_some_and(|(_, _, ui, _)| ui.store.has_pending_publication(&ui.tree))
         {
             admitted = !self
                 .actions(event_loop, id, None, InputResponse::default())
@@ -1296,7 +1313,7 @@ impl<A: HostApp> Driver<A> {
                 deadline = deadline.into_iter().chain(ui.shortcut_deadline()).min();
             }
         }
-        for window in host.windows.values_mut() {
+        for (&id, window) in &mut host.windows {
             if window.retiring
                 || window.occluded
                 || window.coordinates.pixels.contains(&0)
@@ -1304,14 +1321,31 @@ impl<A: HostApp> Driver<A> {
             {
                 continue;
             }
-            let Some((_, ui)) = window.active_surface(&mut host.surfaces) else {
-                continue;
+            let surface = |id| host.surfaces.get(&id).map(|(ui, _)| ui.as_ref());
+            let (timer_due, timer_deadline) = if id == HostWindowId::PRIMARY
+                && let Some(dock) = &host.dock
+            {
+                let visible = dock.presented.iter().flat_map(|frame| frame.panes.panes());
+                control_timer_redraw(
+                    visible.filter_map(|pane| surface(dock.surface(pane.item))),
+                    now,
+                )
+            } else {
+                control_timer_redraw(window.pending.or(window.active).and_then(surface), now)
             };
-            let (changed, caret_deadline) = window.caret_clock.tick_for_wait(ui, now);
-            if changed {
+            let (caret_changed, caret_deadline) = window
+                .active_surface(&mut host.surfaces)
+                .map_or((false, None), |(_, ui)| {
+                    window.caret_clock.tick_for_wait(ui, now)
+                });
+            if timer_due || caret_changed {
                 window.window.request_redraw();
             }
-            deadline = deadline.into_iter().chain(caret_deadline).min();
+            deadline = deadline
+                .into_iter()
+                .chain(timer_deadline)
+                .chain(caret_deadline)
+                .min();
         }
         for id in expired_shortcuts {
             self.advance_window_shortcut_clock(event_loop, id, now);

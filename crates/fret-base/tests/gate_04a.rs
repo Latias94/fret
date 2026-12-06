@@ -437,6 +437,7 @@ fn null_bindings_keep_the_authored_mode_and_local_targets_commit_atomically() {
     let mut ui = Harness::new(&source, defaults());
     for (index, value) in proposed().into_iter().enumerate() {
         ui.commit(TARGETS[index], value.clone());
+        ui.flush();
         let state = ui.state(ROOTS[index]);
         assert_eq!(state.accepted_value(), &value);
         assert_eq!(
@@ -452,6 +453,7 @@ fn null_bindings_keep_the_authored_mode_and_local_targets_commit_atomically() {
 
     let number_path = ui.state("caliper").port().read_path().unwrap();
     ui.commit("etch", UiValue::F64(40.0));
+    ui.flush();
     let draft = ui
         .input(
             "etch",
@@ -1032,9 +1034,18 @@ fn focused_numeric_drafts_survive_controlled_updates_and_commit_on_blur() {
         button: PointerButton::Primary,
     });
     assert_ne!(ui.tree.focused(), Some(ui.node("etch")));
-    let actions = ui.store.drain_actions(&mut ui.tree);
+    let batch = ui
+        .store
+        .publish_frame(&mut ui.tree, [&mut ui.mount])
+        .unwrap();
     assert!(matches!(
-        actions.as_slice(),
+        batch
+            .actions
+            .iter()
+            .filter(|action| action.edit_phase() == Some(EditPhase::Commit))
+            .map(|action| &action.action)
+            .collect::<Vec<_>>()
+            .as_slice(),
         [UiAction::Trigger {
             payload: Some(UiValue::F64(0.0)),
             ..
@@ -1047,8 +1058,18 @@ fn late_controlled_receipt_can_settle_the_original_edit_after_an_external_change
     let mut ui = Harness::new(&skin(CONTROLLED), defaults());
     ui.type_number("0070");
     assert!(ui.dispatch(key(KeyCode::Enter)).consumed);
-    let [action] = ui.store.drain_actions(&mut ui.tree).try_into().unwrap();
-    let edit = ui.runtime.edit_key_for_action(&action).unwrap();
+    let batch = ui
+        .store
+        .publish_frame(&mut ui.tree, [&mut ui.mount])
+        .unwrap();
+    let [action]: [_; 1] = batch
+        .actions
+        .iter()
+        .filter(|action| action.edit_phase() == Some(EditPhase::Commit))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let edit = ui.runtime.edit_key_for_action(&action.action).unwrap();
     ui.runtime.tick(&mut ui.tree, 1);
     assert_eq!(ui.text(), "10");
 

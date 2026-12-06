@@ -2,16 +2,17 @@ mod gpu;
 mod selector;
 mod text_effect;
 
-use std::{cell::RefCell, ops::Range, sync::Arc};
+use std::{cell::RefCell, iter::successors, ops::Range, sync::Arc};
 
 use fret_core::behaviors::MaterialParam;
-use fret_core::layout::{InlineEdgePrecedence, Length, Overflow};
+use fret_core::layout::{InlineEdgePrecedence, LayoutDirection, Length, Overflow};
 use fret_core::text::{TextDirection, TextStyle};
 use fret_core::{ChangeSource, NodeId, NodeKind, NodeStyle, PseudoState, SeatId, TreeId, UiTree};
 use fret_render::{TextureFit, UvRect};
 use rustc_hash::{FxHashMap, FxHashSet};
 use selector::{AttributeValue, IndexKey, class_bit, runtime_attr};
 pub use selector::{CascadeTier, Selector};
+use slotmap::SparseSecondaryMap;
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
@@ -132,11 +133,6 @@ pub(super) fn selector_state(
                 }
             }
             "part" => state.part = evaluate(store).as_str().map(SmolStr::new),
-            "direction" if program.rtl_rules => match evaluate(store).as_str() {
-                Some("rtl") => state.rtl = true,
-                Some("ltr") => state.rtl = false,
-                _ => {}
-            },
             _ => {}
         }
         if program.selector_attrs.contains(name) {
@@ -148,6 +144,65 @@ pub(super) fn selector_state(
             }
         }
     }
+}
+
+pub(super) fn direction_override(tree: &UiTree, node: NodeId) -> Option<bool> {
+    match tree.authored_layout_direction(node)? {
+        LayoutDirection::Inherit => None,
+        LayoutDirection::Ltr => Some(false),
+        LayoutDirection::Rtl => Some(true),
+    }
+}
+
+pub(super) fn inherited_rtl(tree: &UiTree, node: Option<NodeId>, fallback: bool) -> bool {
+    successors(node, |&id| tree.layout_parent(id))
+        .find_map(|id| direction_override(tree, id))
+        .unwrap_or(fallback)
+}
+
+/// Follows the physical layout tree and stops propagation where the direction is unchanged.
+pub(super) fn direction_changes(
+    tree: &UiTree,
+    nodes: &SparseSecondaryMap<NodeId, MountedNode>,
+    root: NodeId,
+    (previous, current): (bool, bool),
+    configured: impl Iterator<Item = NodeId>,
+) -> FxHashMap<NodeId, bool> {
+    let mut changed = FxHashMap::default();
+    let mut work = SmallVec::<[(NodeId, bool); 16]>::new();
+    let seeds = (previous != current)
+        .then(|| {
+            tree.children(root)
+                .iter()
+                .copied()
+                .filter(|&child| tree.layout_parent(child) == Some(root))
+        })
+        .into_iter()
+        .flatten()
+        .chain(configured);
+    for id in seeds {
+        if !nodes.contains_key(id) || changed.contains_key(&id) {
+            continue;
+        }
+        let rtl = inherited_rtl(tree, Some(id), tree.root_direction().is_rtl());
+        work.push((id, rtl));
+        while let Some((id, rtl)) = work.pop() {
+            let Some(node) = nodes.get(id) else { continue };
+            if node.style.rtl == rtl || changed.insert(id, rtl).is_some() {
+                continue;
+            }
+            work.extend(
+                tree.children(id)
+                    .iter()
+                    .copied()
+                    .filter(|&child| {
+                        nodes.contains_key(child) && tree.layout_parent(child) == Some(id)
+                    })
+                    .map(|child| (child, direction_override(tree, child).unwrap_or(rtl))),
+            );
+        }
+    }
+    changed
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -182,6 +237,21 @@ enum SourceClass {
 }
 
 impl StyleRules {
+    pub(super) fn direction<'a>(&'a self, inline: &'a [Property]) -> Option<&'a Property> {
+        inline
+            .iter()
+            .rfind(|Property(name, ..)| name == "direction")
+            .or_else(|| {
+                self.props
+                    .iter()
+                    .enumerate()
+                    .rfind(|(index, Property(name, ..))| {
+                        name == "direction" && self.applies(*index)
+                    })
+                    .map(|(_, property)| property)
+            })
+    }
+
     pub(super) fn track(
         &mut self,
         start: usize,
@@ -1039,6 +1109,9 @@ fn rule_properties(
         for authored in names {
             let name = canonical_property(tag, authored);
             validate_authored_property(name, node.span, custom_tag)?;
+            if name == "direction" && selector.uses_rtl() {
+                return fail(node.span, "direction cannot depend on its own :rtl state");
+            }
             if name == "visual-from" {
                 return fail(node.span, "visual-from is an inline-only property");
             }
@@ -1746,7 +1819,11 @@ fn lower_gradient(value: &UiValue) -> Option<fret_render::Gradient> {
     })
 }
 
-fn apply_node_style_property(style: &mut NodeStyle, name: &str, value: &UiValue) -> bool {
+pub(super) fn apply_node_style_property(
+    style: &mut NodeStyle,
+    name: &str,
+    value: &UiValue,
+) -> bool {
     if name == "gradient"
         && let Some(gradient) = lower_gradient(value)
     {
@@ -1906,6 +1983,16 @@ pub(super) fn refresh_node_for_input(
     refresh_node_with_origin(tree, store, id, node, mount, (false, origin), &mut []);
 }
 
+pub(super) fn default_overflow(program: &CompiledModule, tag: &str) -> Option<[Overflow; 2]> {
+    program
+        .custom_tag(tag)
+        .and_then(|spec| spec.default_overflow)
+        .or_else(|| {
+            matches!(tag, "scroll_view" | "scroll-view")
+                .then_some([Overflow::Visible, Overflow::Scroll])
+        })
+}
+
 fn refresh_node_with_origin(
     tree: &mut UiTree,
     store: &mut DataStore,
@@ -1925,10 +2012,7 @@ fn refresh_node_with_origin(
     let focusable = spec
         .and_then(|spec| spec.default_focusable)
         .unwrap_or_else(|| tag != "text" && is_text_tag(tag));
-    let overflow = spec.and_then(|spec| spec.default_overflow).or_else(|| {
-        matches!(tag, "scroll_view" | "scroll-view")
-            .then_some([Overflow::Visible, Overflow::Scroll])
-    });
+    let overflow = default_overflow(program, tag);
     let mut style = NodeStyle::default().with(|style| {
         style.focus_mode = if focusable {
             fret_core::FocusMode::All

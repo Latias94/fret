@@ -838,6 +838,7 @@ pub(crate) struct LayoutState {
     surfaces: SparseSecondaryMap<NodeId, SurfaceLayout>,
     root_sizing: SparseSecondaryMap<NodeId, RootSizing>,
     reveal_natural_boxes: SparseSecondaryMap<NodeId, RevealBox>,
+    reveal_start_extents: SparseSecondaryMap<NodeId, [Option<f32>; 2]>,
     sticky_nodes: SparseSecondaryMap<NodeId, [f32; 2]>,
     resize_observers: SparseSecondaryMap<NodeId, Option<Rect>>,
     resized_nodes: Vec<(NodeId, Rect)>,
@@ -1036,6 +1037,7 @@ impl LayoutState {
         self.retire_surface(id);
         self.root_sizing.remove(id);
         self.reveal_natural_boxes.remove(id);
+        self.reveal_start_extents.remove(id);
         self.sticky_nodes.remove(id);
         if self.resize_observers.remove(id).is_some() {
             self.resized_nodes.retain(|(node, _)| *node != id);
@@ -1286,7 +1288,12 @@ impl LayoutState {
                     .find(|&parent| !nodes[parent].contents)
                     .filter(|&parent| styles.flags[parent].display == Display::Flex)
                     .map(|parent| horizontal(styles.layout[parent].flex_direction));
-            if resolved.sync_reveal(id, nodes[id].style, styles.reveal(id), parent_axis) {
+            let start = self
+                .reveal_start_extents
+                .get(id)
+                .copied()
+                .unwrap_or_default();
+            if resolved.sync_reveal(id, nodes[id].style, styles.reveal(id), start, parent_axis) {
                 self.caches.clear(id);
             }
         }
@@ -1611,6 +1618,39 @@ fn layout_scale(scale: f32) -> f32 {
 }
 
 impl UiTree {
+    /// Interpolates a reveal from a visible logical-pixel extent to the natural extent.
+    /// Axis 0 is width and axis 1 is height. `None` restores the zero origin.
+    pub fn set_reveal_start_extent(&mut self, node: NodeId, axis: usize, extent: Option<f32>) {
+        if axis >= 2 || self.kind(node).is_none() {
+            return;
+        }
+        let mut start = self
+            .layout
+            .reveal_start_extents
+            .get(node)
+            .copied()
+            .unwrap_or_default();
+        let extent = extent.filter(|value| value.is_finite() && *value >= 0.0);
+        if start[axis] == extent {
+            return;
+        }
+        start[axis] = extent;
+        if start == [None; 2] {
+            self.clear_reveal_start_extents(node);
+        } else {
+            self.layout.reveal_start_extents.insert(node, start);
+            self.mark_dirty(node, DirtyFlags::LAYOUT);
+        }
+    }
+
+    pub(crate) fn clear_reveal_start_extents(&mut self, node: NodeId) {
+        if !self.layout.reveal_start_extents.is_empty()
+            && self.layout.reveal_start_extents.remove(node).is_some()
+        {
+            self.mark_dirty(node, DirtyFlags::LAYOUT);
+        }
+    }
+
     /// Reports whether this pass would update the surface's layout or coordinate mapping.
     /// This does not track editor reveal or application-owned virtual rows.
     pub fn needs_layout(&self, pass: &LayoutPass<'_>) -> bool {

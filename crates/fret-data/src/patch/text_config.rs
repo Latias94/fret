@@ -40,9 +40,13 @@ pub(super) fn editor_provenance(
     {
         return None;
     }
+    let edit = tree.text_edit(editor.node)?;
+    if store.get(path)?.as_str()? != edit.draft() {
+        return None;
+    }
     Some(EditorSubmitProvenance {
         editor,
-        draft_revision: tree.text_edit(editor.node)?.content_revision(),
+        draft_revision: edit.content_revision(),
         path_revision: store.revision(path)?,
     })
 }

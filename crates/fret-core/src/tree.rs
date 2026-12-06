@@ -505,6 +505,7 @@ tree_columns! {
         pub(crate) scroll_motion: crate::layout::scroll::ScrollMotion,
         pub(crate) tooltips: crate::behaviors::tooltip::TooltipState,
         pub(crate) observation: Option<Observation>,
+        pub(crate) observer_deferrals: usize,
         pub(crate) diagnostics: Option<DiagnosticBuffer>,
         pub(crate) removals: Removals,
         pub(crate) a11y_changes: A11yChanges,
@@ -595,6 +596,13 @@ impl UiTree {
         pub fn node_ids(&self) -> impl Iterator<Item = NodeId> + '_ = self.links.keys();
         pub fn children(&self, id: NodeId) -> &[NodeId] = self.child_lists.get(id).map_or(&[], SmallVec::as_slice);
         pub fn parent(&self, id: NodeId) -> Option<NodeId> = self.links.get(id).and_then(|l| l.parent);
+        /// Returns the node's parent for layout. Placed layers solve as independent roots.
+        pub fn layout_parent(&self, id: NodeId) -> Option<NodeId> = self.layout.parent(id);
+        /// Enumerates nodes solved independently of their logical parents.
+        pub fn layout_roots(&self) -> impl Iterator<Item = NodeId> + '_ = self.layout.root_ids();
+        /// Returns the authored layout direction before inheritance.
+        pub fn authored_layout_direction(&self, id: NodeId) -> Option<LayoutDirection> =
+            self.styles.layout.get(id).map(|style| style.direction);
         pub fn key(&self, id: NodeId) -> Option<&str> = self.keys.get(id).map(SmolStr::as_str);
         /// Copies an authored style value from the retained columns.
         pub fn style(&self, id: NodeId) -> Option<NodeStyle> = {
@@ -616,6 +624,10 @@ impl UiTree {
         pub fn is_text_editing(&self, id: NodeId) -> bool = self.current_text_edit(id).is_some_and(TextEditState::is_editing);
         pub fn drain_pseudo_dirty(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = NodeId> =
             self.drain_pseudo_changes(matches).map(|(id, _)| id);
+        /// Reports whether the supplied owner has pending pseudo or attribute matches.
+        #[doc(hidden)]
+        pub fn has_pending_selector_changes(&self, matches: impl FnMut(&NodeId) -> bool) -> bool =
+            self.pseudo_dirty.iter().chain(self.state_attr_dirty.iter()).any(matches);
         /// Drains dirty nodes and their watched state changes in order within each node.
         pub fn drain_pseudo_changes(&mut self, matches: impl FnMut(&NodeId) -> bool) -> impl Iterator<Item = (NodeId, SmallVec<[PseudoChange; 2]>)> = {
             let watches = &mut self.pseudo_watches;

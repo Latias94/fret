@@ -2,7 +2,7 @@ use fret_base::{BaseRuntime, UiSurfaceRuntime};
 use fret_core::{InputEvent, InputResponse, KeyCode, KeyStroke};
 use fret_data::{
     BlueprintError,
-    frame::{SurfaceFrame, SurfaceFrameInput},
+    frame::{PublishedAction, SurfaceFrame, SurfaceFrameInput},
     patch::MountedBlueprint,
 };
 use fret_tooling::oracle::{OracleFinding, WakeObservation, wake_finding};
@@ -113,8 +113,19 @@ impl PreviewProbe<'_> {
             repeat: false,
         });
         self.dispatch(InputEvent::KeyUp { stroke });
-        Self::surface_runtime(&mut self.runtime, self.base).flush([&mut *self.mounted])?;
+        self.publish()?;
         Ok(())
+    }
+
+    pub(super) fn publish(&mut self) -> Result<Vec<PublishedAction>, BlueprintError> {
+        let batch = Self::surface_runtime(&mut self.runtime, self.base)
+            .publish([&mut *self.mounted], |_, _, _, _| {})?;
+        for request in batch.confirmations {
+            self.runtime
+                .store
+                .resolve_confirmation(self.runtime.tree, request, false);
+        }
+        Ok(batch.actions)
     }
 
     pub(super) fn dispatch(&mut self, event: InputEvent) -> InputResponse {

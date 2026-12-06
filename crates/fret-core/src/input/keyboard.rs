@@ -737,7 +737,7 @@ impl UiTree {
             CleanupOnly
         } else if ime_input {
             if editing.is_some() { Ime } else { CleanupOnly }
-        } else if consumed {
+        } else if consumed || (!path.is_empty() && route_policy != InputRoutePolicy::EngineOnly) {
             ControlDefault
         } else if route_policy == InputRoutePolicy::UiOnly {
             CleanupOnly
@@ -860,7 +860,7 @@ mod tests {
         };
 
         let f2 = KeyStroke::logical(KeyCode::Function(2), Default::default());
-        assert!(!send(&mut tree, key_down(f2.clone()), PassToEngine).consumed);
+        assert!(!send(&mut tree, key_down(f2.clone()), ControlDefault).consumed);
         tree.set_control_keys(target, ControlKeys::F2);
         assert!(send(&mut tree, key_down(f2.clone()), ControlDefault).consumed);
         assert_eq!(tree.input_control_key(), Some(target));
@@ -952,13 +952,13 @@ mod tests {
             (
                 InputRoutePolicy::UiOnly,
                 3,
-                RoutingVerdict::CleanupOnly,
+                RoutingVerdict::ControlDefault,
                 true,
             ),
             (
                 InputRoutePolicy::UiThenEngine,
                 3,
-                RoutingVerdict::PassToEngine,
+                RoutingVerdict::ControlDefault,
                 false,
             ),
             (

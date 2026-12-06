@@ -57,6 +57,21 @@ impl<V> ControlledValue<V> {
         }
     }
 
+    pub fn as_ref(&self) -> ControlledValue<&V> {
+        ControlledValue {
+            accepted: &self.accepted,
+            revision: self.revision,
+            source: self.source,
+            draft: self.draft.as_ref(),
+            last_commit: self.last_commit,
+        }
+    }
+
+    pub fn awaits_receipt(&self, tx: TransactionId) -> bool {
+        self.last_commit
+            .is_some_and(|commit| commit.pending && commit.tx == tx)
+    }
+
     /// Starts a commit using a fresh, increasing [`TransactionId::allocate`] ID.
     /// One commit can be in flight. A draft staged afterwards survives its receipt.
     pub fn begin_commit(&mut self, tx: TransactionId, draft: V) -> bool {
@@ -84,13 +99,22 @@ impl<V> ControlledValue<V> {
         revision: u64,
         source: ChangeSource,
     ) -> bool {
+        let settled = self.finish_commit(tx);
+        if settled {
+            self.observe_external(canonical, revision, source);
+        }
+        settled
+    }
+
+    /// Consumes the matching accepted receipt and releases its draft. This lets
+    /// controllers publish the accepted value alongside their change notification.
+    pub fn finish_commit(&mut self, tx: TransactionId) -> bool {
         let Some(commit) = self.settle(tx) else {
             return false;
         };
         if commit.owns_draft {
             self.draft = None;
         }
-        self.observe_external(canonical, revision, source);
         true
     }
 
@@ -237,6 +261,20 @@ pub enum EditAddress {
 }
 
 /// Phase and origin shared by proposals from headless controllers and editors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterAuthority {
+    LocalSlot,
+    MountedLocalPath(PathId),
+    /// The projection used by the control and the row source arbitrated by the host.
+    ProjectedHostPath {
+        local: PathId,
+        host: PathId,
+    },
+    HostPath(PathId),
+    ControlledRequest,
+    ReadOnly,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoreEditProposal {
     pub tx: TransactionId,
@@ -246,6 +284,11 @@ pub struct CoreEditProposal {
     pub seat: SeatId,
     pub surface: SurfaceOrigin,
     pub occupant: Option<OccupantId>,
+    pub writer: Option<WriterAuthority>,
+    /// Version of the mounted local address captured when the controller began editing.
+    pub address_revision: Option<u64>,
+    /// Canonical value observed by an authored request port, when directly bound.
+    pub readback_path: Option<PathId>,
 }
 
 impl CoreEditProposal {
@@ -265,6 +308,9 @@ impl CoreEditProposal {
             seat,
             surface,
             occupant: None,
+            writer: None,
+            address_revision: None,
+            readback_path: None,
         }
     }
 

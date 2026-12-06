@@ -9,8 +9,8 @@ use fret_base::{
     BaseRuntime, ControlEvent, ControlId, ControlInput, ControlInputSnapshot, TreeRow, TreeView,
 };
 use fret_core::{
-    ChangeSource, InputEvent, InputResponse, KeyCode, NodeId, NodeKind, PseudoState, SeatId,
-    UiAction, UiTree,
+    ChangeSource, InputEvent, InputResponse, KeyCode, NavDirection, NodeId, NodeKind, PseudoState,
+    SeatId, UiAction, UiTree,
     behaviors::RowKey,
     input::DropZone,
     layout::{LayoutDirection, Length},
@@ -187,6 +187,10 @@ impl Hierarchy {
         self.base.flush(tree, store, &mut self.mount)
     }
 
+    pub fn controller_mount(&mut self) -> (&mut MountedBlueprint, &mut BaseRuntime) {
+        (&mut self.mount, &mut self.base)
+    }
+
     pub fn prepare(
         &mut self,
         ui: &mut HostedSurface,
@@ -222,10 +226,11 @@ impl Hierarchy {
         ui: &mut HostedSurface,
         event: &InputEvent,
         response: &mut InputResponse,
-    ) -> Option<Vec<usize>> {
-        let state = self.input.take()?;
+    ) {
+        let Some(state) = self.input.take() else {
+            return;
+        };
         let previous = self.active_key(&ui.tree).cloned();
-        let selection = self.base.state(self.control)?.accepted_value().clone();
         let accessory_click = matches!((event, response.target),
             (InputEvent::PointerDown { .. } | InputEvent::PointerUp { .. }, Some(target))
                 if accessory(&ui.tree, target));
@@ -237,11 +242,31 @@ impl Hierarchy {
             self.base
                 .route_input(&mut ui.tree, &mut ui.store, ui.root, event, state, response);
         }
-        if matches!(event, InputEvent::KeyDown { stroke, .. }
-            if !stroke.modifiers.alt && !stroke.modifiers.shortcut()
-                && matches!(stroke.key, KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Arrow(_)))
+        let InputEvent::KeyDown { stroke, .. } = event else {
+            return;
+        };
+        // TreeView submits Shift+Up/Down selection when its focus request resolves.
+        let extends_range = stroke.modifiers.shift
+            && matches!(
+                stroke.key,
+                KeyCode::Arrow(NavDirection::Up | NavDirection::Down)
+            );
+        if !stroke.modifiers.alt
+            && !stroke.modifiers.shortcut()
+            && !extends_range
+            && matches!(
+                stroke.key,
+                KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Arrow(_)
+            )
             && ui.tree.focused_for_seat(event.seat()) == Some(self.outline)
-            && self.base.state(self.control)?.accepted_value() == &selection
+            && self
+                .base
+                .state(self.control)
+                .is_some_and(|state| state.edit_key().is_none())
             && let Some(current) = self.active_key(&ui.tree)
             && Some(current) != previous.as_ref()
             && let Some(target) = self.view().row_node(current)
@@ -258,9 +283,11 @@ impl Hierarchy {
                 },
             );
         }
+    }
+
+    pub fn selection_since(&self, previous: Option<&UiValue>) -> Option<(UiValue, Vec<usize>)> {
         let accepted = self.base.state(self.control)?.accepted_value();
-        (accepted != &selection || self.active_key(&ui.tree) != previous.as_ref())
-            .then(|| Self::selection_ids(accepted))
+        (Some(accepted) != previous).then(|| (accepted.clone(), Self::selection_ids(accepted)))
     }
 
     fn selection_ids(selection: &UiValue) -> Vec<usize> {
@@ -309,6 +336,10 @@ impl Hierarchy {
     pub fn active_key<'a>(&'a self, tree: &UiTree) -> Option<&'a RowKey> {
         self.view()
             .row_key(tree.semantic_node(self.outline)?.active_descendant?)
+    }
+
+    pub fn active_id(&self, tree: &UiTree) -> Option<usize> {
+        self.active_key(tree)?.parse().ok()
     }
 
     pub fn start_rename(&mut self, ui: &mut HostedSurface, key: &str) {

@@ -39,14 +39,19 @@ impl Instances {
     pub fn preserve(
         &mut self,
         previous: &Self,
+        staged: Option<&Self>,
         key: InstanceKey,
         owner: Option<&str>,
     ) -> InstanceId {
-        let instance = previous
-            .ids
-            .get(&key)
-            .copied()
-            .filter(|&instance| previous.owner(instance) == owner)
+        let existing = |instances: &Self| {
+            instances
+                .ids
+                .get(&key)
+                .copied()
+                .filter(|&instance| instances.owner(instance) == owner)
+        };
+        let instance = existing(previous)
+            .or_else(|| staged.and_then(existing))
             .unwrap_or_else(|| InstanceId(next_id()));
         let instance = *self.ids.entry(key).or_insert(instance);
         if let Some(owner) = owner {

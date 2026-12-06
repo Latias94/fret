@@ -8,6 +8,98 @@ use fret_core::{
 use fret_data::{DataStore, expr::VectorChannel, parse_blueprint, patch::MountOptions};
 
 #[test]
+fn mounted_local_aliases_lease_one_channel_and_settle_independent_channels() {
+    use fret_base::{ControlEvent, ControlInput};
+    use fret_data::frame::SettlementOutcome;
+
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut controls = BaseRuntime::default();
+    let initial = store.path("initial_point");
+    assert!(store.set(initial, UiValue::Vec2([1.0, 2.0])));
+    let mut mount = controls.mount(&mut tree, &mut store, parse_blueprint(r#"
+        @fret(1)
+        state point: Vec2 = initial_point
+        template Main {
+            drag_number { key: "x"; value <=> point.x; text_input @part(input) { key: "first" } }
+            drag_number { key: "alias"; value <=> point.x; text_input @part(input) { key: "second" } }
+            drag_number { key: "y"; value <=> point.y; text_input @part(input) { key: "third" } }
+        }
+    "#).unwrap(), "Main", Default::default()).unwrap();
+    let root = mount.root();
+    let point = mount
+        .module_local_path(&store, tree.find_by_key(root, "x").unwrap(), "point")
+        .unwrap();
+    let [first, second, third] =
+        ["first", "second", "third"].map(|key| tree.find_by_key(root, key).unwrap());
+    let input =
+        |controls: &mut BaseRuntime, tree: &mut UiTree, store: &mut DataStore, target, event| {
+            controls
+                .handle(
+                    tree,
+                    store,
+                    root,
+                    ControlInput {
+                        target,
+                        seat: SeatId::PRIMARY,
+                        source: ChangeSource::Keyboard,
+                        event,
+                    },
+                )
+                .unwrap()
+        };
+    let [owner, alias, independent] = [first, second, third].map(|target| {
+        input(
+            &mut controls,
+            &mut tree,
+            &mut store,
+            target,
+            ControlEvent::Begin,
+        )
+    });
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
+    for (target, value) in [(second, 55.0), (third, 24.0), (first, 16.0)] {
+        input(
+            &mut controls,
+            &mut tree,
+            &mut store,
+            target,
+            ControlEvent::Commit(UiValue::F64(value)),
+        );
+    }
+    assert_eq!(store.get(point), Some(&UiValue::Vec2([1.0, 2.0])));
+    let batch = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    assert!(batch.actions.is_empty());
+    let [rejected, y, x] = batch.settlements.as_slice() else {
+        panic!("{batch:?}")
+    };
+    assert_eq!(
+        [rejected.tx.0, y.tx.0, x.tx.0],
+        [alias.tx, independent.tx, owner.tx]
+    );
+    assert_eq!(rejected.outcome, SettlementOutcome::Superseded);
+    assert!(matches!(y.outcome, SettlementOutcome::Applied { .. }));
+    assert!(matches!(x.outcome, SettlementOutcome::Applied { .. }));
+    assert_eq!(store.get(point), Some(&UiValue::Vec2([16.0, 24.0])));
+    controls.flush(&mut tree, &mut store, &mut mount).unwrap();
+    assert!(controls.state(owner.control).unwrap().edit_key().is_none());
+    assert!(
+        controls
+            .state(independent.control)
+            .unwrap()
+            .edit_key()
+            .is_none()
+    );
+    assert!(controls.state(alias.control).unwrap().issue().is_some());
+}
+
+#[test]
 fn escape_cancels_a_slider_channel_edit_and_preserves_a_concurrent_host_edit() {
     let source = r#"
         @fret(1)

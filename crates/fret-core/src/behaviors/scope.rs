@@ -58,6 +58,7 @@ pub enum RoutingVerdict {
     Capture,
     ChordPrefix,
     Command,
+    /// UI default handling is eligible. A `UiThenEngine` route can leave the event unconsumed.
     ControlDefault,
     #[default]
     PassToEngine,

@@ -1166,7 +1166,9 @@ impl CompiledModule {
             origin: PathOrigin, span: Span) -> Checked<PathId> = {
             let scoped = namespace.map(|mount| mount.qualify(path));
             let name = scoped.as_deref().unwrap_or(path);
-            if let Some(sandbox) = &self.sandbox { sandbox.access(store, name, origin, false, span)?; }
+            if let Some(sandbox) = &self.sandbox {
+                sandbox.access_in(store, namespace.unwrap_or(&sandbox.namespace), name, origin, false, span)?;
+            }
             let id = store.path_with_origin(name, origin);
             span.ensure(store.origin(id) == Some(origin) && (origin == PathOrigin::Host || store.privacy(id) != Some(PathPrivacy::Secret)),
                 "path is already owned by a different source")?;
@@ -1578,6 +1580,7 @@ pub(super) struct Expansion<'a> {
     pub(super) virtual_adapters: Option<&'a super::virtual_adapter::VirtualAdapters>,
     pub(super) instances: Instances,
     pub(super) previous_instances: Option<&'a Instances>,
+    pub(super) staged_instances: Option<&'a Instances>,
     pub(super) root_owner: Option<InstanceId>,
     pub(super) root_theme: ThemeScope,
     pub(super) state_defaults: StateDefaults,
@@ -1596,7 +1599,10 @@ impl<'program> Expansion<'program> {
             site: self.program.sites.as_ref()?.key(node)?.clone(),
             rows: scope.rows.clone(),
         };
-        Some(self.instances.preserve(previous, key, owner))
+        Some(
+            self.instances
+                .preserve(previous, self.staged_instances, key, owner),
+        )
     }
 
     pub(super) fn theme_instance(&mut self, scope: &Scope<'_>, owner: Option<&Node>) -> InstanceId {
@@ -1618,6 +1624,7 @@ impl<'program> Expansion<'program> {
         };
         self.instances.preserve(
             self.previous_instances.expect("previous instances"),
+            self.staged_instances,
             key,
             None,
         )
@@ -1664,7 +1671,8 @@ impl<'program> Expansion<'program> {
             });
             let previous = self
                 .previous_instances
-                .and_then(|previous| previous.get(instance, name));
+                .and_then(|previous| previous.get(instance, name))
+                .or_else(|| self.staged_instances?.get(instance, name));
             // A hard reset has already cleared the values under these same declarations.
             let resetting = self.state_defaults == StateDefaults::Reset;
             let previous = previous.filter(|(old, path)| {
@@ -1840,7 +1848,7 @@ impl<'program> Expansion<'program> {
             && let Some(origin) = self.store.origin(source)
         {
             let name = self.store.resolve_path(source).unwrap_or_default();
-            sandbox.access(self.store, name, origin, true, span)?;
+            sandbox.access_in(self.store, self.namespace, name, origin, true, span)?;
         }
         span.ensure(
             !self.scoped_tokens.contains(&source) && self.store.is_writable(path),
@@ -1854,11 +1862,12 @@ impl<'program> Expansion<'program> {
         mut root: Scope<'a>,
         nodes: &[Node],
         template: &'a str,
+        pool: Option<&mut super::row_pool::InitialRowSeed<'_>>,
     ) -> Checked<Vec<Desired>> {
         let mut out = Vec::new();
         root.component = Some(template);
         root.at_component_root = true;
-        self.template_body(&root, nodes, &mut out, 1, None)?;
+        self.template_body(&root, nodes, &mut out, 1, None, pool)?;
         Self::validate_siblings(&out)?;
         Ok(out)
     }
@@ -1871,6 +1880,7 @@ impl<'program> Expansion<'program> {
         out: &mut Vec<Desired>,
         depth: usize,
         probe: Option<&str>,
+        pool: Option<&mut super::row_pool::InitialRowSeed<'_>>,
     ) -> Checked<()> {
         let consumers = self.consumers(frame, nodes)?;
         let mut arguments = frame.boxed_child(frame.group.clone());
@@ -1894,6 +1904,15 @@ impl<'program> Expansion<'program> {
             self.root_theme = body.theme.clone();
         }
         self.initialize_instance(&body, &locals)?;
+        if let Some(pool) = pool {
+            pool.stage(
+                self.store,
+                &self.instances,
+                body.local_instance,
+                self.namespace,
+            )?;
+            self.store.settle(None)?;
+        }
         let values = self.providers(&body, nodes)?;
         let exported = Context {
             outer: body.context,
@@ -2855,7 +2874,7 @@ impl<'program> Expansion<'program> {
         let template = self.program.template(&name, call.span)?;
         let prepared = self.prepare_call(caller, call, &frame.theme, &name, template)?;
         let scope = prepared.scope(frame);
-        self.template_body(&scope, template, out, depth, probe)
+        self.template_body(&scope, template, out, depth, probe, None)
     }
 
     // Keep argument evaluation and forwarding temporaries off the recursive expansion stack.
@@ -3349,7 +3368,8 @@ impl<'program> Expansion<'program> {
                 (program.string_limit(), None),
                 &mut state,
             );
-            let rules = self.style_properties(&node.tag, node.span.file_id, &state, None)?;
+            let mut rules = self.style_properties(&node.tag, node.span.file_id, &state, None)?;
+            self.resolve_rtl(&node.tag, &selector_props, &mut state, &mut rules)?;
             if let Some((_, Property(_, value, _))) = rules
                 .props
                 .iter()
@@ -3405,11 +3425,14 @@ impl<'program> Expansion<'program> {
                 ..scope.child(scope.group.clone())
             })
         });
-        prepared.desired.children = self.children(
+        let rtl = std::mem::replace(&mut self.rtl, prepared.desired.node.style.rtl);
+        let children = self.children(
             child_scope.as_deref().unwrap_or(scope),
             &node.children,
             depth + 1,
-        )?;
+        );
+        self.rtl = rtl;
+        prepared.desired.children = children?;
         prepared.desired.conditional_children = self.conditional_parts != conditional_before;
         self.finish_element(scope, node, prepared, out)
     }
@@ -3614,6 +3637,19 @@ impl<'program> Expansion<'program> {
                     "cannot bind to a computed loop variable or other read-only scoped value",
                 )?;
                 self.check_write(path, entry.span)?;
+                if let Some(domain) =
+                    super::validation::WriteDomain::for_port(self.program, node, prop)
+                    && !domain.numeric_or_empty_samples().all(|value| {
+                        (value != Null || self.store.vector_projection(path).is_none())
+                            && self.store.can_set_value(path, &value)
+                    })
+                {
+                    return Err(invalid(
+                        entry.span,
+                        format!("two-way write domain of `{prop}` is incompatible with its target"),
+                    )
+                    .into());
+                }
                 let commit = if spec.and_then(|spec| spec.presence_property()) == Some(prop) {
                     fret_core::CommitPolicy::Change
                 } else {
@@ -3711,6 +3747,7 @@ impl<'program> Expansion<'program> {
             }
         }
         rules.finish(&mut []);
+        self.resolve_rtl(&node.tag, &props, &mut style, &mut rules)?;
         if props
             .iter()
             .chain(&rules.props)
@@ -3950,6 +3987,8 @@ impl<'program> Expansion<'program> {
         }
         outputs.retain(|(_, output, _)| output.source != "root");
         let desired = Desired {
+            controller_children_mounted: None,
+            publication_anchor: Default::default(),
             choreography_site: program.choreography.site(program, node, scope.instance),
             portal_endpoint: None,
             attachment_endpoint: (!endpoint.handles.is_empty() || endpoint.attachment.is_some())
@@ -4383,6 +4422,33 @@ pub(super) fn presentation_fault_fallback(tag: &str, name: &str) -> bool {
 }
 
 impl<'a> Expansion<'a> {
+    fn resolve_rtl(
+        &mut self,
+        tag: &str,
+        props: &[Property],
+        state: &mut NodeStyleState,
+        rules: &mut StyleRules,
+    ) -> Checked<()> {
+        if self.program.rtl_rules
+            && let Some(property) = rules.direction(props)
+        {
+            self.settle_theme_properties(std::slice::from_ref(property))?;
+            let rtl = match property
+                .1
+                .evaluate(self.store, self.program.string_limit())
+                .as_str()
+            {
+                Some("rtl") => true,
+                Some("ltr") => false,
+                _ => self.rtl,
+            };
+            if std::mem::replace(&mut state.rtl, rtl) != rtl {
+                rules.sync(tag, state, None, &mut []);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn new(
         program: &'a CompiledModule,
         store: &'a mut DataStore,
@@ -4413,6 +4479,7 @@ impl<'a> Expansion<'a> {
             virtual_adapters: None,
             instances: Instances::default(),
             previous_instances: None,
+            staged_instances: None,
             root_owner: None,
             root_theme: ThemeScope::default(),
             state_defaults: StateDefaults::New,

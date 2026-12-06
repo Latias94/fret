@@ -1,21 +1,27 @@
-use std::time::Duration;
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use fret_base::{
-    BandInsert, BaseRuntime, ControlId, ScrollAnchor, SegmentTree, SizeModel, TreeRow, TreeView,
-    TreeViewError, TreeViewSkin, UiSurfaceRuntime, VirtualAxis,
+    BandInsert, BaseRuntime, CONTROL_TAGS, ControlId, ScrollAnchor, SegmentTree, SizeModel,
+    TreeRow, TreeView, TreeViewError, TreeViewSkin, UiSurfaceRuntime, VirtualAxis,
 };
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
-    NodeKind, NodeStyle, PointerButton, PointerId, SeatId, UiAction, UiTree,
+    ChangeSource, EditMode, EditPhase, FrameDiagnosticRecord, FrameDiagnosticSink, FrameStage,
+    InputEvent, KeyCode, KeyStroke, NavDirection, NodeId, NodeKind, NodeStyle, PointerButton,
+    PointerId, SeatId, TreeId, UiAction, UiTree,
     behaviors::RowKey,
-    input::{DragKindId, DropZone, InputResponse},
-    layout::{LayoutPass, Length, ViewportMetrics},
+    input::{CueId, CueSpec, CueTrigger, DragKindId, DropTarget, DropZone, InputResponse},
+    layout::{LayoutPass, Length, Position, ViewportMetrics},
     paint::PaintCache,
     semantics::{SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole},
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, SurfaceEnvironment, UiValue,
+    ActionPermission, BlueprintDraft, DataStore, GpuSurfaceBounds, MountId, SandboxPolicy,
+    SurfaceEnvironment, UiValue,
     frame::{SurfaceFrame, SurfaceFrameInput},
     parse_blueprint,
     patch::{EnvironmentScope, MountOptions, MountedBlueprint},
@@ -781,7 +787,11 @@ fn declarative_skin_reloads_with_the_module_but_an_explicit_skin_stays_installed
     };
     let mut scene = Scene::from_source(&source(0.5, "drawers"));
     let key = row_key(0);
-    scene.set_rows([TreeRow::new(key.clone(), "Chicory")]);
+    let second = row_key(1);
+    scene.set_rows([
+        TreeRow::new(key.clone(), "Chicory"),
+        TreeRow::new(second.clone(), "Nettle"),
+    ]);
     let row_style = |scene: &Scene| {
         let node = scene.view().row_node(&key).unwrap();
         scene.tree.style(node).unwrap().opacity
@@ -799,9 +809,40 @@ fn declarative_skin_reloads_with_the_module_but_an_explicit_skin_stays_installed
     };
     assert_eq!(row_style(&scene), 0.5);
     let first = scene.view().slot_token(&key).unwrap();
+    let row = scene.view().row_node(&key).unwrap();
+    let semantics = scene.tree.semantics_id(row);
+    scene.layout();
+    assert!(scene.tree.set_focus_in(scene.mount.root(), scene.root));
+    assert!(scene.key(KeyCode::Function(2)).consumed);
+    let editor = scene.tree.focused().unwrap();
+    assert!(
+        scene
+            .dispatch(InputEvent::TextCommit("Draft".into()))
+            .consumed
+    );
     reload(&mut scene, source(0.25, "drawers"));
     assert_eq!(row_style(&scene), 0.25);
-    assert!(!scene.view().accepts_slot_token(first));
+    assert_eq!(scene.view().slot_token(&key), Some(first));
+    assert_eq!(scene.view().row_node(&key), Some(row));
+    assert_eq!(scene.tree.semantics_id(row), semantics);
+    assert_eq!(scene.tree.focused(), Some(editor));
+    assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "Draft");
+
+    reload(
+        &mut scene,
+        source(0.25, "drawers")
+            .replace("class: \"slip\"", "class: \"slip\";\n        opacity: 0.4"),
+    );
+    assert_eq!(row_style(&scene), 0.4);
+    assert_eq!(scene.view().slot_token(&key), Some(first));
+    assert_eq!(scene.tree.semantics_id(row), semantics);
+    assert_eq!(scene.tree.focused(), Some(editor));
+    assert_eq!(scene.tree.text_edit(editor).unwrap().draft(), "Draft");
+    let second_root = scene.view().row_mount(&second).unwrap().root();
+    let style = scene.tree.style(second_root).unwrap();
+    assert_eq!(style.position, Position::Absolute);
+    assert_eq!(style.inset.top, Length::Px(20.0));
+    assert!(scene.key(KeyCode::Escape).consumed);
 
     scene.install_skin(8, None);
     let explicit = scene.view().slot_token(&key).unwrap();
@@ -817,6 +858,234 @@ fn declarative_skin_reloads_with_the_module_but_an_explicit_skin_stays_installed
     reload(&mut scene, source(0.25, "replacement"));
     assert_eq!(row_style(&scene), 1.0);
     assert!(!scene.view().accepts_slot_token(explicit));
+}
+
+#[test]
+fn compatible_tree_skin_reload_admits_all_resident_slots_with_the_parent() {
+    #[derive(Default)]
+    struct Publications(Mutex<Vec<bool>>);
+
+    impl FrameDiagnosticSink for Publications {
+        fn on_stage_boundary(
+            &self,
+            _: TreeId,
+            _: u64,
+            _: FrameStage,
+            records: &[FrameDiagnosticRecord],
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(records.iter().filter_map(|record| match record {
+                    FrameDiagnosticRecord::PublicationBatch { committed, .. } => Some(*committed),
+                    _ => None,
+                }));
+        }
+    }
+
+    let source = SCENE
+        .replace(
+            "@fret(1)",
+            "@fret(1)\ntheme pooled { style (.slip) { opacity: 1.0 } }",
+        )
+        .replace(
+            "row-height: 20",
+            "row-height: 20; row-template: \"HerbariumSlip\"",
+        )
+        .replace(
+            "host_slot &drawers @part(content)",
+            "row_host &drawers @part(content) @theme(apply: \"pooled\")",
+        )
+        + row_template_body();
+    let candidate = source.replace("opacity: 1.0", "opacity: 1.0; isolate-layer: true");
+    let namespace = MountId("mod.tree".into());
+    let mut policy = SandboxPolicy::for_mount(namespace.clone());
+    policy.allow_action(namespace.qualify("inscribe"), ActionPermission::default());
+    policy.gpu_surface = Some(GpuSurfaceBounds {
+        attachment_extent: [200, 200],
+        max_scale: 1.0,
+        max_samples_per_pixel: NonZeroU32::MIN,
+    });
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut tags = CONTROL_TAGS.to_vec();
+    tags.push(fret_data::schema::TagSpec::new("row_host", &[]));
+    store
+        .set_gpu_device_limits(fret_data::GpuAdmissionLimits {
+            max_isolated_layers: 1,
+            ..policy.limits.gpu
+        })
+        .unwrap();
+    let mut mount = BlueprintDraft::new(parse_blueprint(&source).unwrap())
+        .mount_with_tags(
+            &mut tree,
+            &mut store,
+            "SeedLedger",
+            MountOptions {
+                namespace: Some(namespace),
+                track_changes: true,
+                ..Default::default()
+            },
+            &policy,
+            &tags,
+        )
+        .unwrap();
+    let mut runtime = BaseRuntime::default();
+    runtime.attach(&mut tree, &mut store, &mount).unwrap();
+    let root = tree.find_by_key(mount.root(), "ledger").unwrap();
+    let id = runtime.control(root).unwrap();
+    runtime
+        .set_tree_view_rows(
+            &mut tree,
+            &mut store,
+            id,
+            [TreeRow::new("oak", "Oak"), TreeRow::new("ash", "Ash")],
+        )
+        .unwrap();
+    tree.layout(LayoutPass::new(ViewportMetrics::new([184.0, 80.0])));
+    runtime
+        .refresh_tree_view(&mut tree, &mut store, id)
+        .unwrap();
+    let module = Arc::clone(mount.module());
+    let keys = ["oak".into(), "ash".into()];
+    let tokens = keys
+        .each_ref()
+        .map(|key| runtime.tree_view(id).unwrap().slot_token(key).unwrap());
+    let publications = Arc::new(Publications::default());
+    tree.set_diagnostic_sink(Some(publications.clone()));
+    let error = runtime
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(&candidate).unwrap(),
+        )
+        .unwrap_err();
+    assert!(
+        error.message.contains("IsolatedLayers demand of 2"),
+        "{error}"
+    );
+    assert!(Arc::ptr_eq(mount.module(), &module));
+    let view = runtime.tree_view(id).unwrap();
+    assert_eq!(
+        keys.each_ref().map(|key| view.slot_token(key)),
+        tokens.map(Some)
+    );
+    for key in &keys {
+        let row = view.row_mount(key).unwrap();
+        assert!(Arc::ptr_eq(row.module(), &module));
+        assert_eq!(row.gpu_admission_budget().isolated_layers, 0);
+    }
+    tree.flush_diagnostics(1, FrameStage::Publication);
+    assert_eq!(*publications.0.lock().unwrap(), [false]);
+
+    store.set_gpu_device_limits(policy.limits.gpu).unwrap();
+    runtime
+        .reload(
+            &mut tree,
+            &mut store,
+            &mut mount,
+            parse_blueprint(&candidate).unwrap(),
+        )
+        .unwrap();
+    let view = runtime.tree_view(id).unwrap();
+    for (key, token) in keys.each_ref().into_iter().zip(tokens) {
+        assert_eq!(view.slot_token(key), Some(token));
+        let row = view.row_mount(key).unwrap();
+        assert!(Arc::ptr_eq(row.module(), mount.module()));
+        assert_eq!(row.gpu_admission_budget().isolated_layers, 1);
+    }
+    tree.flush_diagnostics(2, FrameStage::Publication);
+    assert_eq!(*publications.0.lock().unwrap(), [false, true]);
+}
+
+#[test]
+fn incompatible_tree_skin_reload_validates_new_slots_before_replacing_the_old_pool() {
+    let source = SCENE.replace(
+        "row-height: 20",
+        "row-height: 20; row-template: \"HerbariumSlip\"",
+    ) + row_template_body();
+    let mut scene = Scene::from_source(&source);
+    let key = row_key(0);
+    scene.set_rows([TreeRow::new(key.clone(), "Chicory")]);
+    scene.layout();
+    let slot = scene.view().slot_token(&key).unwrap();
+    let row = scene.view().row_node(&key).unwrap();
+    let semantic = scene.tree.semantics_id(row);
+    let admitted = Arc::clone(scene.mount.module());
+    let reload = |scene: &mut Scene, source: &str| {
+        scene.runtime.reload(
+            &mut scene.tree,
+            &mut scene.store,
+            &mut scene.mount,
+            parse_blueprint(source).unwrap(),
+        )
+    };
+    let retagged = source.replace("HerbariumSlip", "ReplacementSlip");
+    let invalid = retagged.replace("@part(item)", "@part(unused)");
+    let error = reload(&mut scene, &invalid).unwrap_err();
+    assert!(error.message.contains("`item`"), "{error}");
+    assert!(Arc::ptr_eq(scene.mount.module(), &admitted));
+    assert_eq!(scene.view().slot_token(&key), Some(slot));
+    assert_eq!(scene.tree.semantics_id(row), semantic);
+    assert!(scene.store.publication_stage().is_none());
+
+    reload(&mut scene, &retagged).unwrap();
+    assert!(scene.tree.kind(row).is_none());
+    assert!(!scene.view().accepts_slot_token(slot));
+    assert!(scene.view().row_node(&key).is_some());
+    let mounted_row = scene.view().row_mount(&key).unwrap();
+    assert!(Arc::ptr_eq(mounted_row.module(), scene.mount.module()));
+}
+
+#[test]
+fn a_failed_row_skin_admission_rolls_back_the_authored_source_write() {
+    let source = SCENE
+        .replace(
+            "template SeedLedger {",
+            r#"template SeedLedger {
+            state skin: String = "HerbariumSlip"
+            button { key: "replace"; on click => { set skin = "BrokenSlip"; } }
+        "#,
+        )
+        .replace("row-height: 20", "row-height: 20; row-template: skin")
+        + row_template_body()
+        + &row_template_body()
+            .replace("HerbariumSlip", "BrokenSlip")
+            .replace("@part(item)", "@part(other)");
+    let mut scene = Scene::from_source(&source);
+    let key = row_key(0);
+    scene.set_rows([TreeRow::new(key.clone(), "Chicory")]);
+    let row = scene.view().row_node(&key).unwrap();
+    let token = scene.view().slot_token(&key).unwrap();
+    let trigger = scene
+        .tree
+        .find_by_key(scene.mount.root(), "replace")
+        .unwrap();
+    let revision = scene.store.value_revision();
+    assert!(
+        scene
+            .tree
+            .trigger(trigger, &fret_core::EventKind::Click, ChangeSource::Mouse)
+    );
+    let error = UiSurfaceRuntime::new(
+        SurfaceFrame {
+            tree: &mut scene.tree,
+            store: &mut scene.store,
+            text: &mut TextLayoutCache::new(),
+            paint_cache: &mut PaintCache::default(),
+            draw_list: &mut DrawList::default(),
+        },
+        &mut scene.runtime,
+    )
+    .publish([&mut scene.mount], |_, _, _, _| {
+        panic!("unadmitted mount delta")
+    })
+    .unwrap_err();
+    assert!(error.message.contains("`item`"), "{error}");
+    assert_eq!(scene.store.value_revision(), revision);
+    assert_eq!(scene.view().row_node(&key), Some(row));
+    assert_eq!(scene.view().slot_token(&key), Some(token));
 }
 
 fn child(key: &str, label: &str, parent: &str) -> TreeRow {
@@ -1048,6 +1317,188 @@ fn offscreen_tree_focus_reveals_the_key_before_projecting_it() {
             .active_descendant,
         Some(row)
     );
+}
+
+#[test]
+fn a_settled_disabled_row_releases_the_next_seats_reveal() {
+    let mut scene = Scene::new();
+    scene.set_rows((0..20).map(|index| TreeRow::new(row_key(index), "Specimen")));
+    scene.install_skin(5, None);
+    let surface = scene.mount.root();
+    let first = row_key(8);
+    let second = row_key(16);
+    let other = SeatId(7);
+    assert!(scene.runtime.focus_tree_item(
+        &mut scene.tree,
+        surface,
+        scene.id,
+        &first,
+        SeatId::PRIMARY,
+    ));
+    assert!(
+        scene
+            .runtime
+            .focus_tree_item(&mut scene.tree, surface, scene.id, &second, other)
+    );
+    scene.refresh();
+    let row = scene.view().row_node(&first).unwrap();
+    scene
+        .tree
+        .set_pseudo_state(row, fret_core::PseudoState::DISABLED, true);
+    scene.layout();
+    scene.refresh();
+    assert_eq!(scene.view().pending_focus_key(SeatId::PRIMARY), None);
+    assert_eq!(scene.view().pending_focus_key(other), Some(&second));
+    for _ in 0..2 {
+        scene.refresh();
+        scene.layout();
+    }
+    scene.refresh();
+    assert!(scene.view().row_node(&second).is_some());
+    assert_eq!(scene.view().pending_focus_key(other), None);
+    assert_eq!(scene.tree.focused_for_seat(other), Some(scene.root));
+}
+
+#[test]
+fn successive_tree_reveals_keep_the_original_unselected_range_anchor() {
+    let source = SCENE.replace(
+        "row-height: 20",
+        "row-height: 20; selection-mode: \"multiple\"",
+    );
+    let mut scene = Scene::from_source(&source);
+    scene.set_rows((0..12).map(|index| TreeRow::new(row_key(index), "Specimen")));
+    scene.install_skin(4, None);
+    let seat = SeatId::PRIMARY;
+    assert!(scene.runtime.focus_tree_item(
+        &mut scene.tree,
+        scene.mount.root(),
+        scene.id,
+        &row_key(3),
+        seat,
+    ));
+    scene.refresh();
+    assert_eq!(scene.view().pending_focus_key(seat), None);
+
+    for index in 4..6 {
+        assert!(
+            scene
+                .dispatch(InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(
+                        KeyCode::Arrow(NavDirection::Down),
+                        fret_core::Modifiers {
+                            shift: true,
+                            ..Default::default()
+                        },
+                    ),
+                    repeat: false,
+                })
+                .consumed
+        );
+        assert_eq!(scene.view().pending_focus_key(seat), Some(&row_key(index)));
+        assert_eq!(
+            scene
+                .runtime
+                .state(scene.id)
+                .unwrap()
+                .accepted_value()
+                .as_list(),
+            Some([].as_slice()),
+        );
+    }
+
+    scene.layout();
+    scene.refresh();
+    assert_eq!(scene.view().pending_focus_key(seat), None);
+    assert_eq!(
+        scene
+            .runtime
+            .state(scene.id)
+            .unwrap()
+            .accepted_value()
+            .as_list(),
+        Some(
+            [row_key(3), row_key(4), row_key(5)]
+                .map(|key| UiValue::from(key.as_str()))
+                .as_slice()
+        ),
+    );
+}
+
+#[test]
+fn reveal_reserves_the_measured_sticky_parent_height() {
+    let mut scene = Scene::new();
+    let mut parent = TreeRow::new("parent", "Parent");
+    parent.expanded = true;
+    scene.set_rows(
+        std::iter::once(parent)
+            .chain((0..12).map(|index| child(row_key(index).as_str(), "Child", "parent"))),
+    );
+    scene.install_skin(8, None);
+    assert!(
+        scene
+            .runtime
+            .set_tree_row_height(
+                &mut scene.tree,
+                &mut scene.store,
+                scene.id,
+                "parent",
+                Some(35.0),
+            )
+            .unwrap()
+    );
+    scene.layout();
+    scene.scroll_row(6);
+    assert_eq!(scene.view().sticky_parent().unwrap().key.as_str(), "parent");
+    assert!(scene.runtime.focus_tree_item(
+        &mut scene.tree,
+        scene.mount.root(),
+        scene.id,
+        &row_key(4),
+        SeatId::PRIMARY,
+    ));
+    assert_eq!(scene.tree.scroll_offset(scene.viewport)[1], 80.0);
+}
+
+#[test]
+fn rename_keeps_its_begin_name_and_rejects_a_changed_model_version() {
+    for edited in [false, true] {
+        let mut scene = Scene::new();
+        let key = "moss".into();
+        scene.set_rows([TreeRow::new("moss", "Moss")]);
+        scene.install_skin(5, None);
+        let token = scene.view().slot_token(&key).unwrap();
+        let label = scene.view().row_path(&key, "label").unwrap();
+        assert!(scene.tree.set_focus_in(scene.mount.root(), scene.root));
+        assert!(scene.key(KeyCode::Function(2)).consumed);
+        let editor = scene.tree.focused().unwrap();
+        if edited {
+            assert!(
+                scene
+                    .dispatch(InputEvent::TextCommit("My draft".into()))
+                    .consumed
+            );
+        }
+        scene.set_rows([TreeRow::new("moss", "Host name")]);
+        assert_eq!(scene.view().slot_token(&key), Some(token));
+        assert_eq!(
+            scene.store.get(label).and_then(UiValue::as_str),
+            Some("Host name")
+        );
+        let mount = scene.view().row_mount(&key).unwrap();
+        let species = scene.tree.find_by_key(mount.root(), "species").unwrap();
+        assert!(
+            matches!(scene.tree.kind(species), Some(fret_core::NodeKind::Text(text)) if text == "Host name")
+        );
+        assert_eq!(
+            scene.tree.text_edit(editor).unwrap().draft(),
+            if edited { "My draft" } else { "Moss" }
+        );
+        if edited {
+            scene.set_rows([TreeRow::new("moss", "Moss")]);
+        }
+        assert!(scene.key(KeyCode::Enter).consumed);
+        assert!(scene.store.drain_actions(&mut scene.tree).is_empty());
+    }
 }
 
 #[test]
@@ -1623,6 +2074,111 @@ fn drop_zones_reject_cycles_and_expand_after_a_caller_clocked_dwell() {
     assert!(
         matches!(actions.as_slice(), [UiAction::DragCancel { source: node, .. }] if *node == source)
     );
+}
+
+#[test]
+fn tree_drop_veto_precedes_core_authored_events_and_cues() {
+    for disabled_member in [false, true] {
+        let source = SCENE.replace(
+            "row-height: 20",
+            "row-height: 20; selection-mode: \"multiple\"; value <=> selection",
+        );
+        let mut scene = Scene::from_source(&source);
+        let mut branch = TreeRow::new("branch", "Branch");
+        branch.expanded = true;
+        scene.set_rows([
+            branch,
+            child("nested", "Nested", "branch"),
+            TreeRow::new("peer", "Peer"),
+            TreeRow::new("target", "Target"),
+        ]);
+        let row_source = ROW_TEMPLATE
+            .replace("@fret(1)", "@fret(1)\naction row_dropped()")
+            .replace(
+                "class: \"slip\"",
+                "class: \"slip\"; on drop => emit row_dropped()",
+            );
+        let module = parse_blueprint(&row_source).unwrap().compile(&[]).unwrap();
+        let kind = DragKindId(7);
+        scene
+            .runtime
+            .set_tree_view_skin(
+                &mut scene.tree,
+                &mut scene.store,
+                &scene.mount,
+                scene.id,
+                TreeViewSkin::new(module, "HerbariumSlip", 5).with_drag_kind(kind),
+            )
+            .unwrap();
+        scene.layout();
+        scene.refresh();
+        bind_selection(&mut scene, &["branch", "peer"]);
+        let branch = scene.view().row_node("branch").unwrap();
+        let peer = scene.view().row_node("peer").unwrap();
+        let target = scene.view().row_node("target").unwrap();
+        let destination = if disabled_member {
+            target
+        } else {
+            scene.view().row_node("nested").unwrap()
+        };
+        let center = |node| {
+            let rect = scene.tree.bounds(node).unwrap();
+            [rect.x + 110.0, rect.y + rect.height / 2.0]
+        };
+        let (start, hover, release) = (center(peer), center(target), center(destination));
+        let id = PointerId::Mouse;
+        let button = PointerButton::Primary;
+        scene.dispatch(InputEvent::PointerDown {
+            id,
+            button,
+            point: start,
+        });
+        scene.dispatch(InputEvent::PointerMove {
+            id,
+            point: hover,
+            delta: [0.0, 20.0],
+        });
+        assert_eq!(scene.tree.drag_over(), Some((target, DropZone::Inside)));
+        assert_eq!(
+            scene.tree.drag_session().unwrap().payload().handles.len(),
+            2
+        );
+        if disabled_member {
+            scene
+                .tree
+                .set_pseudo_state(branch, fret_core::PseudoState::DISABLED, true);
+        } else {
+            // Another transfer or the host can also register this physical target.
+            scene
+                .tree
+                .set_drop_target(destination, Some(DropTarget::new(kind)));
+        }
+        scene.tree.set_cue_capacity(4);
+        scene.tree.set_cue(
+            destination,
+            CueTrigger::Drop,
+            Some(CueSpec {
+                cue: CueId("drop".into()),
+                haptic: Default::default(),
+                param: None,
+            }),
+        );
+        let _ = scene.tree.dispatch(
+            scene.mount.root(),
+            InputEvent::PointerUp {
+                id,
+                button,
+                point: release,
+            },
+            Default::default(),
+        );
+        assert!(scene.tree.drain_cues().next().is_none());
+        let actions = scene.store.drain_actions(&mut scene.tree);
+        assert!(
+            matches!(actions.as_slice(), [UiAction::DragCancel { source, .. }] if *source == peer),
+            "{actions:?}"
+        );
+    }
 }
 
 #[test]

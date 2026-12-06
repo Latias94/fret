@@ -136,13 +136,14 @@ pub(crate) struct EdgeScrollOwner {
 enum AxisOwner {
     Session(ScrollOwner),
     Edge(EdgeScrollOwner),
+    Controller(NodeId),
 }
 
 impl AxisOwner {
     fn session(self) -> Option<ScrollOwner> {
         match self {
             Self::Session(owner) => Some(owner),
-            Self::Edge(_) => None,
+            Self::Edge(_) | Self::Controller(_) => None,
         }
     }
 
@@ -150,6 +151,7 @@ impl AxisOwner {
         match self {
             Self::Session(owner) => owner.root,
             Self::Edge(owner) => owner.root,
+            Self::Controller(root) => root,
         }
     }
 }
@@ -565,6 +567,49 @@ impl UiTree {
             return false;
         }
         self.stop_scroll_motion(id) | self.write_scroll(id, offset, self.scroll_limit(id))
+    }
+
+    /// Claims one scroll axis for a controller on this surface, preempting its previous writer.
+    pub fn acquire_scroll_write_lease(
+        &mut self,
+        surface: NodeId,
+        node: NodeId,
+        axis: u8,
+    ) -> Option<ScrollWriteLease> {
+        let index = usize::from(axis);
+        if *self.scroll_limit(node).get(index)? == 0.0
+            || !self.can_interact_in(surface, node, Interaction::Pointer)
+        {
+            return None;
+        }
+        self.scroll_motion.generation = self.scroll_motion.generation.wrapping_add(1);
+        let lease = self.new_scroll_lease(node, index, self.scroll_motion.generation)?;
+        self.stop_scroll_axes(node, axis_vector(index, 1.0).map(|value| value != 0.0));
+        self.scroll_motion.tracks.entry(node).or_default().axes[index] = AxisMotion {
+            lease: Some(lease),
+            owner: Some(AxisOwner::Controller(surface)),
+            held: true,
+            ..Default::default()
+        };
+        Some(lease)
+    }
+
+    /// Writes the leased axis if this lease still owns it. Other axes retain their motion.
+    pub fn write_leased_scroll(&mut self, lease: ScrollWriteLease, value: f32) -> bool {
+        if self.scroll_write_lease(lease.node, lease.axis) != Some(lease) || !value.is_finite() {
+            return false;
+        }
+        let mut offset = self.scroll_offset(lease.node);
+        offset[usize::from(lease.axis)] = value;
+        self.write_scroll(lease.node, offset, self.scroll_limit(lease.node));
+        true
+    }
+
+    /// Releases this writer if it still owns the axis.
+    pub fn release_scroll_write_lease(&mut self, lease: ScrollWriteLease) {
+        if self.scroll_write_lease(lease.node, lease.axis) == Some(lease) {
+            self.stop_scroll_axes(lease.node, [lease.axis == 0, lease.axis == 1]);
+        }
     }
 
     /// Reveals a node through its enclosing scroll views on this surface.

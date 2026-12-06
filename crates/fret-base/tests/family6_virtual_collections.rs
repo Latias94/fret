@@ -127,7 +127,6 @@ fn two_phase_focus_rejects_ownership_and_presentation_gaps() {
         } else {
             for node in [other, owner] {
                 assert!(tree.set_focus_for_seat(surface, seat, node));
-                focus.note_focus_ownership_changed(seat);
             }
         }
         assert_eq!(tree.focused_for_seat(seat), Some(owner));

@@ -9,11 +9,11 @@ use fret_core::{
 use fret_data::{
     BlueprintError, DataStore,
     frame::{PublishedBatch, SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult},
-    patch::{MountDelta, MountedBlueprint},
+    patch::{InstanceId, MountDelta, MountedBlueprint},
 };
 use smallvec::SmallVec;
 
-use crate::BaseRuntime;
+use crate::{BaseRuntime, runtime::value_outputs::BasePublication};
 
 /// Runs a hostless retained surface frame with Base controls.
 #[derive(Debug)]
@@ -23,6 +23,8 @@ pub struct UiSurfaceRuntime<'a> {
     advanced: bool,
     metrics: Option<SurfaceFrameInput>,
     clock: Option<FrameClockSample>,
+    publish_on_flush: bool,
+    published: Option<PublishedBatch>,
 }
 
 impl<'a> UiSurfaceRuntime<'a> {
@@ -33,6 +35,8 @@ impl<'a> UiSurfaceRuntime<'a> {
             advanced: false,
             metrics: None,
             clock: None,
+            publish_on_flush: false,
+            published: None,
         }
     }
 
@@ -50,15 +54,23 @@ impl<'a> UiSurfaceRuntime<'a> {
     /// Advances the control clock once for this frame. Call before `flush` when
     /// driving a split frame so timed writes are visible to mounted bindings.
     pub fn advance(&mut self, dt: Duration) {
-        if !self.advanced {
-            if let Some(clock) = self.clock {
-                self.controls
-                    .advance_for_frame(self.frame.tree, self.frame.store, clock);
-            } else {
-                advance_base(self.controls, self.frame.tree, self.frame.store, dt);
-            }
-            self.advanced = true;
+        if self.advanced {
+            return;
         }
+        if let Some(clock) = self.clock {
+            self.controls
+                .advance_for_frame(self.frame.tree, self.frame.store, clock);
+        } else if self
+            .metrics
+            .and_then(SurfaceFrameInput::frame_epoch)
+            .is_none_or(|epoch| {
+                self.controls
+                    .accept_frame_epoch(self.frame.tree.id(), epoch)
+            })
+        {
+            advance_base(self.controls, self.frame.tree, self.frame.store, dt);
+        }
+        self.advanced = true;
     }
 
     pub fn step<'mount>(
@@ -113,6 +125,7 @@ impl<'a> UiSurfaceRuntime<'a> {
         overlay: Option<&mut dyn PaintOverlay>,
     ) -> Result<SurfaceFrameResult, BlueprintError> {
         self.set_frame_metrics(input);
+        self.advance(elapsed(input));
         flush(&mut self)?;
         Ok(self.finish_with_context(
             input,
@@ -158,12 +171,7 @@ impl<'a> UiSurfaceRuntime<'a> {
         &mut self,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
     ) -> Result<(), BlueprintError> {
-        self.flush_mounts(
-            mounts,
-            None::<fn(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta)>,
-            false,
-        )
-        .map(|_| ())
+        self.flush_with_mount_deltas(mounts, |_, _, _, _| {})
     }
 
     /// Broadcasts tracked, nonempty mount changes to an external controller before layout.
@@ -173,7 +181,47 @@ impl<'a> UiSurfaceRuntime<'a> {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<(), BlueprintError> {
-        self.flush_mounts(mounts, Some(receive), false).map(|_| ())
+        self.flush_tracking_publication(mounts, receive, None)
+    }
+
+    /// Joins a mount owned by an independently dispatched controller to this publication.
+    #[doc(hidden)]
+    pub fn flush_with_controller_mount<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        (mount, controls): (&'mount mut MountedBlueprint, &mut BaseRuntime),
+    ) -> Result<(), BlueprintError> {
+        let instance = mount.root_instance();
+        self.flush_tracking_publication(
+            mounts.into_iter().chain(Some(mount)),
+            |_, _, _, _| {},
+            Some((instance, controls)),
+        )
+    }
+
+    fn flush_tracking_publication<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
+        additional: Option<(InstanceId, &mut BaseRuntime)>,
+    ) -> Result<(), BlueprintError> {
+        let batch = self.flush_mounts(mounts, receive, self.publish_on_flush, additional)?;
+        if self.publish_on_flush {
+            let mut batch = batch;
+            if let Some(previous) = self.published.take() {
+                let mut actions = previous.actions;
+                actions.append(&mut batch.actions);
+                batch.actions = actions;
+                let mut confirmations = previous.confirmations;
+                confirmations.append(&mut batch.confirmations);
+                batch.confirmations = confirmations;
+                let mut settlements = previous.settlements;
+                settlements.append(&mut batch.settlements);
+                batch.settlements = settlements;
+            }
+            self.published = Some(batch);
+        }
+        Ok(())
     }
 
     /// Publishes pending authored edits and returns their host effects after commit.
@@ -182,7 +230,34 @@ impl<'a> UiSurfaceRuntime<'a> {
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<PublishedBatch, BlueprintError> {
-        self.flush_mounts(mounts, Some(receive), true)
+        self.flush_mounts(mounts, receive, true, None)
+    }
+
+    /// Publishes actions with a mount and its independently dispatched controller.
+    #[doc(hidden)]
+    pub fn publish_with_controller_mount<'mount>(
+        &mut self,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        (mount, controls): (&'mount mut MountedBlueprint, &mut BaseRuntime),
+    ) -> Result<PublishedBatch, BlueprintError> {
+        let instance = mount.root_instance();
+        self.flush_mounts(
+            mounts.into_iter().chain(Some(mount)),
+            |_, _, _, _| {},
+            true,
+            Some((instance, controls)),
+        )
+    }
+
+    /// Captures publication effects through a host's existing mount flush hook.
+    #[doc(hidden)]
+    pub fn capture_publication(&mut self) {
+        self.publish_on_flush = true;
+    }
+
+    #[doc(hidden)]
+    pub fn take_publication(&mut self) -> Option<PublishedBatch> {
+        self.published.take()
     }
 
     /// Refreshes bindings, virtual rows, and hit geometry before dispatching input.
@@ -208,117 +283,64 @@ impl<'a> UiSurfaceRuntime<'a> {
     pub fn layout_for_input(
         &mut self,
         input: SurfaceFrameInput,
-        layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
+        mut layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
     ) {
         self.refresh_input_state();
-        solve_control_layout(
-            self.controls,
-            self.frame.tree,
-            self.frame.text,
-            input,
-            layout,
-        );
+        let mut layout = |input, tree: &mut UiTree, text: &mut TextLayoutCache| {
+            solve_control_layout(self.controls, tree, text, input, &mut layout);
+        };
+        layout(input, self.frame.tree, self.frame.text);
+        self.frame.settle_container_metrics(input, layout);
         self.frame.tree.reconcile_active_pointer_hover();
     }
 
     fn flush_mounts<'mount>(
         &mut self,
         mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
-        mut receive: Option<impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta)>,
+        mut receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
         publish_actions: bool,
+        additional: Option<(InstanceId, &mut BaseRuntime)>,
     ) -> Result<PublishedBatch, BlueprintError> {
+        self.controls
+            .check_owner(self.frame.tree, self.frame.store)?;
+        if let Some((_, controls)) = &additional {
+            controls.check_owner(self.frame.tree, self.frame.store)?;
+        }
+        if self.clock.is_some() {
+            self.advance(Duration::ZERO);
+        }
         let SurfaceFrame {
             tree, store, text, ..
         } = &mut self.frame;
-        self.controls.check_owner(tree, store)?;
         let mut mounts: SmallVec<[_; 4]> = mounts.into_iter().collect();
-        for mount in &mut mounts {
-            if mount.tree_id() == tree.id() {
-                self.controls.sync_mount_controls(mount, store);
-            }
-        }
-        let batch = store.publish_surface_frame(
+        let mut publication = BasePublication::new(self.controls).with_additional(additional);
+        let batch = store.publish_mounts_with(
             tree,
             mounts.iter_mut().map(|mount| &mut **mount),
             self.metrics,
             publish_actions,
+            &mut publication,
         );
-        let batch = match batch {
-            Ok(batch) => batch,
-            Err(error) => {
-                if let Some(clock) = self.clock {
-                    tree.flush_diagnostics(clock.frame_epoch, FrameStage::Publication);
-                }
-                return Err(error);
-            }
-        };
-        self.metrics = None;
-
-        let mut deltas = SmallVec::<[(usize, MountDelta); 4]>::new();
-        for (index, mount) in mounts.iter().enumerate() {
-            let delta = mount.take_delta(store);
-            self.controls
-                .sync_closing_controls(tree, store, mount, &delta.props_changed);
-            self.controls.reconcile(tree, store, mount, &delta);
-            if receive.is_some() && delta != MountDelta::default() {
-                deltas.push((index, delta));
-            }
-        }
-        self.controls.retire_stale_edits(tree);
-        self.controls.settle_logical_focus(tree);
-
-        loop {
-            let mut synced_outputs = false;
-            for mount in &mut mounts {
-                if mount.tree_id() == tree.id() {
-                    synced_outputs |= self.controls.sync_mount_controls(mount, store);
-                }
-            }
-            if !synced_outputs && !tree.has_dirty_visuals() {
-                break;
-            }
-            store.publish_surface_frame(
-                tree,
-                mounts.iter_mut().map(|mount| &mut **mount),
-                None,
-                false,
-            )?;
-            let mut reconciled = false;
-            for (index, mount) in mounts.iter().enumerate() {
-                let delta = mount.take_delta(store);
-                if delta != MountDelta::default() {
-                    self.controls
-                        .sync_closing_controls(tree, store, mount, &delta.props_changed);
-                    self.controls.reconcile(tree, store, mount, &delta);
-                    if receive.is_some() {
-                        deltas.push((index, delta));
-                    }
-                    reconciled = true;
-                }
-            }
-            if reconciled {
-                self.controls.retire_stale_edits(tree);
-                self.controls.settle_logical_focus(tree);
-            }
-            if !synced_outputs && !reconciled {
-                break;
-            }
-        }
         if let Some(clock) = self.clock {
             tree.flush_diagnostics(clock.frame_epoch, FrameStage::Publication);
         }
-        if let Some(receive) = &mut receive {
-            for (index, delta) in deltas {
-                receive(tree, store, mounts[index], &delta);
+        let batch = batch?;
+        self.metrics = None;
+        for (instance, delta) in publication.into_deltas() {
+            if let Some(mount) = mounts
+                .iter()
+                .find(|mount| mount.root_instance() == instance)
+            {
+                receive(tree, store, mount, &delta);
             }
         }
         text.prune_removed(tree);
         Ok(batch)
     }
 
-    /// Advances time and presents a frame after the caller has flushed its mounts.
-    /// A follow-up controller layout uses the default measurement. Use
-    /// [`Self::finish_with_context`] when both passes need custom measurement.
+    /// Presents a frame after the caller has advanced and flushed its mounts.
+    /// Supply a clock or call [`Self::advance`] before flushing in a split frame.
+    /// Use [`Self::finish_with_context`] to reuse custom measurement on layout corrections.
     pub fn finish<'overlay>(
         self,
         input: SurfaceFrameInput,
@@ -349,69 +371,49 @@ impl<'a> UiSurfaceRuntime<'a> {
     pub fn finish_with_context<'overlay, T>(
         mut self,
         mut input: SurfaceFrameInput,
-        mut context: T,
+        context: T,
         mut layout: impl FnMut(&mut T, SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
         overlay: impl FnOnce(T) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
-        let previous_epoch = self.frame.tree.animation_frame_epoch();
         if let Some(clock) = self.clock {
             input = input.with_frame_epoch(clock.frame_epoch);
             input.delta_seconds = clock.dt_seconds;
         }
-        if self.clock.is_some() || previous_epoch.is_none() {
-            // Unkeyed frames keep the existing ordering of controller timers and layout.
-            // With no prior tree epoch, a first keyed frame can also advance here.
-            self.advance(elapsed(input));
-        }
         self.refresh_input_state();
-        let ticks = self.frame.tree.animation_tick_count();
-        let frame = SurfaceFrame {
+        let clock = self.clock;
+        let controls = self.controls;
+        let mut result = SurfaceFrame {
             tree: self.frame.tree,
             store: self.frame.store,
             text: self.frame.text,
             paint_cache: self.frame.paint_cache,
             draw_list: self.frame.draw_list,
-        };
-        let mut result = frame.finish(input, |input, tree, text| {
-            solve_control_layout(self.controls, tree, text, input, |input, tree, text| {
-                layout(&mut context, input, tree, text);
-            });
-            if self.controls.tree_view_layout_changed(tree) {
-                tree.request_anim_frame(input.root);
-            }
-            if let Some(clock) = self.clock
-                && tree.diagnostic_sink().is_some()
-            {
-                tree.record_surface_wake(input.root, clock.monotonic_ns);
-                tree.flush_diagnostics(clock.frame_epoch, FrameStage::LayoutAndMotion);
-            }
-            overlay(context)
-        });
-        if self.frame.tree.animation_tick_count() != ticks {
-            // A SurfaceFrameInput can share an epoch without supplying a full clock sample.
-            let epoch = self.frame.tree.animation_frame_epoch();
-            let admitted = epoch
-                .filter(|_| epoch != previous_epoch)
-                .is_none_or(|epoch| {
-                    self.controls
-                        .accept_frame_epoch(self.frame.tree.id(), epoch)
-                });
-            if admitted && !self.advanced {
-                advance_base(
-                    self.controls,
-                    self.frame.tree,
-                    self.frame.store,
-                    elapsed(input),
-                );
-                result.motion_busy |= self.frame.tree.has_dirty_surface_visuals(input.root);
-            }
         }
+        .finish_with_context(
+            input,
+            context,
+            |context, input, tree, text| {
+                solve_control_layout(controls, tree, text, input, |input, tree, text| {
+                    layout(context, input, tree, text);
+                });
+                if controls.tree_view_layout_changed(tree) {
+                    tree.request_anim_frame(input.root);
+                }
+                if let Some(clock) = clock
+                    && tree.diagnostic_sink().is_some()
+                {
+                    tree.record_surface_wake(input.root, clock.monotonic_ns);
+                    tree.flush_diagnostics(clock.frame_epoch, FrameStage::LayoutAndMotion);
+                }
+            },
+            overlay,
+        );
         if let Some(clock) = self.clock {
             self.frame
                 .tree
                 .flush_diagnostics(clock.frame_epoch, FrameStage::ProjectionAndPresent);
         }
-        result.motion_busy |= self.controls.has_timed_controls();
+        result.motion_busy |= controls.needs_timed_frame(self.frame.tree, input.root);
         result
     }
 }

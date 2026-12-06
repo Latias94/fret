@@ -588,7 +588,7 @@ impl Harness {
                     tree,
                     store,
                     &self.mount,
-                    action,
+                    &action.action,
                     &mut ReflectedSink(&mut self.entries),
                 );
                 if result == InspectorAction::Forward {
@@ -980,14 +980,7 @@ fn mixed_channel_scrub_preserves_offsets_and_absolute_entry_replaces_them() {
         }
         let mut delta = None;
         for event in inputs {
-            base.dispatch(
-                &mut tree,
-                &mut store,
-                surface,
-                event.clone(),
-                Default::default(),
-            );
-            parts.queue_number_edits(&mut tree, &mut store, &mount, &base, &event);
+            base.dispatch(&mut tree, &mut store, surface, event, Default::default());
             for request in store
                 .publish_frame(&mut tree, [&mut mount])
                 .unwrap()

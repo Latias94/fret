@@ -78,6 +78,28 @@ impl GestureCollector<'_> {
         self.tree
             .register_gesture_candidate(self.gesture, candidate)
     }
+
+    /// Registers a hold with the control's own maximum surface excursion.
+    pub fn register_hold(
+        &mut self,
+        owner: OwnerStamp,
+        depth: usize,
+        min_duration_ms: u64,
+        max_excursion: f32,
+    ) -> Result<ArenaCandidateId, GestureAdmissionError> {
+        let candidate = self.register(GestureRegistration {
+            owner,
+            spec: GestureSpec::Hold { min_duration_ms },
+            depth,
+            immediate: false,
+            strict_tap: false,
+        })?;
+        self.tree
+            .input
+            .arena
+            .set_hold_slop(self.gesture, candidate, max_excursion.max(0.0));
+        Ok(candidate)
+    }
 }
 
 impl UiTree {
@@ -674,7 +696,7 @@ impl UiTree {
                         {
                             self.set_capture_for(sequence.key.device, pointer, None);
                         } else {
-                            let _ = self.release_pointer_capture_for(
+                            let _ = self.release_pointer_capture_for_device(
                                 sequence.key.device,
                                 pointer,
                                 capture.spec.target,

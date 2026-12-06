@@ -56,7 +56,9 @@ use fret_core::{
     InputResponse, NodeId, NodeKind, PointerId, SeatId, ShortcutPlatform, SurfaceOrigin,
     SurfaceWakeDemand, UiAction, UiCue, UiTree, WakeDemand,
 };
-use fret_data::frame::{PublishedBatch, SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult};
+use fret_data::frame::{
+    PublishedAction, PublishedBatch, SurfaceFrame, SurfaceFrameInput, SurfaceFrameResult,
+};
 use fret_data::patch::{MountDelta, MountedBlueprint};
 use fret_data::{BlueprintError, DataStore};
 use fret_render::{Color, DrawList, UiSurface};
@@ -187,6 +189,7 @@ records! {
         inspector: HostInspector,
         active_touches: Vec<PointerId>,
         shortcut_epoch: Instant,
+        published_actions: Vec<PublishedAction>,
     }
 }
 
@@ -206,6 +209,7 @@ impl HostedSurface {
                 inspector: HostInspector::default(),
                 active_touches: Vec::new(),
                 shortcut_epoch: Instant::now(),
+                published_actions: Vec::new(),
             }
         };
         /// Routes a native request through the published tree, host, and built-in controls.
@@ -327,6 +331,47 @@ impl HostedSurface {
         self.tree.surface_origin(self.root)
     }
 
+    /// Metadata from the current native action batch, available during `on_actions`.
+    pub fn published_action(&self, action: &UiAction) -> Option<&PublishedAction> {
+        self.published_actions
+            .iter()
+            .find(|item| item.action == *action)
+    }
+
+    /// The current native batch, available during `HostApp::on_actions`.
+    pub fn published_actions(&self) -> &[PublishedAction] {
+        &self.published_actions
+    }
+
+    /// Claims the remaining actions from the current native publication during `on_actions`.
+    /// Actions queued by the callback remain pending for the next publication.
+    pub fn take_published_actions(&mut self) -> Vec<PublishedAction> {
+        std::mem::take(&mut self.published_actions)
+    }
+
+    fn sample_control_clock(&mut self, now: Instant) {
+        let nanos = self.control_clock_ns(now);
+        self.controls.sample_timer_time(&self.tree, nanos);
+    }
+
+    fn control_clock_ns(&self, now: Instant) -> u64 {
+        let nanos = now
+            .saturating_duration_since(self.shortcut_epoch)
+            .as_nanos();
+        u64::try_from(nanos).unwrap_or(u64::MAX)
+    }
+
+    fn advance_native_frame(&mut self, input: &mut SurfaceFrameInput, now: Instant) {
+        let clock = FrameClockSample {
+            frame_epoch: self.controls.frame_counter().saturating_add(1),
+            dt_seconds: input.delta_seconds,
+            monotonic_ns: self.control_clock_ns(now),
+        };
+        self.controls
+            .advance_for_frame(&mut self.tree, &mut self.store, clock);
+        *input = input.with_frame_epoch(clock.frame_epoch);
+    }
+
     fn advance_shortcut_clock(&mut self, now: Instant) -> bool {
         self.tree
             .advance_keymap_clock(now.saturating_duration_since(self.shortcut_epoch))
@@ -339,32 +384,51 @@ impl HostedSurface {
 
     /// Samples redraw work using the same monotonic nanosecond domain as the frame clock.
     pub fn wake_demand(&self, monotonic_ns: u64) -> SurfaceWakeDemand {
+        use WakeDemand::{ContinuousFrame, OneShotDeadline, Parked};
         let mut wake = self.tree.surface_wake_demand(self.root, monotonic_ns);
         if self.tree.kind(self.root).is_some()
-            && (self
-                .controls
-                .surface_has_timed_controls(&self.tree, self.root)
-                || self
-                    .store
-                    .has_pending_layout_feedback(&self.tree, self.root))
+            && self
+                .store
+                .has_pending_layout_feedback(&self.tree, self.root)
         {
-            wake.demand = WakeDemand::ContinuousFrame;
+            wake.demand = ContinuousFrame;
+            return wake;
         }
+        let timers = self
+            .controls
+            .surface_timer_wake_demand(&self.tree, self.root, monotonic_ns);
+        wake.demand = match (wake.demand, timers.demand) {
+            (ContinuousFrame, _) | (_, ContinuousFrame) => ContinuousFrame,
+            (Parked, demand) | (demand, Parked) => demand,
+            (OneShotDeadline { deadline_ns: a }, OneShotDeadline { deadline_ns: b }) => {
+                OneShotDeadline {
+                    deadline_ns: a.min(b),
+                }
+            }
+        };
         wake
+    }
+
+    fn instant_at_deadline(&self, demand: WakeDemand) -> Option<Instant> {
+        self.shortcut_epoch
+            .checked_add(std::time::Duration::from_nanos(demand.deadline_ns()?))
+    }
+
+    fn control_timer_deadline(&self, now: Instant) -> Option<Instant> {
+        self.instant_at_deadline(
+            self.controls
+                .surface_timer_wake_demand(&self.tree, self.root, self.control_clock_ns(now))
+                .demand,
+        )
     }
 
     /// Returns the next one-shot wake in the native clock domain.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let elapsed = now.saturating_duration_since(self.shortcut_epoch);
-        let monotonic_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        let wake = self.wake_demand(monotonic_ns).demand.deadline_ns();
-        wake.and_then(|deadline| {
-            self.shortcut_epoch
-                .checked_add(std::time::Duration::from_nanos(deadline))
-        })
-        .into_iter()
-        .chain(self.shortcut_deadline())
-        .min()
+        let wake = self.wake_demand(self.control_clock_ns(now));
+        self.instant_at_deadline(wake.demand)
+            .into_iter()
+            .chain(self.shortcut_deadline())
+            .min()
     }
 
     /// Resolves layout with caller-provided fonts and the default intrinsic sizes.
@@ -433,6 +497,39 @@ impl HostedSurface {
         receive: impl FnMut(&mut UiTree, &DataStore, &MountedBlueprint, &MountDelta),
     ) -> Result<PublishedBatch, HostError> {
         Ok(self.control_frame(text).publish(mounts, receive)?)
+    }
+
+    #[doc(hidden)]
+    pub fn publish_with_controller_mount<'mount>(
+        &mut self,
+        text: &mut TextLayoutCache,
+        mounts: impl IntoIterator<Item = &'mount mut MountedBlueprint>,
+        controller_mount: (&'mount mut MountedBlueprint, &mut BaseRuntime),
+    ) -> Result<PublishedBatch, HostError> {
+        Ok(self
+            .control_frame(text)
+            .publish_with_controller_mount(mounts, controller_mount)?)
+    }
+
+    /// Publishes and delivers queued input through the same callbacks as the native driver.
+    pub fn settle_input_with_app(
+        &mut self,
+        app: &mut impl HostApp,
+        clipboard: &mut ClipboardService,
+        window_and_surface: (HostWindowId, SurfaceId),
+        event: Option<&InputEvent>,
+        response: &mut InputResponse,
+        text: &mut TextLayoutCache,
+    ) -> Vec<HostCommand> {
+        driver::drain_actions(
+            app,
+            clipboard,
+            window_and_surface,
+            self,
+            event,
+            response,
+            text,
+        )
     }
 
     /// Runs the same retained frame step as the window driver.
@@ -528,6 +625,9 @@ impl HostedSurface {
             &mut self.controls,
         );
         runtime.set_frame_metrics(input);
+        runtime.advance(
+            std::time::Duration::try_from_secs_f32(input.delta_seconds).unwrap_or_default(),
+        );
         app.flush_surface_mounts(surface, &mut runtime)?;
         let layout = |app: &mut &mut _,
                       input: SurfaceFrameInput,
@@ -582,6 +682,25 @@ impl HostedSurface {
         app.flush_surface_mounts(surface, &mut runtime)?;
         runtime.refresh_input_state();
         Ok(())
+    }
+
+    fn publish_mounts_with_app(
+        &mut self,
+        surface: SurfaceId,
+        text: &mut TextLayoutCache,
+        app: &mut impl HostApp,
+    ) -> Result<(PublishedBatch, Option<BlueprintError>), HostError> {
+        let mut runtime = self.control_frame(text);
+        runtime.capture_publication();
+        let result = app.flush_surface_mounts(surface, &mut runtime);
+        if let Some(batch) = runtime.take_publication() {
+            runtime.refresh_input_state();
+            return Ok((batch, result.err()));
+        }
+        result?;
+        let batch = runtime.publish(app.frame_mounts(surface), |_, _, _, _| {})?;
+        runtime.refresh_input_state();
+        Ok((batch, None))
     }
 
     fn control_frame<'a>(&'a mut self, text: &'a mut TextLayoutCache) -> UiSurfaceRuntime<'a> {
@@ -803,7 +922,8 @@ pub trait HostApp {
     /// Resolves mounts before input layout, presentation, or accessibility publication.
     ///
     /// Override this to call [`UiSurfaceRuntime::flush_with_mount_deltas`] for external kit
-    /// controllers. See [`HostedSurface::flush_with_mount_deltas`] for tracking and unmount
+    /// controllers. Supply all interdependent mounts in the same call. See
+    /// [`HostedSurface::flush_with_mount_deltas`] for tracking and unmount
     /// behavior. Expose the same mounts through [`Self::frame_mounts`] for DevTools.
     fn flush_surface_mounts(
         &mut self,
@@ -877,7 +997,8 @@ pub trait HostApp {
         fn vector_frame(&mut self, _id: SurfaceId, _ui: &mut HostedSurface, _frame: VectorFrame<'_, '_>)
             -> Result<(), HostError> = Ok(());
         /// Runs after input routing with access to the clipboard shared by the session's windows.
-        /// Controllers can inspect the event and claim its target or capture.
+        /// Controllers can inspect the event and claim its target or capture. Use
+        /// `HostedSurface::take_published_actions` to consume the current host intents.
         fn on_actions(
             &mut self, _id: SurfaceId, _ui: &mut HostedSurface,
             _event: Option<&InputEvent>, _response: &mut InputResponse, _clipboard: &mut ClipboardService,
@@ -885,6 +1006,10 @@ pub trait HostApp {
         ) -> Vec<HostCommand> = Vec::new();
         /// Receives queued actions with the logical dock ID and their original tree and root.
         fn unhandled_action(&mut self, _id: SurfaceId, _action: UiAction) -> () = ();
+        /// Receives the edit envelope when the application leaves an action unhandled.
+        fn unhandled_published_action(&mut self, id: SurfaceId, action: PublishedAction) -> () = {
+            self.unhandled_action(id, action.action);
+        };
         /// Approves a sandboxed event action before the complete handler is published.
         fn confirm_authored_action(&mut self, _id: SurfaceId, _event: &fret_core::AuthoredEvent,
             _action: fret_core::ActionId, _prompt: &str) -> bool = false;

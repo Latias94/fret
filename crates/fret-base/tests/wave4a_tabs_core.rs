@@ -1,7 +1,8 @@
 use fret_base::{BaseRuntime, ControlEvent, ControlInput, RowKey, WriteOutcome, WriteRejection};
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers,
-    NavDirection, NodeId, PseudoState, SeatId, ShortcutPlatform, UiAction, UiTree,
+    ActiveInputDevice, ChangeSource, EditMode, EditPhase, FocusMode, InputEvent, KeyCode,
+    KeyStroke, Modifiers, NavDirection, NodeId, PseudoState, SeatId, ShortcutPlatform, UiAction,
+    UiTree,
 };
 use fret_data::{DataStore, UiValue, parse_blueprint, patch::MountedBlueprint};
 
@@ -268,14 +269,31 @@ fn activating_a_numeric_tab_while_previewing_another_header_emits_the_typed_key(
             ui.base.state(key.control).unwrap().draft_value(),
             Some(&preview)
         );
-        assert!(ui.actions().is_empty());
+        let actions =
+            ui.store
+                .drain_actions_intercepting(&mut ui.tree, |_, _, _| false, |_, _, _| false);
+        let [begin, live] = actions.as_slice() else {
+            panic!("expected tab preview Begin and Live, got {actions:?}");
+        };
+        assert_eq!(begin.edit_phase(), Some(EditPhase::Begin));
+        assert_eq!(live.edit_phase(), Some(EditPhase::Live));
+        assert_eq!(begin.edit.as_ref().unwrap().tx.0, key.tx);
+        assert_eq!(live.edit.as_ref().unwrap().tx.0, key.tx);
         assert_eq!(handle(&mut ui, "signed", ControlEvent::Activate), Some(key));
+        let actions =
+            ui.store
+                .drain_actions_intercepting(&mut ui.tree, |_, _, _| false, |_, _, _| false);
+        let [commit] = actions.as_slice() else {
+            panic!("expected one tab activation Commit, got {actions:?}");
+        };
+        assert_eq!(commit.edit_phase(), Some(EditPhase::Commit));
+        assert_eq!(commit.edit.as_ref().unwrap().tx.0, key.tx);
         assert!(matches!(
-            ui.actions().as_slice(),
-            [UiAction::Trigger {
+            commit.action,
+            UiAction::Trigger {
                 payload: Some(UiValue::I64(7)),
                 ..
-            }]
+            }
         ));
     }
 }
@@ -330,14 +348,21 @@ template Main {
 
     let mut two_way = TestUi::new(&fixture.replace("selected: active", "selected <=> active"));
     two_way.set("present", false);
-    assert!(matches!(
-        two_way.tree.pending_actions(),
-        [UiAction::SetPath {
+    let queued = two_way.tree.pending_actions();
+    assert!(
+        matches!(queued, [UiAction::SetPath {
+            mode: EditMode::Absolute(initial),
+            phase: EditPhase::Begin,
+            tx: begin,
+            ..
+        }, UiAction::SetPath {
             mode: EditMode::Absolute(UiValue::Null),
             phase: EditPhase::Commit,
+            tx: commit,
             ..
-        }]
-    ));
+        }] if initial.as_str() == Some("a") && begin == commit),
+        "{queued:?}"
+    );
     assert!(two_way.actions().is_empty());
     let active = two_way
         .store
@@ -385,6 +410,261 @@ fn panel_tab_stop_tracks_descendant_focus_eligibility() {
     ui.assert_focus("inside");
     ui.set("disabled", true);
     assert_eq!(ui.tree.focus_mode(panel), FocusMode::All);
+}
+
+#[test]
+fn removing_the_last_focusable_child_restores_the_panel_tab_stop() {
+    let source = ROVING
+        .replace(
+            "template Main {",
+            "state show: Bool = true\ntemplate Main {",
+        )
+        .replace(
+            r#"text("Static panel")"#,
+            r#"if (show) { button { key: "inside"; value: "Inside" } }"#,
+        );
+    let mut ui = TestUi::new(&source);
+    let panel = ui.node("panel");
+    assert_eq!(ui.tree.focus_mode(panel), FocusMode::None);
+    ui.set("show", false);
+    assert_eq!(ui.tree.focus_mode(panel), FocusMode::All);
+    ui.focus("a");
+    ui.key(KeyCode::Tab, false);
+    ui.assert_focus("panel");
+}
+
+#[test]
+fn disabled_tabs_keep_their_selection_and_destroy_policy_panel_occupant() {
+    let source = r#"
+@fret(1)
+state disabled: Bool = false
+template Main {
+    tabs &tabs {
+        key: "tabs"
+        disabled: disabled
+        default-value: "b"
+        keep-lifecycle: "destroy"
+        box @part(tab) { key: "a" }
+        box @part(tab) { key: "b" }
+        box @part(panel) { key: "panel-a"; item-key: "a" }
+        box @part(panel) {
+            key: "panel-b"; item-key: "b"
+            button { key: "inside"; value: "Inside" }
+        }
+    }
+}
+"#;
+    let mut ui = TestUi::new(source);
+    let inside = ui.tree.occupant_id(ui.node("inside")).unwrap();
+    ui.set("disabled", true);
+    assert_eq!(ui.value().as_str(), Some("b"));
+    ui.assert_selected("b", "panel-b");
+    assert!(inside.is_live_in(&ui.tree));
+    assert!(!ui.tree.set_focus_in(ui.mount.root(), ui.node("b")));
+    assert!(ui.actions().is_empty());
+    ui.set("disabled", false);
+    ui.assert_selected("b", "panel-b");
+    assert_eq!(ui.tree.occupant_id(ui.node("inside")), Some(inside));
+    assert_eq!(ui.tree.focus_mode(ui.node("panel-b")), FocusMode::None);
+}
+
+const DORMANT_PANEL: &str = r#"
+@fret(1)
+template Main {
+    tabs &tabs {
+        key: "tabs"
+        default-value: "a"
+        keep-lifecycle: "destroy"
+        box @part(tab) { key: "a" }
+        box @part(tab) { key: "b" }
+        box @part(panel) { key: "panel-a"; item-key: "a" }
+        box &wrapper { key: "wrapper"
+            box &body @part(panel) {
+                key: "body"; item-key: "b"
+                text("Now ordinary content") { key: "body-text" }
+            }
+        }
+    }
+}
+"#;
+
+fn assert_dormant_panel_children_remount(next: &str) {
+    let mut ui = TestUi::new(DORMANT_PANEL);
+    let body = ui.node("body");
+    assert_eq!(ui.tree.find_by_key(body, "body-text"), None);
+    ui.base
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.mount,
+            parse_blueprint(next).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(ui.node("body"), body);
+    assert!(ui.base.part_owner(body).is_none());
+    assert!(ui.tree.find_by_key(body, "body-text").is_some());
+}
+
+#[test]
+fn unbinding_a_destroyed_panel_remounts_the_surviving_nodes_children() {
+    assert_dormant_panel_children_remount(&DORMANT_PANEL.replace("&body @part(panel)", "&body"));
+}
+
+#[test]
+fn retagging_a_wrapper_releases_its_descendants_panel_dormancy() {
+    assert_dormant_panel_children_remount(&DORMANT_PANEL.replace("box &wrapper", "form &wrapper"));
+}
+
+#[test]
+fn retagging_tabs_publishes_the_replacement_controllers_default() {
+    let source = r#"
+@fret(1)
+template Main {
+    tabs &picker {
+        key: "tabs"
+        default-value: "a"
+        box @part(tab) { key: "a" }
+        box @part(tab) { key: "b" }
+    }
+    if (&picker.value == "b") { text("B") { key: "selected-b" } }
+}
+"#;
+    let mut ui = TestUi::new(source);
+    let root = ui.mount.root();
+    let picker = ui.node("tabs");
+    ui.focus("a");
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
+    assert_eq!(ui.value().as_str(), Some("b"));
+    assert!(ui.tree.find_by_key(root, "selected-b").is_some());
+
+    let replacement = source
+        .replace("tabs &picker", "radio_group &picker")
+        .replace("@part(tab)", "@part(item)");
+    ui.base
+        .reload(
+            &mut ui.tree,
+            &mut ui.store,
+            &mut ui.mount,
+            parse_blueprint(&replacement).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(ui.node("tabs"), picker);
+    assert_eq!(ui.value().as_str(), Some("a"));
+    assert!(ui.tree.find_by_key(root, "selected-b").is_none());
+}
+
+#[test]
+fn removed_active_tab_swaps_destroy_policy_panels_in_one_flush() {
+    let source = r#"
+@fret(1)
+state show_b: Bool = true
+template Main {
+    tabs {
+        key: "tabs"
+        default-value: "b"
+        keep-lifecycle: "destroy"
+        box @part(tab) { key: "a" }
+        if (show_b) { box @part(tab) { key: "b" } }
+        box @part(tab) { key: "c" }
+        box @part(panel) { key: "panel-a"; item-key: "a" }
+        box @part(panel) { key: "panel-b"; item-key: "b"; text("B") { key: "body-b" } }
+        box @part(panel) { key: "panel-c"; item-key: "c"; text("C") { key: "body-c" } }
+    }
+}
+"#;
+    let mut ui = TestUi::new(source);
+    let previous = ui.tree.occupant_id(ui.node("body-b")).unwrap();
+    assert!(ui.tree.find_by_key(ui.node("panel-c"), "body-c").is_none());
+    ui.set("show_b", false);
+    ui.assert_selected("c", "panel-c");
+    assert!(!previous.is_live_in(&ui.tree));
+    assert!(ui.tree.find_by_key(ui.node("panel-c"), "body-c").is_some());
+}
+
+#[test]
+fn reenabling_a_tab_preserves_the_local_fallbacks_destroy_policy_panel() {
+    let source = r#"
+@fret(1)
+state disabled: Bool = false
+template Main {
+    tabs {
+        key: "tabs"
+        default-value: "b"
+        keep-lifecycle: "destroy"
+        box @part(tab) { key: "a" }
+        box @part(tab) { key: "b"; disabled: disabled }
+        box @part(panel) { key: "panel-a"; item-key: "a"; text("A") { key: "body-a" } }
+        box @part(panel) { key: "panel-b"; item-key: "b"; text("B") { key: "body-b" } }
+    }
+}
+"#;
+    let mut ui = TestUi::new(source);
+    ui.assert_selected("b", "panel-b");
+    ui.set("disabled", true);
+    ui.assert_selected("a", "panel-a");
+    let body = ui.tree.occupant_id(ui.node("body-a")).unwrap();
+    ui.set("disabled", false);
+    ui.assert_selected("a", "panel-a");
+    assert!(body.is_live_in(&ui.tree));
+    assert!(ui.tree.children(ui.node("panel-b")).is_empty());
+}
+
+#[test]
+fn an_inactive_panel_added_in_a_structural_flush_starts_dormant() {
+    let source = r#"
+@fret(1)
+state show: Bool = false
+state selected: String = "a"
+template Main {
+    tabs {
+        key: "tabs"
+        value <=> selected
+        keep-lifecycle: "destroy"
+        box @part(tab) { key: "a" }
+        box @part(tab) { key: "b" }
+        box @part(panel) { key: "panel-a"; item-key: "a"; text("A") { key: "body-a" } }
+        if (show) {
+            box @part(panel) { key: "panel-b"; item-key: "b"; text("B") { key: "body-b" } }
+        }
+    }
+}
+"#;
+    let mut ui = TestUi::new(source);
+    ui.set("show", true);
+    assert!(ui.tree.children(ui.node("panel-b")).is_empty());
+    assert!(ui.tree.find_by_key(ui.node("panel-a"), "body-a").is_some());
+
+    ui.set("selected", "b");
+    ui.assert_selected("b", "panel-b");
+    assert!(ui.tree.children(ui.node("panel-a")).is_empty());
+    assert!(ui.tree.find_by_key(ui.node("panel-b"), "body-b").is_some());
+}
+
+#[test]
+fn hiding_the_focused_close_button_restores_its_own_header() {
+    let source = r#"
+@fret(1)
+state closable: Bool = true
+template Main {
+    tabs &tabs {
+        key: "tabs"
+        default-value: "a"
+        box @part(tab) { key: "a" }
+        box @part(tab) { key: "b"; closable: closable }
+        box @part(close) { key: "close-b"; item-key: "b" }
+    }
+}
+"#;
+    let mut ui = TestUi::new(source);
+    let close = ui.node("close-b");
+    assert!(ui.tree.set_accessibility_focus(ui.mount.root(), close));
+    ui.set("closable", false);
+    assert!(!ui.tree.is_available(close));
+    ui.assert_focus("b");
+    assert_eq!(ui.value().as_str(), Some("a"));
 }
 
 const CLOSABLE: &str = r#"
@@ -616,6 +896,77 @@ fn queued_activation_is_discarded_when_focus_leaves_the_header() {
     ));
     ui.assert_selected("b", "panel-b");
     assert!(ui.actions().is_empty());
+}
+
+#[test]
+fn a_superseded_tab_edit_discards_the_queued_activation() {
+    let mut ui = TestUi::new(CONTROLLED);
+    ui.focus("a");
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    let actions = ui.actions();
+    let key = ui.base.edit_key_for_action(&actions[0]).unwrap();
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    ui.assert_focus("c");
+    assert!(ui.actions().is_empty());
+    assert!(ui.base.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Conflict {
+            current: "b".into(),
+            revision: 10,
+        },
+    ));
+    ui.assert_selected("b", "panel-b");
+    assert!(ui.actions().is_empty());
+}
+
+#[test]
+fn rejected_activation_hands_off_to_a_live_seat_after_the_latest_focus_round_trip() {
+    let mut ui = TestUi::new(CONTROLLED);
+    ui.focus("a");
+    ui.key(KeyCode::Arrow(NavDirection::Right), false);
+    let actions = ui.actions();
+    let key = ui.base.edit_key_for_action(&actions[0]).unwrap();
+    let surface = ui.mount.root();
+    let a = ui.node("a");
+    let b = ui.node("b");
+    let c = ui.node("c");
+    let live = SeatId(7);
+    let stale = SeatId(8);
+    for (seat, from, to) in [(live, b, c), (stale, a, b)] {
+        assert!(ui.tree.set_focus_for_seat(surface, seat, from));
+        ui.base.dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            surface,
+            InputEvent::Navigate {
+                direction: NavDirection::Right,
+                device: ActiveInputDevice::Gamepad,
+                seat,
+            },
+            Default::default(),
+        );
+        assert_eq!(ui.tree.focused_for_seat(seat), Some(to));
+    }
+    assert!(ui.tree.set_focus_for_seat(surface, stale, a));
+    assert!(ui.tree.set_focus_for_seat(surface, stale, b));
+    assert!(ui.actions().is_empty());
+    assert!(ui.base.acknowledge_write(
+        &mut ui.tree,
+        &mut ui.store,
+        key,
+        WriteOutcome::Rejected(WriteRejection {
+            code: "veto".into(),
+            message: "Selection not accepted".into()
+        }),
+    ));
+    let actions = ui.actions();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { payload: Some(value), seat, .. }]
+        if value.as_str() == Some("c") && *seat == live),
+        "{actions:?}"
+    );
 }
 
 #[test]

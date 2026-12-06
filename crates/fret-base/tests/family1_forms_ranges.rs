@@ -805,6 +805,17 @@ fn click_and_arrow_submit_one_step_from_a_valid_text_draft() {
         let mut ui = Ui::new(&source);
         ui.replace_text("entry", "24");
         let key = ui.state("number").edit_key().unwrap();
+        let [begin, live] = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap()
+            .actions
+            .try_into()
+            .unwrap();
+        assert_eq!(begin.edit_phase(), Some(EditPhase::Begin));
+        assert_eq!(live.edit_phase(), Some(EditPhase::Live));
+        assert_eq!(ui.base.edit_key_for_action(&begin.action), Some(key));
+        assert_eq!(ui.base.edit_key_for_action(&live.action), Some(key));
         if click {
             let point = ui.center("more");
             ui.pointer(
@@ -821,10 +832,19 @@ fn click_and_arrow_submit_one_step_from_a_valid_text_draft() {
         } else {
             ui.key(KeyCode::Arrow(NavDirection::Up), false);
         }
-        assert!(matches!(
-            ui.store.drain_actions(&mut ui.tree).as_slice(),
-            [UiAction::Trigger { payload: Some(value), .. }] if value.as_f64() == Some(25.0)
-        ));
+        let actions = ui
+            .store
+            .publish_frame(&mut ui.tree, [&mut ui.mount])
+            .unwrap()
+            .actions;
+        let [commit] = actions.as_slice() else {
+            panic!("expected one step commit, click={click}, got {actions:?}");
+        };
+        assert_eq!(commit.edit_phase(), Some(EditPhase::Commit));
+        assert!(
+            matches!(&commit.action, UiAction::Trigger { payload: Some(value), .. } if value.as_f64() == Some(25.0)),
+            "click={click}, got {commit:?}"
+        );
         assert_eq!(ui.state("number").edit_key(), Some(key));
     }
 }
@@ -1011,14 +1031,23 @@ template Main {
         "Loaded"
     );
     ui.replace_text("title", "Edited");
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
     assert_eq!(ui.state("field").accepted_value(), &UiValue::from("Edited"));
     assert_eq!(
         ui.tree.state_attr(ui.node("field"), "data-dirty"),
         Some("true")
     );
     ui.replace_text("title", "Loaded");
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
     assert_eq!(ui.tree.state_attr(ui.node("field"), "data-dirty"), None);
     ui.replace_text("title", "");
+    ui.base
+        .flush(&mut ui.tree, &mut ui.store, &mut ui.mount)
+        .unwrap();
     assert!(!ui.click_submit());
     assert_eq!(ui.tree.focused(), Some(ui.node("title")));
     assert_eq!(
@@ -1081,6 +1110,11 @@ template Main {
             ..
         },
         UiAction::SetPath {
+            phase: EditPhase::Live,
+            tx: live_tx,
+            ..
+        },
+        UiAction::SetPath {
             path,
             source,
             phase: EditPhase::Commit,
@@ -1092,6 +1126,7 @@ template Main {
     else {
         panic!("expected a host write from the second editor, got {actions:?}");
     };
+    assert_eq!(live_tx, tx);
     assert_eq!((*path, *source, *commit_tx), (title, ui.node("field"), *tx));
     assert_eq!(value.as_str(), Some("Updated"));
     assert!(ui.store.set(*path, value.clone()));
@@ -1102,7 +1137,7 @@ template Main {
     assert_eq!(rebound_text, "Initial");
     assert_eq!(rebound_target, [second]);
     assert!(validation_is_stale);
-    let edit = ui.base.edit_key_for_action(&actions[1]).unwrap();
+    let edit = ui.base.edit_key_for_action(&actions[2]).unwrap();
     let revision = ui.store.revision(title).unwrap();
     assert!(ui.base.acknowledge_write(
         &mut ui.tree,
@@ -1428,7 +1463,7 @@ fn ranges_pick_editable_thumb_restore_split_and_retire_old_viewport() {
 }
 
 #[test]
-fn slider_swap_keeps_focus_on_rejection_and_restores_it_on_drag_cancel() {
+fn slider_swap_checks_the_solved_thumb_and_hands_off_focus_on_applied_receipt() {
     let source = r#"
 @fret(1)
 
@@ -1459,12 +1494,33 @@ template Main {
     }
 }
 "#;
-    let mut ui = Ui::new(source);
     let initial = UiValue::List([UiValue::F64(30.0), UiValue::F64(40.0)].into());
+    let set_value = |ui: &mut Ui| {
+        let request = SemanticActionRequest::new(
+            &ui.tree,
+            ui.node("low"),
+            SemanticsActions::SET_VALUE,
+            Some(46.0),
+        );
+        ui.base.dispatch_semantic(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.mount.root(),
+            SeatId::PRIMARY,
+            request,
+        )
+    };
+
+    let mut ui = Ui::new(&source.replace("key: \"high\";", "key: \"high\"; disabled: true;"));
     ui.set("values", initial.clone());
     ui.focus("low");
-    ui.key(KeyCode::Arrow(NavDirection::Right), true);
-    let key = ui.state("slider").edit_key().unwrap();
+    assert!(set_value(&mut ui).is_none());
+    assert_eq!(ui.state("slider").accepted_value(), &initial);
+
+    let mut ui = Ui::new(source);
+    ui.set("values", initial.clone());
+    ui.focus("low");
+    let key = set_value(&mut ui).unwrap();
     assert_eq!(ui.tree.focused(), Some(ui.node("low")));
     assert!(ui.base.acknowledge_write(
         &mut ui.tree,
@@ -1477,24 +1533,43 @@ template Main {
     ));
     assert_eq!(ui.tree.focused(), Some(ui.node("low")));
     assert_eq!(ui.state("slider").accepted_value(), &initial);
+    let point = ui.center("low");
+    ui.pointer(
+        PointerPhase::Down(PointerButton::Primary),
+        PointerId::Mouse,
+        point,
+    );
+    assert!(ui.tree.controller_capture_token(PointerId::Mouse).is_some());
+    assert_ne!(ui.state("slider").edit_key(), Some(key));
+    assert_eq!(ui.state("slider").draft_value(), Some(&initial));
+    ui.dispatch(InputEvent::PointerCancel {
+        id: PointerId::Mouse,
+    });
 
-    let mut ui = Ui::new(source);
-    ui.set("values", initial.clone());
-    ui.focus("low");
-    ui.key(KeyCode::Arrow(NavDirection::Right), true);
-    let key = ui.state("slider").edit_key().unwrap();
     let canonical = UiValue::List([UiValue::F64(40.0), UiValue::F64(46.0)].into());
-    assert!(ui.base.acknowledge_write(
-        &mut ui.tree,
-        &mut ui.store,
-        key,
-        WriteOutcome::Accepted {
-            canonical: canonical.clone(),
-            revision: 20,
+    for (focus_changed, focused) in [(false, "high"), (true, "low")] {
+        let mut ui = Ui::new(source);
+        ui.set("values", initial.clone());
+        ui.focus("low");
+        let key = set_value(&mut ui).unwrap();
+        assert_eq!(ui.state("slider").draft_value(), Some(&canonical));
+        if focus_changed {
+            ui.focus("high");
+            ui.focus("low");
         }
-    ));
-    assert_eq!(ui.state("slider").accepted_value(), &canonical);
-    assert_eq!(ui.tree.focused(), Some(ui.node("high")));
+        assert_eq!(ui.tree.focused(), Some(ui.node("low")));
+        assert!(ui.base.acknowledge_write(
+            &mut ui.tree,
+            &mut ui.store,
+            key,
+            WriteOutcome::Accepted {
+                canonical: canonical.clone(),
+                revision: 20,
+            }
+        ));
+        assert_eq!(ui.state("slider").accepted_value(), &canonical);
+        assert_eq!(ui.tree.focused(), Some(ui.node(focused)));
+    }
 
     let local = source.replace(
         "value: values\n        on change(value) => emit request(value)",
@@ -1518,7 +1593,7 @@ template Main {
         PointerId::Mouse,
         [point[0] + 75.0, point[1]],
     );
-    assert_eq!(ui.tree.focused(), Some(ui.node("high")));
+    assert_eq!(ui.tree.focused(), Some(ui.node("low")));
     assert_eq!(
         ui.tree.pointer_capture(PointerId::Mouse).unwrap().target,
         ui.node("high")

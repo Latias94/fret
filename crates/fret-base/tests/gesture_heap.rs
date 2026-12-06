@@ -64,28 +64,7 @@ template Main {
     let root = mount.root();
     tree.layout(LayoutPass::new(ViewportMetrics::new([320.0, 120.0])));
     let handle = tree.find_by_key(root, "handle").unwrap();
-    // This later sibling is visited first. Its clip rejects the entire unrelated branch.
-    let branch = tree
-        .spawn_child(
-            root,
-            NodeKind::Box,
-            NodeStyle::default().with(|style| style.clip_children = true),
-        )
-        .unwrap();
-    tree.node_mut(branch)
-        .unwrap()
-        .set_bounds(Rect::new(200.0, 0.0, 120.0, 100.0))
-        .unwrap();
-    for _ in 1..unrelated {
-        let node = tree
-            .spawn_child(branch, NodeKind::Box, NodeStyle::default())
-            .unwrap();
-        tree.node_mut(node)
-            .unwrap()
-            .set_bounds(Rect::new(200.0, 0.0, 80.0, 60.0))
-            .unwrap();
-    }
-    assert_eq!(tree.children(branch).len(), unrelated - 1);
+    register_unrelated_taps(&mut tree, root, unrelated);
     assert!(tree.routing_trace().is_none() && tree.diagnostic_sink().is_none());
 
     let press = PointerButton::Primary;
@@ -171,6 +150,33 @@ template Main {
     result
 }
 
+fn register_unrelated_taps(tree: &mut UiTree, root: NodeId, unrelated: usize) {
+    // This later sibling is visited first. Its clip rejects the entire unrelated branch.
+    let branch = tree
+        .spawn_child(
+            root,
+            NodeKind::Box,
+            NodeStyle::default().with(|style| style.clip_children = true),
+        )
+        .unwrap();
+    tree.node_mut(branch)
+        .unwrap()
+        .set_bounds(Rect::new(200.0, 0.0, 120.0, 100.0))
+        .unwrap();
+    tree.set_strict_pointer_tap(branch, true);
+    for _ in 1..unrelated {
+        let node = tree
+            .spawn_child(branch, NodeKind::Box, NodeStyle::default())
+            .unwrap();
+        tree.node_mut(node)
+            .unwrap()
+            .set_bounds(Rect::new(200.0, 0.0, 80.0, 60.0))
+            .unwrap();
+        tree.set_strict_pointer_tap(node, true);
+    }
+    assert_eq!(tree.children(branch).len(), unrelated - 1);
+}
+
 fn bounded_tree() -> (UiTree, NodeId) {
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
@@ -182,14 +188,47 @@ fn bounded_tree() -> (UiTree, NodeId) {
 }
 
 #[test]
-fn warmed_three_handle_handoffs_and_origin_inbox_drain_allocate_nothing() {
-    const HANDLES: [u64; 3] = [41, 42, 43];
+fn warmed_inline_and_spilled_handoffs_and_origin_inbox_drain_allocate_nothing() {
+    measure_handoff([41, 42, 43], false, 100);
+    let small = measure_handoff([41, 42, 43, 44, 45], true, 100);
+    let large = measure_handoff([41, 42, 43, 44, 45], true, 10_000);
+    assert_eq!(
+        small, large,
+        "preview teardown work changed with unrelated strict taps"
+    );
+    assert!(
+        large.into_iter().all(|visits| (1..=2).contains(&visits)),
+        "strict-tap cleanup visited {large:?} nodes for single-node previews"
+    );
+}
+
+fn measure_handoff<const N: usize>(
+    handles: [u64; N],
+    spilled: bool,
+    unrelated: usize,
+) -> [usize; 2] {
     const KIND: DragKindId = DragKindId(9);
     let (mut origin, source) = bounded_tree();
     let (mut receiver, target) = bounded_tree();
-    origin.set_drag_source(source, Some(DragPayload::with_handles(KIND, HANDLES)));
+    register_unrelated_taps(&mut origin, source, unrelated);
+    register_unrelated_taps(&mut receiver, target, unrelated);
+    let payload = DragPayload::with_handles(KIND, handles);
+    if spilled {
+        assert!(payload.handles.spilled());
+    } else {
+        assert!(!payload.handles.spilled());
+    }
+    let storage = payload.handles.clone();
+    origin.set_drag_source(source, Some(payload));
     receiver.set_drop_target(target, Some(DropTarget::new(KIND)));
-    let mut round = |sequence| {
+    let assert_handles = |payload: &DragPayload| {
+        assert_eq!(payload.handles.as_slice(), handles);
+        assert_eq!(payload.handles.spilled(), spilled);
+        if spilled {
+            assert!(std::ptr::eq(payload.handles.as_slice(), storage.as_slice()));
+        }
+    };
+    let round = |origin: &mut UiTree, receiver: &mut UiTree, sequence| {
         let key = PointerSequenceKey {
             device: InputDeviceId(1),
             pointer: PointerId::Touch(5),
@@ -212,8 +251,7 @@ fn warmed_three_handle_handoffs_and_origin_inbox_drain_allocate_nothing() {
             1
         );
         let (handoff, drag) = origin.take_transfer_drag(key).unwrap();
-        assert_eq!(drag.payload().handles.as_slice(), HANDLES);
-        assert!(!drag.payload().handles.spilled());
+        assert_handles(drag.payload());
         receiver
             .resume_transfer_drag(target, handoff, drag, [15.0; 2])
             .unwrap();
@@ -229,23 +267,45 @@ fn warmed_three_handle_handoffs_and_origin_inbox_drain_allocate_nothing() {
             );
         }
         let mut delivered = receiver.drain_actions();
-        assert!(
-            matches!(delivered.next(), Some(UiAction::DragDrop { payload, .. }) if payload.handles.as_slice() == HANDLES && !payload.handles.spilled())
-        );
+        let Some(UiAction::DragDrop { payload, .. }) = delivered.next() else {
+            panic!("expected a delivered drop");
+        };
+        assert_handles(&payload);
         assert!(delivered.next().is_none());
         drop(delivered);
         assert!(origin.has_pending_drag_events());
         let mut returned = origin.drain_actions();
-        assert!(
-            matches!(returned.next(), Some(UiAction::DragEnd { payload, destination, .. }) if payload.handles.as_slice() == HANDLES && !payload.handles.spilled() && destination.is_valid_in(&receiver))
-        );
+        let Some(UiAction::DragEnd {
+            payload,
+            destination,
+            ..
+        }) = returned.next()
+        else {
+            panic!("expected a completed origin drag");
+        };
+        assert_handles(&payload);
+        assert!(destination.is_valid_in(receiver));
         assert!(returned.next().is_none());
     };
-    round(1);
-    round(2);
-    let counts = [3, 4].map(|id| measure(|| round(id)).count_total);
-    assert_eq!(counts, [0, 0]);
+    let origin_work = Arc::new(Work::default());
+    let receiver_work = Arc::new(Work::default());
+    origin.set_observer(Some(origin_work.clone()));
+    receiver.set_observer(Some(receiver_work.clone()));
+    let list = DrawList::new();
+    let mut visits = [0; 2];
+    for id in 1..=4 {
+        let count = measure(|| round(&mut origin, &mut receiver, id)).count_total;
+        origin.observe_frame(&list);
+        receiver.observe_frame(&list);
+        let stats = [&origin_work, &receiver_work].map(|work| *work.0.lock().unwrap());
+        assert_eq!(stats.map(|stats| stats.removed), [1, 1]);
+        if id >= 3 {
+            assert_eq!(count, 0, "round {id} allocated with {N} handles");
+            visits = stats.map(|stats| stats.strict_tap_prune_visits);
+        }
+    }
     println!(
-        "3-handle cross-tree handoff, delivery, and origin drain: warmed allocations by round={counts:?}"
+        "{N}-handle handoff with {unrelated} unrelated strict taps: warmed allocations=[0, 0], teardown visits={visits:?}"
     );
+    visits
 }

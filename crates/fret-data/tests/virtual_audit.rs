@@ -1,6 +1,9 @@
 use std::{ops::Range, sync::Arc};
 
-use fret_core::{NodeKind, UiTree};
+use fret_core::{
+    ChangeReason, ChangeSource, CoreEditProposal, EditMode, EditPhase, EventKind, NodeKind, SeatId,
+    TransactionId, UiAction, UiTree, WriterAuthority,
+};
 use fret_data::patch::{
     CustomTagSpec, MountOptions, VirtualAdapterSnapshot, VirtualAdapters, VirtualRowSize,
     patch_blueprint,
@@ -278,6 +281,114 @@ fn virtual_loop_uses_the_bounded_snapshot_and_keeps_surviving_keys() {
     mounted.flush(&mut tree, &mut store).unwrap();
     assert!(tree.children(viewport).iter().all(|id| !first.contains(id)));
     assert!(!mounted.accepts_virtual_row_lease(&tree, surviving_lease));
+}
+
+#[test]
+fn a_declarative_row_lease_observes_core_retirement() {
+    let program = parse_blueprint(LOOP).unwrap().compile(ROW_TAGS).unwrap();
+    let mut store = DataStore::new();
+    let mut tree = UiTree::new();
+    let mut inputs = VirtualAdapters::default();
+    inputs.insert("rows", snapshot(1, 0..1)).unwrap();
+    let mount = program
+        .mount_with_virtual_adapters(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions::default(),
+            inputs,
+        )
+        .unwrap();
+    let viewport = tree.find_by_key(mount.root(), "viewport").unwrap();
+    let row = tree.children(viewport)[0];
+    let lease = mount.virtual_row_lease(&tree, row).unwrap();
+    assert_eq!(Some(lease.occupant()), tree.occupant_id(row));
+
+    tree.retire_occupant(row).unwrap();
+
+    assert_eq!(tree.parent(row), Some(viewport));
+    assert!(!mount.accepts_virtual_row_lease(&tree, lease));
+    assert!(mount.virtual_row_lease(&tree, row).is_none());
+}
+
+#[test]
+fn publication_cancels_the_delivered_begin_and_suppresses_a_recycled_rows_actions() {
+    let source = LOOP.replace(
+        "text(f\"{idx}: {row}\");",
+        "button { on click => emit selected(); }",
+    ) + "\naction selected()\nextern host_value: Number\n";
+    let program = parse_blueprint(&source).unwrap().compile(ROW_TAGS).unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let host_path = store.path("host_value");
+    assert!(store.set(host_path, 4.0.into()));
+    let mut inputs = VirtualAdapters::default();
+    inputs.insert("rows", snapshot(1, 1..2)).unwrap();
+    let mut mount = program
+        .mount_with_virtual_adapters(
+            &mut tree,
+            &mut store,
+            "Main",
+            MountOptions::default(),
+            inputs,
+        )
+        .unwrap();
+    let viewport = tree.find_by_key(mount.root(), "viewport").unwrap();
+    let row = tree.children(viewport)[0];
+    let owner = tree.occupant_id(row).unwrap();
+    let tx = TransactionId::allocate();
+    let surface = tree.surface_origin(mount.root());
+    let queue = |tree: &mut UiTree, tx, phase, delta| {
+        let mut proposal = CoreEditProposal::relative(
+            tx,
+            phase,
+            delta,
+            ChangeReason::Drag,
+            SeatId::PRIMARY,
+            surface,
+        )
+        .with_occupant(owner);
+        proposal.writer = Some(WriterAuthority::HostPath(host_path));
+        assert!(tree.queue_path_proposal(
+            owner,
+            host_path,
+            None,
+            ChangeSource::Mouse,
+            proposal,
+            phase != EditPhase::Begin,
+        ));
+    };
+
+    queue(&mut tree, tx, EditPhase::Begin, 0.0);
+    let first = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    assert_eq!(first.actions.len(), 1);
+    assert_eq!(first.actions[0].edit_phase(), Some(EditPhase::Begin));
+
+    queue(&mut tree, tx, EditPhase::Commit, 1.0);
+    queue(&mut tree, TransactionId::allocate(), EditPhase::Commit, 2.0);
+    assert!(tree.trigger(row, &EventKind::Click, ChangeSource::Mouse));
+    mount
+        .set_virtual_adapter("rows", snapshot(2, 2..3))
+        .unwrap();
+    let published = store.publish_frame(&mut tree, [&mut mount]).unwrap();
+    let [cancel] = published.actions.as_slice() else {
+        panic!("expected one Cancel: {published:?}");
+    };
+    assert!(
+        matches!(cancel.action, UiAction::SetPath { source, tx: actual, phase: EditPhase::Cancel, mode: EditMode::RelativeDelta(delta), .. } if (source, actual, delta) == (row, tx, 0.0))
+    );
+    assert_eq!(cancel.occupant, Some(owner));
+    assert_eq!(cancel.writer, Some(WriterAuthority::HostPath(host_path)));
+    assert_eq!(cancel.edit_phase(), Some(EditPhase::Cancel));
+    assert_ne!(tree.occupant_id(row), Some(owner));
+    assert_eq!(tree.parent(row), Some(viewport));
+    assert!(
+        store
+            .publish_frame(&mut tree, [&mut mount])
+            .unwrap()
+            .actions
+            .is_empty()
+    );
 }
 
 #[test]

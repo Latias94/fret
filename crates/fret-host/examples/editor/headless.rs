@@ -8,7 +8,7 @@ use fret_core::{
     input::PointerPhase, text::TextLayoutCache,
 };
 use fret_host::{
-    SurfaceId,
+    HostWindowId, SurfaceId,
     session::{HostApp, HostCommand, HostedSurface},
 };
 use fret_render::UiSurface;
@@ -80,22 +80,14 @@ impl HeadlessEditor {
                 event.clone(),
                 Default::default(),
             );
-            for attempt in ui.tree.drain_dismiss_attempts().collect::<Vec<_>>() {
-                let accept = self.app.accept_dismiss_attempt(id, ui, attempt);
-                let _ = ui.tree.resolve_dismiss_attempt(attempt, accept);
-            }
-            ui.store
-                .resolve_authored_events(&mut ui.tree, |_, _, _| false);
-            let commands = self.app.on_actions(
-                id,
-                ui,
+            let commands = ui.settle_input_with_app(
+                &mut self.app,
+                &mut Default::default(),
+                (HostWindowId::PRIMARY, id),
                 Some(&event),
                 &mut response,
-                &mut Default::default(),
                 &mut self.text,
             );
-            let cues: Vec<_> = ui.tree.drain_cues().collect();
-            self.app.on_cues(id, &cues);
             (response, commands)
         };
         self.frame(id, ui, size, Duration::ZERO)?;
@@ -1044,6 +1036,30 @@ mod tests {
         with_workbench_stack(run_workbench_workflow)
     }
 
+    #[test]
+    fn workbench_outliner_range_selection() -> Result<()> {
+        with_workbench_stack(|| {
+            let (mut editor, mut scene, _, _) = HeadlessEditor::new()?;
+            outliner_workflow(&mut editor, &mut scene)?;
+            let extended = [TargetId(0), TargetId(1), TargetId(2)];
+            let single = [TargetId(3)];
+            for (shift, expected) in [(true, extended.as_slice()), (false, single.as_slice())] {
+                key(
+                    &mut editor,
+                    SCENE,
+                    &mut scene,
+                    KeyCode::Arrow(NavDirection::Down),
+                    Modifiers {
+                        shift,
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(editor.app.workspace.selected.as_slice(), expected);
+            }
+            Ok(())
+        })
+    }
+
     fn run_workbench_workflow() -> Result<()> {
         let (mut editor, mut scene, mut logs, mut preview) = HeadlessEditor::new()?;
         outliner_workflow(&mut editor, &mut scene)?;
@@ -1109,17 +1125,38 @@ mod tests {
             .find_by_key(row, "outline-label")
             .ok_or("Missing restored row text")?;
         click(editor, SCENE, scene, label)?;
-        key(
-            editor,
-            SCENE,
-            scene,
+        assert_eq!(
+            scene.tree.focused(),
+            Some(editor.app.workspace.hierarchy.outline)
+        );
+        let stroke = KeyStroke::logical(
             KeyCode::Arrow(NavDirection::Down),
             Modifiers {
                 shift: true,
                 ..Default::default()
             },
+        );
+        let (response, _) = editor.dispatch(
+            SCENE,
+            scene,
+            InputEvent::KeyDown {
+                stroke: stroke.clone(),
+                repeat: false,
+            },
         )?;
+        assert!(response.consumed);
+        let hierarchy = &editor.app.workspace.hierarchy;
+        assert_eq!(
+            hierarchy.active_key(&scene.tree).map(|key| key.as_str()),
+            Some("1")
+        );
+        for index in [0, 1] {
+            let row = hierarchy.row(index).ok_or("Range row is missing")?;
+            assert!(scene.tree.pseudo_state(row).contains(PseudoState::SELECTED));
+        }
         assert_eq!(editor.app.workspace.selected, [TargetId(0), TargetId(1)]);
+        assert_eq!(editor.app.workspace.active, 1);
+        editor.dispatch(SCENE, scene, InputEvent::KeyUp { stroke })?;
 
         Ok(())
     }

@@ -359,7 +359,7 @@ impl ElementRows {
                     if let Some(path) = self.pool.row_path(&row.node, field)
                         && store.public_value(path) != Some(&value)
                     {
-                        let _ = self.pool.set_guarded(store, token, path, value);
+                        let _ = self.pool.set_guarded(tree, store, token, path, value);
                     }
                 }
             }

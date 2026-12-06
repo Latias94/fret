@@ -5,8 +5,8 @@ use fret_core::{
     PointerFilter, PointerId, PseudoState, SelectionCore, SelectionDelta, UiTree,
     behaviors::{FocusScope, KeepLifecycle, LogicalFocusRow, SelectionMode},
     input::ControlKeys,
-    layout::{Length, Position},
-    semantics::{Orientation, SemanticsRole as Role},
+    layout::{Display, Length, Position},
+    semantics::{Orientation, SemanticsFlags, SemanticsRole as Role},
 };
 use fret_data::{
     DataStore, PathId, SandboxTags, UiValue, WriterAuthority,
@@ -130,13 +130,14 @@ pub(crate) struct Tabs {
     pub previous_order: SmallVec<[Tab; 4]>,
     pub recent_fallback: bool,
     pub fallback_request: Option<FallbackRequest>,
-    pub queued_activation: Option<QueuedActivation>,
+    pub queued_activations: SmallVec<[QueuedActivation; 2]>,
     pub keys: FxHashMap<NodeId, RowKey>,
     pub press_keys: FxHashMap<PointerId, (NodeId, NodeId, RowKey)>,
     duplicate_parts: SmallVec<[PartBinding; 2]>,
     pub orientation: Orientation,
     pub automatic: bool,
     pub roving: Option<NodeId>,
+    pub group_disabled: bool,
     selection: SelectionCore<RowKey>,
     selection_delta: SelectionDelta<RowKey>,
     pub path_writer: Option<TabPathWriter>,
@@ -159,6 +160,8 @@ pub(crate) struct QueuedActivation {
     pub key: RowKey,
     pub header: OccupantId,
     pub surface: OccupantId,
+    pub focus_revision: u64,
+    pub seat_generation: u64,
 }
 
 /// A two-way route captured during mount reconciliation for storeless projection requests.
@@ -166,25 +169,13 @@ pub(crate) struct QueuedActivation {
 pub(crate) struct TabPathWriter {
     path: PathId,
     authority: WriterAuthority,
-    row_source: Option<PathId>,
     pub vector: Option<(PathId, VectorChannel)>,
 }
 
 impl TabPathWriter {
-    pub fn authority(
-        self,
-        port: &ValuePort,
-        transactional_row_source: Option<PathId>,
-    ) -> WriterAuthority {
+    pub fn authority(self, port: &ValuePort) -> WriterAuthority {
         if !matches!(port, ValuePort::TwoWay { write, .. } if write.path == self.path) {
             return WriterAuthority::ReadOnly;
-        }
-        if let WriterAuthority::MountedLocalPath(local) = self.authority
-            && let Some(host) = self
-                .row_source
-                .filter(|host| Some(*host) == transactional_row_source)
-        {
-            return WriterAuthority::ProjectedHostPath { local, host };
         }
         self.authority
     }
@@ -197,13 +188,14 @@ impl Default for Tabs {
             previous_order: SmallVec::new(),
             recent_fallback: false,
             fallback_request: None,
-            queued_activation: None,
+            queued_activations: SmallVec::new(),
             keys: FxHashMap::default(),
             press_keys: FxHashMap::default(),
             duplicate_parts: SmallVec::new(),
             orientation: Orientation::Horizontal,
             automatic: true,
             roving: None,
+            group_disabled: false,
             selection: SelectionCore::new(SelectionMode::Single),
             selection_delta: SelectionDelta::default(),
             path_writer: None,
@@ -223,6 +215,7 @@ pub(crate) struct Tab {
     pub close: Option<NodeId>,
     pub closable: bool,
     pub dirty: bool,
+    disabled: bool,
 }
 
 impl Tab {
@@ -296,11 +289,9 @@ impl Tabs {
         self.path_writer = mount.write_binding(root, VALUE.name).map(|write| {
             let path = write.path;
             let vector = store.vector_projection(path);
-            let base = vector.map_or(path, |(base, _)| base);
             TabPathWriter {
                 path,
-                authority: WriterAuthority::for_path(store, path, None),
-                row_source: store.row_projection(base).map(|(source, ..)| source),
+                authority: store.writer_authority(path),
                 vector,
             }
         });
@@ -360,6 +351,11 @@ impl Tabs {
                         closable,
                         dirty: mount.active_prop(store, part.node, "dirty")
                             == Some(UiValue::Bool(true)),
+                        disabled: mount.active_prop(store, part.node, "disabled")
+                            == Some(UiValue::Bool(true))
+                            || tree.authored_semantics(part.node).is_some_and(|semantics| {
+                                semantics.flags.contains(SemanticsFlags::DISABLED)
+                            }),
                     })
                 }),
         );
@@ -408,11 +404,78 @@ impl Tabs {
         if let Some(key) = selected {
             self.selection.add(
                 key,
-                &TabTopology::new(tree, &self.tabs),
+                &TabTopology::new(tree, &self.tabs, self.group_disabled),
                 &mut self.selection_delta,
             );
         } else {
             self.selection.clear(&mut self.selection_delta);
+        }
+    }
+
+    pub fn adjacent<'a>(&self, key: &RowKey, topology: &TabTopology<'a>) -> Option<&'a Tab> {
+        nearby_tabs(&self.previous_order, key).find_map(|tab| topology.selectable(&tab.row_key))
+    }
+
+    pub fn fallback_selection<T>(
+        &self,
+        accepted: Option<&RowKey>,
+        removed: Option<&RowKey>,
+        previous_order: &[Tab],
+        recent: bool,
+        available: impl Fn(&RowKey) -> Option<T>,
+    ) -> Option<T> {
+        let adjacent =
+            |key: &RowKey| nearby_tabs(previous_order, key).find_map(|tab| available(&tab.row_key));
+        if recent && let Some(next) = self.recent.iter().find_map(&available) {
+            return Some(next);
+        }
+        if let Some(stale) = removed {
+            let next = match &self.fallback_request {
+                Some(request) if request.stale == *stale => {
+                    request.order.iter().find_map(&available)
+                }
+                _ => adjacent(stale),
+            };
+            if next.is_some() {
+                return next;
+            }
+        }
+        self.selected_key()
+            .filter(|key| Some(*key) == accepted)
+            .and_then(adjacent)
+            .or_else(|| self.selected_key().and_then(available))
+    }
+
+    fn restore_focus(&self, tree: &mut UiTree, root: NodeId) {
+        for request in tree.take_logical_focus_restores(|owner| owner == root) {
+            if !request.is_current(tree) {
+                continue;
+            }
+            let topology = TabTopology::new(tree, &self.tabs, false);
+            let key = RowKey::from_focus_key(&request.key);
+            let target = key
+                .as_ref()
+                .and_then(|key| topology.selectable(key))
+                .map(|tab| {
+                    tab.close
+                        .filter(|&close| {
+                            request.previous_parent.as_deref() == Some(CLOSE.0)
+                                && tab.closable
+                                && tree.is_available(close)
+                        })
+                        .unwrap_or(tab.header)
+                })
+                .or_else(|| {
+                    key.as_ref()
+                        .and_then(|key| self.adjacent(key, &topology))
+                        .map(|tab| tab.header)
+                })
+                .or_else(|| self.selected_tab().map(|tab| tab.header));
+            if let Some(target) = target {
+                let _ = tree.set_focus_for_seat(request.surface, request.seat, target);
+            } else {
+                tree.clear_focus_for_seat(request.seat);
+            }
         }
     }
 
@@ -465,13 +528,6 @@ impl Tabs {
                 }),
             );
         }
-        let bare_entry = if strip.is_none() {
-            tree.focused()
-                .filter(|node| self.tabs.iter().any(|tab| tab.header == *node))
-                .or_else(|| selected.map(|tab| tab.header))
-        } else {
-            None
-        };
         for part in &self.duplicate_parts {
             projector.clear(tree, part.node);
             tree.set_control_hidden(part.node, true);
@@ -503,15 +559,6 @@ impl Tabs {
             );
             projection.semantics.controls.extend(tab.panel);
             projection.semantics.actions = activatable(control.port.writable());
-            // A bare tab list may share a parent with its panels, so exclude each
-            // non-entry header from the sequential walk without hiding it from other input.
-            tree.set_focus_scope(
-                tab.header,
-                (strip.is_none() && bare_entry != Some(tab.header)).then(|| FocusScope {
-                    roving: true,
-                    ..Default::default()
-                }),
-            );
             for (node, part) in std::iter::once((tab.header, TAB))
                 .chain(tab.close.map(|node| (node, CLOSE)))
                 .chain(tab.panel.map(|node| (node, PANEL)))
@@ -613,7 +660,35 @@ impl Tabs {
                 },
             );
         }
+        // Hiding a close affordance can queue restoration while its tab still survives.
+        self.restore_focus(tree, control.root);
+        let bare_entry = strip
+            .is_none()
+            .then(|| {
+                tree.focused()
+                    .filter(|node| self.tabs.iter().any(|tab| tab.header == *node))
+                    .or_else(|| selected.map(|tab| tab.header))
+            })
+            .flatten();
+        for tab in &self.tabs {
+            // Non-entry headers remain available to arrow navigation and pointer input.
+            tree.set_focus_scope(
+                tab.header,
+                (strip.is_none() && bare_entry != Some(tab.header)).then(|| FocusScope {
+                    roving: true,
+                    ..Default::default()
+                }),
+            );
+        }
     }
+}
+
+pub(crate) fn nearby_tabs<'a>(order: &'a [Tab], key: &RowKey) -> impl Iterator<Item = &'a Tab> {
+    order
+        .iter()
+        .position(|tab| tab.row_key == *key)
+        .into_iter()
+        .flat_map(|index| order[index + 1..].iter().chain(order[..index].iter().rev()))
 }
 
 fn selection_eligible(tree: &UiTree, node: NodeId) -> bool {
@@ -624,23 +699,43 @@ fn selection_eligible(tree: &UiTree, node: NodeId) -> bool {
 pub(crate) struct TabTopology<'a> {
     tree: &'a UiTree,
     tabs: &'a [Tab],
+    group_disabled: bool,
 }
 
 impl<'a> TabTopology<'a> {
-    pub fn new(tree: &'a UiTree, tabs: &'a [Tab]) -> Self {
-        Self { tree, tabs }
+    pub fn new(tree: &'a UiTree, tabs: &'a [Tab], group_disabled: bool) -> Self {
+        Self {
+            tree,
+            tabs,
+            group_disabled,
+        }
+    }
+
+    fn can_select(&self, tab: &Tab) -> bool {
+        if self.group_disabled {
+            !tab.disabled
+                && self.tree.eligibility(tab.header).is_painted()
+                && !self
+                    .tree
+                    .pseudo_state(tab.header)
+                    .contains(PseudoState::EXITING)
+                && self
+                    .tree
+                    .style(tab.header)
+                    .is_some_and(|style| style.display != Display::Contents)
+        } else {
+            selection_eligible(self.tree, tab.header)
+        }
     }
 
     pub fn selectable(&self, key: &RowKey) -> Option<&'a Tab> {
         self.tabs
             .iter()
-            .find(|tab| &tab.row_key == key && selection_eligible(self.tree, tab.header))
+            .find(|tab| &tab.row_key == key && self.can_select(tab))
     }
 
     pub fn first_selectable(&self) -> Option<&'a Tab> {
-        self.tabs
-            .iter()
-            .find(|tab| selection_eligible(self.tree, tab.header))
+        self.tabs.iter().find(|tab| self.can_select(tab))
     }
 }
 

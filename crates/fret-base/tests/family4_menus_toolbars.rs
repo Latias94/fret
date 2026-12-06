@@ -672,37 +672,32 @@ fn radio_enter_on_selected_item_closes_and_group_writes_back_the_loser() {
     ui.pump(0);
     assert!(ui.tree.set_focus_in(ui.root(), ui.node("two")));
     ui.key(KeyCode::Space);
-    let key = ui
-        .base
-        .state(ui.base.control(ui.node("two")).unwrap())
-        .unwrap()
-        .edit_key()
-        .unwrap();
-    ui.set("two", true);
-    assert!(ui.acknowledge(key, true, 10));
     let one = ui.store.path("one");
     let two = ui.store.path("two");
-    // Host-owned radio losers settle through their own EditProposal instead of direct store.set.
-    assert_eq!(ui.store.get(one), Some(&UiValue::Bool(true)));
-    let loser_key = ui
-        .base
-        .state(ui.base.control(ui.node("one")).unwrap())
-        .unwrap()
-        .edit_key()
-        .unwrap();
-    let loser_actions = ui.store.drain_actions(&mut ui.tree);
-    assert!(loser_actions.iter().any(|action| matches!(
-        action,
-        UiAction::SetPath {
-            path,
-            phase: EditPhase::Commit,
-            mode: EditMode::Absolute(UiValue::Bool(false)),
-            tx,
-            ..
-        } if *path == one && tx.0 == loser_key.tx
-    )));
+    let actions = ui.store.drain_actions(&mut ui.tree);
+    let receipt = |target, checked| {
+        actions
+            .iter()
+            .find_map(|action| match action {
+                UiAction::SetPath {
+                    path,
+                    phase: EditPhase::Commit,
+                    mode: EditMode::Absolute(UiValue::Bool(value)),
+                    ..
+                } if *path == target && *value == checked => ui.base.edit_key_for_action(action),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let loser_key = receipt(one, false);
+    let winner_key = receipt(two, true);
+    assert_eq!(loser_key.tx, winner_key.tx);
+    assert!(ui.acknowledge(winner_key, true, 10));
+    assert_eq!(ui.value("one"), &UiValue::Bool(true));
+    assert_eq!(ui.value("two"), &UiValue::Bool(false));
     ui.set("one", false);
     assert!(ui.acknowledge(loser_key, false, 11));
+    ui.set("two", true);
     assert_eq!(ui.store.get(one), Some(&UiValue::Bool(false)));
     assert_eq!(ui.store.get(two), Some(&UiValue::Bool(true)));
     assert_eq!(ui.value("one"), &UiValue::Bool(false));
@@ -2153,12 +2148,28 @@ fn radio_publishes_loser_first_and_delayed_receipt_echo_cannot_reclaim_group() {
         ui.pump(0);
         ui.activate("edit_trigger", SeatId::PRIMARY).unwrap();
         ui.pump(0);
-        for (name, revision) in [("one", 10), ("two", 11)] {
-            ui.activate(name, SeatId::PRIMARY).unwrap();
-            let receipt = ui.receipt(name, true);
-            ui.base.take_delta();
-            assert!(ui.acknowledge(receipt, true, revision));
-        }
+        ui.activate("one", SeatId::PRIMARY).unwrap();
+        let first = ui.receipt("one", true);
+        let earlier_revision = u64::MAX - 2;
+        assert!(ui.acknowledge(first, true, earlier_revision));
+        ui.base.take_delta();
+        let winner = ui.activate("two", SeatId::PRIMARY).unwrap();
+        let old_node = ui.node("one");
+        let actions = ui.store.drain_actions(&mut ui.tree);
+        let loser = actions
+            .iter()
+            .find_map(|action| match action {
+                UiAction::Trigger {
+                    source,
+                    payload: Some(UiValue::Bool(false)),
+                    ..
+                } if *source == old_node => ui.base.edit_key_for_action(action),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(loser.tx, winner.tx);
+        assert!(ui.acknowledge(winner, true, earlier_revision + 1));
+        assert!(ui.acknowledge(loser, false, earlier_revision + 1));
         let one = ui.base.control(ui.node("one")).unwrap();
         let two = ui.base.control(ui.node("two")).unwrap();
         let changes: Vec<_> = ui
@@ -2793,20 +2804,23 @@ fn replay(ops: &[UiOp]) -> Result<(), &'static str> {
                 ui.pump(0);
                 let sum = ["one", "two"]
                     .iter()
-                    .filter(|key| ui.value(key).as_bool() == Some(true))
+                    .filter(|key| {
+                        ui.tree
+                            .pseudo_state(ui.node(key))
+                            .contains(PseudoState::CHECKED)
+                    })
                     .count();
                 if sum != 1 {
-                    return Err("radio did not normalize same-frame writes");
+                    return Err("radio projected more than one same-frame selection");
                 }
                 for key in ["one", "two"] {
                     let node = ui.node(key);
-                    let checked = ui.value(key).as_bool() == Some(true);
-                    if checked
-                        != ui
-                            .tree
-                            .semantic_flags(node)
-                            .contains(SemanticsFlags::CHECKED)
-                        || checked != ui.tree.pseudo_state(node).contains(PseudoState::CHECKED)
+                    if ui.value(key).as_bool() != Some(true)
+                        || ui.tree.pseudo_state(node).contains(PseudoState::CHECKED)
+                            != ui
+                                .tree
+                                .semantic_flags(node)
+                                .contains(SemanticsFlags::CHECKED)
                     {
                         return Err("radio projections diverged");
                     }
@@ -2817,17 +2831,26 @@ fn replay(ops: &[UiOp]) -> Result<(), &'static str> {
                 ui.activate("edit_trigger", SeatId::PRIMARY);
                 ui.pump(0);
                 ui.set("two", false);
-                ui.pump(0);
                 ui.set("show_two", true);
+                ui.pump(0);
                 ui.set("two", true);
                 ui.pump(0);
-                if ui.value("two").as_bool() != Some(true) {
+                if !ui
+                    .tree
+                    .pseudo_state(ui.node("two"))
+                    .contains(PseudoState::CHECKED)
+                {
                     return Err("external write did not choose the new radio winner");
                 }
                 ui.set("show_two", false);
                 ui.pump(0);
-                if ui.value("one").as_bool() != Some(false) {
-                    return Err("retired winner resurrected a stale member");
+                if ui
+                    .tree
+                    .pseudo_state(ui.node("one"))
+                    .contains(PseudoState::CHECKED)
+                    != (ui.value("one").as_bool() == Some(true))
+                {
+                    return Err("retired winner did not reconcile the remaining canonical value");
                 }
                 ui.key(KeyCode::Escape);
             }

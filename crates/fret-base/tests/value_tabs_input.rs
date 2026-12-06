@@ -1,7 +1,8 @@
 use fret_base::BaseRuntime;
 use fret_core::{
-    InputEvent, KeyCode, KeyStroke, NavDirection, PointerButton, PointerId, UiAction, UiTree,
-    input::{DispatchOptions, PointerPhase},
+    InputEvent, InputRoutePolicy, InputRoutingVerdict, KeyCode, KeyStroke, NavDirection,
+    PointerButton, PointerId, UiAction, UiTree,
+    input::{DispatchOptions, PointerPhase, ShortcutPlatform},
     layout::{LayoutPass, ViewportMetrics},
 };
 use fret_data::{DataStore, parse_blueprint};
@@ -119,6 +120,58 @@ fn tabs_middle_close_requires_accepted_hits_and_stays_within_slop() {
         base.dispatch(&mut tree, &mut store, surface, event, Default::default());
     }
     assert!(store.drain_actions(&mut tree).is_empty());
+
+    assert!(tree.set_focus_in(surface, header));
+    let primary_w = InputEvent::KeyDown {
+        stroke: KeyStroke::logical(
+            KeyCode::Character("w".into()),
+            ShortcutPlatform::Control.primary_modifiers(),
+        ),
+        repeat: false,
+    };
+    tree.set_shortcut_platform(ShortcutPlatform::Control);
+    let press = base.dispatch(
+        &mut tree,
+        &mut store,
+        surface,
+        down.clone(),
+        Default::default(),
+    );
+    assert_eq!(press.verdict, InputRoutingVerdict::ControlDefault);
+    assert!(
+        tree.set_active_stack_scope(header, Some(InputRoutePolicy::EngineOnly))
+            .is_some()
+    );
+    for event in [up.clone(), primary_w.clone()] {
+        let pass = base.dispatch(&mut tree, &mut store, surface, event, Default::default());
+        assert_eq!(pass.verdict, InputRoutingVerdict::PassToEngine);
+        assert!(!pass.consumed);
+    }
+    tree.set_active_stack_scope(header, None);
+    let release = base.dispatch(
+        &mut tree,
+        &mut store,
+        surface,
+        up.clone(),
+        Default::default(),
+    );
+    assert!(!release.consumed);
+    assert!(store.drain_actions(&mut tree).is_empty());
+
+    assert!(
+        base.dispatch(
+            &mut tree,
+            &mut store,
+            surface,
+            primary_w,
+            Default::default()
+        )
+        .consumed
+    );
+    assert!(matches!(
+        store.drain_actions(&mut tree).as_slice(),
+        [UiAction::Trigger { payload: Some(value), .. }] if value.as_str() == Some("first")
+    ));
     for event in [down, up] {
         base.dispatch(&mut tree, &mut store, surface, event, Default::default());
     }

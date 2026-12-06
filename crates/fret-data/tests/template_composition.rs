@@ -1,5 +1,125 @@
-use fret_core::{ChangeSource, EventKind, NodeKind, UiAction, UiTree, layout::Length};
-use fret_data::{DataStore, blueprint::parse_blueprint, patch::mount_blueprint};
+use fret_core::{
+    ChangeSource, EditMode, EditPhase, EventKind, NodeKind, UiAction, UiTree, layout::Length,
+};
+use fret_data::{
+    DataStore, UiValue,
+    blueprint::parse_blueprint,
+    patch::{CustomTagSpec, MountOptions, mount_blueprint},
+    schema::{ControlPortSpec, PortKind, PropSpec, PropType},
+};
+
+#[test]
+fn numeric_edit_ports_validate_strict_and_forwarded_write_domains() {
+    const NUMBER: ControlPortSpec = ControlPortSpec::value(PortKind::Number);
+    const TAGS: &[CustomTagSpec] = &[CustomTagSpec::new("drag_number", &[])
+        .with_properties(&[
+            NUMBER.value_properties()[0],
+            NUMBER.value_properties()[1],
+            PropSpec::new("integer", PropType::Bool),
+            PropSpec::new("allow-empty", PropType::Bool),
+        ])
+        .with_control_metadata(&[NUMBER], &[])];
+    let direct = "drag_number { value <=> amount; @flags }";
+    let wrapper = r#"
+        template Inner {
+            param inout input: Number? = null
+            drag_number { value <=>? input; @flags }
+        }
+        template Outer {
+            param inout value: Number? = null
+            Inner(input <=>? value)
+        }
+    "#;
+    for (kind, flags, accepted) in [
+        ("Int", "", false),
+        ("Int", "integer: true;", true),
+        ("Number", "", true),
+        ("Number", "allow-empty: true;", false),
+        ("Number?", "allow-empty: true;", true),
+    ] {
+        for (templates, body) in [("", direct), (wrapper, "Outer(value <=> amount)")] {
+            let source = format!(
+                "@fret(1)\nstate amount: {kind} = 2\n{templates}\ntemplate Main {{ {body} }}"
+            )
+            .replace("@flags", flags);
+            let result = parse_blueprint(&source).unwrap().compile(TAGS);
+            if accepted {
+                let program = result.unwrap();
+                program
+                    .mount(
+                        &mut UiTree::new(),
+                        &mut DataStore::new(),
+                        "Main",
+                        MountOptions::default(),
+                    )
+                    .unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.message.contains("two-way write domain"), "{error}");
+            }
+        }
+    }
+
+    let error = parse_blueprint(
+        r#"@fret(1)
+        template ReadOnly {
+            param width: Length = 8px
+            drag_number { value <=>? width }
+        }
+        template Main { ReadOnly() }"#,
+    )
+    .unwrap()
+    .compile(TAGS)
+    .unwrap_err();
+    assert!(
+        error.message.contains("`drag_number` property `value`")
+            && error.message.contains("length"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_forwarded_value_port_preserves_typed_row_keys() {
+    const PICK: ControlPortSpec = ControlPortSpec::value(PortKind::Value);
+    const TAGS: &[CustomTagSpec] = &[CustomTagSpec::new("picker", &[])
+        .with_properties(&PICK.value_properties())
+        .with_control_metadata(&[PICK], &[])];
+    let program = parse_blueprint(
+        r#"@fret(1)
+        state selected: RowKey? = 1
+        template Picker {
+            param inout selected: RowKey? = null
+            picker { value <=>? selected }
+        }
+        template Main { Picker(selected <=> selected) }
+        "#,
+    )
+    .unwrap()
+    .compile(TAGS)
+    .unwrap();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = program
+        .mount(&mut tree, &mut store, "Main", MountOptions::default())
+        .unwrap();
+    let picker = tree.children(mount.root())[0];
+    let path = mount.write_binding(picker, "value").unwrap().path;
+    assert_eq!(
+        mount.active_prop(&store, picker, "value"),
+        Some(UiValue::I64(1))
+    );
+    let selected = UiValue::U64(u64::MAX);
+    tree.emit_path_edit(
+        picker,
+        path,
+        EditMode::Absolute(selected.clone()),
+        EditPhase::Commit,
+        ChangeSource::Programmatic,
+    );
+    assert!(store.drain_actions(&mut tree).is_empty());
+    mount.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(mount.active_prop(&store, picker, "value"), Some(selected));
+}
 
 fn mount(source: &str) -> (UiTree, DataStore, fret_data::patch::MountedBlueprint) {
     let mut tree = UiTree::new();

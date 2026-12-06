@@ -219,7 +219,7 @@ impl DataStore {
         if self
             .local_edits
             .keys()
-            .any(|&active| self.row_source_path(active) == source)
+            .any(|&(active, _)| self.row_source_path(active) == source)
         {
             return Err(InspectionWriteError::ActiveEdit);
         }

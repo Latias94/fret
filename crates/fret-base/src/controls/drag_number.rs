@@ -463,9 +463,17 @@ impl DragNumber {
                     draft.phase == DraftPhase::Editing
                         && draft.scrub.is_none()
                         && draft.text.is_some()
-                        && scalar(&draft.value).is_some()
+                        && control.draft_value().and_then(scalar).is_some()
                         && !matches!(control.issue(), Some(WriteIssue::Rejected(issue)) if issue.code == INVALID_NUMBER)
                 }))
+    }
+
+    pub(crate) fn scrub_active(&self, control: &ControlState) -> bool {
+        self.pressed.is_some()
+            || control
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.scrub.is_some())
     }
 
     pub fn label(&self, value: &UiValue) -> SmolStr {
@@ -622,7 +630,7 @@ impl DragNumber {
             }
             if valid {
                 projection.semantics.numeric = Some(numeric);
-                if editable {
+                if editable && !self.scrub_active(control) {
                     projection.semantics.actions = SemanticsActions::SET_VALUE
                         | SemanticsActions::INCREMENT
                         | SemanticsActions::DECREMENT;

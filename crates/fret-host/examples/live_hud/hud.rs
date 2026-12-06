@@ -223,13 +223,14 @@ impl Hud {
 
     fn drain_actions(&mut self, now: Instant) -> Result<Option<UiAction>> {
         let mut forwarded = None;
-        loop {
-            self.store
-                .resolve_authored_events(&mut self.tree, |_, _, _| false);
-            if self.tree.pending_actions().is_empty() {
-                break;
+        while self.store.has_pending_publication(&self.tree) {
+            let batch = self
+                .store
+                .publish_frame(&mut self.tree, [&mut self.mounted])?;
+            for request in batch.confirmations {
+                self.store.resolve_confirmation(&self.tree, request, false);
             }
-            for action in self.tree.drain_actions().collect::<Vec<_>>() {
+            for action in batch.actions.into_iter().map(|item| item.action) {
                 if let Some(tap) = self.tools.event_tap() {
                     tap.record_action(&self.store, &action);
                     match self.tools.handle_action(
@@ -246,21 +247,19 @@ impl Hud {
                         _ => {}
                     }
                 }
-                if let Some(action) = self.store.route_action(self.tree.id(), action) {
-                    if let UiAction::Trigger { action, .. } = &action
-                        && let Some(status) = match self.store.action_interner().resolve(*action) {
-                            Some("hud.shield") => Some("Shield deployed"),
-                            Some("hud.pulse") => Some("Pulse emitted"),
-                            Some("hud.repair") => Some("Repair engaged"),
-                            Some("hud.scan") => Some("Scan started"),
-                            _ => None,
-                        }
-                    {
-                        set(&mut self.store, "hud.status", UiValue::Str(status.into()));
-                        self.fired_at = Some(now);
+                if let UiAction::Trigger { action, .. } = &action
+                    && let Some(status) = match self.store.action_interner().resolve(*action) {
+                        Some("hud.shield") => Some("Shield deployed"),
+                        Some("hud.pulse") => Some("Pulse emitted"),
+                        Some("hud.repair") => Some("Repair engaged"),
+                        Some("hud.scan") => Some("Scan started"),
+                        _ => None,
                     }
-                    forwarded.get_or_insert(action);
+                {
+                    set(&mut self.store, "hud.status", UiValue::Str(status.into()));
+                    self.fired_at = Some(now);
                 }
+                forwarded.get_or_insert(action);
             }
         }
         Ok(forwarded)

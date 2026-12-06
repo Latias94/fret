@@ -25,7 +25,7 @@ pub use behaviors::{
     CollectionTopology, ControlledValue, CoreEditProposal, EditAddress, EditSession,
     InputRoutePolicy, ItemEligibility, NavDelegate, PopupHopCredential, RoutingVerdict, ScopeId,
     ScopeKind, ScopePolicy, ScopeTree, SeatSelectionCursor, SelectionCore, SelectionDelta,
-    TransactionSink, TransactionTargetStatus,
+    TransactionSink, TransactionTargetStatus, WriterAuthority,
 };
 pub use eligibility::NodeEligibility;
 pub use fret_render::SurfaceMapping;

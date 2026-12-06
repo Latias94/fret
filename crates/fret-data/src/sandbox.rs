@@ -551,6 +551,10 @@ impl Sandbox {
             Ok(Some(Self { policy: Arc::new(policy.clone()), namespace: namespace.clone() }))
         };
         pub(crate) fn access(&self, store: &DataStore, name: &str, origin: PathOrigin,
+            write: bool, span: Span) -> Checked<()> =
+            self.access_in(store, &self.namespace, name, origin, write, span);
+        /// Checks a resolved path against its mount's private storage namespace.
+        pub(crate) fn access_in(&self, store: &DataStore, namespace: &MountId, name: &str, origin: PathOrigin,
             write: bool, span: Span) -> Checked<()> = {
             use PathOrigin::*;
             let visible = store.find_path(name).is_none_or(|id| {
@@ -560,8 +564,8 @@ impl Sandbox {
                 Host => !name.starts_with("mod.") && !name.starts_with("ai.")
                     && self.policy.readable_host_paths.matching(name, '.').is_some()
                     && (!write || self.policy.writable_host_paths.matching(name, '.').is_some()),
-                Local => self.namespace.contains(name),
-                Token => !write && (self.namespace.contains(name) || is_system_token(name)),
+                Local => namespace.contains(name),
+                Token => !write && (namespace.contains(name) || is_system_token(name)),
                 Asset => !write && binding_uri(name).is_some_and(|uri| self.policy.check_asset(uri, span).is_ok()),
             };
             let kind = if write { ValidationKind::WritePath } else { ValidationKind::ReadPath };

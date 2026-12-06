@@ -14,6 +14,7 @@ use crate::{
     },
     environment::{NAMES as SURFACE_ENV_NAMES, SurfaceEnvironment},
     expr::{CompiledExpr as Expr, EvalError, EvalScratch, NodeMetrics, PathAccess, VectorChannel},
+    frame::{ConfirmationRequest, PublishedAction, SettlementOutcome},
     i18n::Localizer,
     macros::{accessors, data_records},
     patch::{
@@ -31,9 +32,9 @@ use crate::{
 };
 use UiValue::{Bool, I64, Null, Str};
 use fret_core::{
-    ActionInterner, EditMode, EditPhase, FrameDiagnosticRecord, MaterialPaintLease, NodeId,
-    NodeKind, OccupantId, PseudoState, RemovalCursor, SeatId, TransactionId, TreeId, UiAction,
-    UiTree,
+    ActionInterner, CoreEditProposal, EditMode, EditPhase, FrameDiagnosticRecord,
+    MaterialPaintLease, NodeId, NodeKind, OccupantId, PseudoState, RemovalCursor, SeatId,
+    TransactionId, TreeId, UiAction, UiTree, WriterAuthority,
     input::{AuthoredInputRoute, InputRoleBinding},
     layout::Direction,
 };
@@ -137,6 +138,7 @@ struct MountRuntime {
     input: Option<MountInput>,
     namespace: MountId,
     pooled: bool,
+    transactional_row_sources: FxHashSet<PathId>,
     sources: MountSources,
     owned_paths: FxHashSet<PathId>,
     changes: MountChanges,
@@ -323,7 +325,7 @@ struct Journal {
     input_registered: bool,
     surfaces: SmallVec<[(TreeId, NodeId); 1]>,
     surface_updates: SmallVec<[((TreeId, NodeId), PublishedSurfaceEnvironment); 1]>,
-    local_edits: FxHashMap<PathId, Option<LocalEdit>>,
+    local_edits: FxHashMap<LocalAddress, Option<LocalEdit>>,
     value_revision: u64,
     privacy_generation: u64,
     evaluation_faults: EvaluationFaultCounts,
@@ -332,6 +334,7 @@ struct Journal {
 struct PublicationBatch {
     id: PublishBatchId,
     stage: PublicationStage,
+    new_mounts: FxHashSet<MountToken>,
     checkpoints: Vec<Journal>,
     notifications: MountNotifications,
     changed_at: FxHashMap<PathId, u64>,
@@ -339,6 +342,40 @@ struct PublicationBatch {
     gpu: FxHashMap<MountToken, (NodeId, GpuAdmissionBudget)>,
     action_projections: FxHashSet<PathId>,
     closing_layers: SmallVec<[NodeId; 4]>,
+}
+
+pub(crate) struct Publication<'a>(&'a mut DataStore);
+
+impl std::ops::Deref for Publication<'_> {
+    type Target = DataStore;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for Publication<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        self.0.discard_publication();
+    }
+}
+
+struct MountSourceLease<'a> {
+    store: &'a mut DataStore,
+    mount: MountToken,
+    sources: MountSources,
+}
+
+impl Drop for MountSourceLease<'_> {
+    fn drop(&mut self) {
+        *self.store.mount_sources_mut(self.mount) = mem::take(&mut self.sources);
+    }
 }
 
 pub(crate) type MountNotifications = FxHashMap<PathId, (UiValue, bool)>;
@@ -466,11 +503,24 @@ impl InputProfilePaths {
     }
 }
 
+type LocalAddress = (PathId, Option<VectorChannel>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LocalEditOwner {
+    tree: TreeId,
+    source: NodeId,
+    seat: SeatId,
+    tx: TransactionId,
+}
+
 #[derive(Clone)]
 struct LocalEdit {
-    owner: (TreeId, NodeId, SeatId, TransactionId),
+    owner: LocalEditOwner,
+    occupant: Option<OccupantId>,
     baseline: UiValue,
+    version_path: PathId,
     revision: u64,
+    current: UiValue,
 }
 
 pub(crate) fn next_id() -> u64 {
@@ -809,7 +859,10 @@ pub struct DataStore {
     trees: FxHashMap<TreeId, TreeSubscriptions>,
     surface_env: BTreeMap<(TreeId, NodeId), PublishedSurfaceEnvironment>,
     surface_removals: FxHashMap<TreeId, SurfaceRemovals>,
-    local_edits: FxHashMap<PathId, LocalEdit>,
+    local_edits: FxHashMap<LocalAddress, LocalEdit>,
+    pub(crate) published_begins: FxHashMap<(TreeId, TransactionId), SmallVec<[PublishedAction; 2]>>,
+    pub(crate) confirmation_decisions: Vec<(ConfirmationRequest, bool)>,
+    local_receipts: FxHashMap<TreeId, SmallVec<[crate::frame::EditSettlement; 4]>>,
     retiring_projections: FxHashMap<TreeId, FxHashSet<PathId>>,
     pub(crate) events: FxHashMap<(TreeId, NodeId), RegisteredEvents>,
     scratch: EvalScratch,
@@ -832,6 +885,8 @@ impl Default for DataStore {
             projection_work: SmallVec::new(), journal: None, publication: None, batch: None, motion_epochs: FxHashMap::default(), retired_deltas: FxHashMap::default(), mounts: FxHashMap::default(), watches: FxHashMap::default(),
             row_watches: FxHashMap::default(), dropped_mounts: Arc::default(), local_edits: FxHashMap::default(),
             retiring_projections: FxHashMap::default(), events: FxHashMap::default(),
+            published_begins: FxHashMap::default(), confirmation_decisions: Vec::new(),
+            local_receipts: FxHashMap::default(),
             choreography: Default::default(),
             materials: Default::default(), material_sources: FxHashMap::default(), material_paint_revisions: FxHashMap::default(),
             gpu_device_limits: None, gpu_surface_limits: FxHashMap::default(),
@@ -904,12 +959,13 @@ impl DataStore {
         self.batch.as_ref().map(|batch| (batch.id, batch.stage))
     }
 
-    pub(crate) fn begin_publication(&mut self) {
+    pub(crate) fn begin_publication(&mut self) -> Publication<'_> {
         assert!(self.batch.is_none(), "nested frame publication");
         self.reap_dropped_mounts();
         self.batch = Some(PublicationBatch {
             id: PublishBatchId(next_id()),
             stage: PublicationStage::PhaseAStaging,
+            new_mounts: FxHashSet::default(),
             checkpoints: Vec::new(),
             notifications: FxHashMap::default(),
             changed_at: FxHashMap::default(),
@@ -918,6 +974,7 @@ impl DataStore {
             action_projections: FxHashSet::default(),
             closing_layers: SmallVec::new(),
         });
+        Publication(self)
     }
 
     pub(crate) fn start_atomic_publish(
@@ -944,16 +1001,122 @@ impl DataStore {
     }
 
     pub(crate) fn finish_publication(&mut self, tree: &mut UiTree) -> PublishBatchId {
+        let unused = mem::take(&mut self.batch.as_mut().expect("active publication").new_mounts);
+        for mount in unused {
+            self.remove_mount(mount);
+        }
         self.end_publication(tree, true)
     }
 
     pub(crate) fn reject_publication(&mut self, tree: &mut UiTree) {
-        let checkpoints =
-            mem::take(&mut self.batch.as_mut().expect("staged publication").checkpoints);
-        for checkpoint in checkpoints.into_iter().rev() {
+        let batch = self.discard_publication().expect("staged publication");
+        tree.record_diagnostic(FrameDiagnosticRecord::PublicationBatch {
+            batch_id: batch.0,
+            committed: false,
+            rejected_mounts: 1,
+        });
+    }
+
+    fn discard_publication(&mut self) -> Option<PublishBatchId> {
+        let batch = self.batch.take()?;
+        self.publication = None;
+        if let Some(journal) = self.journal.take() {
+            self.rollback_checkpoint(journal);
+        }
+        for checkpoint in batch.checkpoints.into_iter().rev() {
             self.rollback_checkpoint(checkpoint);
         }
-        self.end_publication(tree, false);
+        for mount in batch.new_mounts {
+            self.remove_mount(mount);
+        }
+        Some(batch.id)
+    }
+
+    pub(crate) fn remember_local_receipts(
+        &mut self,
+        tree: &UiTree,
+        settlements: &[crate::frame::EditSettlement],
+    ) {
+        if settlements.is_empty() {
+            return;
+        }
+        let receipts = self.local_receipts.entry(tree.id()).or_default();
+        receipts.retain(|receipt| receipt.occupant.is_live_in(tree));
+        for &receipt in settlements
+            .iter()
+            .filter(|receipt| receipt.occupant.is_live_in(tree))
+        {
+            if let Some(previous) = receipts
+                .iter_mut()
+                .find(|previous| previous.occupant == receipt.occupant)
+            {
+                *previous = receipt;
+            } else {
+                receipts.push(receipt);
+            }
+        }
+    }
+
+    /// Claims a mounted local edit's receipt after the store publishes it.
+    pub fn take_edit_settlement(
+        &mut self,
+        tree: TreeId,
+        tx: TransactionId,
+    ) -> Option<crate::frame::EditSettlement> {
+        let outcomes = self.local_receipts.get_mut(&tree)?;
+        let index = outcomes.iter().position(|outcome| outcome.tx == tx)?;
+        Some(outcomes.swap_remove(index))
+    }
+
+    /// Reads the latest retained receipt for an edit, before its controller claims it.
+    pub fn edit_settlement(
+        &self,
+        tree: TreeId,
+        tx: TransactionId,
+    ) -> Option<crate::frame::EditSettlement> {
+        self.local_receipts
+            .get(&tree)?
+            .iter()
+            .copied()
+            .find(|receipt| receipt.tx == tx)
+    }
+
+    /// Reads one member's local receipt, including in edits shared by several controls.
+    pub fn edit_settlement_for(
+        &self,
+        occupant: OccupantId,
+        tx: TransactionId,
+    ) -> Option<crate::frame::EditSettlement> {
+        self.local_receipts
+            .get(&occupant.tree)?
+            .iter()
+            .copied()
+            .find(|receipt| receipt.tx == tx && receipt.occupant == occupant)
+    }
+
+    /// Claims one member's local receipt, including in edits shared by several controls.
+    pub fn take_edit_settlement_for(
+        &mut self,
+        occupant: OccupantId,
+        tx: TransactionId,
+    ) -> Option<crate::frame::EditSettlement> {
+        let receipts = self.local_receipts.get_mut(&occupant.tree)?;
+        let index = receipts
+            .iter()
+            .position(|receipt| receipt.tx == tx && receipt.occupant == occupant)?;
+        Some(receipts.swap_remove(index))
+    }
+
+    /// Whether the next publication has actions, confirmation decisions, or retired edits to release.
+    pub fn has_pending_publication(&self, tree: &UiTree) -> bool {
+        tree.has_input_output()
+            || self
+                .confirmation_decisions
+                .iter()
+                .any(|(request, _)| request.event.source_occupant().tree == tree.id())
+            || self.published_begins.iter().any(|(&(owner, _), begins)| {
+                owner == tree.id() && begins.iter().any(|begin| !begin.is_live(tree))
+            })
     }
 
     fn end_publication(&mut self, tree: &mut UiTree, committed: bool) -> PublishBatchId {
@@ -1162,6 +1325,9 @@ impl DataStore {
             self.notify(path, Some(&old), changed);
         }
         let result = publish(self);
+        if let Some(batch) = &mut self.batch {
+            batch.new_mounts.remove(&owner);
+        }
         let publication = self.publication.take().expect("active mount publication");
         self.publication = outer;
         for (path, (old, changed)) in publication.notifications {
@@ -1198,14 +1364,32 @@ impl DataStore {
 
     /// Reports whether a settled layout can refresh a binding on the given surface.
     pub fn has_pending_layout_feedback(&self, tree: &UiTree, surface: NodeId) -> bool {
+        self.pending_layout_feedback(tree, surface, false)
+    }
+
+    pub(crate) fn pending_layout_feedback(
+        &self,
+        tree: &UiTree,
+        surface: NodeId,
+        proved: bool,
+    ) -> bool {
         let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get(&tree.id()) else {
             return false;
         };
         let settled = tree.settled_layout_revision();
         let revision = tree.layout_feedback_revision();
-        subs.layout.values().any(|samples| {
+        subs.layout.iter().any(|(owner, samples)| {
+            let containers = self
+                .mounts
+                .get(owner)
+                .map(|mount| &mount.changes.proved_containers);
+            if proved && containers.is_none_or(FxHashSet::is_empty) {
+                return false;
+            }
             samples.iter().any(|(node, sample)| {
-                if sample.settled_revision == settled {
+                if sample.settled_revision == settled
+                    || proved && !containers.is_some_and(|containers| containers.contains(&node))
+                {
                     return false;
                 }
                 let changed = sample.read(tree, node).changes(sample.metrics);
@@ -1221,6 +1405,24 @@ impl DataStore {
                     })
             })
         })
+    }
+
+    pub(crate) fn layout_feedback_bound(&self, tree: &UiTree) -> usize {
+        let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get(&tree.id()) else {
+            return 0;
+        };
+        subs.layout
+            .keys()
+            .filter_map(|owner| self.mounts.get(owner))
+            .flat_map(|mount| mount.changes.proved_containers.iter())
+            .filter_map(|&node| nodes.get(node))
+            .map(|node| {
+                node.bindings
+                    .iter()
+                    .map(|&id| subs.bindings[id].expr.self_metrics().count_ones() as usize)
+                    .sum::<usize>()
+            })
+            .sum()
     }
 
     pub const INSPECT_COLLECTION_LIMIT: usize = 50;
@@ -2023,6 +2225,7 @@ impl DataStore {
 
     pub(crate) fn restore_pooled_default(&mut self, path: PathId, value: UiValue) {
         if let Some(index) = self.state.interner.index(path) {
+            self.touch(path);
             self.state.paths[index].state_edited = false;
             self.write(path, value);
         }
@@ -2161,6 +2364,31 @@ impl DataStore {
         self.state
             .staged_projection(path, &staged.0)
             .or_else(|| self.public_value(path).cloned())
+    }
+
+    pub(crate) fn changes_request_readback(
+        &mut self,
+        staged: &StagedWrites,
+        path: PathId,
+        scope: (MountToken, &UiTree, SeatId, NodeId),
+    ) -> bool {
+        if self.public_value(path).is_none() || staged.0.is_empty() {
+            return false;
+        }
+        if staged.0.contains_key(&path) {
+            return true;
+        }
+        let readback = Expr::Direct(path);
+        let hosts = FxHashSet::default();
+        let before = self.evaluate_staged(
+            &readback,
+            &StagedWrites::default(),
+            &hosts,
+            usize::MAX,
+            scope,
+        );
+        let after = self.evaluate_staged(&readback, staged, &hosts, usize::MAX, scope);
+        matches!((before, after), (Ok(before), Ok(after)) if before != after)
     }
 
     fn stage_value(
@@ -2310,6 +2538,22 @@ impl DataStore {
         self.state.row_source_path(path)
     }
 
+    pub(crate) fn register_mount_row_writer(&mut self, mount: MountToken, source: PathId) -> bool {
+        self.slot(source).is_some()
+            && self
+                .mounts
+                .get_mut(&mount)
+                .is_some_and(|mount| mount.transactional_row_sources.insert(source))
+    }
+
+    pub(crate) fn registered_row_writer(&self, projection: PathId, source: PathId) -> bool {
+        self.state
+            .projections
+            .get(&projection)
+            .and_then(|row| self.mounts.get(&row.owner))
+            .is_some_and(|mount| mount.transactional_row_sources.contains(&source))
+    }
+
     /// Returns the base value path and component backing a controller's scalar path.
     pub fn vector_projection(&self, path: PathId) -> Option<(PathId, VectorChannel)> {
         self.state
@@ -2388,7 +2632,12 @@ impl DataStore {
     }
 
     fn queued_projections(&self, tree: &UiTree) -> FxHashSet<PathId> {
-        let mut pending = self.action_projections(tree.pending_actions());
+        let open = self
+            .published_begins
+            .iter()
+            .filter(|(key, _)| key.0 == tree.id())
+            .flat_map(|(_, begins)| begins.iter().map(|begin| &begin.action));
+        let mut pending = self.action_projections(tree.pending_actions().iter().chain(open));
         if let Some(batch) = &self.batch {
             pending.extend(&batch.action_projections);
         }
@@ -2451,7 +2700,7 @@ impl DataStore {
     }
 
     fn retire_projection(&mut self, path: PathId) {
-        self.local_edits.remove(&path);
+        self.retire_local_path(path);
         self.reset_source(path);
         self.state.forget_projection(path);
         self.state.topology.1.remove(&path);
@@ -2674,6 +2923,8 @@ impl DataStore {
             }
         };
         pub(crate) fn mount_changes(&self, token: MountToken) -> Option<&MountChanges> = Some(&self.mounts.get(&token)?.changes);
+        pub(crate) fn mount_namespace(&self, token: MountToken) -> Option<&MountId> =
+            Some(&self.mounts.get(&token)?.namespace);
         pub(crate) fn mount_changes_mut(&mut self, token: MountToken) -> &mut MountChanges = &mut self.mounts.get_mut(&token).expect("active mount").changes;
         pub(crate) fn mount_sources_mut(&mut self, token: MountToken) -> &mut MountSources = &mut self.mounts.get_mut(&token).expect("active mount").sources;
         pub(crate) fn has_structural_reads(&self, token: MountToken) -> bool = self.mounts.get(&token)
@@ -2688,20 +2939,17 @@ impl DataStore {
             }
             Ok(value)
         };
+        /// Borrows a mount's sources while its candidate reads and stages store values.
+        pub(crate) fn prepare_owned_mount<T>(&mut self, mount: MountToken, operation: impl FnOnce(&mut Self, &MountSources) -> Checked<T>) -> Checked<(T, MountNotifications)> = {
+            let sources = mem::take(self.mount_sources_mut(mount));
+            let lease = MountSourceLease { store: self, mount, sources };
+            lease.store.prepare_mount(mount, |store| operation(store, &lease.sources))
+        };
         /// Stages edits without notifying binding or structural readers.
         pub(crate) fn prepare_mount<T>(&mut self, mount: MountToken, operation: impl FnOnce(&mut Self) -> Checked<T>) -> Checked<(T, MountNotifications)> = {
             self.reap_dropped_mounts();
-            let state = &self.state;
             debug_assert!(self.journal.is_none());
-            self.journal = Some(Journal {
-                mount, paths: state.paths.len(), temporary_cursor: state.interner.temporary_cursor(),
-                added: SmallVec::new(), actions: state.actions.checkpoint(), work: state.derived_work.clone(),
-                environment: state.environment.clone(), touched: FxHashMap::default(), topology: None,
-                projected: FxHashSet::default(), input_registered: false, surfaces: SmallVec::new(),
-                surface_updates: SmallVec::new(), local_edits: FxHashMap::default(),
-                value_revision: self.value_revision, privacy_generation: self.privacy_generation,
-                evaluation_faults: self.evaluation_faults,
-            });
+            self.journal = Some(self.checkpoint(mount));
             let result = operation(self);
             let journal = self.journal.take().expect("active store transaction");
             match result {
@@ -2813,44 +3061,18 @@ impl DataStore {
         /// Applies UI-local edits and returns host edits and triggers in their original order.
         pub fn drain_actions(&mut self, tree: &mut UiTree) -> Vec<UiAction> =
             {
-                self.resolve_authored_events(tree, |_, _, _| false);
-                let id = tree.id();
-                tree.drain_actions().filter_map(|action| self.route_action(id, action)).collect()
+                self.drain_actions_intercepting(tree, |_, _, _| false, |_, _, _| false)
+                    .into_iter().map(|item| item.action).collect()
             };
         /// Routes one action after any host-owned action consumers have inspected it.
         pub fn route_action(&mut self, tree: TreeId, action: UiAction) -> Option<UiAction> = {
-            let UiAction::SetPath { source, path, mode, phase, source_kind, reason, seat, surface, tx, channel } = action else { return Some(action); };
-            self.reap_dropped_mounts();
-            let host = self.origin(path) == Some(Host);
-            let retiring_host_edit = host && phase == EditPhase::Cancel
-                && self.retiring_projections.get(&tree).is_some_and(|paths| paths.contains(&path));
-            if !retiring_host_edit && !self.is_writable(path) { return None; }
-            let projection = self.vector_projection(path);
-            let (base, selected) = projection.map_or((path, channel), |(base, channel)| (base, Some(channel)));
-            if !host && phase == EditPhase::Cancel {
-                self.route_local_edit(path, (tree, source, seat, tx), phase, mode);
-                return None;
-            }
-            match &mode {
-                EditMode::RelativeDelta(delta) if !delta.is_finite() => return None,
-                EditMode::Absolute(value) if phase != EditPhase::Cancel || *value != Null => {
-                    let limit = self.trees.get(&tree).and_then(|tree| tree.nodes.get(source)).and_then(|node| node.max_string_bytes);
-                    let valid = if retiring_host_edit {
-                        value_is_finite(value)
-                    } else if let Some(channel) = selected {
-                        self.public_value(base).and_then(|vector| channel.merge(vector, value)).is_some_and(|value| self.can_set_value(base, &value))
-                    } else { self.can_set_value(path, value) };
-                    if limit.is_some_and(|max| !value.strings_fit(max)) || !valid { return None; }
-                }
-                _ => {}
-            }
-            if host { return Some(UiAction::SetPath { source, path: base, mode, phase, source_kind, reason, seat, surface, tx, channel: selected }); }
-            self.route_local_edit(path, (tree, source, seat, tx), phase, mode);
-            None
+            self.route_edit(tree, action, None, None, None).0
         };
         pub(crate) fn evaluate_derived(&mut self, tree: &mut UiTree) -> usize = {
             self.reap_dropped_mounts();
-            self.release_delivered_projections(tree);
+            if self.batch.is_none() {
+                self.release_delivered_projections(tree);
+            }
             self.prune_surface_environments(tree);
             self.sync_mount_input(tree);
             self.sync_localizer();
@@ -2885,6 +3107,64 @@ impl DataStore {
                 self.sync_localizer();
             }
         }
+    }
+
+    fn checkpoint(&self, mount: MountToken) -> Journal {
+        let state = &self.state;
+        Journal {
+            mount,
+            paths: state.paths.len(),
+            temporary_cursor: state.interner.temporary_cursor(),
+            added: SmallVec::new(),
+            actions: state.actions.checkpoint(),
+            work: state.derived_work.clone(),
+            environment: state.environment.clone(),
+            touched: FxHashMap::default(),
+            topology: None,
+            projected: FxHashSet::default(),
+            input_registered: false,
+            surfaces: SmallVec::new(),
+            surface_updates: SmallVec::new(),
+            local_edits: FxHashMap::default(),
+            value_revision: self.value_revision,
+            privacy_generation: self.privacy_generation,
+            evaluation_faults: self.evaluation_faults,
+        }
+    }
+
+    /// Runs a group of local path edits in a savepoint of the enclosing publication.
+    pub(crate) fn with_local_edit_checkpoint<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> Result<T, SettlementOutcome>,
+    ) -> Result<T, SettlementOutcome> {
+        self.reap_dropped_mounts();
+        let parent = self.journal.take();
+        self.journal = Some(self.checkpoint(MountToken::default()));
+        let result = edit(self);
+        let checkpoint = mem::replace(&mut self.journal, parent).expect("local edit checkpoint");
+        if result.is_err() {
+            self.rollback_checkpoint(checkpoint);
+        } else if let Some(parent) = &mut self.journal {
+            for (path, before) in checkpoint.touched {
+                if self
+                    .state
+                    .interner
+                    .index(path)
+                    .is_some_and(|index| index < parent.paths)
+                    && !PathInterner::temporary_since(path, parent.temporary_cursor)
+                {
+                    parent.touched.entry(path).or_insert(before);
+                }
+            }
+            for (address, before) in checkpoint.local_edits {
+                parent.local_edits.entry(address).or_insert(before);
+            }
+        } else {
+            for (path, (old, changed)) in self.checkpoint_notifications(&checkpoint) {
+                self.notify(path, Some(&old), changed);
+            }
+        }
+        result
     }
 
     fn checkpoint_notifications(&self, journal: &Journal) -> MountNotifications {
@@ -2952,16 +3232,14 @@ impl DataStore {
     }
 
     /// Reads only queued presence and part bindings before publication begins.
-    pub(crate) fn preflight_presence(
-        &mut self,
+    fn pending_mount_bindings(
+        &self,
         tree: &UiTree,
         owner: MountToken,
-        structural: bool,
-        closing: &mut SmallVec<[NodeId; 4]>,
-    ) -> Checked<(FxHashMap<NodeId, Option<SmolStr>>, bool)> {
-        let mut parts = FxHashMap::default();
+        include_layout: bool,
+    ) -> SmallVec<[BindingId; 16]> {
         let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get(&tree.id()) else {
-            return Ok((parts, false));
+            return SmallVec::new();
         };
         let mut work = SmallVec::<[BindingId; 16]>::new();
         work.extend(
@@ -3024,18 +3302,59 @@ impl DataStore {
                 }
             }
         }
-        let samples = subs.layout.get(&owner);
-        for (node, sample) in samples.into_iter().flatten() {
-            if sample.settled_revision == tree.settled_layout_revision() {
-                continue;
+        if include_layout {
+            let samples = subs.layout.get(&owner);
+            for (node, sample) in samples.into_iter().flatten() {
+                if sample.settled_revision == tree.settled_layout_revision() {
+                    continue;
+                }
+                let changed = sample.read(tree, node).changes(sample.metrics);
+                work.extend(nodes[node].bindings.iter().copied().filter(|&id| {
+                    sample.unread(&subs.bindings[id], tree.layout_feedback_revision(), changed) != 0
+                }));
             }
-            let changed = sample.read(tree, node).changes(sample.metrics);
-            work.extend(nodes[node].bindings.iter().copied().filter(|&id| {
-                sample.unread(&subs.bindings[id], tree.layout_feedback_revision(), changed) != 0
-            }));
         }
         work.sort_unstable();
         work.dedup();
+        work
+    }
+
+    pub(crate) fn pending_binding_nodes(
+        &self,
+        tree: &UiTree,
+        owner: MountToken,
+        mut include: impl FnMut(NodeId, &str) -> bool,
+    ) -> SmallVec<[NodeId; 16]> {
+        let mut nodes = SmallVec::new();
+        if let Some(registry) = self.trees.get(&tree.id()) {
+            for id in self.pending_mount_bindings(tree, owner, false) {
+                if let Some(binding) = registry.subs.bindings.get(id)
+                    && binding.owner == owner
+                    && binding_can_run(tree, binding, &self.mounts)
+                    && include(binding.node, &binding.prop)
+                {
+                    nodes.push(binding.node);
+                }
+            }
+            nodes.sort_unstable();
+            nodes.dedup();
+        }
+        nodes
+    }
+
+    pub(crate) fn preflight_presence(
+        &mut self,
+        tree: &UiTree,
+        owner: MountToken,
+        structural: bool,
+        closing: &mut SmallVec<[NodeId; 4]>,
+    ) -> Checked<(FxHashMap<NodeId, Option<SmolStr>>, bool)> {
+        let mut parts = FxHashMap::default();
+        let Some(TreeSubscriptions { nodes, subs, .. }) = self.trees.get(&tree.id()) else {
+            return Ok((parts, false));
+        };
+        let work = self.pending_mount_bindings(tree, owner, true);
+        let samples = subs.layout.get(&owner);
         let evaluate = |binding: &Binding, scratch: &mut EvalScratch| {
             let max_bytes = nodes
                 .get(binding.node)
@@ -3178,11 +3497,7 @@ impl DataStore {
                         .direct
                         .iter()
                         .chain(readers.selectors.values().flatten())
-                        .any(|&(id, _)| {
-                            let binding = &subs.bindings[id];
-                            binding.owner == owner
-                                && (binding.is_presence || binding.prop == "part")
-                        })
+                        .any(|&(id, _)| subs.bindings[id].owner == owner)
                 })
     }
 
@@ -3527,80 +3842,308 @@ impl DataStore {
         }
         let state = &self.state;
         let belongs = |path| retired.contains(&state.row_source_path(path));
-        self.local_edits.retain(|&path, _| !belongs(path));
+        self.local_edits.retain(|&(path, _), _| !belongs(path));
         tree.retire_queued_path_edits(|_, path| belongs(path));
     }
 
     pub(crate) fn cancel_mount_edits(&mut self, tree: &mut UiTree, owns: impl Fn(NodeId) -> bool) {
         let tree_id = tree.id();
         self.local_edits
-            .retain(|_, edit| edit.owner.0 != tree_id || !owns(edit.owner.1));
+            .retain(|_, edit| edit.owner.tree != tree_id || !owns(edit.owner.source));
         tree.retire_queued_path_edits(|source, _| owns(source));
+    }
+
+    pub(crate) fn route_publication_action(
+        &mut self,
+        tree: &UiTree,
+        action: &PublishedAction,
+        proposal: Option<&CoreEditProposal>,
+    ) -> (Option<UiAction>, Option<SettlementOutcome>) {
+        self.route_edit(
+            tree.id(),
+            action.action.clone(),
+            action.writer,
+            action.occupant,
+            proposal,
+        )
+    }
+
+    pub(crate) fn retire_local_edit_occupants(&mut self, tree: &UiTree) {
+        self.local_edits.retain(|_, edit| {
+            edit.owner.tree != tree.id()
+                || edit
+                    .occupant
+                    .is_none_or(|occupant| occupant.is_live_in(tree))
+                || tree.pending_actions().iter().any(|action| {
+                    matches!(action, UiAction::SetPath {
+                        source, seat, tx, phase: EditPhase::Cancel, ..
+                    } if (*source, *seat, *tx) == (edit.owner.source, edit.owner.seat, edit.owner.tx))
+                })
+        });
+    }
+
+    fn route_edit(
+        &mut self,
+        tree: TreeId,
+        action: UiAction,
+        writer: Option<WriterAuthority>,
+        occupant: Option<OccupantId>,
+        proposal: Option<&CoreEditProposal>,
+    ) -> (Option<UiAction>, Option<SettlementOutcome>) {
+        use SettlementOutcome::Rejected;
+        let UiAction::SetPath {
+            source,
+            path,
+            mode,
+            phase,
+            source_kind,
+            reason,
+            seat,
+            surface,
+            tx,
+            channel,
+        } = action
+        else {
+            return (Some(action), None);
+        };
+        self.reap_dropped_mounts();
+        let selected_writer = writer.unwrap_or_else(|| self.writer_authority(path));
+        let (base, selected) = self.canonical_local_address(path, channel);
+        let host = match selected_writer {
+            WriterAuthority::HostPath(bound)
+            | WriterAuthority::ProjectedHostPath { local: bound, .. }
+                if bound == path
+                    || self.canonical_local_address(bound, None) == (base, selected) =>
+            {
+                true
+            }
+            WriterAuthority::MountedLocalPath(bound)
+                if (bound == path
+                    || self.canonical_local_address(bound, None) == (base, selected))
+                    && self.origin(base) == Some(Local) =>
+            {
+                false
+            }
+            _ => return (None, (phase == EditPhase::Commit).then_some(Rejected)),
+        };
+        let retiring_host_edit = host
+            && phase == EditPhase::Cancel
+            && (writer.is_some()
+                || self
+                    .retiring_projections
+                    .get(&tree)
+                    .is_some_and(|paths| paths.contains(&path)));
+        if !retiring_host_edit && !self.is_writable(path) {
+            return (None, (phase == EditPhase::Commit).then_some(Rejected));
+        }
+        match &mode {
+            EditMode::RelativeDelta(delta) if !delta.is_finite() => return (None, Some(Rejected)),
+            EditMode::Absolute(value) if phase != EditPhase::Cancel => {
+                let limit = self
+                    .trees
+                    .get(&tree)
+                    .and_then(|tree| tree.nodes.get(source))
+                    .and_then(|node| node.max_string_bytes);
+                let valid = if let Some(channel) = selected {
+                    self.public_value(base)
+                        .and_then(|vector| channel.merge(vector, value))
+                        .is_some_and(|value| self.can_set_value(base, &value))
+                } else {
+                    self.can_set_value(path, value)
+                };
+                if limit.is_some_and(|max| !value.strings_fit(max)) || !valid {
+                    return (None, (phase == EditPhase::Commit).then_some(Rejected));
+                }
+            }
+            _ => {}
+        }
+        if host {
+            return (
+                Some(UiAction::SetPath {
+                    source,
+                    path: base,
+                    mode,
+                    phase,
+                    source_kind,
+                    reason,
+                    seat,
+                    surface,
+                    tx,
+                    channel: selected,
+                }),
+                None,
+            );
+        }
+        let version_path = match selected_writer {
+            WriterAuthority::MountedLocalPath(bound) => bound,
+            _ => path,
+        };
+        let owner = LocalEditOwner {
+            tree,
+            source,
+            seat,
+            tx,
+        };
+        (
+            None,
+            self.route_local_edit(
+                (base, selected),
+                version_path,
+                (owner, occupant),
+                phase,
+                mode,
+                proposal,
+            ),
+        )
+    }
+
+    fn canonical_local_address(
+        &self,
+        path: PathId,
+        channel: Option<VectorChannel>,
+    ) -> LocalAddress {
+        self.vector_projection(path)
+            .map_or((path, channel), |(base, channel)| (base, Some(channel)))
+    }
+
+    fn equivalent_local_path(&self, mut left: PathId, mut right: PathId) -> bool {
+        while left != right {
+            let (Some(l), Some(r)) = (
+                self.state.projections.get(&left),
+                self.state.projections.get(&right),
+            ) else {
+                return false;
+            };
+            if l.key_field != r.key_field || l.key != r.key || l.field != r.field {
+                return false;
+            }
+            (left, right) = (l.list, r.list);
+        }
+        true
+    }
+
+    fn active_local_address(&self, address: LocalAddress) -> Option<LocalAddress> {
+        if self.local_edits.contains_key(&address) {
+            return Some(address);
+        }
+        self.local_edits.keys().copied().find(|&(path, channel)| {
+            (channel == address.1 || channel.is_none() || address.1.is_none())
+                && self.equivalent_local_path(path, address.0)
+        })
+    }
+
+    fn retire_local_path(&mut self, path: PathId) {
+        self.local_edits
+            .retain(|&(base, _), edit| base != path && edit.version_path != path);
     }
 
     fn route_local_edit(
         &mut self,
-        path: PathId,
-        owner: (TreeId, NodeId, SeatId, TransactionId),
+        address: LocalAddress,
+        version_path: PathId,
+        (owner, occupant): (LocalEditOwner, Option<OccupantId>),
         phase: EditPhase,
         mode: EditMode,
-    ) {
-        let Some(revision) = self.revision(path) else {
-            return;
+        proposal: Option<&CoreEditProposal>,
+    ) -> Option<SettlementOutcome> {
+        use SettlementOutcome::*;
+        let (path, channel) = address;
+        let read = |store: &Self| {
+            let base = store.public_value(path)?;
+            channel.map_or_else(|| Some(base.clone()), |channel| channel.project(base))
         };
+        let current = read(self)?;
+        let revision = self.revision(version_path)?;
+        let active = self.active_local_address(address);
+        let controller = proposal.is_some_and(|proposal| {
+            matches!(proposal.writer, Some(WriterAuthority::MountedLocalPath(_)))
+        });
+        let capture = proposal.and_then(|proposal| proposal.address_revision);
         if let Some(journal) = &mut self.journal {
+            let key = active.unwrap_or(address);
             journal
                 .local_edits
-                .entry(path)
-                .or_insert_with(|| self.local_edits.get(&path).cloned());
+                .entry(key)
+                .or_insert_with(|| self.local_edits.get(&key).cloned());
         }
         if phase == EditPhase::Begin {
-            if self.local_edits.contains_key(&path) {
-                return;
-            }
-            let baseline = self.get(path).expect("writable path").clone();
-            if matches!(mode, EditMode::RelativeDelta(_)) && mode.apply_to(&baseline).is_none() {
-                return;
-            }
-            self.local_edits.insert(
-                path,
-                LocalEdit {
-                    owner,
-                    baseline,
-                    revision,
-                },
-            );
-            return;
-        }
-        let Some(edit) = self.local_edits.get(&path) else {
-            if phase != EditPhase::Cancel
-                && let EditMode::Absolute(value) = mode
+            if active.is_none()
+                && capture.is_none_or(|captured| captured == revision)
+                && (!matches!(mode, EditMode::RelativeDelta(_))
+                    || mode.apply_to(&current).is_some())
             {
-                let _ = self.set(path, value);
+                self.local_edits.insert(
+                    address,
+                    LocalEdit {
+                        owner,
+                        occupant,
+                        baseline: current.clone(),
+                        version_path,
+                        revision,
+                        current,
+                    },
+                );
             }
-            return;
+            return None;
+        }
+        let value = if let Some(active) = active {
+            let edit = &self.local_edits[&active];
+            if edit.owner != owner || active.1 != channel {
+                return (phase == EditPhase::Commit).then_some(Superseded);
+            }
+            let unchanged = edit.current == current
+                && (self.revision(edit.version_path) == Some(edit.revision)
+                    || channel.is_some() && self.vector_projection(edit.version_path).is_none());
+            let value = if unchanged {
+                match (phase, mode) {
+                    (EditPhase::Cancel, _) if !controller => Some(edit.baseline.clone()),
+                    (EditPhase::Cancel, _) | (EditPhase::Live, _) if controller => None,
+                    (_, EditMode::Absolute(value)) => Some(value),
+                    (_, mode) => mode.apply_to(&edit.baseline),
+                }
+            } else {
+                None
+            };
+            if phase != EditPhase::Live {
+                self.local_edits.remove(&active);
+            }
+            value
+        } else if !controller && phase != EditPhase::Cancel {
+            match mode {
+                EditMode::Absolute(value) => Some(value),
+                _ => None,
+            }
+        } else {
+            None
         };
-        if edit.owner != owner {
-            return;
+        let Some(value) = value else {
+            return (phase == EditPhase::Commit).then_some(Superseded);
+        };
+        let merged = channel.map_or_else(
+            || Some(value.clone()),
+            |channel| channel.merge(self.public_value(path)?, &value),
+        )?;
+        if !self.can_set_value(path, &merged) {
+            return (phase == EditPhase::Commit).then_some(Rejected);
         }
-        let value = (revision == edit.revision)
-            .then(|| match (phase, mode) {
-                (EditPhase::Cancel, _) => Some(edit.baseline.clone()),
-                (_, EditMode::Absolute(value)) => Some(value),
-                (_, mode) => mode.apply_to(&edit.baseline),
-            })
-            .flatten();
-        if phase != EditPhase::Live {
-            self.local_edits.remove(&path);
+        let changed = self.set(path, merged.clone());
+        let settled = changed || self.public_value(path) == Some(&merged);
+        if let Some(active) = active
+            && let (Some(current), Some(revision)) = (read(self), self.revision(version_path))
+            && let Some(edit) = self.local_edits.get_mut(&active)
+        {
+            edit.current = current;
+            edit.revision = revision;
         }
-        if let Some(value) = value {
-            let _ = self.set(path, value);
-            if let Some(revision) = self.revision(path)
-                && let Some(edit) = self.local_edits.get_mut(&path)
-            {
-                edit.revision = revision;
+        (phase == EditPhase::Commit).then(|| {
+            if settled {
+                Applied {
+                    revision: self.revision(path).unwrap_or(revision),
+                }
+            } else {
+                Rejected
             }
-        }
+        })
     }
 
     /// Commits a controller edit to a UI-local path as a single store operation.
@@ -3609,7 +4152,9 @@ impl DataStore {
         self.reap_dropped_mounts();
         if self.origin(path) != Some(PathOrigin::Local)
             || !self.is_writable(path)
-            || self.local_edits.contains_key(&path)
+            || self
+                .active_local_address(self.canonical_local_address(path, None))
+                .is_some()
             || !self.can_set_value(path, &value)
         {
             return None;
@@ -3630,7 +4175,11 @@ impl DataStore {
         self.surface_removals.remove(&tree);
         self.gpu_surface_limits
             .retain(|(owner, _), _| *owner != tree);
-        self.local_edits.retain(|_, edit| edit.owner.0 != tree);
+        self.local_edits.retain(|_, edit| edit.owner.tree != tree);
+        self.local_receipts.remove(&tree);
+        self.published_begins.retain(|&(owner, _), _| owner != tree);
+        self.confirmation_decisions
+            .retain(|(request, _)| request.event.source_occupant().tree != tree);
         for path in self
             .retiring_projections
             .remove(&tree)
@@ -3679,6 +4228,7 @@ impl DataStore {
                 input: None,
                 namespace: namespace.clone(),
                 pooled: false,
+                transactional_row_sources: FxHashSet::default(),
                 sources: MountSources::default(),
                 owned_paths: FxHashSet::default(),
                 changes: MountChanges::default(),
@@ -3688,6 +4238,11 @@ impl DataStore {
                 next_projections: FxHashSet::default(),
             },
         );
+        if let Some(batch) = &mut self.batch
+            && batch.stage == PublicationStage::PhaseAStaging
+        {
+            batch.new_mounts.insert(token);
+        }
         Some(Arc::downgrade(&self.dropped_mounts))
     }
 
@@ -3697,7 +4252,7 @@ impl DataStore {
             .get_mut(&token)
             .is_some_and(|mount| mount.owned_paths.remove(&path))
         {
-            self.local_edits.remove(&path);
+            self.retire_local_path(path);
             self.reset_source(path);
             self.state.topology.1.remove(&path);
             let index = self.state.interner.remove(path, true);
@@ -3734,7 +4289,7 @@ impl DataStore {
         );
         let _ = self.replace_computed_internal(computed.into_iter().map(|path| (path, None)));
         for path in state.into_iter().chain(tokens).chain(scoped_tokens) {
-            self.local_edits.remove(&path);
+            self.retire_local_path(path);
             self.reset_source(path);
         }
         for path in externs {
@@ -3744,7 +4299,7 @@ impl DataStore {
             self.retire_projection(path);
         }
         for path in mount.owned_paths {
-            self.local_edits.remove(&path);
+            self.retire_local_path(path);
             self.reset_source(path);
             self.state.topology.1.remove(&path);
             let index = self.state.interner.remove(path, true);
@@ -4460,15 +5015,16 @@ mod tests {
                 assert_eq!(store.get(leaf), Some(&I64(3)));
                 assert!(values_equal(store.get(root).unwrap(), &bundle(3)));
                 let revision = store.value_revision();
-                store.begin_publication();
-                store
+                let mut publication = store.begin_publication();
+                publication
                     .prepare_mount(MountToken::default(), |store| {
                         assert!(store.set(leaf, I64(4)));
                         Ok(())
                     })
                     .unwrap();
-                assert_eq!(store.get(leaf), Some(&I64(4)));
-                store.reject_publication(&mut tree);
+                assert_eq!(publication.get(leaf), Some(&I64(4)));
+                publication.reject_publication(&mut tree);
+                drop(publication);
                 assert_eq!(store.value_revision(), revision);
                 assert_eq!(store.get(leaf), Some(&I64(3)));
                 assert!(values_equal(store.get(root).unwrap(), &bundle(3)));

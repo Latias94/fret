@@ -1,17 +1,20 @@
 use std::{f32::consts::PI, time::Duration};
 
-use fret_base::{PartId, WriteOutcome, WriteRejection};
+use fret_base::{PartId, UiSurfaceRuntime, WriteOutcome, WriteRejection};
 use fret_core::{
     EditPhase, InputEvent, KeyCode, KeyStroke, NodeId, NodeKind, PointerButton, PointerId,
     PseudoState, UiAction,
     input::{PointerPhase, ShortcutPlatform},
     layout::ViewportMetrics,
+    paint::PaintCache,
+    text::TextLayoutCache,
 };
 use fret_data::SurfaceEnvironment;
 use fret_data::asset::{
     AssetBytes, AssetProvider, AssetUri, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
     load_blueprint,
 };
+use fret_data::frame::{SettlementOutcome, SurfaceFrame};
 use fret_render::{Color, Corners};
 use fret_test::{Finder, FretTester};
 use fret_ui_assets::BuiltinAssetProvider;
@@ -101,17 +104,39 @@ fn text_area_enter_inserts_a_newline_and_primary_enter_commits_and_submits() {
         assert_eq!(ui.store.get(notes).unwrap().as_str(), Some("Draft"));
         assert!(ui.take_output().actions.is_empty());
 
-        assert!(ui.dispatch(enter(platform.primary_modifiers())).consumed);
-        ui.pump(Duration::ZERO).unwrap();
-        assert_eq!(ui.store.get(notes).unwrap().as_str(), Some(draft.as_str()));
-        let output = ui.take_output();
         assert!(
-            matches!(output.actions.as_slice(), [
+            ui.dispatch_raw(enter(platform.primary_modifiers()))
+                .consumed
+        );
+        let editor = ui.tree.occupant_id(editor).unwrap();
+        let batch = ui
+            .with_mount(|tree, store, base, mount| {
+                UiSurfaceRuntime::new(
+                    SurfaceFrame {
+                        tree,
+                        store,
+                        text: &mut TextLayoutCache::new(),
+                        paint_cache: &mut PaintCache::default(),
+                        draw_list: &mut Default::default(),
+                    },
+                    base,
+                )
+                .publish([mount], |_, _, _, _| {})
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(ui.store.get(notes).unwrap().as_str(), Some(draft.as_str()));
+        assert!(batch.settlements.iter().any(|receipt| {
+            receipt.occupant == editor
+                && matches!(receipt.outcome, SettlementOutcome::Applied { .. })
+        }));
+        let actions: Vec<_> = batch.actions.iter().map(|action| &action.action).collect();
+        assert!(
+            matches!(actions.as_slice(), [
             UiAction::Trigger { action, payload: Some(value), .. }
         ] if ui.store.action_interner().resolve(*action) == Some("save")
             && value.as_str() == Some(draft.as_str())),
-            "{platform:?}: {:?}",
-            output.actions
+            "{platform:?}: {actions:?}"
         );
     }
 }

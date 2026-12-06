@@ -599,10 +599,12 @@ impl UiTree {
     /// Releases a controller-owned capture and consumes its outstanding button release.
     #[must_use]
     pub fn release_pointer_capture(&mut self, id: PointerId, owner: NodeId) -> bool {
-        self.release_pointer_capture_for(InputDeviceId::DEFAULT, id, owner)
+        self.release_pointer_capture_for_device(InputDeviceId::DEFAULT, id, owner)
     }
 
-    pub(super) fn release_pointer_capture_for(
+    /// Releases the owner's capture of a specific physical pointer.
+    #[must_use]
+    pub fn release_pointer_capture_for_device(
         &mut self,
         device: InputDeviceId,
         id: PointerId,
@@ -758,7 +760,17 @@ impl UiTree {
             .map(|_| id)
             .or_else(|| {
                 self.capture_for(device, id)
-                    .filter(|capture| capture.surface == root && capture.spec.cancel_on_escape)
+                    .filter(|capture| {
+                        capture.surface == root
+                            && (capture.spec.cancel_on_escape
+                                || self
+                                    .input
+                                    .arena
+                                    .legacy_id_for(root, device, id, capture.spec.button)
+                                    .is_some_and(|gesture| {
+                                        self.input.arena.has_active_hold_candidate(gesture)
+                                    }))
+                    })
                     .map(|capture| capture.spec.id)
             });
         if let Some(pointer) = pointer {
@@ -941,10 +953,13 @@ impl UiTree {
         self.remove_transfer_preview(root);
         if !self.input.arena.strict_taps.is_empty() {
             let mut removed: smallvec::SmallVec<[NodeId; 16]> = smallvec::smallvec![root];
+            let mut visits = 0;
             while let Some(node) = removed.pop() {
                 self.input.arena.strict_taps.remove(node);
                 removed.extend(self.inline_children(node));
+                visits += 1;
             }
+            self.track_observation(|stats| stats.strict_tap_prune_visits += visits);
         }
         self.cancel_target_input(root, true);
     }
@@ -1895,6 +1910,9 @@ impl UiTree {
             }
             _ => self.bubble(path, &phase.event(), source),
         };
+        if !response.consumed {
+            response.verdict = RoutingVerdict::ControlDefault;
+        }
         if let Some((press, hit)) = press.zip(hit)
             && self.can_interact_in(root, hit, Interaction::Pointer)
             && self.input_route_policy(root, hit) != InputRoutePolicy::EngineOnly

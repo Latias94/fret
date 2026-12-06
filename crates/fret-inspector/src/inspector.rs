@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fret_core::{
     CoreEditProposal, EditMode, EditPhase, NodeId, OccupantId, SeatId, SurfaceOrigin,
-    TransactionId, UiTree, input::ContextSlotValue, value::VectorChannel,
+    TransactionId, UiAction, UiTree, input::ContextSlotValue, value::VectorChannel,
 };
-use fret_data::{FieldKind, UiValue, patch::MountedBlueprint};
+use fret_data::{FieldKind, UiValue, frame::PublishedAction, patch::MountedBlueprint};
 use fret_render::Color;
 use smol_str::SmolStr;
 
@@ -828,6 +828,33 @@ impl InspectorController {
                     origin.source.is_live_in(tree) && is_live(origin.source.node)
                 })
         });
+        previous != self.drafts.len()
+    }
+
+    pub(crate) fn cancel_published_edit(&mut self, published: &PublishedAction) -> bool {
+        let Some(source) = published
+            .occupant
+            .filter(|_| published.edit_phase() == Some(EditPhase::Cancel))
+        else {
+            return false;
+        };
+        let (UiAction::SetPath {
+            surface, seat, tx, ..
+        }
+        | UiAction::Trigger {
+            surface, seat, tx, ..
+        }) = published.action
+        else {
+            return false;
+        };
+        let origin = EditOrigin {
+            source,
+            surface,
+            seat,
+            tx,
+        };
+        let previous = self.drafts.len();
+        self.drafts.retain(|_, draft| draft.origin != Some(origin));
         previous != self.drafts.len()
     }
 

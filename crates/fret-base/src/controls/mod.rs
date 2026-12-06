@@ -3,7 +3,7 @@ pub(crate) mod tabs;
 pub(crate) mod toggle;
 
 use fret_core::{NodeId, UiTree};
-use fret_data::{DataStore, PathId, UiValue, WriterAuthority};
+use fret_data::{DataStore, UiValue, WriterAuthority};
 
 pub use fret_core::{CollectionTopology, NavDelegate, SelectionCore};
 
@@ -16,16 +16,11 @@ use crate::{
 };
 
 impl ControlState {
-    pub(crate) fn writer_authority(
-        &self,
-        store: &DataStore,
-        transactional_row_source: Option<PathId>,
-    ) -> WriterAuthority {
+    pub(crate) fn writer_authority(&self, store: &DataStore) -> WriterAuthority {
         if !self.writable() {
             return WriterAuthority::ReadOnly;
         }
-        self.port()
-            .writer_authority(store, transactional_row_source)
+        self.port().writer_authority(store)
     }
 }
 

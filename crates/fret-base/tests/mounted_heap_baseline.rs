@@ -119,7 +119,7 @@ fn retained_heap_and_warmed_flush_for_mounted_rows_with_controllers() {
     });
     for (path, token, _, initial) in rows {
         for enabled in [!initial, initial] {
-            assert!(pool.set_guarded(&mut store, token, path, UiValue::Bool(enabled)));
+            assert!(pool.set_guarded(&tree, &mut store, token, path, UiValue::Bool(enabled)));
             flush(&mut tree, &mut store, &mut pool, &mut controls);
         }
     }
@@ -132,7 +132,7 @@ fn retained_heap_and_warmed_flush_for_mounted_rows_with_controllers() {
         for frame in 0..127 {
             let (path, token, trigger, initial) = rows[frame % ROWS];
             let enabled = initial ^ (frame / ROWS).is_multiple_of(2);
-            assert!(pool.set_guarded(&mut store, token, path, UiValue::Bool(enabled)));
+            assert!(pool.set_guarded(&tree, &mut store, token, path, UiValue::Bool(enabled)));
             flush(&mut tree, &mut store, &mut pool, &mut controls);
             assert_eq!(
                 tree.semantic_node(trigger)

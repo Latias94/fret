@@ -424,6 +424,7 @@ template Row {
     ui.layout(surface, &mut text);
     assert_eq!(wake_sources(&ui), 1);
     assert!(!pool.set_guarded(
+        &ui.tree,
         &mut ui.store,
         old_slot,
         caption,

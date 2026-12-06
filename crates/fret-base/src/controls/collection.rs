@@ -1,39 +1,45 @@
-use std::{iter::successors, ops::Range, sync::Arc};
+use std::{hash::Hash, iter::successors, ops::Range, sync::Arc};
 
 use fret_core::{
-    ActionId, ChangeSource, CollectionTopology, CommandAvailability, EditMode, EditPhase,
-    FocusMode, InputEvent, ItemEligibility, NodeEligibility, NodeId, NodeKind, PointerId,
-    PseudoState as P, SeatId, SeatSelectionCursor, SelectionCore, SelectionDelta, TransactionId,
-    UiTree,
+    ActionId, ChangeReason, ChangeSource, CollectionTopology, CommandAvailability,
+    CoreEditProposal, EditPhase, EventKind, FocusMode, InputEvent, ItemEligibility,
+    NodeEligibility, NodeId, NodeKind, OccupantId, PointerId, PseudoState as P, SeatId,
+    SeatSelectionCursor, SelectionCore, SelectionDelta, TransactionId, UiTree,
     behaviors::{
-        Interaction, Layer, LayerKind, Placement, PlacementSize, PlacementTarget, SelectionMode,
-        SelectionOp, selection::LinearNavDelegate,
+        Interaction, Layer, LayerKind, LogicalFocusRow, Placement, PlacementSize, PlacementTarget,
+        SelectionMode, SelectionOp, selection::LinearNavDelegate,
     },
     input::{
         ControlKeys, CueTrigger, FocusOnPointer, KeyCode, Modifiers, NavDirection, PointerButton,
-        PointerCapture, ValueEdit,
+        PointerCapture,
     },
     semantics::{HasPopup, Orientation, SemanticsFlags as F, SemanticsRole as Role},
 };
 use fret_data::{
-    DataStore, SandboxTags, UiValue, VirtualRowPool, VirtualRowPoolError,
-    patch::MountedBlueprint,
+    DataStore, SandboxTags, UiValue, VirtualRowPool, VirtualRowPoolError, WriterAuthority,
+    frame::SettlementOutcome,
+    patch::{EventRoute, MountedBlueprint},
     schema::{PropSpec, PropType},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{BaseRuntime, RoutedInput, layers::delegate_dismiss, presenting_root, within};
+use super::{
+    BaseRuntime, RoutedInput,
+    layers::{delegate_dismiss, interactive_modal_close},
+    within,
+};
 use crate::{
     ControlId, ControlKind, ControlPartSpec, ControlPortSpec, ControlProjector, ControlSpec,
     ControlState, DismissAttempt, EditKey, EditProposal, OverlayOpenState,
     PartCardinality as Count, PartId, PartOwner, PortKind, RowKey, Typeahead,
     controls::Behavior,
     fuzzy::{FuzzyMatch, fuzzy_is_match, fuzzy_match_aliases},
-    port::ValuePort,
+    port::{ValuePort, WriteRoute},
     projector::{Projection, activatable, activation},
     registry::{CONTENT, INPUT, TRIGGER, project, schema_parts, value_ports},
+    virtual_axis::{VirtualFocus, VirtualFocusOutcome, VirtualFocusRequest, VirtualRange},
 };
 
 pub(crate) const OPTION: PartId = PartId("option");
@@ -269,6 +275,14 @@ impl CollectionItem {
             disabled: false,
         }
     }
+
+    pub fn new_typed(key: impl Into<RowKey>, label: impl Into<SmolStr>) -> CollectionItem<RowKey> {
+        CollectionItem {
+            key: key.into(),
+            label: label.into(),
+            disabled: false,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -292,7 +306,7 @@ pub struct CommandMatch {
 #[derive(Debug, Default, Clone, Copy)]
 struct Row {
     node: NodeId,
-    identity: u64,
+    occupant: Option<OccupantId>,
     index: usize,
     label: Option<NodeId>,
     shortcut: Option<NodeId>,
@@ -317,12 +331,6 @@ struct CollectionParts {
 }
 
 #[derive(Debug)]
-struct CollectionReveal {
-    focus: ItemFocusRequest,
-    range: Option<RangeExtension>,
-}
-
-#[derive(Debug)]
 struct SelectPress {
     pointer: PointerId,
     origin: [f32; 2],
@@ -330,62 +338,38 @@ struct SelectPress {
 }
 
 #[derive(Debug)]
-struct RangeExtension {
-    fallback_anchor: Option<RowKey>,
-    source: ChangeSource,
+enum SelectOpenIntent {
+    Typeahead(Typeahead),
+    Navigate(KeyCode),
+}
+
+#[derive(Debug)]
+struct CollectionOpenRequest {
+    tx: TransactionId,
+    open: bool,
+    frame: u64,
+    root: OccupantId,
+    trigger: OccupantId,
+    surface: OccupantId,
+    seat: SeatId,
+    intent: Option<SelectOpenIntent>,
+    focus_revision: u64,
+    applied: bool,
+}
+
+impl CollectionOpenRequest {
+    fn is_live(&self, tree: &UiTree, trigger: NodeId) -> bool {
+        self.root.is_live_in(tree)
+            && self.trigger.node == trigger
+            && self.trigger.is_live_in(tree)
+            && self.surface.is_live_in(tree)
+            && tree.interaction_root(trigger) == self.surface.node
+    }
 }
 
 enum OptionChoice {
     Toggle,
     Extend { fallback_anchor: Option<RowKey> },
-}
-
-#[derive(Debug)]
-pub(super) struct ItemFocusRequest {
-    pub(super) key: SmolStr,
-    pub(super) surface: NodeId,
-    pub(super) seat: SeatId,
-    owner: NodeId,
-    owner_identity: u64,
-    presenting: NodeId,
-}
-
-impl ItemFocusRequest {
-    pub(super) fn begin(
-        tree: &mut UiTree,
-        surface: NodeId,
-        owner: NodeId,
-        seat: SeatId,
-        key: SmolStr,
-    ) -> Option<Self> {
-        if !tree.window_has_focus(surface)
-            || !tree.can_interact_for_seat(surface, seat, owner, Interaction::Activate)
-        {
-            return None;
-        }
-        if tree.focused_for_seat(seat) != Some(owner) || tree.focus_surface(seat) != Some(surface) {
-            let _ = tree.set_focus_for_seat(surface, seat, owner);
-        }
-        (tree.focused_for_seat(seat) == Some(owner) && tree.focus_surface(seat) == Some(surface))
-            .then(|| Self {
-                key,
-                surface,
-                seat,
-                owner,
-                owner_identity: tree.semantics_id(owner),
-                presenting: presenting_root(tree, owner),
-            })
-    }
-
-    pub(super) fn is_current(&self, tree: &UiTree, owner: NodeId) -> bool {
-        self.owner == owner
-            && tree.focused_for_seat(self.seat) == Some(owner)
-            && tree.focus_surface(self.seat) == Some(self.surface)
-            && self.owner_identity == tree.semantics_id(owner)
-            && self.presenting == presenting_root(tree, owner)
-            && tree.window_has_focus(self.surface)
-            && tree.can_interact_for_seat(self.surface, self.seat, owner, Interaction::Activate)
-    }
 }
 
 /// Retained interaction and presentation state for a selection or command control.
@@ -400,6 +384,7 @@ pub struct Collection {
     deferred_items: Option<Vec<OptionItem>>,
     indices: FxHashMap<RowKey, usize>,
     rows: Vec<Row>,
+    authored_keys: FxHashMap<NodeId, RowKey>,
     mounted: FxHashMap<usize, Row>,
     row_nodes: FxHashMap<NodeId, usize>,
     positions: FxHashMap<usize, usize>,
@@ -410,9 +395,8 @@ pub struct Collection {
     free_text: Option<SmolStr>,
     pending_text: Option<(EditKey, Option<SmolStr>)>,
     active: Option<usize>,
-    seat_highlights: FxHashMap<SeatId, RowKey>,
+    focus: VirtualFocus<RowKey>,
     keyboard_hover: Option<[f32; 2]>,
-    reveals: FxHashMap<SeatId, CollectionReveal>,
     visible: Option<Vec<usize>>,
     typeahead: Typeahead,
     open: OverlayOpenState,
@@ -432,9 +416,11 @@ pub struct Collection {
     placement_gap: f32,
     reveal_after_layout: bool,
     execution_frame: Option<u64>,
-    open_proposal: Option<(u64, bool)>,
+    open_request: Option<CollectionOpenRequest>,
     open_port: Option<ValuePort>,
-    open_seat: Option<SeatId>,
+    open_writer: WriterAuthority,
+    palette_dismiss: bool,
+    palette_close: bool,
     wheel_remainder: f32,
     scrim_color: Option<fret_render::Color>,
     backdrop_blur: f32,
@@ -464,6 +450,7 @@ impl Collection {
             deferred_items: None,
             indices: FxHashMap::default(),
             rows: Vec::new(),
+            authored_keys: FxHashMap::default(),
             mounted: FxHashMap::default(),
             row_nodes: FxHashMap::default(),
             positions: FxHashMap::default(),
@@ -474,9 +461,8 @@ impl Collection {
             free_text: None,
             pending_text: None,
             active: None,
-            seat_highlights: FxHashMap::default(),
+            focus: VirtualFocus::default(),
             keyboard_hover: None,
-            reveals: FxHashMap::default(),
             visible: None,
             typeahead: Typeahead::default(),
             open: OverlayOpenState::default(),
@@ -496,9 +482,11 @@ impl Collection {
             placement_gap: 4.0,
             reveal_after_layout: false,
             execution_frame: None,
-            open_proposal: None,
+            open_request: None,
             open_port: None,
-            open_seat: None,
+            open_writer: WriterAuthority::ReadOnly,
+            palette_dismiss: false,
+            palette_close: false,
             wheel_remainder: 0.0,
             scrim_color: None,
             backdrop_blur: 0.0,
@@ -526,7 +514,7 @@ impl Collection {
             self.selection = SelectionCore::new(mode);
             self.selection_stamp = None;
             self.pending_cursor = None;
-            self.seat_highlights.clear();
+            self.focus.clear_cursors();
         }
         if self.popup() {
             self.authored_open = prop("open").as_bool();
@@ -552,6 +540,22 @@ impl Collection {
 
     pub(crate) fn is_controlled_open(&self) -> bool {
         self.authored_open.is_some()
+    }
+
+    fn has_palette_exit(&self) -> bool {
+        !self.palette()
+            || self.embedded
+            || !self.is_controlled_open()
+            || self.open_route().is_some()
+            || self.palette_dismiss
+            || self.palette_close
+    }
+
+    fn open_route(&self) -> Option<WriteRoute> {
+        self.open_port
+            .as_ref()?
+            .route_for(self.open_writer)
+            .filter(|route| !matches!(route, WriteRoute::Local))
     }
 
     pub(crate) fn default_value(&self) -> UiValue {
@@ -584,41 +588,56 @@ impl Collection {
 
     /// Stable logical key the window owner should realize before keyboard activation.
     pub fn pending_reveal_key(&self, tree: &UiTree) -> Option<&str> {
+        self.pending_reveal_row_key(tree)?.as_str()
+    }
+
+    /// Typed logical key the window owner should realize next.
+    pub fn pending_reveal_row_key(&self, tree: &UiTree) -> Option<&RowKey> {
         let (seat, _) = self.next_reveal(tree)?;
-        self.pending_reveal_key_for_seat(tree, seat)
+        self.pending_reveal_row_key_for_seat(tree, seat)
     }
 
     /// Logical index awaiting realization for this seat.
     pub fn pending_focus_index_for_seat(&self, tree: &UiTree, seat: SeatId) -> Option<usize> {
-        self.reveal_index(tree, &self.reveals.get(&seat)?.focus)
+        self.reveal_index(tree, self.focus.get(seat)?)
     }
 
-    fn reveal_index(&self, tree: &UiTree, request: &ItemFocusRequest) -> Option<usize> {
-        if !request.is_current(tree, request.owner)
+    fn reveal_index(&self, tree: &UiTree, request: &VirtualFocusRequest<RowKey>) -> Option<usize> {
+        if !request.is_current(tree, request.owner())
             || self.popup()
                 && self.content.and_then(|node| tree.layer_surface(node)) != Some(request.surface)
         {
             return None;
         }
-        self.focus_index(tree, &RowKey::from(request.key.as_str()))
+        self.focus_index(tree, &request.key)
     }
 
     /// Stable logical key awaiting realization for this seat.
     pub fn pending_reveal_key_for_seat(&self, tree: &UiTree, seat: SeatId) -> Option<&str> {
+        self.pending_reveal_row_key_for_seat(tree, seat)?.as_str()
+    }
+
+    /// Typed logical key awaiting realization for this seat.
+    pub fn pending_reveal_row_key_for_seat(&self, tree: &UiTree, seat: SeatId) -> Option<&RowKey> {
         self.pending_focus_index_for_seat(tree, seat)?;
-        Some(self.reveals.get(&seat)?.focus.key.as_str())
+        Some(&self.focus.get(seat)?.key)
     }
 
     fn next_reveal(&self, tree: &UiTree) -> Option<(SeatId, usize)> {
-        self.reveals
-            .keys()
-            .filter_map(|&seat| Some((seat, self.pending_focus_index_for_seat(tree, seat)?)))
+        self.focus
+            .iter()
+            .filter_map(|request| Some((request.seat, self.reveal_index(tree, request)?)))
             .min_by_key(|&(seat, _)| seat)
     }
 
     /// The stable option key at the highlight. Palette entries use [`Self::command_results`].
     pub fn highlighted_key(&self) -> Option<&str> {
-        self.highlighted_value()?.as_str()
+        self.highlighted_row_key()?.as_str()
+    }
+
+    /// The stable typed key at the displayed highlight.
+    pub fn highlighted_row_key(&self) -> Option<&RowKey> {
+        Some(&self.items.get(self.active?)?.key)
     }
 
     /// The typed option key at the highlight.
@@ -728,14 +747,17 @@ impl Collection {
         self.active = self
             .active
             .and_then(|index| self.indices.get(&previous.get(index)?.key).copied());
-        self.seat_highlights
-            .retain(|_, key| self.indices.contains_key(key));
+        self.focus
+            .retain_cursors(|key| self.indices.contains_key(key));
         self.filter_options();
         self.reveal_after_layout = true;
         previous
     }
 
     fn items_replaced(&mut self, tree: &UiTree, previous: &[OptionItem]) {
+        let mut focus = std::mem::take(&mut self.focus);
+        focus.retain(|request| self.reveal_index(tree, request).is_some());
+        self.focus = focus;
         self.explicit_highlight &= self
             .active
             .is_some_and(|index| self.enabled_live(tree, index));
@@ -786,8 +808,8 @@ impl Collection {
                 if self.items[index].disabled {
                     reset.push(row.node);
                 }
-                if let (Some(owner), Some(key)) = (focus_owner, key.and_then(RowKey::as_str)) {
-                    tree.set_logical_focus_item(row.node, owner, key.into(), index);
+                if let (Some(owner), Some(key)) = (focus_owner, key) {
+                    tree.set_logical_focus_item(row.node, owner, key.focus_key(), index);
                 }
             } else {
                 reset.push(row.node);
@@ -860,15 +882,18 @@ impl Collection {
     }
 
     fn live_row(&self, tree: &UiTree, row: Row) -> bool {
-        tree.kind(row.node).is_some()
-            && tree.semantics_id(row.node) == row.identity
+        row.occupant
+            .is_some_and(|occupant| occupant.is_live_in(tree))
             && (!self.external || tree.parent(row.node) == self.content)
     }
 
     fn active_node(&self, tree: &UiTree) -> Option<NodeId> {
-        let index = self
-            .active
-            .filter(|&index| self.enabled_live(tree, index))?;
+        self.active
+            .and_then(|index| self.eligible_bound_node(tree, index))
+    }
+
+    fn eligible_bound_node(&self, tree: &UiTree, index: usize) -> Option<NodeId> {
+        self.enabled_live(tree, index).then_some(())?;
         let node = self.bound_node(tree, index)?;
         (!tree.semantic_flags(node).contains(F::HIDDEN)).then_some(node)
     }
@@ -906,14 +931,24 @@ impl Collection {
         self.enabled_live(tree, index).then_some(index)
     }
 
-    fn resolve_item_focus(
-        &mut self,
+    fn item_focus_outcome(
+        &self,
         tree: &UiTree,
-        seat: SeatId,
-    ) -> Option<(CollectionReveal, usize)> {
-        let index = self.pending_focus_index_for_seat(tree, seat)?;
-        self.bound_node(tree, index)?;
-        Some((self.reveals.remove(&seat)?, index))
+        request: &VirtualFocusRequest<RowKey>,
+    ) -> VirtualFocusOutcome<usize> {
+        let Some(index) = self.reveal_index(tree, request) else {
+            return VirtualFocusOutcome::Rejected;
+        };
+        let candidate = match self.mounted.get(&index) {
+            Some(&row) if self.live_row(tree, row) => row.occupant,
+            Some(_) => return VirtualFocusOutcome::Rejected,
+            None => None,
+        };
+        match request.resolve_candidate(tree, candidate) {
+            VirtualFocusOutcome::Pending => VirtualFocusOutcome::Pending,
+            VirtualFocusOutcome::Ready(_) => VirtualFocusOutcome::Ready(index),
+            VirtualFocusOutcome::Rejected => VirtualFocusOutcome::Rejected,
+        }
     }
 
     fn selected_index(&self, tree: &UiTree, value: &UiValue) -> Option<usize> {
@@ -930,18 +965,32 @@ impl Collection {
         self.navigate(tree, None, &KeyCode::Home)
     }
 
-    fn current_index(&self, tree: &UiTree, seat: SeatId) -> Option<usize> {
+    fn current_index(&self, tree: &UiTree, accepted: &UiValue, seat: SeatId) -> Option<usize> {
+        if self.registered_palette() {
+            return self.active;
+        }
         self.pending_focus_index_for_seat(tree, seat)
-            .or_else(|| {
-                self.seat_highlights
-                    .get(&seat)
-                    .and_then(|key| self.indices.get(key).copied())
-            })
-            .or(self.active)
+            .or_else(|| self.cursor_index(tree, accepted, seat))
     }
 
-    fn move_active(&self, tree: &UiTree, key: &KeyCode, seat: SeatId) -> Option<usize> {
-        self.navigate(tree, self.current_index(tree, seat), key)
+    fn cursor_index(&self, tree: &UiTree, accepted: &UiValue, seat: SeatId) -> Option<usize> {
+        // Keep the keyed navigation origin across eligibility changes.
+        // Activation separately requires the cursor row to be eligible.
+        self.focus
+            .cursor(seat)
+            .and_then(|key| self.indices.get(key).copied())
+            .or_else(|| self.selected_index(tree, accepted))
+            .or_else(|| self.initial_active(tree))
+    }
+
+    fn move_active(
+        &self,
+        tree: &UiTree,
+        accepted: &UiValue,
+        key: &KeyCode,
+        seat: SeatId,
+    ) -> Option<usize> {
+        self.navigate(tree, self.current_index(tree, accepted, seat), key)
     }
 
     fn navigate(&self, tree: &UiTree, current: Option<usize>, key: &KeyCode) -> Option<usize> {
@@ -1096,7 +1145,8 @@ impl Collection {
     }
 
     fn reset_search(&mut self) {
-        self.reveals.clear();
+        self.focus.clear();
+        self.focus.clear_cursors();
         self.querying = false;
         self.explicit_highlight = false;
         self.inline_input_value = SmolStr::default();
@@ -1117,6 +1167,8 @@ impl Collection {
         self.wheel_remainder = 0.0;
         self.filter_query = query;
         self.active = None;
+        self.focus.clear();
+        self.focus.clear_cursors();
         if self.registered_palette() {
             self.refresh_commands(tree);
         } else {
@@ -1142,14 +1194,16 @@ impl Collection {
             .map(|item| item.action);
         self.results.clear();
         self.command_indices.clear();
-        let Some(content) = self.content else {
-            return;
-        };
-        let Some(context) = self
-            .embedded_context
-            .as_ref()
-            .or_else(|| tree.layer_command_context(content, self.opening_seat))
-        else {
+        let context = self.content.and_then(|content| {
+            let context = self
+                .embedded_context
+                .as_ref()
+                .or_else(|| tree.layer_command_context(content, self.opening_seat))?;
+            Some((content, context))
+        });
+        let Some((content, context)) = context else {
+            self.active = None;
+            self.fit_command_window(false);
             return;
         };
         self.results
@@ -1197,6 +1251,7 @@ impl Collection {
             .and_then(|action| self.command_indices.get(&action).copied())
             .filter(|&index| self.enabled_live(tree, index))
             .or_else(|| self.initial_active(tree));
+        self.fit_command_window(true);
     }
 }
 
@@ -1567,9 +1622,37 @@ impl Collection {
         if let Some(value) = control.accepted.as_str() {
             root.attr("data-value", value);
         }
-        let active = (!self.popup() || open)
-            .then(|| self.active_node(tree))
-            .flatten();
+        let active = if self.popup() && !open {
+            None
+        } else if self
+            .focus
+            .cursors()
+            .any(|(seat, _)| seat != SeatId::PRIMARY)
+        {
+            self.cursor_index(tree, &control.accepted, SeatId::PRIMARY)
+                .and_then(|index| self.eligible_bound_node(tree, index))
+        } else {
+            self.active_node(tree)
+        };
+        if self.external
+            && let Some(owner) = self.editor_owner(control)
+        {
+            let row = |index: usize| LogicalFocusRow {
+                key: self.items[index].key.focus_key(),
+                index,
+                parent: None,
+            };
+            let default = self
+                .selected_index(tree, &control.accepted)
+                .or_else(|| self.initial_active(tree))
+                .map(row);
+            let cursors: SmallVec<[_; 4]> = self
+                .focus
+                .cursors()
+                .filter_map(|(seat, key)| Some((seat, row(self.focus_index(tree, key)?))))
+                .collect();
+            tree.set_logical_focus_cursors(owner, default, cursors);
+        }
         if !self.popup() {
             activation(tree, control.root, FocusMode::All, self.keys());
             root.semantics.active_descendant = active;
@@ -1897,6 +1980,27 @@ impl BaseRuntime {
         mount: &MountedBlueprint,
         id: ControlId,
     ) {
+        if let Some(request) = self
+            .collection(id)
+            .and_then(|collection| collection.open_request.as_ref())
+            && let Some(receipt) = store.edit_settlement_for(request.root, request.tx)
+        {
+            self.settle_collection_open_request(
+                tree,
+                receipt.occupant,
+                receipt.tx,
+                receipt.outcome,
+            );
+        }
+        let open_port = self
+            .collection(id)
+            .filter(|collection| collection.popup())
+            .map(|_| {
+                let root = self.controls[id].root;
+                let port = ValuePort::resolve_live(tree, store, mount, root, id, VISIBILITY);
+                let writer = port.writer_authority(store);
+                (port, writer)
+            });
         let control = &mut self.controls[id];
         let Behavior::Collection(collection) = &mut control.behavior else {
             return;
@@ -1916,13 +2020,33 @@ impl BaseRuntime {
             slot.get_or_insert(binding.node);
         }
         collection.parts = parts;
-        if collection.popup() {
-            let port = ValuePort::resolve_live(tree, mount, control.root, id, VISIBILITY);
+        if let Some((port, writer)) = open_port {
             // Optional two-way bindings can have a destination before their first value.
             if matches!(port, ValuePort::TwoWay { .. }) && collection.authored_open.is_none() {
                 collection.authored_open = Some(false);
             }
+            if collection.open_port.as_ref() != Some(&port) || collection.open_writer != writer {
+                collection.open_request = None;
+            }
             collection.open_port = Some(port);
+            collection.open_writer = writer;
+        }
+        if collection.palette() {
+            collection.palette_dismiss = collection.parts.content.is_some_and(|content| {
+                mount
+                    .request_route(tree, store, content, &EventKind::Dismiss)
+                    .is_some()
+            });
+            collection.palette_close = collection
+                .parts
+                .content
+                .zip(collection.parts.close)
+                .is_some_and(|(content, close)| {
+                    mount
+                        .request_route(tree, store, close, &EventKind::Click)
+                        .is_some()
+                        && interactive_modal_close(tree, close, content)
+                });
         }
         if collection.external {
             return;
@@ -1943,6 +2067,7 @@ impl BaseRuntime {
         let mut items = Vec::new();
         let mut rows = Vec::new();
         let mut keys = FxHashSet::default();
+        let mut authored_keys = FxHashMap::default();
         for binding in control
             .parts
             .iter()
@@ -1956,7 +2081,7 @@ impl BaseRuntime {
             let index = rows.len();
             let row = Row {
                 node,
-                identity: tree.semantics_id(node),
+                occupant: tree.occupant_id(node),
                 index,
                 ..Default::default()
             };
@@ -1977,6 +2102,7 @@ impl BaseRuntime {
                     .and_then(|semantics| semantics.label.clone())
                     .or_else(|| text_label(tree, node))
                     .unwrap_or_else(|| key_text(&value));
+                authored_keys.insert(node, key.clone());
                 items.push(OptionItem {
                     key,
                     value,
@@ -1986,6 +2112,27 @@ impl BaseRuntime {
             }
             rows.push(row);
         }
+        let replaced: SmallVec<[NodeId; 4]> = collection
+            .authored_keys
+            .iter()
+            .filter_map(|(&node, previous)| {
+                (mount.is_live_node(node)
+                    && self
+                        .owners
+                        .get(&node)
+                        .is_some_and(|owner| owner.control == id)
+                    && authored_keys.get(&node) != Some(previous))
+                .then_some(node)
+            })
+            .collect();
+        tree.reset_interactive_subtrees(replaced.iter().copied());
+        for node in replaced {
+            let _ = tree.retire_occupant(node);
+            if let Some(row) = rows.iter_mut().find(|row| row.node == node) {
+                row.occupant = tree.occupant_id(node);
+            }
+        }
+        collection.authored_keys = authored_keys;
         let row_index: FxHashMap<_, _> = rows
             .iter()
             .enumerate()
@@ -2067,7 +2214,9 @@ impl BaseRuntime {
 
     pub(super) fn sync_collection(&mut self, tree: &mut UiTree, id: ControlId) {
         if self.collection(id).is_some_and(|collection| {
-            collection.open.presented && !collection.embedded && !collection.layer_live(tree)
+            collection.open.presented
+                && (!collection.has_palette_exit()
+                    || !collection.embedded && !collection.layer_live(tree))
         }) {
             self.retire_collection_presentation(tree, id);
         }
@@ -2082,6 +2231,7 @@ impl BaseRuntime {
         let content = collection.parts.content;
         if collection.content != content {
             collection.clear_select_press(tree);
+            collection.open_request = None;
             self.anchored_overlays.remove(&id);
             if collection.popup() {
                 if let Some(previous) = collection.content {
@@ -2096,7 +2246,20 @@ impl BaseRuntime {
                 }
             }
             collection.content = content;
-            collection.reveals.clear();
+            collection.focus.clear();
+            collection.focus.clear_cursors();
+        }
+        let trigger = collection
+            .parts
+            .trigger
+            .or(collection.parts.input)
+            .unwrap_or(control.root);
+        if collection
+            .open_request
+            .as_ref()
+            .is_some_and(|request| !request.is_live(tree, trigger))
+        {
+            collection.open_request = None;
         }
         if collection.exiting
             && !content.is_some_and(|node| tree.pseudo_state(node).contains(P::EXITING))
@@ -2117,7 +2280,6 @@ impl BaseRuntime {
             tree.set_control_hidden(content, !collection.open.presented);
         }
         if open_changed {
-            collection.open_proposal = None;
             collection.execution_frame = None;
         }
         let open_requested = collection.authored_open == Some(true) && !collection.open.presented;
@@ -2125,12 +2287,11 @@ impl BaseRuntime {
             return;
         }
         collection.sync_bound_query(tree);
-        let mut reveals = std::mem::take(&mut collection.reveals);
-        reveals.retain(|_, reveal| {
-            let request = &reveal.focus;
-            Some(request.owner) == focus_owner && collection.reveal_index(tree, request).is_some()
+        let mut focus = std::mem::take(&mut collection.focus);
+        focus.retain(|request| {
+            Some(request.owner()) == focus_owner && collection.reveal_index(tree, request).is_some()
         });
-        collection.reveals = reveals;
+        collection.focus = focus;
         if collection
             .selection_stamp
             .as_ref()
@@ -2176,9 +2337,7 @@ impl BaseRuntime {
                 .or_else(|| collection.initial_active(tree));
         }
         if collection.registered_palette() {
-            if collection.reveal_after_layout {
-                collection.fit_command_window();
-            }
+            collection.fit_command_window(collection.reveal_after_layout);
             collection.sync_command_slots(tree);
             collection.index_rows();
         }
@@ -2205,10 +2364,26 @@ impl BaseRuntime {
             }
         }
         if open_requested {
-            let surface = tree.interaction_root(control.root);
-            let open_seat = collection.open_seat.take();
-            let seat = open_seat.unwrap_or(SeatId::PRIMARY);
-            self.present_collection(tree, surface, id, seat, open_seat.is_some());
+            let request = collection.open_request.as_ref().filter(|request| {
+                request.open
+                    && (request.intent.is_none()
+                        || tree.focus_revision_for_seat(request.seat) == request.focus_revision)
+            });
+            let (surface, seat) = request.map_or_else(
+                || (tree.interaction_root(control.root), SeatId::PRIMARY),
+                |request| (request.surface.node, request.seat),
+            );
+            let transaction = request.map(|request| request.tx);
+            if self.present_collection(tree, surface, id, seat, transaction.is_some()) {
+                let intent = self
+                    .collection_mut(id)
+                    .and_then(|collection| collection.open_request.take())
+                    .filter(|request| request.applied && Some(request.tx) == transaction)
+                    .and_then(|request| request.intent);
+                if let Some(intent) = intent {
+                    self.apply_select_open_intent(tree, surface, id, seat, intent);
+                }
+            }
         }
     }
 
@@ -2238,10 +2413,13 @@ impl BaseRuntime {
 }
 
 impl Collection {
-    fn fit_command_window(&mut self) -> bool {
+    fn fit_command_window(&mut self, reveal_active: bool) -> bool {
         let previous = self.result_offset;
-        if let Some(active) = self.active {
-            let slots = self.rows.len();
+        let slots = self.rows.len();
+        self.result_offset = self
+            .result_offset
+            .min(self.results.len().saturating_sub(slots));
+        if reveal_active && let Some(active) = self.active {
             if active < self.result_offset {
                 self.result_offset = active;
             } else if slots > 0 && active >= self.result_offset + slots {
@@ -2263,7 +2441,7 @@ impl Collection {
             if previous.is_some() && previous != next {
                 tree.reset_interactive_state(row.node);
                 let _ = tree.retire_occupant(row.node);
-                row.identity = tree.semantics_id(row.node);
+                row.occupant = tree.occupant_id(row.node);
             }
             if let Some(action) = next {
                 self.result_slots.insert(row.node, action);
@@ -2303,8 +2481,8 @@ impl BaseRuntime {
         {
             return;
         }
-        let index = collection
-            .focus_index(tree, &RowKey::from(request.key.as_str()))
+        let index = RowKey::from_focus_key(request.key.as_str())
+            .and_then(|key| collection.focus_index(tree, &key))
             .or_else(|| {
                 let start = request.previous_index.min(collection.items.len());
                 (start..collection.items.len())
@@ -2313,10 +2491,9 @@ impl BaseRuntime {
             });
         if let Some(key) = index
             .and_then(|index| collection.items.get(index))
-            .and_then(|item| item.key.as_str())
-            .map(SmolStr::new)
+            .map(|item| item.key.clone())
         {
-            self.focus_collection_item(tree, request.surface, id, &key, request.seat);
+            self.focus_collection_item_by_key(tree, request.surface, id, &key, request.seat);
         }
     }
 
@@ -2348,12 +2525,11 @@ impl BaseRuntime {
             .collection(id)
             .is_some_and(|collection| collection.authored_open == Some(false))
         {
-            return self.propose_collection_open(
+            return self.request_collection_open(
                 tree,
-                id,
                 surface,
+                id,
                 seat,
-                true,
                 ChangeSource::Programmatic,
             );
         }
@@ -2383,11 +2559,23 @@ impl BaseRuntime {
         seat: SeatId,
         source: ChangeSource,
     ) -> bool {
+        self.request_collection_open_with_intent(tree, surface, id, seat, source, None)
+    }
+
+    fn request_collection_open_with_intent(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        id: ControlId,
+        seat: SeatId,
+        source: ChangeSource,
+        intent: Option<SelectOpenIntent>,
+    ) -> bool {
         if self
             .collection(id)
             .is_some_and(|collection| collection.authored_open == Some(false))
         {
-            self.propose_collection_open(tree, id, surface, seat, true, source)
+            self.propose_collection_open(tree, id, (surface, seat, source), true, intent)
         } else {
             self.open_collection(tree, surface, id, seat)
         }
@@ -2412,6 +2600,9 @@ impl BaseRuntime {
         };
         if collection.open.presented {
             return collection.embedded || tree.layer_surface(content) == Some(surface);
+        }
+        if !collection.has_palette_exit() {
+            return false;
         }
         let palette = collection.palette();
         if !(tree.can_interact_for_seat(surface, seat, control.root, Interaction::Restore)
@@ -2520,7 +2711,7 @@ impl BaseRuntime {
             .or_else(|| collection.initial_active(tree));
         if collection.registered_palette() {
             collection.refresh_commands(tree);
-            collection.fit_command_window();
+            collection.fit_command_window(true);
             collection.sync_command_slots(tree);
             collection.index_rows();
         }
@@ -2553,9 +2744,8 @@ impl BaseRuntime {
         else {
             return false;
         };
-        let frame = self.frame;
         let Some(collection) = self
-            .collection_mut(owner.control)
+            .collection(owner.control)
             .filter(|collection| collection.content == Some(attempt.root))
         else {
             return false;
@@ -2563,26 +2753,34 @@ impl BaseRuntime {
         if !accept || !tree.is_current_dismiss_attempt(attempt) {
             return tree.resolve_dismiss_attempt(attempt, false);
         }
-        if collection.authored_open.is_some() {
-            if collection.open_proposal == Some((frame, false)) {
-                return tree.resolve_dismiss_attempt(attempt, false);
-            }
-            let _ = delegate_dismiss(
-                tree,
-                attempt.root,
-                attempt.seat,
-                attempt.source,
-                Some(attempt),
-            );
-            self.propose_collection_open(
+        if collection.is_controlled_open() {
+            let can_delegate = !collection.palette()
+                || store.has_deliverable_event(tree, attempt.root, &EventKind::Dismiss);
+            let delegated = if can_delegate {
+                delegate_dismiss(
+                    tree,
+                    attempt.root,
+                    attempt.seat,
+                    attempt.source,
+                    Some(attempt),
+                )
+            } else {
+                let _ = tree.resolve_dismiss_attempt(attempt, false);
+                false
+            };
+            let requested = self.propose_collection_open(
                 tree,
                 owner.control,
-                attempt.surface,
-                attempt.seat,
+                (attempt.surface, attempt.seat, attempt.source),
                 false,
-                attempt.source,
+                None,
             );
-        } else if collection.open.resolve_dismissal(tree, attempt, true) {
+            return delegated || requested;
+        }
+        let collection = self
+            .collection_mut(owner.control)
+            .expect("attached collection");
+        if collection.open.resolve_dismissal(tree, attempt, true) {
             self.close_collection(tree, owner.control, attempt.source);
         } else {
             return false;
@@ -2676,7 +2874,12 @@ impl BaseRuntime {
         }) {
             let seat = collection.opening_seat;
             let surface = tree.interaction_root(self.controls[id].root);
-            self.propose_collection_open(tree, id, surface, seat, false, source);
+            let dismiss = collection.content.filter(|_| collection.palette_dismiss);
+            if !self.propose_collection_open(tree, id, (surface, seat, source), false, None)
+                && let Some(content) = dismiss
+            {
+                let _ = delegate_dismiss(tree, content, seat, source, None);
+            }
             return;
         }
         self.retire_collection_presentation(tree, id);
@@ -2738,56 +2941,135 @@ impl BaseRuntime {
         &mut self,
         tree: &mut UiTree,
         id: ControlId,
-        surface: NodeId,
-        seat: SeatId,
+        (surface, seat, source): (NodeId, SeatId, ChangeSource),
         open: bool,
-        source: ChangeSource,
+        intent: Option<SelectOpenIntent>,
     ) -> bool {
         let frame = self.frame;
         let root = self.controls[id].root;
         let Some(collection) = self.collection_mut(id) else {
             return false;
         };
-        if collection.authored_open == Some(open) || collection.open_proposal == Some((frame, open))
-        {
+        if collection.authored_open == Some(open) {
             return true;
         }
-        collection.open_proposal = Some((frame, open));
-        collection.open_seat = open.then_some(seat);
+        let trigger = collection
+            .parts
+            .trigger
+            .or(collection.parts.input)
+            .unwrap_or(root);
+        if collection.open_request.as_ref().is_some_and(|request| {
+            request.frame == frame
+                && request.open == open
+                && request.seat == seat
+                && request.surface.node == surface
+                && request.is_live(tree, trigger)
+        }) {
+            return true;
+        }
+        collection.open_request = None;
+        let (Some(route), Some(root), Some(trigger), Some(surface)) = (
+            collection.open_route(),
+            tree.occupant_id(root),
+            tree.occupant_id(trigger),
+            tree.occupant_id(surface),
+        ) else {
+            return false;
+        };
+        let tx = TransactionId::allocate();
         let value = UiValue::Bool(open);
-        if let Some(ValuePort::TwoWay { write, .. }) = collection.open_port {
-            return tree.with_input_origin(surface, seat, |tree| {
-                tree.edit_bound_value(
-                    root,
-                    VISIBILITY.name,
-                    ValueEdit {
-                        mode: EditMode::Absolute(value),
-                        phase: EditPhase::Commit,
-                        trigger: write.commit,
-                        source_kind: source,
-                    },
-                )
+        let origin = tree.surface_origin(surface.node);
+        let mut proposal = CoreEditProposal::absolute(
+            tx,
+            EditPhase::Commit,
+            value.clone(),
+            ChangeReason::TriggerToggle,
+            seat,
+            origin,
+        )
+        .with_occupant(trigger);
+        proposal.writer = Some(collection.open_writer);
+        let request = fret_core::input::AuthoredEventInput {
+            source_kind: source,
+            seat,
+            surface: origin,
+            tx,
+            point: None,
+            command_context: None,
+            payload: Some(value),
+        };
+        let queued = match route {
+            WriteRoute::LocalPath(path) => {
+                let mut begin = proposal.clone();
+                begin.phase = EditPhase::Begin;
+                tree.queue_path_proposal(root, path, None, source, begin, false)
+                    && tree.queue_path_proposal(root, path, None, source, proposal, true)
+            }
+            WriteRoute::HostPath(path) => {
+                tree.queue_path_proposal(root, path, None, source, proposal, false)
+            }
+            WriteRoute::AuthoredRequest { event, generation } => EventRoute::Authored(generation)
+                .dispatch_proposal(
+                    tree,
+                    root.node,
+                    trigger.node,
+                    &EventKind::named(event),
+                    request,
+                    proposal.with_occupant(root),
+                ),
+            _ => route.dispatch_request(tree, root.node, request),
+        };
+        if queued {
+            collection.open_request = Some(CollectionOpenRequest {
+                tx,
+                open,
+                frame,
+                root,
+                trigger,
+                surface,
+                seat,
+                intent,
+                focus_revision: tree.focus_revision_for_seat(seat),
+                applied: false,
             });
         }
-        collection
-            .open_port
-            .as_ref()
-            .and_then(ValuePort::request_route)
-            .is_some_and(|route| {
-                route.dispatch_request(
-                    tree,
-                    root,
-                    fret_core::input::AuthoredEventInput {
-                        source_kind: source,
-                        seat,
-                        surface: tree.surface_origin(surface),
-                        tx: TransactionId::allocate(),
-                        point: None,
-                        command_context: None,
-                        payload: Some(value),
-                    },
-                )
-            })
+        queued
+    }
+
+    /// Delivers a terminal receipt for a controlled popup's `open` request.
+    /// Apply receipts before projecting the corresponding authoritative `open` value.
+    pub fn settle_collection_open_request(
+        &mut self,
+        tree: &UiTree,
+        occupant: OccupantId,
+        tx: TransactionId,
+        outcome: SettlementOutcome,
+    ) -> bool {
+        if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
+            return false;
+        }
+        let Some(id) = self.control(occupant.node) else {
+            return false;
+        };
+        let Some(collection) = self.collection_mut(id) else {
+            return false;
+        };
+        let Some(request) = collection
+            .open_request
+            .as_mut()
+            .filter(|request| request.tx == tx && request.root == occupant)
+        else {
+            return false;
+        };
+        if request.open
+            && request.is_live(tree, request.trigger.node)
+            && matches!(outcome, SettlementOutcome::Applied { .. })
+        {
+            request.applied = true;
+        } else {
+            collection.open_request = None;
+        }
+        true
     }
 
     pub(super) fn is_authored_palette_option(&self, tree: &UiTree, target: NodeId) -> bool {
@@ -2898,8 +3180,12 @@ impl BaseRuntime {
         }
         let index = match collection.row_nodes.get(&target).copied() {
             Some(index) if collection.bound_node(tree, index) == Some(target) => index,
-            None if submit_editor && !collection.reveals.contains_key(&seat) => {
-                let index = collection.current_index(tree, seat)?;
+            None if submit_editor
+                && collection
+                    .pending_focus_index_for_seat(tree, seat)
+                    .is_none() =>
+            {
+                let index = collection.current_index(tree, &control.accepted, seat)?;
                 if collection.external && collection.bound_node(tree, index).is_none() {
                     return None;
                 }
@@ -3329,7 +3615,8 @@ impl BaseRuntime {
                     collection.leave_focus(input.tree, owner, seat);
                     self.project(input.tree, id);
                 }
-            } else if collection.open.presented
+            } else if !input.cleanup_only
+                && collection.open.presented
                 && collection.opening_seat == seat
                 && !collection.palette()
                 && focused
@@ -3339,7 +3626,9 @@ impl BaseRuntime {
             }
         }
         let source = input.source();
-        self.settle_collection_popups(input.tree, input.surface, seat, source);
+        if !input.cleanup_only {
+            self.settle_collection_popups(input.tree, input.surface, seat, source);
+        }
         if self.route_select_press(input) {
             return true;
         }
@@ -3347,12 +3636,15 @@ impl BaseRuntime {
             .before
             .and_then(|target| self.target(input.tree, target))
             && let Some(collection) = self.collection_mut(id)
-            && collection.reveals.contains_key(&seat)
+            && collection.focus.get(seat).is_some()
             && collection
                 .pending_focus_index_for_seat(input.tree, seat)
                 .is_none()
         {
-            collection.reveals.remove(&seat);
+            collection.focus.cancel(seat);
+        }
+        if input.cleanup_only {
+            return false;
         }
         if let Some(scroll) = input.event.scroll_delta()
             && !matches!(input.event, InputEvent::Wheel { modifiers, .. }
@@ -3586,7 +3878,9 @@ impl BaseRuntime {
                     )
                     .is_some();
             }
-            if let Some(index) = collection.current_index(input.tree, seat) {
+            if let Some(index) =
+                collection.current_index(input.tree, self.controls[id].accepted_value(), seat)
+            {
                 return self
                     .choose_collection_item(
                         input.tree,
@@ -3623,6 +3917,21 @@ impl BaseRuntime {
             | KeyCode::PageDown => {
                 let was_closed = popup && !open;
                 if was_closed
+                    && self.collection(id).is_some_and(|collection| {
+                        collection.kind == ControlKind::Select
+                            && collection.authored_open == Some(false)
+                    })
+                {
+                    return self.request_collection_open_with_intent(
+                        input.tree,
+                        input.surface,
+                        id,
+                        seat,
+                        source,
+                        Some(SelectOpenIntent::Navigate(key.clone())),
+                    );
+                }
+                if was_closed
                     && !self.request_collection_open(
                         input.tree,
                         input.surface,
@@ -3639,41 +3948,42 @@ impl BaseRuntime {
                 if popup && !collection.open.presented {
                     return true;
                 }
+                let accepted = self.controls[id].accepted_value();
                 let next = if was_closed && matches!(key, KeyCode::Arrow(_)) {
                     if matches!(key, KeyCode::Arrow(NavDirection::Up))
-                        && collection
-                            .selected_index(input.tree, self.controls[id].accepted_value())
-                            .is_none()
+                        && collection.selected_index(input.tree, accepted).is_none()
                     {
-                        collection.move_active(input.tree, &KeyCode::End, seat)
+                        collection.move_active(input.tree, accepted, &KeyCode::End, seat)
                     } else {
                         collection.active
                     }
                 } else {
-                    collection.move_active(input.tree, key, seat).or_else(|| {
-                        (collection.kind == ControlKind::Autocomplete
-                            && matches!(key, KeyCode::Arrow(_)))
-                        .then_some(collection.active)
-                        .flatten()
-                        .filter(|&index| collection.enabled_live(input.tree, index))
-                    })
+                    collection
+                        .move_active(input.tree, accepted, key, seat)
+                        .or_else(|| {
+                            (collection.kind == ControlKind::Autocomplete
+                                && matches!(key, KeyCode::Arrow(_)))
+                            .then_some(collection.active)
+                            .flatten()
+                            .filter(|&index| collection.enabled_live(input.tree, index))
+                        })
                 };
                 if let Some(index) = next {
-                    let range = (modifiers.shift && collection.multiple).then(|| RangeExtension {
-                        fallback_anchor: collection
-                            .current_index(input.tree, seat)
-                            .and_then(|index| collection.items.get(index))
-                            .map(|item| item.key.clone()),
+                    let range = (modifiers.shift && collection.multiple).then(|| VirtualRange {
+                        fallback_anchor: collection.focus.range_anchor(input.tree, seat, || {
+                            collection
+                                .current_index(input.tree, accepted, seat)
+                                .and_then(|index| collection.items.get(index))
+                                .map(|item| item.key.clone())
+                        }),
                         source,
                     });
                     self.suspend_collection_hover(id);
                     self.highlight(input.tree, input.surface, id, index, seat, true);
                     if let Some(range) = range {
-                        if let Some(reveal) = self
-                            .collection_mut(id)
-                            .and_then(|collection| collection.reveals.get_mut(&seat))
-                        {
-                            reveal.range = Some(range);
+                        if self.collection_mut(id).is_some_and(|collection| {
+                            collection.focus.set_range(seat, range.clone())
+                        }) {
                             return true;
                         }
                         self.choose_collection_item(
@@ -3738,14 +4048,29 @@ impl BaseRuntime {
         let Some(owner) = input.tree.occupant_id(owner) else {
             return false;
         };
+        let closed = collection.popup() && !collection.open.presented;
+        if closed
+            && collection.kind == ControlKind::Select
+            && collection.authored_open == Some(false)
+        {
+            let mut typeahead = Typeahead::default();
+            return typeahead.push_for(input.tree, owner, now, text)
+                && self.request_collection_open_with_intent(
+                    input.tree,
+                    input.surface,
+                    id,
+                    seat,
+                    input.source(),
+                    Some(SelectOpenIntent::Typeahead(typeahead)),
+                );
+        }
         if !collection.typeahead.push_for(input.tree, owner, now, text) {
             return false;
         }
-        let closed = collection.popup() && !collection.open.presented;
         let current = if closed {
             collection.selected_index(input.tree, &control.value_state.accepted)
         } else {
-            collection.current_index(input.tree, seat)
+            collection.current_index(input.tree, &control.value_state.accepted, seat)
         };
         if closed
             && !self.request_collection_open(input.tree, input.surface, id, seat, input.source())
@@ -3761,6 +4086,37 @@ impl BaseRuntime {
             self.highlight(input.tree, input.surface, id, index, seat, true);
         }
         true
+    }
+
+    fn apply_select_open_intent(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        id: ControlId,
+        seat: SeatId,
+        intent: SelectOpenIntent,
+    ) {
+        let control = &mut self.controls[id];
+        let Behavior::Collection(collection) = &mut control.behavior else {
+            return;
+        };
+        let accepted = &control.value_state.accepted;
+        let selected = collection.selected_index(tree, accepted);
+        let index = match intent {
+            SelectOpenIntent::Typeahead(typeahead) => {
+                collection.typeahead = typeahead;
+                collection.typeahead_match(tree, selected)
+            }
+            SelectOpenIntent::Navigate(KeyCode::Arrow(NavDirection::Up)) if selected.is_none() => {
+                collection.navigate(tree, None, &KeyCode::End)
+            }
+            SelectOpenIntent::Navigate(KeyCode::Arrow(_)) => collection.active,
+            SelectOpenIntent::Navigate(key) => collection.move_active(tree, accepted, &key, seat),
+        };
+        if let Some(index) = index {
+            self.suspend_collection_hover(id);
+            self.highlight(tree, surface, id, index, seat, true);
+        }
     }
 
     fn suspend_collection_hover(&mut self, id: ControlId) {
@@ -3952,39 +4308,38 @@ impl BaseRuntime {
         let Some(collection) = self.collection_mut(id) else {
             return;
         };
-        if collection.multiple
-            && let Some(item) = collection.items.get(index)
-        {
-            collection.seat_highlights.insert(seat, item.key.clone());
-        }
         if reveal && collection.external && collection.bound_node(tree, index).is_none() {
-            if let Some(key) = collection
-                .items
-                .get(index)
-                .and_then(|item| item.key.as_str())
-                .map(SmolStr::new)
-            {
-                self.focus_collection_item(tree, surface, id, &key, seat);
+            if let Some(key) = collection.items.get(index).map(|item| item.key.clone()) {
+                self.focus_collection_item_by_key(tree, surface, id, &key, seat);
             }
             return;
         }
+        let mut cursor_changed = false;
+        if let Some(item) = collection.items.get(index)
+            && collection.focus.cursor(seat) != Some(&item.key)
+        {
+            collection.focus.set_cursor(seat, item.key.clone());
+            cursor_changed = true;
+        }
         let previous = collection.active;
-        collection.reveals.remove(&seat);
+        collection.focus.cancel(seat);
         collection.active = Some(index);
         collection.explicit_highlight =
             reveal || collection.explicit_highlight && previous == Some(index);
-        if collection.registered_palette() && collection.fit_command_window() {
+        if collection.registered_palette() && collection.fit_command_window(true) {
             self.project(tree, id);
-        } else if previous != Some(index)
+        } else if (previous != Some(index) || cursor_changed)
             && let (Some(projector), Some(control), Some(collection)) =
                 (&self.projector, self.controls.get(id), self.collection(id))
         {
-            let owner = collection.editor_owner(control);
-            for index in previous.into_iter().chain([index]) {
-                if let Some(&row) = collection.mounted.get(&index)
-                    && collection.live_row(tree, row)
-                {
-                    collection.project_row(projector, tree, control, owner, row);
+            if previous != Some(index) {
+                let owner = collection.editor_owner(control);
+                for index in previous.into_iter().chain([index]) {
+                    if let Some(&row) = collection.mounted.get(&index)
+                        && collection.live_row(tree, row)
+                    {
+                        collection.project_row(projector, tree, control, owner, row);
+                    }
                 }
             }
             collection.project_owner(projector, tree, control);
@@ -4006,8 +4361,8 @@ impl BaseRuntime {
 
 impl Collection {
     fn leave_focus(&mut self, tree: &UiTree, owner: NodeId, seat: SeatId) {
-        self.reveals.remove(&seat);
-        self.seat_highlights.remove(&seat);
+        self.focus.cancel(seat);
+        self.focus.remove_cursor(seat);
         if self.focus_seat == Some(seat) {
             self.focus_seat = tree.focused_seats().find_map(|(other, focus)| {
                 (other != seat && within(tree, focus, owner)).then_some(other)
@@ -4021,8 +4376,8 @@ impl Collection {
     fn clear_focus(&mut self) {
         self.active = None;
         self.keyboard_hover = None;
-        self.reveals.clear();
-        self.seat_highlights.clear();
+        self.focus.clear();
+        self.focus.clear_cursors();
         self.focus_seat = None;
         self.explicit_highlight = false;
         self.typeahead.clear();
@@ -4061,7 +4416,7 @@ impl Collection {
         self.open.set_requested_open(false);
         self.reveal_after_layout = false;
         self.execution_frame = None;
-        self.open_proposal = None;
+        self.open_request = None;
         self.clear_focus();
         self.pending_cursor = None;
         self.pending_text = None;
@@ -4096,46 +4451,51 @@ impl BaseRuntime {
         key: &str,
         seat: SeatId,
     ) -> bool {
+        self.focus_collection_item_by_key(tree, surface, id, &RowKey::from(key), seat)
+    }
+
+    /// Requests a typed logical key for a seat and publishes its highlight when bound.
+    pub fn focus_collection_item_by_key(
+        &mut self,
+        tree: &mut UiTree,
+        surface: NodeId,
+        id: ControlId,
+        key: &RowKey,
+        seat: SeatId,
+    ) -> bool {
         if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
             return false;
         }
         let Some(collection) = self.collection(id).filter(|collection| collection.external) else {
             return false;
         };
-        let value = RowKey::from(key);
-        if collection.focus_index(tree, &value).is_none()
-            || collection.popup()
-                && collection.content.and_then(|node| tree.layer_surface(node)) != Some(surface)
+        let Some(index) = collection.focus_index(tree, key) else {
+            return false;
+        };
+        if collection.popup()
+            && collection.content.and_then(|node| tree.layer_surface(node)) != Some(surface)
         {
             return false;
         }
         let Some(owner) = collection.editor_owner(&self.controls[id]) else {
             return false;
         };
-        let Some(request) = ItemFocusRequest::begin(tree, surface, owner, seat, key.into()) else {
-            return false;
-        };
         let collection = self.collection_mut(id).expect("attached collection");
-        let index = collection
-            .focus_index(tree, &value)
-            .expect("valid collection key");
+        if !collection
+            .focus
+            .request(tree, surface, owner, seat, key.clone())
+        {
+            return false;
+        }
         collection.focus_seat.get_or_insert(seat);
-        if collection.bound_node(tree, index).is_some() {
-            self.highlight(tree, surface, id, index, seat, true);
-        } else {
-            collection.reveals.insert(
-                seat,
-                CollectionReveal {
-                    focus: request,
-                    range: None,
-                },
-            );
-            if let (Some(projector), Some(control), Some(collection)) =
-                (&self.projector, self.controls.get(id), self.collection(id))
-            {
-                collection.project_owner(projector, tree, control);
+        let request = collection.focus.get(seat).expect("requested focus");
+        match collection.item_focus_outcome(tree, request) {
+            VirtualFocusOutcome::Ready(_) => self.highlight(tree, surface, id, index, seat, true),
+            VirtualFocusOutcome::Pending => tree.request_anim_frame(surface),
+            VirtualFocusOutcome::Rejected => {
+                collection.focus.cancel(seat);
+                return false;
             }
-            tree.request_anim_frame(surface);
         }
         true
     }
@@ -4148,6 +4508,25 @@ impl BaseRuntime {
         tree: &mut UiTree,
         id: ControlId,
         items: Vec<CollectionItem>,
+    ) -> bool {
+        self.replace_collection_items(tree, id, items)
+    }
+
+    /// Supplies the ordered model for a virtual Listbox or Select with typed keys.
+    pub fn set_collection_items_by_key(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        items: Vec<CollectionItem<RowKey>>,
+    ) -> bool {
+        self.replace_collection_items(tree, id, items)
+    }
+
+    fn replace_collection_items<Key: Into<RowKey>>(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        items: Vec<CollectionItem<Key>>,
     ) -> bool {
         if self.owner.is_none_or(|owner| owner.0 != tree.id()) {
             return false;
@@ -4170,22 +4549,25 @@ impl BaseRuntime {
         let Behavior::Collection(collection) = &mut control.behavior else {
             return false;
         };
+        let items: Vec<_> = items
+            .into_iter()
+            .map(|item| {
+                let key: RowKey = item.key.into();
+                OptionItem {
+                    value: key.to_value(),
+                    key,
+                    label: item.label,
+                    disabled: item.disabled,
+                }
+            })
+            .collect();
         let mut unique = FxHashSet::default();
         if !items
             .iter()
-            .all(|item| !item.key.is_empty() && unique.insert(&item.key))
+            .all(|item| item.key.as_str() != Some("") && unique.insert(&item.key))
         {
             return false;
         }
-        let items: Vec<_> = items
-            .into_iter()
-            .map(|item| OptionItem {
-                value: UiValue::from(item.key.as_str()),
-                key: RowKey::from(item.key),
-                label: item.label,
-                disabled: item.disabled,
-            })
-            .collect();
         if collection.external && collection.items == items {
             collection.deferred_items = None;
             return true;
@@ -4219,6 +4601,32 @@ impl BaseRuntime {
         pool: &mut VirtualRowPool<SmolStr>,
         rows: impl IntoIterator<Item = (usize, &'values [UiValue])>,
     ) -> Result<bool, VirtualRowPoolError> {
+        self.realize_collection_window(tree, store, id, pool, rows, |key| {
+            key.as_str().map(SmolStr::new)
+        })
+    }
+
+    /// Realizes a window using a pool keyed by the same typed keys as the collection.
+    pub fn reconcile_collection_window_by_key<'values>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        pool: &mut VirtualRowPool<RowKey>,
+        rows: impl IntoIterator<Item = (usize, &'values [UiValue])>,
+    ) -> Result<bool, VirtualRowPoolError> {
+        self.realize_collection_window(tree, store, id, pool, rows, |key| Some(key.clone()))
+    }
+
+    fn realize_collection_window<'values, Key: Clone + Eq + Hash>(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        pool: &mut VirtualRowPool<Key>,
+        rows: impl IntoIterator<Item = (usize, &'values [UiValue])>,
+        pool_key: impl Fn(&RowKey) -> Option<Key>,
+    ) -> Result<bool, VirtualRowPoolError> {
         if !self.owns(tree, store) {
             return Err(VirtualRowPoolError::ForeignOwner);
         }
@@ -4241,10 +4649,10 @@ impl BaseRuntime {
             let Some(item) = collection.items.get(index) else {
                 return Ok(false);
             };
-            let Some(key) = item.key.as_str() else {
+            let Some(key) = pool_key(&item.key) else {
                 return Ok(false);
             };
-            window.push((SmolStr::new(key), index, values));
+            window.push((key, index, values));
         }
         let editor = tree.focused().filter(|&node| {
             (tree.is_text_editing(node) || tree.marked_range_utf16(node).is_some())
@@ -4278,7 +4686,7 @@ impl BaseRuntime {
                 let Some(item) = collection.items.get(row.index) else {
                     continue;
                 };
-                let Some(key) = item.key.as_str().map(SmolStr::new) else {
+                let Some(key) = pool_key(&item.key) else {
                     continue;
                 };
                 if targets.iter().any(|&node| within(tree, node, row.node))
@@ -4305,7 +4713,7 @@ impl BaseRuntime {
                 .iter()
                 .map(|(key, index, values)| (key.clone(), *index, values.as_slice())),
         );
-        pool.reconcile(
+        pool.reconcile_authoritative(
             tree,
             store,
             content,
@@ -4321,11 +4729,16 @@ impl BaseRuntime {
             if let Some(mount) = pool.row_mount(&key) {
                 let node = mount.root();
                 if let Some(owner) = focus_owner {
-                    tree.set_logical_focus_item(node, owner, key, index);
+                    tree.set_logical_focus_item(
+                        node,
+                        owner,
+                        collection.items[index].key.focus_key(),
+                        index,
+                    );
                 }
                 collection.rows.push(Row {
                     node,
-                    identity: tree.semantics_id(node),
+                    occupant: tree.occupant_id(node),
                     index,
                     ..Default::default()
                 });
@@ -4338,7 +4751,11 @@ impl BaseRuntime {
         let active: SmallVec<[NodeId; 32]> = collection.rows.iter().map(|row| row.node).collect();
         let live: rustc_hash::FxHashSet<_> = active.iter().copied().collect();
         collection.index_rows();
-        let mut seats: SmallVec<[_; 2]> = collection.reveals.keys().copied().collect();
+        let mut seats: SmallVec<[_; 2]> = collection
+            .focus
+            .iter()
+            .map(|request| request.seat)
+            .collect();
         seats.sort_unstable();
         for row in previous.into_iter().filter(|row| !live.contains(&row.node)) {
             tree.clear_logical_focus_item(row.node);
@@ -4352,15 +4769,22 @@ impl BaseRuntime {
             .extend(active.into_iter().map(|node| (node, owner)));
         self.project(tree, id);
         for seat in seats {
-            let Some((reveal, index)) = self
-                .collection_mut(id)
-                .and_then(|collection| collection.resolve_item_focus(tree, seat))
-            else {
+            let collection = self.collection_mut(id).expect("attached collection");
+            let Some(request) = collection.focus.get(seat) else {
                 continue;
             };
-            let surface = reveal.focus.surface;
+            let index = match collection.item_focus_outcome(tree, request) {
+                VirtualFocusOutcome::Pending => continue,
+                VirtualFocusOutcome::Ready(index) => index,
+                VirtualFocusOutcome::Rejected => {
+                    collection.focus.cancel(seat);
+                    continue;
+                }
+            };
+            let request = collection.focus.take(seat).expect("ready focus");
+            let surface = request.surface;
             self.highlight(tree, surface, id, index, seat, true);
-            if let Some(range) = reveal.range {
+            if let Some(range) = request.range {
                 self.choose_collection_item(
                     tree,
                     store,

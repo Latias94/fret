@@ -1,10 +1,14 @@
 use std::time::Duration;
 
 use fret_core::{
-    ChangeReason, ChangeSource, EditPhase, EventKind, FocusMode, InputEvent, KeyCode, KeyStroke,
-    NodeId, PointerButton, PointerId, PseudoState as P, SeatId, UiTree,
-    behaviors::{FocusScope, Interaction},
-    input::{ControlKeys, CueTrigger, NavDirection, PointerCapture},
+    ChangeReason, ChangeSource, EditPhase, EventKind, FocusMode, InputEvent, InputRoutePolicy,
+    KeyCode, KeyStroke, NodeId, PointerButton, PointerId, PseudoState as P, SeatId, SelectionCore,
+    SelectionDelta, UiTree,
+    behaviors::{FocusScope, Interaction, SelectionMode},
+    input::{
+        ArenaCandidateId, CandidateState, ControlKeys, CueTrigger, DragAxis, GestureCollector,
+        GestureId, GestureRegistration, GestureSpec, NavDirection, OwnerStamp, SequencePhase,
+    },
     semantics::{Orientation, SemanticsRole as Role},
 };
 use fret_data::{
@@ -15,7 +19,10 @@ use fret_data::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use super::{BaseRuntime, input::RoutedInput, next_roving, orientation, roving_keys, within};
+use super::{
+    BaseRuntime, collection::sync_selection_readback, input::RoutedInput, next_roving, orientation,
+    roving_keys, rtl, within,
+};
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
     ControlProjector, ControlSpec, ControlState, EditKey, EditOrigin, EditProposal,
@@ -284,7 +291,12 @@ struct Hold {
 
 #[derive(Debug, Clone, Copy)]
 enum HoldInput {
-    Pointer { id: PointerId, start: [f32; 2] },
+    Pointer {
+        id: PointerId,
+        gesture: GestureId,
+        candidate: ArenaCandidateId,
+        started_ns: u64,
+    },
     Key(HoldKey),
     Confirm,
 }
@@ -316,6 +328,7 @@ impl SpacePress {
             && button_trigger(control) == self.target
             && press_target(control, self.target) == self.action
             && tree.window_has_focus(self.surface)
+            && tree.input_route_policy(self.surface, self.target) != InputRoutePolicy::EngineOnly
             && tree.focused() == Some(self.target)
             && tree.can_interact_in(self.surface, self.target, Interaction::Edit)
     }
@@ -354,24 +367,41 @@ impl Hold {
             && control.part(TRIGGER) == Some(self.target)
             && press_target(control, self.target) == Some(self.action)
             && tree.window_has_focus(self.surface)
+            && tree.input_route_policy(self.surface, self.target) != InputRoutePolicy::EngineOnly
             && tree.can_interact_for_seat(self.surface, self.seat, self.target, Interaction::Edit)
             && (!self.focused || tree.focused_for_seat(self.seat) == Some(self.target))
             && match self.input {
-                HoldInput::Pointer { id, .. } => {
-                    tree.pointer_capture(id)
-                        .is_some_and(|capture| capture.target == self.target)
-                        && tree.pointer_press_count(id).is_none()
+                HoldInput::Pointer {
+                    gesture, candidate, ..
+                } => {
+                    let arena = tree.gesture_arena();
+                    arena.sequence(gesture).is_some_and(|sequence| {
+                        arena.active_id(sequence.key) == Some(gesture)
+                            && tree
+                                .pointer_capture_for_device(
+                                    sequence.key.device,
+                                    sequence.key.pointer,
+                                )
+                                .is_some_and(|capture| within(tree, capture.target, self.target))
+                    }) && matches!(
+                        arena.candidate_state(gesture, candidate),
+                        Some(CandidateState::Pending | CandidateState::Claimed)
+                    )
                 }
                 HoldInput::Key(_) | HoldInput::Confirm => true,
             }
     }
 
-    fn cancelled_by(self, tree: &UiTree, event: &InputEvent, threshold: f32) -> bool {
+    fn cancelled_by(self, tree: &UiTree, event: &InputEvent) -> bool {
         if event.seat() != self.seat {
             return false;
         }
         match (event, self.input) {
-            (InputEvent::KeyDown { stroke, .. }, _) if stroke.key == KeyCode::Escape => true,
+            (InputEvent::KeyDown { stroke, .. }, _)
+                if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut() =>
+            {
+                true
+            }
             (InputEvent::Cancel { seat, .. }, _) => *seat == self.seat,
             (InputEvent::KeyUp { stroke }, HoldInput::Key(key)) => {
                 HoldKey::from_key(&stroke.key) == Some(key)
@@ -380,17 +410,11 @@ impl Hold {
                 InputEvent::PointerLeave { id } | InputEvent::PointerCancel { id },
                 HoldInput::Pointer { id: held, .. },
             ) => *id == held,
-            (
-                InputEvent::PointerMove { id, point, .. },
-                HoldInput::Pointer {
-                    id: held, start, ..
-                },
-            ) if *id == held => {
-                let [dx, dy] = [point[0] - start[0], point[1] - start[1]];
-                dx.hypot(dy) > threshold
-                    || tree
-                        .hit_test(self.surface, *point)
-                        .is_none_or(|hit| !within(tree, hit, self.target))
+            (InputEvent::PointerMove { id, point, .. }, HoldInput::Pointer { id: held, .. })
+                if *id == held =>
+            {
+                tree.hit_test(self.surface, *point)
+                    .is_none_or(|hit| !within(tree, hit, self.target))
             }
             _ => false,
         }
@@ -601,6 +625,30 @@ impl Choices {
         {
             return None;
         }
+        if self.kind == ControlKind::ToggleGroup && self.multiple {
+            let key = item_key(self, control, target)?;
+            let keys = current
+                .as_list()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(RowKey::from_value);
+            let remove = keys.clone().any(|selected| selected == *key);
+            let mut selection = SelectionCore::new(SelectionMode::Multiple);
+            let mut delta = SelectionDelta::default();
+            sync_selection_readback(
+                &mut selection,
+                &mut delta,
+                keys.filter(|selected| selected != key)
+                    .chain((!remove).then(|| key.clone())),
+            );
+            let ordered: Vec<_> = self
+                .item_keys
+                .iter()
+                .filter(|key| selection.contains(*key))
+                .map(RowKey::to_value)
+                .collect();
+            return (self.allow_empty || !ordered.is_empty()).then(|| UiValue::from(ordered));
+        }
         if self.multiple {
             let values = current.as_list().unwrap_or_default();
             let mut selected: Vec<_> = values.to_vec();
@@ -635,14 +683,6 @@ impl Choices {
                     .iter()
                     .any(|value| RowKey::from_value(value).as_ref() == Some(key))
                 {
-                    if self.kind == ControlKind::ToggleGroup
-                        && !self.allow_empty
-                        && values
-                            .iter()
-                            .all(|value| RowKey::from_value(value).as_ref() == Some(key))
-                    {
-                        return None;
-                    }
                     selected.retain(|value| RowKey::from_value(value).as_ref() != Some(key));
                 } else {
                     selected.push(key.to_value());
@@ -1314,17 +1354,34 @@ impl BaseRuntime {
             }
             return true;
         }
-        let escape = matches!(
-            event,
-            InputEvent::Cancel { .. }
-                | InputEvent::KeyDown {
-                    stroke: KeyStroke {
-                        key: KeyCode::Escape,
-                        ..
-                    },
-                    ..
-                }
-        );
+        let consumed_cancel = self.cleanup_choices(input);
+        if input.composing {
+            return consumed_cancel;
+        }
+        let button_key = self.route_choice_space(input);
+        let tree = &mut *input.tree;
+        let discrete_hold = if matches!(event, InputEvent::Confirm { .. }) {
+            tree.input_activation()
+                .and_then(|node| self.target(tree, node))
+                .is_some_and(|(id, target)| {
+                    self.confirm_hold(tree, id, surface, target, seat, source).0
+                })
+        } else {
+            false
+        };
+        let started = self.start_hold(tree, surface, event, source, input.target);
+        let navigated = self.navigate_choices(tree, input.store, surface, event, source);
+        let switched = self.finish_switch_drag(input);
+        button_key || discrete_hold || started || navigated || switched || consumed_cancel
+    }
+
+    pub(super) fn cleanup_choices(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let event = input.event;
+        let seat = event.seat();
+        let tree = &mut *input.tree;
+        let surface = input.surface;
+        let escape = matches!(event, InputEvent::Cancel { .. })
+            || matches!(event, InputEvent::KeyDown { stroke, .. } if stroke.key == KeyCode::Escape && !stroke.modifiers.shortcut());
         let mut consumed_cancel = false;
         if let Some(press) = &self.button_space
             && press.surface == surface
@@ -1335,7 +1392,8 @@ impl BaseRuntime {
                 && input
                     .before
                     .is_none_or(|focus| tree.same_interaction_mount(focus, control.root));
-            let releasing = matches!(event, InputEvent::KeyUp { .. })
+            let releasing = !input.cleanup_only
+                && matches!(event, InputEvent::KeyUp { .. })
                 && tree.input_control_key() == Some(press.target);
             if explicit
                 || input.composing
@@ -1361,10 +1419,8 @@ impl BaseRuntime {
                     && input
                         .before
                         .is_some_and(|focus| !tree.same_interaction_mount(focus, control.root));
-                let explicit = !outside_mount
-                    && hold.is_some_and(|hold| {
-                        hold.cancelled_by(tree, event, choices.cancel_threshold)
-                    });
+                let explicit =
+                    !outside_mount && hold.is_some_and(|hold| hold.cancelled_by(tree, event));
                 consumed_cancel |= explicit;
                 explicit || hold.is_some_and(|hold| !hold.live(tree, control))
             })
@@ -1373,23 +1429,7 @@ impl BaseRuntime {
             self.end_hold(tree, id);
             self.project(tree, id);
         }
-        if input.composing {
-            return consumed_cancel;
-        }
-        let button_key = self.route_choice_space(input);
-        let tree = &mut *input.tree;
-        let discrete_hold = if matches!(event, InputEvent::Confirm { .. }) {
-            tree.input_activation()
-                .and_then(|node| self.target(tree, node))
-                .is_some_and(|(id, target)| {
-                    self.confirm_hold(tree, id, surface, target, seat, source).0
-                })
-        } else {
-            false
-        };
-        let started = self.start_hold(tree, surface, event, input.target, source);
-        let navigated = self.navigate_choices(tree, input.store, surface, event, source);
-        button_key || discrete_hold || started || navigated || consumed_cancel
+        consumed_cancel
     }
 
     fn route_choice_space(&mut self, input: &mut RoutedInput<'_>) -> bool {
@@ -1554,30 +1594,201 @@ impl BaseRuntime {
         true
     }
 
+    pub(super) fn collect_choice_gesture(
+        &mut self,
+        collect: &mut GestureCollector<'_>,
+        store: &DataStore,
+    ) {
+        let tree = collect.tree();
+        let Some((id, target)) = self.target(tree, collect.target()) else {
+            return;
+        };
+        let control = &self.controls[id];
+        let Behavior::Choices(choices) = &control.behavior else {
+            return;
+        };
+        let gesture = collect.gesture();
+        let Some(sequence) = tree.gesture_arena().sequence(gesture).copied() else {
+            return;
+        };
+        let surface = sequence.surface;
+        let seat = sequence.seat;
+        let pointer = sequence.key.pointer;
+        if control.part(TRIGGER) != Some(target)
+            || choices.loading
+            || !tree.window_has_focus(surface)
+            || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
+        {
+            return;
+        }
+        let Some(occupant) = tree.occupant_epoch(target) else {
+            return;
+        };
+        let owner = OwnerStamp {
+            node: target,
+            occupant,
+            registration_gen: control.generation,
+        };
+        let depth = std::iter::successors(Some(target), |&node| tree.parent(node))
+            .take_while(|&node| node != surface)
+            .count()
+            + 1;
+        match choices.kind {
+            ControlKind::Switch if control.writable() && !control.port.is_secret(store) => {
+                let spec = GestureSpec::AxisDrag {
+                    axis: DragAxis::Horizontal,
+                    slop: tree.gesture_slop(pointer),
+                };
+                let _ = collect.register(GestureRegistration {
+                    owner,
+                    spec,
+                    depth,
+                    immediate: false,
+                    strict_tap: false,
+                });
+            }
+            ControlKind::HoldButton if choices.hold.is_none() => {
+                let Some(action) = press_target(control, target) else {
+                    return;
+                };
+                let identity = tree.semantics_id(target);
+                let focused = tree.focused_for_seat(seat) == Some(target);
+                let duration = choices.hold_duration;
+                let millis =
+                    u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
+                let Ok(candidate) =
+                    collect.register_hold(owner, depth, millis, choices.cancel_threshold)
+                else {
+                    return;
+                };
+                let hold = Hold {
+                    surface,
+                    target,
+                    seat,
+                    source: pointer.source(),
+                    generation: control.generation,
+                    identity,
+                    action,
+                    binding_version: choices.press_binding.version,
+                    focused,
+                    input: HoldInput::Pointer {
+                        id: pointer,
+                        gesture,
+                        candidate,
+                        started_ns: sequence.time_ns,
+                    },
+                    duration,
+                    elapsed: Duration::ZERO,
+                };
+                if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
+                    choices.hold = Some(hold);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_switch_drag(&mut self, input: &mut RoutedInput<'_>) -> bool {
+        let InputEvent::PointerUp {
+            button: PointerButton::Primary,
+            ..
+        } = input.event
+        else {
+            return false;
+        };
+        let Some(gesture) = input.gesture_before else {
+            return false;
+        };
+        let tree = &mut *input.tree;
+        let arena = tree.gesture_arena();
+        let Some(sequence) = arena.sequence(gesture) else {
+            return false;
+        };
+        let Some(winner) = arena.winner_registration(gesture) else {
+            return false;
+        };
+        let target = winner.owner.node;
+        let Some((id, _)) = self.target(tree, target) else {
+            return false;
+        };
+        let control = &self.controls[id];
+        let Behavior::Choices(choices) = &control.behavior else {
+            return false;
+        };
+        if sequence.phase != SequencePhase::Ended
+            || sequence.surface != input.surface
+            || !matches!(
+                winner.spec,
+                GestureSpec::AxisDrag {
+                    axis: DragAxis::Horizontal,
+                    ..
+                }
+            )
+            || choices.kind != ControlKind::Switch
+            || control.part(TRIGGER) != Some(target)
+            || winner.owner.registration_gen != control.generation
+            || tree.occupant_epoch(target) != Some(winner.owner.occupant)
+            || input.target.is_none_or(|hit| !within(tree, hit, target))
+        {
+            return false;
+        }
+        let Some(([start, _], [end, _])) = tree
+            .layout_point(target, sequence.down)
+            .zip(tree.layout_point(target, sequence.last))
+        else {
+            return true;
+        };
+        let checked = (end > start) != rtl(tree, target);
+        if start != end && checked != control.accepted.as_bool().unwrap_or(choices.last_switch) {
+            self.handle_with_reason(
+                tree,
+                input.store,
+                input.surface,
+                ControlInput {
+                    target,
+                    source: sequence.key.pointer.source(),
+                    seat: sequence.seat,
+                    event: ControlEvent::Commit(UiValue::Bool(checked)),
+                },
+                ChangeReason::Drag,
+            );
+        }
+        true
+    }
+
     fn start_hold(
         &mut self,
         tree: &mut UiTree,
         surface: NodeId,
         event: &InputEvent,
-        routed: Option<NodeId>,
         source: ChangeSource,
+        routed: Option<NodeId>,
     ) -> bool {
-        let (node, input) = match event {
+        let (node, key) = match event {
             InputEvent::PointerDown {
-                id,
+                id: pointer,
                 button: PointerButton::Primary,
-                point,
-            } => {
-                let Some(node) = routed else {
+                ..
+            }
+            | InputEvent::PointerMove { id: pointer, .. } => {
+                let Some((id, _)) = routed.and_then(|node| self.target(tree, node)) else {
                     return false;
                 };
-                (
-                    node,
-                    HoldInput::Pointer {
-                        id: *id,
-                        start: *point,
-                    },
-                )
+                let Behavior::Choices(choices) = &self.controls[id].behavior else {
+                    return false;
+                };
+                let Some(mut hold) = choices.hold.filter(
+                    |hold| matches!(hold.input, HoldInput::Pointer { id, .. } if id == *pointer),
+                ) else {
+                    return false;
+                };
+                if matches!(event, InputEvent::PointerDown { .. }) {
+                    hold.focused = tree.focused_for_seat(hold.seat) == Some(hold.target);
+                    self.begin_hold(tree, id, hold);
+                } else {
+                    self.advance_pointer_hold(tree, id, hold, Duration::ZERO);
+                }
+                return true;
             }
             InputEvent::KeyDown {
                 stroke,
@@ -1588,7 +1799,7 @@ impl BaseRuntime {
                 else {
                     return false;
                 };
-                (target, HoldInput::Key(key))
+                (target, key)
             }
             _ => return false,
         };
@@ -1606,28 +1817,13 @@ impl BaseRuntime {
             || control.part(TRIGGER) != Some(target)
             || !tree.window_has_focus(surface)
             || !tree.can_interact_for_seat(surface, seat, target, Interaction::Edit)
-            || matches!(input, HoldInput::Key(_)) && tree.focused_for_seat(seat) != Some(target)
+            || tree.focused_for_seat(seat) != Some(target)
         {
             return false;
         }
         let Some(action) = press_target(control, target) else {
             return false;
         };
-        if let HoldInput::Pointer { id: pointer, .. } = input
-            && (tree.pointer_press_count(pointer).is_none()
-                || !tree
-                    .pointer_capture(pointer)
-                    .is_some_and(|capture| self.target(tree, capture.target) == Some((id, target)))
-                || !tree.capture_pointer(PointerCapture {
-                    id: pointer,
-                    target,
-                    button: PointerButton::Primary,
-                    pointer_lock: false,
-                    cancel_on_escape: true,
-                }))
-        {
-            return false;
-        }
         let hold = Hold {
             surface,
             target,
@@ -1638,7 +1834,7 @@ impl BaseRuntime {
             action,
             binding_version: choices.press_binding.version,
             focused: tree.focused_for_seat(seat) == Some(target),
-            input,
+            input: HoldInput::Key(key),
             duration: choices.hold_duration,
             elapsed: Duration::ZERO,
         };
@@ -1720,9 +1916,7 @@ impl BaseRuntime {
 
     fn begin_hold(&mut self, tree: &mut UiTree, id: ControlId, hold: Hold) {
         if !self.timed.insert(tree, id, self.controls[id].root) {
-            if let HoldInput::Pointer { id, .. } = hold.input {
-                let _ = tree.release_pointer_capture(id, hold.target);
-            }
+            self.end_hold(tree, id);
             return;
         }
         if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
@@ -1736,14 +1930,96 @@ impl BaseRuntime {
         self.timed.remove(&id);
         if let Behavior::Choices(choices) = &mut self.controls[id].behavior
             && let Some(Hold {
-                input: HoldInput::Pointer { id, .. },
+                input:
+                    HoldInput::Pointer {
+                        gesture, candidate, ..
+                    },
                 target,
                 ..
             }) = choices.hold.take()
-            && tree.pointer_press_count(id).is_none()
         {
-            let _ = tree.release_pointer_capture(id, target);
+            let arena = tree.gesture_arena();
+            if let Some(sequence) = arena.sequence(gesture)
+                && arena.active_id(sequence.key) == Some(gesture)
+                && (sequence.winner == Some(candidate)
+                    || sequence.winner.is_none()
+                        && !matches!(sequence.key.pointer, PointerId::Touch(_)))
+                && let Some(capture) =
+                    tree.pointer_capture_for_device(sequence.key.device, sequence.key.pointer)
+                && capture.button == sequence.key.button
+                && within(tree, capture.target, target)
+            {
+                let _ = tree.release_pointer_capture_for_device(
+                    sequence.key.device,
+                    sequence.key.pointer,
+                    capture.target,
+                );
+            }
+            tree.cancel_gesture_candidate(gesture, candidate);
         }
+    }
+
+    fn advance_pointer_hold(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        mut hold: Hold,
+        elapsed: Duration,
+    ) {
+        let HoldInput::Pointer {
+            gesture,
+            candidate,
+            started_ns,
+            ..
+        } = hold.input
+        else {
+            return;
+        };
+        if hold.elapsed == hold.duration {
+            return;
+        }
+        let elapsed = hold
+            .elapsed
+            .saturating_add(elapsed.min(Duration::from_millis(50)));
+        let elapsed_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        let now = started_ns
+            .saturating_add(elapsed_ns)
+            .max((tree.input_time() * 1e9) as u64);
+        if tree
+            .next_gesture_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            let _ = tree.advance_gestures(now);
+        }
+        if !hold.live(tree, &self.controls[id]) {
+            self.end_hold(tree, id);
+        } else {
+            let claimed = tree.gesture_arena().candidate_state(gesture, candidate)
+                == Some(CandidateState::Claimed);
+            hold.elapsed = if claimed {
+                hold.duration
+            } else {
+                let sampled = Duration::from_nanos(now.saturating_sub(started_ns));
+                sampled.min(hold.duration.saturating_sub(Duration::from_nanos(1)))
+            };
+            if let Behavior::Choices(choices) = &mut self.controls[id].behavior {
+                choices.hold = Some(hold);
+            }
+            if claimed {
+                emit_press(
+                    tree,
+                    &self.controls[id],
+                    id,
+                    hold.target,
+                    hold.surface,
+                    hold.seat,
+                    hold.source,
+                );
+            } else {
+                tree.request_anim_frame(hold.target);
+            }
+        }
+        self.project(tree, id);
     }
 
     pub(super) fn advance_choices(
@@ -1761,6 +2037,10 @@ impl BaseRuntime {
             self.end_hold(tree, id);
             return;
         };
+        if matches!(hold.input, HoldInput::Pointer { .. }) && hold.live(tree, control) {
+            self.advance_pointer_hold(tree, id, hold, elapsed);
+            return;
+        }
         if !hold.live(tree, control) {
             self.end_hold(tree, id);
         } else if hold.elapsed < hold.duration {

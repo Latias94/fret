@@ -1,13 +1,16 @@
 //! Hostless frame processing shared by embedded surfaces and headless harnesses.
 
 use fret_core::{
-    ChangeReason, EditMode, EditPhase, NodeId, NodeKind, SurfaceMapping, TransactionId, UiAction,
-    UiTree,
+    ActionId, AuthoredEvent, ChangeReason, CoreEditProposal, EditMode, EditPhase, NodeId, NodeKind,
+    OccupantId, SurfaceMapping, TransactionId, UiAction, UiTree, WriterAuthority,
+    input::AuthoredActionStamp,
     layout::{AvailableSpace, LayoutPass, RootSizing, Size, ViewportMetrics},
     paint::{PaintCache, PaintOverlay, extract_draw_list, extract_draw_list_with_overlay},
     text::{ResolvedTextStyle, TextLayoutCache},
 };
 use fret_render::{DrawList, UiSurface};
+use smallvec::SmallVec;
+use smol_str::SmolStr;
 
 use crate::{
     BlueprintError, DataStore, SurfaceEnvironment,
@@ -19,6 +22,8 @@ use crate::{
 pub struct PublishedBatch {
     pub id: PublishBatchId,
     pub actions: Vec<PublishedAction>,
+    pub confirmations: Vec<ConfirmationRequest>,
+    pub settlements: Vec<EditSettlement>,
 }
 
 impl PublishedBatch {
@@ -40,11 +45,82 @@ pub struct AuthoredEdit {
     pub tx: TransactionId,
 }
 
+impl From<&CoreEditProposal> for AuthoredEdit {
+    fn from(proposal: &CoreEditProposal) -> Self {
+        Self {
+            mode: proposal.mode.clone(),
+            phase: proposal.phase,
+            reason: proposal.reason,
+            tx: proposal.tx,
+        }
+    }
+}
+
+/// A deferred authored event whose entire handler awaits a host decision.
+#[derive(Debug, Clone)]
+pub struct ConfirmationRequest {
+    pub(crate) event: AuthoredEvent,
+    pub(crate) actions: SmallVec<[(ActionId, SmolStr); 2]>,
+}
+
+impl ConfirmationRequest {
+    pub fn event(&self) -> &AuthoredEvent {
+        &self.event
+    }
+
+    pub fn actions(&self) -> &[(ActionId, SmolStr)] {
+        &self.actions
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementOutcome {
+    Applied { revision: u64 },
+    Rejected,
+    Superseded,
+    Retired,
+}
+
+/// Terminal result for an edit settled by the local publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditSettlement {
+    pub tx: TransactionId,
+    pub occupant: OccupantId,
+    pub outcome: SettlementOutcome,
+}
+
 /// An action and the authored event edit that caused it, when present.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublishedAction {
     pub action: UiAction,
     pub edit: Option<AuthoredEdit>,
+    pub writer: Option<WriterAuthority>,
+    pub occupant: Option<OccupantId>,
+    pub(crate) stamp: Option<AuthoredActionStamp>,
+    pub(crate) target: Option<OccupantId>,
+    pub(crate) surface: Option<OccupantId>,
+    pub(crate) missing_occupant: bool,
+}
+
+impl PublishedAction {
+    pub fn edit_phase(&self) -> Option<EditPhase> {
+        self.edit
+            .as_ref()
+            .map(|edit| edit.phase)
+            .or(match self.action {
+                UiAction::SetPath { phase, .. } => Some(phase),
+                _ => None,
+            })
+    }
+
+    /// Checks an action delayed across further publications. A cancel closes the edit
+    /// named by its transaction and original occupant, including after retirement.
+    pub fn is_deliverable_in(&self, tree: &UiTree) -> bool {
+        if self.edit_phase() == Some(EditPhase::Cancel) {
+            return self.action.surface().tree == tree.id();
+        }
+        self.is_live(tree)
+    }
 }
 
 /// Layout and time inputs for one surface frame.
@@ -105,6 +181,10 @@ impl SurfaceFrameInput {
         self.surface = mapping.render_surface();
         self.mapping = Some(mapping);
         self
+    }
+
+    pub fn frame_epoch(self) -> Option<u64> {
+        self.frame_epoch
     }
 
     pub fn mapping(self) -> Option<SurfaceMapping> {
@@ -229,10 +309,36 @@ impl SurfaceFrame<'_> {
             &mut TextLayoutCache,
         ) -> Option<&'overlay mut dyn PaintOverlay>,
     ) -> SurfaceFrameResult {
+        self.finish_with_context(
+            input,
+            (Some(layout), None),
+            |(layout, overlay), input, tree, text| {
+                if let Some(layout) = layout.take() {
+                    *overlay = layout(input, tree, text);
+                } else {
+                    input.layout(tree, text);
+                }
+            },
+            |(_, overlay)| overlay,
+        )
+    }
+
+    /// Reuses caller measurement when an admitted container needs a layout correction.
+    pub fn finish_with_context<'overlay, T>(
+        mut self,
+        input: SurfaceFrameInput,
+        mut context: T,
+        mut layout: impl FnMut(&mut T, SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
+        overlay: impl FnOnce(T) -> Option<&'overlay mut dyn PaintOverlay>,
+    ) -> SurfaceFrameResult {
         let motion_busy =
             self.store
                 .advance_frame(self.tree, input.frame_epoch, input.delta_seconds);
-        let overlay = layout(input, self.tree, self.text);
+        layout(&mut context, input, self.tree, self.text);
+        self.settle_container_metrics(input, |input, tree, text| {
+            layout(&mut context, input, tree, text);
+        });
+        let overlay = overlay(context);
         self.store.sync_material_paint(self.tree);
         self.tree.reconcile_active_pointer_hover();
         let repainted = input.force_extract
@@ -266,6 +372,35 @@ impl SurfaceFrame<'_> {
             repainted,
             // Initial placement can start an entrance after the animation tick.
             motion_busy: motion_busy || self.tree.has_active_animations(),
+        }
+    }
+
+    /// Catches proved layout dependencies up to the current layout before reading geometry.
+    pub fn settle_container_metrics(
+        &mut self,
+        input: SurfaceFrameInput,
+        layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
+    ) {
+        settle_container_metrics(self.tree, self.store, self.text, input, layout);
+    }
+}
+
+fn settle_container_metrics(
+    tree: &mut UiTree,
+    store: &mut DataStore,
+    text: &mut TextLayoutCache,
+    input: SurfaceFrameInput,
+    mut layout: impl FnMut(SurfaceFrameInput, &mut UiTree, &mut TextLayoutCache),
+) {
+    if !store.pending_layout_feedback(tree, input.root, true) {
+        return;
+    }
+    // Each binding consumes an individual metric at most once per independent layout revision.
+    for _ in 0..store.layout_feedback_bound(tree) {
+        store.flush(tree);
+        layout(input, tree, text);
+        if !store.pending_layout_feedback(tree, input.root, true) {
+            break;
         }
     }
 }

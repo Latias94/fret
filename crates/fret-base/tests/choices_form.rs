@@ -5,8 +5,10 @@ use fret_base::{
     WriteOutcome, WriteRejection,
 };
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection, NodeId,
-    NodeKind, PointerButton, PointerId, PseudoState, SeatId, UiAction, UiTree,
+    ChangeSource, EditMode, EditPhase, InputEvent, InputRoutePolicy, KeyCode, KeyStroke,
+    NavDirection, NodeId, NodeKind, PointerButton, PointerId, PseudoState, SeatId, UiAction,
+    UiTree,
+    input::{GestureSpec, InputRoutingVerdict, PointerPhase},
     layout::{LayoutPass, ViewportMetrics},
     semantics::{
         Orientation, SemanticActionRequest, SemanticsActions, SemanticsFlags, SemanticsRole,
@@ -666,6 +668,130 @@ fn hold_tracks_caller_time_and_cancels_early_release_escape_and_pointer_travel()
 }
 
 #[test]
+fn pointer_hold_uses_the_arena_deadline_and_emits_once() {
+    let mut ui = Harness::new(RACK, "SignalRack");
+    ui.pointer("seal-pad", true);
+    let deadline = ui.tree.next_gesture_deadline().unwrap();
+    assert_eq!(deadline, 400_000_000);
+    assert!(ui.tree.advance_gestures(deadline - 1).is_empty());
+    ui.advance(1, 0);
+    assert_eq!(ui.action_count("seal"), 0);
+    let events = ui.tree.advance_gestures(deadline);
+    assert!(events.iter().any(|event| {
+        matches!(
+            event.spec,
+            GestureSpec::Hold {
+                min_duration_ms: 400
+            }
+        )
+    }));
+    ui.advance(2, 0);
+    assert_eq!(ui.action_count("seal"), 1);
+    ui.pointer("seal-pad", false);
+    ui.advance(3, 400);
+    assert_eq!(ui.action_count("seal"), 0);
+}
+
+#[test]
+fn secondary_press_retires_the_hold_before_context_input() {
+    let mut ui = Harness::new(RACK, "SignalRack");
+    let point = ui.pointer("seal-pad", true);
+    let pointer = PointerId::Mouse;
+    let primary = PointerButton::Primary;
+    let secondary = PointerButton::Secondary;
+    let deadline = ui.tree.next_gesture_deadline().unwrap();
+
+    let cancel = ui.dispatch(PointerPhase::Down(secondary).at(pointer, point));
+    assert_eq!(cancel.verdict, InputRoutingVerdict::CleanupOnly);
+    assert!(cancel.consumed);
+    assert!(ui.tree.pointer_capture(pointer).is_none());
+    assert!(ui.tree.next_gesture_deadline().is_none());
+    ui.dispatch(PointerPhase::Up(secondary).at(pointer, point));
+    ui.dispatch(PointerPhase::Up(primary).at(pointer, point));
+    assert!(ui.tree.advance_gestures(deadline).is_empty());
+    ui.advance(1, 0);
+    assert_eq!(ui.action_count("seal"), 0);
+
+    ui.pointer("seal-pad", true);
+    let deadline = ui.tree.next_gesture_deadline().unwrap();
+    let _ = ui.tree.advance_gestures(deadline);
+    ui.advance(2, 0);
+    assert_eq!(ui.action_count("seal"), 1);
+}
+
+#[test]
+fn touch_switch_yields_vertical_pan_and_uses_inherited_direction() {
+    let source = r#"@fret(1)
+template SwitchPage {
+    scroll_view &viewport {
+        key: "viewport"
+        direction: "@DIRECTION@"
+        scroll-axis: "vertical"
+        width: 180px
+        height: 150px
+        col {
+            width: 180px
+            height: 400px
+            flex-shrink: 0
+            padding-top: 35px
+            switch &switch {
+                key: "switch"
+                default-value: false
+                box @part(trigger) {
+                    test-id: "switch-trigger"
+                    width: 180px
+                    height: 40px
+                }
+            }
+        }
+    }
+}"#;
+    let pointer = PointerId::Touch(1);
+    let button = PointerButton::Primary;
+    for (direction, toward_on) in [("ltr", 25.0), ("rtl", -25.0)] {
+        let mut ui = Harness::new(&source.replace("@DIRECTION@", direction), "SwitchPage");
+        let viewport = ui.node("viewport");
+        let bounds = ui.tree.visual_bounds(ui.node("switch-trigger")).unwrap();
+        let start = [
+            bounds.x + bounds.width * 0.5,
+            bounds.y + bounds.height * 0.5,
+        ];
+        let pan = [start[0], start[1] - 25.0];
+        ui.dispatch(PointerPhase::Down(button).at(pointer, start));
+        ui.dispatch(PointerPhase::Move([0.0, -25.0]).at(pointer, pan));
+        assert_eq!(ui.tree.pointer_capture(pointer).unwrap().target, viewport);
+        ui.dispatch(PointerPhase::Up(button).at(pointer, pan));
+        assert_eq!(ui.control("switch").accepted_value(), &UiValue::Bool(false));
+        assert!(ui.tree.set_scroll_offset(viewport, [0.0; 2]));
+        ui.layout();
+
+        for (dx, expected) in [(-toward_on, false), (toward_on, true), (-toward_on, false)] {
+            let end = [start[0] + dx, start[1]];
+            ui.dispatch(PointerPhase::Down(button).at(pointer, start));
+            ui.dispatch(PointerPhase::Move([dx, 0.0]).at(pointer, end));
+            let gesture = ui
+                .tree
+                .pointer_gesture(ui.mount.root(), pointer, button)
+                .unwrap();
+            assert!(matches!(
+                ui.tree
+                    .gesture_arena()
+                    .winner_registration(gesture)
+                    .unwrap()
+                    .spec,
+                GestureSpec::AxisDrag { .. }
+            ));
+            ui.dispatch(PointerPhase::Up(button).at(pointer, end));
+            assert_eq!(
+                ui.control("switch").accepted_value(),
+                &UiValue::Bool(expected)
+            );
+            assert_eq!(ui.tree.scroll_offset(viewport), [0.0; 2]);
+        }
+    }
+}
+
+#[test]
 fn switch_receipts_and_checkbox_group_project_only_accepted_state() {
     let mut ui = Harness::new(RACK, "SignalRack");
     assert_eq!(ui.semantics("wire").role, SemanticsRole::Switch);
@@ -771,6 +897,14 @@ fn roving_groups_skip_disabled_items_and_toolbar_remembers_focus() {
         ui.control("marks").accepted_value(),
         &list(&["pin", "flag"])
     );
+    ui.focus("pin-pad");
+    ui.tap_space();
+    assert_eq!(ui.control("marks").accepted_value(), &list(&["flag"]));
+    ui.tap_space();
+    assert_eq!(
+        ui.control("marks").accepted_value(),
+        &list(&["pin", "flag"])
+    );
     ui.key(KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(ui.node("dot-pad")));
     ui.tap_space();
@@ -796,6 +930,40 @@ fn roving_groups_skip_disabled_items_and_toolbar_remembers_focus() {
     ui.key(KeyCode::Tab);
     assert_eq!(ui.tree.focused(), Some(ui.node("clamp-pad")));
     assert_eq!(ui.semantics("bench").role, SemanticsRole::Toolbar);
+}
+
+#[test]
+fn toggle_group_publishes_typed_keys_in_authored_order() {
+    let source = RACK
+        .replace(
+            "action wrench()",
+            "action mark(Value) = \"mark\"\naction wrench()",
+        )
+        .replace(
+            "key: \"marks\"\n            multiple: true",
+            "key: \"marks\"\n            value: selected_marks\n            on change(value) => emit mark(value)\n            multiple: true",
+        )
+        .replace("item-key: \"pin\"", "item-key: 1u64")
+        .replace("item-key: \"flag\"", "item-key: \"1\"");
+    let mut ui = Harness::new(&source, "SignalRack");
+    let initial = list(&["1"]);
+    ui.set("selected_marks", initial.clone());
+    let key = ui.activate("pin-pad").unwrap();
+    let batch = ui
+        .store
+        .publish_frame(&mut ui.tree, [&mut ui.mount])
+        .unwrap();
+    let [request] = batch.actions.as_slice() else {
+        panic!("expected one toggle request, got {:?}", batch.actions);
+    };
+    assert_eq!(request.edit_phase(), Some(EditPhase::Commit));
+    assert_eq!(ui.runtime.edit_key_for_action(&request.action), Some(key));
+    assert!(matches!(
+        &request.action,
+        UiAction::Trigger { payload: Some(selection), .. }
+            if selection.as_list() == Some(&[UiValue::U64(1), "1".into()])
+    ));
+    assert_eq!(ui.control("marks").accepted_value(), &initial);
 }
 
 #[test]
@@ -1084,8 +1252,9 @@ fn local_and_host_text_fields_use_the_same_draft_and_commit_path() {
         } else {
             assert!(matches!(actions.as_slice(), [
                 UiAction::SetPath { phase: EditPhase::Begin, tx, .. },
+                UiAction::SetPath { phase: EditPhase::Live, tx: live_tx, mode: EditMode::Absolute(live), .. },
                 commit @ UiAction::SetPath { phase: EditPhase::Commit, tx: commit_tx, mode: EditMode::Absolute(text), .. },
-            ] if tx == commit_tx && text.as_str() == Some("Proposal") && ui.runtime.edit_key_for_action(commit) == Some(edit)));
+            ] if tx == live_tx && tx == commit_tx && live == text && text.as_str() == Some("Proposal") && ui.runtime.edit_key_for_action(commit) == Some(edit)));
             assert!(ui.runtime.acknowledge_write(
                 &mut ui.tree,
                 &mut ui.store,
@@ -1129,10 +1298,21 @@ fn controlled_text_rejection_restores_the_submitted_draft_and_reason() {
     assert!(ui.tree.pending_actions().is_empty());
     assert!(ui.dispatch(InputEvent::TextCommit("草稿".into())).consumed);
     ui.key(KeyCode::Enter);
-    let [request] = ui.store.drain_actions(&mut ui.tree).try_into().unwrap();
-    let edit = ui.runtime.edit_key_for_action(&request).unwrap();
+    let [begin, live, commit] = ui
+        .store
+        .publish_frame(&mut ui.tree, [&mut ui.mount])
+        .unwrap()
+        .actions
+        .try_into()
+        .unwrap();
+    assert_eq!(begin.edit_phase(), Some(EditPhase::Begin));
+    assert_eq!(live.edit_phase(), Some(EditPhase::Live));
+    assert_eq!(commit.edit_phase(), Some(EditPhase::Commit));
+    let edit = ui.runtime.edit_key_for_action(&commit.action).unwrap();
+    assert_eq!(ui.runtime.edit_key_for_action(&begin.action), Some(edit));
+    assert_eq!(ui.runtime.edit_key_for_action(&live.action), Some(edit));
     assert!(
-        matches!(request, UiAction::Trigger { payload: Some(value), source_kind: ChangeSource::Keyboard, .. } if value.as_str() == Some("草稿"))
+        matches!(commit.action, UiAction::Trigger { payload: Some(value), source_kind: ChangeSource::Keyboard, .. } if value.as_str() == Some("草稿"))
     );
     ui.advance(1, 0);
     assert_eq!(ui.control("subject").edit_key(), Some(edit));
@@ -1292,6 +1472,43 @@ fn enter_confirms_the_field_before_the_form_can_submit() {
     ui.key(KeyCode::Enter);
     assert_eq!(ui.control("weight").accepted_value(), &UiValue::F64(42.0));
     assert_eq!(ui.action_count("archive"), 0);
+}
+
+#[test]
+fn enter_reaches_the_form_only_when_core_routes_a_ui_default() {
+    let mut ui = Harness::new(
+        &LEDGER.replace("required: true", "required: false"),
+        "LedgerPage",
+    );
+    ui.focus("origin-editor");
+    let editor = ui.node("origin-editor");
+    let enter = || InputEvent::KeyDown {
+        stroke: KeyStroke::logical(KeyCode::Enter, Default::default()),
+        repeat: false,
+    };
+    assert!(
+        ui.tree
+            .set_active_stack_scope(editor, Some(InputRoutePolicy::EngineOnly))
+            .is_some()
+    );
+    let response = ui.dispatch(enter());
+    assert_eq!(response.verdict, InputRoutingVerdict::PassToEngine);
+    assert!(!response.consumed);
+    assert_eq!(ui.action_count("archive"), 0);
+
+    ui.tree.set_active_stack_scope(editor, None);
+    ui.dispatch(InputEvent::WindowFocus(false));
+    let response = ui.dispatch(enter());
+    assert_eq!(response.verdict, InputRoutingVerdict::CleanupOnly);
+    assert_eq!(ui.action_count("archive"), 0);
+
+    ui.dispatch(InputEvent::WindowFocus(true));
+    ui.focus("origin-editor");
+    assert_eq!(
+        ui.dispatch(enter()).verdict,
+        InputRoutingVerdict::ControlDefault
+    );
+    assert_eq!(ui.action_count("archive"), 1);
 }
 
 #[test]

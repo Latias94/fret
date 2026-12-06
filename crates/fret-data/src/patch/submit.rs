@@ -164,6 +164,7 @@ impl MountedBlueprint {
     }
 
     /// Grants submission of a specific retained password editor and its current draft.
+    /// The secret path must contain that draft when the grant is issued and used.
     /// Use this when more than one editor can submit to the same host path.
     pub fn grant_editor_submit(
         &self,
@@ -409,6 +410,22 @@ mod tests {
         ) -> Result<&UiValue, SubmitReceiptError> {
             grant.consume(receipt, &self.mount, &self.tree, &self.store, recipient, tx)
         }
+    }
+
+    #[test]
+    fn editor_grant_rejects_a_secret_path_with_different_content() {
+        let mut form = Form::new();
+        assert!(form.store.set(form.path, "unrelated value".into()));
+        assert!(matches!(
+            form.mount.grant_editor_submit(
+                &form.tree,
+                &mut form.store,
+                (form.submit, EventKind::Click),
+                (form.editor, form.path),
+                "recipient",
+            ),
+            Err(SubmitReceiptError::Expired)
+        ));
     }
 
     #[test]

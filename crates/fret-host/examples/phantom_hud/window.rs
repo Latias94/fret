@@ -77,14 +77,20 @@ impl ApplicationHandler<AccessEvent> for App {
         else {
             return;
         };
-        match event.window_event {
-            AccessWindowEvent::InitialTreeRequested => window.a11y.set_active(true),
-            AccessWindowEvent::AccessibilityDeactivated => window.a11y.set_active(false),
+        let result = match event.window_event {
+            AccessWindowEvent::InitialTreeRequested => {
+                window.a11y.set_active(true);
+                Ok(())
+            }
+            AccessWindowEvent::AccessibilityDeactivated => {
+                window.a11y.set_active(false);
+                Ok(())
+            }
             AccessWindowEvent::ActionRequested(request) => {
                 window.hud.accessibility_action(&window.a11y, request)
             }
-        }
-        if let Err(error) = window.redraw() {
+        };
+        if let Err(error) = result.and_then(|()| window.redraw()) {
             self.stop(event_loop, error);
         }
     }

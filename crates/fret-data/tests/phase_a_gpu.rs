@@ -1,15 +1,20 @@
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, sync::Arc};
 
 use fret_core::{
-    NodeKind, NodeStyle, PseudoState, UiTree,
+    NodeId, NodeKind, NodeStyle, PseudoState, UiTree,
     behaviors::{Layer, LayerKind},
     layout::ViewportMetrics,
 };
 use fret_data::{
-    BlueprintDraft, DataStore, GpuAdmissionResource, GpuSurfaceBounds, MountId, PatchOp,
-    SandboxPolicy, SurfaceEnvironment, ValidationKind, parse_blueprint,
-    patch::{EnvironmentScope, MountOptions},
+    BlueprintDraft, BlueprintError, DataStore, GpuAdmissionLimits, GpuAdmissionResource,
+    GpuSurfaceBounds, MountId, PatchOp, SandboxPolicy, SurfaceEnvironment, ValidationKind,
+    parse_blueprint,
+    patch::{
+        EnvironmentScope, MountOptions, MountPublication, MountedBlueprint, PreparedRowPoolReload,
+        ResidentMountCandidate, VirtualRowPool, VirtualRowPoolError,
+    },
 };
+use smallvec::SmallVec;
 
 fn draft(source: &str) -> BlueprintDraft {
     BlueprintDraft::new(parse_blueprint(source).unwrap())
@@ -62,6 +67,277 @@ fn failed_mount_preserves_tree_and_surface_registry() {
         .surface_environment_path(tree.id(), mount.root(), "$env.scale")
         .unwrap();
     assert_eq!(store.get(path), Some(&2.0.into()));
+}
+
+#[test]
+fn row_window_admits_all_slots_before_claiming_its_container() {
+    let (namespace, policy) = policy();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = draft(
+        r#"@fret(1)
+        template Main { box; box }
+        template Row {
+            state label: String = ""
+            text { isolate-layer: true; value: label }
+        }"#,
+    )
+    .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+    .unwrap();
+    store
+        .set_gpu_device_limits(fret_data::GpuAdmissionLimits {
+            max_isolated_layers: 1,
+            ..policy.limits.gpu
+        })
+        .unwrap();
+    let [first, second]: [_; 2] = tree.children(mount.root()).try_into().unwrap();
+    let mut pool = VirtualRowPool::new(Arc::clone(mount.module()), "Row", 2, ["label"]);
+    let a = ["A".into()];
+    let b = ["B".into()];
+    let revision = store.value_revision();
+    let error = pool
+        .reconcile(&mut tree, &mut store, first, [(1, &a[..]), (2, &b[..])])
+        .unwrap_err();
+    assert!(
+        matches!(&error, VirtualRowPoolError::Blueprint(error)
+            if error.message.contains("IsolatedLayers demand of 2")),
+        "{error}"
+    );
+    assert_eq!(store.value_revision(), revision);
+    assert_eq!(pool.resident_slots(), 0);
+    assert!(tree.children(first).is_empty());
+    pool.reconcile(&mut tree, &mut store, second, [(1, &a[..])])
+        .unwrap();
+    let row = pool.row_mount(&1).unwrap().root();
+    assert_eq!(tree.children(second), [row]);
+    assert_eq!(store.get(pool.row_path(&1, "label").unwrap()), Some(&a[0]));
+}
+
+#[test]
+fn resident_reload_admission_combines_the_parent_and_all_row_mounts() {
+    struct Resident {
+        container: NodeId,
+        pool: VirtualRowPool<i32>,
+        reload: Option<PreparedRowPoolReload>,
+    }
+
+    impl MountPublication for Resident {
+        fn has_resident_mounts(&self, _: &MountedBlueprint, _: bool) -> bool {
+            true
+        }
+
+        fn prepare_resident_mounts(
+            &mut self,
+            tree: &mut UiTree,
+            store: &mut DataStore,
+            _: &MountedBlueprint,
+            candidate: &ResidentMountCandidate<'_>,
+        ) -> Result<SmallVec<[NodeId; 4]>, BlueprintError> {
+            assert!(candidate.retains(self.container));
+            let reload = self
+                .pool
+                .prepare_module_reload(tree, store, Arc::clone(candidate.program()))
+                .unwrap()
+                .unwrap();
+            let closing = reload.closing_layers().collect();
+            self.reload = Some(reload);
+            Ok(closing)
+        }
+
+        fn publish_resident_mounts(
+            &mut self,
+            tree: &mut UiTree,
+            store: &mut DataStore,
+            _: &MountedBlueprint,
+        ) {
+            self.pool
+                .publish_module_reload(tree, store, self.reload.take().unwrap());
+        }
+    }
+
+    let source = r#"@fret(1)
+        template Main { box { class: "panel" } }
+        template Row {
+            state label: String = ""
+            text { class: "panel"; value: label }
+        }"#;
+    let (namespace, policy) = policy();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = draft(source)
+        .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+        .unwrap();
+    let initial = Arc::clone(mount.module());
+    let mut resident = Resident {
+        container: tree.children(mount.root())[0],
+        pool: VirtualRowPool::new(Arc::clone(&initial), "Row", 2, ["label"]),
+        reload: None,
+    };
+    resident
+        .pool
+        .reconcile(
+            &mut tree,
+            &mut store,
+            resident.container,
+            [(1, &["oak".into()][..]), (2, &["ash".into()][..])],
+        )
+        .unwrap();
+    let tokens = [1, 2].map(|key| resident.pool.slot_token(&key).unwrap());
+    let candidate = source.replace(
+        "@fret(1)",
+        "@fret(1)\nstyle (.panel) { isolate-layer: true }",
+    );
+
+    for (limit, isolated_layers) in [(2, 0), (3, 1)] {
+        store
+            .set_gpu_device_limits(GpuAdmissionLimits {
+                max_isolated_layers: limit,
+                ..policy.limits.gpu
+            })
+            .unwrap();
+        let result = store.reload_mount_with(
+            &mut tree,
+            &mut mount,
+            parse_blueprint(&candidate).unwrap(),
+            &mut resident,
+        );
+        if limit == 2 {
+            let error = result.unwrap_err();
+            assert!(
+                error.message.contains("IsolatedLayers demand of 3"),
+                "{error}"
+            );
+            assert!(Arc::ptr_eq(mount.module(), &initial));
+        } else {
+            result.unwrap();
+            assert!(!Arc::ptr_eq(mount.module(), &initial));
+        }
+        assert_eq!(
+            mount.gpu_admission_budget().isolated_layers,
+            isolated_layers
+        );
+        for (key, token) in [1, 2].into_iter().zip(tokens) {
+            let row = resident.pool.row_mount(&key).unwrap();
+            assert!(Arc::ptr_eq(row.module(), mount.module()));
+            assert_eq!(row.gpu_admission_budget().isolated_layers, isolated_layers);
+            assert!(resident.pool.accepts_slot_token_in(&tree, token));
+        }
+    }
+}
+
+#[test]
+fn inherited_theme_admits_all_resident_rows_together() {
+    let (namespace, policy) = policy();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mut mount = draft(
+        r#"@fret(1)
+        theme contrasting {
+            style (.card) { isolate-layer: true }
+        }
+        template Main { box }
+        template Row { box { class: "card" } }"#,
+    )
+    .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+    .unwrap();
+    let container = tree.children(mount.root())[0];
+    let mut pool = VirtualRowPool::new(Arc::clone(mount.module()), "Row", 2, [] as [&str; 0]);
+    pool.reconcile(
+        &mut tree,
+        &mut store,
+        container,
+        [(1, [].as_slice()), (2, [].as_slice())],
+    )
+    .unwrap();
+    let tokens = [1, 2].map(|key| pool.slot_token(&key).unwrap());
+    mount
+        .set_themes(&mut tree, &mut store, ["contrasting".into()])
+        .unwrap();
+
+    for (limit, isolated_layers) in [(1, 0), (2, 1)] {
+        store
+            .set_gpu_device_limits(GpuAdmissionLimits {
+                max_isolated_layers: limit,
+                ..policy.limits.gpu
+            })
+            .unwrap();
+        let result = pool.inherit_themes(&mut tree, &mut store, &mount, container);
+        if limit == 1 {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("IsolatedLayers demand of 2"));
+        } else {
+            result.unwrap();
+        }
+        for (key, token) in [1, 2].into_iter().zip(tokens) {
+            let row = pool.row_mount(&key).unwrap();
+            assert_eq!(row.gpu_admission_budget().isolated_layers, isolated_layers);
+            assert!(pool.accepts_slot_token_in(&tree, token));
+        }
+    }
+}
+
+#[test]
+fn pool_flush_preserves_all_rows_when_a_slot_fails_admission() {
+    let (namespace, policy) = policy();
+    let mut tree = UiTree::new();
+    let mut store = DataStore::new();
+    let mount = draft(
+        r#"@fret(1)
+        template Main { box }
+        template Row {
+            state label: String = ""
+            text { isolate-layer: true; value: label }
+        }"#,
+    )
+    .mount(&mut tree, &mut store, "Main", Some(namespace), &policy)
+    .unwrap();
+    let container = tree.children(mount.root())[0];
+    let mut pool = VirtualRowPool::new(Arc::clone(mount.module()), "Row", 2, ["label"]);
+    let first = ["oak".into()];
+    let second = ["ash".into()];
+    pool.reconcile(&mut tree, &mut store, container, [(1, &first[..])])
+        .unwrap();
+    let surface = tree.spawn(NodeKind::Box, NodeStyle::default());
+    tree.append_child(surface, container).unwrap();
+    pool.reconcile(
+        &mut tree,
+        &mut store,
+        container,
+        [(1, &first[..]), (2, &second[..])],
+    )
+    .unwrap();
+    let tokens = [1, 2].map(|key| pool.slot_token(&key).unwrap());
+    let label = tree.children(tokens[0].occupant().node)[0];
+    assert_eq!(
+        pool.row_mount(&1).unwrap().presenting_surface(),
+        mount.root()
+    );
+    assert_eq!(pool.row_mount(&2).unwrap().presenting_surface(), surface);
+    pool.refresh_guarded(&tree, &mut store, tokens[0], &["birch".into()])
+        .unwrap();
+
+    store.set_surface_environment(
+        &tree,
+        surface,
+        SurfaceEnvironment::new(ViewportMetrics::new([300.0, 300.0]), 2.0, 2.0),
+    );
+    let error = pool.flush(&mut tree, &mut store).unwrap_err();
+    assert!(matches!(error, VirtualRowPoolError::Blueprint(ref error)
+        if error.message.contains("surface metrics within the admitted physical extent")));
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("oak".into())));
+
+    store.set_surface_environment(
+        &tree,
+        surface,
+        SurfaceEnvironment::new(ViewportMetrics::new([250.0, 250.0]), 2.0, 2.0),
+    );
+    pool.flush(&mut tree, &mut store).unwrap();
+    assert_eq!(tree.kind(label), Some(&NodeKind::Text("birch".into())));
+    assert!(
+        tokens
+            .into_iter()
+            .all(|token| pool.accepts_slot_token_in(&tree, token))
+    );
 }
 
 #[test]

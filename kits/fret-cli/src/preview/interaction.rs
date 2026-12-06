@@ -14,7 +14,7 @@ use fret_core::{
     behaviors::Interaction,
     semantics::{SemanticsActions, SemanticsFlags, SemanticsRole},
 };
-use fret_data::{BlueprintError, WriterAuthority};
+use fret_data::{BlueprintError, WriterAuthority, frame::PublishedAction};
 use fret_render::{Color, Rect};
 use fret_tooling::oracle::{self, FocusBaseline};
 use serde::Serialize;
@@ -227,11 +227,7 @@ impl Smoke<'_, '_> {
             }
             let button = PointerButton::Primary;
             let before_focus = self.probe.runtime.tree.focused();
-            let _ = self
-                .probe
-                .runtime
-                .store
-                .drain_actions(self.probe.runtime.tree);
+            self.probe.publish()?;
             self.probe
                 .dispatch(InputEvent::PointerDown { id, point, button });
             if disabled
@@ -251,6 +247,7 @@ impl Smoke<'_, '_> {
             self.probe
                 .dispatch(InputEvent::PointerUp { id, point, button });
             self.probe.dispatch(InputEvent::PointerLeave { id });
+            let actions = self.probe.publish()?;
             self.settle()?;
             let tree = &self.probe.runtime.tree;
             if tree.pointer_hovers(id, node) || tree.pointer_capture(id).is_some() {
@@ -261,7 +258,7 @@ impl Smoke<'_, '_> {
                 );
             }
             if disabled {
-                self.verify_disabled(node, before_focus);
+                self.verify_disabled(node, before_focus, &actions);
             } else {
                 self.counts.pointer_targets += 1;
                 if let Some(activation) = activation {
@@ -273,17 +270,20 @@ impl Smoke<'_, '_> {
         Ok(())
     }
 
-    fn verify_disabled(&mut self, node: NodeId, before_focus: Option<NodeId>) {
+    fn verify_disabled(
+        &mut self,
+        node: NodeId,
+        before_focus: Option<NodeId>,
+        actions: &[PublishedAction],
+    ) {
         self.counts.disabled_targets += 1;
         let owner = self
             .control(node)
             .and_then(|id| self.probe.base.state(id))
             .map(|state| state.node());
-        let tree = &mut *self.probe.runtime.tree;
-        let after_focus = tree.focused();
-        let actions = self.probe.runtime.store.drain_actions(tree);
+        let after_focus = self.probe.runtime.tree.focused();
         if (after_focus == Some(node) && before_focus != after_focus)
-            || actions.iter().any(|action| match action {
+            || actions.iter().any(|action| match &action.action {
                 UiAction::Trigger { source, .. } | UiAction::SetPath { source, .. } => {
                     *source == node || Some(*source) == owner
                 }

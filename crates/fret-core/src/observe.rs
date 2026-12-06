@@ -26,6 +26,7 @@ records! {
         pub live_nodes: usize, pub spawned: usize, pub removed: usize, pub invalidations: usize,
         pub layout_passes: usize, pub affine_refreshes: usize, pub input_events: usize,
         pub hit_visits: usize,
+        pub strict_tap_prune_visits: usize,
         pub draw_commands: usize, pub glyphs: usize,
         pub semantics_fingerprint: u64, pub draw_list_fingerprint: u64,
     }
@@ -76,6 +77,14 @@ impl fmt::Debug for Observation {
             .field("pending", &self.pending)
             .field("private_paint", &self.private_paint)
             .finish_non_exhaustive()
+    }
+}
+
+struct ObserverDeferral<'a>(&'a mut UiTree);
+
+impl Drop for ObserverDeferral<'_> {
+    fn drop(&mut self) {
+        self.0.observer_deferrals -= 1;
     }
 }
 
@@ -245,12 +254,22 @@ impl UiTree {
     /// Delivers pending invalidations without resetting frame counters.
     /// Call only after mutations are settled. A callback panic does not replay the batch.
     pub fn flush_observer_invalidations(&self) {
-        if let Some(observation) = &self.observation
+        if self.observer_deferrals == 0
+            && let Some(observation) = &self.observation
             && let Some(observer) = &observation.observer
         {
             let (batch, ()) = observation.pending.seal(|_| ());
             deliver_invalidations(observer.as_ref(), &batch.records);
         }
+    }
+
+    /// Keeps nested publication boundaries from delivering an incomplete observation.
+    /// The caller may flush invalidations once the outer operation has settled.
+    #[doc(hidden)]
+    pub fn defer_observer_invalidations<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.observer_deferrals += 1;
+        let scope = ObserverDeferral(self);
+        run(scope.0)
     }
 
     /// Reports settled frame counters and, if requested, a public semantic fingerprint.
@@ -259,7 +278,8 @@ impl UiTree {
     /// are zero. An unlabelled draw list can contain cached private paint even after the
     /// secret node or its privacy flag is removed.
     pub fn observe_frame(&self, list: &DrawList) {
-        if let Some(observation) = &self.observation
+        if self.observer_deferrals == 0
+            && let Some(observation) = &self.observation
             && let Some(observer) = &observation.observer
         {
             let (batch, mut stats) = observation.pending.seal(std::mem::take);

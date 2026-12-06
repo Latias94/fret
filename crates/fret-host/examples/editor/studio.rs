@@ -6,7 +6,9 @@ use std::{
     },
 };
 
-use fret_base::{BaseRuntime, ControlId, ControlInputSnapshot, PartId, TreeViewSkin};
+use fret_base::{
+    BaseRuntime, ControlId, ControlInputSnapshot, PartId, TreeViewSkin, UiSurfaceRuntime,
+};
 use fret_core::input::{DragPayload, DropZone, ShortcutPlatform};
 use fret_core::semantics::SemanticsRole;
 use fret_core::text::TextLayoutCache;
@@ -745,12 +747,11 @@ impl Preview {
         [&mut self.mount, &mut self.skin]
     }
 
-    pub fn flush_mount(
+    pub fn flush_surface_mounts(
         &mut self,
-        tree: &mut UiTree,
-        store: &mut DataStore,
+        runtime: &mut UiSurfaceRuntime<'_>,
     ) -> std::result::Result<(), BlueprintError> {
-        self.base.flush(tree, store, &mut self.skin)?;
+        runtime.flush_with_controller_mount([&mut self.mount], (&mut self.skin, &mut self.base))?;
         let _ = self.base.take_delta();
         Ok(())
     }
@@ -839,11 +840,20 @@ impl Preview {
         ui: &mut HostedSurface,
         catalog: &AssetCatalog,
         document: &mut Document,
-        _response: &mut InputResponse,
+        mut actions: Vec<UiAction>,
+        text: &mut TextLayoutCache,
     ) -> Result<(bool, Vec<HistoryDirection>)> {
         let mut changed = false;
         let mut replays = Vec::new();
-        for action in ui.store.drain_actions(&mut ui.tree) {
+        if ui.store.has_pending_publication(&ui.tree) {
+            let batch = ui.publish_with_controller_mount(
+                text,
+                [&mut self.mount],
+                (&mut self.skin, &mut self.base),
+            )?;
+            actions.extend(batch.into_actions());
+        }
+        for action in actions {
             if let UiAction::Trigger { source, action, .. } = action {
                 match ui.store.action_interner().resolve(action) {
                     Some("editor.preview_asset_open") if source == self.trigger => {
@@ -903,7 +913,6 @@ impl Preview {
                 }
             }
         }
-        self.flush_mount(&mut ui.tree, &mut ui.store)?;
         Ok((changed, replays))
     }
 
