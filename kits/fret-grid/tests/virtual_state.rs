@@ -1,6 +1,7 @@
 use fret_core::{
-    FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId, NodeKind,
-    NodeStyle, SeatId, UiTree, UiValue,
+    ActiveInputDevice, FocusMode, InputEvent, KeyCode, KeyStroke, Modifiers, NavDirection, NodeId,
+    NodeKind, NodeStyle, PointerButton, PointerId, PseudoState, SeatId, UiTree, UiValue,
+    input::PointerPhase,
     layout::{LayoutPass, ViewportMetrics},
 };
 use fret_grid::{
@@ -79,6 +80,126 @@ fn assert_cursor(grid: &Grid, tree: &UiTree, owner: NodeId, key: &str) {
     );
 }
 
+fn assert_selected(grid: &Grid, keys: &[&str]) {
+    let mut selected: Vec<_> = grid.selected().iter().map(RowKey::as_str).collect();
+    selected.sort_unstable();
+    assert_eq!(selected, keys);
+}
+
+fn shift() -> Modifiers {
+    Modifiers {
+        shift: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn interleaved_shift_navigation_uses_each_seats_own_range() {
+    let (mut tree, surface, owner) = tree_with_owner();
+    let mut grid = Grid::new(GridLayout::Matrix {
+        row_heights: vec![20.0; 5],
+        column_widths: vec![20.0],
+    })
+    .unwrap();
+    grid.set_viewport([20.0; 2]).unwrap();
+    for (row, key) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+        grid.insert_cell(Cell::new(row, 0), item(key)).unwrap();
+    }
+    sync(&mut grid, &mut tree, owner);
+    let primary = SeatId::PRIMARY;
+    let second = SeatId(1);
+    assert!(tree.set_focus_for_seat(surface, primary, owner));
+    assert!(tree.set_focus_for_seat(surface, second, owner));
+    let navigate = |grid: &mut Grid, tree: &mut UiTree, seat, direction, modifiers| {
+        tree.set_input_modifiers(modifiers);
+        let event = InputEvent::Navigate {
+            direction,
+            seat,
+            device: ActiveInputDevice::Keyboard,
+        };
+        let mut response = tree.dispatch(surface, event.clone(), Default::default());
+        assert!(grid.handle_selection_input(tree, &event, &mut response));
+        assert!(response.consumed);
+        sync(grid, tree, owner);
+        assert_eq!(tree.focused_for_seat(seat), Some(owner));
+    };
+    use NavDirection::{Down, Up};
+    for seat in [primary, primary, second, second, second, second, second] {
+        navigate(&mut grid, &mut tree, seat, Down, Modifiers::default());
+    }
+    for (seat, direction, expected, heads) in [
+        (primary, Down, &["b", "c"][..], ["c", "e"]),
+        (second, Up, &["d", "e"][..], ["c", "d"]),
+        (primary, Down, &["b", "c", "d"][..], ["d", "d"]),
+        (second, Down, &["e"][..], ["d", "e"]),
+        (primary, Up, &["b", "c"][..], ["c", "e"]),
+    ] {
+        navigate(&mut grid, &mut tree, seat, direction, shift());
+        assert_selected(&grid, expected);
+        for ((seat, anchor), head) in [(primary, "b"), (second, "e")].into_iter().zip(heads) {
+            let cursor = grid.selected().cursor(seat).unwrap();
+            assert_eq!(
+                (cursor.anchor.as_deref(), cursor.range_head.as_deref()),
+                (Some(anchor), Some(head))
+            );
+        }
+    }
+}
+
+#[test]
+fn shift_range_uses_live_disabled_state_and_reanchors_in_presentation_order() {
+    let (mut tree, surface, owner) = tree_with_owner();
+    let mut grid = Grid::new(GridLayout::Matrix {
+        row_heights: vec![20.0],
+        column_widths: vec![20.0; 4],
+    })
+    .unwrap();
+    grid.set_viewport([80.0, 20.0]).unwrap();
+    for (col, key) in ["a", "b", "c", "0"].into_iter().enumerate() {
+        grid.insert_cell(Cell::new(0, col), item(key)).unwrap();
+    }
+    sync(&mut grid, &mut tree, owner);
+    assert!(tree.set_focus_in(surface, owner));
+    assert!(grid.select_item("a", Modifiers::default()));
+    let b = grid.node(&GridSlot::Item("b".into())).unwrap();
+    tree.set_pseudo_state(b, PseudoState::DISABLED, true);
+    let right = KeyCode::Arrow(NavDirection::Right);
+    press(&mut grid, &mut tree, surface, owner, right.clone(), shift());
+    assert_cursor(&grid, &tree, owner, "c");
+    assert_selected(&grid, &["a", "c"]);
+
+    tree.set_pseudo_state(b, PseudoState::DISABLED, false);
+    assert!(grid.select_item("b", Modifiers::default()));
+    tree.set_pseudo_state(b, PseudoState::DISABLED, true);
+    press(&mut grid, &mut tree, surface, owner, right.clone(), shift());
+    assert_selected(&grid, &["c"]);
+    assert_eq!(
+        grid.selected()
+            .cursor(SeatId::PRIMARY)
+            .unwrap()
+            .anchor
+            .as_deref(),
+        Some("c")
+    );
+    tree.set_pseudo_state(b, PseudoState::DISABLED, false);
+    press(&mut grid, &mut tree, surface, owner, right, shift());
+    assert_selected(&grid, &["0", "c"]);
+
+    assert!(grid.select_item("b", Modifiers::default()));
+    assert!(grid.select_item("0", shift()));
+    grid.remove_cell(Cell::new(0, 1)).unwrap();
+    assert_eq!(
+        grid.selected()
+            .cursor(SeatId::PRIMARY)
+            .unwrap()
+            .anchor
+            .as_deref(),
+        Some("c")
+    );
+    assert!(grid.select_item("0", shift()));
+    assert_selected(&grid, &["0", "c"]);
+}
+
 #[test]
 fn tab_edges_pages_and_space_use_the_logical_matrix() {
     let (mut grid, mut tree, surface, owner) = fixture();
@@ -154,6 +275,7 @@ fn responsive_edges_and_pages_skip_headers_and_keep_the_desired_column() {
     for (key, cursor) in [
         (KeyCode::Tab, "a"),
         (KeyCode::End, "c"),
+        (KeyCode::PageUp, "c"),
         (KeyCode::PageDown, "d"),
         (KeyCode::PageDown, "g"),
         (KeyCode::Home, "e"),
@@ -179,14 +301,24 @@ fn passive_recycling_preserves_the_cursor_and_restores_the_active_descendant() {
     grid.settle_focus(&mut tree);
     let first = grid.node(&GridSlot::Item("first".into())).unwrap();
     let identity = tree.semantics_id(first);
-    assert_eq!(tree.focused(), Some(first));
+    let original = tree.occupant_id(first).unwrap();
+    assert_eq!(tree.focused(), Some(owner));
     assert_cursor(&grid, &tree, owner, "first");
+
+    let pointer = PointerId::Mouse;
+    let down = PointerPhase::Down(PointerButton::Primary).at(pointer, [5.0; 2]);
+    let up = PointerPhase::Up(PointerButton::Primary).at(pointer, [5.0; 2]);
+    let mut response = tree.dispatch(surface, down.clone(), Default::default());
+    assert!(!grid.handle_selection_input(&tree, &down, &mut response));
+    let mut stale = tree.dispatch(surface, up.clone(), Default::default());
+    assert_eq!(tree.input_activation(), Some(first));
 
     grid.scroll_to([180.0; 2]);
     sync(&mut grid, &mut tree, owner);
     let recycled = grid.node(&GridSlot::Item("last".into())).unwrap();
     assert_eq!(recycled, first);
     assert_ne!(tree.semantics_id(recycled), identity);
+    assert!(!original.is_live_in(&tree));
     assert_eq!(grid.selection_cursor().map(RowKey::as_str), Some("first"));
     assert_eq!(grid.scroll_offset(), [180.0; 2]);
     assert_eq!(active(&tree, owner), None);
@@ -197,7 +329,10 @@ fn passive_recycling_preserves_the_cursor_and_restores_the_active_descendant() {
     assert_cursor(&grid, &tree, owner, "first");
     assert_eq!(active(&tree, owner), Some(first));
     assert_ne!(tree.semantics_id(first), identity);
+    assert!(!original.is_live_in(&tree));
     assert_eq!(tree.focused(), Some(owner));
+    assert!(!grid.handle_selection_input(&tree, &up, &mut stale));
+    assert!(grid.selected().is_empty());
 
     grid.scroll_to([180.0; 2]);
     sync(&mut grid, &mut tree, owner);
@@ -213,6 +348,32 @@ fn passive_recycling_preserves_the_cursor_and_restores_the_active_descendant() {
     assert_cursor(&grid, &tree, owner, "next");
     assert_eq!(grid.scroll_offset(), [0.0, 20.0]);
     assert_eq!(tree.focused(), Some(owner));
+}
+
+#[test]
+fn passive_scroll_does_not_reveal_or_settle_a_stale_focus_request() {
+    let (mut grid, mut tree, surface, owner) = fixture();
+    let slot = GridSlot::Item("first".into());
+    let original = tree.occupant_id(grid.node(&slot).unwrap()).unwrap();
+    assert!(grid.focus_item(&mut tree, surface, SeatId::PRIMARY, "first"));
+    grid.sync_nodes(&mut tree, owner, &[], |_, _| {}).unwrap();
+    grid.scroll_to([180.0; 2]);
+    sync(&mut grid, &mut tree, owner);
+    assert_eq!(grid.scroll_offset(), [180.0; 2]);
+    assert_eq!(
+        grid.node(&GridSlot::Item("last".into())),
+        Some(original.node)
+    );
+    assert_eq!(active(&tree, owner), None);
+
+    grid.scroll_to([0.0; 2]);
+    sync(&mut grid, &mut tree, owner);
+    grid.settle_focus(&mut tree);
+    assert_eq!(grid.node(&slot), Some(original.node));
+    assert!(!original.is_live_in(&tree));
+    assert_eq!(tree.focused(), Some(owner));
+    assert_eq!(grid.selection_cursor(), None);
+    assert_eq!(active(&tree, owner), None);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -260,11 +421,8 @@ fn focus_requests_are_isolated_across_seats_and_cancel_on_aba_or_user_focus() {
             assert_eq!(tree.focused_for_seat(other), Some(owner));
         }
         assert_eq!(grid.scroll_offset(), [0.0, 0.0]);
-        assert_eq!(
-            tree.focused(),
-            grid.node(&GridSlot::Item("first".into())),
-            "{operations:?}"
-        );
+        assert_eq!(tree.focused(), Some(owner), "{operations:?}");
+        assert_cursor(&grid, &tree, owner, "first");
         if expected_other.is_none() {
             sync(&mut grid, &mut tree, owner);
             grid.settle_focus(&mut tree);
@@ -272,10 +430,80 @@ fn focus_requests_are_isolated_across_seats_and_cancel_on_aba_or_user_focus() {
         }
         assert_eq!(
             tree.focused_for_seat(other),
-            expected_other.or_else(|| grid.node(&GridSlot::Item("last".into()))),
+            expected_other.or(Some(owner)),
             "{operations:?}"
         );
     }
+}
+
+#[test]
+fn focus_reveal_clears_the_sticky_header_in_one_scroll() {
+    let (mut tree, surface, owner) = tree_with_owner();
+    let mut grid = Grid::new(GridLayout::Responsive {
+        tile_width: 20.0,
+        tile_height: 20.0,
+        header_height: 20.0,
+    })
+    .unwrap();
+    grid.set_viewport([20.0, 60.0]).unwrap();
+    grid.set_options(GridOptions {
+        overscan: 0,
+        ..Default::default()
+    });
+    grid.set_sections(vec![GridSection {
+        category: Some(GridCategory {
+            key: "header".into(),
+            label: "Header".into(),
+        }),
+        items: ["a", "b", "c", "d", "e", "f", "g", "h"].map(item).into(),
+    }])
+    .unwrap();
+    grid.scroll_to([0.0, 80.0]);
+    sync(&mut grid, &mut tree, owner);
+    assert!(grid.focus_item(&mut tree, surface, SeatId::PRIMARY, "d"));
+    assert_eq!(grid.scroll_offset(), [0.0, 60.0]);
+    let plan = grid.sync_nodes(&mut tree, owner, &[], |_, _| {}).unwrap();
+    assert_eq!(plan.scroll_offset, [0.0, 60.0]);
+    let d = grid.node(&GridSlot::Item("d".into())).unwrap();
+    assert_eq!(active(&tree, owner), None);
+    tree.layout(LayoutPass::new(ViewportMetrics::new([20.0, 60.0])));
+    grid.settle_focus(&mut tree);
+    assert_eq!(tree.focused(), Some(owner));
+    assert_eq!(active(&tree, owner), Some(d));
+    assert_eq!(tree.bounds(d).unwrap().y, 20.0);
+}
+
+#[test]
+fn shrinking_and_canceling_a_marquee_preserves_pre_gesture_selection() {
+    let (mut grid, mut tree, _, owner) = fixture();
+    grid.insert_cell(Cell::new(0, 1), item("next")).unwrap();
+    grid.insert_cell(Cell::new(0, 2), item("third")).unwrap();
+    grid.set_viewport([60.0, 20.0]).unwrap();
+    sync(&mut grid, &mut tree, owner);
+    assert!(grid.select_item("first", Modifiers::default()));
+    let seat = SeatId::PRIMARY;
+    let second = SeatId(1);
+    grid.preview_marquee(&tree, seat, [0.0, 0.0], [60.0, 20.0]);
+    assert_selected(&grid, &["first", "next", "third"]);
+
+    grid.preview_marquee(&tree, seat, [0.0, 0.0], [40.0, 20.0]);
+    assert_selected(&grid, &["first", "next"]);
+    grid.preview_marquee(&tree, second, [20.0, 0.0], [40.0, 20.0]);
+    grid.preview_marquee(&tree, seat, [0.0; 2], [0.0; 2]);
+    assert_selected(&grid, &["first", "next"]);
+    grid.cancel_marquee(second);
+    assert_selected(&grid, &["first"]);
+    assert_eq!(grid.selection_cursor().map(RowKey::as_str), Some("first"));
+    assert_eq!(
+        grid.selected().cursor(seat).unwrap().anchor.as_deref(),
+        Some("first")
+    );
+
+    grid.preview_marquee(&tree, seat, [20.0, 0.0], [40.0, 20.0]);
+    grid.finish_marquee(seat);
+    grid.preview_marquee(&tree, seat, [40.0, 0.0], [60.0, 20.0]);
+    grid.cancel_marquee(seat);
+    assert_selected(&grid, &["first", "next"]);
 }
 
 #[test]

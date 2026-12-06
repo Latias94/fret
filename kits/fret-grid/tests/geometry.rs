@@ -133,8 +133,9 @@ fn removing_a_matrix_cell_drops_its_key_and_selection() {
 
 #[test]
 fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
+    const ROWS: usize = 1_000_000;
     let mut grid = Grid::new(GridLayout::Matrix {
-        row_heights: vec![10.0; 100_000],
+        row_heights: vec![10.0; ROWS],
         column_widths: vec![8.0; 200],
     })
     .unwrap();
@@ -146,7 +147,7 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
     grid.resize_column(100, 9.0).unwrap();
     grid.set_viewport([15.0, 20.0]).unwrap();
     grid.scroll_to([800.0, 500_000.0]);
-    let pin = Cell::new(99_999, 199);
+    let pin = Cell::new(ROWS - 1, 199);
     grid.insert_cell(pin, item(1)).unwrap();
 
     let plan = grid.plan(&[]);
@@ -161,7 +162,7 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
     assert_eq!(grid.resize_row(0, 25.0).unwrap(), 15.0);
     assert_eq!(grid.resize_column(0, 12.0).unwrap(), 4.0);
     assert_eq!(grid.scroll_offset(), [804.0, 500_015.0]);
-    let plan = grid.plan(&[pin, pin, Cell::new(100_000, 0)]);
+    let plan = grid.plan(&[pin, pin, Cell::new(ROWS, 0)]);
     assert_eq!(
         (plan.visible_rows, plan.visible_columns),
         (50_000..50_002, 100..102)
@@ -175,7 +176,7 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
 
     let mut tree = UiTree::new();
     let root = tree.spawn(NodeKind::Box, NodeStyle::default());
-    for scroll in [[0.0, 0.0], [804.0, 500_015.0], [1_000.0, 960_000.0]] {
+    for scroll in [[0.0, 0.0], [804.0, 500_015.0], [1_000.0, 9_600_000.0]] {
         grid.scroll_to(scroll);
         let plan = grid.sync_nodes(&mut tree, root, &[pin], |_, _| {}).unwrap();
         assert!(tree.children(root).len() <= 7);
@@ -189,7 +190,7 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
         assert_eq!(tree.parent(row), Some(root));
         let semantic_row = tree.semantic_node(row).unwrap();
         assert_eq!(semantic_row.role, SemanticsRole::Row);
-        assert_eq!(semantic_row.position_in_set, Some(100_000));
+        assert_eq!(semantic_row.position_in_set, Some(ROWS));
         let first = grid.node(&plan.tiles[0].slot).unwrap();
         let sem = tree.semantic_node(first).unwrap();
         assert_eq!(sem.role, SemanticsRole::GridCell);
@@ -206,7 +207,7 @@ fn sparse_matrix_virtualizes_both_axes_and_keeps_only_the_pinned_cell() {
     let sem = tree.semantic_node(root).unwrap();
     assert_eq!(
         (sem.role, sem.size_of_set),
-        (SemanticsRole::Grid, Some(100_000))
+        (SemanticsRole::Grid, Some(ROWS))
     );
 }
 
@@ -331,7 +332,7 @@ fn marquee_uses_half_open_intersection_and_keeps_keys_offscreen() {
     grid.sync_nodes(&mut tree, root, &[], |_, _| {}).unwrap();
     let node = grid.node(&GridSlot::Item("2".into())).unwrap();
     assert_eq!(node, focused);
-    assert_eq!(tree.focused(), None);
+    assert_eq!(tree.focused(), Some(root));
     assert!(tree.pseudo_state(node).contains(PseudoState::SELECTED));
 }
 
@@ -393,7 +394,12 @@ fn modifier_selection_survives_reflow_and_extends_through_offscreen_sections() {
     assert!(grid.select_item("2", Default::default()));
     assert!(grid.select_item("4", ctrl));
     assert!(grid.select_item("4", ctrl));
-    assert_eq!(grid.selected().anchor().map(RowKey::as_str), Some("4"));
+    assert_eq!(
+        grid.selected()
+            .cursor(fret_core::SeatId::PRIMARY)
+            .and_then(|cursor| cursor.anchor.as_deref()),
+        Some("4")
+    );
     assert_selected(&grid, &["2"]);
     assert!(!grid.select_item("30", shift));
     assert!(grid.select_item("2", shift));
@@ -420,7 +426,12 @@ fn modifier_selection_survives_reflow_and_extends_through_offscreen_sections() {
     grid.set_sections(vec![section(10, [1, 2]), section(30, [5, 6])])
         .unwrap();
     assert!(grid.selected().is_empty());
-    assert!(grid.selected().anchor().is_none());
+    assert_eq!(
+        grid.selected()
+            .cursor(fret_core::SeatId::PRIMARY)
+            .and_then(|cursor| cursor.anchor.as_deref()),
+        Some("5")
+    );
     assert!(grid.selection_cursor().is_none());
 }
 
