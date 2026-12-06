@@ -1,7 +1,9 @@
 use std::{borrow::Cow, ops::Range};
 
 use accesskit::{Node, NodeId as AccessId, Role, TextPosition, TextSelection};
-use fret_core::text::{Affinity, Caret, SemanticTextRun, TextDirection, TextEditState};
+use fret_core::text::{
+    Affinity, Caret, DocRevision, SemanticTextRun, TextDirection, TextEditState,
+};
 
 use crate::{Nodes, bounds, synthetic_id};
 
@@ -23,8 +25,15 @@ struct TextRun {
 }
 
 #[derive(Debug)]
+struct EditorRevision {
+    document: DocRevision,
+    run_epoch: u64,
+}
+
+#[derive(Debug)]
 pub(super) struct PublishedText {
-    pub(super) value: Box<str>,
+    value: Box<str>,
+    editor: Option<EditorRevision>,
     runs: Vec<TextRun>,
 }
 
@@ -32,10 +41,23 @@ impl PublishedText {
     pub(super) fn build(
         value: &str,
         geometry: Vec<SemanticTextRun>,
+        edit: Option<&TextEditState>,
         previous: Option<Self>,
         next_id: &mut u64,
     ) -> (Self, Nodes) {
-        let mut prior = previous.iter().flat_map(|old| &old.runs).peekable();
+        let editor = edit
+            .filter(|edit| edit.draft() == value)
+            .map(|edit| EditorRevision {
+                document: edit.doc_revision(),
+                run_epoch: edit.text_run_epoch(),
+            });
+        let run_epoch = |editor: &EditorRevision| editor.run_epoch;
+        let previous = previous.as_ref().filter(|old| {
+            // A caller-managed layout can reflow text before installing editor geometry.
+            old.editor.as_ref().map(run_epoch) == editor.as_ref().map(run_epoch)
+                && (editor.is_none() || old.has_same_mapping(&geometry))
+        });
+        let mut prior = previous.into_iter().flat_map(|old| &old.runs).peekable();
         let mut runs = Vec::with_capacity(geometry.len());
         let mut changes = Vec::new();
         let mut finish = |run: TextRun, old: Option<&Node>| {
@@ -90,19 +112,40 @@ impl PublishedText {
         (
             Self {
                 value: value.into(),
+                editor,
                 runs,
             },
             changes,
         )
     }
 
+    fn has_same_mapping(&self, geometry: &[SemanticTextRun]) -> bool {
+        self.runs.len() == geometry.len()
+            && self.runs.iter().zip(geometry).all(|(run, span)| {
+                run.line == span.line
+                    && run.bytes == span.bytes
+                    && run.hard_break == span.hard_break
+                    && run.node.character_lengths() == span.lengths
+            })
+    }
+
     pub(super) fn ids(&self) -> impl Iterator<Item = AccessId> + '_ {
         self.runs.iter().map(|run| run.id)
     }
 
-    pub(super) fn selection(&self, edit: &TextEditState) -> TextSelection {
+    pub(super) fn has_editor(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    pub(super) fn selection_revision(&self, edit: Option<&TextEditState>) -> Option<DocRevision> {
+        let editor = self.editor.as_ref()?;
+        (editor.run_epoch == edit?.text_run_epoch()).then_some(editor.document)
+    }
+
+    pub(super) fn selection(&self, edit: &TextEditState) -> Option<TextSelection> {
+        self.selection_revision(Some(edit))?;
         let [anchor, focus] = edit.visual_selection().map(|p| self.position(p));
-        TextSelection { anchor, focus }
+        Some(TextSelection { anchor, focus })
     }
 
     fn position(&self, Caret { byte, affinity }: Caret) -> TextPosition {
@@ -146,6 +189,6 @@ impl PublishedText {
         } else {
             Affinity::Downstream
         };
-        Some((self.value[..byte].encode_utf16().count(), affinity))
+        Some((self.value.get(..byte)?.encode_utf16().count(), affinity))
     }
 }

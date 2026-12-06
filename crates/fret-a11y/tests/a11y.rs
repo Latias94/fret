@@ -163,7 +163,7 @@ fn accessibility_projects_wrapped_text_before_any_paint_extraction() {
 }
 
 #[test]
-fn typing_reuses_text_run_ids_and_updates_only_the_changed_line_geometry() {
+fn typing_retires_text_run_ids_and_updates_the_changed_line_geometry() {
     use fret_core::layout::{LayoutPass, Length, ViewportMetrics};
     use fret_core::text::TextEditConfig;
 
@@ -186,9 +186,10 @@ fn typing_reuses_text_run_ids_and_updates_only_the_changed_line_geometry() {
     let mut bridge = Accessibility::default();
     bridge.set_active(true);
     let initial = update(&mut bridge, &tree, root, &mut text);
-    let &[first, second] = node(&initial, access_id(input)).children() else {
+    let &[mut first, mut second] = node(&initial, access_id(input)).children() else {
         panic!("expected two source lines");
     };
+    let unchanged_line = node(&initial, second);
     let mut right = node(&initial, first).bounds().unwrap().x1;
     let mut source = String::from("ac\n");
     for (i, ch) in "WifXY".chars().enumerate() {
@@ -203,8 +204,13 @@ fn typing_reuses_text_run_ids_and_updates_only_the_changed_line_geometry() {
         tree.layout(LayoutPass::new(viewport).with_text(&mut text, 1.0));
         source.insert(i + 1, ch);
         let delta = update(&mut bridge, &tree, root, &mut text);
-        assert_eq!(node(&delta, access_id(input)).children(), &[first, second]);
-        assert!(delta.nodes.iter().all(|(id, _)| *id != second));
+        let &[new_first, new_second] = node(&delta, access_id(input)).children() else {
+            panic!("expected two source lines");
+        };
+        assert!(![first, second].contains(&new_first));
+        assert!(![first, second].contains(&new_second));
+        [first, second] = [new_first, new_second];
+        assert_eq!(node(&delta, second), unchanged_line);
         let run = node(&delta, first);
         assert_eq!(run.value(), Some(source.as_str()));
         let positions = run.character_positions().unwrap();
