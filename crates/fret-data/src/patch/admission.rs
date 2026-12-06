@@ -1,19 +1,965 @@
 use fret_core::behaviors::MotionProperty;
-use fret_core::{NodeId, UiTree};
+use fret_core::layout::Length;
+use fret_core::{NodeId, NodeStyle, UiTree};
 use fret_render::{ClipShape, DrawCmd, DrawList};
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{CompiledModule, Desired, Property, PropertyValue, canonical_property};
+use super::{
+    CompiledModule, ContainerAxisProof, Desired, Entry, Property, PropertyValue, canonical_property,
+};
 use crate::DataStore;
 use crate::SourceSpan;
-use crate::blueprint::PropExpr;
-use crate::expr::EvalFault;
+use crate::blueprint::{BlueprintNode, PropExpr, UiBlueprint, invalid};
+use crate::expr::{EvalFault, SelfMetric};
 use crate::motion::Effect;
 use crate::sandbox::{
     Checked, GpuAdmissionLimits, GpuAdmissionResource as Resource, GpuSurfaceBounds, SandboxLimit,
     ValidationIssue, ValidationKind, issue,
 };
 use crate::value::UiValue;
+
+const INLINE_METRIC: u8 = 1 << SelfMetric::Width as u8;
+const BLOCK_METRIC: u8 = 1 << SelfMetric::Height as u8;
+const BOTH_METRICS: u8 = INLINE_METRIC | BLOCK_METRIC;
+
+impl ContainerAxisProof {
+    fn mask(self) -> u8 {
+        match self {
+            Self::Inline => INLINE_METRIC,
+            Self::Block => BLOCK_METRIC,
+            Self::BothIndependent => BOTH_METRICS,
+        }
+    }
+
+    fn from_mask(mask: u8) -> Option<Self> {
+        match mask {
+            INLINE_METRIC => Some(Self::Inline),
+            BLOCK_METRIC => Some(Self::Block),
+            BOTH_METRICS => Some(Self::BothIndependent),
+            _ => None,
+        }
+    }
+}
+
+/// Proves authored sites and independently checks the layout reads in decoded IR.
+pub(super) fn verify_container_axes(program: &CompiledModule, source: &UiBlueprint) -> Checked<()> {
+    let mut pending = SmallVec::<[_; 16]>::new();
+    let mut ancestors = SmallVec::<[&BlueprintNode; 16]>::new();
+    for template in source.declarations("template") {
+        pending.push(template.children.iter());
+        while let Some(siblings) = pending.last_mut() {
+            let Some(node) = siblings.next() else {
+                pending.pop();
+                ancestors.pop();
+                continue;
+            };
+            if matches!(node.tag.as_str(), "on" | "style") {
+                continue;
+            }
+            let requested = requested_axes(node)?;
+            if requested != 0
+                || program.portable_expressions
+                    && node.entries.iter().any(|entry| {
+                        program
+                            .expression(entry)
+                            .is_some_and(|expr| expr.self_metrics() != 0)
+                    })
+            {
+                if !is_layout_element(program, node) {
+                    return Err(invalid(
+                        node.span,
+                        "@container metrics require a concrete layout element",
+                    )
+                    .into());
+                }
+                let mut layout = ParentAllocation::SURFACE;
+                for ancestor in ancestors
+                    .iter()
+                    .copied()
+                    .filter(|node| is_layout_element(program, node))
+                {
+                    layout =
+                        ContainerProperties::source(program, ancestor).child_allocation(layout);
+                }
+                ContainerProperties::source(program, node)
+                    .check(program, &node.tag, node.span, layout, requested)?;
+            }
+            if !node.children.is_empty() {
+                pending.push(node.children.iter());
+                ancestors.push(node);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_layout_element(program: &CompiledModule, node: &BlueprintNode) -> bool {
+    crate::schema::builtin_tag(&node.tag).is_some() || program.custom_tag(&node.tag).is_some()
+}
+
+fn requested_axes(node: &BlueprintNode) -> Checked<u8> {
+    let mut mask = 0;
+    for entry in node
+        .entries
+        .iter()
+        .filter(|entry| entry.field() == "@container-axis")
+    {
+        let axis = match entry.as_str() {
+            Some("inline") => ContainerAxisProof::Inline,
+            Some("block") => ContainerAxisProof::Block,
+            _ => {
+                return Err(
+                    invalid(entry.span, "expected an inline or block @container axis").into(),
+                );
+            }
+        }
+        .mask();
+        if mask & axis != 0 {
+            return Err(invalid(entry.span, "duplicate @container axis").into());
+        }
+        mask |= axis;
+    }
+    Ok(mask)
+}
+
+pub(super) fn container_sites(program: &CompiledModule) -> rustc_hash::FxHashMap<SourceSpan, u8> {
+    let mut sites = rustc_hash::FxHashMap::default();
+    let mut pending = SmallVec::<[_; 16]>::new();
+    for template in program.source.declarations("template") {
+        pending.push(template.children.iter());
+        while let Some(siblings) = pending.last_mut() {
+            let Some(node) = siblings.next() else {
+                pending.pop();
+                continue;
+            };
+            if let Ok(axis) = requested_axes(node)
+                && axis != 0
+            {
+                sites.insert(node.span, axis);
+            }
+            if !node.children.is_empty() && !matches!(node.tag.as_str(), "on" | "style") {
+                pending.push(node.children.iter());
+            }
+        }
+    }
+    sites
+}
+
+/// Rechecks the actual layout parents, forwarded properties and instance/part cascade.
+pub(super) fn verify_expanded_container_axes(
+    program: &CompiledModule,
+    sites: &rustc_hash::FxHashMap<SourceSpan, u8>,
+    roots: &[Desired],
+    themes: &[SmolStr],
+) -> Checked<()> {
+    if sites.is_empty() {
+        return Ok(());
+    }
+    let mut pending = SmallVec::<[_; 16]>::new();
+    pending.push((roots.iter(), ParentAllocation::SURFACE));
+    while let Some((nodes, parent)) = pending.last_mut() {
+        let Some(desired) = nodes.next() else {
+            pending.pop();
+            continue;
+        };
+        let parent = *parent;
+        let node = &desired.node;
+        let axis = sites.get(&node.span);
+        if axis.is_none() && desired.children.is_empty() {
+            continue;
+        }
+        let props = ContainerProperties::expanded(program, node, themes);
+        if let Some(&axis) = axis {
+            props.check(program, &node.tag, node.span, parent, axis)?;
+        }
+        if !desired.children.is_empty() {
+            pending.push((desired.children.iter(), props.child_allocation(parent)));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ParentAllocation {
+    sizes: u8,
+    flex_main: u8,
+    gutters: u8,
+}
+
+impl ParentAllocation {
+    // The mount's presenting root supplies the initial percentage basis.
+    const SURFACE: Self = Self {
+        sizes: BOTH_METRICS,
+        flex_main: 0,
+        gutters: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct ContainerValue<'a> {
+    constant: Option<&'a UiValue>,
+    reads: u8,
+    copies_metric: bool,
+    span: SourceSpan,
+}
+
+impl<'a> ContainerValue<'a> {
+    fn entry(program: &'a CompiledModule, entry: &'a Entry) -> Self {
+        let expr = program.expression(entry);
+        let constant = match &entry.value {
+            PropExpr::Literal(value) => Some(value),
+            _ => expr.and_then(crate::expr::CompiledExpr::constant),
+        };
+        Self::new(constant, expr, entry.span, false)
+    }
+
+    fn property(value: &'a PropertyValue, span: SourceSpan) -> Self {
+        match value {
+            PropertyValue::Literal(value) => Self::new(Some(value), None, span, false),
+            PropertyValue::Bound(crate::store::BindingExpr::Expr(expr)) => {
+                Self::new(expr.constant(), Some(expr), span, true)
+            }
+            _ => Self::new(None, None, span, false),
+        }
+    }
+
+    fn new(
+        constant: Option<&'a UiValue>,
+        expr: Option<&crate::expr::CompiledExpr>,
+        span: SourceSpan,
+        expanded: bool,
+    ) -> Self {
+        let reads = expr.map_or(0, crate::expr::CompiledExpr::self_metrics);
+        let copies_metric = matches!(reads, INLINE_METRIC | BLOCK_METRIC)
+            && expr.is_some_and(|expr| {
+                match expr.op_count(&mut |_| 1) {
+                    1 => true,
+                    // Expansion adds the schema's total pixel-to-Length coercion to size bindings.
+                    2 if expanded => expr
+                        .infer_type(&mut |_| None, true)
+                        .is_some_and(|ty| ty.kind == crate::ValueKind::Length),
+                    _ => false,
+                }
+            });
+        Self {
+            constant,
+            reads,
+            copies_metric,
+            span,
+        }
+    }
+
+    fn text(self) -> Option<&'a str> {
+        self.constant.and_then(UiValue::as_str)
+    }
+}
+
+struct ContainerProperties<'a> {
+    // Retain the guaranteed declarations and every possible override.
+    baseline: SmallVec<[(&'a str, ContainerValue<'a>); 12]>,
+    alternatives: SmallVec<[(&'a str, ContainerValue<'a>); 8]>,
+    default_auto_gutters: u8,
+}
+
+impl<'a> ContainerProperties<'a> {
+    fn new(program: &CompiledModule, tag: &str) -> Self {
+        use fret_core::layout::Overflow::Auto;
+        let default_auto_gutters = program
+            .custom_tag(tag)
+            .and_then(|tag| tag.default_overflow)
+            .map_or(0, |[x, y]| {
+                (u8::from(y == Auto) * INLINE_METRIC) | (u8::from(x == Auto) * BLOCK_METRIC)
+            });
+        Self {
+            baseline: SmallVec::new(),
+            alternatives: SmallVec::new(),
+            default_auto_gutters,
+        }
+    }
+
+    fn source(program: &'a CompiledModule, node: &'a BlueprintNode) -> Self {
+        let inline = super::expand::element_declarations(node, (), &[], &[]);
+        let fixed_class = |name: &str| {
+            inline
+                .iter()
+                .any(|(field, _, entry, ())| declares_class(field, entry.literal().as_ref(), name))
+        };
+        let stable = |text: &str| {
+            always_matches(
+                text,
+                &node.tag,
+                super::expand::selector_key(node, &inline),
+                fixed_class,
+            )
+        };
+        let mut props = Self::new(program, &node.tag);
+        let shared = program
+            .base
+            .sheet
+            .rules
+            .iter()
+            .map(|rule| (false, rule))
+            .chain(
+                program
+                    .themes
+                    .values()
+                    .flat_map(|theme| theme.sheet.rules.iter().map(|rule| (true, rule))),
+            );
+        for (theme, rule) in shared {
+            if rule.visible_in(program, node.span.file_id, theme)
+                && rule.selector.could_match(node, &inline)
+            {
+                props.add_rule(
+                    program,
+                    &node.tag,
+                    rule,
+                    !theme && stable(&rule.selector_text),
+                );
+            }
+        }
+        for rule in node
+            .children
+            .iter()
+            .filter_map(|child| program.attached_styles.get(child.span))
+        {
+            if rule.selector.could_match(node, &inline) {
+                props.add_rule(program, &node.tag, rule, stable(&rule.selector_text));
+            }
+        }
+        for (name, _, entry, ()) in inline {
+            props.add_inline(name, ContainerValue::entry(program, entry));
+        }
+        props
+    }
+
+    fn expanded(
+        program: &'a CompiledModule,
+        node: &'a super::MountedNode,
+        themes: &'a [SmolStr],
+    ) -> Self {
+        let mut props = Self::new(program, &node.tag);
+        let stable = |text: &str| {
+            always_matches(
+                text,
+                &node.tag,
+                node.style.selector_id.as_deref(),
+                |class| {
+                    node.props.iter().any(|Property(name, property, span)| {
+                        declares_class(
+                            name,
+                            ContainerValue::property(property, span.unwrap_or(node.span)).constant,
+                            class,
+                        )
+                    })
+                },
+            )
+        };
+        for (index, Property(name, property, span)) in node.rules.props.iter().enumerate() {
+            if matches!(property, PropertyValue::Declaration(..)) {
+                continue;
+            }
+            let (selector, _, _) = node.rules.provenance(index);
+            let guaranteed = node.rules.applies(index) && selector.is_some_and(|text| stable(text));
+            props.add_style(
+                name,
+                ContainerValue::property(property, span.unwrap_or(node.span)),
+                guaranteed,
+            );
+        }
+        for rule in program.admission_style_rules(node, themes) {
+            for (decl, effect) in &rule.properties {
+                if effect.is_none()
+                    && let Some(entry) = decl.arg(0)
+                    && !node
+                        .rules
+                        .props
+                        .iter()
+                        .any(|property| property.2 == Some(decl.span))
+                {
+                    props.add_style(
+                        canonical_property(&node.tag, &decl.tag),
+                        ContainerValue::entry(program, entry),
+                        false,
+                    );
+                }
+            }
+        }
+        for Property(name, property, span) in &node.props {
+            if !matches!(property, PropertyValue::Declaration(..)) {
+                props.add_inline(
+                    name,
+                    ContainerValue::property(property, span.unwrap_or(node.span)),
+                );
+            }
+        }
+        props
+    }
+
+    fn add_rule(
+        &mut self,
+        program: &'a CompiledModule,
+        tag: &str,
+        rule: &'a super::style::Rule,
+        guaranteed: bool,
+    ) {
+        for (decl, effect) in &rule.properties {
+            if effect.is_none()
+                && let Some(entry) = decl.arg(0)
+            {
+                self.add_style(
+                    canonical_property(tag, &decl.tag),
+                    ContainerValue::entry(program, entry),
+                    guaranteed,
+                );
+            }
+        }
+    }
+
+    fn add_style(&mut self, name: &'a str, value: ContainerValue<'a>, guaranteed: bool) {
+        if guaranteed && self.baseline(name).is_none() {
+            self.baseline.push((name, value));
+        } else {
+            self.alternatives.push((name, value));
+        }
+    }
+
+    fn add_inline(&mut self, name: &'a str, value: ContainerValue<'a>) {
+        if name != "class" {
+            self.baseline.retain(|(property, _)| *property != name);
+            self.alternatives.retain(|(property, _)| *property != name);
+        }
+        self.baseline.push((name, value));
+    }
+
+    fn baseline(&self, property: &str) -> Option<ContainerValue<'a>> {
+        self.baseline
+            .iter()
+            .find_map(|&(name, value)| (name == property).then_some(value))
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&'a str, ContainerValue<'a>)> + '_ {
+        self.baseline.iter().chain(&self.alternatives).copied()
+    }
+
+    fn all(&self, property: &str, check: impl Fn(ContainerValue<'a>) -> bool) -> bool {
+        self.entries()
+            .filter(|(name, _)| *name == property)
+            .all(|(_, value)| check(value))
+    }
+
+    fn fixed(&self, property: &str, check: impl Fn(ContainerValue<'a>) -> bool) -> bool {
+        self.baseline(property).is_some() && self.all(property, check)
+    }
+
+    fn auto_gutters(&self) -> u8 {
+        if self.fixed("scroll-mode", |value| {
+            matches!(value.text(), Some("reserve" | "always" | "never"))
+        }) {
+            return 0;
+        }
+        let stable_scroll_axis = self.fixed("scroll-axis", |value| {
+            value.constant == Some(&UiValue::Null)
+                || matches!(value.text(), Some("horizontal" | "vertical" | "both"))
+        });
+        let defaults = if stable_scroll_axis {
+            0
+        } else {
+            self.default_auto_gutters
+        };
+        let mask = self.entries().fold(defaults, |mask, (name, value)| {
+            if value.constant.is_some() && value.text() != Some("auto") {
+                return mask;
+            }
+            mask | match name {
+                "overflow-y" => INLINE_METRIC,
+                "overflow-x" => BLOCK_METRIC,
+                "overflow" => BOTH_METRICS,
+                _ => 0,
+            }
+        });
+        // An auto gutter can also reconfigure an explicitly scrolling orthogonal axis.
+        if mask != 0
+            && (self.default_auto_gutters != defaults
+                || self.entries().any(|(name, value)| {
+                    matches!(
+                        name,
+                        "overflow" | "overflow-x" | "overflow-y" | "scroll-axis"
+                    ) && (name == "scroll-axis" || value.text() == Some("scroll"))
+                }))
+        {
+            BOTH_METRICS
+        } else {
+            mask
+        }
+    }
+
+    fn flex_item_can_shrink(&self, parent: ParentAllocation, axis: u8) -> bool {
+        parent.flex_main & axis != 0
+            && !self.fixed("flex-shrink", |value| value.constant.is_some_and(is_zero))
+            && !self.fixed("position", |value| value.text() == Some("absolute"))
+    }
+
+    fn allocated_axes(&self, parent: ParentAllocation) -> u8 {
+        if !self.all("aspect-ratio", |value| {
+            value.constant == Some(&UiValue::Null)
+        }) || !self.all("flex-basis", auto_size)
+            || !self.all("display", |value| {
+                matches!(value.text(), Some("flex" | "grid" | "none"))
+            })
+        {
+            return 0;
+        }
+        AXIS_SIZES
+            .iter()
+            .fold(0, |allocated, &(axis, size, min, max, _)| {
+                let definite = |value: ContainerValue<'_>| {
+                    value
+                        .constant
+                        .is_some_and(|value| definite_size(size, value, parent.sizes & axis != 0))
+                };
+                let independent_min = if self.flex_item_can_shrink(parent, axis) {
+                    self.fixed(min, definite) && parent.sizes & axis != 0
+                } else {
+                    self.all(min, |value| auto_size(value) || definite(value))
+                };
+                if self.fixed(size, definite)
+                    && independent_min
+                    && self.all(max, |value| auto_size(value) || definite(value))
+                {
+                    allocated | axis
+                } else {
+                    allocated
+                }
+            })
+    }
+
+    fn child_allocation(&self, parent: ParentAllocation) -> ParentAllocation {
+        if self.fixed("display", |value| value.text() == Some("contents")) {
+            return parent;
+        }
+        let mut sizes = self.allocated_axes(parent);
+        if !self.all("display", |value| {
+            matches!(value.text(), Some("flex" | "none"))
+        }) {
+            for &(axis, _, _, _, tracks) in &AXIS_SIZES {
+                // Grid percentages resolve against the grid area. Intrinsic tracks can
+                // depend on the very contents the query changes.
+                if !tracks
+                    .iter()
+                    .all(|name| self.fixed(name, |value| fixed_tracks(name, value.constant)))
+                {
+                    sizes &= !axis;
+                }
+            }
+        }
+        let flex_main = match self.baseline("flex-direction") {
+            Some(_)
+                if self.all("flex-direction", |value| {
+                    matches!(value.text(), Some("column" | "column-reverse"))
+                }) =>
+            {
+                BLOCK_METRIC
+            }
+            _ if self.all("flex-direction", |value| {
+                matches!(value.text(), Some("row" | "row-reverse"))
+            }) =>
+            {
+                INLINE_METRIC
+            }
+            _ => BOTH_METRICS,
+        };
+        ParentAllocation {
+            sizes,
+            flex_main,
+            gutters: parent.gutters | self.auto_gutters(),
+        }
+    }
+
+    fn check(
+        &self,
+        program: &CompiledModule,
+        tag: &str,
+        span: SourceSpan,
+        parent: ParentAllocation,
+        requested: u8,
+    ) -> Checked<()> {
+        let gutters = parent.gutters | self.auto_gutters();
+        let allocated = self.allocated_axes(parent) & !gutters;
+        let independent =
+            ContainerAxisProof::from_mask(allocated).map_or(0, ContainerAxisProof::mask);
+        if requested & !independent != 0 {
+            return Err(invalid(span, "@container requires an externally allocated independent axis with stable min/max constraints and scrollbar gutters").into());
+        }
+        let allowed = if requested == 0 {
+            independent
+        } else {
+            requested
+        };
+        // A copied extent can subsequently drive text measurement if text cannot feed back
+        // into either extent. Content metrics include overflow and never establish a proof.
+        let measured = AXIS_SIZES
+            .iter()
+            .fold(independent, |mask, &(axis, size, min, max, _)| {
+                if gutters & axis == 0
+                    && !self.flex_item_can_shrink(parent, axis)
+                    && self.fixed(size, |value| {
+                        value.copies_metric && value.reads & !(allowed & !axis) == 0
+                    })
+                    && self.all(min, auto_size)
+                    && self.all(max, auto_size)
+                {
+                    mask | axis
+                } else {
+                    mask
+                }
+            });
+        for (property, value) in self.entries() {
+            let reads = value.reads;
+            if reads == 0 || !layout_response(program, tag, property) {
+                continue;
+            }
+            let text = property == "value" && crate::schema::is_text_tag(tag);
+            let available = if text && measured == BOTH_METRICS {
+                measured
+            } else {
+                allowed
+            };
+            if reads & !available != 0 || !text && input_axes_affected(property) & reads != 0 {
+                return Err(invalid(
+                    value.span,
+                    "@container layout response reads or changes an unproved independent axis",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn declares_class(field: &str, value: Option<&UiValue>, class: &str) -> bool {
+    match field {
+        "class" | "@caller-class" => value
+            .and_then(UiValue::as_str)
+            .is_some_and(|classes| classes.split_ascii_whitespace().any(|name| name == class)),
+        _ => field.strip_prefix("class:") == Some(class) && value == Some(&UiValue::Bool(true)),
+    }
+}
+
+// Only unconditional single-node selectors can supply a guaranteed declaration. A rule that
+// can come and go still participates as a possible override.
+fn always_matches(
+    text: &str,
+    tag: &str,
+    id: Option<&str>,
+    fixed_class: impl Fn(&str) -> bool,
+) -> bool {
+    if !text
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '#' | '*' | '-' | '_'))
+    {
+        return false;
+    }
+    let head = text.split(['.', '#']).next().unwrap_or_default();
+    if !matches!(head, "" | "*") && head != tag {
+        return false;
+    }
+    let mut suffix = &text[head.len()..];
+    while let Some(kind) = suffix.as_bytes().first() {
+        let name = suffix[1..].split(['.', '#']).next().unwrap_or_default();
+        if !match kind {
+            b'.' => fixed_class(name),
+            b'#' => id == Some(name),
+            _ => false,
+        } {
+            return false;
+        }
+        suffix = &suffix[1 + name.len()..];
+    }
+    true
+}
+
+const AXIS_SIZES: [(u8, &str, &str, &str, [&str; 2]); 2] = [
+    (
+        INLINE_METRIC,
+        "width",
+        "min-width",
+        "max-width",
+        ["grid-template-columns", "grid-auto-columns"],
+    ),
+    (
+        BLOCK_METRIC,
+        "height",
+        "min-height",
+        "max-height",
+        ["grid-template-rows", "grid-auto-rows"],
+    ),
+];
+
+fn auto_size(value: ContainerValue<'_>) -> bool {
+    value.text() == Some("auto")
+        || value
+            .constant
+            .is_some_and(|value| *value == UiValue::Null || value.length() == Some(Length::Auto))
+}
+
+fn is_zero(value: &UiValue) -> bool {
+    value.as_i64() == Some(0) || value.as_f64() == Some(0.0)
+}
+
+fn definite_size(property: &str, value: &UiValue, parent_allocated: bool) -> bool {
+    let length = value.length().or_else(|| {
+        let mut style = NodeStyle::default();
+        style
+            .apply_property(property, value)
+            .then_some(match property {
+                "min-width" => style.min_width,
+                "max-width" => style.max_width,
+                "min-height" => style.min_height,
+                "max-height" => style.max_height,
+                "width" => style.width,
+                _ => style.height,
+            })
+    });
+    length.is_some_and(|length| definite_length(length, parent_allocated))
+}
+
+fn definite_length(length: Length, parent_allocated: bool) -> bool {
+    match length {
+        Length::Percent(value) => parent_allocated && value.is_finite() && value >= 0.0,
+        Length::Px(value)
+        | Length::Vw(value)
+        | Length::Vh(value)
+        | Length::Vmin(value)
+        | Length::Vmax(value)
+        | Length::Rem(value)
+        | Length::SafeInset(_, value) => value.is_finite() && value >= 0.0,
+        _ => false,
+    }
+}
+
+fn fixed_tracks(name: &str, value: Option<&UiValue>) -> bool {
+    use fret_core::layout::{GridMax, GridMin, GridTrack, RepetitionCount};
+    let mut style = NodeStyle::default();
+    if !value.is_some_and(|value| style.apply_property(name, value)) {
+        return false;
+    }
+    let independent = |track: fret_core::layout::TrackSize| {
+        matches!(track.min, GridMin::Length(length) if definite_length(length, true))
+            && match track.max {
+                GridMax::Fraction(value) => value.is_finite() && value > 0.0,
+                GridMax::Length(length) => definite_length(length, true),
+                _ => false,
+            }
+    };
+    let tracks = match name {
+        "grid-template-columns" => style.grid_template_columns,
+        "grid-template-rows" => style.grid_template_rows,
+        _ => {
+            let tracks = if name == "grid-auto-columns" {
+                style.grid_auto_columns
+            } else {
+                style.grid_auto_rows
+            };
+            return !tracks.is_empty() && tracks.into_iter().all(independent);
+        }
+    };
+    !tracks.is_empty()
+        && tracks.into_iter().all(|track| match track {
+            GridTrack::Single(track) => independent(track),
+            GridTrack::Repeat {
+                count: RepetitionCount::Count(_),
+                tracks,
+                ..
+            } => tracks.into_iter().all(independent),
+            _ => false,
+        })
+}
+
+fn layout_response(program: &CompiledModule, tag: &str, prop: &str) -> bool {
+    use crate::schema::PropertyEffect::{Layout, Match};
+    prop.starts_with("class:")
+        || prop.starts_with("@fact:")
+        || prop == "clip-children"
+        || crate::schema::resolve_property_effects(tag, prop, program.custom_tags())
+            .is_some_and(|effects| effects.contains(&Layout) || effects.contains(&Match))
+}
+
+fn input_axes_affected(prop: &str) -> u8 {
+    match prop {
+        "width" | "min-width" | "max-width" | "reveal-width" => INLINE_METRIC,
+        "height" | "min-height" | "max-height" | "reveal-height" => BLOCK_METRIC,
+        "grid-template-columns"
+        | "grid-template-rows"
+        | "grid-auto-columns"
+        | "grid-auto-rows"
+        | "grid-auto-flow"
+        | "gap"
+        | "row-gap"
+        | "column-gap"
+        | "align-items"
+        | "align-content"
+        | "justify-content"
+        | "flex-direction"
+        | "flex-wrap" => 0,
+        _ => BOTH_METRICS,
+    }
+}
+
+#[cfg(test)]
+mod container_tests {
+    use super::*;
+    use crate::{parse_blueprint, patch::MountOptions};
+    use fret_core::layout::{LayoutPass, ViewportMetrics};
+
+    #[test]
+    fn verifies_independent_container_axes_and_rejects_feedback() {
+        let compile = |body: &str| {
+            parse_blueprint(&format!("@fret(1)\ntemplate Main {{ {body} }}"))
+                .unwrap()
+                .compile(&[])
+        };
+        let grid = r#"grid-template-columns: $(self.width) > 100 ? "1fr 1fr" : "1fr";"#;
+        let inline = |props: &str| format!("box @container(axis: inline) {{ {props} {grid} }}");
+        assert!(compile(&inline("width: 180px;")).is_ok());
+        assert!(
+            compile(r#"box @container(axis: block) { height: 180px; width: $(self.height); }"#)
+                .is_ok()
+        );
+        for props in [
+            "",
+            "width: \"min-content\";",
+            "width: 180px; min-width: \"max-content\";",
+            "width: 180px; aspect-ratio: \"2 / 1\";",
+            "width: $(self.width) + 1;",
+        ] {
+            let err = compile(&inline(props)).unwrap_err();
+            assert!(err.to_string().contains("@container"), "{err}");
+        }
+        let panel = inline("width: 100%; min-width: 0px;");
+        assert!(compile(&format!("box {{ width: 210px; {panel} }}")).is_ok());
+        assert!(compile(&format!("box {{ width: \"max-content\"; {panel} }}")).is_err());
+        assert!(
+            compile(&format!(
+                "grid {{ width: 210px; grid-template-columns: \"1fr\"; {panel} }}"
+            ))
+            .is_err()
+        );
+        assert!(compile(&format!("grid {{ width: 210px; grid-template-columns: \"minmax(0px, 1fr)\"; grid-auto-columns: \"100px\"; {panel} }}")).is_ok());
+        let shrinking = inline("width: 180px;");
+        assert!(compile(&format!("row {{ width: 100px; {shrinking} }}")).is_err());
+        let fixed = inline("width: 180px; flex-shrink: 0;");
+        assert!(compile(&format!("row {{ width: 100px; {fixed} }}")).is_ok());
+        assert!(
+            compile(&inline(
+                "width: 180px; height: 80px; min-height: $(self.content-height); "
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn expanded_allocation_rechecks_forwarding_and_the_callers_parent() {
+        let source = |parent, width| {
+            format!(
+                r#"@fret(1)
+            template Panel {{
+                forward root: Props<Layout>
+                box @container(axis: inline) ...root {{
+                    key: "panel"; width: 100%; min-width: 0px;
+                    grid-template-columns: $(self.width) >= 80px ? "1fr 1fr" : "1fr";
+                }}
+            }}
+            template Main {{
+                col {{ width: {parent};
+                    Panel() {{ root {{ width: {width}; }} }}
+                }}
+            }}"#
+            )
+        };
+        let compile = |parent, width| {
+            parse_blueprint(&source(parent, width))
+                .unwrap()
+                .compile(&[])
+                .unwrap()
+        };
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        for (parent, width) in [("180px", "\"min-content\""), ("\"max-content\"", "100%")] {
+            let rejected = compile(parent, width)
+                .mount(&mut tree, &mut store, "Main", MountOptions::default())
+                .unwrap_err();
+            assert!(rejected.message.contains("@container"), "{rejected}");
+            assert!(tree.is_empty());
+        }
+        let mount = compile("180px", "100%")
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap();
+        assert!(tree.find_by_key(mount.root(), "panel").is_some());
+    }
+
+    #[test]
+    fn reserve_stabilizes_a_registered_scrollers_auto_gutter() {
+        use fret_core::layout::Overflow::{Auto, Visible};
+        let tags =
+            [super::super::CustomTagSpec::new("scroller", &[])
+                .with_default_overflow(Visible, Auto)];
+        let compile = |mode: &str| {
+            parse_blueprint(&format!(
+                r#"@fret(1)
+            template Main {{
+                scroller {{ width: 210px; scroll-mode: "{mode}";
+                    box @container(axis: inline) {{
+                        width: 100%; min-width: 0px;
+                        grid-template-columns: $(self.width) > 100 ? "1fr 1fr" : "1fr";
+                    }}
+                }}
+            }}"#
+            ))
+            .unwrap()
+            .compile(&tags)
+        };
+        assert!(
+            compile("auto")
+                .unwrap_err()
+                .to_string()
+                .contains("@container")
+        );
+        assert!(compile("reserve").is_ok());
+    }
+
+    #[test]
+    fn measured_text_consumes_a_second_axis_without_rearming_the_first() {
+        let module = parse_blueprint(
+            r#"@fret(1)
+            template Main {
+                text @container(axis: inline) {
+                    key: "label"; width: 180px; height: $(self.width); value: f"{$(self.height)}";
+                }
+            }"#,
+        )
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+        let mut tree = UiTree::new();
+        let mut store = DataStore::new();
+        let mut mount = module
+            .mount(&mut tree, &mut store, "Main", MountOptions::default())
+            .unwrap();
+        let label = tree.find_by_key(mount.root(), "label").unwrap();
+        let pass = || LayoutPass::new(ViewportMetrics::new([240.0, 240.0]));
+        for _ in 0..3 {
+            tree.layout(pass());
+            mount.flush(&mut tree, &mut store).unwrap();
+        }
+        assert_eq!(tree.layout_metrics(label)[..2], [180.0, 180.0]);
+        assert_eq!(
+            tree.kind(label),
+            Some(&fret_core::NodeKind::Text("180".into()))
+        );
+        assert!(!tree.needs_layout(&pass()));
+    }
+}
 
 /// Conservative simultaneous demand. Carry reservations forward for paint that can
 /// overlap the next candidate, including exiting samples and host attachments.

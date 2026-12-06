@@ -1,13 +1,62 @@
 use std::collections::BTreeSet;
 
+use fret_core::{NodeId, UiTree};
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
-use super::CompiledModule;
+use super::{CompiledModule, MountedBlueprint};
 use crate::blueprint::{Parsed, SourceSpan, SpanCheck, fail, invalid};
 use crate::motion::Effect;
 use crate::schema::TagDescriptor;
 use crate::{BlueprintEntry, BlueprintNode, UiBlueprint};
+
+impl MountedBlueprint {
+    /// Checks membership through the live authored subtree, stopping at attachment boundaries.
+    pub fn owns_live_node(&self, tree: &UiTree, node: NodeId) -> bool {
+        if self.tree_id() != tree.id() || tree.kind(node).is_none() {
+            return false;
+        }
+        let mut current = node;
+        while current != self.root() {
+            if !self.is_live_node(current) {
+                return false;
+            }
+            let Some(parent) = tree.parent(current) else {
+                return false;
+            };
+            if self.tag(parent) == Some("host_slot") {
+                return false;
+            }
+            current = parent;
+        }
+        true
+    }
+
+    /// Traverses only this mount's live authored parts and bindings.
+    pub fn owned_subtree<'a>(
+        &'a self,
+        tree: &'a UiTree,
+        root: NodeId,
+    ) -> impl Iterator<Item = NodeId> + 'a {
+        let mut pending = smallvec::SmallVec::<[NodeId; 8]>::new();
+        if self.owns_live_node(tree, root) {
+            pending.push(root);
+        }
+        std::iter::from_fn(move || {
+            let node = pending.pop()?;
+            if self.tag(node) != Some("host_slot") {
+                pending.extend(
+                    tree.children(node)
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|&child| self.is_live_node(child)),
+                );
+            }
+            Some(node)
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Endpoint {

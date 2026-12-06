@@ -91,6 +91,7 @@ impl LiveBlueprint {
         store: &mut DataStore,
         mounted: &mut MountedBlueprint,
     ) -> Result<ReloadOutcome, ReloadError> {
+        mounted.retire_if_lost(tree, store);
         if mounted.tree_id() != tree.id() || tree.kind(surface).is_none() {
             return Err(TreeError::MissingNode.into());
         }
