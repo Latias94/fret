@@ -12,16 +12,17 @@ use std::{
 };
 
 use fret_base::{ReadingAnchor, Typeahead};
-use fret_core::{SeatId, UiValue, behaviors::SelectionMode};
+use fret_core::UiValue;
 use thiserror::Error;
 
 use crate::{
     axis::{Axis, FlowRows},
     interaction::Slots,
+    selection::{GridSelection, Items},
 };
 
 pub use fret_base::{PoolChange, ScrollAnchor};
-pub use fret_core::behaviors::{RowKey, SelectionModel};
+pub use fret_core::{SelectionCore, behaviors::RowKey};
 pub use interaction::GRID_ITEM_DRAG;
 pub use mount::{DATA_GRID_TAG, GridMounts};
 
@@ -151,11 +152,9 @@ pub struct GridPlan {
 pub struct Grid {
     geometry: Geometry,
     data: Data,
-    locations: HashMap<RowKey, Place>,
-    selected: SelectionModel,
-    selection_cursor: Option<RowKey>,
-    seat_cursors: HashMap<SeatId, RowKey>,
-    desired_columns: HashMap<SeatId, usize>,
+    locations: HashMap<RowKey, ItemLocation>,
+    item_generation: u64,
+    selection: GridSelection,
     typeahead: Typeahead,
     content_revision: u64,
     options: GridOptions,
@@ -168,6 +167,13 @@ pub struct Grid {
 enum Place {
     Flow { section: usize, index: usize },
     Matrix(Cell),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ItemLocation {
+    place: Place,
+    /// A model incarnation survives moves and virtual scrolling, but not removal.
+    generation: u64,
 }
 
 #[derive(Debug)]
@@ -207,10 +213,8 @@ impl Grid {
             geometry,
             data,
             locations: HashMap::new(),
-            selected: SelectionModel::new(SelectionMode::Multiple),
-            selection_cursor: None,
-            seat_cursors: HashMap::new(),
-            desired_columns: HashMap::new(),
+            item_generation: 0,
+            selection: GridSelection::default(),
             typeahead: Typeahead::default(),
             content_revision: 0,
             options: GridOptions::default(),
@@ -349,6 +353,7 @@ impl Grid {
         }
         let mut locations = HashMap::new();
         let mut categories = HashMap::new();
+        let generation = self.item_generation + 1;
         for (section, contents) in sections.iter().enumerate() {
             if let Some(category) = &contents.category
                 && categories.insert(category.key.clone(), section).is_some()
@@ -356,10 +361,14 @@ impl Grid {
                 return Err(GridError::DuplicateCategory(category.key.clone()));
             }
             for (index, item) in contents.items.iter().enumerate() {
-                if locations
-                    .insert(item.key.clone(), Place::Flow { section, index })
-                    .is_some()
-                {
+                let location = ItemLocation {
+                    place: Place::Flow { section, index },
+                    generation: self
+                        .locations
+                        .get(&item.key)
+                        .map_or(generation, |old| old.generation),
+                };
+                if locations.insert(item.key.clone(), location).is_some() {
                     return Err(GridError::DuplicateItem(item.key.clone()));
                 }
             }
@@ -382,12 +391,18 @@ impl Grid {
             Some(GridSlot::Header(key)) => !categories.contains_key(key),
             Some(GridSlot::Empty(_)) => false,
         });
-        self.locations = locations;
-        self.prune_selection();
-        self.data = Data::Flow {
+        let data = Data::Flow {
             sections,
             categories,
         };
+        self.selection.retain(
+            &Items::new(&self.data, &self.locations, &self.geometry),
+            &Items::new(&data, &locations, &geometry),
+        );
+        self.locations = locations;
+        self.data = data;
+        self.item_generation = generation;
+        self.prune_focus();
         self.replace_geometry(geometry);
         self.restore_reading_anchor(reading);
         self.invalidate_content();
@@ -408,7 +423,14 @@ impl Grid {
         if self.locations.contains_key(&item.key) {
             return Err(GridError::DuplicateItem(item.key));
         }
-        self.locations.insert(item.key.clone(), Place::Matrix(cell));
+        self.item_generation += 1;
+        self.locations.insert(
+            item.key.clone(),
+            ItemLocation {
+                place: Place::Matrix(cell),
+                generation: self.item_generation,
+            },
+        );
         cells.insert(cell, item);
         self.change_drop_occupancies(
             |slot| matches!(slot, Some(GridSlot::Empty(target)) if *target == cell),
@@ -418,13 +440,18 @@ impl Grid {
 
     /// Removes a matrix item and its selection. Empty cells and responsive grids return `None`.
     pub fn remove_cell(&mut self, cell: Cell) -> Option<GridItem> {
-        let item = self.take_item(Place::Matrix(cell))?;
-        self.prune_selection();
+        let Data::Matrix(cells) = &self.data else {
+            return None;
+        };
+        let key = cells.get(&cell)?.key.clone();
+        self.prepare_selection_removal(|candidate| candidate == &key);
+        let (item, _) = self.take_item(Place::Matrix(cell))?;
+        self.prune_focus();
         Some(item)
     }
 
     pub fn item(&self, key: &str) -> Option<&GridItem> {
-        match (&self.data, *self.locations.get(key)?) {
+        match (&self.data, self.locations.get(key)?.place) {
             (Data::Flow { sections, .. }, Place::Flow { section, index }) => {
                 sections[section].items.get(index)
             }
@@ -444,17 +471,8 @@ impl Grid {
     }
 
     pub fn cell_of(&self, key: &str) -> Option<Cell> {
-        match *self.locations.get(key)? {
-            Place::Matrix(cell) => Some(cell),
-            Place::Flow { section, index } => {
-                let flow = self.geometry.flow()?;
-                let heading = usize::from(self.sections()?[section].category.is_some());
-                Some(Cell::new(
-                    flow.starts[section].row + heading + index / self.lanes(),
-                    index % self.lanes(),
-                ))
-            }
-        }
+        self.geometry
+            .cell_of(&self.data, self.locations.get(key)?.place)
     }
 
     /// Updates `[width, height]` and clamps the offset after responsive reflow.
@@ -767,6 +785,21 @@ enum Band<'a> {
 }
 
 impl Geometry {
+    fn cell_of(&self, data: &Data, place: Place) -> Option<Cell> {
+        match place {
+            Place::Matrix(cell) => Some(cell),
+            Place::Flow { section, index } => {
+                let flow = self.flow()?;
+                let heading = usize::from(data.sections()?[section].category.is_some());
+                let lanes = self.axes[0].len();
+                Some(Cell::new(
+                    flow.starts[section].row + heading + index / lanes,
+                    index % lanes,
+                ))
+            }
+        }
+    }
+
     fn new(layout: GridLayout, width: f64, sections: &[GridSection]) -> Result<Self, GridError> {
         match layout {
             GridLayout::Responsive {

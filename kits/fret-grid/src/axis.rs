@@ -2,7 +2,9 @@ use std::ops::Range;
 
 use fret_base::{
     ReadingAnchor, ScrollAlign, ScrollAnchor, SegmentTree, SizeModel, StickyHeader, VirtualAxis,
+    VirtualFocusRequest,
 };
+use fret_core::UiTree;
 
 use crate::GridError;
 
@@ -140,15 +142,35 @@ impl Axis {
         }
     }
 
-    pub fn reveal(&self, band: usize, scroll: f64, viewport: f64) -> Option<f64> {
+    pub fn reveal<K>(
+        &self,
+        band: usize,
+        scroll: f64,
+        viewport: f64,
+        insets: [f64; 2],
+        request: Option<(&UiTree, &VirtualFocusRequest<K>)>,
+    ) -> Option<f64> {
         if let Self::Direct(axis) = self {
-            return axis.scroll_to_index(band, ScrollAlign::Nearest, scroll, viewport);
+            return match request {
+                Some((tree, request)) => {
+                    request.reveal_with_insets(tree, axis, band, scroll, viewport, insets)
+                }
+                None => axis.scroll_to_index_with_insets(
+                    band,
+                    ScrollAlign::Nearest,
+                    scroll,
+                    viewport,
+                    insets,
+                ),
+            };
         }
         if band >= self.len() {
             return None;
         }
-        let start = self.prefix(band);
-        let end = self.prefix(band + 1) - viewport;
+        // Sectioned prefixes are in grid content coordinates, including category bands.
+        let [leading, trailing] = insets;
+        let start = self.prefix(band) - leading;
+        let end = self.prefix(band + 1) - viewport + trailing;
         Some(
             scroll
                 .clamp(start.min(end), start.max(end))

@@ -788,6 +788,33 @@ fn accepted_drop_resolves_its_source_after_the_slot_has_recycled() {
 }
 
 #[test]
+fn accepted_drop_does_not_move_a_same_key_replacement_at_the_source() {
+    let mut grid = responsive(&["source", "target"]);
+    let (mut tree, root) = surface(&mut grid);
+    start_drag(&mut tree, root, [5.0, 5.0]);
+    route(
+        &mut tree,
+        root,
+        &grid,
+        &grid,
+        PointerPhase::Up(PRIMARY).at(POINTER, [75.0, 5.0]),
+    );
+    let action = take_drop(&mut tree);
+    grid.set_sections(vec![GridSection {
+        items: vec![item("target")],
+        ..Default::default()
+    }])
+    .unwrap();
+    grid.set_sections(vec![GridSection {
+        items: ["source", "target"].map(item).into(),
+        ..Default::default()
+    }])
+    .unwrap();
+    assert!(!grid.apply_drop(&tree, &action, None).unwrap());
+    assert_eq!(keys(&grid), ["source", "target"]);
+}
+
+#[test]
 fn accepted_drop_does_not_follow_a_recycled_target_slot() {
     let mut grid = responsive(&["source", "target", "replacement"]);
     let (mut tree, root) = surface(&mut grid);
