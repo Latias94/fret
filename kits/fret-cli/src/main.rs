@@ -9,6 +9,8 @@ mod mcp;
 mod patch;
 mod preview;
 mod skin;
+mod theme;
+mod tokens;
 mod transaction;
 
 use std::{
@@ -37,6 +39,8 @@ const CHECK_USAGE: &str = "Usage: fret check <source.fret|dir> [--root <dir>] \
 const TOKENS_USAGE: &str =
     "Usage: fret tokens dtcg-to-fret <input> [-o|--output|--out <output>] [--theme <name>]
        fret tokens fret-to-dtcg <input> [-o|--output|--out <output>] [--theme <name>] \
+[--root <dir>] [--package @org/pkg=<dir>]... [--builtin]
+       fret tokens check <entry.fret> [--apca] [--apca-threshold <Lc>] [--json] \
 [--root <dir>] [--package @org/pkg=<dir>]... [--builtin]";
 
 fn main() -> ExitCode {
@@ -51,6 +55,7 @@ fn main() -> ExitCode {
         Some("patch") => patch::run(args),
         Some("preview") => preview::run(args),
         Some("skin") => skin::run(args),
+        Some("theme") => theme::run(args),
         Some("tokens") => tokens_command(args),
         Some("l10n") => l10n::run(args),
         Some("-h" | "--help") => {
@@ -92,6 +97,7 @@ fn print_help() {
         author::DOCS_USAGE,
         preview::USAGE,
         skin::USAGE,
+        theme::USAGE,
         patch::USAGE,
         add::USAGE,
         mcp::USAGE,
@@ -226,13 +232,14 @@ fn source_command(args: impl Iterator<Item = OsString>, check: bool) -> CliResul
 fn tokens_command(mut args: impl Iterator<Item = OsString>) -> CliResult<bool> {
     let command = args.next().ok_or(TOKENS_USAGE)?;
     let exporting = match command.to_str() {
+        Some("check") => return tokens::run(args),
         Some("dtcg-to-fret") => false,
         Some("fret-to-dtcg") => true,
         Some("-h" | "--help") => {
             println!("{TOKENS_USAGE}");
             return Ok(true);
         }
-        _ => return Err(format!("unknown tokens conversion {command:?}\n{TOKENS_USAGE}").into()),
+        _ => return Err(format!("unknown tokens command {command:?}\n{TOKENS_USAGE}").into()),
     };
     let mut input = None;
     let mut output = None;
