@@ -1,0 +1,103 @@
+//! Safe-area and anchor geometry in surface-local logical pixels.
+
+use fret_core::layout::{Edges, ViewportMetrics};
+use fret_render::Rect;
+
+use crate::valid_rect;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudRoot {
+    max_aspect: f32,
+}
+
+impl Default for HudRoot {
+    fn default() -> Self {
+        Self {
+            max_aspect: 16.0 / 9.0,
+        }
+    }
+}
+
+impl HudRoot {
+    /// Creates a HUD with the given maximum width-to-height ratio.
+    pub fn new(max_aspect: f32) -> Option<Self> {
+        (max_aspect.is_finite() && max_aspect > 0.0).then_some(Self { max_aspect })
+    }
+
+    /// Fits the HUD inside the platform safe area. It stays centered horizontally on the
+    /// viewport when there is room, and shifts inward as needed to clear asymmetric insets.
+    pub fn safe_rect(self, viewport: Rect, platform_insets: Edges<f32>) -> Option<Rect> {
+        let safe = inset_rect(viewport, platform_insets)?;
+        let width = safe.width.min(safe.height * self.max_aspect);
+        let centered = (viewport.width - width) * 0.5 - (safe.x - viewport.x);
+        let x = safe.x + centered.clamp(0.0, safe.width - width);
+        let rect = Rect::new(x, safe.y, width, safe.height);
+        (width > 0.0 && valid_rect(rect)).then_some(rect)
+    }
+
+    pub fn safe_rect_for_viewport(self, viewport: ViewportMetrics) -> Option<Rect> {
+        let [width, height] = viewport.size;
+        self.safe_rect(Rect::new(0.0, 0.0, width, height), viewport.safe_area)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudAnchor {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    CenterLeft,
+    Center,
+    CenterRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl HudAnchor {
+    /// Places a rectangle inside the HUD safe area after applying margins. Oversized content
+    /// is clamped to the available size.
+    pub fn place(self, safe: Rect, size: [f32; 2], margins: Edges<f32>) -> Option<Rect> {
+        let area = inset_rect(safe, margins)?;
+        let [width, height] = size;
+        if ![width, height]
+            .into_iter()
+            .all(|size| size.is_finite() && size > 0.0)
+        {
+            return None;
+        }
+        let width = width.min(area.width);
+        let height = height.min(area.height);
+        let x = match self {
+            Self::TopLeft | Self::CenterLeft | Self::BottomLeft => 0.0,
+            Self::TopCenter | Self::Center | Self::BottomCenter => (area.width - width) * 0.5,
+            Self::TopRight | Self::CenterRight | Self::BottomRight => area.width - width,
+        };
+        let y = match self {
+            Self::TopLeft | Self::TopCenter | Self::TopRight => 0.0,
+            Self::CenterLeft | Self::Center | Self::CenterRight => (area.height - height) * 0.5,
+            Self::BottomLeft | Self::BottomCenter | Self::BottomRight => area.height - height,
+        };
+        let rect = Rect::new(area.x + x, area.y + y, width, height);
+        valid_rect(rect).then_some(rect)
+    }
+}
+
+fn inset_rect(rect: Rect, insets: Edges<f32>) -> Option<Rect> {
+    if !valid_rect(rect) {
+        return None;
+    }
+    let inset = |value: f32, span: f32| {
+        if value.is_finite() {
+            value.clamp(0.0, span)
+        } else {
+            0.0
+        }
+    };
+    let left = inset(insets.left, rect.width);
+    let top = inset(insets.top, rect.height);
+    let width = rect.width - left - inset(insets.right, rect.width);
+    let height = rect.height - top - inset(insets.bottom, rect.height);
+    let inner = Rect::new(rect.x + left, rect.y + top, width, height);
+    (width > 0.0 && height > 0.0 && valid_rect(inner)).then_some(inner)
+}

@@ -1,0 +1,135 @@
+//! Chat visibility and the HUD stack entry for interactive chat.
+
+use fret_core::{NodeId, OccupantId, PointerFilter, UiTree};
+
+use crate::seconds;
+use crate::stack::{ActivatableStack, InputRoutePolicy, StackError, set_pointer_filter};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChatTiming {
+    pub hold_seconds: f32,
+    pub fade_in_seconds: f32,
+    pub fade_out_seconds: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChatProjection {
+    pub opacity: f32,
+    /// Interactive chat stays open beneath another layer, which then owns routing.
+    pub open: bool,
+    pub pointer_filter: PointerFilter,
+}
+
+/// Drives chat opacity and pointer participation. The host or skin admits the composer
+/// while the chat is open and routes focus through Core.
+#[derive(Debug)]
+pub struct ChatOverlay {
+    root: OccupantId,
+    hold_seconds: f64,
+    fade_in_seconds: f64,
+    fade_out_seconds: f64,
+    hold_remaining: f64,
+    opacity: f64,
+}
+
+impl ChatOverlay {
+    pub fn new(
+        tree: &mut UiTree,
+        stack: &ActivatableStack,
+        root: NodeId,
+        timing: ChatTiming,
+    ) -> Result<Self, StackError> {
+        let root = tree.occupant_id(root).ok_or(StackError::InvalidLayer)?;
+        stack.check_layer(tree, root)?;
+        if stack.has_layer(root) {
+            return Err(StackError::LayerAlreadyOpen);
+        }
+        set_pointer_filter(tree, root, PointerFilter::IgnoreTree);
+        Ok(Self {
+            root,
+            hold_seconds: f64::from(seconds(timing.hold_seconds)),
+            fade_in_seconds: f64::from(seconds(timing.fade_in_seconds)),
+            fade_out_seconds: f64::from(seconds(timing.fade_out_seconds)),
+            hold_remaining: 0.0,
+            opacity: 0.0,
+        })
+    }
+
+    /// Renews passive visibility from the current opacity.
+    pub fn notify_message(&mut self) {
+        self.hold_remaining = self.hold_seconds;
+        if self.hold_remaining > 0.0 && self.fade_in_seconds == 0.0 {
+            self.opacity = 1.0;
+        }
+    }
+
+    /// Enables interactive chat or removes its own layer, including while covered.
+    pub fn set_open(
+        &mut self,
+        tree: &mut UiTree,
+        stack: &mut ActivatableStack,
+        open: bool,
+    ) -> Result<bool, StackError> {
+        stack.refresh(tree)?;
+        let changed = if open {
+            if stack.has_pointer_layer(self.root) {
+                return Ok(false);
+            }
+            stack.push_layer(
+                tree,
+                self.root,
+                InputRoutePolicy::UI_ONLY,
+                Some(PointerFilter::Pass),
+            )?;
+            true
+        } else {
+            stack.remove_pointer_layer(tree, self.root)
+        };
+        self.tick(stack, 0.0);
+        Ok(changed)
+    }
+
+    /// Advances the passive hold and fades in seconds. An open chat stays visible while covered.
+    pub fn tick(&mut self, stack: &ActivatableStack, dt: f32) {
+        let dt = f64::from(seconds(dt));
+        let held = dt.min(self.hold_remaining);
+        self.hold_remaining -= held;
+        if stack.has_pointer_layer(self.root) {
+            self.fade_in(dt);
+        } else {
+            if held > 0.0 || self.hold_remaining > 0.0 {
+                self.fade_in(held);
+            }
+            if self.hold_remaining == 0.0 {
+                let fade = self.fade_out_seconds;
+                self.opacity = if fade == 0.0 {
+                    0.0
+                } else {
+                    (self.opacity - (dt - held) / fade).max(0.0)
+                };
+            }
+        }
+    }
+
+    pub fn project(&self, stack: &ActivatableStack) -> ChatProjection {
+        let open = stack.has_pointer_layer(self.root);
+        ChatProjection {
+            opacity: self.opacity as f32,
+            open,
+            pointer_filter: if open && stack.active_node() == self.root.node {
+                PointerFilter::Pass
+            } else {
+                PointerFilter::IgnoreTree
+            },
+        }
+    }
+
+    fn fade_in(&mut self, dt: f64) {
+        let fade = self.fade_in_seconds;
+        self.opacity = if fade == 0.0 {
+            1.0
+        } else {
+            (self.opacity + dt / fade).min(1.0)
+        };
+    }
+}

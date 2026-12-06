@@ -1,0 +1,437 @@
+use std::time::Duration;
+
+use accesskit_consumer::{Tree, TreeChangeHandler};
+use fret_a11y::{Accessibility, GraftTarget, accesskit};
+use fret_core::{NodeId, layout::ViewportMetrics, text::TextLayoutCache};
+use fret_data::{
+    ColorScheme, DataStore, SurfaceEnvironment, UiBlueprint,
+    asset::{
+        AssetBytes, AssetProvider, CompositeAssetProvider, LoadOutcome, MemoryAssetProvider,
+        load_blueprint,
+    },
+    patch::MountOptions,
+};
+use fret_game::{
+    combat::{DamageNumberEvent, DamageNumberMotion, DamageNumberPool},
+    compass::CompassTape,
+    mount::{GAME_TAGS, GameHudMount, HudMountError, ResourceBarPaths},
+    resource_bar::{ResourceBar, TrailDecay},
+    telemetry::ThreatRing,
+};
+use fret_render::Color;
+use fret_test::{FretTester, golden::CpuGoldenRenderer, measure_allocations};
+use fret_ui_assets::BuiltinAssetProvider;
+
+const SIZE: (f32, f32) = (960.0, 540.0);
+const MOTION: DamageNumberMotion = DamageNumberMotion {
+    duration: 1.5,
+    drift: [12.0, -18.0],
+    arc_height: 12.0,
+};
+const DAMAGE: DamageNumberEvent = DamageNumberEvent {
+    amount: 18.0,
+    critical: false,
+};
+const FORWARD: [f32; 3] = [0.0, 0.0, -1.0];
+
+fn fixture(source: &'static [u8]) -> UiBlueprint {
+    let builtin = BuiltinAssetProvider::new();
+    let mut memory = MemoryAssetProvider::new(builtin.package_roots().clone());
+    memory
+        .insert("play_in_editor.fret", AssetBytes::Static(source))
+        .unwrap();
+    let mut assets = CompositeAssetProvider::new(memory, builtin).unwrap();
+    let uri = assets
+        .package_roots()
+        .resolve("play_in_editor.fret")
+        .unwrap();
+    let LoadOutcome::Ready(blueprint) = load_blueprint(&mut assets, &uri).unwrap() else {
+        panic!("built-in assets are available synchronously");
+    };
+    blueprint
+}
+
+const SKIN: &[u8] = include_bytes!("fixtures/play_in_editor.fret");
+
+fn hud(bar: &ResourceBar) -> (FretTester, ResourceBarPaths) {
+    let mut store = DataStore::new();
+    let paths = ResourceBarPaths::bind(&mut store, "play.health").unwrap();
+    assert!(paths.publish(&mut store, bar.project()));
+    let progress = store.key("play.objective");
+    let status = store.path("editor.status");
+    assert!(store.set_typed(progress, 0.25_f64));
+    assert!(store.set(status, "Scene ready".into()));
+    let mut ui = FretTester::mount_with_options(
+        fixture(SKIN),
+        "PlayInEditor",
+        SIZE,
+        GAME_TAGS,
+        store,
+        MountOptions {
+            track_changes: true,
+            ..MountOptions::default()
+        },
+    )
+    .unwrap();
+    let initial = ui.pump(Duration::ZERO).unwrap();
+    assert!(
+        initial.stats.layout_passes > 0,
+        "layout counter must observe initial layout"
+    );
+    (ui, paths)
+}
+
+fn node(ui: &FretTester, key: &str) -> NodeId {
+    ui.tree
+        .find_by_key(ui.root(), key)
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+fn attach(ui: &mut FretTester, key: &str) -> GameHudMount {
+    let node = node(ui, key);
+    ui.with_mount(|tree, store, _, mount| GameHudMount::attach(tree, store, mount, node))
+        .unwrap()
+        .unwrap()
+}
+
+fn forward(yaw: f32) -> [f32; 3] {
+    let (sin, cos) = yaw.to_radians().sin_cos();
+    [sin, 0.0, -cos]
+}
+
+#[test]
+fn mounted_120_hz_game_telemetry_paints_without_a_single_taffy_solve() {
+    let mut bar = ResourceBar::new(
+        1.0,
+        0.125,
+        TrailDecay::Linear {
+            units_per_second: 0.5,
+        },
+    );
+    let (mut ui, paths) = hud(&bar);
+    let health = attach(&mut ui, "health");
+    let compass = attach(&mut ui, "tape");
+    let threats = attach(&mut ui, "threats");
+    let damage = attach(&mut ui, "damage");
+    let tape = CompassTape::new(90.0, 0.0).unwrap();
+    let mut ring = ThreatRing::new(1);
+    let mut pool = DamageNumberPool::new(1);
+    assert_eq!(ring.record(FORWARD, 1.0, 1.5), Some(0));
+    assert_eq!(pool.spawn(DAMAGE, MOTION), Some(0));
+    let ids = [
+        "current",
+        "ghost",
+        "preview",
+        "shield-ink",
+        "waypoint",
+        "bearing",
+        "damage-number",
+    ]
+    .map(|key| node(&ui, key));
+    let [
+        current,
+        ghost,
+        preview,
+        shield_ink,
+        waypoint,
+        bearing,
+        damage_number,
+    ] = ids;
+    assert!(health.project_resource(&mut ui.tree, bar.project()));
+    assert!(compass.project_compass(&mut ui.tree, &[tape.project(-30.0, 0.0, 1.0)]));
+    assert!(threats.project_threats(&mut ui.tree, &ring, forward(-30.0)));
+    assert!(damage.project_damage(&mut ui.tree, &pool));
+    ui.pump(Duration::ZERO).unwrap();
+    let layout_bounds = ids.map(|id| ui.tree.bounds(id).unwrap());
+    let initial_waypoint = ui.tree.visual_bounds(waypoint).unwrap();
+    let initial_damage = ui.tree.visual_bounds(damage_number).unwrap();
+    let initial_threat = ui.tree.visual_bounds(bearing).unwrap();
+    let timestep = 1.0 / 120.0;
+    let frame_duration = Duration::from_secs_f32(timestep);
+    let mut layouts = 0;
+    for frame in 1..=120 {
+        let fraction = frame as f32 / 120.0;
+        if frame == 1 {
+            bar.set_current(0.5);
+        }
+        bar.set_preview_delta(-0.2 * fraction);
+        bar.set_shield(fraction);
+        bar.tick(timestep);
+        ring.tick(timestep);
+        pool.tick(timestep);
+        let sample = bar.project();
+        assert!(paths.publish(&mut ui.store, sample));
+        assert!(health.project_resource(&mut ui.tree, sample));
+        let yaw = -30.0 + 60.0 * fraction;
+        assert!(compass.project_compass(&mut ui.tree, &[tape.project(yaw, 0.0, 1.0)]));
+        assert!(threats.project_threats(&mut ui.tree, &ring, forward(yaw)));
+        assert!(damage.project_damage(&mut ui.tree, &pool));
+        let presented = ui.pump(frame_duration).unwrap();
+        assert!(
+            presented.repainted,
+            "frame {frame} must extract a changed draw list"
+        );
+        assert_eq!(presented.stats.layout_passes, 0, "frame {frame}");
+        assert_eq!(
+            (presented.stats.spawned, presented.stats.removed),
+            (0, 0),
+            "frame {frame}"
+        );
+        layouts += presented.stats.layout_passes;
+    }
+    assert_eq!(layouts, 0);
+    assert_eq!(ids.map(|id| ui.tree.bounds(id).unwrap()), layout_bounds);
+    assert_eq!(
+        ui.tree.visual_bounds(current).unwrap().width,
+        layout_bounds[0].width * 0.5
+    );
+    assert!(
+        (ui.tree.visual_bounds(ghost).unwrap().width - layout_bounds[1].width * 0.5625).abs()
+            < 0.01
+    );
+    assert!(
+        (ui.tree.visual_bounds(preview).unwrap().width - layout_bounds[2].width * 0.2).abs() < 0.01
+    );
+    assert_eq!(ui.tree.style(shield_ink).unwrap().opacity, 1.0);
+    assert!(ui.tree.visual_bounds(waypoint).unwrap().x < initial_waypoint.x);
+    assert!(ui.tree.visual_bounds(damage_number).unwrap().y < initial_damage.y);
+    assert_ne!(ui.tree.visual_bounds(bearing).unwrap(), initial_threat);
+    assert!(ui.tree.style(damage_number).unwrap().opacity < 0.5);
+    assert!(ui.check_layout_anomalies().is_empty());
+
+    let rendered = CpuGoldenRenderer::default().capture(&ui).unwrap().image;
+    let hud_backdrop = rendered.pixel(0, rendered.size()[1] - 1).unwrap();
+    let tape_bounds = ui.tree.bounds(node(&ui, "tape")).unwrap();
+    let tape_backdrop = rendered
+        .pixel(tape_bounds.x as u32, tape_bounds.y as u32 + 1)
+        .unwrap();
+    for (key, backdrop) in [
+        ("waypoint", tape_backdrop),
+        ("bearing-ink", hud_backdrop),
+        ("damage-number", hud_backdrop),
+    ] {
+        let bounds = ui.tree.visual_bounds(node(&ui, key)).unwrap();
+        assert!(rendered.ink_bounds(bounds, backdrop, 3).is_some(), "{key}");
+    }
+}
+
+#[test]
+fn warmed_threat_and_damage_pools_tick_and_reuse_slots_without_allocating() {
+    let mut ring = ThreatRing::new(8);
+    let mut pool = DamageNumberPool::new(8);
+    let motion = DamageNumberMotion {
+        duration: 0.125,
+        ..MOTION
+    };
+    assert_eq!(ring.record(FORWARD, 1.0, 0.125), Some(0));
+    assert_eq!(pool.spawn(DAMAGE, motion), Some(0));
+    let (_, allocs) = measure_allocations(|| {
+        for frame in 0..120 {
+            let yaw = frame as f32;
+            if frame % 15 == 0 {
+                ring.record(forward(yaw), 0.5, motion.duration);
+                pool.spawn(DAMAGE, motion);
+            }
+            for sample in ring.projections(forward(yaw)) {
+                std::hint::black_box(sample);
+            }
+            for slot in 0..pool.capacity() {
+                std::hint::black_box(pool.project(slot));
+            }
+            ring.tick(1.0 / 120.0);
+            pool.tick(1.0 / 120.0);
+        }
+    });
+    assert_eq!(allocs, 0);
+}
+
+#[derive(Default)]
+struct Changes {
+    labels: Vec<String>,
+    values: Vec<f64>,
+}
+
+impl TreeChangeHandler for Changes {
+    fn node_added(&mut self, _: &accesskit_consumer::NodeRef<'_>) {}
+
+    fn node_updated(
+        &mut self,
+        old: &accesskit_consumer::NodeRef<'_>,
+        new: &accesskit_consumer::NodeRef<'_>,
+    ) {
+        if new.role() == accesskit::Role::Status
+            && old.label() != new.label()
+            && let Some(label) = new.label()
+        {
+            self.labels.push(label);
+        }
+        if new.role() == accesskit::Role::ProgressIndicator
+            && old.numeric_value() != new.numeric_value()
+            && let Some(value) = new.numeric_value()
+        {
+            self.values.push(value);
+        }
+    }
+
+    fn focus_moved(
+        &mut self,
+        _: Option<&accesskit_consumer::NodeRef<'_>>,
+        _: Option<&accesskit_consumer::NodeRef<'_>>,
+    ) {
+    }
+    fn node_removed(&mut self, _: &accesskit_consumer::NodeRef<'_>) {}
+}
+
+fn accessible<'a>(
+    consumer: &'a Tree,
+    ui: &FretTester,
+    node: NodeId,
+) -> accesskit_consumer::NodeRef<'a> {
+    consumer
+        .state()
+        .node_by_tree_local_id(
+            accesskit::NodeId(ui.tree.semantics_id(node)),
+            accesskit::TreeId::ROOT,
+        )
+        .unwrap()
+}
+
+#[test]
+fn single_tree_pie_preserves_lexical_themes_and_updates_live_accesskit() {
+    let mut bar = ResourceBar::new(
+        0.75,
+        0.0,
+        TrailDecay::Linear {
+            units_per_second: 1.0,
+        },
+    );
+    let (mut ui, _) = hud(&bar);
+    let health = attach(&mut ui, "health");
+    let health_node = node(&ui, "health");
+    let studio = ui.tree.parent(node(&ui, "indicator")).unwrap();
+    let objective = node(&ui, "game-objective");
+    let objective_meter = ui
+        .mounted()
+        .unwrap()
+        .live_nodes()
+        .find(|&id| {
+            ui.tree.semantic_node(id).is_some_and(|semantic| {
+                semantic.role == fret_core::semantics::SemanticsRole::ProgressIndicator
+                    && semantic.label.as_deref() == Some("Secure relay")
+            })
+        })
+        .unwrap();
+    let mut environment = SurfaceEnvironment::new(ViewportMetrics::new(SIZE.into()), 1.0, 1.0);
+    let root = ui.root();
+    environment.color_scheme = Some(ColorScheme::Dark);
+    ui.store
+        .set_surface_environment(&ui.tree, root, environment);
+    assert!(health.project_resource(&mut ui.tree, bar.project()));
+    ui.pump(Duration::ZERO).unwrap();
+    let background = |ui: &FretTester, node| ui.tree.style(node).unwrap().background;
+    let game_panel = Color::from_hex("#0B1420F5").unwrap();
+    assert_eq!(background(&ui, studio), Color::from_hex("#19191B").unwrap());
+    assert_eq!(background(&ui, objective), game_panel);
+    let width = ui.tree.bounds(objective).unwrap().width;
+
+    let mut bridge = Accessibility::default();
+    bridge.set_active(true);
+    let mut text = TextLayoutCache::new();
+    let graft = GraftTarget {
+        tree_id: accesskit::TreeId::ROOT,
+        scale: 1.0,
+    };
+    let mut initial = bridge.update(&ui.tree, root, &mut text, graft).into_iter();
+    let mut consumer = Tree::new(initial.next().unwrap(), true);
+    let mut changes = Changes::default();
+    for update in initial {
+        consumer.update_and_process_changes(update, &mut changes);
+    }
+    assert_eq!(
+        accessible(&consumer, &ui, studio).role(),
+        accesskit::Role::Status
+    );
+    assert_eq!(
+        accessible(&consumer, &ui, studio).label().as_deref(),
+        Some("Scene ready")
+    );
+    let meter = accessible(&consumer, &ui, health_node);
+    assert_eq!(meter.role(), accesskit::Role::ProgressIndicator);
+    assert_eq!(meter.label().as_deref(), Some("Health"));
+    assert_eq!(meter.numeric_value(), Some(75.0));
+    assert_eq!(meter.max_numeric_value(), Some(100.0));
+    assert_eq!(
+        accessible(&consumer, &ui, objective_meter).numeric_value(),
+        Some(25.0)
+    );
+
+    ui.with_mount(|tree, store, _, mount| mount.set_themes(tree, store, ["game::tv".into()]))
+        .unwrap()
+        .unwrap();
+    environment.color_scheme = Some(ColorScheme::Light);
+    ui.store
+        .set_surface_environment(&ui.tree, root, environment);
+    let status = ui.store.path("editor.status");
+    let progress = ui.store.key("play.objective");
+    assert!(ui.store.set(status, "Running simulation".into()));
+    assert!(ui.store.set_typed(progress, 0.75_f64));
+    bar.set_current(0.5);
+    assert!(health.project_resource(&mut ui.tree, bar.project()));
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(ui.tree.bounds(objective).unwrap().width, width * 1.5);
+    assert_eq!(background(&ui, studio), Color::from_hex("#DFDFE3").unwrap());
+    assert_eq!(background(&ui, objective), game_panel);
+    changes = Changes::default();
+    for update in bridge.update(&ui.tree, root, &mut text, graft) {
+        consumer.update_and_process_changes(update, &mut changes);
+    }
+    assert_eq!(changes.labels, ["Running simulation"]);
+    changes.values.sort_unstable_by(f64::total_cmp);
+    assert_eq!(changes.values, [50.0, 75.0]);
+    assert_eq!(
+        accessible(&consumer, &ui, health_node).numeric_value(),
+        Some(50.0)
+    );
+    assert_eq!(
+        accessible(&consumer, &ui, objective_meter).numeric_value(),
+        Some(75.0)
+    );
+    environment.high_contrast = true;
+    ui.store
+        .set_surface_environment(&ui.tree, root, environment);
+    ui.pump(Duration::ZERO).unwrap();
+    assert_eq!(background(&ui, studio), Color::from_hex("#050506").unwrap());
+    assert_eq!(background(&ui, objective), Color::BLACK);
+    assert_eq!(node(&ui, "game-objective"), objective);
+    assert_eq!(ui.tree.parent(node(&ui, "indicator")), Some(studio));
+    assert!(ui.check_layout_anomalies().is_empty());
+}
+
+#[test]
+fn mount_binding_rejects_foreign_trees_and_releases_removed_parts() {
+    let bar = ResourceBar::new(
+        0.5,
+        0.0,
+        TrailDecay::Linear {
+            units_per_second: 1.0,
+        },
+    );
+    let (mut ui, paths) = hud(&bar);
+    let mut health = attach(&mut ui, "health");
+    let (mut foreign, _) = hud(&bar);
+    assert!(!paths.publish(&mut foreign.store, bar.project()));
+    assert!(!health.project_resource(&mut foreign.tree, bar.project()));
+    assert_eq!(
+        foreign
+            .sync_mount(|tree, store, mount, delta| health.sync(tree, store, mount, &delta))
+            .unwrap(),
+        Err(HudMountError::WrongMount)
+    );
+    assert!(health.project_resource(&mut ui.tree, bar.project()));
+    ui.with_mount(|tree, store, _, mount| {
+        let delta = mount.unmount(tree, store);
+        health.sync(tree, store, mount, &delta).unwrap();
+    })
+    .unwrap();
+    assert!(!health.project_resource(&mut ui.tree, bar.project()));
+}
