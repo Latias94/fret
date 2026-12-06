@@ -1,7 +1,8 @@
 use fret_core::{
-    ChangeReason, ChangeSource, EditMode, NodeId, SeatId, SurfaceOrigin, TransactionId, UiTree,
+    ChangeReason, ChangeSource, CoreEditProposal, EditMode, EditPhase, EditSession, NodeId,
+    OccupantId, SeatId, SurfaceOrigin, TransactionId, UiTree,
 };
-use fret_data::{PathId, UiValue, expr::VectorChannel};
+use fret_data::{PathId, UiValue, WriterAuthority, expr::VectorChannel};
 use smol_str::SmolStr;
 
 use crate::{ControlId, ControlState, controls::drag_number::Scrub};
@@ -44,9 +45,12 @@ pub enum DraftPhase {
 pub(crate) struct Draft {
     pub key: EditKey,
     pub target: NodeId,
-    pub control_identity: u64,
+    pub control_occupant: OccupantId,
+    pub target_occupant: OccupantId,
+    // Range controls can move the active thumb within the same legacy edit.
     pub target_identity: u64,
     pub surface: SurfaceOrigin,
+    pub surface_occupant: OccupantId,
     pub source: ChangeSource,
     pub reason: ChangeReason,
     pub value: UiValue,
@@ -55,14 +59,45 @@ pub(crate) struct Draft {
     pub text: Option<SmolStr>,
     pub scrub: Option<Scrub>,
     pub host_target: Option<(PathId, Option<VectorChannel>)>,
+    pub writer: Option<WriterAuthority>,
+    pub session: EditSession<UiValue, ()>,
 }
 
 impl Draft {
     pub(crate) fn matches_nodes(&self, tree: &UiTree, root: NodeId) -> bool {
-        tree.kind(root).is_some()
-            && tree.semantics_id(root) == self.control_identity
-            && tree.kind(self.target).is_some()
-            && tree.semantics_id(self.target) == self.target_identity
+        self.control_occupant.node == root
+            && self.control_occupant.is_live_in(tree)
+            && self.surface_occupant.is_live_in(tree)
+            && self.origin_occupant(tree).is_some()
+    }
+
+    fn origin_occupant(&self, tree: &UiTree) -> Option<OccupantId> {
+        if !self.target_occupant.is_live_in(tree) {
+            None
+        } else if self.target_occupant.node == self.target {
+            Some(self.target_occupant)
+        } else {
+            tree.occupant_id(self.target)
+                .filter(|_| tree.semantics_id(self.target) == self.target_identity)
+        }
+    }
+
+    pub(crate) fn proposal(
+        &self,
+        tree: &UiTree,
+        phase: EditPhase,
+        mode: EditMode,
+    ) -> CoreEditProposal {
+        let mut proposal = CoreEditProposal::new(
+            TransactionId(self.key.tx),
+            phase,
+            mode,
+            self.reason,
+            self.key.seat,
+            self.surface,
+        );
+        proposal.occupant = self.origin_occupant(tree);
+        proposal
     }
 
     pub(crate) fn set_absolute(&mut self, value: UiValue) {
@@ -75,10 +110,12 @@ impl Draft {
         (self.phase != DraftPhase::AwaitingReceipt).then_some(self)
     }
 
-    pub(crate) fn reopen(&mut self) {
+    pub(crate) fn reopen(&mut self, baseline: UiValue) {
         self.key.tx = TransactionId::allocate().0;
         self.phase = DraftPhase::Editing;
         self.host_target = None;
+        self.session = EditSession::Idle;
+        self.session.begin(TransactionId(self.key.tx), baseline, ());
     }
 }
 

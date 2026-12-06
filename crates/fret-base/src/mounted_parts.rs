@@ -40,13 +40,13 @@ impl MountedParts {
             live,
         };
         if live {
-            let mut pending: SmallVec<[_; 8]> = tree.children(root).iter().copied().collect();
+            let mut pending: SmallVec<[_; 8]> = owned_children(tree, mount, root).collect();
             while let Some(node) = pending.pop() {
-                if !mount.is_live_node(node) || boundary(tree, mount, node) != Some(root) {
+                if boundary(tree, mount, node) != Some(root) {
                     continue;
                 }
                 parts.update(tree, mount, node);
-                pending.extend(tree.children(node).iter().copied());
+                pending.extend(owned_children(tree, mount, node));
             }
             parts.bindings.sort_unstable_by_key(|&(_, node)| node);
         }
@@ -121,17 +121,20 @@ impl MountedParts {
             }
         }
         for &wrapper in &delta.parts_changed {
-            if wrapper == self.root || boundary(tree, mount, wrapper) != Some(self.root) {
+            if wrapper == self.root
+                || !mount.is_live_node(wrapper)
+                || boundary(tree, mount, wrapper) != Some(self.root)
+            {
                 continue;
             }
-            let mut pending: SmallVec<[_; 8]> = tree.children(wrapper).iter().copied().collect();
+            let mut pending: SmallVec<[_; 8]> = owned_children(tree, mount, wrapper).collect();
             while let Some(node) = pending.pop() {
                 if self.update(tree, mount, node) {
                     projector.clear(tree, node);
                     changed = true;
                 }
                 if !is_boundary(mount, node) {
-                    pending.extend(tree.children(node).iter().copied());
+                    pending.extend(owned_children(tree, mount, node));
                 }
             }
         }
@@ -175,6 +178,17 @@ impl MountedParts {
         }
         projector.clear(tree, self.root);
     }
+}
+
+pub(crate) fn owned_children<'a>(
+    tree: &'a UiTree,
+    mount: &'a MountedBlueprint,
+    node: NodeId,
+) -> impl Iterator<Item = NodeId> + 'a {
+    tree.children(node)
+        .iter()
+        .copied()
+        .filter(|&child| mount.is_live_node(child))
 }
 
 pub(crate) fn mounted_spec(mount: &MountedBlueprint, node: NodeId) -> Option<&'static ControlSpec> {

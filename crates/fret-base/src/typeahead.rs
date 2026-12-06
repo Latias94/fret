@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use fret_core::{InputEvent, KeyCode, NodeId, UiTree, input::ControlKeys};
+use fret_core::{
+    CollectionTopology, InputEvent, KeyCode, NodeId, OccupantId, UiTree, input::ControlKeys,
+};
 
 /// Buffered prefix navigation over the caller's ordered, eligible items.
 #[derive(Debug)]
@@ -9,6 +11,7 @@ pub struct Typeahead {
     typed_at: Duration,
     timeout: Duration,
     start_after_current: bool,
+    owner: Option<OccupantId>,
 }
 
 impl Default for Typeahead {
@@ -26,11 +29,13 @@ impl Typeahead {
             typed_at: Duration::ZERO,
             timeout,
             start_after_current: false,
+            owner: None,
         }
     }
 
     pub fn clear(&mut self) {
         self.query.clear();
+        self.owner = None;
     }
 
     /// Reports whether the buffer is still active at the injected input time.
@@ -45,7 +50,7 @@ impl Typeahead {
     /// A standalone space only belongs to an existing query.
     pub fn push(&mut self, now: Duration, text: &str) -> bool {
         if !self.is_active(now) {
-            self.clear();
+            self.query.clear();
         }
         if text.is_empty()
             || text.chars().any(char::is_control)
@@ -63,6 +68,50 @@ impl Typeahead {
         }
         self.typed_at = now;
         true
+    }
+
+    /// Buffers text for one live collection occupant. Recycling the owner starts a fresh query.
+    pub fn push_for(
+        &mut self,
+        tree: &UiTree,
+        owner: OccupantId,
+        now: Duration,
+        text: &str,
+    ) -> bool {
+        if !owner.is_live_in(tree) {
+            return false;
+        }
+        if self.owner != Some(owner) {
+            self.clear();
+            self.owner = Some(owner);
+        }
+        self.push(now, text)
+    }
+
+    /// Matches live focusable items in presentation order, including unrealized keys.
+    pub fn find_key<'a, K: Eq, Label: AsRef<str>>(
+        &self,
+        tree: &UiTree,
+        topology: &'a impl CollectionTopology<K>,
+        current: Option<&K>,
+        mut label: impl FnMut(&K) -> Option<Label>,
+    ) -> Option<&'a K> {
+        if self.query.is_empty() || self.owner.is_some_and(|owner| !owner.is_live_in(tree)) {
+            return None;
+        }
+        let start = current
+            .and_then(|key| topology.presentation_index(key))
+            .map_or(0, |index| index + usize::from(self.start_after_current));
+        let query = fold_case(&self.query);
+        let mut matches = |key: &&K| {
+            topology.eligibility(key).is_focusable()
+                && label(key).is_some_and(|label| fold_case(label.as_ref()).starts_with(&query))
+        };
+        topology
+            .presentation_order()
+            .skip(start)
+            .find(&mut matches)
+            .or_else(|| topology.presentation_order().take(start).find(matches))
     }
 
     /// Finds the next case-insensitive prefix match, wrapping once. Return `None` from
@@ -139,7 +188,52 @@ fn fold_case(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fret_core::{KeyStroke, Modifiers};
+    use fret_core::{ItemEligibility, KeyStroke, Modifiers, NodeKind};
+
+    #[test]
+    fn topology_search_skips_disabled_keys_and_retires_the_buffer_with_its_owner() {
+        struct Items([&'static str; 2]);
+
+        impl CollectionTopology<&'static str> for Items {
+            fn eligibility(&self, key: &&'static str) -> ItemEligibility {
+                let mut eligibility = ItemEligibility::EXISTS | ItemEligibility::VISIBLE;
+                eligibility.set(ItemEligibility::FOCUSABLE, *key != "Alpine");
+                eligibility
+            }
+
+            fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a &'static str>
+            where
+                &'static str: 'a,
+            {
+                self.0.iter()
+            }
+        }
+
+        let mut tree = UiTree::new();
+        let node = tree.spawn(NodeKind::Box, Default::default());
+        let old = tree.occupant_id(node).unwrap();
+        let items = Items(["Alpine", "Aster"]);
+        let mut matcher = Typeahead::default();
+        assert!(matcher.push_for(&tree, old, Duration::ZERO, "as"));
+        assert_eq!(
+            matcher.find_key(&tree, &items, None, |key| Some(*key)),
+            Some(&"Aster")
+        );
+
+        tree.retire_occupant(node).unwrap();
+        let now = Duration::from_millis(10);
+        assert_eq!(
+            matcher.find_key(&tree, &items, None, |key| Some(*key)),
+            None
+        );
+        assert!(!matcher.push_for(&tree, old, now, "t"));
+        let current = tree.occupant_id(node).unwrap();
+        assert!(matcher.push_for(&tree, current, now, "a"));
+        assert_eq!(
+            matcher.find_key(&tree, &items, None, |key| Some(*key)),
+            Some(&"Aster")
+        );
+    }
 
     #[test]
     fn single_character_cycles_case_insensitively_and_skips_disabled_items() {

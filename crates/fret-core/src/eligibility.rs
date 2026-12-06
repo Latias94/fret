@@ -109,6 +109,10 @@ impl NodeEligibility {
 }
 
 impl UiTree {
+    pub(crate) fn is_presented_on(&self, surface_root: NodeId, node: NodeId) -> bool {
+        self.interaction_root(node) == surface_root || self.is_within(node, surface_root)
+    }
+
     pub fn eligibility(&self, id: NodeId) -> NodeEligibility {
         let mut presentation = self
             .authored_semantics(id)

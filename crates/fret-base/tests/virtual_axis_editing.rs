@@ -49,6 +49,23 @@ fn scrolls_to_bands_with_item_alignment_and_clamps_page_offsets() {
 }
 
 #[test]
+fn nearest_reveal_accounts_for_sticky_and_frozen_insets_in_one_write() {
+    let axis = VirtualAxis::new(10, 1, SizeModel::Uniform(20.0)).unwrap();
+    let reveal = |index, offset| {
+        axis.scroll_to_index_with_insets(index, ScrollAlign::Nearest, offset, 60.0, [20.0, 0.0])
+    };
+    let offset = reveal(3, 80.0).unwrap();
+    assert_eq!(offset, 60.0);
+    assert_eq!(reveal(3, offset), Some(60.0));
+    assert_eq!(reveal(0, -10.0), Some(0.0));
+    assert_eq!(reveal(9, 500.0), Some(axis.scroll_limit(60.0)));
+    assert_eq!(
+        axis.scroll_to_band_with_insets(3, ScrollAlign::End, 0.0, 60.0, 20.0, 15.0),
+        Some(55.0)
+    );
+}
+
+#[test]
 fn splice_preserves_anchors_and_is_atomic_on_bad_ranges_or_sizes() {
     let sizes = SegmentTree::new(vec![10.0, 20.0, 30.0, 40.0]).unwrap();
     let mut axis = VirtualAxis::new(7, 2, SizeModel::Variable(sizes)).unwrap();

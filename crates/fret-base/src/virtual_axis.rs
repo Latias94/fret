@@ -5,8 +5,8 @@
 use std::{collections::HashMap, hash::Hash, ops::Range};
 
 use fret_core::{
-    NodeId, NodeKind, NodeStyle, SeatId, TreeId, UiTree, behaviors::Interaction,
-    semantics::SemanticsRole,
+    NodeId, NodeKind, NodeStyle, OccupantEpoch, OccupantId, SeatId, TreeId, UiTree,
+    behaviors::Interaction, semantics::SemanticsRole,
 };
 use smallvec::SmallVec;
 
@@ -305,28 +305,53 @@ pub struct VirtualFocusRequest<K> {
     pub surface: NodeId,
     pub seat: SeatId,
     pub sequence: u64,
-    tree: TreeId,
-    owner: NodeId,
-    identity: u64,
+    owner: OccupantId,
     presenting: NodeId,
-    surface_identity: u64,
+    surface_occupant: OccupantId,
     ownership_generation: u64,
     presentation_generation: u64,
 }
 
 impl<K> VirtualFocusRequest<K> {
     pub fn is_current(&self, tree: &UiTree, owner: NodeId) -> bool {
-        self.tree == tree.id()
-            && self.owner == owner
+        self.owner.node == owner
+            && self.owner.is_live_in(tree)
             && self.ownership_generation == self.sequence
             && self.presentation_generation == self.sequence
             && tree.focused_for_seat(self.seat) == Some(owner)
             && tree.focus_surface(self.seat) == Some(self.surface)
-            && self.identity == tree.semantics_id(owner)
             && self.presenting == presenting_root(tree, owner)
-            && self.surface_identity == tree.semantics_id(self.surface)
+            && self.surface_occupant.is_live_in(tree)
             && tree.window_has_focus(self.surface)
             && tree.can_interact_for_seat(self.surface, self.seat, owner, Interaction::Activate)
+    }
+
+    /// Computes the reveal for this request after checking its focus and presentation lease.
+    pub fn reveal_with_insets(
+        &self,
+        tree: &UiTree,
+        axis: &VirtualAxis,
+        index: usize,
+        offset: f64,
+        viewport: f64,
+        insets: [f64; 2],
+    ) -> Option<f64> {
+        self.is_current(tree, self.owner.node).then_some(())?;
+        axis.scroll_to_index_with_insets(index, ScrollAlign::Nearest, offset, viewport, insets)
+    }
+
+    /// Validates a resident item before publishing focus for this request.
+    pub fn resolve_occupant(&self, tree: &UiTree, item: OccupantId) -> Option<NodeId> {
+        (self.is_current(tree, self.owner.node)
+            && item.is_live_in(tree)
+            && presenting_root(tree, item.node) == self.presenting
+            && tree.can_interact_for_seat(
+                self.surface,
+                self.seat,
+                item.node,
+                Interaction::Activate,
+            ))
+        .then_some(item.node)
     }
 
     pub fn resolve_slot(
@@ -339,11 +364,9 @@ impl<K> VirtualFocusRequest<K> {
     where
         K: Eq + Hash,
     {
-        self.is_current(tree, owner).then_some(())?;
-        let node = pool.resolve_slot(tree, &self.key, token)?;
-        (presenting_root(tree, node) == self.presenting
-            && tree.can_interact_for_seat(self.surface, self.seat, node, Interaction::Activate))
-        .then_some(node)
+        (self.owner.node == owner).then_some(())?;
+        pool.resolve_slot(tree, &self.key, token)?;
+        self.resolve_occupant(tree, token.occupant())
     }
 }
 
@@ -380,16 +403,19 @@ impl<K> VirtualFocus<K> {
         if tree.focused_for_seat(seat) != Some(owner) || tree.focus_surface(seat) != Some(surface) {
             let _ = tree.set_focus_for_seat(surface, seat, owner);
         }
+        let (Some(owner_occupant), Some(surface_occupant)) =
+            (tree.occupant_id(owner), tree.occupant_id(surface))
+        else {
+            return false;
+        };
         let request = VirtualFocusRequest {
             key,
             surface,
             seat,
             sequence: self.sequence.wrapping_add(1),
-            tree: tree.id(),
-            owner,
-            identity: tree.semantics_id(owner),
+            owner: owner_occupant,
             presenting: presenting_root(tree, owner),
-            surface_identity: tree.semantics_id(surface),
+            surface_occupant,
             ownership_generation: self.sequence.wrapping_add(1),
             presentation_generation: self.sequence.wrapping_add(1),
         };
@@ -583,12 +609,52 @@ impl VirtualAxis {
         offset: f64,
         viewport: f64,
     ) -> Option<f64> {
+        self.scroll_to_index_with_insets(index, align, offset, viewport, [0.0; 2])
+    }
+
+    /// Reveals an item in the scrollable viewport after reserving leading and trailing
+    /// space for sticky or frozen content. The offset is in the scrollable content's
+    /// coordinate system and uses the original viewport's scroll limit.
+    pub fn scroll_to_index_with_insets(
+        &self,
+        index: usize,
+        align: ScrollAlign,
+        offset: f64,
+        viewport: f64,
+        [leading, trailing]: [f64; 2],
+    ) -> Option<f64> {
         if index >= self.items {
             return None;
         }
-        let band = index / self.lanes;
+        self.scroll_to_band_with_insets(
+            index / self.lanes,
+            align,
+            offset,
+            viewport,
+            leading,
+            trailing,
+        )
+    }
+
+    /// Reveals a band after accounting for fixed content at both viewport edges.
+    /// The returned offset is already clamped to the axis limit, so callers can
+    /// apply it as one scroll write without a second correction step.
+    pub fn scroll_to_band_with_insets(
+        &self,
+        band: usize,
+        align: ScrollAlign,
+        offset: f64,
+        viewport: f64,
+        leading_inset: f64,
+        trailing_inset: f64,
+    ) -> Option<f64> {
+        if band >= self.band_count() {
+            return None;
+        }
+        let visible =
+            (viewport.max(0.0) - leading_inset.max(0.0) - trailing_inset.max(0.0)).max(0.0);
         let start = self.prefix(band);
-        let end = self.prefix(band + 1) - viewport.max(0.0);
+        let end = self.prefix(band + 1) - visible;
         let limit = self.scroll_limit(viewport);
         let next = match align {
             ScrollAlign::Start => start,
@@ -832,22 +898,22 @@ pub enum PoolChange<'a, K> {
 
 /// The binding of a physical [`NodePool`] slot when deferred work was captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct NodeSlotToken {
-    tree: TreeId,
-    node: NodeId,
-    generation: u64,
-}
+pub struct NodeSlotToken(OccupantId);
 
 impl NodeSlotToken {
     pub fn generation(self) -> u64 {
-        self.generation
+        self.0.epoch.get()
+    }
+
+    pub fn occupant(self) -> OccupantId {
+        self.0
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct NodeSlot {
     node: NodeId,
-    generation: u64,
+    epoch: OccupantEpoch,
 }
 
 /// Owns the row slots for one tree. The caller attaches and lays out slots under its container.
@@ -899,20 +965,17 @@ impl<K: Eq + Hash> NodePool<K> {
     /// Capture this with the logical key when scheduling dwell, edits, or a deferred drop.
     pub fn slot_token(&self, key: &K) -> Option<NodeSlotToken> {
         let slot = self.live.get(key)?;
-        Some(NodeSlotToken {
+        Some(NodeSlotToken(OccupantId {
             tree: self.tree?,
             node: slot.node,
-            generation: slot.generation,
-        })
+            epoch: slot.epoch,
+        }))
     }
 
     /// Returns the still-live node for a captured binding. For work spanning multiple
     /// slots, resolve each endpoint before applying any effects.
     pub fn resolve_slot(&self, tree: &UiTree, key: &K, token: NodeSlotToken) -> Option<NodeId> {
-        (tree.id() == token.tree
-            && self.slot_token(key) == Some(token)
-            && tree.kind(token.node).is_some())
-        .then_some(token.node)
+        (self.slot_token(key) == Some(token) && token.0.is_live_in(tree)).then_some(token.0.node)
     }
 
     /// Publishes the role and set position of a resident item and returns its node.
@@ -1018,7 +1081,10 @@ impl<K: Eq + Hash> NodePool<K> {
         self.spare.retain(|(key, slot)| {
             let node = slot.node;
             let exists = tree.kind(node).is_some();
-            if exists && slot.generation < u64::MAX {
+            if tree
+                .occupant_epoch(node)
+                .is_some_and(|epoch| epoch.get() < u64::MAX)
+            {
                 return true;
             }
             change(tree, PoolChange::Remove { key, node });
@@ -1033,18 +1099,20 @@ impl<K: Eq + Hash> NodePool<K> {
         }
         for key in self.ordered.drain(..).flatten() {
             let (previous, slot) = match self.spare.pop() {
-                Some((old, mut slot)) => {
-                    tree.rotate_semantic_ids(slot.node);
-                    slot.generation += 1;
-                    (Some(old), slot)
-                }
-                None => (
-                    None,
-                    NodeSlot {
-                        node: tree.spawn(NodeKind::Box, NodeStyle::default()),
-                        generation: 0,
-                    },
-                ),
+                Some((old, slot)) => match tree.retire_occupant(slot.node) {
+                    Some(epoch) => (Some(old), NodeSlot { epoch, ..slot }),
+                    None => {
+                        change(
+                            tree,
+                            PoolChange::Remove {
+                                key: &old,
+                                node: slot.node,
+                            },
+                        );
+                        (None, NodeSlot::spawn(tree))
+                    }
+                },
+                None => (None, NodeSlot::spawn(tree)),
             };
             change(
                 tree,
@@ -1060,6 +1128,15 @@ impl<K: Eq + Hash> NodePool<K> {
             let node = slot.node;
             change(tree, PoolChange::Remove { key: &key, node });
             let _ = tree.remove_subtree(node);
+        }
+    }
+}
+
+impl NodeSlot {
+    fn spawn(tree: &mut UiTree) -> Self {
+        Self {
+            node: tree.spawn(NodeKind::Box, NodeStyle::default()),
+            epoch: OccupantEpoch::INITIAL,
         }
     }
 }

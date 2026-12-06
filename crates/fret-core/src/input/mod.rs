@@ -21,8 +21,9 @@ mod trace;
 mod world;
 
 pub use arena::{
-    ArenaCandidateId, CandidateState, DragAxis, GestureArena, GestureId, GestureSpec, OwnerStamp,
-    SequencePhase, TransferDragHandoff,
+    ArenaCandidateId, CandidateState, DragAxis, GestureAdmissionError, GestureArena,
+    GestureDelivery, GestureEvent, GestureEvents, GestureId, GestureRegistration, GestureSpec,
+    OwnerStamp, PointerSequenceKey, SequencePhase, TransferDragHandoff,
 };
 pub use capture::{CaptureIntercept, CaptureRule};
 pub use clipboard::{ClipboardIntent, ClipboardRequest};
@@ -762,6 +763,130 @@ fn take_by<A: smallvec::Array>(
 impl UiTree {
     pub fn gesture_arena(&self) -> &GestureArena {
         &self.input.arena
+    }
+
+    /// Adds typed provenance to a just-queued authored edit while preserving its payload.
+    /// The event route owns the queue insertion and calls this immediately afterwards.
+    #[doc(hidden)]
+    pub fn stamp_queued_authored_edit(
+        &mut self,
+        kind: &EventKind,
+        proposal: crate::CoreEditProposal,
+    ) -> bool {
+        let Some((_, event)) = self.input.handlers.pending.pop() else {
+            return false;
+        };
+        self.queue_scoped_authored_edit(
+            event.source,
+            event.origin,
+            kind,
+            event.handler,
+            AuthoredEventInput {
+                payload: event.payload,
+                source_kind: event.source_kind,
+                seat: event.seat,
+                surface: event.surface,
+                tx: event.tx,
+                point: event.point,
+                command_context: event.command_context,
+            },
+            proposal,
+        )
+    }
+
+    /// Queues a path proposal with its captured occupant while preserving the `SetPath` wire form.
+    /// A terminal cancellation can still release a writer after the originating occupant retires.
+    pub fn queue_path_proposal(
+        &mut self,
+        writer: crate::OccupantId,
+        path: PathId,
+        channel: Option<VectorChannel>,
+        source_kind: ChangeSource,
+        proposal: crate::CoreEditProposal,
+    ) -> bool {
+        let surface_occupant = self.occupant_id(proposal.surface.root);
+        let cancel = proposal.phase == EditPhase::Cancel;
+        if writer.tree != self.id()
+            || proposal.surface.tree != self.id()
+            || !cancel
+                && (!writer.is_live_in(self)
+                    || surface_occupant.is_none()
+                    || proposal
+                        .occupant
+                        .is_none_or(|owner| !owner.is_live_in(self)))
+        {
+            return false;
+        }
+        let action = UiAction::SetPath {
+            source: writer.node,
+            path,
+            mode: proposal.mode.clone(),
+            phase: proposal.phase,
+            source_kind,
+            reason: proposal.reason,
+            seat: proposal.seat,
+            surface: proposal.surface,
+            tx: proposal.tx,
+            channel,
+        };
+        if cancel {
+            return self.try_emit_action(action);
+        }
+        if !self.accepts_action(&action) {
+            return false;
+        }
+        self.resolve_action_queue_with_provenance(|_, mut actions, mut stamps| {
+            stamps.push(edits::AuthoredActionStamp {
+                offset: actions.len(),
+                node: writer.node,
+                transition_epoch: None,
+                occupant: Some(writer),
+                origin_occupant: proposal.occupant,
+                surface_occupant,
+                tx: Some(proposal.tx),
+                edit: Some(proposal),
+            });
+            actions.push(action);
+            (actions, stamps)
+        });
+        true
+    }
+
+    pub(crate) fn pending_shortcut_after(&self, root: NodeId) -> Option<f32> {
+        self.pending_key_chords()
+            .filter(|chord| chord.surface == root)
+            .map(|chord| chord.remaining_seconds)
+            .reduce(f32::min)
+    }
+
+    pub(crate) fn tooltip_wake_after(&self, root: NodeId) -> Option<f32> {
+        (self.has_tooltip_work()
+            && (self.pointer_surfaces().any(|surface| surface == root)
+                || self
+                    .focus_seats()
+                    .any(|seat| self.focus_surface(seat) == Some(root))))
+        // Tooltip dwell is stepped by the retained tooltip clock.
+        .then_some(1.0 / 60.0)
+    }
+
+    pub(crate) fn has_surface_pointer_work(&self, root: NodeId) -> bool {
+        self.input
+            .pointer_positions
+            .iter()
+            .any(|position| position.root == root && position.corridor.is_some())
+            && self.has_safe_corridor_work()
+            || (self
+                .input
+                .captures
+                .iter()
+                .any(|capture| capture.surface == root)
+                || self
+                    .input
+                    .arena
+                    .transfers()
+                    .any(|(_, transfer)| transfer.root == root))
+                && self.has_edge_scroll_work()
+            || self.input.root == Some(root) && self.has_gamepad_work()
     }
 
     fn input_node(&mut self, id: NodeId, create: bool) -> Option<&mut NodeInput> {

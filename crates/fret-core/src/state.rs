@@ -27,6 +27,10 @@ pub struct OccupantEpoch(NonZeroU64);
 
 impl OccupantEpoch {
     pub const INITIAL: Self = Self(NonZeroU64::MIN);
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
 }
 
 /// A physical-slot occupant credential issued by [`UiTree::occupant_id`].
@@ -161,6 +165,15 @@ pub enum WakeDemand {
     },
 }
 
+impl WakeDemand {
+    pub fn deadline_ns(self) -> Option<u64> {
+        match self {
+            Self::OneShotDeadline { deadline_ns } => Some(deadline_ns),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceWakeDemand {
     pub surface_root: NodeId,
@@ -223,6 +236,48 @@ impl fmt::Debug for DiagnosticBuffer {
 }
 
 impl UiTree {
+    /// Samples the remaining work for a presenting root using the caller's clock.
+    pub fn surface_wake_demand(
+        &self,
+        surface_root: NodeId,
+        monotonic_ns: u64,
+    ) -> SurfaceWakeDemand {
+        let demand = if self.kind(surface_root).is_none() {
+            WakeDemand::Parked
+        } else if self.has_surface_motion(surface_root) {
+            WakeDemand::ContinuousFrame
+        } else {
+            [
+                self.caret_redraw_after(surface_root),
+                self.pending_shortcut_after(surface_root),
+                self.tooltip_wake_after(surface_root),
+            ]
+            .into_iter()
+            .flatten()
+            .reduce(f32::min)
+            .map_or(WakeDemand::Parked, |seconds| WakeDemand::OneShotDeadline {
+                deadline_ns: monotonic_ns.saturating_add((f64::from(seconds) * 1e9).ceil() as u64),
+            })
+        };
+        SurfaceWakeDemand {
+            surface_root,
+            demand,
+        }
+    }
+
+    pub fn record_surface_wake(
+        &mut self,
+        surface_root: NodeId,
+        monotonic_ns: u64,
+    ) -> SurfaceWakeDemand {
+        let wake = self.surface_wake_demand(surface_root, monotonic_ns);
+        self.record_diagnostic(FrameDiagnosticRecord::WakeDecision {
+            surface_root,
+            demand: wake.demand,
+        });
+        wake
+    }
+
     /// Enables, replaces, or disables diagnostics. Replacing the sink clears pending records.
     pub fn set_diagnostic_sink(&mut self, sink: Option<Arc<dyn FrameDiagnosticSink>>) {
         self.diagnostics = sink.map(|sink| DiagnosticBuffer {

@@ -1,7 +1,9 @@
 use fret_core::input::AuthoredEventInput;
-use fret_core::{ActionId, ChangeReason, ChangeSource, EventKind, NodeId, UiTree, WriteBinding};
+use fret_core::{
+    ActionId, ChangeReason, ChangeSource, CoreEditProposal, EventKind, NodeId, UiTree, WriteBinding,
+};
 use fret_data::{
-    DataStore, PathId, PathOrigin, PathPrivacy, UiValue,
+    DataStore, PathId, PathOrigin, PathPrivacy, UiValue, WriterAuthority,
     patch::{EventRoute, MountedBlueprint},
     store::BindingExpr,
 };
@@ -52,7 +54,7 @@ pub enum PortMode {
     TwoWay,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum WriteRoute {
     Local,
     LocalPath(PathId),
@@ -95,24 +97,35 @@ impl ValuePort {
         store: &DataStore,
         transactional_row_source: Option<PathId>,
     ) -> Option<WriteRoute> {
+        self.route_for(self.writer_authority(store, transactional_row_source))
+    }
+
+    pub(crate) fn writer_authority(
+        &self,
+        store: &DataStore,
+        transactional_row_source: Option<PathId>,
+    ) -> WriterAuthority {
+        if !self.writable() || self.is_secret(store) {
+            return WriterAuthority::ReadOnly;
+        }
         match *self {
-            Self::Local(_) => Some(WriteRoute::Local),
-            Self::Controlled { .. } | Self::AuthoredControlled { .. } => self.request_route(),
+            Self::Local(_) => WriterAuthority::LocalSlot,
             Self::TwoWay { write, .. } => {
-                let path = write.path;
-                let base = store.vector_projection(path).map_or(path, |(base, _)| base);
-                let transactional_row = transactional_row_source.is_some_and(|source| {
-                    store
-                        .row_projection(base)
-                        .is_some_and(|(list, ..)| list == source)
-                });
-                match store.origin(path) {
-                    _ if transactional_row => Some(WriteRoute::HostPath(path)),
-                    Some(PathOrigin::Host) => Some(WriteRoute::HostPath(path)),
-                    Some(PathOrigin::Local) => Some(WriteRoute::LocalPath(path)),
-                    _ => None,
-                }
+                WriterAuthority::for_path(store, write.path, transactional_row_source)
             }
+            _ => WriterAuthority::ControlledRequest,
+        }
+    }
+
+    pub(crate) fn route_for(&self, authority: WriterAuthority) -> Option<WriteRoute> {
+        match authority {
+            WriterAuthority::LocalSlot => Some(WriteRoute::Local),
+            WriterAuthority::MountedLocalPath(path) => Some(WriteRoute::LocalPath(path)),
+            WriterAuthority::ProjectedHostPath { local, .. } | WriterAuthority::HostPath(local) => {
+                Some(WriteRoute::HostPath(local))
+            }
+            WriterAuthority::ControlledRequest => self.request_route(),
+            WriterAuthority::ReadOnly => None,
         }
     }
 
@@ -189,6 +202,20 @@ impl ValuePort {
 }
 
 impl WriteRoute {
+    pub(crate) fn dispatch_proposal(
+        self,
+        tree: &mut UiTree,
+        root: NodeId,
+        input: AuthoredEventInput,
+        proposal: CoreEditProposal,
+    ) -> bool {
+        match self {
+            Self::AuthoredRequest { event, generation } => EventRoute::Authored(generation)
+                .dispatch_proposal(tree, root, root, &EventKind::named(event), input, proposal),
+            _ => self.dispatch_request(tree, root, input),
+        }
+    }
+
     pub(crate) fn dispatch_request(
         self,
         tree: &mut UiTree,

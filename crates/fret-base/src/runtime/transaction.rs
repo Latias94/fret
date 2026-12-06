@@ -1,6 +1,6 @@
 use fret_core::{
-    ChangeReason, ChangeSource, EditMode, EditPhase, NodeId, TransactionId, TreeId, UiAction,
-    UiTree,
+    ChangeReason, ChangeSource, ControlledValue, CoreEditProposal, EditMode, EditPhase,
+    EditSession, NodeId, TransactionId, TreeId, UiAction, UiTree,
     input::{CueTrigger, PointerCapture},
 };
 use fret_data::{
@@ -59,6 +59,17 @@ impl PortValueState {
 
     fn edit_key(&self) -> Option<EditKey> {
         self.draft.as_ref().map(|draft| draft.key)
+    }
+
+    pub(super) fn controlled_value(&self) -> ControlledValue<&UiValue> {
+        let mut value = ControlledValue::new(&self.accepted, self.source);
+        value.revision = self.revision;
+        value.draft = self
+            .draft
+            .as_ref()
+            .and_then(Draft::preview)
+            .map(|draft| &draft.value);
+        value
     }
 
     fn writable(&self) -> bool {
@@ -139,9 +150,14 @@ impl PortTransaction<'_> {
         reason: ChangeReason,
     ) -> Option<EditKey> {
         if let Some(draft) = &self.control.draft {
-            return (draft.key.seat == seat && draft.phase == DraftPhase::Editing)
-                .then_some(draft.key);
+            return (draft.key.seat == seat
+                && draft.phase == DraftPhase::Editing
+                && draft.matches_nodes(tree, self.root))
+            .then_some(draft.key);
         }
+        let control_occupant = tree.occupant_id(self.root)?;
+        let target_occupant = tree.occupant_id(target)?;
+        let surface_occupant = tree.occupant_id(surface)?;
         let key = EditKey {
             control: self.id,
             generation: self.control.generation,
@@ -149,12 +165,16 @@ impl PortTransaction<'_> {
             tx: TransactionId::allocate().0,
         };
         let value = self.control.accepted.clone();
+        let mut session = EditSession::Idle;
+        session.begin(TransactionId(key.tx), value.clone(), ());
         self.control.draft = Some(Draft {
             key,
             target,
-            control_identity: tree.semantics_id(self.root),
+            control_occupant,
+            target_occupant,
             target_identity: tree.semantics_id(target),
             surface: tree.surface_origin(surface),
+            surface_occupant,
             source,
             reason,
             mode: EditMode::Absolute(value.clone()),
@@ -163,6 +183,8 @@ impl PortTransaction<'_> {
             text: None,
             scrub: None,
             host_target: None,
+            writer: None,
+            session,
         });
         Some(key)
     }
@@ -180,15 +202,9 @@ impl PortTransaction<'_> {
         let mode = if relative {
             EditMode::RelativeDelta(0.0)
         } else {
-            EditMode::Absolute(self.control.accepted.clone())
+            EditMode::Absolute(draft.session.baseline().cloned().unwrap_or_default())
         };
-        if tree.try_emit_action(path_action(
-            self.root,
-            target,
-            draft,
-            mode,
-            EditPhase::Begin,
-        )) {
+        if queue_path_edit(tree, target, draft, mode, EditPhase::Begin) {
             draft.host_target = Some(target);
         }
     }
@@ -229,30 +245,34 @@ impl PortTransaction<'_> {
                 return Some((key, result));
             }
             WriteRoute::HostPath(path) => {
-                self.emit_begin(tree, store, path, false);
+                let relative = matches!(draft.mode, EditMode::RelativeDelta(_));
+                self.emit_begin(tree, store, path, relative);
                 let draft = self.control.draft.as_ref()?;
-                let action = path_action(
-                    self.root,
+                queue_path_edit(
+                    tree,
                     draft.host_target?,
                     draft,
                     draft.mode.clone(),
                     EditPhase::Commit,
-                );
-                tree.try_emit_action(action)
+                )
             }
-            WriteRoute::Request(_) | WriteRoute::AuthoredRequest { .. } => route.dispatch_request(
-                tree,
-                self.root,
-                fret_core::input::AuthoredEventInput {
-                    payload: Some(value.clone()),
-                    source_kind: draft.source,
-                    seat: key.seat,
-                    surface: draft.surface,
-                    tx: TransactionId(key.tx),
-                    point: None,
-                    command_context: None,
-                },
-            ),
+            WriteRoute::Request(_) | WriteRoute::AuthoredRequest { .. } => {
+                let proposal = draft.proposal(tree, EditPhase::Commit, draft.mode.clone());
+                route.dispatch_proposal(
+                    tree,
+                    self.root,
+                    fret_core::input::AuthoredEventInput {
+                        payload: Some(value.clone()),
+                        source_kind: draft.source,
+                        seat: key.seat,
+                        surface: draft.surface,
+                        tx: TransactionId(key.tx),
+                        point: None,
+                        command_context: None,
+                    },
+                    proposal,
+                )
+            }
         };
         if !submitted {
             return None;
@@ -358,10 +378,11 @@ impl PortTransaction<'_> {
         revision: u64,
         readback: bool,
     ) -> Option<(ChangeSource, ChangeReason, bool)> {
-        let draft = self
+        let mut draft = self
             .control
             .draft
             .take_if(|draft| draft.key == key && draft.matches_nodes(tree, self.root))?;
+        draft.session.commit(TransactionId(key.tx));
         self.writes.retain(|write| write.key != key);
         self.control.issue = None;
         let current = !self.control.newer_than(revision);
@@ -394,7 +415,7 @@ impl PortTransaction<'_> {
         if let Some(draft) = self.control.draft.as_mut()
             && draft.phase != DraftPhase::Editing
         {
-            draft.reopen();
+            draft.reopen(self.control.accepted.clone());
         }
         self.control.issue = Some(issue);
     }
@@ -419,6 +440,7 @@ impl PortTransaction<'_> {
         let mut draft = self.cancel(invalidate)?;
         draft.reason = reason;
         self.control.reason = reason;
+        draft.session.cancel(TransactionId(draft.key.tx));
         tree.cancel_authored_transaction(self.root, TransactionId(draft.key.tx));
         tree.retain_actions(|action| match action {
             UiAction::SetPath {
@@ -441,13 +463,7 @@ impl PortTransaction<'_> {
                 EditMode::RelativeDelta(_) => EditMode::RelativeDelta(0.0),
                 _ => EditMode::Absolute(UiValue::Null),
             };
-            tree.emit_action(path_action(
-                self.root,
-                target,
-                &draft,
-                mode,
-                EditPhase::Cancel,
-            ));
+            queue_path_edit(tree, target, &draft, mode, EditPhase::Cancel);
         }
         Some(draft)
     }
@@ -461,16 +477,11 @@ impl PortTransaction<'_> {
         draft.mode = proposal.mode;
         draft.reason = proposal.reason;
         draft.text = None;
-        if proposal.phase == EditPhase::Live
-            && let Some(target) = draft.host_target
-        {
-            tree.emit_action(path_action(
-                self.root,
-                target,
-                draft,
-                draft.mode.clone(),
-                EditPhase::Live,
-            ));
+        if proposal.phase == EditPhase::Live {
+            draft.session.update_live(TransactionId(draft.key.tx), ());
+            if let Some(target) = draft.host_target {
+                queue_path_edit(tree, target, draft, draft.mode.clone(), EditPhase::Live);
+            }
         }
         Some(draft.key)
     }
@@ -544,6 +555,20 @@ impl ControlledPort {
                 .map_or(&self.state.accepted, |draft| &draft.value),
             writable: self.state.initialized && self.state.writable(),
         }
+    }
+
+    pub fn controlled_value(&self) -> ControlledValue<&UiValue> {
+        self.state.controlled_value()
+    }
+
+    /// Returns the immutable Begin value for this pending edit.
+    pub fn edit_baseline(&self, key: EditKey) -> Option<&UiValue> {
+        self.state
+            .draft
+            .as_ref()
+            .filter(|draft| draft.key == key)?
+            .session
+            .baseline()
     }
 
     fn owns_tree(&self, tree: &UiTree) -> bool {
@@ -626,8 +651,11 @@ impl ControlledPort {
         origin: EditOrigin,
         proposal: EditProposal,
     ) -> Option<EditKey> {
-        if self.owner != Some((tree.id(), store.id()))
-            || proposal.phase != EditPhase::Begin
+        if self.owner != Some((tree.id(), store.id())) {
+            return None;
+        }
+        self.cancel_lost_capture(tree);
+        if proposal.phase != EditPhase::Begin
             || self.state.draft.is_some()
             || parts.root() != self.root
             || parts.binding_generation() != self.parts_generation
@@ -644,9 +672,11 @@ impl ControlledPort {
         {
             return None;
         }
-        let route = self.state.port.write_route(store, None)?;
+        let authority = self.state.port.writer_authority(store, None);
+        let route = self.state.port.route_for(authority)?;
         let mut transaction = self.transaction();
         let key = transaction.begin(tree, origin, proposal.reason)?;
+        transaction.control.draft.as_mut()?.writer = Some(authority);
         let relative = matches!(proposal.mode, EditMode::RelativeDelta(_));
         if let WriteRoute::HostPath(path) = route {
             transaction.emit_begin(tree, store, path, relative);
@@ -712,7 +742,10 @@ impl ControlledPort {
         {
             return None;
         }
-        let route = self.state.port.write_route(store, None)?;
+        let route = self
+            .state
+            .port
+            .route_for(self.state.draft.as_ref()?.writer?)?;
         let frame = self.frame;
         let mut transaction = self.transaction();
         transaction.preview(tree, proposal)?;
@@ -806,6 +839,14 @@ impl ControlledPort {
     }
 
     fn cancel_lost_capture(&mut self, tree: &mut UiTree) -> bool {
+        if self
+            .state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.matches_nodes(tree, self.root))
+        {
+            return self.cancel(tree, ChangeReason::CaptureLost, true).is_some();
+        }
         if let Some((_, capture, token)) = self.capture
             && tree.controller_capture_token(capture.id) != Some(token)
         {
@@ -1064,14 +1105,45 @@ impl BaseRuntime {
 
     pub(super) fn begin_edit(
         &mut self,
-        tree: &UiTree,
+        tree: &mut UiTree,
         id: ControlId,
         origin: EditOrigin,
         reason: ChangeReason,
     ) -> Option<EditKey> {
+        self.retire_stale_edit(tree, id);
         let key = self.controlled_port(id)?.begin(tree, origin, reason)?;
         self.active_edits.insert(id);
         Some(key)
+    }
+
+    fn retire_stale_edit(&mut self, tree: &mut UiTree, id: ControlId) {
+        if self.controls.get(id).is_some_and(|control| {
+            control
+                .draft
+                .as_ref()
+                .is_some_and(|draft| !draft.matches_nodes(tree, control.root))
+        }) {
+            self.cancel_edit(tree, id, true, ChangeReason::CaptureLost);
+            self.project(tree, id);
+        }
+    }
+
+    pub(crate) fn retire_stale_edits(&mut self, tree: &mut UiTree) {
+        let retired: SmallVec<[_; 4]> = self
+            .active_edits
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let control = &self.controls[id];
+                control
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| !draft.matches_nodes(tree, control.root))
+            })
+            .collect();
+        for id in retired {
+            self.retire_stale_edit(tree, id);
+        }
     }
 
     pub(super) fn start_host_edit(
@@ -1081,13 +1153,25 @@ impl BaseRuntime {
         id: ControlId,
         relative: bool,
     ) {
-        if let Some(WriteRoute::HostPath(path)) = self.controls[id]
-            .port
-            .write_route(store, self.transactional_row_source)
+        if let Some(WriteRoute::HostPath(path)) = self.pin_writer(tree, store, id)
             && let Some(mut port) = self.controlled_port(id)
         {
             port.emit_begin(tree, store, path, relative);
         }
+    }
+
+    fn pin_writer(
+        &mut self,
+        tree: &UiTree,
+        store: &DataStore,
+        id: ControlId,
+    ) -> Option<WriteRoute> {
+        let draft = self.controls.get(id)?.draft.as_ref()?;
+        let authority = self.resolve_writer_authority(tree, store, draft.control_occupant);
+        let control = &mut self.controls[id];
+        let route = control.port.route_for(authority)?;
+        control.draft.as_mut()?.writer = Some(authority);
+        Some(route)
     }
 
     pub(super) fn preview_edit(
@@ -1113,9 +1197,7 @@ impl BaseRuntime {
         {
             return None;
         }
-        let route = control
-            .port
-            .write_route(store, self.transactional_row_source)?;
+        let route = self.pin_writer(tree, store, id)?;
         let frame = self.frame;
         let (key, submission) = self
             .controlled_port(id)?
@@ -1160,6 +1242,25 @@ impl BaseRuntime {
         let key = self.edit_key_for_action(action)?;
         let draft = self.controls.get(key.control)?.draft.as_ref()?;
         (draft.phase != DraftPhase::Editing).then_some(&draft.mode)
+    }
+
+    /// Returns the admitted proposal behind a pending controller action.
+    pub fn proposal_for_action(
+        &self,
+        tree: &UiTree,
+        action: &UiAction,
+    ) -> Option<CoreEditProposal> {
+        let key = self.edit_key_for_action(action)?;
+        let control = self.controls.get(key.control)?;
+        let draft = control.draft.as_ref()?;
+        if !draft.matches_nodes(tree, control.root) {
+            return None;
+        }
+        let (phase, mode) = match action {
+            UiAction::SetPath { phase, mode, .. } => (*phase, mode.clone()),
+            _ => (EditPhase::Commit, draft.mode.clone()),
+        };
+        Some(draft.proposal(tree, phase, mode))
     }
 
     /// Applies a single host receipt. Stale generations, retired nodes, and duplicate keys are ignored.
@@ -1524,23 +1625,19 @@ impl BaseRuntime {
     }
 }
 
-fn path_action(
-    source: NodeId,
+fn queue_path_edit(
+    tree: &mut UiTree,
     (path, channel): (PathId, Option<fret_data::expr::VectorChannel>),
     draft: &Draft,
     mode: EditMode,
     phase: EditPhase,
-) -> UiAction {
-    UiAction::SetPath {
-        source,
+) -> bool {
+    let proposal = draft.proposal(tree, phase, mode);
+    tree.queue_path_proposal(
+        draft.control_occupant,
         path,
         channel,
-        mode,
-        phase,
-        source_kind: draft.source,
-        reason: draft.reason,
-        seat: draft.key.seat,
-        surface: draft.surface,
-        tx: TransactionId(draft.key.tx),
-    }
+        draft.source,
+        proposal,
+    )
 }
