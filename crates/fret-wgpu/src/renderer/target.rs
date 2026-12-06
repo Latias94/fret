@@ -187,6 +187,59 @@ impl PassTargetKey {
     }
 }
 
+/// Explicit rendering capabilities and pass constraints for backdrop blur pre-passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BackdropCapabilities {
+    /// Whether the adapter and device support offscreen backdrop capture and blur.
+    pub supported: bool,
+    /// Backdrop capture requires a full-attachment, zero-origin viewport (narrower scissors are supported).
+    pub requires_full_attachment_viewport: bool,
+    /// Whether root backdrop capture invokes host `RenderSlot` callbacks.
+    pub captures_render_slots: bool,
+    /// Whether custom screen-space projection matrices are supported for backdrop passes.
+    pub supports_custom_projection: bool,
+}
+
+impl BackdropCapabilities {
+    /// Returns whether `viewport` satisfies backdrop blur's full-attachment viewport requirement.
+    pub fn supports_viewport(&self, attachment_size: [u32; 2], viewport: [f32; 6]) -> bool {
+        self.supported && viewport == super::record::full_viewport(attachment_size)
+    }
+
+    /// Returns whether `target` has a compatible depth/stencil state for backdrop prefix replay.
+    pub fn supports_target(&self, target: PassTargetKey) -> bool {
+        self.supported
+            && target
+                .depth_stencil()
+                .is_none_or(supports_backdrop_depth_stencil)
+    }
+
+    /// Returns whether a pass with `target`, `attachment_size`, and `viewport` can run backdrop blur directly.
+    /// When `false` because of a sub-viewport, render into a dedicated attachment of that size and composite.
+    pub fn supports_pass(
+        &self,
+        target: PassTargetKey,
+        attachment_size: [u32; 2],
+        viewport: [f32; 6],
+    ) -> bool {
+        self.supports_target(target) && self.supports_viewport(attachment_size, viewport)
+    }
+}
+
+pub(super) fn supports_backdrop_depth_stencil(depth: wgpu::DepthStencilState) -> bool {
+    !depth.stencil.is_enabled()
+        && !depth.bias.is_enabled()
+        && matches!(
+            depth.depth_compare,
+            None | Some(
+                wgpu::CompareFunction::LessEqual
+                    | wgpu::CompareFunction::GreaterEqual
+                    | wgpu::CompareFunction::Always
+            )
+        )
+}
+
 /// Features verified for the adapter used to create the renderer's device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -202,6 +255,15 @@ pub struct RendererCapabilities {
 }
 
 impl RendererCapabilities {
+    /// Returns the explicit pass and feature constraints for backdrop blur on this renderer.
+    pub const fn backdrop_capabilities(&self) -> BackdropCapabilities {
+        BackdropCapabilities {
+            supported: self.backdrop,
+            requires_full_attachment_viewport: true,
+            captures_render_slots: false,
+            supports_custom_projection: false,
+        }
+    }
     pub fn for_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
         use wgpu::{DownlevelFlags, TextureFormatFeatureFlags as Flags};
         let limits = device.limits();
@@ -314,6 +376,11 @@ impl WgpuUiRenderer {
 
     pub fn capabilities(&self) -> RendererCapabilities {
         self.capabilities
+    }
+
+    /// Returns the explicit pass and feature constraints for backdrop blur on this renderer.
+    pub fn backdrop_capabilities(&self) -> BackdropCapabilities {
+        self.capabilities.backdrop_capabilities()
     }
 
     pub fn isolated_layer_target(&self) -> Option<PassTargetKey> {
@@ -429,5 +496,45 @@ mod tests {
             webgpu,
         );
         assert!(unsupported_format.allowed_usages.is_empty());
+    }
+
+    #[test]
+    fn backdrop_capabilities_report_viewport_render_slot_and_depth_constraints() {
+        let supported = RendererCapabilities {
+            storage_buffers: true,
+            anisotropic_filtering: false,
+            rgba16float: true,
+            isolated_layer_format: Some(TextureFormat::Rgba16Float),
+            backdrop: true,
+        }
+        .backdrop_capabilities();
+        assert!(supported.supported);
+        assert!(supported.requires_full_attachment_viewport);
+        assert!(!supported.captures_render_slots);
+        assert!(!supported.supports_custom_projection);
+
+        let full = [0.0, 0.0, 1280.0, 720.0, 0.0, 1.0];
+        let sub_viewport = [16.0, 24.0, 640.0, 360.0, 0.0, 1.0];
+        let plain = PassTargetKey::new(TextureFormat::Bgra8UnormSrgb);
+        let compatible_depth = plain.with_depth_format(TextureFormat::Depth32Float);
+        let strict_depth = compatible_depth.with_depth_compare(wgpu::CompareFunction::Less);
+        assert!(supported.supports_viewport([1280, 720], full));
+        assert!(!supported.supports_viewport([1280, 720], sub_viewport));
+        assert!(supported.supports_pass(plain, [1280, 720], full));
+        assert!(!supported.supports_pass(plain, [1280, 720], sub_viewport));
+        assert!(supported.supports_target(compatible_depth));
+        assert!(!supported.supports_target(strict_depth));
+
+        let unsupported = RendererCapabilities {
+            storage_buffers: false,
+            anisotropic_filtering: false,
+            rgba16float: false,
+            isolated_layer_format: None,
+            backdrop: false,
+        }
+        .backdrop_capabilities();
+        assert!(!unsupported.supports_viewport([1280, 720], full));
+        assert!(!unsupported.supports_target(plain));
+        assert!(!unsupported.supports_pass(plain, [1280, 720], full));
     }
 }

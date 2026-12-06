@@ -416,16 +416,7 @@ impl BackdropState {
             return Ok(());
         }
         if let Some(depth) = main.depth_stencil()
-            && (depth.stencil.is_enabled()
-                || depth.bias.is_enabled()
-                || !matches!(
-                    depth.depth_compare,
-                    None | Some(
-                        wgpu::CompareFunction::LessEqual
-                            | wgpu::CompareFunction::GreaterEqual
-                            | wgpu::CompareFunction::Always
-                    )
-                ))
+            && !super::target::supports_backdrop_depth_stencil(depth)
         {
             return Err(RenderError::UnsupportedBackdropDepthStencil);
         }

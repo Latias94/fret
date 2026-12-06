@@ -12,13 +12,11 @@ pub mod vello_layer;
 
 pub use batch::BatchBreak;
 pub use fret_render::{AlphaMode, BatchBreakCounts, BatchBreakReason, ColorTransfer};
-#[cfg(feature = "vello")]
-pub use renderer::TextureTransaction;
 pub use renderer::{
-    BackdropSource, ExternalTextureDesc, FrameStats, GammaParams, GpuAdmissionLimits,
-    GpuAdmissionResource, MaterialDesc, PassTargetKey, RenderError, RenderSlotCall,
-    RendererCapabilities, StagingUploadToken, TextureLease, TextureSamplerDesc, UiPassState,
-    UiRenderPass, WgpuUiRenderer, ortho_projection,
+    BackdropCapabilities, BackdropSource, ExternalTextureDesc, FrameStats, GammaParams,
+    GpuAdmissionLimits, GpuAdmissionResource, MaterialDesc, PassTargetKey, RenderError,
+    RenderSlotCall, RendererCapabilities, StagingUploadToken, TextureLease, TextureSamplerDesc,
+    TextureTransaction, UiPassState, UiRenderPass, WgpuUiRenderer, ortho_projection,
 };
 pub use sprite::{SpriteUploadError, upload_srgb_sprite};
 #[cfg(feature = "vello")]

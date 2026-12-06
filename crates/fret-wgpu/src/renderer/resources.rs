@@ -436,7 +436,6 @@ pub(super) struct TextureSlot {
     pub revision: u64,
     pub flags: u32,
     binding: Arc<Mutex<Option<TextureBinding>>>,
-    #[cfg(feature = "vello")]
     staged: Option<Mutex<Option<TextureBinding>>>,
 }
 
@@ -446,7 +445,6 @@ impl TextureSlot {
             revision,
             flags,
             binding: Arc::new(Mutex::new(Some(binding))),
-            #[cfg(feature = "vello")]
             staged: None,
         }
     }
@@ -460,7 +458,6 @@ impl TextureSlot {
         drop(old);
     }
 
-    #[cfg(feature = "vello")]
     pub(super) fn staged(
         revision: u64,
         flags: u32,
@@ -478,7 +475,6 @@ impl TextureSlot {
         }
     }
 
-    #[cfg(feature = "vello")]
     pub(super) fn finish_staging(&self, publish: bool) {
         if let Some(staged) = &self.staged {
             let candidate = staged.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -489,7 +485,6 @@ impl TextureSlot {
     }
 
     pub(super) fn current_binding(&self) -> Option<TextureBinding> {
-        #[cfg(feature = "vello")]
         if let Some(staged) = &self.staged
             && let Some(binding) = staged
                 .lock()

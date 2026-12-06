@@ -78,7 +78,8 @@ fn check_workbench() -> Result<()> {
     let bounds = ui.tree.bounds(viewport).unwrap();
 
     let mut rejected = source.replace("#102030", "#304050");
-    let workspace_end = rejected.find("\n}\ntemplate EditorConsole {").unwrap();
+    let console_start = rejected.find("template EditorConsole {").unwrap();
+    let workspace_end = rejected[..console_start].rfind('}').unwrap();
     rejected.insert_str(workspace_end, DUPLICATE_KEYS);
     install_duplicate_keys(&mut ui.store);
     assets.primary_mut().insert(

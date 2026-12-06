@@ -15,7 +15,6 @@ mod registry;
 mod resources;
 mod snap;
 mod target;
-#[cfg(feature = "vello")]
 mod texture_transaction;
 mod uniforms;
 
@@ -47,8 +46,7 @@ pub use resources::{ExternalTextureDesc, TextureLease, TextureSamplerDesc};
 use resources::{FrameBuffers, TextureSlot, frame_layout, texture_layout};
 pub use snap::ortho_projection;
 use snap::{affine_xy, mul, transformed_bounds};
-pub use target::{PassTargetKey, RendererCapabilities};
-#[cfg(feature = "vello")]
+pub use target::{BackdropCapabilities, PassTargetKey, RendererCapabilities};
 pub use texture_transaction::TextureTransaction;
 use uniforms::Uniforms;
 
@@ -108,8 +106,7 @@ pub enum RenderError {
         "external texture validation is asynchronous on this backend. Use the async texture API"
     )]
     AsyncTextureValidation,
-    #[cfg(feature = "vello")]
-    #[error("texture transaction was rolled back after a staging error. Drop its encoder")]
+    #[error("texture transaction was rolled back after a staging error")]
     TextureTransactionAborted,
     #[error("custom material {0:?} is not registered for this pass target")]
     MissingMaterial(MaterialId),
