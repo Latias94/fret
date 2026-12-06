@@ -2,8 +2,8 @@ use super::layers::overlay::ControlledOverlay;
 use std::{f32::consts::TAU, sync::Arc, time::Duration};
 
 use fret_core::{
-    ChangeReason, ChangeSource, CommandContext, FocusMode, InputEvent, NodeId, PointerId,
-    PseudoState as P, SeatId, UiTree,
+    ChangeReason, ChangeSource, CommandContext, EditPhase, FocusMode, InputEvent, NodeId,
+    PointerId, PseudoState as P, SeatId, UiTree,
     behaviors::{
         FocusScope, Interaction, Layer, LayerKind, Placement, PlacementSide, PlacementSize,
         PlacementTarget,
@@ -17,7 +17,7 @@ use fret_core::{
     },
 };
 use fret_data::{
-    DataStore, SandboxTags, UiValue,
+    DataStore, SandboxTags, UiValue, WriterAuthority,
     schema::{PropSpec, PropType},
 };
 use rustc_hash::FxHashMap;
@@ -27,8 +27,8 @@ use smol_str::SmolStr;
 use super::{BaseRuntime, RoutedInput, next_roving, rtl};
 use crate::{
     ControlEvent, ControlId, ControlInput, ControlKind, ControlPartSpec, ControlPortSpec,
-    ControlProjector, ControlSpec, ControlState, DismissAttempt, EditKey, OverlayOpenState,
-    PartCardinality as Count, PartId, PortDelta, PortKind, Typeahead,
+    ControlProjector, ControlSpec, ControlState, DismissAttempt, EditKey, EditOrigin, EditProposal,
+    OverlayOpenState, PartCardinality as Count, PartId, PortDelta, PortKind, Typeahead,
     controls::{Behavior, drag_number::scalar},
     projector::{Projection, activation},
     registry::{CONTENT, ITEM, TRIGGER, action_port, project, schema_parts, value_ports},
@@ -1188,23 +1188,33 @@ impl BaseRuntime {
             {
                 return self.close_menu_selection(tree, store, selection);
             }
+            if menu.kind == ControlKind::MenuItemRadio
+                && control.draft_value() == Some(&UiValue::Bool(false))
+                && (control.waiting_for_receipt() || control.issue().is_some())
+            {
+                // A new selection supersedes an outstanding deselection of this radio.
+                self.cancel(tree, id, false);
+            }
+            let reason = ChangeReason::Programmatic;
             let key = self.begin_edit(
                 tree,
                 id,
-                crate::EditOrigin {
+                EditOrigin {
                     target,
                     surface,
                     seat,
                     source,
                 },
-                ChangeReason::Programmatic,
+                reason,
             )?;
-            let control = &mut self.controls[id];
-            if let Behavior::Menus(menu) = &mut control.behavior {
+            if let Behavior::Menus(menu) = &mut self.controls[id].behavior {
                 menu.selected_close = selection.map(|selection| (key, checked, selection));
             }
-            control.draft.as_mut()?.set_absolute(UiValue::Bool(checked));
-            let submitted = self.submit(tree, store, id);
+            let proposal =
+                EditProposal::absolute(UiValue::Bool(checked), EditPhase::Commit, reason);
+            let submitted = self
+                .preview_edit(tree, id, proposal)
+                .and_then(|_| self.submit(tree, store, id));
             if submitted.is_none() {
                 self.finish_menu_write(tree, key, false);
             }
@@ -1345,11 +1355,6 @@ impl BaseRuntime {
                 continue;
             }
             let value = UiValue::Bool(selected == Some(member));
-            if let Some(PortDelta::ValueChanged { previous, .. }) =
-                winner_delta.as_ref().filter(|_| member == id)
-            {
-                self.controls[id].accepted = previous.clone();
-            }
             if previous == Some(member) && selected != Some(member) {
                 let writes = self.in_flight_writes.iter().filter_map(|write| {
                     (write.key.control == member && write.expected == UiValue::Bool(true))
@@ -1363,21 +1368,16 @@ impl BaseRuntime {
                     }
                 }
             }
-            let control = &self.controls[member];
-            if value == UiValue::Bool(false) && !control.port.is_secret(store) {
-                match control
-                    .port
-                    .write_route(store, self.transactional_row_source)
-                {
-                    Some(crate::port::WriteRoute::LocalPath(path)) => {
-                        let _ = store.commit_local_value(path, value.clone());
-                    }
-                    Some(crate::port::WriteRoute::HostPath(path)) => {
-                        let _ = store.set(path, value.clone());
-                    }
-                    _ => {}
-                }
+            if selected != Some(member) {
+                // Capture the checked baseline before normalizing the group's published value.
+                self.clear_menu_radio_binding(tree, store, member);
             }
+            if let Some(PortDelta::ValueChanged { previous, .. }) =
+                winner_delta.as_ref().filter(|_| member == id)
+            {
+                self.controls[id].accepted = previous.clone();
+            }
+            let control = &self.controls[member];
             if control.accepted != value {
                 self.publish_value(member, value, control.revision(), control.change_source());
                 if let Some(projector) = &self.projector {
@@ -1390,6 +1390,51 @@ impl BaseRuntime {
             && let Some(delta) = winner_delta
         {
             self.delta.ports.push(delta);
+        }
+    }
+
+    fn clear_menu_radio_binding(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+    ) {
+        let control = &self.controls[id];
+        let target = control.root;
+        let Some(occupant) = tree.occupant_id(target) else {
+            return;
+        };
+        let authority = self.resolve_writer_authority(tree, store, occupant);
+        match authority {
+            WriterAuthority::MountedLocalPath(path) => {
+                let _ = store.commit_local_value(path, UiValue::Bool(false));
+            }
+            WriterAuthority::HostPath(_) | WriterAuthority::ProjectedHostPath { .. }
+                if control.accepted == UiValue::Bool(true) && control.edit_key().is_none() =>
+            {
+                let origin = EditOrigin {
+                    target,
+                    surface: tree.interaction_root(target),
+                    seat: SeatId::PRIMARY,
+                    source: ChangeSource::Programmatic,
+                };
+                let reason = ChangeReason::Programmatic;
+                if self.begin_edit(tree, id, origin, reason).is_some()
+                    && let Some(draft) = self.controls[id].draft.as_mut()
+                {
+                    draft.writer = Some(authority);
+                    let proposal =
+                        EditProposal::absolute(UiValue::Bool(false), EditPhase::Commit, reason);
+                    if self
+                        .preview_edit(tree, id, proposal)
+                        .and_then(|_| self.submit(tree, store, id))
+                        .is_none()
+                    {
+                        self.cancel(tree, id, false);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4575,4 +4620,227 @@ struct MenuTarget {
     hover: Option<MenuHover>,
     focus: MenuInitialFocus,
     point: Option<[f32; 2]>,
+}
+
+#[cfg(test)]
+mod tests {
+    use fret_core::{
+        EditMode, UiAction,
+        layout::{LayoutPass, ViewportMetrics},
+    };
+    use fret_data::{parse_blueprint, patch::MountOptions};
+
+    use super::*;
+    use crate::{CONTROL_TAGS, WriteOutcome};
+
+    #[test]
+    fn radio_loser_settles_through_its_writer_authority() {
+        let module = parse_blueprint(
+            r#"
+            @fret(1)
+            struct Row { id: Int; checked: Bool }
+            extern host_checked: Bool = "host_checked"
+            extern next_checked: Bool = "next_checked"
+            extern initial_rows: List<Row> = "initial_rows"
+            template Main {
+                state rows: List<Row> = initial_rows
+                menu {
+                    box @part(trigger) { key: "trigger"; width: 100px; height: 32px }
+                    col @part(content) {
+                        menu_item_radio &host @part(entry) {
+                            key: "host"; value <=> host_checked; height: 24px
+                        }
+                        for row in (rows) key (row.id) {
+                            menu_item_radio &projected @part(entry) {
+                                key: "projected"; value <=> row.checked; height: 24px
+                            }
+                        }
+                        menu_item_radio &local @part(entry) { key: "local"; height: 24px }
+                        menu_item_radio &next @part(entry) {
+                            key: "next"; value <=> next_checked; height: 24px
+                        }
+                    }
+                }
+            }
+            "#,
+        )
+        .unwrap()
+        .compile(CONTROL_TAGS)
+        .unwrap();
+        let row_model = |checked| {
+            let row = UiValue::Object(Arc::new(
+                [
+                    ("id".into(), UiValue::I64(1)),
+                    ("checked".into(), UiValue::Bool(checked)),
+                ]
+                .into_iter()
+                .collect(),
+            ));
+            UiValue::List([row].into())
+        };
+
+        for (loser_name, winner_name, transactional) in [
+            ("host", "local", false),
+            ("host", "next", false),
+            ("projected", "local", true),
+            ("projected", "local", false),
+        ] {
+            let projected = loser_name == "projected";
+            let mut tree = UiTree::new();
+            let mut store = DataStore::new();
+            let host = store.path("host_checked");
+            let next = store.path("next_checked");
+            let seed = store.path("initial_rows");
+            assert!(store.set(host, UiValue::Bool(!projected)));
+            assert!(store.set(next, UiValue::Bool(false)));
+            assert!(store.set(seed, row_model(projected)));
+            let mut mount = module
+                .mount(
+                    &mut tree,
+                    &mut store,
+                    "Main",
+                    MountOptions {
+                        track_changes: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let surface = mount.root();
+            let rows = mount.local_path(mount.root_instance(), "rows").unwrap();
+            let mut base = BaseRuntime::default();
+            if transactional {
+                base.set_transactional_row_source(rows);
+            }
+            base.attach(&mut tree, &mut store, &mount).unwrap();
+            let [trigger, loser, winner] = ["trigger", loser_name, winner_name]
+                .map(|name| tree.find_by_key(surface, name).unwrap());
+            let loser_id = base.control(loser).unwrap();
+            let winner_id = base.control(winner).unwrap();
+            let occupant = tree.occupant_id(loser).unwrap();
+            let path = mount.write_binding(loser, "value").unwrap().path;
+            let backing = if projected { rows } else { host };
+            let original = store.get(backing).unwrap().clone();
+            assert_eq!(store.get(path), Some(&UiValue::Bool(true)));
+            assert_eq!(
+                base.state(loser_id).unwrap().accepted_value(),
+                &UiValue::Bool(true)
+            );
+
+            for target in [trigger, winner] {
+                tree.layout(LayoutPass::new(ViewportMetrics::new([200.0, 160.0])));
+                base.sync_layout(&mut tree);
+                base.take_delta();
+                let key = base
+                    .handle(
+                        &mut tree,
+                        &mut store,
+                        surface,
+                        ControlInput {
+                            target,
+                            seat: SeatId::PRIMARY,
+                            source: ChangeSource::Keyboard,
+                            event: ControlEvent::Activate,
+                        },
+                    )
+                    .unwrap();
+                if target == winner && winner_name == "next" {
+                    let actions = store.drain_actions(&mut tree);
+                    assert!(
+                        matches!(actions.as_slice(), [_, commit @ UiAction::SetPath {
+                        path, phase: EditPhase::Commit, mode: EditMode::Absolute(UiValue::Bool(true)), ..
+                    }] if *path == next && base.edit_key_for_action(commit) == Some(key))
+                    );
+                    assert!(store.set(next, UiValue::Bool(true)));
+                    let revision = store.revision(next).unwrap();
+                    assert!(base.acknowledge_write(
+                        &mut tree,
+                        &mut store,
+                        key,
+                        WriteOutcome::Accepted {
+                            canonical: UiValue::Bool(true),
+                            revision,
+                        },
+                    ));
+                }
+            }
+            assert!(matches!(base.take_delta().ports.as_slice(), [
+                PortDelta::ValueChanged { control: cleared, current: UiValue::Bool(false), .. },
+                PortDelta::ValueChanged { control: selected, current: UiValue::Bool(true), .. },
+            ] if (*cleared, *selected) == (loser_id, winner_id)));
+
+            if projected && !transactional {
+                assert_eq!(store.get(rows), Some(&row_model(false)));
+                assert_eq!(base.state(loser_id).unwrap().edit_key(), None);
+                assert!(store.drain_actions(&mut tree).is_empty());
+                continue;
+            }
+
+            let mut projected_actions = Vec::new();
+            let mut actions = store.drain_actions_intercepting(
+                &mut tree,
+                |_, _, _| false,
+                |tree, store, action| {
+                    if base.edit_key_for_action(action).is_some()
+                        && base.resolve_writer_authority(tree, store, occupant)
+                            == (WriterAuthority::ProjectedHostPath {
+                                local: path,
+                                host: rows,
+                            })
+                    {
+                        projected_actions.push(action.clone());
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+            actions.extend(projected_actions);
+            let [begin, commit] = actions.as_slice() else {
+                panic!("expected a radio Begin and Commit, got {actions:?}");
+            };
+            let key = base.edit_key_for_action(commit).unwrap();
+            assert_eq!(key.control, loser_id);
+            for (action, phase, checked) in [
+                (begin, EditPhase::Begin, true),
+                (commit, EditPhase::Commit, false),
+            ] {
+                assert!(matches!(action, UiAction::SetPath {
+                    source, path: action_path, phase: action_phase, mode: EditMode::Absolute(UiValue::Bool(value)), ..
+                } if (*source, *action_path, *action_phase, *value) == (loser, path, phase, checked)));
+                assert_eq!(base.edit_key_for_action(action), Some(key));
+                assert_eq!(
+                    base.proposal_for_action(&tree, action).unwrap().occupant,
+                    Some(occupant)
+                );
+            }
+
+            assert_eq!(store.get(backing), Some(&original));
+            assert_eq!(store.get(path), Some(&UiValue::Bool(true)));
+            let revision = store.revision(path).unwrap() + 1;
+            assert!(base.acknowledge_write(
+                &mut tree,
+                &mut store,
+                key,
+                WriteOutcome::Accepted {
+                    canonical: UiValue::Bool(false),
+                    revision,
+                },
+            ));
+            assert_eq!(base.state(loser_id).unwrap().edit_key(), None);
+            assert_eq!(base.state(loser_id).unwrap().revision(), revision);
+            assert_eq!(store.get(backing), Some(&original));
+
+            let accepted = if projected {
+                row_model(false)
+            } else {
+                UiValue::Bool(false)
+            };
+            assert!(store.set(backing, accepted));
+            base.flush(&mut tree, &mut store, &mut mount).unwrap();
+            assert_eq!(store.get(path), Some(&UiValue::Bool(false)));
+            assert!(!tree.pseudo_state(loser).contains(P::CHECKED));
+            assert!(tree.pseudo_state(winner).contains(P::CHECKED));
+            assert!(store.drain_actions(&mut tree).is_empty());
+        }
+    }
 }

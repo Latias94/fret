@@ -1,15 +1,18 @@
 use std::{
     fmt,
     iter::successors,
+    marker::PhantomData,
     ops::{Deref, Range},
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use fret_core::{
-    ChangeSource, FocusMode, InputEvent, KeyCode, NavDirection, NodeId, NodeKind, NodeStyle,
-    PointerFilter, PointerId, PseudoState, SeatId, TransactionId, UiAction, UiTree,
-    behaviors::{Interaction, LogicalFocusRow, RowKey as TextRowKey},
+    ChangeReason, ChangeSource, CollectionTopology, EditPhase, FocusMode, InputEvent,
+    ItemEligibility, KeyCode, NavDelegate, NavDirection, NodeId, NodeKind, NodeStyle, OccupantId,
+    PointerFilter, PointerId, PseudoState, SeatId, SeatSelectionCursor, SelectionCore,
+    SelectionDelta, TransactionId, UiAction, UiTree,
+    behaviors::{Interaction, LogicalFocusRow, RowKey as TextRowKey, SelectionMode},
     input::{
         ControlKeys, DragKindId, DragPayload, DragPreview, DropTarget, DropZone, DropZones,
         PointerButton,
@@ -28,12 +31,16 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{
-    BaseRuntime, ControlEvent, ControlInput, ControlState, RoutedInput, presenting_root, rtl,
-    within,
+    BaseRuntime, ControlState, RoutedInput,
+    collection::{
+        KeyOrder, ordered_selection, prepare_range_cursor, repair_selection_endpoints, row_keys,
+        same_selection, sync_selection_readback,
+    },
+    presenting_root, rtl, within,
 };
 use crate::{
-    ControlId, ControlKind, ControlPartSpec, ControlProjector, ControlSpec, EditKey,
-    PartCardinality as Count, PartId, PartOwner, PortKind, RowKey, Typeahead,
+    ControlId, ControlKind, ControlPartSpec, ControlProjector, ControlSpec, EditKey, EditOrigin,
+    EditProposal, PartCardinality as Count, PartId, PartOwner, PortKind, RowKey, Typeahead,
     controls::{Behavior, drag_number::scalar},
     fuzzy::{FuzzyMatch, fuzzy_match},
     projector::{Projection, activation},
@@ -352,6 +359,7 @@ struct Entry {
     parent: Option<usize>,
     children: Vec<usize>,
     depth: usize,
+    preorder: usize,
     matched: Option<FuzzyMatch>,
     kept: bool,
     visible: Option<Visible>,
@@ -364,7 +372,6 @@ struct Model {
     roots: Vec<usize>,
     preorder: Vec<usize>,
     visible: Vec<usize>,
-    enabled: Vec<usize>,
     query: SmolStr,
 }
 
@@ -396,6 +403,7 @@ impl Model {
                 parent: None,
                 children: Vec::new(),
                 depth: 0,
+                preorder: 0,
                 matched: None,
                 kept: true,
                 visible: None,
@@ -421,6 +429,7 @@ impl Model {
             entries[index].depth = entries[index]
                 .parent
                 .map_or(0, |parent| entries[parent].depth + 1);
+            entries[index].preorder = model.preorder.len();
             pending.extend(entries[index].children.iter().rev().copied());
             model.preorder.push(index);
         }
@@ -470,7 +479,6 @@ impl Model {
     fn rebuild(&mut self) {
         let filtering = !self.query.is_empty();
         self.visible.clear();
-        self.enabled.clear();
         for entry in &mut self.entries {
             entry.visible = None;
             entry.matched = filtering
@@ -499,9 +507,6 @@ impl Model {
                 end: visible + 1,
             });
             let entry = &self.entries[index];
-            if !entry.row.disabled {
-                self.enabled.push(visible);
-            }
             if filtering || entry.row.expanded {
                 push_siblings(&mut pending, &self.entries, &entry.children);
             }
@@ -559,53 +564,134 @@ impl Model {
         };
         !successors(parent, |&index| self.entries[index].parent).any(|index| index == from)
     }
+}
 
-    fn drag_keys(&self, key: &RowKey, accepted: &UiValue) -> SmallVec<[RowKey; 2]> {
-        let selected: FxHashSet<_> = selected_keys(accepted)
-            .filter(|key| self.get(key).is_some_and(|entry| !entry.row.disabled))
-            .collect();
-        if selected.len() < 2 || !selected.contains(key) {
-            return self
-                .get(key)
-                .filter(|entry| !entry.row.disabled)
-                .into_iter()
-                .map(|_| key.clone())
-                .collect();
+struct TreeTopology<'a> {
+    model: &'a Model,
+    mounted: Option<(&'a UiTree, &'a Rows)>,
+}
+
+impl TreeTopology<'_> {
+    fn keys_in(&self, range: Range<usize>) -> impl DoubleEndedIterator<Item = &RowKey> {
+        self.model.visible[range]
+            .iter()
+            .map(|&index| &self.model.entries[index].key)
+    }
+
+    fn focusable(&self, key: &RowKey) -> bool {
+        self.eligibility(key).is_focusable()
+    }
+
+    fn live_flags(&self, key: &RowKey) -> Option<SemanticsFlags> {
+        let (tree, rows) = self.mounted?;
+        Some(tree.semantic_flags(rows.bound_parts(tree, key)?.item))
+    }
+
+    fn live_model_row(&self, key: &RowKey) -> bool {
+        self.model.get(key).is_some_and(|entry| !entry.row.disabled)
+            && self
+                .live_flags(key)
+                .is_none_or(|flags| !flags.contains(SemanticsFlags::DISABLED))
+    }
+
+    fn focusable_ancestor(&self, entry: &Entry) -> Option<&Entry> {
+        successors(self.model.get(&entry.key), |entry| {
+            entry.parent.map(|index| &self.model.entries[index])
+        })
+        .find(|entry| self.focusable(&entry.key))
+    }
+
+    fn drag_keys(&self, key: &RowKey, selection: &SelectionCore<RowKey>) -> SmallVec<[RowKey; 2]> {
+        if !self.live_model_row(key) {
+            return SmallVec::new();
         }
-        self.preorder
+        if selection.len() < 2 || !selection.contains(key) {
+            return std::iter::once(key.clone()).collect();
+        }
+        let model = self.model;
+        let selected = |key: &RowKey| selection.contains(key) && self.live_model_row(key);
+        model
+            .preorder
             .iter()
             .filter_map(|&index| {
-                let entry = &self.entries[index];
-                (selected.contains(&entry.key)
-                    && !successors(entry.parent, |&index| self.entries[index].parent)
-                        .any(|parent| selected.contains(&self.entries[parent].key)))
+                let entry = &model.entries[index];
+                (selected(&entry.key)
+                    && !successors(entry.parent, |&index| model.entries[index].parent)
+                        .any(|parent| selected(&model.entries[parent].key)))
                 .then(|| entry.key.clone())
             })
             .collect()
     }
 }
 
-fn selected_keys(value: &UiValue) -> impl Iterator<Item = RowKey> + '_ {
-    value
-        .as_list()
-        .unwrap_or_else(|| std::slice::from_ref(value))
-        .iter()
-        .filter_map(RowKey::from_value)
+impl CollectionTopology<RowKey> for TreeTopology<'_> {
+    fn eligibility(&self, key: &RowKey) -> ItemEligibility {
+        let Some(entry) = self.model.get(key) else {
+            return ItemEligibility::empty();
+        };
+        let mut flags = ItemEligibility::EXISTS;
+        if entry.visible.is_some() {
+            let live = self.live_flags(key);
+            let visible = live.is_none_or(|flags| !flags.contains(SemanticsFlags::HIDDEN));
+            let enabled = visible
+                && !entry.row.disabled
+                && live.is_none_or(|flags| !flags.contains(SemanticsFlags::DISABLED));
+            flags.set(ItemEligibility::VISIBLE, visible);
+            flags.set(
+                ItemEligibility::FOCUSABLE | ItemEligibility::SELECTABLE,
+                enabled,
+            );
+        }
+        flags
+    }
+
+    fn presentation_order<'a>(&'a self) -> impl DoubleEndedIterator<Item = &'a RowKey>
+    where
+        RowKey: 'a,
+    {
+        self.keys_in(0..self.model.visible.len())
+    }
+
+    fn presentation_index(&self, key: &RowKey) -> Option<usize> {
+        Some(self.model.get(key)?.visible?.index)
+    }
+
+    fn range<'a>(&'a self, anchor: &RowKey, head: &RowKey) -> impl Iterator<Item = &'a RowKey>
+    where
+        RowKey: 'a,
+    {
+        let range = self
+            .presentation_index(anchor)
+            .zip(self.presentation_index(head))
+            .map_or(0..0, |(start, end)| start.min(end)..start.max(end) + 1);
+        self.keys_in(range)
+    }
 }
 
-fn is_selected(value: &UiValue, key: &RowKey) -> bool {
-    if let RowKey::String(key) = key {
-        return super::collection::selected_keys(value).any(|value| value == key.as_str());
+#[derive(Default)]
+struct TreeNavigation<'model>(PhantomData<&'model Model>);
+
+impl<'model> NavDelegate<RowKey> for TreeNavigation<'model> {
+    type Topology = TreeTopology<'model>;
+
+    fn navigate<'a>(
+        &self,
+        topology: &'a Self::Topology,
+        from: Option<&RowKey>,
+        direction: NavDirection,
+    ) -> Option<&'a RowKey> {
+        let index = from.and_then(|key| topology.presentation_index(key));
+        let len = topology.model.visible.len();
+        match direction {
+            NavDirection::Up => topology
+                .keys_in(0..index.unwrap_or(len))
+                .rfind(|key| topology.focusable(key)),
+            NavDirection::Down => topology
+                .keys_in(index.map_or(0, |index| index + 1)..len)
+                .find(|key| topology.focusable(key)),
+            _ => None,
+        }
     }
-    value
-        .as_list()
-        .unwrap_or_else(|| std::slice::from_ref(value))
-        .iter()
-        .any(|value| match (value, key) {
-            (UiValue::I64(value), RowKey::Int(key)) => value == key,
-            (UiValue::U64(value), RowKey::Uint(key)) => value == key,
-            _ => false,
-        })
 }
 
 fn tree_drop_value(keys: &[RowKey], target: &RowKey, zone: DropZone) -> UiValue {
@@ -722,7 +808,7 @@ struct Rows {
     live: FxHashMap<RowKey, RowParts>,
     by_node: FxHashMap<NodeId, RowKey>,
     draggable: FxHashMap<NodeId, SlotToken>,
-    drag: Option<RowDrag>,
+    drags: Vec<RowDrag>,
     window: Vec<usize>,
     last_viewport: Option<(f64, f64, f64)>,
     failed_window: Option<FailedWindow>,
@@ -777,34 +863,69 @@ struct Rename {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DropHover {
-    source: SlotToken,
     target: SlotToken,
     node: NodeId,
     zone: DropZone,
 }
 
+impl DropHover {
+    fn expand_key<'a>(
+        self,
+        model: &Model,
+        by_node: &'a FxHashMap<NodeId, RowKey>,
+    ) -> Option<&'a RowKey> {
+        if self.zone != DropZone::Inside || !model.query.is_empty() {
+            return None;
+        }
+        let key = by_node.get(&self.node)?;
+        let entry = model.get(key)?;
+        (!entry.row.expanded && !entry.children.is_empty()).then_some(key)
+    }
+}
+
 #[derive(Debug)]
 struct RowDrag {
+    surface: NodeId,
     pointer: PointerId,
-    source: NodeId,
+    source: OccupantId,
     token: SlotToken,
     keys: SmallVec<[RowKey; 2]>,
     payload: DragPayload,
+    hover: Option<DropHover>,
+    dwell: Duration,
 }
 
 impl RowDrag {
     fn is_current(&self, tree: &UiTree, pool: &VirtualRowPool<RowKey>) -> bool {
-        pool.accepts_slot_token(self.token)
-            && (tree.drag_source_active(self.source)
+        self.source.is_live_in(tree)
+            && pool.accepts_slot_token(self.token)
+            && (tree.drag_source_active(self.source.node)
                 || tree
                     .pointer_capture(self.pointer)
-                    .is_some_and(|capture| within(tree, capture.target, self.source)))
+                    .is_some_and(|capture| within(tree, capture.target, self.source.node)))
     }
 
     fn allows(&self, model: &Model, target: &RowKey, zone: DropZone) -> bool {
         self.keys
             .iter()
             .all(|from| model.can_drop(from, target, zone))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TreeDragSample<'a> {
+    surface: NodeId,
+    event: &'a InputEvent,
+    target: Option<NodeId>,
+}
+
+impl TreeDragSample<'_> {
+    fn matches(self, drag: &RowDrag) -> bool {
+        self.surface == drag.surface
+            && self
+                .event
+                .pointer_id()
+                .is_none_or(|pointer| pointer == drag.pointer)
     }
 }
 
@@ -838,13 +959,14 @@ pub struct TreeView {
     drag_kind: Option<DragKindId>,
     active: FxHashMap<SeatId, RowKey>,
     focus_requests: VirtualFocus<RowKey>,
-    selection_anchor: FxHashMap<SeatId, RowKey>,
+    selection: SelectionCore<RowKey>,
+    selection_delta: SelectionDelta<RowKey>,
+    selection_stamp: Option<UiValue>,
+    pending_cursor: Option<(EditKey, SeatSelectionCursor<RowKey>)>,
     multiple: bool,
     activate_on_click: bool,
     typeahead: Typeahead,
     rename: Option<Rename>,
-    hover: Option<DropHover>,
-    dwell: Duration,
 }
 
 impl TreeView {
@@ -864,18 +986,29 @@ impl TreeView {
             drag_kind: None,
             active: FxHashMap::default(),
             focus_requests: VirtualFocus::default(),
-            selection_anchor: FxHashMap::default(),
+            selection: SelectionCore::default(),
+            selection_delta: SelectionDelta::default(),
+            selection_stamp: None,
+            pending_cursor: None,
             multiple: false,
             activate_on_click: false,
             typeahead: Typeahead::default(),
             rename: None,
-            hover: None,
-            dwell: Duration::ZERO,
         }
     }
 
     pub(crate) fn configure(&mut self, prop: impl Fn(&str) -> UiValue) {
         self.multiple = prop("selection-mode").as_str() == Some("multiple");
+        let mode = if self.multiple {
+            SelectionMode::Multiple
+        } else {
+            SelectionMode::Single
+        };
+        if self.selection.mode() != mode {
+            self.selection = SelectionCore::new(mode);
+            self.selection_stamp = None;
+            self.pending_cursor = None;
+        }
         self.activate_on_click = prop("activate-on-click") == UiValue::Bool(true);
         let height = scalar(&prop("row-height"))
             .map(|value| value as f32)
@@ -926,45 +1059,65 @@ impl TreeView {
         }
     }
 
+    fn topology<'a>(&'a self, tree: &'a UiTree) -> TreeTopology<'a> {
+        TreeTopology {
+            model: &self.model,
+            mounted: self.rows.as_ref().map(|rows| (tree, rows)),
+        }
+    }
+
+    fn sync_selection(&mut self, accepted: &UiValue) {
+        if self
+            .selection_stamp
+            .as_ref()
+            .is_none_or(|old| !same_selection(old, accepted))
+        {
+            sync_selection_readback(
+                &mut self.selection,
+                &mut self.selection_delta,
+                row_keys(accepted),
+            );
+            self.selection_stamp = Some(accepted.clone());
+        }
+    }
+
+    pub(super) fn selection_accepted(&mut self, key: EditKey) {
+        if let Some((_, cursor)) = self.pending_cursor.take_if(|(pending, _)| *pending == key) {
+            self.selection.set_cursor(key.seat, cursor);
+        }
+    }
+
     fn select_value(
         &mut self,
+        tree: &UiTree,
         accepted: &UiValue,
-        key: RowKey,
+        key: &RowKey,
         seat: SeatId,
-        extend: bool,
-        toggle: bool,
-    ) -> UiValue {
-        if !self.multiple {
-            return key.to_value();
-        }
-        let mut selection = FxHashSet::default();
-        let visible_index = |key| self.model.focus_index(key);
-        if let Some((index, end)) = self
-            .selection_anchor
-            .get(&seat)
-            .filter(|_| extend)
-            .and_then(|anchor| Some((visible_index(anchor)?, visible_index(&key)?)))
-        {
-            let range = self.model.visible[index.min(end)..=index.max(end)]
-                .iter()
-                .map(|&index| &self.model.entries[index])
-                .filter(|entry| !entry.row.disabled)
-                .map(|entry| entry.key.clone());
-            selection.extend(range);
-        } else {
-            self.selection_anchor.insert(seat, key.clone());
-            if toggle {
-                selection.extend(
-                    selected_keys(accepted).filter(|old| self.model.indices.contains_key(old)),
-                );
+        (modifiers, fallback_anchor): (fret_core::Modifiers, Option<RowKey>),
+    ) -> Option<(UiValue, SeatSelectionCursor<RowKey>)> {
+        let mut selection = std::mem::take(&mut self.selection);
+        let mut delta = std::mem::take(&mut self.selection_delta);
+        let topology = self.topology(tree);
+        let previous = selection.cursor(seat).cloned().unwrap_or_default();
+        let proposal = topology.eligibility(key).is_selectable().then(|| {
+            if modifiers.shift && self.multiple {
+                prepare_range_cursor(&mut selection, seat, &topology, fallback_anchor);
             }
-            if !toggle || !selection.remove(&key) {
-                selection.insert(key);
-            }
-        }
-        let mut keys: Vec<_> = selection.iter().collect();
-        keys.sort_unstable_by_key(|key| self.model.indices[*key]);
-        UiValue::List(keys.into_iter().map(RowKey::to_value).collect())
+            selection.select_with_modifiers(seat, key, modifiers, &topology, &mut delta);
+            let cursor = selection.cursor(seat).cloned().unwrap_or_default();
+            let value = if self.multiple {
+                ordered_selection(&selection, |key| Some(self.model.get(key)?.preorder))
+            } else {
+                key.to_value()
+            };
+            (value, cursor)
+        });
+        selection.set_cursor(seat, previous);
+        self.selection = selection;
+        self.selection_delta = delta;
+        self.selection_stamp = None;
+        self.sync_selection(accepted);
+        proposal
     }
 
     pub fn visible_keys(&self) -> impl ExactSizeIterator<Item = &TextRowKey> + '_ {
@@ -1242,29 +1395,45 @@ impl TreeView {
         Ok(scroll)
     }
 
-    fn apply_model_position(&mut self, order: &[RowKey], scroll: Option<f64>) {
+    fn apply_model_position(&mut self, tree: &UiTree, order: &[RowKey], scroll: Option<f64>) {
         self.variable_axis.take();
         let model = &self.model;
-        for positions in [&mut self.selection_anchor, &mut self.active] {
-            positions.retain(|_, key| {
-                let next = model
-                    .visible_ancestor(key)
-                    .map(|entry| &entry.key)
-                    .or_else(|| {
-                        let index = order.iter().position(|old| old == key)?;
-                        model
-                            .nearest_index(order, index, true)
-                            .and_then(|index| model.key(index))
-                            .or_else(|| model.enabled.first().and_then(|&index| model.key(index)))
-                    });
-                if let Some(next) = next {
-                    key.clone_from(next);
-                    true
-                } else {
-                    false
-                }
-            });
+        let topology = TreeTopology {
+            model,
+            mounted: self.rows.as_ref().map(|rows| (tree, rows)),
+        };
+        if self.multiple {
+            repair_selection_endpoints(
+                &mut self.selection,
+                &mut self.pending_cursor,
+                &mut self.selection_delta,
+                &KeyOrder::new(order),
+                &topology,
+            );
+            self.selection_stamp = None;
         }
+        self.active.retain(|_, key| {
+            let next = model
+                .visible_ancestor(key)
+                .map(|entry| &entry.key)
+                .or_else(|| {
+                    let index = order.iter().position(|old| old == key)?;
+                    model
+                        .nearest_index(order, index, true)
+                        .and_then(|index| model.key(index))
+                        .or_else(|| {
+                            topology
+                                .presentation_order()
+                                .find(|key| topology.focusable(key))
+                        })
+                });
+            if let Some(next) = next {
+                key.clone_from(next);
+                true
+            } else {
+                false
+            }
+        });
         self.focus_requests
             .retain(|request| model.focus_index(&request.key).is_some());
         if let Some(rows) = &mut self.rows {
@@ -1300,7 +1469,7 @@ impl TreeView {
         self.model.rebuild();
         match self.check_model_position(tree, &self.model, &order, reading.as_ref()) {
             Ok(scroll) => {
-                self.apply_model_position(&order, scroll);
+                self.apply_model_position(tree, &order, scroll);
                 Ok(changed
                     .into_iter()
                     .map(|index| self.model.entries[index].key.clone())
@@ -1337,13 +1506,14 @@ impl TreeView {
     }
 
     fn default_active_entry(&self, value: &UiValue) -> Option<&Entry> {
-        selected_keys(value)
+        row_keys(value)
             .find_map(|key| self.model.visible_ancestor(&key))
             .or_else(|| {
                 self.model
-                    .enabled
-                    .first()
-                    .map(|&index| &self.model.entries[self.model.visible[index]])
+                    .visible
+                    .iter()
+                    .map(|&index| &self.model.entries[index])
+                    .find(|entry| !entry.row.disabled)
             })
     }
 
@@ -1374,17 +1544,6 @@ impl TreeView {
                 Interaction::Edit,
             )
             && self.rename_binding_is_live(tree, rename)
-    }
-
-    fn hover_expand_key(&self) -> Option<&RowKey> {
-        let hover = self.hover.filter(|hover| hover.zone == DropZone::Inside)?;
-        let key = self.row_typed_key(hover.node)?;
-        let entry = self.model.get(key)?;
-        (self.model.query.is_empty()
-            && self.slot_token_by_key(key) == Some(hover.target)
-            && !entry.row.expanded
-            && !entry.children.is_empty())
-        .then_some(key)
     }
 
     pub(crate) fn project(
@@ -1428,9 +1587,10 @@ impl TreeView {
             };
             let entry = &self.model.entries[self.model.visible[info.index]];
             let branch = !entry.children.is_empty();
-            let expandable = branch && self.model.query.is_empty() && !info.row.disabled;
+            let eligible = self.topology(tree).focusable(key);
+            let expandable = branch && self.model.query.is_empty() && eligible;
             let mut pseudo = PseudoState::empty();
-            pseudo.set(PseudoState::SELECTED, is_selected(&control.accepted, key));
+            pseudo.set(PseudoState::SELECTED, self.selection.contains(key));
             pseudo.set(PseudoState::OPEN, info.expanded);
             pseudo.set(PseudoState::DISABLED, info.row.disabled);
             let state = if info.expanded {
@@ -1450,7 +1610,12 @@ impl TreeView {
             if editing == Some(key) {
                 row.attr("data-editing", "true");
             }
-            if let Some(hover) = self.hover.filter(|hover| hover.node == parts.item) {
+            if let Some(hover) = rows
+                .drags
+                .iter()
+                .filter_map(|drag| drag.hover)
+                .find(|hover| hover.node == parts.item)
+            {
                 row.attr(
                     "data-drop-zone",
                     match hover.zone {
@@ -1464,10 +1629,9 @@ impl TreeView {
             row.semantics.position_in_set = Some(info.position_in_set);
             row.semantics.size_of_set = Some(info.size_of_set);
             row.semantics.label = Some(info.row.label.clone());
-            row.semantics.actions.set(
-                SemanticsActions::ACTIVATE,
-                control.writable() && !info.row.disabled,
-            );
+            row.semantics
+                .actions
+                .set(SemanticsActions::ACTIVATE, control.writable() && eligible);
             row.semantics
                 .actions
                 .set(SemanticsActions::EXPAND, expandable && !info.expanded);
@@ -1534,7 +1698,7 @@ impl Rows {
             live: FxHashMap::default(),
             by_node: FxHashMap::default(),
             draggable: FxHashMap::default(),
-            drag: None,
+            drags: Vec::new(),
             window: Vec::new(),
             last_viewport: None,
             failed_window: None,
@@ -1859,16 +2023,137 @@ impl Rows {
         let Some(kind) = self.drag_kind else {
             return;
         };
-        let from = self
-            .drag
-            .as_ref()
-            .filter(|drag| self.pool.accepts_slot_token(drag.token));
         let mut target = DropTarget::new(kind);
         target.zones = DropZones::VerticalInset;
         for (key, parts) in &self.live {
-            let allowed = from.is_some_and(|drag| drag.allows(model, key, DropZone::Inside));
+            let allowed = self.drags.iter().any(|drag| {
+                self.pool.accepts_slot_token(drag.token)
+                    && drag.allows(model, key, DropZone::Inside)
+            });
             tree.set_drop_target(parts.item, allowed.then(|| target.clone()));
         }
+    }
+
+    fn drag_for_payload(
+        &self,
+        tree: &UiTree,
+        node: NodeId,
+        payload: &DragPayload,
+    ) -> Option<&RowDrag> {
+        let source = tree.occupant_id(node)?;
+        self.drags.iter().find(|drag| {
+            drag.source == source
+                && drag.payload.kind == payload.kind
+                && drag.payload.text == payload.text
+                && drag.payload.handles == payload.handles
+        })
+    }
+
+    fn hover_is_current(
+        &self,
+        tree: &UiTree,
+        model: &Model,
+        drag: &RowDrag,
+        hover: DropHover,
+    ) -> bool {
+        tree.pseudo_state(hover.node)
+            .contains(PseudoState::DRAG_OVER)
+            && !tree
+                .semantic_flags(hover.node)
+                .intersects(SemanticsFlags::HIDDEN | SemanticsFlags::DISABLED)
+            && self.by_node.get(&hover.node).is_some_and(|key| {
+                self.pool.slot_token(key) == Some(hover.target)
+                    && drag.allows(model, key, hover.zone)
+            })
+    }
+
+    fn drop_hover(
+        &self,
+        tree: &UiTree,
+        model: &Model,
+        drag: &RowDrag,
+        node: NodeId,
+        point: [f32; 2],
+    ) -> Option<DropHover> {
+        if !tree.drag_source_active(drag.source.node)
+            || tree.pointer_capture(drag.pointer).is_some()
+        {
+            return None;
+        }
+        let key = self.by_node.get(&node)?;
+        let target = self.pool.slot_token(key)?;
+        let bounds = tree.bounds(node)?;
+        let [_, y] = tree.layout_point(node, point)?;
+        let fraction = (y - bounds.y) / bounds.height;
+        let zone = if fraction < 0.25 {
+            DropZone::Before
+        } else if fraction >= 0.75 {
+            DropZone::After
+        } else {
+            DropZone::Inside
+        };
+        let hover = DropHover { target, node, zone };
+        self.hover_is_current(tree, model, drag, hover)
+            .then_some(hover)
+    }
+
+    fn update_drags(
+        &mut self,
+        tree: &mut UiTree,
+        model: &Model,
+        sample: Option<TreeDragSample<'_>>,
+    ) -> bool {
+        let count = self.drags.len();
+        let mut changed = false;
+        for index in (0..count).rev() {
+            let drag = &self.drags[index];
+            let sample = sample.filter(|sample| sample.matches(drag));
+            if !drag.is_current(tree, &self.pool)
+                || sample.is_some_and(|sample| {
+                    matches!(
+                        sample.event,
+                        InputEvent::PointerUp {
+                            button: PointerButton::Primary,
+                            ..
+                        } | InputEvent::PointerCancel { .. }
+                    )
+                })
+            {
+                let drag = self.drags.remove(index);
+                changed |= drag.hover.is_some();
+                let source = drag.source.node;
+                if drag.payload.handles.len() > 1
+                    && self.draggable.get(&source) == Some(&drag.token)
+                    && !tree.drag_source_active(source)
+                    && !self.drags.iter().any(|other| other.source == drag.source)
+                {
+                    let mut payload =
+                        DragPayload::new(drag.payload.kind, tree.semantics_id(source));
+                    payload.text = drag.payload.text;
+                    tree.set_drag_source(source, Some(payload));
+                }
+                continue;
+            }
+            let candidate = match sample.map(|sample| (sample.event, sample.target)) {
+                Some((InputEvent::PointerMove { point, .. }, target)) => {
+                    target.and_then(|node| self.drop_hover(tree, model, drag, node, *point))
+                }
+                Some((InputEvent::PointerLeave { .. }, _)) => None,
+                _ => drag
+                    .hover
+                    .filter(|&hover| self.hover_is_current(tree, model, drag, hover)),
+            };
+            let drag = &mut self.drags[index];
+            if drag.hover != candidate {
+                drag.hover = candidate;
+                drag.dwell = Duration::ZERO;
+                changed = true;
+            }
+        }
+        if count != self.drags.len() {
+            self.register_drop_targets(tree, model);
+        }
+        changed
     }
 
     fn unmount(mut self, tree: &mut UiTree, store: &mut DataStore) {
@@ -2089,7 +2374,7 @@ impl BaseRuntime {
         view.model = model;
         view.row_heights
             .retain(|key, _| view.model.get(key).is_some());
-        view.apply_model_position(&order, scroll);
+        view.apply_model_position(tree, &order, scroll);
         self.refresh_tree_view(tree, store, id)
     }
 
@@ -2122,7 +2407,7 @@ impl BaseRuntime {
             view.row_heights.remove(&key)
         };
         match view.check_model_position(tree, &view.model, &order, reading.as_ref()) {
-            Ok(scroll) => view.apply_model_position(&order, scroll),
+            Ok(scroll) => view.apply_model_position(tree, &order, scroll),
             Err(error) => {
                 if let Some(previous) = previous {
                     view.row_heights.insert(key, previous);
@@ -2154,7 +2439,7 @@ impl BaseRuntime {
             let previous = std::mem::replace(&mut view.model.query, query.into());
             view.model.rebuild();
             match view.check_model_position(tree, &view.model, &order, reading.as_ref()) {
-                Ok(scroll) => view.apply_model_position(&order, scroll),
+                Ok(scroll) => view.apply_model_position(tree, &order, scroll),
                 Err(error) => {
                     view.model.query = previous;
                     view.model.rebuild();
@@ -2234,9 +2519,14 @@ impl BaseRuntime {
         let Behavior::TreeView(view) = &mut control.behavior else {
             return false;
         };
-        let (Some(index), Ok(axis), Some(rows)) =
-            (view.model.focus_index(key), view.axis(), &view.rows)
-        else {
+        let topology = view.topology(tree);
+        let (Some(index), Ok(axis), Some(rows)) = (
+            topology
+                .presentation_index(key)
+                .filter(|_| topology.focusable(key)),
+            view.axis(),
+            &view.rows,
+        ) else {
             return false;
         };
         if view.rename.is_some() {
@@ -2397,7 +2687,7 @@ impl BaseRuntime {
                     tree.set_drag_source(node, None);
                     tree.set_drop_target(node, None);
                 }
-                rows.drag = None;
+                rows.drags.clear();
                 rows.drag_kind = drag_kind;
             }
             if let Err(error) = rows.sync(
@@ -2417,7 +2707,7 @@ impl BaseRuntime {
                         pinned: rows.pinned_indices(tree, &view.model, view.rename.as_ref()),
                         focus_sequence: focus.map(|request| request.sequence),
                     });
-                    if self.update_tree_hover(tree, id) {
+                    if self.update_tree_hover(tree, id, None) {
                         self.project(tree, id);
                     }
                 } else {
@@ -2468,7 +2758,7 @@ impl BaseRuntime {
                 }
             });
         }
-        self.update_tree_hover(tree, id);
+        self.update_tree_hover(tree, id, None);
         self.project(tree, id);
         if let Some(rows) = self.tree_view_mut(id).and_then(|view| view.rows.as_mut()) {
             rows.pool.flush(tree, store)?;
@@ -2496,12 +2786,12 @@ impl BaseRuntime {
                 .as_ref()
                 .is_some_and(|pending| pending.should_retry(tree, view.row_height))
                 || view.rows.as_ref().is_some_and(|rows| {
-                    if rows
-                        .drag
-                        .as_ref()
-                        .is_some_and(|drag| !drag.is_current(tree, &rows.pool))
-                        || (view.hover.is_some() && tree.drag_session().is_none())
-                    {
+                    if rows.drags.iter().any(|drag| {
+                        !drag.is_current(tree, &rows.pool)
+                            || drag.hover.is_some_and(|hover| {
+                                !rows.hover_is_current(tree, &view.model, drag, hover)
+                            })
+                    }) {
                         return true;
                     }
                     if let Some(failed) = &rows.failed_window {
@@ -2538,10 +2828,11 @@ impl BaseRuntime {
     }
 
     pub(super) fn sync_tree_view(&mut self, tree: &mut UiTree, id: ControlId) {
-        let Some(view) = self.tree_view(id) else {
+        let control = &mut self.controls[id];
+        let Behavior::TreeView(view) = &mut control.behavior else {
             return;
         };
-        let control = &self.controls[id];
+        view.sync_selection(&control.value_state.accepted);
         let mut keys = NAV_KEYS;
         keys.set(
             ControlKeys::DELETE,
@@ -2626,8 +2917,6 @@ impl BaseRuntime {
             view.pending_skin = None;
             view.focus_requests.clear();
             view.typeahead.clear();
-            view.hover = None;
-            view.dwell = Duration::ZERO;
             if let Some(rows) = view.rows.take() {
                 for node in rows.by_node.keys() {
                     self.owners.remove(node);
@@ -2680,7 +2969,7 @@ impl BaseRuntime {
         };
         let info = view
             .row_info_by_key(&key)
-            .filter(|info| !info.row.disabled)?;
+            .filter(|_| view.topology(tree).eligibility(&key).is_selectable())?;
         let root = control.root;
         match self.part_owner(target).map(|owner| owner.part) {
             Some(TRIGGER) => self.expand_tree_from_input(
@@ -2710,24 +2999,22 @@ impl BaseRuntime {
                     view.cancel_focus_request(seat);
                     view.active.insert(seat, key.clone());
                 }
-                let value = view.select_value(
-                    &control.value_state.accepted,
-                    key.clone(),
-                    seat,
-                    modifiers.shift,
-                    modifiers.ctrl || modifiers.meta,
-                );
-                let selection = self.handle(
+                let proposal = view.select_value(
                     tree,
-                    store,
-                    surface,
-                    ControlInput {
-                        target: root,
-                        source,
-                        seat,
-                        event: ControlEvent::Commit(value),
-                    },
+                    &control.value_state.accepted,
+                    &key,
+                    seat,
+                    (modifiers, None),
                 );
+                let origin = EditOrigin {
+                    target: root,
+                    surface,
+                    seat,
+                    source,
+                };
+                let selection = proposal.and_then(|(value, cursor)| {
+                    self.submit_tree_selection(tree, store, id, origin, value, Some(cursor))
+                });
                 let activation = (activate && !range_reveal_pending)
                     .then(|| {
                         self.emit_control_action(
@@ -2747,6 +3034,38 @@ impl BaseRuntime {
                 selection.or(activation)
             }
         }
+    }
+
+    fn submit_tree_selection(
+        &mut self,
+        tree: &mut UiTree,
+        store: &mut DataStore,
+        id: ControlId,
+        origin: EditOrigin,
+        value: UiValue,
+        cursor: Option<SeatSelectionCursor<RowKey>>,
+    ) -> Option<EditKey> {
+        let control = self.state(id)?;
+        if !control.writable()
+            || control.port.is_secret(store)
+            || !tree.can_interact_for_seat(
+                origin.surface,
+                origin.seat,
+                origin.target,
+                Interaction::Edit,
+            )
+        {
+            return None;
+        }
+        let reason = ChangeReason::Programmatic;
+        let key = self.begin_edit(tree, id, origin, reason)?;
+        self.tree_view_mut(id)?.pending_cursor = cursor.map(|cursor| (key, cursor));
+        self.preview_edit(
+            tree,
+            id,
+            EditProposal::absolute(value, EditPhase::Commit, reason),
+        )?;
+        self.submit(tree, store, id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2915,9 +3234,7 @@ impl BaseRuntime {
             if let Some((id, node)) = input.target.and_then(|node| self.target(input.tree, node))
                 && let Some(view) = self.tree_view(id)
                 && let Some(key) = view.row_typed_key(node).cloned()
-                && view
-                    .row_info_by_key(&key)
-                    .is_some_and(|info| !info.row.disabled)
+                && view.topology(input.tree).eligibility(&key).is_selectable()
             {
                 let root = self.controls[id].root;
                 let _ = input.tree.set_focus_for_seat(input.surface, seat, root);
@@ -2925,7 +3242,7 @@ impl BaseRuntime {
                     view.cancel_focus_request(seat);
                     view.active.insert(seat, key);
                 }
-                self.arm_tree_drag(input.tree, id, node, pointer);
+                self.arm_tree_drag(input.tree, id, node, input.surface, pointer);
                 self.project(input.tree, id);
             }
             return false;
@@ -2999,19 +3316,18 @@ impl BaseRuntime {
         if key == KeyCode::Delete {
             let control = &self.controls[id];
             let view = self.tree_view(id).expect("tree control");
-            let mut selected = selected_keys(&control.accepted).peekable();
+            let topology = view.topology(input.tree);
+            let mut selected = row_keys(&control.accepted).peekable();
             let had_selection = selected.peek().is_some();
             let mut seen = FxHashSet::default();
             let mut keys: Vec<_> = selected
-                .filter(|key| {
-                    view.model.get(key).is_some_and(|entry| !entry.row.disabled)
-                        && seen.insert(key.clone())
-                })
+                .filter(|key| topology.live_model_row(key) && seen.insert(key.clone()))
                 .map(|key| key.to_value())
                 .collect();
             if !had_selection
                 && view.focus_request(seat).is_none()
                 && let Some(entry) = view.active_entry(&control.accepted, seat)
+                && topology.focusable(&entry.key)
             {
                 keys.push(entry.key.to_value());
             }
@@ -3043,29 +3359,42 @@ impl BaseRuntime {
             return false;
         }
         let seat = input.event.seat();
-        if let Some(entry) = view.active_entry(&control.value_state.accepted, seat) {
-            view.selection_anchor.insert(seat, entry.key.clone());
-        }
+        let mut selection = std::mem::take(&mut view.selection);
+        let mut delta = std::mem::take(&mut view.selection_delta);
+        let topology = view.topology(input.tree);
+        let cursor = view
+            .active_entry(&control.value_state.accepted, seat)
+            .filter(|entry| topology.focusable(&entry.key))
+            .map(|entry| SeatSelectionCursor {
+                anchor: Some(entry.key.clone()),
+                range_head: Some(entry.key.clone()),
+            });
+        selection.select_all(&topology, &mut delta);
         let value = UiValue::List(
-            view.model
-                .enabled
-                .iter()
-                .filter_map(|&index| view.model.key(index))
+            topology
+                .presentation_order()
+                .filter(|key| selection.contains(*key))
                 .map(RowKey::to_value)
                 .collect(),
         );
+        view.selection = selection;
+        view.selection_delta = delta;
+        view.selection_stamp = None;
+        view.sync_selection(&control.value_state.accepted);
         let target = control.root;
         let source = input.source();
-        self.handle(
+        self.submit_tree_selection(
             input.tree,
             input.store,
-            input.surface,
-            ControlInput {
+            id,
+            EditOrigin {
                 target,
-                source,
+                surface: input.surface,
                 seat,
-                event: ControlEvent::Commit(value),
+                source,
             },
+            value,
+            cursor,
         );
         true
     }
@@ -3123,27 +3452,35 @@ impl BaseRuntime {
         id: ControlId,
         text: &str,
     ) -> bool {
-        let Some(view) = self.tree_view_mut(id) else {
+        let control = &mut self.controls[id];
+        let Behavior::TreeView(view) = &mut control.behavior else {
             return false;
         };
-        if !view.typeahead.push(Typeahead::input_time(input.tree), text) {
+        let now = Typeahead::input_time(input.tree);
+        if !input
+            .tree
+            .occupant_id(control.root)
+            .is_some_and(|owner| view.typeahead.push_for(input.tree, owner, now, text))
+        {
             return false;
         }
-        let control = &self.controls[id];
-        let Behavior::TreeView(view) = &control.behavior else {
-            return false;
-        };
         let seat = input.event.seat();
         let current = view
-            .navigation_entry(input.tree, control.root, control.accepted_value(), seat)
-            .and_then(|entry| entry.visible)
-            .map(|visible| visible.index);
-        let model = &view.model;
-        let next = view.typeahead.find(model.visible.len(), current, |index| {
-            let row = &model.entries[model.visible[index]].row;
-            (!row.disabled).then_some(row.label.as_str())
-        });
-        if let Some(key) = next.and_then(|index| model.key(index)).cloned()
+            .navigation_entry(
+                input.tree,
+                control.root,
+                &control.value_state.accepted,
+                seat,
+            )
+            .map(|entry| &entry.key);
+        let topology = view.topology(input.tree);
+        let next = view
+            .typeahead
+            .find_key(input.tree, &topology, current, |key| {
+                view.model.get(key).map(|entry| entry.row.label.as_str())
+            })
+            .cloned();
+        if let Some(key) = next
             && self.focus_tree_item_by_key(input.tree, input.surface, id, &key, seat)
         {
             let _ = self.refresh_tree_view(input.tree, input.store, id);
@@ -3178,10 +3515,11 @@ impl BaseRuntime {
             && matches!(input.event, InputEvent::KeyDown { stroke, .. }
                 if !stroke.modifiers.shortcut());
         let anchor = extend.then(|| entry.key.clone());
-        let enabled = &view.model.enabled;
+        let topology = view.topology(input.tree);
+        let focusable = |key: &&RowKey| topology.focusable(key);
         let next = match key {
-            KeyCode::Home => enabled.first().copied(),
-            KeyCode::End => enabled.last().copied(),
+            KeyCode::Home => topology.presentation_order().find(focusable),
+            KeyCode::End => topology.presentation_order().rfind(focusable),
             KeyCode::PageUp | KeyCode::PageDown => {
                 let (Some(rows), Ok(axis)) = (&view.rows, view.axis()) else {
                     return false;
@@ -3197,30 +3535,29 @@ impl BaseRuntime {
                 let band = axis
                     .lookup(destination)
                     .min(axis.band_count().saturating_sub(1));
-                let boundary = enabled.partition_point(|&index| index < band);
                 if down {
-                    enabled.get(boundary).or_else(|| enabled.last()).copied()
+                    topology
+                        .keys_in(band..axis.band_count())
+                        .find(focusable)
+                        .or_else(|| topology.presentation_order().rfind(focusable))
                 } else {
-                    enabled
-                        .get(boundary)
-                        .filter(|&&index| index == band)
-                        .or_else(|| boundary.checked_sub(1).and_then(|index| enabled.get(index)))
-                        .or_else(|| enabled.first())
-                        .copied()
+                    topology
+                        .keys_in(0..band + 1)
+                        .rfind(focusable)
+                        .or_else(|| topology.presentation_order().find(focusable))
                 }
             }
-            KeyCode::Arrow(NavDirection::Up) => enabled
-                .partition_point(|&index| index < current.index)
-                .checked_sub(1)
-                .and_then(|index| enabled.get(index))
-                .copied(),
-            KeyCode::Arrow(NavDirection::Down) => enabled
-                .get(enabled.partition_point(|&index| index <= current.index))
-                .copied(),
+            KeyCode::Arrow(direction @ (NavDirection::Up | NavDirection::Down)) => {
+                TreeNavigation::default().navigate(&topology, Some(&entry.key), *direction)
+            }
             KeyCode::Arrow(direction @ (NavDirection::Left | NavDirection::Right)) => {
                 let expand = (*direction == NavDirection::Right) != rtl(input.tree, node);
                 let expanded = current.end > current.index + 1;
-                if expanded != expand && !entry.children.is_empty() && view.model.query.is_empty() {
+                if expanded != expand
+                    && !entry.children.is_empty()
+                    && view.model.query.is_empty()
+                    && topology.focusable(&entry.key)
+                {
                     let key = entry.key.clone();
                     let source = input.tree.active_input_device_for_seat(seat).source();
                     self.expand_tree_from_input(
@@ -3235,49 +3572,55 @@ impl BaseRuntime {
                     return true;
                 }
                 if expand {
-                    entry.children.iter().find_map(|&child| {
-                        let child = &view.model.entries[child];
-                        child
-                            .visible
-                            .filter(|_| !child.row.disabled)
-                            .map(|row| row.index)
-                    })
+                    entry
+                        .children
+                        .iter()
+                        .map(|&child| &view.model.entries[child].key)
+                        .find(focusable)
                 } else {
                     entry
                         .parent
-                        .and_then(|parent| {
-                            view.model.visible_ancestor(&view.model.entries[parent].key)
-                        })
-                        .and_then(|parent| parent.visible)
-                        .map(|parent| parent.index)
+                        .and_then(|parent| topology.focusable_ancestor(&view.model.entries[parent]))
+                        .map(|parent| &parent.key)
                 }
             }
             _ => return false,
         };
-        if let Some(key) = next.and_then(|index| view.model.key(index)).cloned()
+        if let Some(key) = next.cloned()
             && self.focus_tree_item_by_key(input.tree, input.surface, id, &key, seat)
         {
             let control = &mut self.controls[id];
+            let origin = EditOrigin {
+                target: control.root,
+                surface: input.surface,
+                seat,
+                source: input.source(),
+            };
             if let Behavior::TreeView(view) = &mut control.behavior {
                 if let Some(anchor) = anchor {
-                    view.selection_anchor.entry(seat).or_insert(anchor);
-                    let value =
-                        view.select_value(&control.value_state.accepted, key, seat, true, false);
-                    let target = control.root;
-                    let source = input.source();
-                    self.handle(
+                    let modifiers = fret_core::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    };
+                    if let Some((value, cursor)) = view.select_value(
                         input.tree,
-                        input.store,
-                        input.surface,
-                        ControlInput {
-                            target,
-                            source,
-                            seat,
-                            event: ControlEvent::Commit(value),
-                        },
-                    );
+                        &control.value_state.accepted,
+                        &key,
+                        seat,
+                        (modifiers, Some(anchor)),
+                    ) {
+                        self.submit_tree_selection(
+                            input.tree,
+                            input.store,
+                            id,
+                            origin,
+                            value,
+                            Some(cursor),
+                        );
+                    }
                 } else if !shift {
-                    view.selection_anchor.remove(&seat);
+                    view.selection
+                        .set_cursor(seat, SeatSelectionCursor::default());
                 }
             }
             let _ = self.refresh_tree_view(input.tree, input.store, id);
@@ -3500,7 +3843,7 @@ impl BaseRuntime {
         let Some(entry) = view.navigation_entry(tree, control.root, &control.accepted, seat) else {
             return false;
         };
-        let keys = view.model.drag_keys(&entry.key, &control.accepted);
+        let keys = view.topology(tree).drag_keys(&entry.key, &view.selection);
         let siblings = entry.parent.map_or(&view.model.roots, |parent| {
             &view.model.entries[parent].children
         });
@@ -3582,20 +3925,16 @@ impl BaseRuntime {
         let Some((drag, to)) = view
             .rows
             .as_ref()
-            .and_then(|rows| rows.drag.as_ref())
+            .and_then(|rows| rows.drag_for_payload(tree, source, payload))
             .zip(view.row_typed_key(target))
         else {
             return false;
         };
-        tree.kind(source).is_some()
-            && drag.source == source
-            && view.accepts_slot_token(drag.token)
+        view.accepts_slot_token(drag.token)
             && view
                 .row_typed_key(source)
                 .is_some_and(|key| view.model.focus_index(key).is_some())
             && view.model.focus_index(to).is_some()
-            && payload.text == drag.payload.text
-            && payload.handles == drag.payload.handles
             && drag.allows(&view.model, to, zone)
     }
 
@@ -3606,37 +3945,85 @@ impl BaseRuntime {
         seat: SeatId,
         action_start: usize,
     ) {
-        let drop = tree
+        let Some((index, action)) = tree
             .pending_actions()
-            .get(action_start..)
-            .unwrap_or_default()
             .iter()
-            .find_map(|action| {
-                let UiAction::DragDrop {
-                    source: Some(source),
-                    target,
-                    payload,
-                    zone,
-                    source_kind,
-                    ..
-                } = action
-                else {
-                    return None;
-                };
-                let id = self.part_owner(*target)?.control;
-                let control = self.state(id)?;
-                let view = self.tree_view(id)?;
-                if !control.actions.contains_key(&("drop", control.root))
-                    || !self.tree_view_allows_drop(tree, Some(*source), *target, payload, *zone)
-                {
-                    return None;
-                }
-                let drag = view.rows.as_ref()?.drag.as_ref()?;
-                let to = view.row_typed_key(*target)?;
-                let value = tree_drop_value(&drag.keys, to, *zone);
-                Some((id, control.root, *source_kind, value))
+            .enumerate()
+            .skip(action_start)
+            .find(|(_, action)| matches!(action, UiAction::DragDrop { .. }))
+        else {
+            return;
+        };
+        let UiAction::DragDrop {
+            source,
+            target,
+            payload,
+            zone,
+            source_kind,
+            ..
+        } = action
+        else {
+            return;
+        };
+        let source_kind = *source_kind;
+        if !self.tree_view_allows_drop(tree, *source, *target, payload, *zone) {
+            let completion = tree
+                .pending_actions()
+                .iter()
+                .enumerate()
+                .skip(index + 1)
+                .find_map(|(end, action)| {
+                    let UiAction::DragEnd {
+                        source: origin,
+                        destination,
+                        surface,
+                        ..
+                    } = action
+                    else {
+                        return None;
+                    };
+                    (Some(*origin) == *source
+                        && destination.target == *target
+                        && destination.zone == *zone)
+                        .then(|| {
+                            (
+                                end,
+                                UiAction::DragCancel {
+                                    source: *origin,
+                                    source_kind,
+                                    surface: *surface,
+                                    payload: payload.clone(),
+                                },
+                            )
+                        })
+                });
+            let mut offset = 0;
+            tree.retain_actions(|_| {
+                let keep =
+                    offset != index && completion.as_ref().is_none_or(|(end, _)| offset != *end);
+                offset += 1;
+                keep
             });
-        if let Some((id, root, source, value)) = drop {
+            if let Some((_, cancel)) = completion {
+                tree.emit_action(cancel);
+            }
+            return;
+        }
+        let drop = source.and_then(|source| {
+            let id = self.part_owner(*target)?.control;
+            let control = self.state(id)?;
+            let view = self.tree_view(id)?;
+            if !control.actions.contains_key(&("drop", control.root)) {
+                return None;
+            }
+            let drag = view
+                .rows
+                .as_ref()?
+                .drag_for_payload(tree, source, payload)?;
+            let key = view.row_typed_key(*target)?;
+            Some((id, control.root, tree_drop_value(&drag.keys, key, *zone)))
+        });
+        if let Some((id, root, value)) = drop {
             self.emit_control_action(
                 tree,
                 id,
@@ -3644,7 +4031,7 @@ impl BaseRuntime {
                     target: root,
                     surface,
                     seat,
-                    source,
+                    source: source_kind,
                 },
                 "drop",
                 Some(value),
@@ -3653,30 +4040,24 @@ impl BaseRuntime {
     }
 
     fn route_tree_hover(&mut self, input: &mut RoutedInput<'_>) {
-        let tree = &mut *input.tree;
-        let affected: SmallVec<[_; 2]> = if matches!(input.event, InputEvent::PointerMove { .. }) {
-            tree.drag_session()
-                .filter(|drag| drag.origin().tree == tree.id())
-                .map(|drag| drag.source())
-                .or_else(|| input.capture_before.map(|capture| capture.target))
-                .and_then(|source| self.target(tree, source))
-                .map(|(id, _)| id)
-                .into_iter()
-                .collect()
-        } else {
-            self.pooled_trees
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    self.tree_view(id)
-                        .and_then(|view| view.rows.as_ref())
-                        .is_some_and(|rows| rows.drag.is_some())
-                })
-                .collect()
+        let sample = TreeDragSample {
+            surface: input.surface,
+            event: input.event,
+            target: input.target,
         };
+        let affected: SmallVec<[_; 2]> = self
+            .pooled_trees
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.tree_view(id)
+                    .and_then(|view| view.rows.as_ref())
+                    .is_some_and(|rows| rows.drags.iter().any(|drag| sample.matches(drag)))
+            })
+            .collect();
         for id in affected {
-            if self.update_tree_hover(tree, id) {
-                self.project(tree, id);
+            if self.update_tree_hover(input.tree, id, Some(sample)) {
+                self.project(input.tree, id);
             }
         }
     }
@@ -3686,12 +4067,12 @@ impl BaseRuntime {
         tree: &mut UiTree,
         id: ControlId,
         node: NodeId,
+        surface: NodeId,
         pointer: PointerId,
     ) {
-        if tree.drag_session().is_some()
-            || !tree
-                .pointer_capture(pointer)
-                .is_some_and(|capture| within(tree, capture.target, node))
+        if !tree
+            .pointer_capture(pointer)
+            .is_some_and(|capture| within(tree, capture.target, node))
         {
             return;
         }
@@ -3699,87 +4080,86 @@ impl BaseRuntime {
         let Behavior::TreeView(view) = &mut control.behavior else {
             return;
         };
-        let Some(rows) = &mut view.rows else {
+        let topology = view.topology(tree);
+        let Some(rows) = &view.rows else {
             return;
         };
-        let (Some(&token), Some(kind), Some(key)) = (
+        let (Some(&token), Some(kind), Some(key), Some(source)) = (
             rows.draggable.get(&node),
             rows.drag_kind,
             rows.by_node.get(&node),
+            tree.occupant_id(node),
         ) else {
             return;
         };
-        let keys = view.model.drag_keys(key, &control.value_state.accepted);
-        if keys.is_empty() {
+        if rows
+            .drags
+            .iter()
+            .any(|drag| drag.pointer == pointer && drag.is_current(tree, &rows.pool))
+        {
             return;
         }
-        let mut payload = if keys.len() > 1 {
-            DragPayload::with_handles(kind, keys.iter().map(|key| view.model.indices[key] as u64))
-        } else {
-            DragPayload::new(kind, tree.semantics_id(node))
+        let (keys, payload) =
+            if let Some(drag) = rows.drags.iter().find(|drag| drag.source == source) {
+                (drag.keys.clone(), drag.payload.clone())
+            } else {
+                let keys = if tree.drag_source_active(node) {
+                    std::iter::once(key.clone()).collect()
+                } else {
+                    topology.drag_keys(key, &view.selection)
+                };
+                if keys.is_empty() {
+                    return;
+                }
+                let mut payload = if keys.len() > 1 {
+                    DragPayload::with_handles(
+                        kind,
+                        keys.iter().map(|key| view.model.indices[key] as u64),
+                    )
+                } else {
+                    DragPayload::new(kind, tree.semantics_id(node))
+                };
+                payload.text = key.as_str().map(Into::into);
+                if payload.handles.len() > 1 {
+                    tree.set_drag_source(node, Some(payload.clone()));
+                }
+                (keys, payload)
+            };
+        let Some(rows) = &mut view.rows else {
+            return;
         };
-        payload.text = key.as_str().map(Into::into);
-        if payload.handles.len() > 1 {
-            tree.set_drag_source(node, Some(payload.clone()));
-        }
-        // Arm the logical targets before the first move can start and pick the drag.
-        rows.drag = Some(RowDrag {
+        rows.drags.push(RowDrag {
+            surface,
             pointer,
-            source: node,
+            source,
             token,
             keys,
             payload,
+            hover: None,
+            dwell: Duration::ZERO,
         });
         rows.register_drop_targets(tree, &view.model);
     }
 
-    fn update_tree_hover(&mut self, tree: &mut UiTree, id: ControlId) -> bool {
-        if let Some(view) = self.tree_view_mut(id)
-            && let Some(rows) = &mut view.rows
-            && let Some(drag) = rows
-                .drag
-                .as_ref()
-                .filter(|drag| !drag.is_current(tree, &rows.pool))
-        {
-            if drag.payload.handles.len() > 1
-                && rows.draggable.get(&drag.source) == Some(&drag.token)
-            {
-                let mut payload =
-                    DragPayload::new(drag.payload.kind, tree.semantics_id(drag.source));
-                payload.text = drag.payload.text.clone();
-                tree.set_drag_source(drag.source, Some(payload));
-            }
-            rows.drag = None;
-            rows.register_drop_targets(tree, &view.model);
-        }
-        let candidate = self.tree_view(id).and_then(|view| {
-            let armed = view.rows.as_ref()?.drag.as_ref()?;
-            let drag = tree.drag_session().filter(|drag| {
-                drag.origin().tree == tree.id() && drag.pointer() == armed.pointer && drag.is_live()
-            })?;
-            let (node, zone) = tree.drag_over()?;
-            let to = view.row_typed_key(node)?;
-            if !self.tree_view_allows_drop(tree, Some(armed.source), node, drag.payload(), zone)
-                || !tree.drag_source_active(armed.source)
-            {
-                return None;
-            }
-            Some(DropHover {
-                source: armed.token,
-                target: view.slot_token_by_key(to)?,
-                node,
-                zone,
-            })
-        });
+    fn update_tree_hover(
+        &mut self,
+        tree: &mut UiTree,
+        id: ControlId,
+        sample: Option<TreeDragSample<'_>>,
+    ) -> bool {
         let Some(view) = self.tree_view_mut(id) else {
             return false;
         };
-        let changed = view.hover != candidate;
-        if changed {
-            view.hover = candidate;
-            view.dwell = Duration::ZERO;
-        }
-        if view.hover_expand_key().is_some() {
+        let Some(rows) = &mut view.rows else {
+            return false;
+        };
+        let changed = rows.update_drags(tree, &view.model, sample);
+        let expanding = rows.drags.iter().any(|drag| {
+            drag.hover
+                .and_then(|hover| hover.expand_key(&view.model, &rows.by_node))
+                .is_some()
+        });
+        if expanding {
             let root = self.controls[id].root;
             if self.timed.insert(tree, id, root) && changed {
                 tree.request_anim_frame(root);
@@ -3797,19 +4177,27 @@ impl BaseRuntime {
         id: ControlId,
         elapsed: Duration,
     ) {
-        if self.update_tree_hover(tree, id) {
+        if self.update_tree_hover(tree, id, None) {
             self.project(tree, id);
-            return;
         }
         let Some(view) = self.tree_view_mut(id) else {
             return;
         };
-        let Some(key) = view.hover_expand_key().cloned() else {
-            return;
-        };
-        view.dwell = view.dwell.saturating_add(elapsed);
-        if view.dwell >= AUTO_EXPAND {
-            view.dwell = Duration::ZERO;
+        let Some(rows) = &mut view.rows else { return };
+        let expanded: SmallVec<[_; 2]> = rows
+            .drags
+            .iter_mut()
+            .filter_map(|drag| {
+                let key = drag.hover?.expand_key(&view.model, &rows.by_node)?;
+                drag.dwell = drag.dwell.saturating_add(elapsed);
+                if drag.dwell < AUTO_EXPAND {
+                    return None;
+                }
+                drag.dwell = Duration::ZERO;
+                Some(key.clone())
+            })
+            .collect();
+        for key in expanded {
             let _ = self.set_tree_row_expanded_by_key(tree, store, id, &key, true);
         }
     }
